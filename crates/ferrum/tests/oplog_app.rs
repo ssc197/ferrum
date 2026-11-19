@@ -243,16 +243,15 @@ fn whole_document_reindent_is_exact_bounded_and_keeps_the_cursor() {
     let original: String = (0..5000).map(|i| format!("item({i}, \"x\");\n")).collect();
     std::fs::write(&file, &original).unwrap();
     // Caret on line 3001, after "item(30" (col 8); type "Q" there (human), then format.
-    // The fake server applies the 3 x 5000 content changes one by one on a String (slow
-    // in a debug build under load): a final hover round trip waits until it has processed
-    // them all, so the 1 s exit grace never kills it mid-way (the test was flaky).
+    // The final completion round trip proves the server processed every didChange before
+    // the editor exits (its copy is read afterwards; under load it lags behind).
     let script = format!(
         "settle\n{READY}\nkey ctrl+g\ntype 3001:8\nkey enter\ntype Q\ndump-state {}\n\
          wait-for 5000 /lsp/activeTracked == true\nwait-for 5000 /lsp/pendingRequests == 0\ncmd editor.action.formatDocument\n\
          wait-for 5000 /lsp/pendingRequests == 0\nsettle\nassert-state /active/cursors/0 {{\"line\": 3001, \"col\": 11}}\n\
          dump-state {}\nkey ctrl+z\nassert-state /active/cursors/0/line 3001\nsettle\ndump-state {}\nkey ctrl+y\nkey ctrl+s\n\
          wait-for 5000 /active/dirty == false\nsettle\n\
-         cmd editor.action.showHover\nwait-for 20000 /lsp/pendingRequests == 0\nsettle",
+         cmd editor.action.triggerSuggest\nwait-for 60000 /lsp/pendingRequests == 0\nkey escape",
         e.root.join("before.json").display(),
         e.root.join("after.json").display(),
         e.root.join("undone.json").display()
@@ -475,19 +474,22 @@ fn reload_after_an_external_change_keeps_attribution() {
     assert_eq!(st["active"]["dirty"], false);
 }
 
-/// Contract change: committed text is retained for a journal consumer while one is
-/// attached; the app attaches none, so over a long session with evictions (a tiny undo
-/// budget) nothing is retained.
+/// Committed text is retained for the journal (the app's consumer) only until it has been
+/// journaled: over a long session with evictions (a tiny undo budget), once the journal
+/// has flushed, nothing is retained.
 #[test]
-fn nothing_is_retained_without_a_journal_consumer() {
+fn nothing_is_retained_once_journaled() {
     let e = env(json!({}), |_| json!({ "responses": {} }));
     let f = e.ws.join("long.txt");
     std::fs::write(&f, "start\n").unwrap();
     let mut script = String::from("settle\ncmd workbench.test.setUndoBudget {\"bytes\": 2048}\n");
     for i in 0..40 {
         script.push_str(&format!("bench-type 50\nkey ctrl+z\nkey ctrl+z\ntype branch {i}\nkey enter\nkey ctrl+a\ntype r{i}\nkey ctrl+z\n"));
+        if i % 10 == 9 {
+            script.push_str("cmd workbench.test.journalFlush\n");
+        }
     }
-    script.push_str("settle");
+    script.push_str("cmd workbench.test.journalFlush\nkey ctrl+z\nkey ctrl+y\ncmd workbench.test.journalFlush\nsettle");
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}");
     let o = &doc(&st, "long.txt")["oplog"];
