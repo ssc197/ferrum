@@ -344,6 +344,58 @@ pub fn register(wb: &mut Workbench) {
 
 /// Dump-state `/remote`.
 pub fn dump(wb: &Workbench) -> Value {
+    let mut v = dump_host(wb);
+    // The explorer rows as relative paths (`src/`, `src/main.rs`), and probes of the
+    // effective settings (the workspace layer and its trust restriction).
+    if let Some(ws) = wb.workspace.as_ref() {
+        let rows: Vec<String> = ws
+            .tree
+            .visible_rows()
+            .iter()
+            .filter(|r| r.more == 0)
+            .take(500)
+            .map(|r| {
+                let p = ws.tree.entry_path(r.entry_id);
+                let rel = p.relative_to(&ws.root).unwrap_or_else(|| p.display());
+                if r.is_dir { format!("{rel}/") } else { rel }
+            })
+            .collect();
+        v["tree"] = json!(rows);
+        v["gitTrusted"] = json!(ws.git.is_trusted());
+        v["serverEvents"] = json!(ws.git.remote_service().map(|g| g.server_events()));
+    }
+    // Test hosts (a local child process): the server's context switches, all threads
+    // (the idle-energy tests compare two dumps).
+    if let Some(r) = wb.host.remote()
+        && matches!(r.authority, Authority::Test(_))
+        && let Some(pid) = r.info.as_ref().map(|i| i.pid)
+    {
+        v["serverCtxt"] = json!(ctxt_switches(pid));
+    }
+    v["settings"] = json!({
+        "tabSize": wb.settings.tab_size(),
+        "shell": wb.settings.terminal_shell(),
+        "workspaceLayer": wb.settings.workspace_layer_external().is_some(),
+    });
+    v
+}
+
+/// Voluntary + involuntary context switches of every thread of `pid` (Linux; else None).
+fn ctxt_switches(pid: u32) -> Option<u64> {
+    let rd = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    let mut n = 0u64;
+    for t in rd.flatten() {
+        let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+        for l in s.lines() {
+            if let Some(v) = l.strip_prefix("voluntary_ctxt_switches:").or_else(|| l.strip_prefix("nonvoluntary_ctxt_switches:")) {
+                n += v.trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    Some(n)
+}
+
+fn dump_host(wb: &Workbench) -> Value {
     match &wb.host {
         Host::Local => json!({ "host": "local" }),
         Host::Remote(r) => json!({

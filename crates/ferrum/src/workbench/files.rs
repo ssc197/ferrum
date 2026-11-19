@@ -316,15 +316,14 @@ impl Workbench {
         }
         let ws = super::make_remote_workspace(&conn, generation, &root, &self.waker, &self.settings, trusted);
         self.workspace = Some(ws);
-        // Restore the explorer after a reconnect.
+        // Restore the explorer after a reconnect (each folder once its parent is listed).
         let expanded = self.host.remote_mut().map(|r| std::mem::take(&mut r.restore_expanded)).unwrap_or_default();
         if let Some(ws) = self.workspace.as_mut() {
-            for d in expanded {
-                ws.tree.expand(&crate::host::HostPath::Remote(d));
-            }
+            ws.pending_expand = expanded.into_iter().map(crate::host::HostPath::Remote).collect();
         }
         if let Some(key) = self.host.remote().map(|r| r.key_of(&root)) {
             self.store.state.add_recent_remote_folder(&key);
+            self.store.save_in_background();
         }
         crate::host::request_settings(self);
         self.apply_settings(cx);

@@ -860,9 +860,14 @@ impl PanelView for TerminalView {
                 "ptyRows": t.dims.1,
                 "scrollOffset": t.buf.scroll_offset,
                 "altScreen": t.buf.flags.alt_screen,
-                "selection": match t.term.selection_text() {
-                    Answer::Now(s) => s,
-                    Answer::Later(_) => t.last_selection.clone(),
+                // A remote terminal is never asked from here (a dump must not send requests).
+                "selection": if t.term.is_remote() {
+                    t.last_selection.clone()
+                } else {
+                    match t.term.selection_text() {
+                        Answer::Now(s) => s,
+                        Answer::Later(_) => None,
+                    }
                 },
                 "cwd": t.cwd.as_ref().map(|p| p.display()),
             })).collect::<Vec<_>>(),

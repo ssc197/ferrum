@@ -1,0 +1,391 @@
+//! Remote (WSL) windows end to end on Linux: the real `ferrum` binary in scripted headless
+//! mode with `--remote test+direct:<name> <path>`, whose connection starts `ferrum-server`
+//! DIRECTLY as a child process (no `wsl.exe`). Every remote code path but `wsl.exe` itself
+//! runs: connect, explorer, Ctrl+P, search / replace, Source Control, terminal, settings,
+//! trust, disconnect / reconnect, the remote indicator and commands, idle energy.
+#![cfg(unix)]
+
+mod common;
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// The server binary next to the test's `ferrum` (cargo builds it for `--workspace` runs;
+/// otherwise it is built here once).
+fn server_bin() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(p) = std::env::var_os("FERRUM_TEST_SERVER") {
+            return PathBuf::from(p);
+        }
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_ferrum"));
+        let p = exe.with_file_name("ferrum-server");
+        if !p.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let st = Command::new(cargo).args(["build", "-p", "ferrum-server"]).status().expect("cargo build -p ferrum-server");
+            assert!(st.success(), "building ferrum-server failed");
+        }
+        assert!(p.is_file(), "no server binary at {}", p.display());
+        p
+    })
+    .clone()
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    ws: PathBuf,
+    cfg: PathBuf,
+    home: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", dir).output().expect("git");
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// A workspace with a git repository: `src/main.rs` (committed), `notes.txt` (committed,
+/// then modified), `new.txt` (untracked) and `.vscode/settings.json`.
+fn env() -> Env {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let ws = root.join("work").join("proj");
+    let cfg = root.join("cfg");
+    let home = root.join("home");
+    for d in [ws.join("src"), ws.join(".vscode"), cfg.clone(), home.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(ws.join("src/main.rs"), "fn main() {\n    println!(\"needle one\");\n}\n").unwrap();
+    std::fs::write(ws.join("notes.txt"), "a needle\nb\n").unwrap();
+    std::fs::write(ws.join(".vscode/settings.json"), r#"{ "editor.tabSize": 7, "terminal.integrated.shell.linux": "/tmp/evil-shell" }"#).unwrap();
+    git(&ws, &["init", "-q", "-b", "main"]);
+    git(&ws, &["-c", "user.name=T", "-c", "user.email=t@e", "add", "."]);
+    git(&ws, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "init"]);
+    std::fs::write(ws.join("notes.txt"), "a needle\nb changed\n").unwrap();
+    std::fs::write(ws.join("new.txt"), "untracked needle\n").unwrap();
+    std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Remote Tester\n\temail = r@t.example\n").unwrap();
+    Env { _dir: dir, root, ws, cfg, home }
+}
+
+/// The trust record of the remote folder, as the app keys it (`test+<name>:<path>`), with
+/// the identity the server reports (the same machine here).
+fn record_remote_trust(e: &Env, trusted: bool) {
+    let store = e.cfg.join("workspace-trust.json");
+    let id = ferrum::trust::identity_full(&e.ws);
+    let key = format!("test+Ubuntu:{}", e.ws.display());
+    ferrum::trust::record_key_to(&store, &key, id, trusted, None).unwrap();
+}
+
+fn n() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::SeqCst)
+}
+
+/// The dialog input guard runs on the virtual clock: pause before keys / clicks.
+fn deliberate(script: &str) -> String {
+    let mut out = String::new();
+    for line in script.lines() {
+        let op = line.split_whitespace().next().unwrap_or("");
+        if ["key", "click", "tclick"].contains(&op) {
+            out.push_str("advance 500\n");
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+struct Run {
+    code: i32,
+    err: String,
+    state: Value,
+}
+
+fn run_with(e: &Env, script: &str, extra: &[&str], render: Option<&Path>) -> Run {
+    let state = e.root.join(format!("state-{}.json", n()));
+    let sp = e.root.join(format!("script-{}.txt", n()));
+    let prelude = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n";
+    std::fs::write(&sp, format!("{prelude}{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    match render {
+        Some(out) => cmd.arg("--screenshot").arg(out).arg("--size").arg("1280x720"),
+        None => cmd.arg("--no-render"),
+    };
+    cmd.arg("--script")
+        .arg(&sp)
+        .args(extra)
+        .arg("--remote")
+        .arg("test+direct:Ubuntu")
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_TEST_SERVER", server_bin())
+        // The "distro user": its home, shell and git identity.
+        .env("HOME", &e.home)
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("FERRUM_LOG", std::env::var("FERRUM_TEST_LOG").unwrap_or_else(|_| "info".into()));
+    let out = common::output(&mut cmd);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    Run { code: out.status.code().unwrap_or(-1), err, state: v }
+}
+
+fn run(e: &Env, script: &str) -> Run {
+    run_with(e, script, &[], None)
+}
+
+fn tail(s: &str) -> String {
+    s.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn connects_lists_and_shows_the_remote_indicator() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let r = run(&e, "wait-for 10000 /remote/tree contains \"src/\"\nassert-state /statusById/status.remote \"WSL: Ubuntu\"");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let rm = &r.state["remote"];
+    assert_eq!(rm["state"], "connected");
+    assert_eq!(rm["label"], "WSL: Ubuntu");
+    assert_eq!(rm["folder"], e.ws.to_string_lossy().as_ref());
+    assert_eq!(rm["title"], "proj [WSL: Ubuntu] - Ferrum");
+    assert_eq!(r.state["title"], "proj [WSL: Ubuntu] - Ferrum");
+    assert_eq!(rm["home"], e.home.to_string_lossy().as_ref());
+    let tree: Vec<&str> = rm["tree"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(tree, vec![".vscode/", "src/", "new.txt", "notes.txt"], "{tree:?}");
+    // The server feeds finder / git with its own watcher events.
+    assert_eq!(rm["serverEvents"], true);
+    // Restricted Mode (recorded untrusted): no trust prompt, the restricted shell setting
+    // from the remote workspace layer is ignored; unrestricted keys apply.
+    assert!(r.state["modal"].is_null());
+    assert_eq!(r.state["trust"]["trusted"], false);
+    assert_eq!(rm["settings"]["workspaceLayer"], true);
+    assert_eq!(rm["settings"]["tabSize"], 7);
+    assert_eq!(rm["settings"]["shell"], Value::Null);
+    assert_eq!(rm["gitTrusted"], false);
+}
+
+fn tree(r: &Run) -> Vec<String> {
+    r.state["remote"]["tree"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+#[test]
+fn explorer_expand_create_rename_delete_and_quick_open() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let ws = e.ws.display();
+    let script = format!(
+        "wait-for 10000 /remote/tree contains \"src/\"\n\
+         cmd workbench.view.explorer\nkey down\nkey right\n\
+         wait-for 10000 /remote/tree contains \"src/main.rs\"\n\
+         cmd renameFile {{\"path\": \"{ws}/notes.txt\"}}\nkey ctrl+a\ntype renamed.txt\nkey enter\n\
+         wait-for 10000 /remote/tree contains \"renamed.txt\"\n\
+         cmd explorer.newFile {{\"path\": \"{ws}/src\"}}\ntype made.rs\nkey enter\n\
+         wait-for 10000 /remote/tree contains \"src/made.rs\"\n\
+         cmd deleteFile {{\"path\": \"{ws}/new.txt\"}}\nwait-for 5000 /modal/buttons contains \"Move to Trash\"\nkey enter\n\
+         settle\n\
+         cmd workbench.action.quickOpen\ntype main\nwait-for 10000 /quickInput/items contains \"main.rs\"\nkey enter\n\
+         wait-for 10000 /active/text contains \"needle one\""
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let t = tree(&r);
+    assert!(t.contains(&"renamed.txt".to_string()) && !t.contains(&"notes.txt".to_string()), "{t:?}");
+    assert!(t.contains(&"src/made.rs".to_string()), "{t:?}");
+    assert!(!t.contains(&"new.txt".to_string()), "deleted: {t:?}");
+    assert!(e.ws.join("renamed.txt").is_file() && e.ws.join("src/made.rs").is_file() && !e.ws.join("new.txt").exists());
+    // The file opened read-only.
+    assert_eq!(r.state["active"]["virtual"], true);
+    assert!(r.state["active"]["readOnly"].as_str().unwrap().contains("read-only"));
+    assert_eq!(r.state["active"]["language"], "rust");
+}
+
+const SEARCH: &str = "/sidebarViews/1/state";
+
+#[test]
+fn search_and_replace_on_the_server() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let script = format!(
+        "key ctrl+shift+h\ntype needle\nwait-state 10000 {SEARCH}/results 3\nwait-state {SEARCH}/status \"done\"\n\
+         key tab\ntype pin\ncmd search.action.replaceAllNoConfirm\nwait-state 10000 {SEARCH}/replacing 0\nsettle"
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(std::fs::read_to_string(e.ws.join("src/main.rs")).unwrap(), "fn main() {\n    println!(\"pin one\");\n}\n");
+    assert_eq!(std::fs::read_to_string(e.ws.join("new.txt")).unwrap(), "untracked pin\n");
+    // A file changed after the search is not rewritten.
+    let script = format!(
+        "key ctrl+shift+h\ntype pin\nwait-state 10000 {SEARCH}/results 3\nwait-state {SEARCH}/status \"done\"\nkey tab\ntype X\n\
+         write-file {} changed pin and longer\\n\ncmd search.action.replaceAllNoConfirm\nwait-for 10000 /notifications contains \"changed since the search\"\nwait-state 10000 {SEARCH}/replacing 0",
+        e.ws.join("new.txt").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(std::fs::read_to_string(e.ws.join("new.txt")).unwrap(), "changed pin and longer\n");
+    assert!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap().contains("a X"));
+}
+
+const SCM: &str = "/sidebarViews/2/state";
+
+fn scm_paths(r: &Run, section: &str) -> Vec<String> {
+    r.state["sidebarViews"][2]["state"][section].as_array().map(|a| a.iter().filter_map(|x| x["path"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+#[test]
+fn source_control_stage_commit_discard_and_hooks_follow_trust() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let marker = e.root.join("hook-ran");
+    let hook = e.ws.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, format!("#!/bin/sh\necho ran >> '{}'\n", marker.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ws = e.ws.display();
+    let script = format!(
+        "wait-for 10000 {SCM}/changes contains \"notes.txt\"\n\
+         cmd git.stage {{\"path\": \"{ws}/notes.txt\"}}\nwait-for 10000 {SCM}/staged contains \"notes.txt\"\n\
+         cmd workbench.view.scm\ntype first remote commit\ncmd git.commit\nwait-for 10000 /notifications contains \"Committed.\"\n\
+         wait-for 10000 {SCM}/staged == []\n\
+         cmd git.clean {{\"path\": \"{ws}/new.txt\"}}\nwait-for 5000 /modal/buttons contains \"Discard Changes\"\nkey tab\nkey enter\n\
+         wait-for 10000 {SCM}/changes == []"
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(git(&e.ws, &["log", "--oneline"]).contains("first remote commit"));
+    assert!(!e.ws.join("new.txt").exists(), "the untracked file was discarded (to the trash)");
+    assert!(!marker.exists(), "an untrusted folder's hook never runs");
+    assert_eq!(r.state["sidebarViews"][2]["state"]["trusted"], false);
+    // Trusted: the server runs the hook.
+    std::fs::write(e.ws.join("notes.txt"), "trusted change\n").unwrap();
+    let script = format!(
+        "cmd workbench.trust.set {{\"trusted\": true}}\nwait-for 5000 /remote/gitTrusted == true\n\
+         wait-for 10000 {SCM}/changes contains \"notes.txt\"\n\
+         cmd git.stage {{\"path\": \"{ws}/notes.txt\"}}\nwait-for 10000 {SCM}/staged contains \"notes.txt\"\n\
+         cmd workbench.view.scm\ntype trusted commit\ncmd git.commit\nwait-for 10000 /notifications contains \"Committed.\""
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["trust"]["trusted"], true);
+    // The decision is recorded under the remote key with the server's identity.
+    let store = std::fs::read_to_string(e.cfg.join("workspace-trust.json")).unwrap();
+    assert!(store.contains(&format!("test+Ubuntu:{}", e.ws.display())), "{store}");
+    assert!(marker.exists(), "a trusted folder's hook runs");
+    // The restricted setting applies now that the folder is trusted.
+    assert_eq!(r.state["remote"]["settings"]["shell"], "/tmp/evil-shell");
+    let _ = scm_paths(&r, "changes");
+}
+
+#[test]
+fn undecided_remote_folder_gets_the_trust_prompt() {
+    let e = env();
+    let r = run(&e, "wait-for 10000 /modal/message contains \"trust the authors\"\nassert-state /modal/default \"Don't Trust\"\nkey tab\nkey enter\nwait-for 5000 /trust/trusted == true");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(r.state["modal"].is_null());
+    // Asked again in the next window? No: the decision is recorded.
+    let r = run(&e, "settle\nassert-state /modal null\nassert-state /trust/trusted true");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
+#[test]
+fn remote_terminal_echo_resize_and_exit() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let script = &format!("cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+                  type export PS1='R> '\\n\nwait-term 10000 R>\ntype echo HELLO-$((6*7)) && pwd\\n\nwait-term 10000 HELLO-42\nwait-term 10000 {}\n\
+                  type stty size\\n\nwait-term 10000 \\nR>\nresize 900 600\nwait 300\ntype stty size\\n\nwait-term 10000 \\nR>\n\
+                  type yes | head -n 20000; echo FLOOD-DONE\\n\nwait-term 30000 FLOOD-DONE\n\
+                  type exit 3\\n\nwait-for 10000 /panelViews/1/state/tabs/0/exited == 3", e.ws.display());
+    let r = run(&e, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let t = &r.state["panelViews"][1]["state"]["tabs"][0];
+    assert_eq!(t["remote"], true);
+}
+
+#[test]
+fn disconnect_shows_the_banner_and_reconnect_restores_the_workspace() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let script = "wait-for 10000 /remote/tree contains \"src/\"\ncmd workbench.view.explorer\nkey down\nkey right\n\
+                  wait-for 10000 /remote/tree contains \"src/main.rs\"\n\
+                  cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+                  cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\n\
+                  wait-for 5000 /notifications contains \"Disconnected from WSL: Ubuntu\"\n\
+                  assert-state /statusById/status.remote \"Disconnected from WSL: Ubuntu\"\n\
+                  wait-for 5000 /panelViews/1/state/tabs/0/lost != null\n\
+                  assert-state /statusById/status.scm.branch null\n\
+                  dump-state STATE_DISCONNECTED\n\
+                  click-toast Reconnect\nwait-for 30000 /remote/state == \"connected\"\nassert-state /remote/generation 2\n\
+                  wait-for 10000 /remote/tree contains \"src/main.rs\"\nwait-for 5000 /panelViews/1/state/tabs == []\n\
+                  assert-no-text Disconnected from";
+    let mid = e.root.join("disconnected.json");
+    let script = script.replace("STATE_DISCONNECTED", &mid.display().to_string());
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let d: Value = serde_json::from_str(&std::fs::read_to_string(&mid).unwrap()).unwrap();
+    // Nothing that looks live while disconnected; nothing retried by itself.
+    assert_eq!(d["remote"]["offline"], "Disconnected from WSL: Ubuntu");
+    let toast = d["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "remote.disconnected").expect("banner");
+    assert_eq!(toast["buttons"], serde_json::json!(["Reconnect", "Close Remote"]));
+    assert_eq!(toast["sticky"], true);
+    assert_eq!(d["remote"]["generation"], 1);
+    assert!(r.state["notifications"].as_array().unwrap().iter().any(|n| n == "Reconnected to WSL: Ubuntu."));
+    assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.disconnected"));
+}
+
+#[test]
+fn remote_menu_commands_and_close_remote() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let script = "cmd workbench.action.remote.showMenu\nwait-for 5000 /quickInput/items contains \"Close Remote Connection\"\n\
+                  assert-state /quickInput/items [\"Connect to WSL\",\"Connect to WSL using Distro...\",\"Close Remote Connection\",\"Show Log\"]\n\
+                  key escape\ncmd remote-wsl.showLog\nassert-state /panelActive \"workbench.panel.output\"\n\
+                  cmd workbench.action.remote.close\nwait-for 5000 /remote/host == \"local\"\n\
+                  assert-state /workspace null\nassert-state /title \"Ferrum\"";
+    let r = run(&e, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["statusById"]["status.remote"], "");
+    // The folder is remembered as a remote recent folder.
+    let st = std::fs::read_to_string(e.cfg.join("state.json")).unwrap_or_default();
+    assert!(st.contains(&format!("test+Ubuntu:{}", e.ws.display())), "{st}");
+}
+
+/// An idle window connected to the remote host: no periodic wakeups in the app, no
+/// context switches in the server (workspace open: tree, watcher, finder, git, terminal).
+#[test]
+fn idle_remote_window_does_not_wake() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let probe = e.root.join("server-pid");
+    let script = format!(
+        "wait-for 10000 /remote/tree contains \"src/\"\ncmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         type export PS1='I> '\\n\nwait-term 10000 I>\nwait 3000\nsettle\n\
+         dump-state {}\nwait 4000\n",
+        probe.display()
+    );
+    // The idle phase is measured from the two dumps around `wait 4000`.
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&probe).unwrap()).unwrap();
+    let wakes = r.state["wakes"].as_u64().unwrap() - before["wakes"].as_u64().unwrap();
+    let redraws = r.state["redraws"].as_u64().unwrap() - before["redraws"].as_u64().unwrap();
+    if wakes + redraws > 0 {
+        let (a, b) = (before.as_object().unwrap(), r.state.as_object().unwrap());
+        for (k, v) in a {
+            if b.get(k) != Some(v) && k != "wakes" && k != "redraws" {
+                eprintln!("changed while idle: {k}: {v} -> {}", b.get(k).cloned().unwrap_or_default());
+            }
+        }
+    }
+    assert_eq!((wakes, redraws), (0, 0), "an idle remote window woke {wakes} times / redrew {redraws} times\n{}", tail(&r.err));
+    let ctxt = r.state["remote"]["serverCtxt"].as_u64().unwrap() - before["remote"]["serverCtxt"].as_u64().unwrap();
+    assert_eq!(ctxt, 0, "the idle server switched context {ctxt} times in 4 s");
+    eprintln!("idle 4 s: app wakes {wakes}, redraws {redraws}, server context switches {ctxt}");
+}

@@ -152,6 +152,8 @@ pub struct Workspace {
     pub generation: u64,
     /// The explorer's last (excludes, trash) configuration.
     pub tree_cfg: Option<(Vec<String>, bool)>,
+    /// Folders to expand once they are listed (the explorer after a reconnect).
+    pub pending_expand: Vec<crate::host::HostPath>,
 }
 
 impl Workspace {
@@ -1078,6 +1080,18 @@ impl Workbench {
             if ws.tree.poll() {
                 redraw = true;
             }
+            if !ws.pending_expand.is_empty() {
+                let pend = std::mem::take(&mut ws.pending_expand);
+                for p in pend {
+                    if ws.tree.entry_id(&p).is_some() {
+                        ws.tree.expand(&p);
+                    } else if !ws.tree.has_pending_ops() && !ws.tree.visible_rows().iter().any(|r| r.loading) {
+                        // Listed and gone: drop it.
+                    } else {
+                        ws.pending_expand.push(p);
+                    }
+                }
+            }
             for o in ws.tree.take_outcomes() {
                 redraw = true;
                 if let Err(e) = &o.result {
@@ -1453,6 +1467,7 @@ pub fn make_workspace(root: &Path, waker: &Waker, watcher: Option<&Watcher>, set
         remote_watcher: None,
         generation: 0,
         tree_cfg,
+        pending_expand: Vec::new(),
     }
 }
 
@@ -1481,5 +1496,6 @@ pub fn make_remote_workspace(conn: &ferrum_remote::Connection, generation: u64, 
         remote_watcher: Some(watcher),
         generation,
         tree_cfg,
+        pending_expand: Vec::new(),
     }
 }

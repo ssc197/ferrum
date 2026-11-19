@@ -399,6 +399,9 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
         conn.ready_after()
     );
     r.info = Some(info);
+    // Facts of the previous process are stale: the folder opens once both are new.
+    r.env = None;
+    r.facts = None;
     let id = conn.next_id();
     r.pending.insert(id, Pending::Env);
     conn.request(id, Msg::EnvQuery(msg::EnvQuery { id }));

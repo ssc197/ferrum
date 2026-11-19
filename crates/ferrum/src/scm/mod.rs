@@ -501,7 +501,10 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
         match r {
             HostGitResult::Op { op, result } => {
                 let kind = op_kind(op);
-                shared.borrow_mut().jobs.in_flight = shared.borrow().jobs.in_flight.saturating_sub(1);
+                {
+                    let mut sh = shared.borrow_mut();
+                    sh.jobs.in_flight = sh.jobs.in_flight.saturating_sub(1);
+                }
                 // "Stage N and Commit": the commit follows a successful staging.
                 if kind == OpKind::Stage {
                     let pending = shared.borrow_mut().remote_commit_after_stage.take();
@@ -524,7 +527,10 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 results.push(JobResult::Op { kind, result });
             }
             HostGitResult::Branches(b) => {
-                shared.borrow_mut().jobs.in_flight = shared.borrow().jobs.in_flight.saturating_sub(1);
+                {
+                    let mut sh = shared.borrow_mut();
+                    sh.jobs.in_flight = sh.jobs.in_flight.saturating_sub(1);
+                }
                 results.push(JobResult::Branches(Ok(b)));
             }
             HostGitResult::HeadContent { path, content } => {
