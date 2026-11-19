@@ -6,6 +6,8 @@
 //! mode driving a real bash on a real pty. Every wait has a deadline (`wait-term`,
 //! `wait-state`), nothing sleeps for a fixed time to "let things happen".
 
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,7 +75,7 @@ fn run_env(e: &Env, script: &str, extra: &[&str], envs: &[(&str, &str)]) -> Out 
     let state = e.root.join(format!("state-{n}.json"));
     let script_path = e.root.join(format!("script-{n}.txt"));
     std::fs::write(&script_path, format!("{script}\ndump-state {}\n", state.display())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--script")
         .arg(&script_path)
         .args(extra)
@@ -81,8 +83,7 @@ fn run_env(e: &Env, script: &str, extra: &[&str], envs: &[(&str, &str)]) -> Out 
         .env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_LOG", "warn")
         .envs(envs.iter().copied())
-        .output()
-        .expect("run ferrum");
+        );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let state = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     Out { code: out.status.code().unwrap_or(-1), stderr, state }

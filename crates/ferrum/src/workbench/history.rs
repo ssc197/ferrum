@@ -12,8 +12,7 @@ use crate::docs::DocId;
 use crate::docs::bus::EditOrigin;
 use crate::quick_input::{self, QuickItem};
 use ferrum_gfx::Cx;
-use ferrum_text::oplog::{AttrSource, Author, EditContext, GroupId, RevertError, ToolKind};
-use ferrum_text::{Buffer, UndoResult};
+use ferrum_text::oplog::{AttrSource, Author, EditContext, GroupId, RevertError, ToolKind};use ferrum_text::{Buffer, UndoResult};
 use serde_json::{Value, json};
 
 /// The author of edits with `origin` when the caller set no explicit context.
@@ -52,6 +51,7 @@ pub fn log_stats_json(b: &Buffer) -> Value {
     json!({
         "runs": st.runs, "units": st.units, "committed": st.committed, "pending": st.pending,
         "textBytes": st.text_bytes, "heapBytes": st.heap_bytes, "evictedRuns": st.evicted_runs,
+        "retainedRuns": st.retained_runs, "retainedBytes": st.retained_bytes,
         "authors": st.authors.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         "attributionRuns": segs, "attributionHeapBytes": attr_heap,
         "undoNodes": b.undo_nodes().len(), "historyBytes": b.history_bytes(),
@@ -62,6 +62,20 @@ pub fn log_stats_json(b: &Buffer) -> Value {
 /// Attribution runs of a whole buffer (dump-state `/active/attribution`), capped.
 pub fn attribution_json(b: &Buffer) -> Value {
     Value::Array(b.attribution_runs(0..b.len_bytes()).take(500).map(|(r, a)| source_json(b, r, &a)).collect())
+}
+
+/// Bytes of the buffer attributed to each author (dump-state `/active/authorBytes`).
+pub fn author_bytes_json(b: &Buffer) -> Value {
+    let mut m = serde_json::Map::new();
+    for (r, a) in b.attribution_runs(0..b.len_bytes()) {
+        let k = match a {
+            AttrSource::Base => "base".to_string(),
+            AttrSource::Op { author, .. } => author.to_string(),
+        };
+        let e = m.entry(k).or_insert(json!(0));
+        *e = json!(e.as_u64().unwrap_or(0) + r.len() as u64);
+    }
+    Value::Object(m)
 }
 
 /// A later edit that prevents reverting a group: (document title, byte range, author).
@@ -109,6 +123,19 @@ impl Workbench {
     /// Revert `group` in every open document that has edits of it, all or nothing:
     /// either every document is reverted or none is changed. Returns the documents
     /// reverted, or the conflicts (document title, byte range, author).
+    ///
+    /// 1. Every document is validated first (`Buffer::check_revert_group`, nothing
+    ///    changes); any conflict reports and changes nothing — no subscriber hears of it.
+    /// 2. Then all are reverted in one synchronous pass under ONE edit context (the
+    ///    user's, one fresh group), so the revert is itself one group across documents
+    ///    (revertable as one) and one undo step per document; nothing is published until
+    ///    every document succeeded.
+    /// 3. A document whose text ends up identical (the group only deleted and re-inserted
+    ///    the same text) still records its ops but tells observers only the new version
+    ///    (no delete + re-insert `didChange`).
+    /// 4. Should a revert fail after validation, the documents already reverted are
+    ///    restored; a restore that fails is reported (conflict entry "restore failed"),
+    ///    never ignored.
     pub fn revert_group_everywhere(&mut self, group: GroupId) -> Result<Vec<DocId>, Vec<GroupConflict>> {
         let docs: Vec<DocId> = self
             .docs
@@ -116,35 +143,69 @@ impl Workbench {
             .into_iter()
             .filter(|&id| self.docs.get(id).is_some_and(|d| d.is_ready() && d.read_only.is_none() && d.buffer.has_group(group)))
             .collect();
-        let snaps: Vec<_> = docs.iter().filter_map(|&d| self.snapshot_doc(d)).collect();
-        let mut done = Vec::new();
         let mut conflicts = Vec::new();
         for &id in &docs {
             let Some(d) = self.docs.get_mut(id) else { continue };
             let title = d.title();
-            match d.buffer.revert_group(group) {
-                Ok(edits) => {
-                    if !edits.is_empty() {
-                        self.notify_edit(id, None, &edits, EditOrigin::Command);
-                    }
-                    done.push(id);
-                }
-                Err(RevertError::Conflicts(c)) => {
-                    conflicts.extend(c.into_iter().map(|c| (title.clone(), c.range, c.author.to_string())));
-                }
+            match d.buffer.check_revert_group(group) {
+                Ok(()) => {}
+                Err(RevertError::Conflicts(c)) => conflicts.extend(c.into_iter().map(|c| (title.clone(), c.range, c.author.to_string()))),
                 Err(e) => conflicts.push((title, 0..0, e.to_string())),
             }
         }
-        if conflicts.is_empty() {
-            for s in &snaps {
-                self.commit_doc(s);
+        if !conflicts.is_empty() {
+            return Err(conflicts);
+        }
+        let ctx = EditContext::new(Author::Human, GroupId::fresh());
+        let mut applied: Vec<(DocId, super::edit::DocSnapshot, ferrum_text::Rope, Vec<ferrum_text::TextEdit>)> = Vec::new();
+        for &id in &docs {
+            let Some(snap) = self.snapshot_doc(id) else { continue };
+            let Some(d) = self.docs.get_mut(id) else { continue };
+            let title = d.title();
+            let before = d.buffer.rope().clone();
+            d.buffer.break_undo_group();
+            let res = d.buffer.with_context(ctx, |b| b.revert_group(group));
+            d.buffer.break_undo_group();
+            match res {
+                Ok(edits) => applied.push((id, snap, before, edits)),
+                Err(e) => {
+                    conflicts.push((title, 0..0, e.to_string()));
+                    self.commit_doc(&snap); // nothing was recorded since
+                    break;
+                }
             }
-            return Ok(done);
         }
-        for s in snaps.iter().rev() {
-            let _ = self.restore_doc(s, EditOrigin::Command);
+        if !conflicts.is_empty() {
+            // Nothing was published yet: restore silently, then tell observers only of
+            // the version (the text is what they have).
+            for (id, snap, _, edits) in applied.into_iter().rev() {
+                let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
+                match self.restore_doc_quietly(&snap) {
+                    Ok(()) => self.notify_version(id, EditOrigin::Command),
+                    Err(e) => {
+                        // The revert stays applied here: say so, and tell observers.
+                        self.commit_doc(&snap);
+                        self.notify_edit(id, None, &edits, EditOrigin::Command);
+                        let msg = format!("Revert: {title} could not be restored ({e:?}); the revert stays applied there.");
+                        self.notify(crate::notify::Level::Error, &msg);
+                        conflicts.push((title, 0..0, format!("restore failed ({e:?})")));
+                    }
+                }
+            }
+            return Err(conflicts);
         }
-        Err(conflicts)
+        let mut done = Vec::new();
+        for (id, snap, before, edits) in applied {
+            self.commit_doc(&snap);
+            let unchanged = self.docs.get(id).is_some_and(|d| crate::docs::diff::diff_ropes(&before, d.buffer.rope()).is_empty());
+            if unchanged {
+                self.notify_version(id, EditOrigin::Command);
+            } else {
+                self.notify_edit(id, None, &edits, EditOrigin::Command);
+            }
+            done.push(id);
+        }
+        Ok(done)
     }
 }
 
@@ -215,6 +276,18 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(
         Command::new("editor.action.inspectEditAttribution", "Inspect Edit Attribution", |wb, _cx, _a| inspect_attribution(wb))
             .category("Developer"),
+    );
+    // `{"bytes": N}`: the undo budget of every open document (eviction tests).
+    wb.commands.register(
+        Command::new("workbench.test.setUndoBudget", "Set Undo Budget (test)", |wb: &mut Workbench, _cx: &mut Cx, a: &Value| {
+            let bytes = a.get("bytes").and_then(Value::as_u64).unwrap_or(64 << 20) as usize;
+            for id in wb.docs.ids() {
+                if let Some(d) = wb.docs.get_mut(id) {
+                    d.buffer.set_undo_budget(bytes);
+                }
+            }
+        })
+        .test_only(),
     );
     // `{"author": "tool:lsp.rename"}`: revert the most recent group of that author (or
     // `{"group": "<replica hex>:<counter>"}`) in every open document; the outcome is dumped

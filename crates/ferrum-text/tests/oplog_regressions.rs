@@ -599,3 +599,47 @@ fn multi_cursor_typing_keeps_one_run_per_cursor() {
     assert_eq!(b.text(), expect);
     b.debug_check().unwrap();
 }
+
+/// Releasing one atomic hold released every hold opened after it, so one
+/// edit job's commit silently committed a concurrent job's held ops. Holds are released
+/// individually now: ops stay pending until EVERY open hold is committed or restored, and
+/// restoring the later hold after the earlier one committed drops only its own ops.
+#[test]
+fn holds_are_released_individually() {
+    let mut b = Buffer::from_str("abc");
+    let first = b.begin_atomic();
+    b.edit(&[(0..0, "1")]);
+    let one = b.frontier().as_slice()[0];
+    let second = b.begin_atomic();
+    b.edit(&[(4..4, "2")]);
+    let two = b.frontier().as_slice()[0];
+    b.commit(&first);
+    b.flush_ops();
+    // The second job's hold is still open: nothing is committed behind its back.
+    assert_eq!(b.op_status(one), OpStatus::Pending);
+    assert_eq!(b.op_status(two), OpStatus::Pending);
+    assert_eq!(b.committed_ops(), 0);
+    b.restore(&second).unwrap();
+    assert_eq!(b.text(), "1abc");
+    assert_eq!(b.op_status(two), OpStatus::Discarded);
+    assert_eq!(b.op_status(one), OpStatus::Committed, "the first job's op commits once no hold is open");
+    b.debug_check().unwrap();
+
+    // Committed in the other order: the later commit alone keeps everything pending.
+    let mut b = Buffer::from_str("abc");
+    let first = b.begin_atomic();
+    b.edit(&[(0..0, "1")]);
+    let second = b.begin_atomic();
+    b.edit(&[(4..4, "2")]);
+    let two = b.frontier().as_slice()[0];
+    b.commit(&second);
+    b.flush_ops();
+    assert_eq!(b.op_status(two), OpStatus::Pending, "the first hold is still open");
+    b.commit(&first);
+    b.flush_ops(); // seal the still-open run
+    assert_eq!(b.op_status(two), OpStatus::Committed);
+    assert_eq!(b.text(), "1abc2");
+    // No consumer attached: nothing is retained for one.
+    assert_eq!(b.op_log_stats().retained_bytes, 0);
+    b.debug_check().unwrap();
+}

@@ -2,6 +2,8 @@
 //! the windowed app would paint (`/redraws`) and background wakes (`/wakes`).
 //! A scripted `wait` is an observation window, not a synchronisation sleep.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,7 +55,7 @@ fn run_with(e: &Env, script: &str, args: &[&str], envs: &[(&str, &str)]) -> (i32
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("run ferrum");
+    let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 

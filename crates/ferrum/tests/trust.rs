@@ -3,6 +3,8 @@
 //! workspace or flip trust. Scripted headless mode; marker files prove what ran. Every
 //! wait has a deadline.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,7 +79,7 @@ fn run_raw(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
     let state = e.root.join(format!("state-{n}.json"));
     let script_path = e.root.join(format!("script-{n}.txt"));
     std::fs::write(&script_path, format!("{script}\ndump-state {}\n", state.display())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--no-render")
         .arg("--script")
         .arg(&script_path)
@@ -86,8 +88,7 @@ fn run_raw(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .env("XDG_DATA_HOME", &e.xdg)
         .env("FERRUM_FAKE_LSP", &e.fake_cfg)
         .env("FERRUM_LOG", "warn")
-        .output()
-        .expect("run ferrum");
+        );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     (out.status.code().unwrap_or(-1), stderr, v)
@@ -836,20 +837,20 @@ fn trusting_home_or_the_root_is_refused() {
     let notes = home.join("notes.rs");
     std::fs::write(&notes, "fn n() {}\n").unwrap();
     let script = "settle\ncmd workbench.trust.trustFileFolder\nassert-state /modal null\nwait-for 3000 /notifications contains \"Cannot trust this file's folder\"";
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
-        .args(["--no-render", "--script"])
-        .arg({
-            let sp = e.root.join("home-script.txt");
-            std::fs::write(&sp, deliberate(script)).unwrap();
-            sp
-        })
-        .arg(&notes)
-        .env("HOME", &home)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
-        .env("XDG_DATA_HOME", &e.xdg)
-        .env("FERRUM_LOG", "warn")
-        .output()
-        .unwrap();
+    let out = common::output(
+        Command::new(env!("CARGO_BIN_EXE_ferrum"))
+            .args(["--no-render", "--script"])
+            .arg({
+                let sp = e.root.join("home-script.txt");
+                std::fs::write(&sp, deliberate(script)).unwrap();
+                sp
+            })
+            .arg(&notes)
+            .env("HOME", &home)
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("XDG_DATA_HOME", &e.xdg)
+            .env("FERRUM_LOG", "warn"),
+    );
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let t = std::fs::read_to_string(e.cfg.join("workspace-trust.json")).unwrap_or_default();
     assert!(!t.contains(&js(&home)), "home was recorded: {t}");

@@ -13,7 +13,9 @@
 //! In `send` messages and results, `$URI` becomes the triggering message's
 //! `textDocument.uri`, `$ROOT` the workspace root URI and `"$VERSION"` (a JSON string)
 //! the version the server has for that document (a number). Requests without a
-//! configured response get `null`. Documents are rebuilt by applying every `didChange`
+//! configured response get `null`; a response `{"whole_document": {"trim": true} |
+//! {"reindent": "  "} | {"replace": [[a, b]]}}` answers (formatting) with one edit replacing
+//! the server's whole copy of the document by its transformed text. Documents are rebuilt by applying every `didChange`
 //! exactly as the protocol says (UTF-16 ranges, sequential), so tests can compare them
 //! with the editor buffer; protocol violations (non-increasing version, didOpen of an
 //! open document, didChange / didClose of a document that is not open) are logged as
@@ -257,6 +259,8 @@ fn main() {
             let mut reply = json!({"jsonrpc":"2.0","id":id});
             if let Some(e) = resp.get("error") {
                 reply["error"] = e.clone();
+            } else if let Some(mode) = resp.get("whole_document") {
+                reply["result"] = whole_document(docs.get(&uri).map_or("", |d| d.text.as_str()), mode);
             } else {
                 reply["result"] = subst(&resp["result"], &uri, &root, version);
             }
@@ -320,6 +324,33 @@ fn resource_action(a: &Value) {
             std::mem::forget(child); // never waited: the tree owner kills it
         }
     }
+}
+
+/// A formatter that answers with ONE edit replacing the whole document (as many real
+/// formatters do) with `text` transformed by `mode`: `{"trim": true}` strips trailing
+/// spaces / tabs of every line, `{"reindent": "  "}` prefixes every non-empty line,
+/// `{"replace": [[from, to], ...]}` replaces substrings (applied in order, after the rest).
+fn whole_document(text: &str, mode: &Value) -> Value {
+    let mut out: String = text
+        .split_inclusive('\n')
+        .map(|l| {
+            let (body, nl) = l.strip_suffix('\n').map_or((l, ""), |b| (b, "\n"));
+            let body = if mode["trim"].as_bool() == Some(true) { body.trim_end_matches([' ', '\t']) } else { body };
+            match mode["reindent"].as_str() {
+                Some(ind) if !body.is_empty() => format!("{ind}{body}{nl}"),
+                _ => format!("{body}{nl}"),
+            }
+        })
+        .collect();
+    for pair in mode["replace"].as_array().into_iter().flatten() {
+        if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) {
+            out = out.replace(a, b);
+        }
+    }
+    let line = text.matches('\n').count();
+    let last = text.rsplit('\n').next().unwrap_or("");
+    let character: usize = last.chars().map(char::len_utf16).sum();
+    json!([{ "range": {"start": {"line": 0, "character": 0}, "end": {"line": line, "character": character}}, "newText": out }])
 }
 
 fn write_doc(dir: &str, uri: &str, text: &str) {

@@ -2,6 +2,8 @@
 //! mode driving a real shell on a ConPTY (the Unix equivalents with bash are `terminal.rs`).
 #![cfg(windows)]
 
+mod common;
+
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,15 +30,14 @@ fn run(e: &Env, script: &str) -> (i32, String, Value) {
     let state = e.root.join("state.json");
     let sp = e.root.join("script.txt");
     std::fs::write(&sp, format!("{script}\ndump-state {}\n", state.display())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--script")
         .arg(&sp)
         .arg("--no-render")
         .arg(&e.ws)
         .env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_LOG", "warn")
-        .output()
-        .expect("run ferrum");
+        );
     let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned(), st)
 }

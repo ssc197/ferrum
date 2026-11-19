@@ -6,8 +6,9 @@
 //! once) as soon as it is sealed — it can no longer grow, because a later op did not
 //! coalesce into it, or [`OpLog::seal`] ran (undo / redo, a checkpoint, `flush_ops`) — and
 //! no atomic hold ([`Buffer::begin_atomic`](crate::Buffer::begin_atomic)) is open. Runs
-//! created while a hold is open stay pending until its `commit`, and a `restore` drops
-//! them from the log as if they never happened. Committed runs are never removed.
+//! created while a hold is open stay pending until every open hold is released (each
+//! `commit` / `restore` releases its own hold only), and a `restore` drops the runs since
+//! its checkpoint from the log as if they never happened. Committed runs are never removed.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -136,6 +137,10 @@ pub struct OpLogStats {
     pub authors: Vec<Author>,
     /// Runs whose text was evicted by the undo budget.
     pub evicted_runs: usize,
+    /// Runs (and their text bytes) the undo budget evicted but whose text is retained
+    /// until a consumer (sink / `take_committed`) has received them. Zero without one.
+    pub retained_runs: usize,
+    pub retained_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -1040,9 +1045,10 @@ impl OpLog {
         t
     }
 
-    /// Release hold `token` and every hold opened after it.
+    /// Release hold `token` only: another (later or concurrent) hold keeps its ops pending
+    /// until it is committed or restored itself.
     pub fn release_hold(&mut self, token: u64) {
-        self.holds.retain(|&t| t < token);
+        self.holds.retain(|&t| t != token);
     }
 
     /// Commit (and deliver) every sealed run when no hold is open.
@@ -1221,6 +1227,8 @@ impl OpLog {
                 + self.multi.iter().map(|m| m.text.capacity()).sum::<usize>(),
             authors: self.authors_seen(),
             evicted_runs: evicted,
+            retained_runs: self.deferred_evict.len(),
+            retained_bytes: self.deferred_evict.iter().map(|&i| self.text(i).map_or(0, |t| t.len())).sum(),
         }
     }
 
