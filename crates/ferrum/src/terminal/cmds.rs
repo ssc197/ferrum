@@ -50,6 +50,12 @@ pub fn register_commands(r: &mut CommandRegistry) {
         show(wb, cx);
         with_view(wb, |v, _| v.request_new());
     }));
+    // VS Code's "Create New Integrated Terminal (Local)": a shell on this machine in a
+    // remote window (the same as Create New Terminal in a local one).
+    r.register(cmd("workbench.action.terminal.newLocal", "Create New Integrated Terminal (Local)", |wb, cx, _| {
+        show(wb, cx);
+        with_view(wb, |v, _| v.request_new_local());
+    }));
     r.register(cmd("workbench.action.terminal.focus", "Focus Terminal", |wb, cx, _| {
         show(wb, cx);
     }));

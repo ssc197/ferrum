@@ -21,6 +21,8 @@ pub const TOAST_MNT: &str = "remote.mntWarning";
 pub const TOAST_UNC: &str = "remote.uncReopen";
 /// `state.json` "don't show again" key of the `/mnt/<drive>` warning.
 pub const DONT_SHOW_MNT: &str = "remote.mntWarning";
+pub const TOAST_LAUNCHER: &str = "remote.launcherHint";
+pub const DONT_SHOW_LAUNCHER: &str = "remote.launcherHint";
 
 /// UI-thread state of the remote commands (the distro list is read off the UI thread).
 #[derive(Default)]
@@ -303,6 +305,15 @@ pub fn register(wb: &mut Workbench) {
         Command::new("ferrum.remote.dontShowMntWarning", "Don't Show the Windows Drive Warning Again", |wb, _cx, _| {
             if !wb.store.state.dont_show.iter().any(|k| k == DONT_SHOW_MNT) {
                 wb.store.state.dont_show.push(DONT_SHOW_MNT.into());
+                wb.store.save_in_background();
+            }
+        })
+        .hidden(),
+    );
+    r.register(
+        Command::new("ferrum.remote.dontShowLauncherHint", "Don't Show the Launcher Hint Again", |wb, _cx, _| {
+            if !wb.store.state.dont_show.iter().any(|k| k == DONT_SHOW_LAUNCHER) {
+                wb.store.state.dont_show.push(DONT_SHOW_LAUNCHER.into());
                 wb.store.save_in_background();
             }
         })

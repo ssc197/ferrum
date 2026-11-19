@@ -13,6 +13,9 @@
 //!   the selection onto a listed file);
 //! * Windows: drive letters (`C:` completes to `C:\`), an empty text lists the drives,
 //!   UNC roots `\\server\share\` (all path rules are `ferrum_platform::dialog::simple`).
+//! * On a remote (WSL) host Open Folder / Open File list the distro's folders through the
+//!   server ([`RemoteLister`]: one `ListDir` per typed folder) with Linux path rules; the
+//!   answer opens the folder / file on that host. Nothing local is listed or stat'ed.
 
 use super::Purpose;
 use crate::icons::Icon;
@@ -65,6 +68,47 @@ impl Lister {
     }
 }
 
+/// Listing source of a dialog on a remote host: the typed folder through the server.
+struct RemoteLister {
+    conn: ferrum_remote::Connection,
+    waker: Waker,
+    /// The folder being listed and its (one-level) tree.
+    tree: Option<(String, ferrum_remote::RemoteFileTree)>,
+}
+
+impl RemoteLister {
+    fn want(&mut self, dir: &str) {
+        let t = dir.trim_end_matches('/');
+        let Ok(rp) = ferrum_remote::RemotePath::parse(if t.is_empty() { "/" } else { t }) else { return };
+        let cfg = ferrum_workspace::tree::FileTreeConfig { exclude_globs: Vec::new(), use_trash: true };
+        self.tree = Some((dir.to_string(), ferrum_remote::RemoteFileTree::new(&self.conn, rp, cfg, self.waker.clone())));
+    }
+
+    /// The finished listing, once.
+    fn poll(&mut self) -> Option<(String, Listing)> {
+        let (dir, t) = self.tree.as_mut()?;
+        t.poll();
+        if t.is_loading() {
+            return None;
+        }
+        let mut entries: Vec<sp::Entry> = t
+            .visible_rows()
+            .iter()
+            .filter(|r| r.depth == 0 && r.more == 0)
+            .map(|r| {
+                let e = t.entry(r.entry_id);
+                sp::Entry { name: e.name.clone(), is_dir: e.is_dir, hidden: e.hidden }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let truncated = t.visible_rows().iter().any(|r| r.more > 0);
+        let error = t.dead();
+        let out = (dir.clone(), Listing { entries, truncated, error, ..Default::default() });
+        self.tree = None;
+        Some(out)
+    }
+}
+
 /// State of an open simple dialog (lives in `QuickMode::Path`).
 pub struct PathDialog {
     pub purpose: Purpose,
@@ -76,14 +120,25 @@ pub struct PathDialog {
     /// The user moved the selection since the text last changed.
     pub moved: bool,
     home: Option<String>,
+    /// Set on a remote host: listings come from the server.
+    remote: Option<RemoteLister>,
 }
 
 impl PathDialog {
     fn want(&mut self, dir: &str) {
         if self.requested.as_deref() != Some(dir) {
             self.requested = Some(dir.to_string());
-            let _ = self.lister.tx.send(dir.to_string());
+            match self.remote.as_mut() {
+                Some(r) => r.want(dir),
+                None => {
+                    let _ = self.lister.tx.send(dir.to_string());
+                }
+            }
         }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
     }
 
     /// (typed folder part, segment, normalised folder) of `text`.
@@ -105,6 +160,11 @@ impl PathDialog {
 
 /// Open the simple dialog for `purpose`, starting in `start`.
 pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Path>) {
+    // A remote host: Linux rules, the distro user's home, listings through the server.
+    if wb.host.is_remote() && !matches!(purpose, Purpose::SaveAs(_)) {
+        open_remote(wb, cx, purpose);
+        return;
+    }
     let style = PathStyle::native();
     let sep = style.sep();
     let mut initial = start.map(|p| {
@@ -120,7 +180,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
         initial = Some(format!("{base}{name}"));
     }
     let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
-    let dialog = PathDialog { purpose, style, lister: Lister::new(wb.waker.clone(), style), listing: None, requested: None, moved: false, home };
+    let dialog = PathDialog { purpose, style, lister: Lister::new(wb.waker.clone(), style), listing: None, requested: None, moved: false, home, remote: None };
     let mut q = QuickInput::new(QuickMode::Path(Box::new(dialog)), "", initial.as_deref().unwrap_or(""));
     q.title = match purpose {
         Purpose::OpenFolder => "Open Folder".into(),
@@ -133,6 +193,33 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
     if let Purpose::SaveAs(doc) = purpose {
         q.hooks.on_cancel = Some(std::rc::Rc::new(move |wb: &mut Workbench| wb.save_cancelled(doc)));
     }
+    wb.quick = Some(q);
+    crate::quick_input::refresh(wb);
+    cx.request_redraw();
+}
+
+fn open_remote(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
+    let Some(conn) = wb.host.conn().cloned() else {
+        let why = wb.host.offline().unwrap_or_default();
+        wb.notify(crate::notify::Level::Warning, &format!("Cannot browse the distribution: {why}"));
+        return;
+    };
+    let home = wb.host.remote().and_then(|r| r.env.as_ref()).map(|e| e.home.display().into_owned());
+    let start = wb
+        .workspace
+        .as_ref()
+        .and_then(|w| w.root.as_remote().map(|p| p.display().into_owned()))
+        .or_else(|| home.clone())
+        .unwrap_or_else(|| "/".into());
+    let initial = if start.ends_with('/') { start } else { format!("{start}/") };
+    let style = PathStyle::Unix;
+    let remote = Some(RemoteLister { conn, waker: wb.waker.clone(), tree: None });
+    let dialog = PathDialog { purpose, style, lister: Lister::new(wb.waker.clone(), style), listing: None, requested: None, moved: false, home, remote };
+    let mut q = QuickInput::new(QuickMode::Path(Box::new(dialog)), "", &initial);
+    q.title = match purpose {
+        Purpose::OpenFolder => format!("Open Folder ({})", wb.host.label()),
+        _ => format!("Open File ({})", wb.host.label()),
+    };
     wb.quick = Some(q);
     crate::quick_input::refresh(wb);
     cx.request_redraw();
@@ -202,6 +289,13 @@ pub fn poll(wb: &mut Workbench) -> bool {
     let Some(q) = wb.quick.as_mut() else { return false };
     let QuickMode::Path(d) = &mut q.mode else { return false };
     let mut got = false;
+    if let Some(r) = d.remote.as_mut()
+        && let Some((dir, l)) = r.poll()
+        && d.requested.as_deref() == Some(dir.as_str())
+    {
+        d.listing = Some((dir, l));
+        got = true;
+    }
     while let Ok((dir, l)) = d.lister.rx.try_recv() {
         if d.requested.as_deref() == Some(dir.as_str()) {
             d.listing = Some((dir, l));
@@ -273,6 +367,10 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
     let (_, seg, _) = d.parts(&text);
     let moved = d.moved;
     let up = up_text(d, &text);
+    if d.is_remote() {
+        accept_remote(wb, cx, q, item, typed, up);
+        return;
+    }
     // What to do: Some(path) = pick it; None + new text = stay open there.
     enum Next {
         Pick(PathBuf),
@@ -335,13 +433,57 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
     cx.request_redraw();
 }
 
+/// Enter in a dialog on a remote host: whether a path is a folder comes from the listing
+/// (the server checks again when the folder / file is opened); nothing local is touched.
+fn accept_remote(wb: &mut Workbench, cx: &mut Cx, q: QuickInput, item: Option<QuickItem>, typed: Option<PathBuf>, up: Option<String>) {
+    let QuickMode::Path(d) = &q.mode else { return };
+    let purpose = d.purpose;
+    let as_remote = |s: &str| {
+        let t = s.trim_end_matches('/');
+        ferrum_remote::RemotePath::parse(if t.is_empty() { "/" } else { t }).ok().filter(|p| p.is_absolute())
+    };
+    let pick: Option<ferrum_remote::RemotePath> = match &item {
+        Some(it) if it.id == UP_ID => {
+            wb.quick = Some(q);
+            if let Some(t) = up {
+                set_text(wb, &t);
+            }
+            return;
+        }
+        Some(it) if it.id == SELECT_ID => typed.as_ref().and_then(|p| as_remote(&p.to_string_lossy())),
+        Some(it) if it.id.starts_with('d') && purpose == Purpose::OpenFile => {
+            let t = it.id[1..].to_string();
+            wb.quick = Some(q);
+            set_text(wb, &t);
+            return;
+        }
+        Some(it) if it.id.starts_with('d') || it.id.starts_with('f') => d.typed_path(&it.id[1..]).and_then(|p| as_remote(&p.to_string_lossy())),
+        _ => typed.as_ref().and_then(|p| as_remote(&p.to_string_lossy())),
+    };
+    let Some(p) = pick else {
+        wb.quick = Some(q);
+        set_message(wb, "Type an absolute Linux path.");
+        return;
+    };
+    drop(q);
+    match purpose {
+        Purpose::OpenFolder => {
+            if let Some(a) = wb.host.remote().and_then(|r| crate::host::Authority::parse(&r.key_prefix())) {
+                wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
+            }
+        }
+        _ => wb.open_host_file(cx, &crate::host::HostPath::Remote(p), crate::workbench::OpenOptions::default()),
+    }
+    cx.request_redraw();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn dialog(style: PathStyle, purpose: Purpose) -> PathDialog {
         let w: Waker = std::sync::Arc::new(|| {});
-        PathDialog { purpose, style, lister: Lister::new(w, style), listing: None, requested: None, moved: false, home: Some("/home/me".into()) }
+        PathDialog { purpose, style, lister: Lister::new(w, style), listing: None, requested: None, moved: false, home: Some("/home/me".into()), remote: None }
     }
 
     #[test]

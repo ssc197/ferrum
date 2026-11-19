@@ -277,7 +277,10 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         }
         return;
     }
-    if wb.settings.get_bool("files.simpleDialog.enable") {
+    // A remote (WSL) host: the system dialog cannot browse the distro's Linux paths
+    // reliably; the built-in dialog lists them through the server (Save As stays local).
+    let remote = wb.host.is_remote() && !matches!(purpose, Purpose::SaveAs(_));
+    if remote || wb.settings.get_bool("files.simpleDialog.enable") {
         simple::open(wb, cx, purpose, start.as_deref());
         return;
     }

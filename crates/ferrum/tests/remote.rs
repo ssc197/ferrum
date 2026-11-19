@@ -389,3 +389,30 @@ fn idle_remote_window_does_not_wake() {
     assert_eq!(ctxt, 0, "the idle server switched context {ctxt} times in 4 s");
     eprintln!("idle 4 s: app wakes {wakes}, redraws {redraws}, server context switches {ctxt}");
 }
+
+#[test]
+fn open_folder_lists_the_remote_file_system() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let work = e.ws.parent().unwrap().display().to_string();
+    let script = format!(
+        "cmd workbench.action.files.openFolder\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {work}/\n\
+         wait-for 10000 /quickInput/items contains \"proj/\"\nassert-state /quickInput/items/0 \"Select Folder\"\nkey enter\n\
+         wait-for 20000 /workspace == \"{work}\"\nwait-for 10000 /remote/tree contains \"proj/\""
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected");
+    assert_eq!(r.state["title"], "work [WSL: Ubuntu] - Ferrum");
+    // A folder without a decision: the trust prompt.
+    assert!(r.state["modal"]["message"].as_str().unwrap_or("").contains("trust the authors"), "{}", r.state["modal"]);
+}
+
+#[test]
+fn local_terminal_beside_the_remote_one() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let r = run(&e, "cmd workbench.action.terminal.newLocal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\nassert-state /panelViews/1/state/tabs/0/remote false");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(r.state["panelViews"][1]["state"]["tabs"][0]["title"].as_str().unwrap().ends_with("(local)"));
+}

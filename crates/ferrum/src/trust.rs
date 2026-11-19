@@ -1471,4 +1471,45 @@ mod tests {
             assert!(!is_restricted_key(k), "{k}");
         }
     }
+
+    #[test]
+    fn remote_folders_follow_the_linux_rules() {
+        let refused = |p: &str| remote_refusal(p, Some("/home/me"), false, false).is_some();
+        for p in ["/", "/home", "/home/me", "/home/other", "/mnt", "/mnt/c", "/mnt/c/Users", "/mnt/c/Users/me", "/media/usb", "/run/media/me/x", "/etc/x", "/usr/local/src", "/root/x", "/tmp", "/srv/x", "/home/me/.config", "/home/me/.local", "/home/me/.ferrum-server"] {
+            assert!(refused(p), "{p} must never be trusted");
+        }
+        for p in ["/home/me/proj", "/home/me/src/app", "/mnt/c/Users/me/proj", "/mnt/d/work/repo", "/var/tmp/x/y", "/tmp/x/y"] {
+            assert!(!refused(p), "{p} can be trusted");
+        }
+        assert!(remote_refusal("/data/proj", None, true, false).unwrap().contains("mount point"));
+        assert!(remote_refusal("/data/proj", None, false, true).unwrap().contains("contains a mount point"));
+        assert_eq!(split_remote_key("wsl+Ubuntu-24.04:/home/me/p"), Some(("wsl+Ubuntu-24.04", "/home/me/p")));
+        assert_eq!(split_remote_key("test+x:/a/b"), Some(("test+x", "/a/b")));
+        assert_eq!(split_remote_key("/home/me/p"), None);
+        assert_eq!(split_remote_key("C:\\x"), None);
+        assert_eq!(split_remote_key("wsl+bad name:/x"), None);
+    }
+
+    #[test]
+    fn remote_decisions_are_keyed_with_the_server_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("trust.json");
+        let key = "wsl+Ubuntu:/home/me/proj";
+        let id = Identity { dev: 7, ino: 42, btime: Some(123) };
+        assert_eq!(decide_key_in(&store, key, Some(id)), Decision::Undecided);
+        record_key_to(&store, key, Some(id), true, None).unwrap();
+        assert_eq!(decide_key_in(&store, key, Some(id)), Decision::Trusted);
+        // Replaced folder (same inode, new birth time) or another distro: undecided.
+        assert_eq!(decide_key_in(&store, key, Some(Identity { btime: Some(124), ..id })), Decision::Undecided);
+        assert_eq!(decide_key_in(&store, "wsl+Debian:/home/me/proj", Some(id)), Decision::Undecided);
+        // A refused root is never recorded trusted, and a hand-written record is ignored.
+        assert!(record_key_to(&store, "wsl+Ubuntu:/home/me", Some(id), true, remote_refusal("/home/me", Some("/home/me"), false, false)).is_err());
+        let t = std::fs::read_to_string(&store).unwrap().replace("/home/me/proj", "/home");
+        std::fs::write(&store, t).unwrap();
+        assert_eq!(decide_key_in(&store, "wsl+Ubuntu:/home", Some(id)), Decision::Undecided);
+        // A local path never reads a remote record and vice versa.
+        record_key_to(&store, key, Some(id), false, None).unwrap();
+        assert_eq!(decide_key_in(&store, key, Some(id)), Decision::Untrusted);
+        assert_eq!(decide_in(&store, Path::new("/home/me/proj")), Decision::Undecided);
+    }
 }

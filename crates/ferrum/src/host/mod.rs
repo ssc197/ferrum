@@ -82,6 +82,8 @@ pub enum Phase {
 enum Boot {
     Distro(String),
     Installing,
+    /// The `ferrum .` launcher was installed: the PATH hint to show (once).
+    Launcher(String),
     Spawned(Connection),
     Failed(String),
 }
@@ -333,6 +335,15 @@ fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker)
             Err(e) => return send(Boot::Failed(e.to_string())),
         }
     };
+    // `ferrum .` from a WSL shell: `~/.ferrum-server/bin/ferrum` runs this executable through
+    // interop. Best effort (a failure only means no launcher); never touches rc files.
+    if let Some(exe) = std::env::current_exe().ok().and_then(|e| ferrum_remote::path::windows_to_wsl(&e.to_string_lossy(), &distro, "/mnt/")) {
+        match installer.install_launcher(&exe.display()) {
+            // The default install root: `$HOME/.ferrum-server/bin`.
+            Ok(_) => send(Boot::Launcher(ferrum_remote::bootstrap::launcher_path_hint(""))),
+            Err(e) => log::warn!("remote: launcher not installed: {e}"),
+        }
+    }
     log::info!("remote: server for {distro} at {path} ({} ms)", t0.elapsed().as_millis());
     match Connection::spawn(SpawnSpec::wsl(&distro, &path), conn_waker) {
         Ok(c) => send(Boot::Spawned(c)),
@@ -355,6 +366,18 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         match b {
             Boot::Distro(d) => r.distro = d,
             Boot::Installing => r.phase = Phase::Installing,
+            Boot::Launcher(hint) => {
+                log::info!("remote: {hint}");
+                if !wb.store.state.dont_show.iter().any(|k| k == ui::DONT_SHOW_LAUNCHER) {
+                    wb.toasts.push_keyed(
+                        ui::TOAST_LAUNCHER,
+                        Level::Info,
+                        &hint,
+                        vec![crate::notify::ToastAction::new("Don't Show Again", "ferrum.remote.dontShowLauncherHint", serde_json::Value::Null)],
+                        false,
+                    );
+                }
+            }
             Boot::Spawned(c) => {
                 r.phase = Phase::Connecting;
                 r.conn = Some(c);
