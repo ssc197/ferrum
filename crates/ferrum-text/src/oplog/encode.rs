@@ -317,8 +317,8 @@ static CRC: [[u32; 256]; 8] = crc_tables();
 /// Feed `data` into a running (not yet inverted) CRC-32 register. The checksum of `data`
 /// alone is `!crc_update(0xFFFF_FFFF, data)`.
 pub(crate) fn crc_update(mut c: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(8);
-    for b in &mut chunks {
+    let (blocks, rest) = data.as_chunks::<8>();
+    for b in blocks {
         let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
         c = CRC[7][(lo & 0xff) as usize]
@@ -330,7 +330,7 @@ pub(crate) fn crc_update(mut c: u32, data: &[u8]) -> u32 {
             ^ CRC[1][((hi >> 16) & 0xff) as usize]
             ^ CRC[0][(hi >> 24) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         c = CRC[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     c

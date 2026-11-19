@@ -471,19 +471,22 @@ fn reload_after_an_external_change_keeps_attribution() {
     assert_eq!(st["active"]["dirty"], false);
 }
 
-/// Contract change: committed text is retained for a journal consumer while one is
-/// attached; the app attaches none, so over a long session with evictions (a tiny undo
-/// budget) nothing is retained.
+/// Committed text is retained for the journal (the app's consumer) only until it has been
+/// journaled: over a long session with evictions (a tiny undo budget), once the journal
+/// has flushed, nothing is retained.
 #[test]
-fn nothing_is_retained_without_a_journal_consumer() {
+fn nothing_is_retained_once_journaled() {
     let e = env(json!({}), |_| json!({ "responses": {} }));
     let f = e.ws.join("long.txt");
     std::fs::write(&f, "start\n").unwrap();
     let mut script = String::from("settle\ncmd workbench.test.setUndoBudget {\"bytes\": 2048}\n");
     for i in 0..40 {
         script.push_str(&format!("bench-type 50\nkey ctrl+z\nkey ctrl+z\ntype branch {i}\nkey enter\nkey ctrl+a\ntype r{i}\nkey ctrl+z\n"));
+        if i % 10 == 9 {
+            script.push_str("cmd workbench.test.journalFlush\n");
+        }
     }
-    script.push_str("settle");
+    script.push_str("cmd workbench.test.journalFlush\nkey ctrl+z\nkey ctrl+y\ncmd workbench.test.journalFlush\nsettle");
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}");
     let o = &doc(&st, "long.txt")["oplog"];

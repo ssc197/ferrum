@@ -636,7 +636,7 @@ fn every_truncation_of_a_realistic_session_recovers_an_exact_earlier_state() {
 #[test]
 fn structured_mutations_never_produce_a_wrong_text() {
     let mut rng = Rng(0xF022_0001);
-    let other = realistic(0xBAD5_EED, 30);
+    let other = realistic(0x0BAD_5EED, 30);
     let rounds = seeds(40);
     let mut stats = [0usize; 5];
     for round in 0..rounds {

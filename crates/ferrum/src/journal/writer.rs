@@ -262,7 +262,7 @@ fn write_batch(o: &mut Open, payloads: &[u8], end: Option<BatchEnd>) -> std::io:
     }
     // Hash the text when it is cheap (small documents) or every 32nd batch.
     if let Some(end) = end {
-        let hash = end.rope.as_ref().filter(|r| r.len_bytes() <= (1 << 20) || o.batches % 32 == 0).map(hash_rope);
+        let hash = end.rope.as_ref().filter(|r| r.len_bytes() <= (1 << 20) || o.batches.is_multiple_of(32)).map(hash_rope);
         o.w.write_checkpoint(&end.frontier, end.chars, hash, &mut out)?;
         o.batches += 1;
     }

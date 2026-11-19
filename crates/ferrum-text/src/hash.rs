@@ -76,11 +76,10 @@ impl Hasher128 {
             self.block(&t);
             self.tail_len = 0;
         }
-        let mut chunks = data.chunks_exact(16);
-        for b in &mut chunks {
+        let (blocks, rest) = data.as_chunks::<16>();
+        for b in blocks {
             self.block(b);
         }
-        let rest = chunks.remainder();
         self.tail[..rest.len()].copy_from_slice(rest);
         self.tail_len = rest.len();
     }

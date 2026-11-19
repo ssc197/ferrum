@@ -715,7 +715,7 @@ impl JournalWriter {
 
     /// One record of `total` payload bytes pulled from `src`, split into frames of at most
     /// [`MAX_FRAME_PAYLOAD`] (CONT frames after the first, MORE on all but the last).
-    fn record<'a>(&mut self, out: &mut dyn Write, ty: u8, src: &mut dyn Iterator<Item = &'a [u8]>, total: usize) -> io::Result<()> {
+    fn record(&mut self, out: &mut dyn Write, ty: u8, src: &mut dyn Iterator<Item = &[u8]>, total: usize) -> io::Result<()> {
         if self.closed {
             return Err(io::Error::other("journal closed"));
         }
@@ -1039,7 +1039,7 @@ impl<R: Read> JournalReader<R> {
         let mut h = [0u8; HEAD];
         h.copy_from_slice(&self.buf[self.pos..self.pos + HEAD]);
         let len = u32::from_le_bytes([h[3], h[4], h[5], h[6]]) as usize;
-        if h[0] != JOURNAL_MAGIC || h[1] != T_HEADER || len > MAX_HEADER_PAYLOAD || len < 8 {
+        if h[0] != JOURNAL_MAGIC || h[1] != T_HEADER || !(8..=MAX_HEADER_PAYLOAD).contains(&len) {
             let zero = h.iter().all(|&b| b == 0);
             self.lose(if zero { LossKind::TornTail { zero_filled: true } } else { LossKind::BadHeader });
             return;
@@ -1166,7 +1166,7 @@ impl<R: Read> JournalReader<R> {
             }
             // Skip to the next magic byte in the window.
             let window = &self.buf[self.pos + 1..];
-            let skip = window.iter().position(|&b| b == JOURNAL_MAGIC).map_or(window.len(), |i| i);
+            let skip = window.iter().position(|&b| b == JOURNAL_MAGIC).unwrap_or(window.len());
             all_zero &= self.buf[self.pos..self.pos + 1 + skip].iter().all(|&b| b == 0);
             self.pos += 1 + skip;
         }
@@ -1669,7 +1669,7 @@ fn replay_verified(base: &str, base_frontier: &Frontier, ops: &[Op], cps: &[(usi
             if *at == start + applied {
                 let at_point = cp.frontier.as_slice() == [op.last_id()];
                 let chars_ok = cp.text_chars == rope.len_chars() as u64;
-                let check_hash = ci + 1 == later.len() || ci % stride == 0;
+                let check_hash = ci + 1 == later.len() || ci.is_multiple_of(stride);
                 let hash_ok = !check_hash || cp.text_hash.is_none_or(|hh| hh == hash_rope(&rope));
                 if !(at_point && chars_ok && hash_ok) {
                     loss = Some(Loss { offset: 0, record: *rec, kind: LossKind::CheckpointMismatch { record: *rec } });

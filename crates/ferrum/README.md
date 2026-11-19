@@ -325,7 +325,8 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   is saved or closed and the journal deleted). Command **Developer: Delete Recovery Data**
   (`ferrum.journal.deleteRecoveryData`) deletes every journal no live session holds and
   restarts this session's from a fresh copy.
-- **Scripted tests**: step `crash` (hard exit, code 99, no cleanup), test-only commands
+- **Scripted tests**: the normal end of a script is a decided quit (journals are closed and
+  deleted, so runs stay independent); step `crash` (hard exit, code 99, no cleanup) leaves them; test-only commands
   `workbench.test.journalFlush` (flush and wait until durable) and `workbench.test.crashAt`;
   dump-state `/journal` (`enabled, dir, intervalMs, timerArmed, pending, segments, fsyncs,
   batches, durable, bytes, writerWakes, errors, started, deleted, peakBatch, uiNanos, uiEdits,

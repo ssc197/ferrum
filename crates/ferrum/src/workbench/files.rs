@@ -1078,7 +1078,7 @@ impl Workbench {
     pub fn quit_now(&mut self, cx: &mut Cx) {
         // The user decided about every unsaved document (or there were none): no journal
         // survives a clean quit.
-        self.journal.quit(&self.docs);
+        self.journal.quit(&mut self.docs);
         self.save_session();
         if let Err(e) = self.store.save() {
             log::warn!("saving state: {e:#}");
@@ -1093,9 +1093,6 @@ impl Workbench {
     /// going on its own detached reaper thread. Returns how long it waited.
     pub fn shutdown_services(&mut self) -> Duration {
         let t0 = Instant::now();
-        // Whatever is pending is journaled and the writer stops (journals of documents with
-        // unsaved changes stay: no decision was made).
-        self.journal.shutdown(&mut self.docs);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
         let terms = crate::terminal::take_terminals(self);
@@ -1128,6 +1125,10 @@ impl Workbench {
                 pending += 1;
             }
         }
+        // Meanwhile (the servers and shells are already stopping): whatever is pending is
+        // journaled and the writer stops (journals of documents with unsaved changes stay: no
+        // decision was made).
+        self.journal.shutdown(&mut self.docs);
         let deadline = t0 + QUIT_BOUND;
         for _ in 0..pending {
             if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {

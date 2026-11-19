@@ -537,7 +537,12 @@ impl Journal {
 
     /// Quit after the user decided about every unsaved document: close and delete every
     /// journal, then stop the thread (bounded).
-    pub fn quit(&mut self, docs: &DocStore) {
+    pub fn quit(&mut self, docs: &mut DocStore) {
+        // Hand over what is pending first (the journals are then closed and deleted; this
+        // keeps the documents' op logs in the same state as after any other flush).
+        if self.tx.is_some() {
+            self.flush(docs, false);
+        }
         self.pending.clear();
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         for id in ids {
@@ -554,6 +559,20 @@ impl Journal {
             self.flush(docs, false);
         }
         self.stop(QUIT_WAIT);
+    }
+
+    /// After [`Journal::shutdown`]: delete this session's journal files (the scripted test
+    /// runner's normal end; a crash test uses the `crash` step instead).
+    pub fn remove_session_files(&mut self) {
+        self.stop(QUIT_WAIT);
+        for (_, j) in self.docs.drain() {
+            if let Some(seg) = j.seg {
+                let _ = std::fs::remove_file(&seg.path);
+                if let Some(d) = seg.path.parent() {
+                    let _ = std::fs::remove_dir(d);
+                }
+            }
+        }
     }
 
     fn stop(&mut self, bound: Duration) {

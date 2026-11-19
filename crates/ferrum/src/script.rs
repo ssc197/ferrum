@@ -802,6 +802,9 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
     }
     r.wb.save_session();
     let waited = r.wb.shutdown_services();
+    // The end of a script is not a crash (that is the `crash` step): like a quit after the
+    // user decided, no journal of this session is left behind, so runs stay independent.
+    r.wb.journal.remove_session_files();
     if let Ok(p) = std::env::var("FERRUM_REPORT_QUIT_MS_TO") {
         let _ = std::fs::write(p, waited.as_millis().to_string());
     }
