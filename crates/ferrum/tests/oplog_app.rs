@@ -243,12 +243,15 @@ fn whole_document_reindent_is_exact_bounded_and_keeps_the_cursor() {
     let original: String = (0..5000).map(|i| format!("item({i}, \"x\");\n")).collect();
     std::fs::write(&file, &original).unwrap();
     // Caret on line 3001, after "item(30" (col 8); type "Q" there (human), then format.
+    // The final completion round trip proves the server processed every didChange before
+    // the editor exits (its copy is read afterwards; under load it lags behind).
     let script = format!(
         "settle\n{READY}\nkey ctrl+g\ntype 3001:8\nkey enter\ntype Q\ndump-state {}\n\
          wait-for 5000 /lsp/activeTracked == true\nwait-for 5000 /lsp/pendingRequests == 0\ncmd editor.action.formatDocument\n\
          wait-for 5000 /lsp/pendingRequests == 0\nsettle\nassert-state /active/cursors/0 {{\"line\": 3001, \"col\": 11}}\n\
          dump-state {}\nkey ctrl+z\nassert-state /active/cursors/0/line 3001\nsettle\ndump-state {}\nkey ctrl+y\nkey ctrl+s\n\
-         wait-for 5000 /active/dirty == false\nsettle",
+         wait-for 5000 /active/dirty == false\nsettle\n\
+         cmd editor.action.triggerSuggest\nwait-for 60000 /lsp/pendingRequests == 0\nkey escape",
         e.root.join("before.json").display(),
         e.root.join("after.json").display(),
         e.root.join("undone.json").display()

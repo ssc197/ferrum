@@ -378,7 +378,9 @@ impl Journal {
             return true;
         }
         if !d.is_ready() {
-            return false;
+            // Still loading: retried at the next deadline. Failed to load: nothing to journal
+            // (never retried, so no timer keeps firing).
+            return d.load != crate::docs::LoadState::Loading;
         }
         let live_total: u64 = self.docs.values().filter_map(|j| j.seg.as_ref().map(|s| s.bytes)).sum();
         let mut warn_total = None;
