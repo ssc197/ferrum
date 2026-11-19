@@ -118,9 +118,13 @@ fn identical_git_states_and_unrelated_fs_events_do_not_redraw() {
     git(&e.ws, &["add", "-A"]);
     git(&e.ws, &["commit", "-qm", "i"]);
     let noise = p(&e.ws.join("noise.log"));
-    // Windows: the first git refresh (process start + Defender scan) can land after 400 ms.
-    let first = if cfg!(windows) { 2000 } else { 400 };
-    let mut s = format!("blur\nsettle\nwait {first}\n{}", dump(&e, "a.json"));
+    // Wait for startup work by its effects, not for a time (process start, a Defender scan or
+    // machine load decide how long it takes): the branch item (first refresh) and the open
+    // document's gutter diff (computed after it) must both have landed.
+    let mut s = format!(
+        "blur\nwait-for 30000 /statusById/status.scm.branch != null\nwait-for 30000 /scm/gutter/0/fresh == true\nsettle\n{}",
+        dump(&e, "a.json")
+    );
     for i in 0..6 {
         s += &format!("write-file {noise} {i}\\n\nwait 150\n");
     }

@@ -391,13 +391,19 @@ fn untrusted_workspace_cannot_change_limits() {
 
 /// Idle shutdown (simulated clock): no notification, no redraw; opening a file starts the
 /// server again.
+///
+/// The redraw counter is sampled at the two ends of the idle shutdown itself, not compared
+/// across unsynchronised boundaries: real-time debounce timers armed earlier (the lightbulb's
+/// 250 ms) are drained first, so only the shutdown happens between `a` (just before the
+/// supervisor clock is advanced past the idle limit) and `b` (shutdown observed, wakes drained).
 #[test]
 fn idle_shutdown_is_silent_and_opening_a_file_restarts_the_server() {
     let e = env(true, json!({}), json!({}));
     let file = main_rs(&e);
     let s = format!(
-        "settle\n{READY}\ncmd workbench.action.closeActiveEditor\nwait-for 10000 /statusById/lsp.status == null\nsettle\n{}advance-lsp-clock 301\n{}\
-         wait-for 10000 /lsp/servers/0/status == \"StoppedIdle\"\n{}drop {file}\n{READY}\n{}",
+        "settle\n{READY}\ncmd workbench.action.closeActiveEditor\nwait-for 10000 /statusById/lsp.status == null\nsettle\n{}\
+         wait-for 10000 /timers == []\nsettle\n{}advance-lsp-clock 301\n\
+         wait-for 10000 /lsp/servers/0/status == \"StoppedIdle\"\nsettle\n{}drop {file}\n{READY}\n{}",
         dump(&e, "a0.json"),
         dump(&e, "a.json"),
         dump(&e, "b.json"),
@@ -405,7 +411,8 @@ fn idle_shutdown_is_silent_and_opening_a_file_restarts_the_server() {
     );
     let (code, err, _) = run_env(&e, &s, &[&p(&e.ws), &file], &[("FERRUM_LSP_SIM_CLOCK", "1")]);
     assert_eq!(code, 0, "{err}");
-    let (a, b, c) = (state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
+    let (a0, a, b, c) = (state(&e, "a0.json"), state(&e, "a.json"), state(&e, "b.json"), state(&e, "c.json"));
+    assert_eq!(a0["redraws"], a["redraws"], "a pending timer repainted for nothing before the shutdown");
     assert_eq!(a["redraws"], b["redraws"], "an idle shutdown repainted");
     assert_eq!(b["notifications"], json!([]));
     assert!(b["lsp"]["log"].as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.contains("shut down"))), "{}", b["lsp"]["log"]);
@@ -495,8 +502,15 @@ fn exit_leaves_no_server_descendants() {
     let (code, err, _) = run_env(&e, &s, &[&p(&e.ws), &main_rs(&e)], &[("FERRUM_REPORT_QUIT_MS_TO", &quit_ms)]);
     assert_eq!(code, 0, "{err}");
     let pid: u32 = std::fs::read_to_string(&pid_file).expect("the fake spawned its child").trim().parse().unwrap();
-    let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'));
-    assert!(!alive, "child {pid} of the language server outlived the editor");
+    // The editor kills the tree on quit; the kernel then takes however long it takes to run the
+    // dying process to its exit on a busy machine. Wait for the child to be gone (a deadline
+    // against a hang, not a timing assertion); a zombie is gone as far as the editor's concern.
+    let alive = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(), "child {pid} of the language server outlived the editor");
     let ms: u64 = std::fs::read_to_string(&quit_ms).unwrap().trim().parse().unwrap();
     assert!(ms < 2000, "quit took {ms} ms");
 }

@@ -384,6 +384,8 @@ struct Renderer<'a> {
     rendered: HashMap<u32, String>,
     active: HashSet<u32>,
     vars: &'a dyn Fn(&str) -> Option<String>,
+    /// Nodes visited plus bytes emitted: the renderer's share of [`parse_snippet_counted`].
+    work: usize,
 }
 
 fn collect_placeholders(nodes: &[Node], map: &mut HashMap<u32, Vec<Node>>) {
@@ -407,6 +409,7 @@ impl Renderer<'_> {
     }
 
     fn push(&mut self, s: &str) {
+        self.work += s.len();
         let room = self.limit.saturating_sub(self.out.len());
         if s.len() <= room {
             self.out.push_str(s);
@@ -425,6 +428,7 @@ impl Renderer<'_> {
             if self.full() {
                 return;
             }
+            self.work += 1;
             match n {
                 Node::Text(t) => self.push(t),
                 Node::Tabstop { index, children, choices } => {
@@ -465,6 +469,14 @@ impl Renderer<'_> {
 
 /// Parse a snippet, resolving variables with `vars`.
 pub fn parse_snippet_with(src: &str, vars: &dyn Fn(&str) -> Option<String>) -> Snippet {
+    parse_snippet_counted(src, vars).0
+}
+
+/// [`parse_snippet_with`] plus the work it took: characters the parser consumed (re-scans
+/// count again) plus nodes rendered and bytes emitted. A deterministic cost measure, so tests
+/// can prove the parser is linear without timing it.
+#[doc(hidden)]
+pub fn parse_snippet_counted(src: &str, vars: &dyn Fn(&str) -> Option<String>) -> (Snippet, usize) {
     let mut p = Parser { s: src, pos: 0, depth: 0, steps: 0, budget: src.len().saturating_mul(16) + 1024,
         choices_dead: false,
         transform_dead: false,
@@ -488,8 +500,10 @@ pub fn parse_snippet_with(src: &str, vars: &dyn Fn(&str) -> Option<String>) -> S
         placeholders,
         active: HashSet::new(),
         vars,
+        work: 0,
     };
     r.render(&nodes);
+    let work = p.steps + r.work;
     let Renderer { out, mut ranges, mut choices, .. } = r;
     if !ranges.is_empty() && !ranges.contains_key(&0) {
         let end = out.len();
@@ -506,7 +520,7 @@ pub fn parse_snippet_with(src: &str, vars: &dyn Fn(&str) -> Option<String>) -> S
         })
         .collect();
     tabstops.sort_by_key(|t| if t.index == 0 { u32::MAX } else { t.index });
-    Snippet { text: out, tabstops }
+    (Snippet { text: out, tabstops }, work)
 }
 
 /// Parse a snippet with a [`SnippetVars`] context.
@@ -631,35 +645,26 @@ mod tests {
 
     // ---- adversarial inputs: must finish quickly, never hang or blow up ----
 
-    /// Fastest of `runs` executions (the minimum is what machine load cannot inflate).
-    fn best_of(runs: usize, f: &dyn Fn()) -> std::time::Duration {
-        (0..runs)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                f();
-                t.elapsed()
-            })
-            .min()
-            .unwrap_or_default()
+    /// Deterministic cost of parsing `src` (see [`parse_snippet_counted`]); no clock involved,
+    /// so machine load cannot change it.
+    fn work(src: &str) -> usize {
+        parse_snippet_counted(src, &|_| None).1
     }
 
-    /// Scaling check instead of a wall-clock threshold: `large` must not cost more than
-    /// `max_ratio` times `small` (plus a few ms of slack for timer noise). A linear parser
-    /// passes at ~2x for double the input; a quadratic one needs ~4x, an exponential one far
-    /// more. Retried so a single noisy measurement cannot fail the test.
-    fn assert_scaling(what: &str, max_ratio: f64, small: &dyn Fn(), large: &dyn Fn()) {
-        let mut last = (std::time::Duration::ZERO, std::time::Duration::ZERO);
-        for _ in 0..5 {
-            let (a, b) = (best_of(3, small), best_of(3, large));
-            if b <= a.mul_f64(max_ratio) + std::time::Duration::from_millis(3) {
-                return;
-            }
-            last = (a, b);
-        }
-        panic!("{what}: cost grows faster than x{max_ratio} (small {:?}, large {:?})", last.0, last.1);
+    /// Linearity check on the step counter: doubling the input must at most double the work
+    /// (2.2x allows for fixed per-parse overhead). A quadratic parser needs ~4x, an
+    /// exponential one far more.
+    fn assert_linear(what: &str, small: &str, large: &str) {
+        let (a, b) = (work(small), work(large));
+        assert!(
+            (b as f64) <= (a as f64) * 2.2 + 64.0,
+            "{what}: work grows faster than linearly ({} bytes -> {a} steps, {} bytes -> {b} steps)",
+            small.len(),
+            large.len()
+        );
     }
 
-    /// Parse an adversarial input (must terminate; its cost is checked by `assert_scaling`).
+    /// Parse an adversarial input (must terminate; its cost is checked by `assert_linear`).
     fn assert_fast(src: &str) -> Snippet {
         p(src)
     }
@@ -675,11 +680,9 @@ mod tests {
         // repeated other opener kinds that fail by running off the end
         for opener in ["${1|", "${1/", "${a:", "${a/", "${", "$", "${1:${2|", "\\${1:"] {
             assert_fast(&opener.repeat(50_000));
-            let (small, large) = (opener.repeat(20_000), opener.repeat(40_000));
-            assert_scaling(&format!("opener {opener:?}"), 3.4, &|| drop(p(&small)), &|| drop(p(&large)));
+            assert_linear(&format!("opener {opener:?}"), &opener.repeat(20_000), &opener.repeat(40_000));
         }
-        let (small, large) = ("${1:".repeat(20_000), "${1:".repeat(40_000));
-        assert_scaling("unclosed ${1:", 3.4, &|| drop(p(&small)), &|| drop(p(&large)));
+        assert_linear("unclosed ${1:", &"${1:".repeat(20_000), &"${1:".repeat(40_000));
     }
 
     #[test]
@@ -717,8 +720,13 @@ mod tests {
             }
             src
         };
-        let (small, large) = (chain(18), chain(22));
-        assert_scaling("mirror chain", 6.0, &|| drop(p(&small)), &|| drop(p(&large)));
+        // Un-memoised mirrors would re-render the chain 2^levels times; the work stays within a
+        // small multiple of (input + output cap) however deep the chain is.
+        for levels in [18, 22, 40] {
+            let src = chain(levels);
+            let w = work(&src);
+            assert!(w <= 3 * (src.len() + MAX_EXPANSION), "mirror chain x{levels}: {w} steps");
+        }
         assert!(s.text.len() <= src.len() + MAX_EXPANSION, "output {} bytes", s.text.len());
         // ranges stay inside the text and on char boundaries
         for t in &s.tabstops {
