@@ -1,8 +1,18 @@
 //! Windows (MSVC) only: embed `windows/ferrum.exe.manifest` (per-monitor-v2 DPI awareness,
 //! long paths, UTF-8 code page, asInvoker) and, when `rc.exe` is available, the icon
-//! resource. Every other target: nothing.
+//! resource.
+//!
+//! Every target: `server_embed.rs` for `host::bundle`. With the `embed-server` feature the
+//! static Linux `ferrum-server` is embedded (`include_bytes!`) so the Windows build can
+//! install it into WSL distributions. The binary comes from `FERRUM_EMBED_SERVER` (a path),
+//! else the reproducible musl build of `scripts/build-server.sh`
+//! (`<workspace>/target/x86_64-unknown-linux-musl/release-server/ferrum-server`); a missing
+//! binary with the feature on is a build error saying how to make one. Without the feature
+//! nothing is embedded and the app uses `FERRUM_SERVER_BIN` or a `ferrum-server` next to
+//! the executable at run time.
 
 fn main() {
+    embed_server();
     println!("cargo:rerun-if-changed=windows/ferrum.exe.manifest");
     println!("cargo:rerun-if-changed=windows/ferrum.rc");
     println!("cargo:rerun-if-changed=windows/ferrum.ico");
@@ -35,6 +45,36 @@ fn main() {
     match std::process::Command::new(&tool).arg("/nologo").arg("/fo").arg(&out).arg(&rc).current_dir(&dir).status() {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bin=ferrum={}", out.display()),
         _ => println!("cargo:warning=ferrum: `{}` failed; building without the icon", tool.display()),
+    }
+}
+
+fn embed_server() {
+    use std::path::PathBuf;
+    println!("cargo:rerun-if-env-changed=FERRUM_EMBED_SERVER");
+    let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default()).join("server_embed.rs");
+    let code = if std::env::var_os("CARGO_FEATURE_EMBED_SERVER").is_some() {
+        let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+        let default = manifest.join("../../target/x86_64-unknown-linux-musl/release-server/ferrum-server");
+        let src = std::env::var_os("FERRUM_EMBED_SERVER").map(PathBuf::from).unwrap_or(default);
+        let src = match std::fs::canonicalize(&src) {
+            Ok(p) => p,
+            Err(e) => panic!(
+                "feature `embed-server`: no server binary at {} ({e}). Build it in WSL with scripts/build-server.sh and set FERRUM_EMBED_SERVER to its path.",
+                src.display()
+            ),
+        };
+        let head = std::fs::read(&src).ok().and_then(|b| b.get(..4).map(<[u8]>::to_vec));
+        if head.as_deref() != Some(b"\x7fELF".as_slice()) {
+            panic!("feature `embed-server`: {} is not a Linux (ELF) binary", src.display());
+        }
+        println!("cargo:rerun-if-changed={}", src.display());
+        let lit = format!("{:?}", src.to_string_lossy());
+        format!("/// The Linux server (embedded at build time).\npub static EMBEDDED_SERVER: Option<&[u8]> = Some(include_bytes!({lit}));\n")
+    } else {
+        "/// No embedded server in this build.\npub static EMBEDDED_SERVER: Option<&[u8]> = None;\n".to_string()
+    };
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&dest, code).expect("write server_embed.rs");
     }
 }
 

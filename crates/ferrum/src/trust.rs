@@ -62,7 +62,7 @@ use std::sync::Mutex;
 /// Trust state of the open folder (a cache of [`decide_open_folder`] for the root).
 #[derive(Clone, Debug, Default)]
 pub struct TrustState {
-    pub root: Option<PathBuf>,
+    pub root: Option<crate::host::HostPath>,
     pub trusted: bool,
     /// A decision is recorded for `root` (no prompt needed).
     pub decided: bool,
@@ -197,9 +197,141 @@ fn load_lists_from(f: &Path) -> (Vec<Record>, Vec<Record>) {
         }
     };
     let (mut t, u) = (parse_list(&v, "trusted"), parse_list(&v, "untrusted"));
-    // Rule 5: a trusted record for a folder that can never be trusted is ignored.
-    t.retain(|r| trust_refusal(Path::new(&r.path)).is_none());
+    // Rule 5: a trusted record for a folder that can never be trusted is ignored (a remote
+    // folder's record by the Linux rules, decided on the key alone).
+    t.retain(|r| match split_remote_key(&r.path) {
+        Some((_, p)) => remote_refusal(p, None, false, false).is_none(),
+        None => trust_refusal(Path::new(&r.path)).is_none(),
+    });
     (t, u)
+}
+
+// ------------------------------------------------------------------------------- remote folders
+//
+// A folder inside a WSL distribution is recorded under its key `wsl+<distro>:<canonical
+// Linux path>` (`ferrum_remote::path::remote_key`), with the identity the SERVER reports
+// (device + inode + birth time of the folder inside the distribution). The rules are the
+// local ones: the opened folder needs its own record (no inheritance), a replaced folder
+// (identity mismatch) is undecided, and broad roots are refused by the Linux rules
+// ([`remote_refusal`]): `/`, top-level folders, system folders, `/home` and every
+// `/home/<user>`, the user's `$HOME` and its ancestors, `/mnt/*` (Windows drives),
+// `/media/*`, `/run/media/*`, `/mnt/<drive>/Users[/<name>]`, mount points and folders that
+// contain one.
+
+/// `wsl+Ubuntu:/home/me` -> (`wsl+Ubuntu`, `/home/me`).
+pub fn split_remote_key(k: &str) -> Option<(&str, &str)> {
+    let (auth, path) = k.split_once(':')?;
+    let (scheme, name) = auth.split_once('+')?;
+    (matches!(scheme, "wsl" | "test") && crate::host::valid_distro_name(name) && path.starts_with('/')).then_some((auth, path))
+}
+
+/// Why the remote folder `path` (canonical Linux path; percent-encoded bytes are fine) can
+/// never be trusted (`None`: it can). `home`: the distro user's `$HOME` when known.
+pub fn remote_refusal(path: &str, home: Option<&str>, mount_point: bool, contains_mount: bool) -> Option<String> {
+    let shown = crate::pathfmt::escape(path);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    const SYSTEM: &[&str] = &["bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "opt", "proc", "root", "run", "sbin", "snap", "srv", "sys", "usr", "var", "nix", "lost+found"];
+    match parts.as_slice() {
+        [] | [_] => return Some(format!("'{shown}' is too close to the root of the file system")),
+        ["home", _] => return Some(format!("'{shown}' is a user's home folder")),
+        ["mnt", _] => return Some(format!("'{shown}' is a whole Windows drive or mounted disk")),
+        ["media", _] | ["run", "media", ..] => return Some(format!("'{shown}' is a whole removable drive or mounted disk")),
+        ["mnt", d, u] | ["mnt", d, u, _] if d.len() == 1 && u.eq_ignore_ascii_case("users") => return Some(format!("'{shown}' is a Windows user folder")),
+        ["var", "tmp", ..] => {}
+        [top, ..] if SYSTEM.contains(top) => return Some(format!("'{shown}' is a system folder")),
+        _ => {}
+    }
+    if let Some(h) = home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        let p = path.trim_end_matches('/');
+        if p == h {
+            return Some(format!("'{shown}' is your home folder in the distribution"));
+        }
+        if h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/') {
+            return Some(format!("'{shown}' contains your home folder in the distribution"));
+        }
+        for sub in [".config", ".cache", ".local/share", ".local/state", ".ferrum-server"] {
+            let d = format!("{h}/{sub}");
+            if p == d || (d.starts_with(p) && d.as_bytes().get(p.len()) == Some(&b'/')) {
+                return Some(format!("'{shown}' is or contains a configuration folder"));
+            }
+        }
+    }
+    if mount_point {
+        return Some(format!("'{shown}' is a mount point (a whole disk or share)"));
+    }
+    if contains_mount {
+        return Some(format!("'{shown}' contains a mount point"));
+    }
+    None
+}
+
+/// The folder facts of a server `PathInfo` answer for the opened folder.
+pub fn remote_facts(info: &ferrum_remote::msg_types::PathInfo, canonical: ferrum_remote::RemotePath) -> crate::host::FolderFacts {
+    // MERGE-PENDING: identity ext fields of PathInfo (server side) not merged yet.
+    let _ = info;
+    crate::host::FolderFacts { canonical, ident: None, mount_point: false, contains_mount: false }
+}
+
+/// The decision for the folder recorded under `key` whose identity is now `now` (rule 1:
+/// only a record for exactly this folder counts).
+pub fn decide_key_in(store: &Path, key: &str, now: Option<Identity>) -> Decision {
+    let (t, u) = load_lists_from(store);
+    if let Some(r) = find(&t, key) {
+        return match (&r.id, &now) {
+            (Some(id), Some(n)) if id.matches_trusted(n) => Decision::Trusted,
+            _ => Decision::Undecided,
+        };
+    }
+    match find(&u, key) {
+        Some(r) => match (&r.id, &now) {
+            (Some(id), Some(n)) if !id.matches(n) => Decision::Undecided,
+            _ => Decision::Untrusted,
+        },
+        None => Decision::Undecided,
+    }
+}
+
+pub fn decide_key(key: &str, now: Option<Identity>) -> Decision {
+    decide_key_in(&file(), key, now)
+}
+
+/// Record the decision for the remote folder `key` with its server-reported identity.
+/// `refusal`: why it can never be trusted ([`remote_refusal`] with the full facts).
+pub fn record_key_to(store: &Path, key: &str, id: Option<Identity>, trusted: bool, refusal: Option<String>) -> std::io::Result<()> {
+    if trusted && let Some(why) = refusal {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+    }
+    let (mut t, mut u) = load_lists_from(store);
+    t.retain(|x| x.path != key);
+    u.retain(|x| x.path != key);
+    let rec = Record { path: key.to_string(), id };
+    if trusted {
+        t.push(rec);
+    } else {
+        u.push(rec);
+    }
+    write_lists(store, &t, &u)
+}
+
+/// What the trust service knows about the open remote folder.
+fn remote_folder(wb: &Workbench) -> Option<(String, crate::host::FolderFacts, Option<String>)> {
+    let r = wb.host.remote()?;
+    let facts = r.facts.clone()?;
+    let key = r.key_of(&facts.canonical);
+    let home = r.env.as_ref().map(|e| e.home.display().into_owned());
+    let refusal = remote_refusal(&facts.canonical.display(), home.as_deref(), facts.mount_point, facts.contains_mount);
+    Some((key, facts, refusal))
+}
+
+/// The decision for the open remote folder (undecided until the server answered).
+pub fn decide_remote_folder(wb: &Workbench) -> Decision {
+    match remote_folder(wb) {
+        Some((key, facts, refusal)) => match decide_key(&key, facts.ident) {
+            Decision::Trusted if refusal.is_some() => Decision::Undecided,
+            d => d,
+        },
+        None => Decision::Undecided,
+    }
 }
 
 /// Every recorded decision `(trusted, untrusted)` of the default store.
@@ -657,13 +789,25 @@ impl Workbench {
     /// Decide trust for the open folder (`persist`: remember the decision).
     pub fn set_workspace_trust(&mut self, cx: &mut Cx, trusted: bool, persist: bool) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
-        if persist && let Err(why) = record(&root, trusted) {
-            self.notify(Level::Warning, &format!("Not trusted: {why}. Open and trust the specific project folder instead."));
-            return;
-        }
+        let now = match &root {
+            crate::host::HostPath::Local(local) => {
+                if persist && let Err(why) = record(local, trusted) {
+                    self.notify(Level::Warning, &format!("Not trusted: {why}. Open and trust the specific project folder instead."));
+                    return;
+                }
+                // Re-read through the decision function (identity included) when persisted.
+                if persist { decide_open_folder(local) == Decision::Trusted } else { trusted }
+            }
+            crate::host::HostPath::Remote(_) => {
+                let Some((key, facts, refusal)) = remote_folder(self) else { return };
+                if persist && let Err(why) = record_key_to(&file(), &key, facts.ident, trusted, refusal) {
+                    self.notify(Level::Warning, &format!("Not trusted: {why}. Open and trust the specific project folder instead."));
+                    return;
+                }
+                if persist { decide_remote_folder(self) == Decision::Trusted } else { trusted }
+            }
+        };
         let was = self.trust.trusted;
-        // Re-read through the decision function (identity included) when persisted.
-        let now = if persist { decide_open_folder(&root) == Decision::Trusted } else { trusted };
         self.trust = TrustState { root: Some(root), trusted: now, decided: self.trust.decided || persist };
         self.trust_changed(cx, was);
     }
@@ -676,7 +820,7 @@ impl Workbench {
         let trusted = self.trust.trusted;
         self.settings.set_workspace_restriction(if trusted { None } else { Some(is_restricted_key) });
         self.settings.reload_from_disk();
-        if let Some(ws) = self.workspace.as_ref() {
+        if let Some(ws) = self.workspace.as_mut() {
             ws.git.set_trusted(trusted);
         }
         crate::scm::trust_changed(self, trusted);
@@ -704,18 +848,52 @@ impl Workbench {
         if self.trust.decided {
             return;
         }
-        self.show_modal(trust_modal(&root));
+        match root {
+            crate::host::HostPath::Local(p) => self.show_modal(trust_modal(&p)),
+            crate::host::HostPath::Remote(_) => {
+                if let Some(m) = remote_trust_modal(self) {
+                    self.show_modal(m);
+                }
+            }
+        }
     }
 
     /// `Workspaces: Manage Workspace Trust`.
     pub fn manage_trust(&mut self) {
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+        let Some(host_root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
             if self.active_doc_id().and_then(|d| self.docs.get(d)).and_then(|d| d.path()).is_some() {
                 self.trust_file_folder();
             } else {
                 self.notify(Level::Info, "Open a folder first.");
             }
             return;
+        };
+        let root = match host_root {
+            crate::host::HostPath::Local(p) => p,
+            crate::host::HostPath::Remote(_) => {
+                if self.is_trusted() {
+                    let Some((key, facts, _)) = remote_folder(self) else { return };
+                    let r2 = self.workspace.as_ref().map(|w| w.root.clone());
+                    let m = Modal::new(
+                        "This folder is trusted.",
+                        "Language servers, Git hooks and all workspace settings are enabled. Stop trusting it to return to Restricted Mode.",
+                        &["Stop Trusting", "Cancel"],
+                        1,
+                        move |wb, cx, c| {
+                            if c == 0 && wb.is_open_remote_folder(&key, facts.ident) {
+                                wb.set_workspace_trust(cx, false, true);
+                            }
+                        },
+                    );
+                    self.show_modal(match r2 {
+                        Some(r) => m.for_folder(r),
+                        None => m,
+                    });
+                } else if let Some(m) = remote_trust_modal(self) {
+                    self.show_modal(m);
+                }
+                return;
+            }
         };
         if self.is_trusted() {
             let id = identity_full(&root);
@@ -742,7 +920,14 @@ impl Workbench {
     /// Is `root` (with identity `id`) still the open folder? Dialog callbacks about a
     /// folder check this so an answer never applies to a different folder.
     pub fn is_open_folder(&self, root: &Path, id: Option<Identity>) -> bool {
-        self.workspace.as_ref().is_some_and(|w| w.root == root) && identity_full(root) == id
+        self.workspace.as_ref().is_some_and(|w| w.root.as_local() == Some(root)) && identity_full(root) == id
+    }
+
+    /// The remote counterpart of [`Workbench::is_open_folder`]: the open remote folder still
+    /// has record key `key` and the identity the server reported when the dialog was made.
+    pub fn is_open_remote_folder(&self, key: &str, id: Option<Identity>) -> bool {
+        remote_folder(self).is_some_and(|(k, facts, _)| k == key && facts.ident == id)
+            && self.workspace.as_ref().is_some_and(|w| w.root.is_remote())
     }
 
     /// `Workspaces: Trust the Folder of the Active File`: for a file outside every trusted
@@ -754,8 +939,8 @@ impl Workbench {
             self.notify(Level::Info, "Open a file first.");
             return;
         };
-        if let Some(ws) = &self.workspace
-            && ferrum_platform::paths::starts_with(&path, &ws.root)
+        if let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root())
+            && ferrum_platform::paths::starts_with(&path, &root)
         {
             self.manage_trust();
             return;
@@ -821,9 +1006,13 @@ impl Workbench {
         let mut items = Vec::new();
         for (r, trusted) in t.iter().map(|r| (r, true)).chain(u.iter().map(|r| (r, false))) {
             let p = Path::new(&r.path);
-            let valid = identity_full(p).is_some_and(|now| r.id.is_some_and(|id| if trusted { id.matches_trusted(&now) } else { id.matches(&now) }));
+            // A remote folder's identity can only be checked through its server: never ask
+            // the local file system about a `wsl+<distro>:` key.
+            let remote = split_remote_key(&r.path).is_some();
+            let valid = remote
+                || identity_full(p).is_some_and(|now| r.id.is_some_and(|id| if trusted { id.matches_trusted(&now) } else { id.matches(&now) }));
             items.push(crate::quick_input::QuickItem {
-                label: crate::pathfmt::path(p),
+                label: if remote { crate::pathfmt::escape(&r.path) } else { crate::pathfmt::path(p) },
                 description: format!(
                     "{}{} — select to remove",
                     if trusted { "trusted" } else { "not trusted" },
@@ -864,7 +1053,10 @@ impl Workbench {
     pub fn refresh_trust(&mut self, cx: &mut Cx) {
         let was = self.trust.trusted;
         if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
-            let d = decide_open_folder(&root);
+            let d = match &root {
+                crate::host::HostPath::Local(p) => decide_open_folder(p),
+                crate::host::HostPath::Remote(_) => decide_remote_folder(self),
+            };
             self.trust = TrustState { root: Some(root), trusted: d == Decision::Trusted, decided: d != Decision::Undecided };
         }
         // Loose-file servers may have lost their folder's trust: restart from scratch.
@@ -936,6 +1128,51 @@ fn trust_modal(root: &Path) -> Modal {
     )
     .irreversible(0)
     .for_folder(root)
+}
+
+/// The trust prompt for the open REMOTE folder: the same dialog as for a local folder, with
+/// the folder named by its Linux path and the distribution. The answer applies only while
+/// that folder (same key, same server-reported identity) is still the open one.
+fn remote_trust_modal(wb: &Workbench) -> Option<Modal> {
+    let (key, facts, refusal) = remote_folder(wb)?;
+    let r = wb.host.remote()?;
+    let name = facts.canonical.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| facts.canonical.display().into_owned());
+    let name = crate::pathfmt::middle(&crate::pathfmt::escape(&name), 60);
+    let mut detail = format!(
+        "'{name}' (in {}) may contain code or settings that run programs. In Restricted Mode no language server is started, \
+         Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
+         file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
+         folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
+         from a source you know.",
+        r.label()
+    );
+    if let Some(why) = &refusal {
+        detail.push_str(&format!("\nThis folder cannot be trusted: {why}. Open and trust the specific project folder instead."));
+    }
+    if facts.ident.is_some_and(|i| i.btime.is_none()) {
+        detail.push_str("\nThis file system reports no creation time, so Ferrum cannot tell this folder from a different one later created in its place: identity checking is weaker here.");
+    }
+    let id = facts.ident;
+    let k2 = key.clone();
+    let root = wb.workspace.as_ref().map(|w| w.root.clone())?;
+    Some(
+        Modal::new(
+            "Do you trust the authors of the files in this folder?",
+            &detail,
+            &["Trust Folder", "Don't Trust"],
+            1,
+            move |wb, cx, c| {
+                if !wb.is_open_remote_folder(&k2, id) {
+                    log::warn!("trust prompt for {k2} answered after the folder changed: ignored");
+                    wb.notify(Level::Warning, "The folder changed while the dialog was open; the answer was ignored. Open the folder again to be asked.");
+                    return;
+                }
+                wb.set_workspace_trust(cx, c == 0, true)
+            },
+        )
+        .irreversible(0)
+        .for_folder(root),
+    )
 }
 
 /// Status bar: the "Restricted Mode" item while the folder is untrusted.

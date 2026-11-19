@@ -29,7 +29,7 @@ use ferrum_gfx::{Cx, FontId, FontSpec, Keystroke, Point, Size};
 use ferrum_text::commands::EditConfig;
 use ferrum_text::{Buffer, SelectionSet};
 use ferrum_workspace::tree::FileTreeConfig;
-use ferrum_workspace::{FileFinder, FileTree, GitService, Settings, StateStore, Watcher};
+use ferrum_workspace::{FileFinder, Settings, StateStore, Watcher};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -139,13 +139,27 @@ pub enum Focus {
     Panel,
 }
 
-/// The opened folder and its background services.
+/// The opened folder and its background services, on the window's host (`crate::host`).
 pub struct Workspace {
-    pub root: PathBuf,
-    pub tree: FileTree,
-    pub finder: FileFinder,
-    pub git: GitService,
+    pub root: crate::host::HostPath,
+    pub tree: crate::host::services::HostTree,
+    pub finder: crate::host::services::HostFinder,
+    pub git: crate::host::services::HostGit,
     pub branch: Option<String>,
+    /// The remote folder's watcher (a local workspace uses `Workbench::watcher`).
+    pub remote_watcher: Option<ferrum_remote::RemoteWatcher>,
+    /// The connection generation the services were made on (`Host::generation`).
+    pub generation: u64,
+    /// The explorer's last (excludes, trash) configuration.
+    pub tree_cfg: Option<(Vec<String>, bool)>,
+}
+
+impl Workspace {
+    /// The root as a local path (`None` for a remote workspace: code that touches the local
+    /// disk, language servers and journals use this and leave remote folders alone).
+    pub fn local_root(&self) -> Option<PathBuf> {
+        self.root.as_local().map(Path::to_path_buf)
+    }
 }
 
 /// Interactive chrome regions recorded during paint.
@@ -235,6 +249,8 @@ pub enum AfterSave {
 pub enum AfterCloseAll {
     Nothing,
     OpenFolder(PathBuf, bool),
+    /// Switch the window to another host (connect to / leave WSL).
+    SwitchHost(crate::host::ui::HostTarget),
 }
 
 /// Startup options from the command line.
@@ -248,6 +264,8 @@ pub struct StartOptions {
     pub restore_last: bool,
     /// Scripted test mode (`--script`): registers test-only commands.
     pub test_mode: bool,
+    /// `--remote wsl+<distro> <path>` / `--folder-uri vscode-remote://...`.
+    pub remote: Option<crate::host::launch::RemoteArg>,
 }
 
 pub struct Workbench {
@@ -307,7 +325,7 @@ pub struct Workbench {
     pub started: Instant,
     pub first_frame_done: bool,
     pub after_save: Vec<(DocId, AfterSave)>,
-    pub pending_open_after_create: Option<PathBuf>,
+    pub pending_open_after_create: Option<crate::host::HostPath>,
     /// Clipboard text we last copied and whether it was a whole-line copy.
     pub last_copy: Option<(String, bool)>,
     /// Key press time awaiting the paint that shows it (typing latency probe).
@@ -351,6 +369,11 @@ pub struct Workbench {
     pub dialogs: crate::dialogs::Dialogs,
     /// Crash-recovery journal (see `journal`).
     pub journal: crate::journal::Journal,
+    /// The window's host (local, or a WSL distribution through `ferrum-server`).
+    pub host: crate::host::Host,
+    pub remote_ui: crate::host::ui::RemoteUi,
+    /// The window title last set (dump-state `/title`).
+    pub window_title: String,
 }
 
 impl Workbench {
@@ -460,6 +483,9 @@ impl Workbench {
             save_kinds: Default::default(),
             dialogs,
             journal,
+            host: crate::host::Host::Local,
+            remote_ui: Default::default(),
+            window_title: "Ferrum".into(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -494,6 +520,7 @@ impl Workbench {
         crate::scm::install(self);
         crate::trust::register_commands(self);
         crate::dialogs::register(self);
+        crate::host::ui::register(self);
         history::register(self);
         // Scripted tests only: `{"enabled": true, "idleMs": 300}` lets the caret blink
         // headlessly with a short idle stop (the blink timer's armed state is dumped).
@@ -579,8 +606,8 @@ impl Workbench {
     /// A folder other than the one a dialog is about was opened: drop those dialogs
     /// (shown or queued) WITHOUT running their callbacks (an answer must never apply to a
     /// different folder).
-    pub(crate) fn drop_folder_modals(&mut self, new_root: &std::path::Path) {
-        let stale = |m: &Modal| m.folder.as_deref().is_some_and(|f| f != new_root);
+    pub(crate) fn drop_folder_modals(&mut self, new_root: &crate::host::HostPath) {
+        let stale = |m: &Modal| m.folder.as_ref().is_some_and(|f| f != new_root);
         self.modal_queue.retain(|m| {
             let keep = !stale(m);
             if !keep {
@@ -658,8 +685,13 @@ impl Workbench {
             self.set_theme(&theme, false);
         }
         if let Some(ws) = self.workspace.as_mut() {
-            ws.tree.set_exclude_globs(excludes);
-            ws.tree.set_use_trash(trash);
+            // A remote tree lists again on every change: only send what changed.
+            let cfg = (excludes.clone(), trash);
+            if ws.tree_cfg.as_ref() != Some(&cfg) {
+                ws.tree_cfg = Some(cfg);
+                ws.tree.set_exclude_globs(excludes);
+                ws.tree.set_use_trash(trash);
+            }
         }
         if let Some(err) = self.settings.last_error.clone() {
             self.notify(Level::Error, &format!("Failed to parse settings: {err}"));
@@ -1000,6 +1032,10 @@ impl Workbench {
         // documents) costs no frame.
         let sig_before = self.visible_signature();
         let mut redraw = false;
+        // The remote connection manager (bootstrap, connect, disconnect, replies, remote
+        // watcher events) and the remote commands' background answers.
+        redraw |= crate::host::on_wake(self, cx);
+        redraw |= crate::host::ui::on_wake(self);
         // File watcher -> tree, finder, git, settings, keybindings, open documents.
         // Their visible effects arrive through the pollers below (tree reloads, git
         // state, document reloads), not through the raw events.
@@ -1008,9 +1044,9 @@ impl Workbench {
             if !events.is_empty() {
                 crate::lsp::fs_events(self, &events);
                 if let Some(ws) = self.workspace.as_mut() {
-                    ws.tree.apply_events(&events);
-                    ws.finder.apply_events(&events);
-                    ws.git.handle_fs_events(&events);
+                    ws.tree.apply_local_events(&events);
+                    ws.finder.apply_local_events(&events);
+                    ws.git.handle_local_events(&events);
                 }
                 let kb = keybindings_path();
                 if events.iter().any(|e| e.path == kb) {
@@ -1045,13 +1081,13 @@ impl Workbench {
             for o in ws.tree.take_outcomes() {
                 redraw = true;
                 if let Err(e) = &o.result {
-                    let msg = format!("{:?} failed for {}: {e}", o.op, o.path.display());
+                    let msg = format!("{:?} failed for {}: {e}", o.op, crate::pathfmt::escape(&o.path.display()));
                     self.toasts.push(Level::Error, &msg);
                     log::error!("{msg}");
                 } else {
                     use ferrum_workspace::tree::FileOp;
                     if !o.skipped.is_empty() {
-                        let names = crate::pathfmt::path_list(&o.skipped, 5);
+                        let names = crate::pathfmt::host_path_list(&o.skipped, 5);
                         let msg = format!(
                             "{} special file(s) (FIFO, socket or device) were not copied: {names}",
                             o.skipped.len()
@@ -1063,29 +1099,35 @@ impl Workbench {
                         FileOp::CreateFile if self.pending_open_after_create.as_ref() == Some(&o.path) => {
                             self.pending_open_after_create = None;
                             let p = o.path.clone();
-                            self.open_file(cx, &p, OpenOptions::default());
+                            self.open_host_file(cx, &p, OpenOptions::default());
                         }
+                        // A remote move / delete has no
+                        // open document to rebind.
                         FileOp::Rename | FileOp::Move => {
-                            if let Some(dest) = o.dest.clone() {
-                                self.files_moved(&o.path, &dest);
+                            if let (Some(from), Some(to)) = (o.path.as_local(), o.dest.as_ref().and_then(|d| d.as_local())) {
+                                self.files_moved(from, to);
                             }
                         }
-                        FileOp::Delete => self.files_deleted(&o.path),
+                        FileOp::Delete => {
+                            if let Some(p) = o.path.as_local() {
+                                self.files_deleted(p);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
         if let Some(ws) = self.workspace.as_mut() {
-            // `poll` drops states identical to the previous one, so every event is a change.
-            for ev in ws.git.poll() {
-                if let ferrum_workspace::git::GitEvent::State(s) = ev {
+            // `poll` drops states identical to the previous one, so a change is a change.
+            if ws.git.poll() {
+                if let Some(s) = ws.git.state() {
                     let branch = s.branch.name.clone().or_else(|| s.branch.oid.as_ref().map(|o| o.chars().take(8).collect()));
                     if branch != ws.branch {
                         ws.branch = branch;
                     }
-                    redraw = true;
                 }
+                redraw = true;
             }
         }
         // Documents: loads, saves, external changes.
@@ -1093,6 +1135,8 @@ impl Workbench {
             redraw = true;
             self.handle_doc_event(ev, cx);
         }
+        // Read-only views of remote files (until documents load through the server).
+        redraw |= crate::host::preview::on_wake(self);
         // Syntax parses: only a finished parse of a document on screen changes pixels.
         redraw |= self.syntax_changed_visible();
         // Leftover crash-recovery journals found at startup.
@@ -1147,6 +1191,8 @@ impl Workbench {
         self.overlays.len().hash(&mut h);
         self.quick.is_some().hash(&mut h);
         self.dialogs.is_open().hash(&mut h);
+        self.host.offline().hash(&mut h);
+        self.host.generation().hash(&mut h);
         for i in self.status.items() {
             i.id.hash(&mut h);
             i.text.hash(&mut h);
@@ -1275,7 +1321,8 @@ impl Workbench {
 
     /// Refresh the built-in status bar items (cheap; called before each paint).
     pub fn update_builtin_status(&mut self) {
-        let branch = self.workspace.as_ref().and_then(|w| w.branch.clone());
+        // Stale data must not look live: no branch while the host is unreachable.
+        let branch = if self.host.offline().is_some() { None } else { self.workspace.as_ref().and_then(|w| w.branch.clone()) };
         match branch {
             Some(b) => self.status.set(
                 StatusItem::new("status.scm.branch", b)
@@ -1372,6 +1419,7 @@ impl Workbench {
         );
         crate::scm::decorate_status(self);
         crate::trust::decorate_status(self);
+        crate::host::ui::decorate_status(self);
     }
 
     pub fn request_redraw_soon(&self, cx: &mut Cx) {
@@ -1384,24 +1432,54 @@ pub fn keybindings_path() -> PathBuf {
     ferrum_workspace::settings::config_dir().join("keybindings.json")
 }
 
-/// Build the workspace services for `root` (all background, watcher-driven).
+/// Build the workspace services for the local folder `root` (all background, watcher-driven).
 pub fn make_workspace(root: &Path, waker: &Waker, watcher: Option<&Watcher>, settings: &Settings, trusted: bool) -> Workspace {
+    use crate::host::services::{HostFinder, HostGit, HostTree};
     let cfg = FileTreeConfig {
         exclude_globs: settings.files_exclude(),
         use_trash: settings.get_bool("files.enableTrash"),
     };
-    let mut tree = FileTree::new(root.to_path_buf(), cfg, waker.clone());
-    if let Some(w) = watcher {
-        tree.set_watcher(w.clone());
-    }
-    let finder = FileFinder::new(root.to_path_buf(), waker.clone());
-    let git = GitService::new(root.to_path_buf(), waker.clone(), watcher.cloned());
+    let tree_cfg = Some((cfg.exclude_globs.clone(), cfg.use_trash));
+    let tree = HostTree::local(root.to_path_buf(), cfg, waker.clone(), watcher);
+    let finder = HostFinder::Local(FileFinder::new(root.to_path_buf(), waker.clone()));
+    let mut git = HostGit::local(root.to_path_buf(), waker.clone(), watcher);
     git.set_trusted(trusted);
     Workspace {
-        root: root.to_path_buf(),
+        root: crate::host::HostPath::Local(root.to_path_buf()),
         tree,
         finder,
         git,
         branch: None,
+        remote_watcher: None,
+        generation: 0,
+        tree_cfg,
+    }
+}
+
+/// Build the workspace services for the remote folder `root` on `conn`: the server lists,
+/// watches, indexes and runs git; the client keeps the explorer model.
+pub fn make_remote_workspace(conn: &ferrum_remote::Connection, generation: u64, root: &ferrum_remote::RemotePath, waker: &Waker, settings: &Settings, trusted: bool) -> Workspace {
+    use crate::host::services::{HostFinder, HostGit, HostTree};
+    let cfg = FileTreeConfig {
+        exclude_globs: settings.files_exclude(),
+        use_trash: settings.get_bool("files.enableTrash"),
+    };
+    let tree_cfg = Some((cfg.exclude_globs.clone(), cfg.use_trash));
+    let watcher = ferrum_remote::RemoteWatcher::new(conn, waker.clone());
+    // The workspace settings file is read again when it changes.
+    watcher.watch_file(&root.join_str(".vscode/settings.json"));
+    let tree = HostTree::remote(conn, root.clone(), cfg, waker.clone(), Some(&watcher));
+    let finder = HostFinder::Remote(crate::host::services::remote_finder(conn, root, waker));
+    let mut git = HostGit::remote(crate::host::services::remote_git(conn, root, waker));
+    git.set_trusted(trusted);
+    Workspace {
+        root: crate::host::HostPath::Remote(root.clone()),
+        tree,
+        finder,
+        git,
+        branch: None,
+        remote_watcher: Some(watcher),
+        generation,
+        tree_cfg,
     }
 }

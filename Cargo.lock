@@ -717,6 +717,7 @@ dependencies = [
  "ferrum-gfx",
  "ferrum-lsp",
  "ferrum-platform",
+ "ferrum-remote",
  "ferrum-syntax",
  "ferrum-term",
  "ferrum-text",

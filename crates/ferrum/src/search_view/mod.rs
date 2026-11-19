@@ -1,9 +1,11 @@
 //! Project-wide Search side bar view (ctrl+shift+f): query / replace / glob inputs, streamed
 //! results as a virtualised file -> match tree, replace through buffers or on disk.
 //!
-//! Disk results come from `ferrum_workspace::search::Search` (cancellable, streaming);
+//! Disk results come from the host's search (`host::services::HostSearchHandle`: the local
+//! `ferrum_workspace::search::Search`, or the server's inside WSL; cancellable, streaming);
 //! matches in open *dirty* buffers are computed from the buffer text on a worker thread and
-//! take precedence over the disk results for those paths.
+//! take precedence over the disk results for those paths. A remote replace rewrites files
+//! on the server, after checking (stat) that each is still what was searched.
 
 mod glob;
 mod replace;
@@ -21,12 +23,14 @@ use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
 use ferrum_text::{Buffer, Finder, Rope};
 use crate::docs::{DiskStamp, DocId};
-use ferrum_workspace::search::{FileMatches, FileStamp, LineMatch, Search, SearchEvent, SearchHandle, SearchQuery};
+use crate::host::HostPath;
+use crate::host::services::{HostSearchEvent, HostSearchHandle, HostStamp};
+use ferrum_workspace::search::{FileMatches, FileStamp, LineMatch, SearchQuery};
 use replace::{Expect, FileJob, ResultStamp, Target};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -80,7 +84,7 @@ struct FileResult {
     /// What the matches were computed from (open document version / disk stamp): a replace
     /// refuses to act on a file that is no longer that.
     stamp: ResultStamp,
-    path: PathBuf,
+    path: HostPath,
     name: String,
     dir: String,
     matches: Vec<LineMatch>,
@@ -99,7 +103,7 @@ enum BufEvent {
 }
 
 struct PendingSelect {
-    path: PathBuf,
+    path: HostPath,
     line: u64,
     text: String,
     range: std::ops::Range<usize>,
@@ -121,20 +125,24 @@ pub struct SearchView {
     rows: Vec<Row>,
     file_row_start: Vec<usize>,
     rows_dirty: bool,
-    selected: Option<(PathBuf, Option<usize>)>,
+    selected: Option<(HostPath, Option<usize>)>,
     status: Status,
-    handle: Option<SearchHandle>,
+    handle: Option<HostSearchHandle>,
     disk_done: bool,
     buf_rx: Option<Receiver<BufEvent>>,
     buf_cancel: Option<Arc<AtomicBool>>,
     buf_done: bool,
     buf_truncated: bool,
-    dirty_paths: HashSet<PathBuf>,
+    dirty_paths: HashSet<HostPath>,
     query_used: Option<SearchQuery>,
     pending_start: Option<Instant>,
-    replace_tx: Sender<Vec<(PathBuf, Result<usize, String>)>>,
-    replace_rx: Receiver<Vec<(PathBuf, Result<usize, String>)>>,
+    replace_tx: Sender<Vec<(HostPath, Result<usize, String>)>>,
+    replace_rx: Receiver<Vec<(HostPath, Result<usize, String>)>>,
     replace_busy: u32,
+    /// Replaces running on the server (stat check, then the rewrite).
+    remote_replaces: Vec<RemoteReplaceJob>,
+    /// The host connection generation the results came from (a reconnect clears them).
+    results_generation: u64,
     pending_select: Option<PendingSelect>,
     scroll: f32,
     row_h: f32,
@@ -149,7 +157,62 @@ pub struct SearchView {
     preview_cache: HashMap<(usize, usize, usize), String>,
     preview_sig: (String, bool, String),
     /// Match-line count per file when it was inserted (to detect dismissed matches).
-    original: HashMap<PathBuf, usize>,
+    original: HashMap<HostPath, usize>,
+}
+
+/// A replace on the server: every file is first stat'ed (it must still be what was
+/// searched), then the unchanged ones are rewritten by the server's `replace_in_files`.
+struct RemoteReplaceJob {
+    docs: ferrum_remote::RemoteDocs,
+    /// Stat request id -> (file, the stamp the search saw).
+    stats: HashMap<u64, (ferrum_remote::RemotePath, Option<ferrum_remote::DiskStamp>)>,
+    unchanged: Vec<ferrum_remote::RemotePath>,
+    stale: Vec<HostPath>,
+    run: Option<ferrum_remote::RemoteReplace>,
+    query: SearchQuery,
+    replacement: String,
+    conn: ferrum_remote::Connection,
+}
+
+impl RemoteReplaceJob {
+    /// Advance; the outcomes once finished.
+    fn poll(&mut self, waker: &crate::workbench::Waker) -> Option<Vec<(HostPath, Result<usize, String>)>> {
+        for ev in self.docs.poll() {
+            if let ferrum_remote::DocEvent::Stat { id, stamp } = ev
+                && let Some((p, want)) = self.stats.remove(&id)
+            {
+                if want.is_some() && stamp == want {
+                    self.unchanged.push(p);
+                } else {
+                    self.stale.push(HostPath::Remote(p));
+                }
+            }
+        }
+        if let Some(why) = self.docs.dead()
+            && !self.stats.is_empty()
+        {
+            let all: Vec<HostPath> = self.stats.drain().map(|(_, (p, _))| HostPath::Remote(p)).chain(self.unchanged.drain(..).map(HostPath::Remote)).collect();
+            return Some(all.into_iter().map(|p| (p, Err(why.clone()))).collect());
+        }
+        if !self.stats.is_empty() {
+            return None;
+        }
+        let stale_out = |s: &mut Vec<HostPath>| s.drain(..).map(|p| (p, Err("file changed since the search".to_string()))).collect::<Vec<_>>();
+        if self.unchanged.is_empty() && self.run.is_none() {
+            return Some(stale_out(&mut self.stale));
+        }
+        if self.run.is_none() {
+            let files = std::mem::take(&mut self.unchanged);
+            self.run = Some(ferrum_remote::RemoteSearch::replace_in_files(&self.conn, &self.query, &self.replacement, &files, waker.clone()));
+        }
+        let r = self.run.as_mut()?.poll()?;
+        let mut out = stale_out(&mut self.stale);
+        match r {
+            Ok(v) => out.extend(v.into_iter().map(|o| (HostPath::Remote(o.path), o.result))),
+            Err(e) => out.push((HostPath::Remote(ferrum_remote::RemotePath::default()), Err(e))),
+        }
+        Some(out)
+    }
 }
 
 impl Default for SearchView {
@@ -207,6 +270,8 @@ impl SearchView {
             replace_tx,
             replace_rx,
             replace_busy: 0,
+            remote_replaces: Vec::new(),
+            results_generation: 0,
             pending_select: None,
             scroll: 0.0,
             row_h: 22.0,
@@ -331,25 +396,38 @@ impl SearchView {
             self.status = Status::Error("Open a folder to search.".into());
             return;
         };
+        if let Some(why) = wb.host.offline() {
+            self.status = Status::Error(why);
+            return;
+        }
+        self.results_generation = wb.host.generation();
         // Dirty open buffers are searched from memory; their disk copies are ignored.
+        // (Documents are local files: a remote workspace has none to search here.)
         let mut bufs: Vec<(PathBuf, Rope, DocId, u64)> = Vec::new();
+        let local_root = root.as_local().map(std::path::Path::to_path_buf);
         for d in wb.docs.iter() {
             if d.is_ready()
                 && d.buffer.is_dirty()
                 && !d.large
                 && d.buffer.len_bytes() <= MAX_BUFFER_BYTES
                 && let Some(p) = d.path()
-                && p.starts_with(&root)
+                && let Some(lr) = local_root.as_deref()
+                && p.starts_with(lr)
                 && d.untitled.is_none()
             {
-                self.dirty_paths.insert(p.to_path_buf());
+                self.dirty_paths.insert(HostPath::Local(p.to_path_buf()));
                 bufs.push((p.to_path_buf(), d.buffer.rope().clone(), d.id, d.buffer.version()));
             }
         }
         self.status = Status::Searching;
         self.buf_truncated = false;
         self.disk_done = false;
-        self.handle = Some(Search::start(root.clone(), q.clone(), wb.waker.clone()));
+        self.handle = HostSearchHandle::start(wb.host.conn(), &root, q.clone(), wb.waker.clone());
+        if self.handle.is_none() {
+            self.status = Status::Error(wb.host.offline().unwrap_or_else(|| "The search is not available.".into()));
+            return;
+        }
+        let root = local_root.unwrap_or_default();
         if bufs.is_empty() {
             self.buf_done = true;
         } else {
@@ -369,17 +447,17 @@ impl SearchView {
         self.files.iter().map(|f| f.matches.iter().map(|m| m.ranges.len().max(1)).sum::<usize>()).sum()
     }
 
-    fn insert_file(&mut self, fm: FileMatches, stamp: ResultStamp, root: &Path) {
+    fn insert_file(&mut self, path: HostPath, matches: Vec<LineMatch>, stamp: ResultStamp, root: &HostPath) {
         self.preview_cache.clear();
         let (name, dir) = {
-            let rel = fm.path.strip_prefix(root).unwrap_or(&fm.path);
-            (
-                rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                rel.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
-            )
+            let rel = path.relative_to(root).unwrap_or_else(|| path.display());
+            match rel.rfind(['/', '\\']) {
+                Some(i) => (rel[i + 1..].to_string(), rel[..i].to_string()),
+                None => (rel, String::new()),
+            }
         };
-        self.original.insert(fm.path.clone(), fm.matches.iter().map(|m| m.ranges.len().max(1)).sum());
-        let fr = FileResult { stamp, path: fm.path, name, dir, matches: fm.matches, collapsed: false };
+        self.original.insert(path.clone(), matches.iter().map(|m| m.ranges.len().max(1)).sum());
+        let fr = FileResult { stamp, path, name, dir, matches, collapsed: false };
         match self.files.binary_search_by(|f| f.path.cmp(&fr.path)) {
             Ok(i) => self.files[i] = fr,
             Err(i) => self.files.insert(i, fr),
@@ -388,27 +466,41 @@ impl SearchView {
     }
 
     fn poll_results(&mut self, wb: &Workbench) -> bool {
-        let root = wb.workspace.as_ref().map(|w| w.root.clone()).unwrap_or_default();
+        let root = wb.workspace.as_ref().map(|w| w.root.clone()).unwrap_or(HostPath::Local(PathBuf::new()));
         let mut changed = false;
+        // Results of a connection that is gone must not look live.
+        if self.results_generation != wb.host.generation() && (!self.files.is_empty() || self.handle.is_some()) {
+            self.cancel_running();
+            self.clear_results();
+            self.status = Status::Idle;
+            self.results_generation = wb.host.generation();
+            changed = true;
+        }
         if let Some(h) = self.handle.as_mut() {
             for e in h.poll() {
                 changed = true;
                 match e {
-                    SearchEvent::Files(fs) => {
+                    HostSearchEvent::Files(fs) => {
                         for f in fs {
                             if !self.dirty_paths.contains(&f.path) {
-                                let st = ResultStamp::Disk(f.stamp);
-                                self.insert_file(f, st, &root);
+                                let st = match f.stamp {
+                                    Some(HostStamp::Remote(s)) => ResultStamp::Remote(Some(s)),
+                                    Some(HostStamp::Local(s)) => ResultStamp::Disk(Some(s)),
+                                    None if f.path.is_remote() => ResultStamp::Remote(None),
+                                    None => ResultStamp::Disk(None),
+                                };
+                                let matches = f.matches.into_iter().map(|m| LineMatch { line_number: m.line_number, line_text: m.line_text, ranges: m.ranges, offset: m.offset }).collect();
+                                self.insert_file(f.path, matches, st, &root);
                             }
                         }
                     }
-                    SearchEvent::Done { truncated, .. } => {
+                    HostSearchEvent::Done { truncated } => {
                         self.disk_done = true;
                         if truncated {
                             self.status = Status::Done { truncated: true };
                         }
                     }
-                    SearchEvent::Error(e) => {
+                    HostSearchEvent::Error(e) => {
                         self.disk_done = true;
                         self.status = Status::Error(e);
                     }
@@ -422,7 +514,7 @@ impl SearchView {
                 match e {
                     BufEvent::Files(fs) => {
                         for (f, id, version) in fs {
-                            self.insert_file(f, ResultStamp::Doc { id, version }, &root);
+                            self.insert_file(HostPath::Local(f.path), f.matches, ResultStamp::Doc { id, version }, &root);
                         }
                     }
                     BufEvent::Done { truncated } => {
@@ -456,7 +548,7 @@ impl SearchView {
         self.rows_dirty = false;
     }
 
-    fn row_of(&self, key: &(PathBuf, Option<usize>)) -> Option<usize> {
+    fn row_of(&self, key: &(HostPath, Option<usize>)) -> Option<usize> {
         let fi = self.files.binary_search_by(|f| f.path.cmp(&key.0)).ok()?;
         let start = *self.file_row_start.get(fi)?;
         match key.1 {
@@ -527,7 +619,7 @@ impl SearchView {
         let path = f.path.clone();
         match r.mi {
             None => {
-                wb.open_file(cx, &path, OpenOptions { preview, focus, ..Default::default() });
+                wb.open_host_file(cx, &path, OpenOptions { preview, focus, ..Default::default() });
             }
             Some(mi) => {
                 let m = &f.matches[mi];
@@ -535,8 +627,8 @@ impl SearchView {
                 // Character column of the match start (the line text may be truncated; the
                 // editor fix-up below uses the real buffer line).
                 let col = m.line_text[..rg.start.min(m.line_text.len())].chars().count() as u32 + 1;
-                self.pending_select = Some(PendingSelect { path: path.clone(), line: m.line_number, text: m.line_text.clone(), range: rg, offset: m.offset });
-                wb.open_file(
+                self.pending_select = path.as_local().map(|_| PendingSelect { path: path.clone(), line: m.line_number, text: m.line_text.clone(), range: rg, offset: m.offset });
+                wb.open_host_file(
                     cx,
                     &path,
                     OpenOptions { preview, focus, goto: Some((m.line_number as u32, col)), ..Default::default() },
@@ -549,7 +641,8 @@ impl SearchView {
     /// Select the match text in the editor once the document is loaded.
     fn apply_pending_select(&mut self, wb: &mut Workbench) -> bool {
         let Some(p) = &self.pending_select else { return false };
-        let norm = crate::docs::normalize_path(&p.path);
+        let Some(local) = p.path.as_local() else { return false };
+        let norm = crate::docs::normalize_path(local);
         let Some(id) = wb.docs.by_path(&norm) else { return false };
         let ready = wb.docs.get(id).is_some_and(|d| d.is_ready());
         if !ready {
@@ -653,7 +746,8 @@ impl SearchView {
         let q = self.query_used.clone().unwrap_or_else(|| self.build_query());
         let replacement = self.replace.text().to_string();
         let mut disk = Vec::new();
-        let mut stale: HashSet<PathBuf> = HashSet::new();
+        let mut remote: Vec<(ferrum_remote::RemotePath, Option<ferrum_remote::DiskStamp>)> = Vec::new();
+        let mut stale: HashSet<HostPath> = HashSet::new();
         // One Replace All is one action: every open document's edits share a group.
         let ctx = ferrum_text::oplog::EditContext::new(
             ferrum_text::oplog::Author::Tool(ferrum_text::oplog::ToolKind::Search),
@@ -661,7 +755,20 @@ impl SearchView {
         );
         let prev_ctx = wb.edit_ctx.replace(ctx);
         for j in &jobs {
-            let norm = crate::docs::normalize_path(&j.path);
+            let Some(local) = j.path.as_local() else {
+                // A file in WSL: rewritten by the server. Single matches need the document
+                // Only whole files here.
+                if j.targets.is_some() {
+                    wb.notify(Level::Info, "Replacing single matches in WSL files is not available yet; use Replace All in this file.");
+                    stale.insert(j.path.clone());
+                    continue;
+                }
+                if let (Some(p), ResultStamp::Remote(s)) = (j.path.as_remote(), j.stamp) {
+                    remote.push((p.clone(), s));
+                }
+                continue;
+            };
+            let norm = crate::docs::normalize_path(local);
             let open = wb
                 .docs
                 .by_path(&norm)
@@ -675,6 +782,7 @@ impl SearchView {
                             !d.buffer.is_dirty()
                                 && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len }))
                         }
+                        ResultStamp::Remote(_) => false,
                     });
                     if !fresh {
                         stale.insert(j.path.clone());
@@ -702,6 +810,23 @@ impl SearchView {
             }
         }
         wb.edit_ctx = prev_ctx;
+        if !remote.is_empty()
+            && let Some(conn) = wb.host.conn().cloned()
+        {
+            let docs = ferrum_remote::RemoteDocs::new(&conn, wb.waker.clone());
+            let stats = remote.into_iter().map(|(p, s)| (docs.stat(&p), (p, s))).collect();
+            self.remote_replaces.push(RemoteReplaceJob {
+                docs,
+                stats,
+                unchanged: Vec::new(),
+                stale: Vec::new(),
+                run: None,
+                query: q.clone(),
+                replacement: replacement.clone(),
+                conn,
+            });
+            self.replace_busy += 1;
+        }
         if !disk.is_empty() {
             let tx = self.replace_tx.clone();
             let waker = wb.waker.clone();
@@ -736,8 +861,8 @@ impl SearchView {
             }
             if let Some(fi) = self.files.iter().position(|f| f.path == j.path) {
                 // The edit was ours: the surviving results describe the new text.
-                let norm = crate::docs::normalize_path(&j.path);
-                if let Some(id) = wb.docs.by_path(&norm)
+                let norm = j.path.as_local().map(crate::docs::normalize_path);
+                if let Some(id) = norm.and_then(|n| wb.docs.by_path(&n))
                     && let Some(d) = wb.docs.get(id)
                 {
                     self.files[fi].stamp = ResultStamp::Doc { id, version: d.buffer.version() };
@@ -1114,7 +1239,18 @@ impl SidebarView for SearchView {
                 wb.timers.request(cx, t.saturating_duration_since(Instant::now()), TIMER_SEARCH);
             }
         }
-        let done: Vec<_> = self.replace_rx.try_iter().collect();
+        let mut done: Vec<_> = self.replace_rx.try_iter().collect();
+        let waker = wb.waker.clone();
+        let mut i = 0;
+        while i < self.remote_replaces.len() {
+            match self.remote_replaces[i].poll(&waker) {
+                Some(out) => {
+                    self.remote_replaces.remove(i);
+                    done.push(out);
+                }
+                None => i += 1,
+            }
+        }
         for batch in done {
             self.replace_busy = self.replace_busy.saturating_sub(1);
             redraw = true;
@@ -1124,11 +1260,15 @@ impl SidebarView for SearchView {
                     && let Some(f) = self.files.iter_mut().find(|f| f.path == p)
                 {
                     // Our own rewrite: the surviving results describe the new file.
-                    f.stamp = ResultStamp::Disk(FileStamp::of(&p));
+                    f.stamp = match p.as_local() {
+                        Some(l) => ResultStamp::Disk(FileStamp::of(l)),
+                        // Unknown until searched again (a later replace is refused meanwhile).
+                        None => ResultStamp::Remote(None),
+                    };
                 }
                 if let Err(e) = r {
                     failed = true;
-                    wb.notify(Level::Error, &format!("Replace failed in {}: {e}", p.display()));
+                    wb.notify(Level::Error, &format!("Replace failed in {}: {e}", crate::pathfmt::host_path(&p)));
                 }
             }
             if failed {
@@ -1164,7 +1304,7 @@ impl SidebarView for SearchView {
             "results": self.total_matches(),
             "fileCount": self.files.len(),
             "files": self.files.iter().map(|f| json!({
-                "path": f.path.to_string_lossy(),
+                "path": f.path.display(),
                 "matches": f.matches.iter().map(|m| json!({"line": m.line_number, "text": m.line_text, "ranges": m.ranges.len()})).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "selected": self.selected.as_ref().map(|(p, m)| json!({"path": p.to_string_lossy(), "match": m})),

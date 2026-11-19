@@ -8,6 +8,13 @@
 //! Rules kept: no pty is spawned until the panel is first shown; the model snapshot is
 //! taken once per painted frame; the cursor only blinks while the view and window are
 //! focused (and stops after 10 s of inactivity); resizes are debounced.
+//!
+//! Sessions run on the window's host (`host::term::HostTerminal`): on a WSL host the default
+//! terminal is the distribution user's shell running inside the distribution (cwd = the
+//! remote folder, the login-shell environment), `Terminal: Create New Terminal (Local)`
+//! opens a local shell beside it. A remote terminal answers selection / link / find queries
+//! asynchronously: the view remembers what it asked ([`Ask`]) and finishes the action when
+//! the answer arrives, never waiting.
 
 mod boxdraw;
 mod cmds;
@@ -23,11 +30,12 @@ use crate::workbench::views::PanelView;
 use crate::workbench::{Focus, TIMER_USER_BASE, Workbench};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, TextInputStyle};
 use ferrum_gfx::{Color, Cx, Event, FontId, FontSpec, Point, Rect, Scene};
-use ferrum_term::{CursorShape, Palette, RenderBuf, SearchMatch, Terminal, TerminalConfig};
+use crate::host::term::{Answer, HostTermEvent, HostTerminal};
+use ferrum_term::{CursorShape, Palette, RenderBuf, SearchMatch, TerminalConfig};
 use grid::{GridStyle, RowCache, col, edge};
 use serde_json::{Value, json};
 use std::any::Any;
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const ID: &str = "terminal";
@@ -99,14 +107,39 @@ fn read_settings(wb: &Workbench) -> TermSettings {
     }
 }
 
+/// What a pending asynchronous terminal query is for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Ask {
+    /// Copy the selection to the clipboard.
+    Copy,
+    /// Ctrl+click: open the link.
+    OpenLink,
+    /// Ctrl+hover: show the link target in the status bar.
+    HoverLink,
+    /// Find: highlight the match.
+    Find,
+    /// `runSelectedText` from the terminal selection.
+    RunSelected,
+    /// Scripted dump-state (`selection`).
+    Dump,
+}
+
 /// One terminal session.
 pub(crate) struct Tab {
-    pub term: Terminal,
+    pub term: HostTerminal,
     pub buf: RenderBuf,
     pub rows: Vec<RowCache>,
     pub title: String,
     pub shell_name: String,
-    pub cwd: Option<PathBuf>,
+    pub cwd: Option<crate::host::HostPath>,
+    /// Asynchronous queries in flight (remote terminals): request id -> purpose.
+    pub asks: HashMap<u64, Ask>,
+    /// The last selected text a remote terminal reported (dump-state).
+    pub last_selection: Option<String>,
+    /// The session ended without an exit status (connection lost): why.
+    pub lost: Option<String>,
+    /// The host generation the session was started on (0 = local).
+    pub generation: u64,
     /// `Some(code)` once the shell exited and the tab is kept open for a non-zero code.
     pub exited: Option<Option<i32>>,
     pub bell_until: Option<Instant>,
@@ -169,6 +202,8 @@ pub struct TerminalView {
     /// Lines `runSelectedText` asked for before any shell existed: sent once it is spawned.
     pending_text: Vec<String>,
     spawn_failed: bool,
+    /// The next new terminal is a LOCAL shell even on a remote host.
+    want_local: bool,
     /// The user deliberately opened a terminal (toggle / new / focus command, Enter or a
     /// click on the placeholder). A panel that is merely visible because the layout was
     /// restored never spawns a shell on its own.
@@ -210,6 +245,7 @@ impl TerminalView {
             want_new: 0,
             pending_text: Vec::new(),
             spawn_failed: false,
+            want_local: false,
             user_started: false,
             settings: TermSettings {
                 font_size: 14.0,
@@ -255,6 +291,12 @@ impl TerminalView {
         self.want_new += 1;
         self.spawn_failed = false;
         self.user_started = true;
+    }
+
+    /// Ask for one more LOCAL terminal (on a remote host: a shell on this machine).
+    pub fn request_new_local(&mut self) {
+        self.want_local = true;
+        self.request_new();
     }
 
     /// Send `text` + Enter to the active shell; with no shell yet, one is created and the
@@ -348,7 +390,36 @@ impl TerminalView {
     // ------------------------------------------------------------------ tabs
 
     fn spawn_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
-        let cwd = wb.workspace.as_ref().map(|w| w.root.clone()).filter(|p| p.is_dir());
+        let local = std::mem::take(&mut self.want_local);
+        // The window's host: inside WSL the default shell is the distro user's shell, in
+        // the remote folder, with the login-shell environment (the server's base).
+        if !local && wb.host.is_remote() {
+            let Some(conn) = wb.host.conn().cloned() else {
+                self.spawn_failed = true;
+                let why = wb.host.offline().unwrap_or_default();
+                wb.notify(Level::Warning, &format!("Cannot start a terminal: {why}"));
+                return;
+            };
+            let r = wb.host.remote();
+            let env_shell = r.and_then(|r| r.env.as_ref()).map(|e| e.shell.clone()).filter(|s| !s.is_empty());
+            // `terminal.integrated.shell.linux` / `shellArgs.linux` apply inside the distro
+            // (restricted keys: the user's values only while the folder is untrusted).
+            let shell = wb.settings.terminal_shell().filter(|s| s.starts_with('/'));
+            let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
+            let shell_name = shell
+                .clone()
+                .or(env_shell)
+                .map(|s| s.rsplit('/').next().unwrap_or("sh").to_string())
+                .unwrap_or_else(|| "sh".into());
+            let cwd = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned());
+            let cfg = ferrum_remote::RemoteTerminalConfig { shell, args, cwd, env: Vec::new(), cols, rows, scrollback_lines: self.settings.scrollback, ..Default::default() };
+            let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
+            term.set_palette(self.style.pal.clone());
+            let generation = wb.host.generation();
+            self.push_tab(term, shell_name, cols, rows, generation);
+            return;
+        }
+        let cwd = wb.workspace.as_ref().and_then(|w| w.local_root()).filter(|p| p.is_dir());
         let (shell, args, shell_name) = if cfg!(windows) {
             match windows_shell(wb) {
                 Ok(c) => (Some(c.program), c.args, c.name),
@@ -378,35 +449,44 @@ impl TerminalView {
             scrollback_lines: self.settings.scrollback,
             ..TerminalConfig::default()
         };
-        match Terminal::spawn(cfg, wb.waker.clone()) {
+        match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
             Ok(term) => {
                 term.set_palette(self.style.pal.clone());
-                self.tabs.push(Tab {
-                    term,
-                    buf: RenderBuf::new(),
-                    rows: Vec::new(),
-                    title: String::new(),
-                    shell_name,
-                    cwd: None,
-                    exited: None,
-                    bell_until: None,
-                    dims: (cols, rows),
-                    pending: None,
-                    last_resize: Instant::now(),
-                    wakes_seen: 0,
-                    selecting: false,
-                    reported: None,
-                    wheel_accum: 0.0,
-                    find_match: None,
-                });
-                self.active = self.tabs.len() - 1;
-                self.touch();
+                let name = if wb.host.is_remote() { format!("{shell_name} (local)") } else { shell_name };
+                self.push_tab(term, name, cols, rows, 0);
             }
             Err(e) => {
                 self.spawn_failed = true;
                 wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
             }
         }
+    }
+
+    fn push_tab(&mut self, term: HostTerminal, shell_name: String, cols: u16, rows: u16, generation: u64) {
+        self.tabs.push(Tab {
+            term,
+            buf: RenderBuf::new(),
+            rows: Vec::new(),
+            title: String::new(),
+            shell_name,
+            cwd: None,
+            asks: HashMap::new(),
+            last_selection: None,
+            lost: None,
+            generation,
+            exited: None,
+            bell_until: None,
+            dims: (cols, rows),
+            pending: None,
+            last_resize: Instant::now(),
+            wakes_seen: 0,
+            selecting: false,
+            reported: None,
+            wheel_accum: 0.0,
+            find_match: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.touch();
     }
 
     /// Close (kill) tab `i`. Hides the panel when it was the last one.
@@ -458,11 +538,12 @@ impl TerminalView {
     /// Tell each pty whether its output is being looked at, so output in a terminal that is
     /// not painted (panel hidden, other panel / terminal tab active, window occluded) never
     /// wakes the UI, and an unfocused window only gets slow updates.
-    fn sync_visibility(&self, wb: &Workbench, cx: &Cx) {
+    fn sync_visibility(&mut self, wb: &Workbench, cx: &Cx) {
         use ferrum_term::Visibility;
         let shown = wb.panel.visible && wb.panel.active_id() == Some(ID) && !cx.is_occluded();
-        for (i, t) in self.tabs.iter().enumerate() {
-            let v = if !shown || i != self.active {
+        let active = self.active;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            let v = if !shown || i != active {
                 Visibility::Hidden
             } else if !wb.window_focused {
                 Visibility::Throttled
@@ -474,9 +555,16 @@ impl TerminalView {
     }
 
     fn process_events(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
-        use ferrum_term::TermEvent;
         let mut redraw = false;
         let mut to_close: Vec<usize> = Vec::new();
+        let mut run: Vec<String> = Vec::new();
+        // Sessions of an older connection are gone after a reconnect: close their tabs.
+        let generation = wb.host.generation();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.term.is_remote() && tab.generation != generation {
+                to_close.push(i);
+            }
+        }
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let wc = tab.term.wake_count();
             if wc != tab.wakes_seen {
@@ -489,17 +577,54 @@ impl TerminalView {
             for ev in tab.term.poll() {
                 redraw = true;
                 match ev {
-                    TermEvent::Title(t) => tab.title = t,
-                    TermEvent::Bell => {
+                    HostTermEvent::Title(t) => tab.title = t,
+                    HostTermEvent::Bell => {
                         tab.bell_until = Some(Instant::now() + BELL_FLASH);
                         wb.timers.request(cx, BELL_FLASH + Duration::from_millis(50), TIMER_BELL);
                     }
-                    TermEvent::Exit(code) => match code {
+                    HostTermEvent::Exit(code) => match code {
                         Some(0) | None => to_close.push(i),
                         Some(_) => tab.exited = Some(code),
                     },
-                    TermEvent::CwdChanged(p) => tab.cwd = Some(p),
-                    TermEvent::ClipboardStoreBlocked { .. } => {
+                    // The connection is gone: keep the tab (its last screen) marked, so the
+                    // user sees what happened; a reconnect closes it.
+                    HostTermEvent::Failed(why) => {
+                        tab.lost = Some(why);
+                        tab.exited = Some(None);
+                    }
+                    HostTermEvent::Reply { id, text, text2, flag, span } => {
+                        let Some(ask) = tab.asks.remove(&id) else { continue };
+                        match ask {
+                            Ask::Copy => {
+                                if let Some(t) = text.filter(|t| !t.is_empty()) {
+                                    cx.clipboard_set(t);
+                                }
+                            }
+                            Ask::Dump => tab.last_selection = text,
+                            Ask::RunSelected => {
+                                if let Some(t) = text.filter(|t| !t.is_empty()) {
+                                    run.push(t);
+                                }
+                            }
+                            Ask::OpenLink => {
+                                if let Some(info) = crate::host::term::link_from_reply(text, text2, flag)
+                                    && !input::open_uri(&info.uri)
+                                {
+                                    wb.notify(Level::Warning, "Only http and https links can be opened from the terminal.");
+                                }
+                            }
+                            Ask::HoverLink => {
+                                let shown = crate::host::term::link_from_reply(text, text2, flag).map(|info| input::link_text(&info));
+                                match shown {
+                                    Some(t) => wb.status.set(crate::statusbar::StatusItem::new("terminal.link", t).left(-1000)),
+                                    None => wb.status.remove("terminal.link"),
+                                }
+                            }
+                            Ask::Find => tab.find_match = crate::host::term::match_from_span(span),
+                        }
+                    }
+                    HostTermEvent::CwdChanged(p) => tab.cwd = Some(p),
+                    HostTermEvent::ClipboardStoreBlocked => {
                         if !self.osc52_notified {
                             self.osc52_notified = true;
                             wb.notify(
@@ -508,14 +633,32 @@ impl TerminalView {
                             );
                         }
                     }
-                    TermEvent::ClipboardStore(_) => {}
+                    HostTermEvent::ClipboardStore(_) => {}
                 }
             }
         }
+        to_close.sort_unstable();
+        to_close.dedup();
         for i in to_close.into_iter().rev() {
             self.close_tab(i, wb, cx);
         }
+        for t in run {
+            self.run_text(t);
+        }
         redraw
+    }
+
+    /// Ask the active terminal for its selected text for `why` (answered now locally, by
+    /// a later reply remotely).
+    pub(crate) fn ask_selection(&mut self, why: Ask) -> Option<String> {
+        let tab = self.tabs.get_mut(self.active)?;
+        match tab.term.selection_text() {
+            Answer::Now(t) => t,
+            Answer::Later(id) => {
+                tab.asks.insert(id, why);
+                None
+            }
+        }
     }
 
     // ------------------------------------------------------------------ painting helpers
@@ -706,6 +849,9 @@ impl PanelView for TerminalView {
             }),
             "screen": self.tabs.get(self.active).map(|t| (0..t.buf.rows).map(|r| t.buf.row_text(r)).collect::<Vec<_>>()),
             "tabs": self.tabs.iter().map(|t| json!({
+                "remote": t.term.is_remote(),
+                "lost": t.lost,
+                "pid": t.term.pid(),
                 "wakes": t.term.wake_count(),
                 "visibility": format!("{:?}", t.term.visibility()),
                 "title": t.display_title(),
@@ -716,8 +862,11 @@ impl PanelView for TerminalView {
                 "ptyRows": t.dims.1,
                 "scrollOffset": t.buf.scroll_offset,
                 "altScreen": t.buf.flags.alt_screen,
-                "selection": t.term.selection_text(),
-                "cwd": t.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "selection": match t.term.selection_text() {
+                    Answer::Now(s) => s,
+                    Answer::Later(_) => t.last_selection.clone(),
+                },
+                "cwd": t.cwd.as_ref().map(|p| p.display()),
             })).collect::<Vec<_>>(),
         })
     }
@@ -905,7 +1054,10 @@ impl PanelView for TerminalView {
 
         // Exit banner.
         if let Some(code) = self.tabs[active].exited {
-            let msg = format!("[Process exited with code {}] Press any key to close the terminal.", code.unwrap_or(-1));
+            let msg = match &self.tabs[active].lost {
+                Some(_) => format!("[The terminal process is gone: {}] Press any key to close the terminal.", wb.host.offline().unwrap_or_else(|| "the connection was lost".into())),
+                None => format!("[Process exited with code {}] Press any key to close the terminal.", code.unwrap_or(-1)),
+            };
             let bar = Rect::new(rect.x, rect.bottom() - m.px(26.0), rect.w - list_w, m.px(26.0));
             scene.fill_rect(bar, wb.theme.widget_bg);
             let l = cx.text().shape(&msg, FontId::UI, m.ui, wb.theme.error_fg);
@@ -981,6 +1133,6 @@ fn windows_shell(wb: &Workbench) -> Result<ferrum_platform::shell::ShellChoice, 
         default_profile: get("terminal.integrated.defaultProfile.windows").and_then(|v| v.as_str().map(str::to_string)),
         profiles,
     };
-    let forbidden: Vec<std::path::PathBuf> = if wb.is_trusted() { Vec::new() } else { wb.workspace.iter().map(|w| w.root.clone()).collect() };
+    let forbidden: Vec<std::path::PathBuf> = if wb.is_trusted() { Vec::new() } else { wb.workspace.iter().filter_map(|w| w.local_root()).collect() };
     select_here(&s, &forbidden)
 }

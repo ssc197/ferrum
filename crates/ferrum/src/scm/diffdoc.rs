@@ -7,7 +7,7 @@ use crate::docs::bus::EditOrigin;
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_gfx::Cx;
 use ferrum_workspace::git::diff_hunks;
-use std::path::Path;
+use crate::host::HostPath;
 
 /// Merged text + per-row marks. Pure; unit tested.
 pub fn build(head: &str, work: &str) -> (String, Vec<(u32, DiffRow)>) {
@@ -53,11 +53,13 @@ pub fn build(head: &str, work: &str) -> (String, Vec<(u32, DiffRow)>) {
 /// Create / refresh the diff document and open it in a (preview) tab. The document is
 /// virtual (no file identity: LSP, search, session and reopen-closed skip it) and is
 /// refreshed through the workbench edit path, so views keep valid selections.
-pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &Path, head: Option<String>, work: Option<String>) {
+pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &HostPath, head: Option<String>, work: Option<String>) {
     let (text, marks) = build(head.as_deref().unwrap_or(""), work.as_deref().unwrap_or(""));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let id = wb.docs.open_virtual(&format!("diff:{}", path.display()), &format!("{name} (Working Tree)"), "Diff view");
-    let lang = wb.docs.registry.detect(Some(path), None);
+    let name = path.file_name().unwrap_or_default();
+    let key = format!("diff:{}", crate::host::ui::trust_key(&wb.host, path));
+    let id = wb.docs.open_virtual(&key, &format!("{name} (Working Tree)"), "Diff view");
+    // Language from the name only (a remote path is never looked up locally).
+    let lang = wb.docs.registry.detect(Some(std::path::Path::new(&name)), None);
     shared.borrow_mut().diffs.insert(id, marks);
     if let Err(e) = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), EditOrigin::Virtual) {
         log::warn!("diff view refresh: {e}");

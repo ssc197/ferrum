@@ -65,6 +65,29 @@ pub fn path_list<P: AsRef<Path>>(paths: &[P], max: usize) -> String {
     parts.join(", ")
 }
 
+/// One host path for display (a remote path as its Linux path).
+pub fn host_path(p: &crate::host::HostPath) -> String {
+    middle(&escape(&p.display()), MAX_PATH_CHARS)
+}
+
+/// [`path_list`] for host paths.
+pub fn host_path_list(paths: &[crate::host::HostPath], max: usize) -> String {
+    let mut parts: Vec<String> = paths.iter().take(max).map(host_path).collect();
+    if paths.len() > max {
+        parts.push(format!("… and {} more", paths.len() - max));
+    }
+    parts.join(", ")
+}
+
+/// [`path_lines`] for host paths.
+pub fn host_path_lines(paths: &[crate::host::HostPath], max: usize) -> String {
+    let mut parts: Vec<String> = paths.iter().take(max).map(|p| format!("• {}", host_path(p))).collect();
+    if paths.len() > max {
+        parts.push(format!("… and {} more", paths.len() - max));
+    }
+    parts.join("\n")
+}
+
 /// Up to `max` paths, one per line (`• path`), then "… and N more".
 pub fn path_lines<P: AsRef<Path>>(paths: &[P], max: usize) -> String {
     let mut parts: Vec<String> = paths.iter().take(max).map(|p| format!("• {}", path(p.as_ref()))).collect();

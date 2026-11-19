@@ -1,7 +1,9 @@
 //! The Source Control side bar view: commit message box, Commit button and the
 //! Merge / Staged / Changes lists, styled like the Explorer.
 
-use super::{Shared, jobs, letter};
+use super::{Op, Shared, letter, run_op};
+use crate::host::HostPath;
+use crate::host::services::{HostGitStatus, HostRepoState};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::modal::Modal;
@@ -11,10 +13,9 @@ use crate::workbench::views::SidebarView;
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, visible_range};
 use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
-use ferrum_workspace::git::{GitStatusKind, RepoState};
+use ferrum_workspace::git::GitStatusKind;
 use serde_json::{Value, json};
 use std::any::Any;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +44,7 @@ impl Section {
 
 #[derive(Clone, Debug)]
 struct Entry {
-    path: PathBuf,
+    path: HostPath,
     name: String,
     dir: String,
     kind: GitStatusKind,
@@ -85,7 +86,7 @@ pub struct ScmView {
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     groups: [Vec<Entry>; 3],
-    groups_for: Option<Arc<RepoState>>,
+    groups_for: Option<Arc<HostRepoState>>,
     collapsed: [bool; 3],
     rows: Vec<RowKind>,
     selected: Option<usize>,
@@ -95,7 +96,7 @@ pub struct ScmView {
     seen_commit_seq: u64,
 }
 
-fn build_groups(st: Option<&RepoState>) -> [Vec<Entry>; 3] {
+fn build_groups(st: Option<&HostRepoState>) -> [Vec<Entry>; 3] {
     let mut groups: [Vec<Entry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let Some(st) = st else { return groups };
     let mut paths: Vec<_> = st.statuses.iter().collect();
@@ -121,11 +122,12 @@ fn build_groups(st: Option<&RepoState>) -> [Vec<Entry>; 3] {
     groups
 }
 
-fn rel_dir(root: &Path, p: &Path) -> (String, String) {
-    let rel = p.strip_prefix(root).unwrap_or(p);
-    let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let dir = rel.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    (name, dir)
+fn rel_dir(root: &HostPath, p: &HostPath) -> (String, String) {
+    let rel = p.relative_to(root).unwrap_or_else(|| p.display());
+    match rel.rfind('/') {
+        Some(i) => (rel[i + 1..].to_string(), rel[..i].to_string()),
+        None => (rel, String::new()),
+    }
 }
 
 impl ScmView {
@@ -191,19 +193,19 @@ impl ScmView {
             RowKind::Header(s) => (s, None),
             RowKind::File(s, i) => (s, self.entry(s, i).cloned()),
         };
-        let all: Vec<PathBuf> = self.groups[sec.idx()].iter().map(|e| e.path.clone()).collect();
+        let all: Vec<HostPath> = self.groups[sec.idx()].iter().map(|e| e.path.clone()).collect();
         // "Staged Changes" only unstages (never touches the working tree).
         if sec == Section::Staged && matches!(act, Act::Discard | Act::DiscardAll) {
             return;
         }
         match (act, file) {
             (Act::Open, Some(e)) => {
-                wb.open_file(cx, &e.path, OpenOptions { preview: false, focus: true, ..Default::default() });
+                wb.open_host_file(cx, &e.path, OpenOptions { preview: false, focus: true, ..Default::default() });
             }
-            (Act::Stage, Some(e)) => spawn_stage(&self.s, vec![e.path]),
-            (Act::Unstage, Some(e)) => spawn_unstage(&self.s, vec![e.path]),
-            (Act::StageAll, _) => spawn_stage(&self.s, all),
-            (Act::UnstageAll, _) => spawn_unstage(&self.s, all),
+            (Act::Stage, Some(e)) => spawn_stage(wb, &self.s, vec![e.path]),
+            (Act::Unstage, Some(e)) => spawn_unstage(wb, &self.s, vec![e.path]),
+            (Act::StageAll, _) => spawn_stage(wb, &self.s, all),
+            (Act::UnstageAll, _) => spawn_unstage(wb, &self.s, all),
             (Act::Discard, Some(e)) => {
                 let what = format!("Are you sure you want to discard changes in '{}'?", e.name);
                 confirm_discard(wb, &self.s, &what, vec![e.path], e.kind == GitStatusKind::Untracked);
@@ -217,11 +219,11 @@ impl ScmView {
         }
     }
 
-    fn open_diff_row(&mut self, row: usize) {
+    fn open_diff_row(&mut self, wb: &mut Workbench, row: usize) {
         if let Some(RowKind::File(sec, i)) = self.rows.get(row).copied()
-            && let Some(e) = self.entry(sec, i)
+            && let Some(p) = self.entry(sec, i).map(|e| e.path.clone())
         {
-            request_diff(&self.s, &e.path.clone());
+            request_diff(wb, &self.s, &p);
         }
     }
 
@@ -233,8 +235,8 @@ impl ScmView {
                 self.rebuild();
             }
             Some(RowKind::File(..)) => {
-                self.open_diff_row(row);
-                let _ = (wb, cx);
+                self.open_diff_row(wb, row);
+                let _ = cx;
             }
             None => {}
         }
@@ -289,7 +291,7 @@ impl ScmView {
 
 /// Confirm discarding the *unstaged* changes of `paths` (staged changes are kept; only
 /// untracked files are removed, to the trash).
-pub fn confirm_discard(wb: &mut Workbench, shared: &Shared, what: &str, paths: Vec<PathBuf>, has_untracked: bool) {
+pub fn confirm_discard(wb: &mut Workbench, shared: &Shared, what: &str, paths: Vec<HostPath>, has_untracked: bool) {
     let detail = if has_untracked {
         "Unstaged changes are lost (staged changes are kept). Untracked files are moved to the trash."
     } else {
@@ -298,45 +300,28 @@ pub fn confirm_discard(wb: &mut Workbench, shared: &Shared, what: &str, paths: V
     let sh = shared.clone();
     let what = crate::pathfmt::escape(what);
     wb.show_modal(
-        Modal::new(&what, detail, &["Discard Changes", "Cancel"], 1, move |_wb, _cx, c| {
+        Modal::new(&what, detail, &["Discard Changes", "Cancel"], 1, move |wb, _cx, c| {
             if c == 0 {
-                let mut s = sh.borrow_mut();
-                if let Some((root, trusted)) = s.root_and_trust() {
-                    s.jobs.spawn("discard", move || jobs::discard(root, paths, trusted));
-                }
+                run_op(wb, &sh, Op::Discard(paths));
             }
         })
         .irreversible(0),
     );
 }
 
-pub fn spawn_stage(shared: &Shared, paths: Vec<PathBuf>) {
-    let mut s = shared.borrow_mut();
-    if let Some((root, trusted)) = s.root_and_trust()
-        && !paths.is_empty()
-    {
-        s.jobs.spawn("stage", move || jobs::stage(root, paths, trusted));
-    }
+pub fn spawn_stage(wb: &mut Workbench, shared: &Shared, paths: Vec<HostPath>) {
+    run_op(wb, shared, Op::Stage(paths));
 }
 
-pub fn spawn_unstage(shared: &Shared, paths: Vec<PathBuf>) {
-    let mut s = shared.borrow_mut();
-    if let Some((root, trusted)) = s.root_and_trust()
-        && !paths.is_empty()
-    {
-        s.jobs.spawn("unstage", move || jobs::unstage(root, paths, trusted));
-    }
+pub fn spawn_unstage(wb: &mut Workbench, shared: &Shared, paths: Vec<HostPath>) {
+    run_op(wb, shared, Op::Unstage(paths));
 }
 
-pub fn request_diff(shared: &Shared, path: &Path) {
-    let mut s = shared.borrow_mut();
-    if let Some((root, _)) = s.root_and_trust() {
-        let p = path.to_path_buf();
-        s.jobs.spawn("diff", move || jobs::diff_inputs(root, p));
-    }
+pub fn request_diff(wb: &mut Workbench, shared: &Shared, path: &HostPath) {
+    run_op(wb, shared, Op::Diff(path.clone()));
 }
 
-fn state_paths(shared: &Shared, f: impl Fn(&ferrum_workspace::git::GitStatus) -> bool) -> Vec<PathBuf> {
+fn state_paths(shared: &Shared, f: impl Fn(&HostGitStatus) -> bool) -> Vec<HostPath> {
     let sh = shared.borrow();
     sh.state
         .as_ref()
@@ -344,12 +329,14 @@ fn state_paths(shared: &Shared, f: impl Fn(&ferrum_workspace::git::GitStatus) ->
         .unwrap_or_default()
 }
 
-pub fn stage_all(_wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
-    spawn_stage(shared, state_paths(shared, |s| s.worktree.is_some() || s.kind == GitStatusKind::Conflicted));
+pub fn stage_all(wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
+    let p = state_paths(shared, |s| s.worktree.is_some() || s.kind == GitStatusKind::Conflicted);
+    spawn_stage(wb, shared, p);
 }
 
-pub fn unstage_all(_wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
-    spawn_unstage(shared, state_paths(shared, |s| s.index.is_some()));
+pub fn unstage_all(wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
+    let p = state_paths(shared, |s| s.index.is_some());
+    spawn_unstage(wb, shared, p);
 }
 
 /// Commit the index (or offer to stage everything first, like VS Code's smart commit).
@@ -369,7 +356,7 @@ fn commit(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, msg: &str, staged: &
     };
     let run = {
         let sh = shared.clone();
-        move |wb: &mut Workbench, stage_first: Vec<PathBuf>| {
+        move |wb: &mut Workbench, stage_first: Vec<HostPath>| {
             let trusted = sh.borrow().trusted;
             if !trusted && !sh.borrow().trust_note_shown {
                 sh.borrow_mut().trust_note_shown = true;
@@ -378,10 +365,7 @@ fn commit(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, msg: &str, staged: &
                     "Git hooks are disabled because this folder is not trusted. Run 'Workspaces: Manage Workspace Trust' to trust the folder and enable them.",
                 );
             }
-            let mut s = sh.borrow_mut();
-            if let Some((root, trusted)) = s.root_and_trust() {
-                s.jobs.spawn("commit", move || jobs::commit(root, msg, stage_first, trusted));
-            }
+            run_op(wb, &sh, Op::Commit { message: msg, stage_first });
         }
     };
     let _ = (trusted, shown);
@@ -392,7 +376,7 @@ fn commit(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, msg: &str, staged: &
         }
         // Smart commit stages TRACKED changes only (untracked files are never committed
         // implicitly, like VS Code's `git.smartCommitChanges: tracked`). Cancel is the default.
-        let paths: Vec<PathBuf> = changes.iter().filter(|e| e.kind != GitStatusKind::Untracked).map(|e| e.path.clone()).collect();
+        let paths: Vec<HostPath> = changes.iter().filter(|e| e.kind != GitStatusKind::Untracked).map(|e| e.path.clone()).collect();
         let untracked = changes.len() - paths.len();
         if paths.is_empty() {
             wb.notify(Level::Info, "There are no staged changes to commit (only untracked files: stage them first).");
@@ -494,7 +478,7 @@ impl SidebarView for ScmView {
         let sh = self.s.borrow();
         let groups = build_groups(sh.state.as_deref());
         let list = |g: &Vec<Entry>| -> Vec<Value> {
-            g.iter().map(|e| json!({ "path": e.path.to_string_lossy(), "status": letter(e.kind) })).collect()
+            g.iter().map(|e| json!({ "path": e.path.display(), "status": letter(e.kind) })).collect()
         };
         let gutter: Vec<Value> = sh
             .docs
@@ -523,7 +507,7 @@ impl SidebarView for ScmView {
             "busy": sh.jobs.in_flight,
             "diffDocs": sh.diffs.len(),
             "decorations": sh.deco.iter().filter_map(|(p, (k, agg))| {
-                let rel = sh.state.as_ref().and_then(|s| p.strip_prefix(&s.root).ok())?.to_string_lossy().into_owned();
+                let rel = sh.state.as_ref().and_then(|s| p.relative_to(&s.root))?;
                 Some((rel, if *agg { "dot".to_string() } else { letter(*k).to_string() }))
             }).collect::<std::collections::BTreeMap<_, _>>(),
         })
@@ -545,6 +529,12 @@ impl SidebarView for ScmView {
         };
         if wb.workspace.is_none() {
             let l = cx.text().shape("You have not yet opened a folder.", FontId::UI, m.ui, th.sidebar_fg);
+            scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
+            return;
+        }
+        // The host is unreachable: no repository state that would look live.
+        if let Some(why) = wb.host.offline() {
+            let l = cx.text().shape(&why, FontId::UI, m.ui, th.desc_fg);
             scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
             return;
         }
@@ -867,10 +857,8 @@ impl SidebarView for ScmView {
                     }
                     Some(Hit::Commit) => self.try_commit(wb, cx),
                     Some(Hit::Init) => {
-                        let mut s = self.s.borrow_mut();
-                        if let Some(root) = s.root.clone() {
-                            s.jobs.spawn("init", move || jobs::init(root));
-                        }
+                        let s = self.s.clone();
+                        run_op(wb, &s, Op::Init);
                     }
                     Some(Hit::RowAction(row, act)) => {
                         self.do_act(wb, cx, row, act);
@@ -884,7 +872,7 @@ impl SidebarView for ScmView {
                                 self.collapsed[s.idx()] = !self.collapsed[s.idx()];
                                 self.rebuild();
                             }
-                            Some(RowKind::File(..)) => self.open_diff_row(row),
+                            Some(RowKind::File(..)) => self.open_diff_row(wb, row),
                             None => {}
                         }
                     }

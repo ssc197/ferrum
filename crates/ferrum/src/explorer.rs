@@ -1,6 +1,9 @@
-//! Explorer side bar view over `ferrum_workspace::FileTree`: virtualised rows, indent
-//! guides, twisties, preview/pinned opening, inline rename / new file, context menu.
+//! Explorer side bar view over the host's file tree (`host::services::HostTree`: local or
+//! inside WSL): virtualised rows, indent guides, twisties, preview/pinned opening, inline
+//! rename / new file, context menu. Paths are `HostPath`s; while the host is unreachable the
+//! view says so instead of showing the last listing.
 
+use crate::host::HostPath;
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::menu::MenuEntry;
@@ -10,15 +13,14 @@ use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, TextInputStyle, visibl
 use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
 use serde_json::{Value, json};
 use std::any::Any;
-use std::path::{Path, PathBuf};
 
 pub const ID: &str = "workbench.view.explorer";
 
 #[derive(Clone, Debug, PartialEq)]
 enum EditKind {
-    Rename(PathBuf),
-    NewFile(PathBuf),
-    NewFolder(PathBuf),
+    Rename(HostPath),
+    NewFile(HostPath),
+    NewFolder(HostPath),
 }
 
 struct InlineEdit {
@@ -27,13 +29,13 @@ struct InlineEdit {
 }
 
 pub struct Explorer {
-    selected: Option<PathBuf>,
+    selected: Option<HostPath>,
     scroll: f32,
     hover: Option<usize>,
     rows_rect: Rect,
     row_h: f32,
     edit: Option<InlineEdit>,
-    pending_reveal: Option<PathBuf>,
+    pending_reveal: Option<HostPath>,
     scrollbar: Scrollbar,
     focused: bool,
     header_rect: Rect,
@@ -69,40 +71,42 @@ impl Explorer {
     }
 
     fn rows_len(wb: &Workbench) -> usize {
+        if wb.host.offline().is_some() {
+            return 0;
+        }
         wb.workspace.as_ref().map(|w| w.tree.visible_rows().len()).unwrap_or(0)
     }
 
-    fn row_path(wb: &Workbench, i: usize) -> Option<(PathBuf, bool, bool)> {
+    fn row_path(wb: &Workbench, i: usize) -> Option<(HostPath, bool, bool)> {
         let ws = wb.workspace.as_ref()?;
         let row = ws.tree.visible_rows().get(i)?;
         if row.more > 0 {
             return None;
         }
-        let e = ws.tree.entry(row.entry_id);
-        Some((e.path.clone(), row.is_dir, row.expanded))
+        Some((ws.tree.entry_path(row.entry_id), row.is_dir, row.expanded))
     }
 
     /// The directory whose "N more…" row is row `i`.
-    fn more_row_dir(wb: &Workbench, i: usize) -> Option<PathBuf> {
+    fn more_row_dir(wb: &Workbench, i: usize) -> Option<HostPath> {
         let ws = wb.workspace.as_ref()?;
         let row = ws.tree.visible_rows().get(i)?;
-        (row.more > 0).then(|| ws.tree.entry(row.entry_id).path.clone())
+        (row.more > 0).then(|| ws.tree.entry_path(row.entry_id))
     }
 
     fn selected_index(&self, wb: &Workbench) -> Option<usize> {
         let ws = wb.workspace.as_ref()?;
-        ws.tree.row_index(self.selected.as_deref()?)
+        ws.tree.row_index(self.selected.as_ref()?)
     }
 
     /// Select (and scroll to) `path` once it is visible.
-    pub fn reveal(&mut self, wb: &mut Workbench, path: &Path) {
+    pub fn reveal(&mut self, wb: &mut Workbench, path: &HostPath) {
         let Some(ws) = wb.workspace.as_mut() else { return };
         if !path.starts_with(&ws.root) {
             return;
         }
         ws.tree.reveal(path);
-        self.selected = Some(path.to_path_buf());
-        self.pending_reveal = Some(path.to_path_buf());
+        self.selected = Some(path.clone());
+        self.pending_reveal = Some(path.clone());
         self.try_scroll_reveal(wb);
     }
 
@@ -168,7 +172,7 @@ impl Explorer {
         } else if let Some(parent) = p.parent()
             && wb.workspace.as_ref().is_some_and(|w| parent != w.root)
         {
-            self.selected = Some(parent.to_path_buf());
+            self.selected = Some(parent);
             self.ensure_selected_visible(wb);
         }
     }
@@ -207,26 +211,28 @@ impl Explorer {
                 ws.tree.toggle(&p);
             }
         } else {
-            wb.open_file(cx, &p, OpenOptions { preview: false, focus: true, ..Default::default() });
+            wb.open_host_file(cx, &p, OpenOptions { preview: false, focus: true, ..Default::default() });
         }
     }
 
-    pub fn selected_path(&self) -> Option<PathBuf> {
+    pub fn selected_path(&self) -> Option<HostPath> {
         self.selected.clone()
     }
 
     /// Directory new entries go into: the selected folder, else the selected file's parent.
-    fn target_dir(&self, wb: &Workbench, explicit: Option<&Path>) -> Option<PathBuf> {
+    /// (Whether a path is a folder comes from the tree, never from the local disk.)
+    fn target_dir(&self, wb: &Workbench, explicit: Option<&HostPath>) -> Option<HostPath> {
         let ws = wb.workspace.as_ref()?;
-        let p = explicit.map(Path::to_path_buf).or_else(|| self.selected.clone());
+        let p = explicit.cloned().or_else(|| self.selected.clone());
         match p {
-            Some(p) if p.is_dir() => Some(p),
-            Some(p) => p.parent().map(Path::to_path_buf),
+            Some(p) if p == ws.root || ws.tree.entry_is_dir(&p) == Some(true) => Some(p),
+            Some(p) if !p.starts_with(&ws.root) => Some(ws.root.clone()),
+            Some(p) => p.parent(),
             None => Some(ws.root.clone()),
         }
     }
 
-    pub fn start_new(&mut self, wb: &mut Workbench, folder: bool, at: Option<&Path>) {
+    pub fn start_new(&mut self, wb: &mut Workbench, folder: bool, at: Option<&HostPath>) {
         let Some(dir) = self.target_dir(wb, at) else { return };
         if let Some(ws) = wb.workspace.as_mut()
             && dir != ws.root
@@ -246,15 +252,12 @@ impl Explorer {
         self.focused = true;
     }
 
-    pub fn start_rename(&mut self, wb: &mut Workbench, at: Option<&Path>) {
-        let Some(p) = at.map(Path::to_path_buf).or_else(|| self.selected.clone()) else {
+    pub fn start_rename(&mut self, wb: &mut Workbench, at: Option<&HostPath>) {
+        let Some(p) = at.cloned().or_else(|| self.selected.clone()) else {
             return;
         };
         let _ = wb;
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = p.file_name().unwrap_or_default();
         let mut input = TextInput::new();
         input.set_text(name.clone());
         // Select the stem like VS Code.
@@ -277,7 +280,7 @@ impl Explorer {
         let Some(ws) = wb.workspace.as_mut() else { return };
         match e.kind {
             EditKind::Rename(p) => {
-                if p.file_name().map(|n| n.to_string_lossy() == name).unwrap_or(false) {
+                if p.file_name().is_some_and(|n| n == name) {
                     return;
                 }
                 ws.tree.rename(&p, &name);
@@ -300,20 +303,25 @@ impl Explorer {
         cx.request_redraw();
     }
 
-    fn context_menu(&self, wb: &mut Workbench, pos: Point, path: Option<PathBuf>) {
-        let arg = |p: &Option<PathBuf>| match p {
-            Some(p) => json!({ "path": p.to_string_lossy() }),
+    fn context_menu(&self, wb: &mut Workbench, pos: Point, path: Option<HostPath>) {
+        let arg = |p: &Option<HostPath>| match p {
+            Some(p) => json!({ "path": p.to_arg() }),
             None => Value::Null,
         };
         let a = arg(&path);
         let mut entries = vec![
             MenuEntry::with_args("New File...", "explorer.newFile", a.clone()),
             MenuEntry::with_args("New Folder...", "explorer.newFolder", a.clone()),
-            MenuEntry::with_args("Reveal in File Manager", "revealFileInOS", a.clone()),
+        ];
+        // A remote file has no local file manager location (VS Code hides it too).
+        if !path.as_ref().is_some_and(HostPath::is_remote) && !wb.host.is_remote() {
+            entries.push(MenuEntry::with_args("Reveal in File Manager", "revealFileInOS", a.clone()));
+        }
+        entries.extend([
             MenuEntry::Separator,
             MenuEntry::with_args("Copy Path", "copyFilePath", a.clone()),
             MenuEntry::with_args("Copy Relative Path", "copyRelativeFilePath", a.clone()),
-        ];
+        ]);
         if path.is_some() {
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::with_args("Rename...", "renameFile", a.clone()));
@@ -328,12 +336,16 @@ impl Explorer {
         self.header_rect = r;
         self.action_rects.clear();
         scene.fill_rect(r, th.section_header_bg);
-        let name = wb
-            .workspace
-            .as_ref()
-            .and_then(|w| w.root.file_name())
-            .map(|n| n.to_string_lossy().to_uppercase())
-            .unwrap_or_else(|| "NO FOLDER OPENED".into());
+        let name = match wb.workspace.as_ref() {
+            Some(w) => {
+                let n = w.root.file_name().unwrap_or_else(|| "/".into()).to_uppercase();
+                // VS Code: "PROJ [WSL: UBUNTU]".
+                let label = wb.host.label();
+                if label.is_empty() { n } else { format!("{n} [{}]", label.to_uppercase()) }
+            }
+            None if wb.host.is_remote() => "NO FOLDER OPENED".into(),
+            None => "NO FOLDER OPENED".into(),
+        };
         let is = m.px(16.0);
         icons::draw(
             scene,
@@ -344,7 +356,7 @@ impl Explorer {
         let st = TextStyle::color(th.section_header_fg).bold();
         let l = cx.text().shape_line(&name, FontId::UI, m.ui_small, &[(0..name.len(), st)]);
         scene.draw_text_line(&l, Point::new(r.x + m.px(20.0), r.y), r.h);
-        if wb.workspace.is_some() {
+        if wb.workspace.is_some() && wb.host.offline().is_none() {
             let mut x = r.right() - m.px(6.0);
             for (icon, cmd) in [
                 (Icon::Collapse, "workbench.files.action.collapseExplorerFolders"),
@@ -424,6 +436,22 @@ impl SidebarView for Explorer {
         let th = &wb.theme;
         self.rows_rect = body;
         self.open_folder_button = None;
+        // The host is unreachable (connecting, disconnected): say so, show no stale rows.
+        if let Some(why) = wb.host.offline() {
+            let l = cx.text().shape(&why, FontId::UI, m.ui, th.sidebar_fg);
+            scene.push_clip(body);
+            scene.draw_text_line(&l, Point::new(body.x + m.px(20.0), body.y + m.px(8.0)), row_h);
+            scene.pop_clip();
+            let reconnect = wb.host.remote().is_some_and(|r| matches!(r.phase, crate::host::Phase::Disconnected(_) | crate::host::Phase::Failed(_)));
+            if reconnect {
+                let b = Rect::new(body.x + m.px(20.0), body.y + m.px(8.0) + row_h + m.px(8.0), (body.w - m.px(40.0)).max(m.px(80.0)), m.px(26.0));
+                scene.fill_rounded(b, 2.0, th.button_bg);
+                let bl = cx.text().shape("Reconnect", FontId::UI, m.ui, th.button_fg);
+                scene.draw_text_line(&bl, Point::new(b.x + (b.w - bl.width()) * 0.5, b.y), b.h);
+                self.open_folder_button = Some(b);
+            }
+            return;
+        }
         let Some(ws) = wb.workspace.as_ref() else {
             // VS Code's empty state: a line of text and an "Open Folder" button.
             let l = cx.text().shape("You have not yet opened a folder.", FontId::UI, m.ui, th.sidebar_fg);
@@ -444,7 +472,7 @@ impl SidebarView for Explorer {
                 kind: EditKind::NewFile(d) | EditKind::NewFolder(d),
                 ..
             }) => {
-                if *d == ws.root {
+                if d == &ws.root {
                     Some((0, 0))
                 } else {
                     ws.tree.row_index(d).map(|i| (i + 1, rows[i].depth + 1))
@@ -643,12 +671,15 @@ impl SidebarView for Explorer {
                     cx.request_redraw();
                     return true;
                 }
-                if *button == MouseButton::Left
-                    && wb.workspace.is_none()
-                    && self.open_folder_button.is_some_and(|b| b.contains(*pos))
-                {
-                    wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
-                    return true;
+                if *button == MouseButton::Left && self.open_folder_button.is_some_and(|b| b.contains(*pos)) {
+                    if wb.host.offline().is_some() {
+                        wb.run_command(cx, "ferrum.remote.reconnect", &Value::Null);
+                        return true;
+                    }
+                    if wb.workspace.is_none() {
+                        wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
+                        return true;
+                    }
                 }
                 if self.header_rect.contains(*pos) {
                     if let Some((_, cmd)) = self.action_rects.iter().find(|(r, _)| r.contains(*pos)) {
@@ -688,7 +719,7 @@ impl SidebarView for Explorer {
                             }
                         } else {
                             let preview = *click_count < 2;
-                            wb.open_file(
+                            wb.open_host_file(
                                 cx,
                                 &p,
                                 OpenOptions {

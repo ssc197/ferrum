@@ -16,7 +16,7 @@ use workbench::StartOptions;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [PATH[:LINE[:COL]]...]"
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> [/linux/path]\n       ferrum --folder-uri vscode-remote://wsl+<distro>/linux/path"
     );
     std::process::exit(2);
 }
@@ -32,7 +32,16 @@ fn main() {
     let mut no_render = false;
     let mut windowed = std::env::var_os("FERRUM_SCRIPT_WINDOWED").is_some_and(|v| v != "0");
     let mut paths = Vec::new();
-    let mut args = std::env::args().skip(1);
+    // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
+    // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
+    let (remote, rest) = match ferrum::host::launch::take_remote_args(std::env::args().skip(1).collect()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ferrum: {e}");
+            usage();
+        }
+    };
+    let mut args = rest.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--screenshot" => screenshot = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
@@ -62,6 +71,11 @@ fn main() {
     // `--script FILE --windowed`: the script drives a REAL window (see `wscript.rs`).
     let windowed_script = windowed && script.is_some() && screenshot.is_none();
     let headless = !windowed_script && (screenshot.is_some() || script.is_some() || no_render);
+    // A test host (a server started directly, no wsl.exe) exists only in scripted test mode.
+    if remote.as_ref().is_some_and(|r| matches!(r.authority, ferrum::host::Authority::Test(_))) && script.is_none() {
+        eprintln!("ferrum: test+ remotes are only available with --script");
+        usage();
+    }
     applog::init(true);
     log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
     if headless {
@@ -79,6 +93,7 @@ fn main() {
             restore_last: false,
             // Test-only commands exist only in scripted test mode.
             test_mode: opts.script.is_some(),
+            remote: remote.clone(),
         };
         let code = match script::run(opts, start) {
             Ok(c) => c,
@@ -110,6 +125,7 @@ fn main() {
         restore_last: !windowed_script,
         // Test-only commands exist only in scripted test mode.
         test_mode: windowed_script,
+        remote,
     };
     log::info!("pre-window setup {:?}", started.elapsed());
     let mut app = app::FerrumApp::new(start);

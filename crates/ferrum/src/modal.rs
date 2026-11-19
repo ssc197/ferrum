@@ -75,7 +75,7 @@ pub struct Modal {
     pub doc: Option<crate::docs::DocId>,
     /// The folder this dialog is about: dropped (without running its callback) when
     /// another folder is opened.
-    pub folder: Option<PathBuf>,
+    pub folder: Option<crate::host::HostPath>,
     on_result: Option<ModalCallback>,
     hits: Vec<(Rect, usize)>,
     pub hover: Option<usize>,
@@ -161,8 +161,8 @@ impl Modal {
     }
 
     /// Tie the dialog to the open folder `root` (dropped when another folder opens).
-    pub fn for_folder(mut self, root: &Path) -> Modal {
-        self.folder = Some(root.to_path_buf());
+    pub fn for_folder(mut self, root: impl Into<crate::host::HostPath>) -> Modal {
+        self.folder = Some(root.into());
         self
     }
 

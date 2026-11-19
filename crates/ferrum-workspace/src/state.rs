@@ -53,6 +53,12 @@ pub struct AppState {
     pub window: Option<WindowState>,
     /// Folder the last file / folder dialog ended in (start folder of the next one).
     pub last_dialog_dir: Option<PathBuf>,
+    /// Remote folders, most recent first, as `wsl+<distro>:<linux path>` keys.
+    pub recent_remote_folders: Vec<String>,
+    /// Notifications the user asked not to see again (by key).
+    pub dont_show: Vec<String>,
+    /// Answer to "this folder is in WSL: reopen it there?" (`always` / `never`; absent: ask).
+    pub wsl_unc_choice: Option<String>,
 }
 
 impl AppState {
@@ -60,6 +66,13 @@ impl AppState {
         self.recent_folders.retain(|x| x != p);
         self.recent_folders.insert(0, p.to_path_buf());
         self.recent_folders.truncate(MAX_RECENT);
+    }
+
+    /// Remember a remote folder (`wsl+<distro>:<path>`), most recent first.
+    pub fn add_recent_remote_folder(&mut self, key: &str) {
+        self.recent_remote_folders.retain(|x| x != key);
+        self.recent_remote_folders.insert(0, key.to_string());
+        self.recent_remote_folders.truncate(MAX_RECENT);
     }
 
     pub fn workspace(&self, root: &Path) -> Option<&WorkspaceState> {
@@ -146,6 +159,16 @@ mod tests {
         let s2 = StateStore::load(p.clone());
         assert_eq!(s2.state, s.state);
         assert_eq!(s2.state.workspace(Path::new("/proj")).unwrap().open_tabs[0].column, 7);
+        // Remote folders are kept apart from local ones (an older file without the field loads).
+        let mut s3 = StateStore::load(p.clone());
+        s3.state.add_recent_remote_folder("wsl+Ubuntu:/home/me/a");
+        s3.state.add_recent_remote_folder("wsl+Ubuntu:/home/me/b");
+        s3.state.add_recent_remote_folder("wsl+Ubuntu:/home/me/a");
+        s3.save().unwrap();
+        let want = vec!["wsl+Ubuntu:/home/me/a".to_string(), "wsl+Ubuntu:/home/me/b".to_string()];
+        assert_eq!(StateStore::load(p.clone()).state.recent_remote_folders, want);
+        std::fs::write(&p, r#"{"recent_folders": ["/x"]}"#).unwrap();
+        assert!(StateStore::load(p.clone()).state.recent_remote_folders.is_empty());
         std::fs::write(&p, "garbage").unwrap();
         assert_eq!(StateStore::load(p).state, AppState::default());
     }

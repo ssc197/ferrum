@@ -38,6 +38,8 @@ pub enum Icon {
     Lightbulb,
     /// LSP symbol / completion kind glyph (`SymbolKind` number; drawn by `lsp::symbols`).
     Symbol(u8),
+    /// The remote indicator (two offset chevrons, `><`).
+    Remote,
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -105,6 +107,13 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
             scene.line(p(-0.13, -0.13), p(0.13, 0.13), lw, c);
             scene.line(p(0.13, -0.13), p(-0.13, 0.13), lw, c);
+        }
+        Icon::Remote => {
+            // `>` upper left, `<` lower right, like VS Code's remote indicator.
+            scene.line(p(-0.36, -0.36), p(-0.12, -0.14), lw, c);
+            scene.line(p(-0.12, -0.14), p(-0.36, 0.08), lw, c);
+            scene.line(p(0.36, -0.08), p(0.12, 0.14), lw, c);
+            scene.line(p(0.12, 0.14), p(0.36, 0.36), lw, c);
         }
         Icon::Warning => {
             scene.line(p(0.0, -0.36), p(-0.38, 0.3), lw, c);
