@@ -25,6 +25,13 @@
 //!   `GIT_WORK_TREE`, `GIT_INDEX_FILE` from the environment;
 //! * enforces a timeout and kills a hung process.
 //!
+//! Environment: git inherits this process's environment, optionally with a *base*
+//! environment on top ([`GitService::new_with_env`] / [`GitService::set_env`], or
+//! [`with_env`] around the blocking functions; e.g. a remote server's captured login-shell
+//! environment, for `PATH`, `SSH_AUTH_SOCK`, credential helpers). The base is applied
+//! first and the hardening above last, so every variable the hardening sets or removes
+//! keeps the hardened value whatever the base says.
+//!
 //! Windows specifics (`win_git`): `git` is resolved to an absolute `git.exe` before every
 //! spawn from the absolute `PATH` entries only (then `%ProgramFiles%\Git\cmd`), never from
 //! the current directory, the application directory or the repository
@@ -54,12 +61,13 @@ use crate::Waker;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use similar::{DiffOp, TextDiff};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---- diff hunks -------------------------------------------------------------
@@ -482,8 +490,46 @@ fn git_program_uncached(roots: &[PathBuf], cwd: &Path) -> Result<PathBuf, String
     }
 }
 
+/// Variables git processes start with on top of this process's environment (see the module
+/// docs: the hardening is applied after them and wins).
+pub type GitEnv = Arc<Vec<(OsString, OsString)>>;
+
+thread_local! {
+    /// The base environment of git processes started on this thread.
+    static THREAD_ENV: RefCell<Option<GitEnv>> = const { RefCell::new(None) };
+}
+
+/// Run `f` (blocking git functions of this module) with `env` as the base environment of
+/// every git process it starts on this thread; `None` = this process's environment only.
+/// The previous setting is restored afterwards, also when `f` panics.
+pub fn with_env<R>(env: Option<GitEnv>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<GitEnv>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            THREAD_ENV.with(|e| *e.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(THREAD_ENV.with(|e| e.replace(env)));
+    f()
+}
+
+fn set_thread_env(env: Option<GitEnv>) {
+    THREAD_ENV.with(|e| *e.borrow_mut() = env);
+}
+
 fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -> Result<Command, String> {
     let mut c = Command::new(git_program(cwd)?);
+    // The base environment first: everything below overrides it.
+    THREAD_ENV.with(|e| {
+        if let Some(env) = &*e.borrow() {
+            for (k, v) in env.iter() {
+                if !k.is_empty() {
+                    c.env(k, v);
+                }
+            }
+        }
+    });
     c.arg("--no-optional-locks").arg("--literal-pathspecs");
     for kv in hardening(mode).iter().chain(extra_c) {
         c.arg("-c").arg(kv);
@@ -992,6 +1038,7 @@ pub struct GitService {
     state: Option<Arc<RepoState>>,
     repo: Option<RepoInfo>,
     trusted: Arc<AtomicBool>,
+    env: Arc<Mutex<Option<GitEnv>>>,
 }
 
 impl GitService {
@@ -999,14 +1046,30 @@ impl GitService {
     /// `GitEvent::Repo` / `GitEvent::State` from `poll`. When a `Watcher` is
     /// given, the repo's `.git` dir and `refs/heads` are watched.
     pub fn new(dir: PathBuf, waker: Waker, watcher: Option<Watcher>) -> GitService {
+        Self::new_with_env(dir, waker, watcher, None)
+    }
+
+    /// Like [`GitService::new`]; every git process gets `env` on top of this process's
+    /// environment (`None`: the process environment only, as `new`). The hardening of the
+    /// module docs is applied after it and wins.
+    pub fn new_with_env(dir: PathBuf, waker: Waker, watcher: Option<Watcher>, env: Option<GitEnv>) -> GitService {
         let (tx, crx) = unbounded();
         let (etx, rx) = unbounded();
         let trusted = Arc::new(AtomicBool::new(false));
         let t2 = trusted.clone();
+        let env = Arc::new(Mutex::new(env));
+        let e2 = env.clone();
         let _ = std::thread::Builder::new()
             .name("ferrum-git".into())
-            .spawn(move || worker(dir, crx, etx, waker, watcher, t2));
-        GitService { tx, rx, state: None, repo: None, trusted }
+            .spawn(move || worker(dir, crx, etx, waker, watcher, t2, e2));
+        GitService { tx, rx, state: None, repo: None, trusted, env }
+    }
+
+    /// Replace the base environment (see [`GitService::new_with_env`]). Takes effect for
+    /// the next command the worker starts; call [`GitService::refresh`] to re-read the
+    /// status (and retry discovery, if git was not found before) with it.
+    pub fn set_env(&self, env: Option<GitEnv>) {
+        *self.env.lock().unwrap_or_else(|e| e.into_inner()) = env;
     }
 
     /// Workspace-trust flag (default `false`). While untrusted, repository
@@ -1132,11 +1195,14 @@ fn worker(
     waker: Waker,
     watcher: Option<Watcher>,
     trusted: Arc<AtomicBool>,
+    env: Arc<Mutex<Option<GitEnv>>>,
 ) {
     let send = |e: GitEvent| {
         let _ = tx.send(e);
         waker();
     };
+    let load_env = || set_thread_env(env.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    load_env();
     let mut repo = discover(&dir);
     if repo.is_none() {
         log::debug!("{}: not a git repository (or git missing)", dir.display());
@@ -1161,6 +1227,7 @@ fn worker(
         } else {
             queue.remove(0)
         };
+        load_env();
         match cmd {
             Cmd::Stop => return,
             Cmd::Refresh(delay) => {
@@ -1416,6 +1483,89 @@ mod tests {
             out.is_some()
         }));
         out.unwrap()
+    }
+
+    fn hostile_base_env() -> GitEnv {
+        Arc::new(vec![
+            (os("GIT_AUTHOR_NAME"), os("Env Author")),
+            (os("GIT_AUTHOR_EMAIL"), os("env@example.com")),
+            (os("FERRUM_GIT_ENV_PROBE"), os("from the base env")),
+            // Hostile values the hardening must override or remove.
+            (os("GIT_DIR"), os("/nonexistent/hostile.git")),
+            (os("GIT_WORK_TREE"), os("/nonexistent")),
+            (os("GIT_INDEX_FILE"), os("/nonexistent/index")),
+            (os("GIT_PAGER"), os("evil-pager")),
+            (os("GIT_EDITOR"), os("evil-editor")),
+            (os("GIT_CONFIG_PARAMETERS"), os("'core.hookspath'='/nonexistent/evil-hooks'")),
+            (os("GIT_TERMINAL_PROMPT"), os("1")),
+        ])
+    }
+
+    fn var(r: &Path, name: &str) -> String {
+        String::from_utf8_lossy(&exec(r, &[os("var"), os(name)], Mode::AUTO).unwrap()).trim().to_string()
+    }
+
+    #[test]
+    fn base_env_reaches_git_and_the_hardening_still_wins() {
+        let (_d, r) = repo();
+        let env = hostile_base_env();
+        // Without a base env: the repository's own identity.
+        assert!(var(&r, "GIT_AUTHOR_IDENT").starts_with("Test <t@example.com>"), "{}", var(&r, "GIT_AUTHOR_IDENT"));
+        with_env(Some(env.clone()), || {
+            // A variable of the base env reaches git (env beats the repo's user.name).
+            assert!(var(&r, "GIT_AUTHOR_IDENT").starts_with("Env Author <env@example.com>"), "{}", var(&r, "GIT_AUTHOR_IDENT"));
+            // The hardening overrides hostile values: GIT_DIR / GIT_WORK_TREE removed (the
+            // repository is still found), pager and editor forced, hooks off.
+            let info = discover(&r).expect("GIT_DIR from the base env must be ignored");
+            assert_eq!(info.root, r);
+            assert_eq!(var(&r, "GIT_PAGER"), "cat");
+            assert_eq!(var(&r, "GIT_EDITOR"), "true");
+            let hooks = exec(&r, &[os("config"), os("--get"), os("core.hooksPath")], Mode::AUTO).unwrap();
+            assert_eq!(String::from_utf8_lossy(&hooks).trim(), no_hooks_path());
+            assert!(read_state(&r, false).is_ok(), "GIT_INDEX_FILE from the base env must be ignored");
+        });
+        // Restored afterwards.
+        assert!(var(&r, "GIT_AUTHOR_IDENT").starts_with("Test <t@example.com>"));
+    }
+
+    #[test]
+    fn service_with_env_commits_with_it_and_set_env_replaces_it() {
+        let (_d, r) = repo();
+        fs::write(r.join("a.txt"), "one\n").unwrap();
+        // A pre-commit hook in a trusted repository sees the base env (hooks inherit git's
+        // environment); the hostile GIT_CONFIG_PARAMETERS cannot redirect the hooks.
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("probe");
+        let hooks = r.join(".git").join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("pre-commit"), format!("#!/bin/sh\nprintf '%s' \"$FERRUM_GIT_ENV_PROBE\" > '{}'\n", fwd(&mark))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(hooks.join("pre-commit"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut svc = GitService::new_with_env(r.clone(), noop_waker(), None, Some(hostile_base_env()));
+        let info = wait_event(&mut svc, |e| if let GitEvent::Repo(r) = e { Some(r) } else { None });
+        assert_eq!(info.expect("GIT_DIR of the base env ignored").root, r);
+        svc.set_trusted(true);
+        svc.stage(vec![r.join("a.txt")]);
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { result.unwrap(); Some(()) } else { None });
+        svc.commit("with env");
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { result.unwrap(); Some(()) } else { None });
+        let log = Command::new("git").arg("-C").arg(&r).args(["log", "-1", "--format=%an <%ae>"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Env Author <env@example.com>");
+        if cfg!(unix) {
+            assert_eq!(fs::read_to_string(&mark).unwrap(), "from the base env");
+        }
+        // set_env(None): back to the process environment for the next command.
+        svc.set_env(None);
+        fs::write(r.join("a.txt"), "two\n").unwrap();
+        svc.stage(vec![r.join("a.txt")]);
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { result.unwrap(); Some(()) } else { None });
+        svc.commit("without env");
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { result.unwrap(); Some(()) } else { None });
+        let log = Command::new("git").arg("-C").arg(&r).args(["log", "-1", "--format=%an <%ae>"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Test <t@example.com>");
     }
 
     #[test]

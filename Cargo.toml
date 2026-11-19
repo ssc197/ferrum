@@ -14,3 +14,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release-server]
+inherits = "release"
+panic = "unwind"

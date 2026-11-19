@@ -187,6 +187,24 @@ record! {
         stamp: Option<Stamp>,
         readonly: bool,
     }
+    ext {
+        /// The identity fields below are valid (the path exists and could be stat'ed; they
+        /// describe the canonical path when `canonicalize` was asked, else the path itself,
+        /// following symlinks).
+        ident: bool = false,
+        /// `st_dev` / `st_ino`: the file's identity on the server (trust decisions key a
+        /// folder by it, so a folder replaced by another one under the same name is new).
+        dev: u64 = 0,
+        ino: u64 = 0,
+        /// Birth time (seconds, nanoseconds since the Unix epoch) from `statx`; `None` where
+        /// the file system reports none.
+        btime: Option<(i64, u32)> = None,
+        /// The path is a mount point (its device differs from its parent's, or it is listed
+        /// in `/proc/self/mountinfo`).
+        mount_point: bool = false,
+        /// Some mount point of `/proc/self/mountinfo` lies strictly below the path.
+        contains_mount: bool = false,
+    }
 }
 record! { pub struct SettingsQuery { id: u64, root: RemotePath } }
 record! {
@@ -207,10 +225,25 @@ record! { pub struct Done { id: u64, path: Option<RemotePath> } }
 record! { pub struct OpenFs {} }
 record! { pub struct OpenTree { root: RemotePath, excludes: Vec<String>, use_trash: bool } }
 record! { pub struct OpenWatcher { debounce_ms: u32 } }
-record! { pub struct OpenFinder { root: RemotePath, limit: u32 } }
+record! {
+    pub struct OpenFinder { root: RemotePath, limit: u32 }
+    ext {
+        /// The server feeds the fs events of every watcher channel of this connection to
+        /// this finder itself; the client must not forward them (`FinderApply`).
+        server_events: bool = false,
+    }
+}
 record! { pub struct OpenSearch { root: RemotePath, query: SearchQueryW } }
 record! { pub struct OpenReplace { query: SearchQueryW, replacement: String, files: Vec<RemotePath> } }
-record! { pub struct OpenGit { dir: RemotePath, trusted: bool, watch: bool } }
+record! {
+    pub struct OpenGit { dir: RemotePath, trusted: bool, watch: bool }
+    ext {
+        /// The server feeds the fs events of every watcher channel of this connection to
+        /// this repository's status refresh itself; the client must not forward them
+        /// (`GitFsEvents`).
+        server_events: bool = false,
+    }
+}
 record! { pub struct OpenLsp {} }
 record! {
     pub struct OpenTerminal {

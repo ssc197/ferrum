@@ -458,6 +458,207 @@ fn unknown_messages_are_ignored_and_the_server_keeps_working() {
     e.finish();
 }
 
+fn has_git(e: &Env) -> bool {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.sh("command -v git >/dev/null"))).is_ok();
+    if !ok {
+        eprintln!("git not installed: skipping");
+    }
+    ok
+}
+
+fn path_info(e: &Env, path: RemotePath, canonicalize: bool) -> PathInfo {
+    let id = e.conn.next_id();
+    match e.conn.call_blocking(id, Msg::PathQuery(PathQuery { id, path, canonicalize }), Duration::from_secs(10)) {
+        Msg::PathInfo(p) => p,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn path_info_reports_identity_and_mounts() {
+    let (e, _x) = env();
+    assert!(e.info.caps.iter().any(|c| c == ferrum_remote_proto::version::CAP_PATH_IDENTITY));
+    e.sh("mkdir -p id/a && ln -s a id/link");
+    let a = path_info(&e, e.path("id/a"), true);
+    let (dev, ino, btime) = path_identity(&a).expect("identity");
+    assert!(ino != 0);
+    assert!(!a.mount_point && !a.contains_mount, "{a:?}");
+    eprintln!("identity of a temp dir: dev {dev:#x} ino {ino} btime {btime:?}");
+    // Through a symlink, canonicalized: the same identity.
+    let l = path_info(&e, e.path("id/link"), true);
+    assert_eq!(path_identity(&l), Some((dev, ino, btime)));
+    // Replaced by another folder of the same name: a different identity.
+    e.sh("rm -rf id/a && mkdir id/filler && mkdir id/a");
+    let b = path_info(&e, e.path("id/a"), true);
+    assert_ne!(path_identity(&b), Some((dev, ino, btime)));
+    // Mounts: `/` is one and contains others.
+    let root = path_info(&e, RemotePath::parse("/").unwrap(), true);
+    assert!(root.ident && root.mount_point && root.contains_mount, "{root:?}");
+    let missing = path_info(&e, e.path("id/nope"), true);
+    assert!(path_identity(&missing).is_none() && missing.kind == 0);
+    e.finish();
+}
+
+#[test]
+fn server_side_watcher_subscriptions_feed_finder_and_git_without_a_round_trip() {
+    let (e, _x) = env_with(&[("GIT_CONFIG_NOSYSTEM", "1")]);
+    if !has_git(&e) {
+        return e.finish();
+    }
+    e.sh("mkdir -p w/src && echo a > w/src/a.rs && cd w && git init -q -b main . && git config user.email t@example.com && git config user.name T && git add -A && git commit -q -m init");
+    let root = e.path("w");
+    let src = root.join_str("src");
+    let watcher = RemoteWatcher::new(&e.conn, e.waker.clone());
+    watcher.watch_dir(&src);
+    let finder = RemoteFinder::with_server_events(&e.conn, root.clone(), 50, e.waker.clone());
+    let mut git = RemoteGit::with_server_events(&e.conn, root.clone(), e.waker.clone(), true);
+    assert!(finder.server_events() && git.server_events());
+    finder.set_query("fresh");
+    e.wait("indexed, clean", 30, || {
+        git.poll();
+        let _ = watcher.poll();
+        (!finder.is_indexing() && finder.file_count() == 1 && git.state().is_some_and(|s| s.statuses.is_empty())).then_some(())
+    });
+    let (f0, g0) = (finder.sent_messages(), git.sent_messages());
+    let fresh = root.join_str("src/fresh_file.rs");
+    e.sh("echo new > w/src/fresh_file.rs");
+    let mut client_saw = false;
+    e.wait("finder and git see the new file", 30, || {
+        let evs = watcher.poll();
+        client_saw |= evs.iter().any(|ev| ev.path == fresh);
+        // What the app does mechanically: a no-op for these proxies.
+        finder.apply_events(&evs);
+        git.handle_fs_events(&evs);
+        git.poll();
+        let found = finder.results(10).iter().any(|m| m.rel_path == "src/fresh_file.rs");
+        let untracked = git.state().and_then(|s| s.status_of(&fresh)).is_some_and(|s| s.kind == ferrum_workspace::GitStatusKind::Untracked);
+        (found && untracked && client_saw).then_some(())
+    });
+    assert_eq!(finder.sent_messages(), f0, "the client forwarded FinderApply");
+    assert_eq!(git.sent_messages(), g0, "the client forwarded GitFsEvents");
+    // Removal reaches the finder the same way.
+    e.sh("rm w/src/fresh_file.rs");
+    e.wait("removed", 30, || {
+        let _ = watcher.poll();
+        git.poll();
+        (finder.results(10).is_empty() && git.state().is_some_and(|s| s.statuses.is_empty())).then_some(())
+    });
+    assert_eq!((finder.sent_messages(), git.sent_messages()), (f0, g0));
+    // Idle with the subscriptions open: no wakeups.
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = e.info.pid;
+    let a = ctx_switches(pid);
+    std::thread::sleep(Duration::from_secs(4));
+    let b = ctx_switches(pid);
+    eprintln!("idle server with fs subscriptions: {} context switches in 4 s", b - a);
+    assert!(b - a <= 2, "idle server woke up {} times in 4 s", b - a);
+    drop((finder, git, watcher));
+    e.finish();
+}
+
+#[test]
+fn git_hooks_run_only_after_the_client_trusts_the_repository() {
+    let (e, _x) = env_with(&[("GIT_CONFIG_NOSYSTEM", "1"), ("HOME", "/nonexistent-home-for-git")]);
+    if !has_git(&e) {
+        return e.finish();
+    }
+    let marker = e.path("hook-ran");
+    e.sh(&format!(
+        "mkdir -p h && cd h && git init -q -b main . && git config user.email t@example.com && git config user.name T && printf '#!/bin/sh\\necho ran >> \"%s\"\\n' '{}' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && echo one > a.txt",
+        marker.display()
+    ));
+    let mut g = RemoteGit::new(&e.conn, e.path("h"), e.waker.clone(), false);
+    assert!(!g.is_trusted());
+    let commit = |g: &mut RemoteGit, msg: &str| {
+        g.stage(vec![e.path("h/a.txt")]);
+        g.commit(msg);
+        let mut done = 0;
+        e.wait("stage + commit", 60, || {
+            for ev in g.poll() {
+                if let RemoteGitEvent::OpDone { result, .. } = ev {
+                    result.expect("git op");
+                    done += 1;
+                }
+            }
+            (done == 2).then_some(())
+        });
+    };
+    e.wait("repo", 30, || {
+        g.poll();
+        g.repo().map(|_| ())
+    });
+    commit(&mut g, "untrusted");
+    assert_eq!(path_info(&e, marker.clone(), false).kind, 0, "a hook ran while untrusted");
+    g.set_trusted(true);
+    e.sh("echo two >> h/a.txt");
+    commit(&mut g, "trusted");
+    assert_eq!(path_info(&e, marker.clone(), false).kind, 1, "the hook did not run once trusted");
+    // Trust can be taken back.
+    g.set_trusted(false);
+    e.sh(&format!("rm '{}' && echo three >> h/a.txt", marker.display()));
+    commit(&mut g, "untrusted again");
+    assert_eq!(path_info(&e, marker, false).kind, 0);
+    e.finish();
+}
+
+#[test]
+fn git_uses_the_login_shell_environment_even_when_opened_before_the_capture_finished() {
+    // A slow profile (as a zsh with plugins is): the git channel opens while the capture
+    // still runs, and switches to the login environment when it is done.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".bash_profile"),
+        "sleep 3\nexport GIT_AUTHOR_NAME='Login Shell Author'\nexport GIT_AUTHOR_EMAIL='login@example.com'\nexport GIT_DIR=/nonexistent/dotfiles.git\n",
+    )
+    .unwrap();
+    let (e, _x) = env_with(&[("SHELL", "/bin/bash"), ("HOME", home.path().to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")]);
+    if !has_git(&e) {
+        return e.finish();
+    }
+    // (Terminals get the login environment too: keep its GIT_DIR out of these scripts.)
+    e.sh("unset GIT_DIR; mkdir -p le && cd le && git init -q -b main . && git config user.email t@example.com && git config user.name 'Repo Config' && echo x > a.txt");
+    let mut g = RemoteGit::new(&e.conn, e.path("le"), e.waker.clone(), false);
+    let pending = {
+        let id = e.conn.next_id();
+        matches!(e.conn.call_blocking(id, Msg::EnvQuery(EnvQuery { id }), Duration::from_secs(5)), Msg::EnvInfo(i) if i.login_env_error.as_deref() == Some("pending"))
+    };
+    eprintln!("git channel opened while the capture was pending: {pending}");
+    e.wait("repo (GIT_DIR of the profile ignored)", 30, || {
+        g.poll();
+        g.repo().map(|_| ())
+    });
+    e.wait("login env", 30, || {
+        let id = e.conn.next_id();
+        match e.conn.call_blocking(id, Msg::EnvQuery(EnvQuery { id }), Duration::from_secs(5)) {
+            Msg::EnvInfo(i) if i.login_env_error.as_deref() != Some("pending") => {
+                assert!(i.login_env, "{:?}", i.login_env_error);
+                Some(())
+            }
+            _ => None,
+        }
+    });
+    g.stage(vec![e.path("le/a.txt")]);
+    g.commit("authored from the login environment");
+    let mut done = 0;
+    e.wait("commit", 60, || {
+        for ev in g.poll() {
+            if let RemoteGitEvent::OpDone { result, .. } = ev {
+                result.expect("git op");
+                done += 1;
+            }
+        }
+        (done == 2).then_some(())
+    });
+    e.sh("unset GIT_DIR; cd le && git log -1 --format='%an <%ae>' > ../author.txt");
+    let mut docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    let id = docs.load(&e.path("author.txt"));
+    match e.doc_event(&mut docs, id) {
+        DocEvent::Loaded { text, .. } => assert_eq!(text.text.trim(), "Login Shell Author <login@example.com>"),
+        other => panic!("{other:?}"),
+    }
+    e.finish();
+}
+
 #[test]
 fn bootstrap_installs_atomically_and_cleans_old_versions() {
     use ferrum_remote::bootstrap::*;

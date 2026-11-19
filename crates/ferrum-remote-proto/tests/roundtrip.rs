@@ -103,3 +103,92 @@ fn malformed_known_message_is_invalid_not_a_panic() {
     let mut r = Reader::new(&[7]);
     assert!(bool::get(&mut r).is_err());
 }
+
+// ---- protocol 2 additions: identity fields of `PathInfo`, `server_events` on open --------
+
+// `PathInfo` / `OpenFinder` / `OpenGit` as protocol 1 wrote them.
+record! {
+    struct PathInfoV1 { id: u64, kind: u8, canonical: Option<RemotePath>, stamp: Option<msg::Stamp>, readonly: bool }
+}
+record! { struct OpenFinderV1 { root: RemotePath, limit: u32 } }
+record! { struct OpenGitV1 { dir: RemotePath, trusted: bool, watch: bool } }
+
+fn with_type(ty: u16, body: Vec<u8>) -> Vec<u8> {
+    let mut b = ty.to_le_bytes().to_vec();
+    b.extend_from_slice(&body);
+    b
+}
+
+#[test]
+fn path_info_identity_fields_skew_both_ways() {
+    let root = RemotePath::parse("/home/u/proj").unwrap();
+    let new = msg::PathInfo {
+        id: 7,
+        kind: 2,
+        canonical: Some(root.clone()),
+        stamp: Some(msg::Stamp { mtime: Some((1_700_000_000, 5)), len: 4096 }),
+        readonly: false,
+        ident: true,
+        dev: 0x803,
+        ino: 123_456_789_012,
+        btime: Some((1_600_000_000, 999_999_999)),
+        mount_point: true,
+        contains_mount: true,
+    };
+    assert_eq!(Msg::decode(&Msg::PathInfo(new.clone()).encode()), Msg::PathInfo(new.clone()));
+    // An old client reads a new server's reply: the extra fields are skipped.
+    let old: PathInfoV1 = wire::from_slice(&wire::to_vec(&new)).unwrap();
+    assert_eq!(old, PathInfoV1 { id: 7, kind: 2, canonical: Some(root.clone()), stamp: new.stamp.clone(), readonly: false });
+    // A new client reads an old server's reply: identity defaults to "not valid".
+    match Msg::decode(&with_type(0x000E, wire::to_vec(&old))) {
+        Msg::PathInfo(p) => {
+            assert_eq!((p.id, p.kind, p.canonical.as_ref()), (7, 2, Some(&root)));
+            assert!(!p.ident && !p.mount_point && !p.contains_mount);
+            assert_eq!((p.dev, p.ino, p.btime), (0, 0, None));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A partial ext section (a peer between versions): later fields take their defaults.
+    let mut partial = Vec::new();
+    let at = wire::begin_len(&mut partial);
+    7u64.put(&mut partial);
+    2u8.put(&mut partial);
+    None::<RemotePath>.put(&mut partial);
+    None::<msg::Stamp>.put(&mut partial);
+    false.put(&mut partial);
+    true.put(&mut partial); // ident
+    9u64.put(&mut partial); // dev
+    wire::end_len(&mut partial, at);
+    let p: msg::PathInfo = wire::from_slice(&partial).unwrap();
+    assert!(p.ident);
+    assert_eq!((p.dev, p.ino, p.btime, p.mount_point, p.contains_mount), (9, 0, None, false, false));
+}
+
+#[test]
+fn server_events_flag_skew_both_ways() {
+    let root = RemotePath::parse("/w").unwrap();
+    // A new client opening on an old server: the old server reads the open message as it
+    // knows it (no subscription; the client keeps forwarding then, see `ferrum-remote`).
+    let f = msg::OpenFinder { root: root.clone(), limit: 50, server_events: true };
+    let old: OpenFinderV1 = wire::from_slice(&wire::to_vec(&f)).unwrap();
+    assert_eq!(old, OpenFinderV1 { root: root.clone(), limit: 50 });
+    let g = msg::OpenGit { dir: root.clone(), trusted: false, watch: true, server_events: true };
+    let oldg: OpenGitV1 = wire::from_slice(&wire::to_vec(&g)).unwrap();
+    assert_eq!(oldg, OpenGitV1 { dir: root.clone(), trusted: false, watch: true });
+    // An old client opening on a new server: no subscription.
+    match Msg::decode(&with_type(0x0104, wire::to_vec(&old))) {
+        Msg::OpenFinder(o) => assert!(!o.server_events && o.limit == 50),
+        other => panic!("{other:?}"),
+    }
+    match Msg::decode(&with_type(0x0107, wire::to_vec(&oldg))) {
+        Msg::OpenGit(o) => assert!(!o.server_events && o.watch),
+        other => panic!("{other:?}"),
+    }
+    // Unknown trailing fields after the new ones are still skipped.
+    let mut longer = wire::to_vec(&g);
+    longer.extend_from_slice(&[0xAA; 5]);
+    let len = u32::from_le_bytes([longer[0], longer[1], longer[2], longer[3]]) + 5;
+    longer[0..4].copy_from_slice(&len.to_le_bytes());
+    let back: msg::OpenGit = wire::from_slice(&longer).unwrap();
+    assert_eq!(back, g);
+}
