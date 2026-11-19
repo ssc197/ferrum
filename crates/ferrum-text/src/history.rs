@@ -115,9 +115,12 @@ impl Sels {
     }
 }
 
+/// Budget bytes of one op run record of a transaction (the log keeps it alive for it).
+const RUN_BYTES: usize = std::mem::size_of::<crate::oplog::log::Run>();
+
 impl Node {
     fn cost(&self) -> usize {
-        std::mem::size_of::<Node>() + self.before.heap() + self.after.heap() + self.text
+        std::mem::size_of::<Node>() + self.before.heap() + self.after.heap() + self.text + self.runs.len() * RUN_BYTES
     }
 }
 
@@ -596,6 +599,17 @@ impl History {
             if !n.on_path && n.first_child == NO_NODE {
                 self.push_leaf(visit, node);
             }
+        }
+    }
+
+    /// Renumber the run ranges after a log compaction (`lower[i]` = runs kept before old
+    /// index `i`; every run of a live node was kept, so a range stays contiguous).
+    pub fn remap_runs(&mut self, lower: &[u32]) {
+        for n in self.nodes.iter_mut().flatten() {
+            let len = n.runs.end - n.runs.start;
+            let start = lower[n.runs.start as usize];
+            debug_assert_eq!(lower[n.runs.end as usize] - start, len, "a live node lost runs");
+            n.runs = start..start + len;
         }
     }
 

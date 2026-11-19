@@ -441,7 +441,9 @@ fn k_mixed_line_endings_are_reported() {
     assert!(Buffer::from_str("a\r\nb\nc\n").had_mixed_line_endings());
     assert!(!Buffer::from_str("a\r\nb\r\n").had_mixed_line_endings());
     assert!(!Buffer::from_str("a\nb\n").had_mixed_line_endings());
-    assert!(!Buffer::from_str("a\rb\n").had_mixed_line_endings());
+    // A lone CR is a line break (as in VS Code and the edit path): mixed with LF.
+    assert!(Buffer::from_str("a\rb\n").had_mixed_line_endings());
+    assert!(!Buffer::from_str("a\rb\r").had_mixed_line_endings());
     let (loaded, report) = decode_bytes_with_report(b"x\r\ny\n".to_vec());
     assert!(report.mixed_line_endings);
     let b = Buffer::from_loaded_with_report(loaded, report);

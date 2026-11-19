@@ -529,6 +529,25 @@ impl AttrMap {
         }
     }
 
+    /// Renumber every segment's run (log compaction; `map` is increasing on the runs the
+    /// map refers to, so coalescing is unaffected). O(segments).
+    pub fn remap_runs(&mut self, map: &dyn Fn(u32) -> u32) {
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if id & LEAF != 0 {
+                let l = &mut self.leaves[(id & !LEAF) as usize];
+                for s in &mut l.segs[..l.len] {
+                    if s.run != BASE {
+                        s.run = map(s.run);
+                    }
+                }
+            } else {
+                let n = &self.inners[id as usize];
+                stack.extend_from_slice(&n.kids[..n.len]);
+            }
+        }
+    }
+
     /// Every segment in order (for tests and whole-document scans).
     pub fn for_each(&self, f: &mut dyn FnMut(u64, Seg)) {
         self.for_each_in(0, self.total, f);

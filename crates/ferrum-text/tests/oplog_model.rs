@@ -346,6 +346,8 @@ struct H {
     ids: HashMap<usize, OpId>,
     rev_ids: HashMap<OpId, usize>,
     stats: [usize; 4],
+    /// The log is compacted aggressively (`Buffer::set_compaction`).
+    compacting: bool,
 }
 
 impl H {
@@ -373,7 +375,13 @@ impl H {
         // delivery and replay
         self.b.flush_ops();
         let mut ops = self.sink.0.lock().unwrap().clone();
-        assert_eq!(ops.len(), self.b.committed_ops(), "seed {seed} step {step}: sink saw exactly the committed ops");
+        // (A compacted log holds fewer committed ops than were delivered: the newest
+        // committed one is still the last delivered.)
+        assert!(ops.len() >= self.b.committed_ops(), "seed {seed} step {step}: sink saw every committed op");
+        assert_eq!(ops.last().map(|o| o.last_id()), self.b.committed_frontier().as_slice().first().copied(), "seed {seed} step {step}: last delivered op");
+        if !self.compacting {
+            assert_eq!(ops.len(), self.b.committed_ops(), "seed {seed} step {step}: sink saw exactly the committed ops");
+        }
         for w in ops.windows(2) {
             if w[0].id.replica == w[1].id.replica {
                 assert!(w[1].id.seq >= w[0].id.seq + w[0].len, "seed {seed} step {step}: seqs not increasing");
@@ -391,6 +399,12 @@ fn run(seed: u64) {
     let base: String = (0..rng.below(12)).map(|_| rng.letter()).collect();
     let mut b = Buffer::from_str(&base);
     b.set_undo_merge_timeout(std::time::Duration::from_secs(3600));
+    let compacting = seed % 2 == 1 && std::env::var("FERRUM_MODEL_NO_COMPACT").is_err();
+    if compacting {
+        // Compact the op log every few runs, keeping almost no unreferenced history:
+        // reverts may then refuse with Evicted, everything else must be unaffected.
+        b.set_compaction(8, Some(4));
+    }
     let sink = Collect::default();
     b.set_op_sink(Some(Box::new(sink.clone())));
     let ctxs = vec![
@@ -399,7 +413,7 @@ fn run(seed: u64) {
         EditContext::new(Author::Tool(ToolKind::LspRename), GroupId::fresh()),
         EditContext::new(Author::Agent(AgentId(2)), GroupId::fresh()),
     ];
-    let mut h = H { b, m: Model::new(&base), sink, ctxs, ids: HashMap::new(), rev_ids: HashMap::new(), stats: [0; 4] };
+    let mut h = H { b, m: Model::new(&base), sink, ctxs, ids: HashMap::new(), rev_ids: HashMap::new(), stats: [0; 4], compacting };
     let cfg = c::EditConfig::default();
     let trace = std::env::var("FERRUM_MODEL_TRACE").is_ok_and(|v| v == seed.to_string());
     TRACE.store(trace, std::sync::atomic::Ordering::Relaxed);
@@ -494,6 +508,12 @@ fn run(seed: u64) {
                 if trace {
                     eprintln!("  revert group of {:?}", h.ctxs.iter().find(|c| c.group == Some(g)).map(|c| c.author));
                 }
+                if compacting && got == Err(RevertError::Evicted) {
+                    // The group is older than the compacted log's reach: refused, no change.
+                    assert_eq!((h.b.text(), h.b.version()), before, "seed {seed} step {step}: a refused revert changes nothing");
+                    h.check(seed, step, what);
+                    continue;
+                }
                 let want = h.m.revert(g, ctx);
                 match (&got, want) {
                     (Ok(e), Ok(changed)) => {
@@ -505,12 +525,14 @@ fn run(seed: u64) {
                         h.stats[2] += 1;
                     }
                     (Err(RevertError::NotFound), Err("not found")) => h.stats[3] += 1,
+
                     (_, w) => panic!("seed {seed} step {step}: revert of {g:?}: engine {got:?}, model {w:?}"),
                 }
             }
         }
         if trace {
-            eprintln!("step {step} {what} ctx {:?}: {:?} units {}", ctx.author, h.b.text(), h.m.units.len());
+            eprintln!("step {step} {what} ctx {:?} group {:?}: {:?} units {}", ctx.author, ctx.group.map(|g| g.counter), h.b.text(), h.m.units.len());
+            if let Ok(ops) = h.b.ops() { for o in ops { eprintln!("    op {} {:?} g{} {:?} {:?}", o.id.seq, o.kind, o.group.counter, o.origin, o.parents.as_slice().iter().map(|p| p.seq).collect::<Vec<_>>()); } } else { eprintln!("    ops evicted"); }
         }
         h.check(seed, step, what);
         // Sometimes a fresh group for one of the authors.

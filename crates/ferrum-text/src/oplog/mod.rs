@@ -152,6 +152,12 @@ pub struct GroupId {
 
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 
+/// Counter the next [`GroupId::fresh`] will get: every local group allocated so far is
+/// below it (the op log's compaction watermark).
+pub(crate) fn next_group_counter() -> u64 {
+    NEXT_GROUP.load(Ordering::Relaxed)
+}
+
 impl GroupId {
     /// A new group: `(ReplicaId::local(), next counter)`.
     pub fn fresh() -> GroupId {

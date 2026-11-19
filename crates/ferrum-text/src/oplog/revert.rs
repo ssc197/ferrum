@@ -383,6 +383,11 @@ impl Tree {
 /// Compute the revert of the runs with `in_set[i]`, given the current length in chars.
 pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<Result<Vec<Piece>, Vec<ConflictAt>>, RevertError> {
     let Some(first) = in_set.iter().position(|&x| x) else { return Err(RevertError::NotFound) };
+    // Replaying needs every op since `first`: a compaction that dropped one of them (the
+    // log keeps a bounded window of history) puts the set out of reach.
+    if log.compacted_since(Some(log.runs[first].seq)) {
+        return Err(RevertError::Evicted);
+    }
     // Length of the document before `first`.
     let mut delta: i128 = 0;
     for r in &log.runs[first..] {

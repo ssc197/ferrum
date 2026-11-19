@@ -226,30 +226,49 @@ fn utf8_lossy(bytes: Vec<u8>) -> (String, bool) {
     }
 }
 
-/// Detect the dominant line ending and convert CRLF to LF. Lone CRs are kept.
-/// The flag is true when both CRLF and LF line endings occurred.
+/// Detect the dominant line ending and normalise every line break to `\n`, in one pass.
+///
+/// Line breaks are `\r\n`, a lone `\r` and `\n` (as in VS Code, and as the edit path
+/// normalises inserted text): so `"\r\r\n"` is two line breaks (a lone CR, then CRLF) and
+/// the rope never contains `\r` at all — loading is a fixpoint. The ending written on save
+/// is CRLF when CR-terminated breaks (CRLF or lone CR) are the majority (VS Code's rule),
+/// else LF; every line break is written with it, so lone CRs and `\r\r\n` do not survive
+/// a save byte for byte. The flag is true when more than one kind of break occurred, so
+/// the app can warn before such a file is rewritten.
 fn normalize_loaded(text: String) -> (String, LineEnding, bool) {
     if !text.contains('\r') {
         return (text, LineEnding::Lf, false);
     }
     let bytes = text.as_bytes();
-    let mut crlf = 0usize;
-    let mut lf = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            if i > 0 && bytes[i - 1] == b'\r' {
-                crlf += 1;
-            } else {
-                lf += 1;
+    let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                out.push_str(&text[from..i]);
+                out.push('\n');
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    crlf += 1;
+                    i += 2;
+                } else {
+                    cr += 1;
+                    i += 1;
+                }
+                from = i;
             }
+            b'\n' => {
+                lf += 1;
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    let le = if crlf > lf { LineEnding::Crlf } else { LineEnding::Lf };
-    let mixed = crlf > 0 && lf > 0;
-    if crlf == 0 {
-        return (text, le, mixed);
-    }
-    (text.replace("\r\n", "\n"), le, mixed)
+    out.push_str(&text[from..]);
+    let le = if crlf + cr > (crlf + cr + lf) / 2 { LineEnding::Crlf } else { LineEnding::Lf };
+    let mixed = [crlf, lf, cr].iter().filter(|&&n| n > 0).count() > 1;
+    (out, le, mixed)
 }
 
 /// Guess the indentation style from leading whitespace of up to 10k lines.
@@ -1288,6 +1307,7 @@ impl Buffer {
         let selections = self.history.node(cur).before.get();
         self.history.moved_up();
         self.log.try_commit();
+        self.compact_if_due();
         Some(UndoResult { edits, selections })
     }
 
@@ -1311,6 +1331,7 @@ impl Buffer {
         let selections = self.history.node(c).after.get();
         self.history.moved_down(c);
         self.log.try_commit();
+        self.compact_if_due();
         UndoResult { edits, selections }
     }
 
@@ -1469,13 +1490,11 @@ impl Buffer {
     pub fn clear_history(&mut self) {
         self.log.seal();
         self.log.try_commit();
-        let committed = self.log.committed;
         let ids: Vec<u64> = self.history.ids().collect();
         for id in ids {
             for r in self.history.node(id).runs.clone() {
-                if (r as usize) < committed {
-                    self.log.evict_text(r);
-                }
+                // Pending runs keep their text until committed (`OpLog::needs_text`).
+                self.log.evict_text(r);
             }
         }
         let t = self.history.merge_timeout;
@@ -1500,17 +1519,21 @@ impl Buffer {
         self.history.budget
     }
 
-    /// Approximate bytes currently held by undo/redo history (tree nodes, selections and
-    /// the op text only the history keeps alive).
+    /// Approximate bytes currently held by undo/redo history: tree nodes, selections, the
+    /// run records and text of their transactions, and the text kept for a consumer
+    /// (sink / `take_committed`) that has not received it yet. Retention rule: op text is
+    /// kept only while a live undo node needs it, or while it is pending, or — with a
+    /// consumer attached — committed but not handed out; all of it is counted here, and
+    /// the undo budget is enforced against this number.
     pub fn history_bytes(&self) -> usize {
-        self.history.bytes
+        self.history.bytes + self.log.retained_bytes()
     }
 
     fn enforce_undo_budget(&mut self) {
         if !self.log.holds.is_empty() {
             return; // pending ops must keep their text; enforced after the commit
         }
-        while self.history.bytes > self.history.budget {
+        while self.history.bytes + self.log.retained_bytes() > self.history.budget {
             let Some((state, runs)) = self.history.evict_one() else { break };
             for r in runs {
                 if (r as usize) < self.log.len() {
@@ -1522,6 +1545,47 @@ impl Buffer {
                 self.saved_state_id = None;
             }
         }
+        self.compact_if_due();
+    }
+
+    /// Bound the op log's run metadata (see `OpLog::compact`): amortised O(1) per run.
+    /// Keeps the runs of live undo nodes, the runs the attribution map refers to and a
+    /// window of the newest runs worth an eighth of the undo budget; the trigger grows
+    /// with what survived, so the cost of one compaction (runs + attribution segments +
+    /// nodes) is paid for by the runs recorded since the last one.
+    fn compact_if_due(&mut self) {
+        if !self.log.holds.is_empty() || self.log.len() < self.log.next_compact {
+            return;
+        }
+        let n = self.log.len();
+        let mut keep = vec![false; n];
+        for id in self.history.ids() {
+            for r in self.history.node(id).runs.clone() {
+                keep[r as usize] = true;
+            }
+        }
+        self.attr.for_each(&mut |_, s| {
+            if s.run != attr::BASE {
+                keep[s.run as usize] = true;
+            }
+        });
+        let window = self.log.compact_window.unwrap_or((self.history.budget / 8 / std::mem::size_of::<crate::oplog::log::Run>()).max(64));
+        if let Some(lower) = self.log.compact(&mut keep, window) {
+            self.history.remap_runs(&lower);
+            self.attr.remap_runs(&|r| lower[r as usize]);
+        }
+        let kept = self.log.len();
+        self.log.next_compact = kept + (kept / 2).max(window / 2).max(self.log.min_compact) + self.attr.segments() / 2;
+    }
+
+    /// Test hook: compact the op log after `min_runs` new runs, keeping a window of
+    /// `window` unreferenced runs (default: 4096 runs, an eighth of the undo budget), so
+    /// model tests exercise compaction in short sessions.
+    #[doc(hidden)]
+    pub fn set_compaction(&mut self, min_runs: usize, window: Option<usize>) {
+        self.log.min_compact = min_runs.max(1);
+        self.log.compact_window = window;
+        self.log.next_compact = self.log.len() + self.log.min_compact;
     }
 
     /// Number of undo steps available.
@@ -1644,8 +1708,13 @@ impl Buffer {
     /// rebuilt from the current text by inverting the later ops: O(later ops · log n).
     pub fn version_at(&self, frontier: &Frontier) -> Result<Rope, LogError> {
         let (stop_run, keep_units) = match frontier.as_slice() {
+            [] if self.log.compacted_since(None) => return Err(LogError::Evicted),
             [] => (0u32, 0u32),
             [id] => {
+                // Compacted ops (or later ones) are no longer in memory to invert.
+                if self.log.compacted_since(Some(id.seq)) && id.replica == self.log.own_replica() {
+                    return Err(LogError::Evicted);
+                }
                 let (r, u) = self.log.find(*id).ok_or(LogError::UnknownOp(*id))?;
                 (r, u + 1)
             }
@@ -1793,6 +1862,7 @@ impl Buffer {
     /// a new undoable transaction authored by the current context. Fails, changing
     /// nothing, when later ops depend on the group (see [`crate::oplog::RevertConflict`]).
     pub fn revert_group(&mut self, group: GroupId) -> Result<Vec<TextEdit>, RevertError> {
+        self.group_in_reach(group)?;
         self.log.seal();
         let in_set = revert::closure(&self.log, &|i| self.log.runs[i as usize].group == group);
         self.revert_set(&in_set)
@@ -1812,11 +1882,22 @@ impl Buffer {
     /// What [`Buffer::revert_group`] would report, without changing anything: `Ok` when it
     /// would succeed now (so a multi-document revert can validate every document first).
     pub fn check_revert_group(&mut self, group: GroupId) -> Result<(), RevertError> {
+        self.group_in_reach(group)?;
         self.log.seal();
         let in_set = revert::closure(&self.log, &|i| self.log.runs[i as usize].group == group);
         match revert::plan(&self.log, &in_set, self.rope.len_chars() as u64)? {
             Ok(_) => Ok(()),
             Err(conflicts) => Err(RevertError::Conflicts(self.revert_conflicts(conflicts))),
+        }
+    }
+
+    /// A group some of whose ops the log compacted away cannot be reverted exactly; one
+    /// with no ops left after a compaction may have had some (`Evicted`, not `NotFound`).
+    fn group_in_reach(&self, group: GroupId) -> Result<(), RevertError> {
+        match self.log.group_first_seq(group) {
+            Some(s) if self.log.compacted_since(Some(s)) => Err(RevertError::Evicted),
+            None if self.log.group_maybe_compacted(group) => Err(RevertError::Evicted),
+            _ => Ok(()),
         }
     }
 
@@ -1929,6 +2010,13 @@ impl Buffer {
         self.history.check()?;
         self.log.check_groups()?;
         self.log.check_text()?;
+        let mut in_node = vec![false; self.log.len()];
+        for id in self.history.ids() {
+            for r in self.history.node(id).runs.clone() {
+                in_node[r as usize] = true;
+            }
+        }
+        self.log.check_retention(&in_node)?;
         if self.attr.len_chars() != self.rope.len_chars() as u64 {
             return Err(format!("attribution covers {} chars, text has {}", self.attr.len_chars(), self.rope.len_chars()));
         }
@@ -1961,7 +2049,7 @@ impl Buffer {
             next_node: h.next_id(),
             alive: h.alive,
             journal_len: h.journal.len(),
-            cur_runs_end: cur.runs.end,
+            cur_runs_end: self.log.seq_at(cur.runs.end as usize),
             cur_state: cur.state,
             cur_before: cur.before.clone(),
             cur_after: cur.after.clone(),
@@ -1973,7 +2061,7 @@ impl Buffer {
             force_break: h.force_break,
             after_pending: h.after_pending,
             last_time: h.last_time,
-            runs: self.log.len(),
+            runs: self.log.seq_at(self.log.len()),
             truncations: self.log.truncations.len(),
             hold: None,
         }
@@ -2031,19 +2119,23 @@ impl Buffer {
         if h.root != cp.root || h.get(cp.current).is_none() || old_alive != cp.alive {
             return Err(RestoreError::HistoryChanged);
         }
-        if self.log.len() < cp.runs || self.log.truncations[cp.truncations..].iter().any(|&t| t < cp.runs) {
+        // A truncation since that cut into ops before `cp`, or a compaction that dropped ops
+        // recorded since it: the log no longer holds the way back.
+        if self.log.truncations[cp.truncations..].iter().any(|&(t, _)| t < cp.runs) || self.log.compacted_since(Some(cp.runs)) {
             return Err(RestoreError::HistoryChanged);
         }
+        let cp_runs = self.log.index_of_seq(cp.runs);
+        let cur_runs_end = self.log.index_of_seq(cp.cur_runs_end) as u32;
         // Every op since `cp` is inverted exactly (with its attribution). If the undo budget
         // evicted the text of one of them (an off-path branch created since `cp`), an exact
         // restore is impossible: refuse rather than fabricate a replacement authored by the
         // current context (it would re-attribute Base / other authors' text).
         let end = self.log.len();
-        if !(cp.runs..end).all(|i| self.log.runs[i].is_insert() || self.log.has_text(i as u32)) {
+        if !(cp_runs..end).all(|i| self.log.runs[i].is_insert() || self.log.has_text(i as u32)) {
             return Err(RestoreError::HistoryChanged);
         }
         self.log.seal();
-        let all_pending = self.log.committed <= cp.runs;
+        let all_pending = self.log.committed <= cp_runs;
         let mut compensated = false;
         let edits = {
             let pre_rope = self.rope.clone();
@@ -2052,7 +2144,7 @@ impl Buffer {
             let now = now_ms();
             let mut hull: Option<(usize, usize)> = None;
             let mut segs = Vec::new();
-            for i in (cp.runs..end).rev() {
+            for i in (cp_runs..end).rev() {
                 let run = self.log.runs[i];
                 let (del, text) = if run.is_insert() {
                     (run.len as u64, None)
@@ -2077,9 +2169,14 @@ impl Buffer {
                 });
             }
             if all_pending {
-                self.log.truncate(cp.runs);
+                self.log.truncate(cp_runs);
             } else {
                 compensated = true;
+                // The undo nodes of these ops are removed below: their text goes (once the
+                // pending Rollback ops that borrow it are committed / delivered).
+                for i in cp_runs..end {
+                    self.log.evict_text(i as u32);
+                }
             }
             match hull {
                 None => Vec::new(),
@@ -2124,7 +2221,7 @@ impl Buffer {
         }
         {
             let n = hist.node_mut(cp.current);
-            n.runs.end = cp.cur_runs_end;
+            n.runs.end = cur_runs_end;
             n.state = cp.cur_state;
             n.before = cp.cur_before.clone();
             n.after = cp.cur_after.clone();
@@ -2262,7 +2359,8 @@ pub struct Checkpoint {
     next_node: u64,
     alive: usize,
     journal_len: usize,
-    cur_runs_end: u32,
+    /// Seq positions (`OpLog::seq_at`): run indices move when the log is compacted.
+    cur_runs_end: u64,
     cur_state: u64,
     cur_before: crate::history::Sels,
     cur_after: crate::history::Sels,
@@ -2274,7 +2372,7 @@ pub struct Checkpoint {
     force_break: bool,
     after_pending: bool,
     last_time: Instant,
-    runs: usize,
+    runs: u64,
     truncations: usize,
     hold: Option<u64>,
 }

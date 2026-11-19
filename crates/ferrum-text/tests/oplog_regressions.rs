@@ -204,8 +204,12 @@ fn evict_one_leaf(b: &mut Buffer) {
 }
 
 /// Finding 4a: undo / redo / rollback ops store their text as a reference to the run
-/// they invert; evicting that run released the text under them, so version_at of an
-/// earlier frontier failed for the rest of the session.
+/// they invert; evicting that run used to dangle the reference. Keeping
+/// the text for the undo op instead made every undone text immortal, so the retention
+/// rule now is that op text lives only while an undo node that can still be reached
+/// needs it (or a consumer has not received it): after the eviction the log is
+/// consistent, versions after the eviction are exact, and `version_at` of a frontier
+/// before the evicted edit honestly reports `Evicted` instead of keeping the text.
 #[test]
 fn f04a_evicting_an_undone_branch_keeps_the_undo_ops_text() {
     let mut b = Buffer::from_str("base\n");
@@ -223,7 +227,8 @@ fn f04a_evicting_an_undone_branch_keeps_the_undo_ops_text() {
     b.debug_check().unwrap();
     assert_eq!(b.text(), "xbase\n");
     assert_eq!(b.version_at(&f1).unwrap().to_string(), "xbase\n");
-    assert_eq!(b.version_at(&f0).unwrap().to_string(), "base\n", "version_at the base after eviction");
+    assert_eq!(b.version_at(&f0).map(|r| r.to_string()), Err(LogError::Evicted), "version_at the base after eviction");
+    assert_eq!(b.op_log_stats().text_bytes, 1, "only the live node's text (\"x\") is kept");
 }
 
 /// Finding 4b: begin_atomic -> undo -> clear_history -> commit: clear_history evicted

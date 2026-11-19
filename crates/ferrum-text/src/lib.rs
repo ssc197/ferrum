@@ -8,8 +8,9 @@
 //! Conventions:
 //! - Every position is a **byte offset** into the UTF-8 text, always on a char boundary.
 //! - [`Point`] is `(row, byte column)`.
-//! - The rope only ever contains `\n` line breaks; the original line-ending style is
-//!   remembered and restored on save.
+//! - The rope only ever contains `\n` line breaks (and no `\r` at all): on load CRLF,
+//!   a lone CR and LF are each one line break, as in VS Code; the dominant style is
+//!   remembered and written for every line break on save.
 
 pub mod bracket;
 mod buffer;

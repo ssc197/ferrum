@@ -315,6 +315,55 @@ struct MultiOpen {
     text: String,
 }
 
+/// A Fenwick tree of lengths that grows at the end: O(log n) push, add and prefix sum.
+#[derive(Debug, Default)]
+struct Fenwick {
+    t: Vec<u64>,
+    total: u64,
+}
+
+impl Fenwick {
+    fn clear(&mut self) {
+        self.t.clear();
+        self.total = 0;
+    }
+
+    /// Sum of the first `k` values.
+    fn prefix(&self, mut k: usize) -> u64 {
+        let mut s = 0;
+        while k > 0 {
+            s += self.t[k - 1];
+            k &= k - 1;
+        }
+        s
+    }
+
+    fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn push(&mut self, v: u64) {
+        let i = self.t.len() + 1;
+        let low = i.isolate_lowest_one();
+        let covered = self.prefix(i - 1) - self.prefix(i - low);
+        self.t.push(v + covered);
+        self.total += v;
+    }
+
+    fn add(&mut self, k: usize, v: u64) {
+        let mut i = k + 1;
+        while i <= self.t.len() {
+            self.t[i - 1] += v;
+            i += i.isolate_lowest_one();
+        }
+        self.total += v;
+    }
+}
+
+/// The log is never compacted below this many runs (and grows by at least this much
+/// between compactions).
+pub(crate) const MIN_COMPACT: usize = 4096;
+
 /// Seqs reserved per multi-cursor run (a run grows inside its block; unused seqs are a gap).
 const MULTI_RESERVE: u64 = 256;
 
@@ -340,6 +389,8 @@ pub(crate) struct OpLog {
     /// Open insert runs of a multi-cursor burst, in creation order (= decreasing
     /// position; they are the last runs of the log). Empty or `open` is None.
     multi: Vec<MultiOpen>,
+    /// Lengths of the `multi` runs (prefix sums for `multi_hit`).
+    multi_len: Fenwick,
     /// Next unit seq: monotonic for the life of the log, never lowered (a truncation
     /// leaves a gap), so an id once handed out — even a pending one — never names
     /// another op.
@@ -349,8 +400,24 @@ pub(crate) struct OpLog {
     delivered: usize,
     /// `take_committed` was used: undelivered runs are kept for it.
     pulled: bool,
-    /// Text evictions of runs not delivered yet, done once they are.
+    /// Runs whose text no live undo node needs but that keep it until no consumer needs
+    /// it any more ([`OpLog::needs_text`]): evicted nodes' runs not delivered yet, inverse
+    /// ops holding text handed over from an evicted run. Released by `evict_deferred`.
     deferred_evict: Vec<u32>,
+    /// Compaction holes: (run index, parent) for each run whose predecessor in the
+    /// original log was compacted away (its `parents` are that op's last unit).
+    gaps: Vec<(u32, OpId)>,
+    /// Largest unit seq of any compacted run: history before it is partly gone.
+    compacted_max: Option<u64>,
+    /// `next_group_counter()` at the last compaction that dropped runs: local groups
+    /// below it may have lost ops to it.
+    group_watermark: u64,
+    /// `Buffer` compacts the log when it reaches this many runs.
+    pub next_compact: usize,
+    /// Least growth between compactions (`MIN_COMPACT`; tests lower it).
+    pub min_compact: usize,
+    /// Unreferenced recent runs a compaction keeps (None: derived from the undo budget).
+    pub compact_window: Option<usize>,
     /// Runs below this index never grow again (set by `Buffer::checkpoint(&self)`).
     seal_floor: AtomicUsize,
     authors: Vec<Author>,
@@ -359,13 +426,16 @@ pub(crate) struct OpLog {
     /// Open atomic holds (tokens, increasing).
     pub holds: Vec<u64>,
     next_hold: u64,
-    /// Lengths the log was truncated to (by `restore`), in order.
-    pub truncations: Vec<usize>,
+    /// Seq ranges dropped by `restore` truncations (first dropped seq, `next_seq` then),
+    /// in order.
+    pub truncations: Vec<(u64, u64)>,
     /// Group index, maintained on every run push / truncation: groups in order of their
     /// first run, with that run's author.
     groups: Vec<(GroupId, u16)>,
     /// Per group: (index in `groups`, number of runs).
-    group_runs: HashMap<GroupId, (u32, u32)>,
+    /// Per group: (index in `groups`, number of runs, seq of its first op ever — kept
+    /// when compaction drops that op, so a revert knows the group is out of reach).
+    group_runs: HashMap<GroupId, (u32, u32, u64)>,
     /// Text sharing: run -> the runs whose text is `TextLoc::Same(run)` (undo / redo /
     /// rollback ops of it), increasing. Evicting a run with referrers hands its text to
     /// them instead of releasing it, so a live op never loses its text.
@@ -383,11 +453,18 @@ impl OpLog {
             scratch: String::new(),
             scratch_attr: VecDeque::new(),
             multi: Vec::new(),
+            multi_len: Fenwick::default(),
             next_seq: 0,
             committed: 0,
             delivered: 0,
             pulled: false,
             deferred_evict: Vec::new(),
+            gaps: Vec::new(),
+            compacted_max: None,
+            group_watermark: 0,
+            next_compact: MIN_COMPACT,
+            min_compact: MIN_COMPACT,
+            compact_window: None,
             seal_floor: AtomicUsize::new(0),
             authors: vec![Author::Human],
             // One editing session = one fresh replica (see `ReplicaId`).
@@ -411,6 +488,32 @@ impl OpLog {
         self.sink = sink.map(SinkBox);
         // Ops committed before the sink was installed are not delivered to it.
         self.delivered = self.committed;
+        self.evict_deferred();
+    }
+
+    /// A consumer (sink or `take_committed` puller) receives committed ops.
+    fn consumer(&self) -> bool {
+        self.sink.is_some() || self.pulled
+    }
+
+    /// The retention rule's log side: run `i` must keep its text (whatever the undo tree
+    /// says) while it is pending or open, and — only when a consumer is attached — while
+    /// it is committed but not handed out yet.
+    pub fn needs_text(&self, i: u32) -> bool {
+        let i = i as usize;
+        i >= self.committed || self.is_open(i as u32) || (self.consumer() && i >= self.delivered)
+    }
+
+    /// Bytes of text held only for consumers / pending ops (no live undo node owns it).
+    pub fn retained_bytes(&self) -> usize {
+        self.deferred_evict.iter().map(|&i| self.runs[i as usize].own_bytes as usize).sum()
+    }
+
+    /// Keep run `i`'s text until it is no longer needed (`evict_deferred`).
+    fn defer(&mut self, i: u32) {
+        if !self.deferred_evict.contains(&i) {
+            self.deferred_evict.push(i);
+        }
     }
 
     pub fn author(&self, run: &Run) -> Author {
@@ -442,7 +545,7 @@ impl OpLog {
             return Err(format!("group index {:?} != recomputed {naive:?}", self.groups));
         }
         for (i, (g, _)) in self.groups.iter().enumerate() {
-            if self.group_runs.get(g) != Some(&(i as u32, counts[g])) {
+            if self.group_runs.get(g).map(|e| (e.0, e.1)) != Some((i as u32, counts[g])) {
                 return Err(format!("group {g:?}: index entry {:?}, expected ({i}, {})", self.group_runs.get(g), counts[g]));
             }
         }
@@ -452,9 +555,28 @@ impl OpLog {
         Ok(())
     }
 
-    fn index_group(&mut self, group: GroupId, author: u16) {
+    /// Seq of the first op group `group` ever had in this log (None: no runs now).
+    pub fn group_first_seq(&self, group: GroupId) -> Option<u64> {
+        self.group_runs.get(&group).map(|e| e.2)
+    }
+
+    /// First seq to record for a group that has no runs in the log now: 0 ("before
+    /// anything") when it may have had ops that a compaction dropped — any local group
+    /// allocated before the last dropping compaction, any foreign one — so a revert of it
+    /// reports `Evicted` instead of replaying only its recent ops.
+    fn first_seq_for(&self, group: GroupId, seq: u64) -> u64 {
+        let maybe = self.compacted_max.is_some() && (group.replica != ReplicaId::local() || group.counter < self.group_watermark);
+        if maybe { 0 } else { seq }
+    }
+
+    /// No runs of `group` are in the log, but some may have been compacted away.
+    pub fn group_maybe_compacted(&self, group: GroupId) -> bool {
+        self.first_seq_for(group, u64::MAX) == 0
+    }
+
+    fn index_group(&mut self, group: GroupId, author: u16, first_seq: u64) {
         let next = self.groups.len() as u32;
-        let e = self.group_runs.entry(group).or_insert((next, 0));
+        let e = self.group_runs.entry(group).or_insert((next, 0, first_seq));
         if e.1 == 0 {
             self.groups.push((group, author));
         }
@@ -545,7 +667,8 @@ impl OpLog {
             kind,
             own_bytes: 0,
         });
-        self.index_group(group, author);
+        let first = if self.group_runs.contains_key(&group) { seq } else { self.first_seq_for(group, seq) };
+        self.index_group(group, author, first);
         (self.runs.len() - 1) as u32
     }
 
@@ -646,7 +769,7 @@ impl OpLog {
             self.open = None;
             let t = std::mem::take(&mut self.scratch);
             self.runs[run as usize].text = TextLoc::Multi;
-            self.multi.push(MultiOpen { run, node, text: t });
+            self.multi_push(MultiOpen { run, node, text: t });
             self.next_seq = r.seq + MULTI_RESERVE;
             return Some(self.multi_new(pos, chars, text, ctx, group, node, now_ms));
         }
@@ -656,19 +779,7 @@ impl OpLog {
             self.seal();
             return None;
         }
-        // The current end of run k is its stored end shifted by the runs opened after it
-        // (all of them lie before it in the document).
-        let mut shift = 0u64;
-        let mut hit = None;
-        for k in (0..self.multi.len()).rev() {
-            let r = &self.runs[self.multi[k].run as usize];
-            if r.pos + r.len as u64 + shift == pos {
-                hit = Some(k);
-                break;
-            }
-            shift += r.len as u64;
-        }
-        if let Some(k) = hit {
+        if let Some(k) = self.multi_hit(pos) {
             let i = self.multi[k].run;
             let r = self.runs[i as usize];
             if r.len as u64 + chars > MULTI_RESERVE || self.multi[k].text.len() > MAX_OPEN {
@@ -676,6 +787,7 @@ impl OpLog {
                 return None;
             }
             self.multi[k].text.push_str(text);
+            self.multi_len.add(k, chars);
             let run = &mut self.runs[i as usize];
             let unit = run.len;
             run.len += chars as u32;
@@ -690,6 +802,32 @@ impl OpLog {
         None
     }
 
+    /// The open burst run whose current end is `pos`: O(log² cursors). The current end
+    /// of run k is its stored end shifted by the lengths of the runs opened after it (all
+    /// of them lie before it in the document), so current ends strictly decrease with k
+    /// (runs are non-empty and do not overlap) and a binary search over the prefix sums
+    /// finds it.
+    fn multi_hit(&self, pos: u64) -> Option<usize> {
+        let total = self.multi_len.total();
+        let end = |k: usize| {
+            let r = &self.runs[self.multi[k].run as usize];
+            r.pos + r.len as u64 + (total - self.multi_len.prefix(k + 1))
+        };
+        // First k whose current end is <= pos.
+        let (mut lo, mut hi) = (0usize, self.multi.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if end(mid) <= pos { hi = mid } else { lo = mid + 1 }
+        }
+        (lo < self.multi.len() && end(lo) == pos).then_some(lo)
+    }
+
+    fn multi_push(&mut self, m: MultiOpen) {
+        debug_assert!(self.multi.last().is_none_or(|l| l.run + 1 == m.run), "burst runs are consecutive");
+        self.multi_len.push(self.runs[m.run as usize].len as u64);
+        self.multi.push(m);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn multi_new(&mut self, pos: u64, chars: u64, text: &str, ctx: &EditContext, group: GroupId, node: u64, now_ms: u64) -> (u32, u32) {
         let i = self.new_run(RunKind::Ins, pos, chars as u32, ctx, group, Origin::EDIT, now_ms);
@@ -697,12 +835,18 @@ impl OpLog {
         let run = &mut self.runs[i as usize];
         run.text = TextLoc::Multi;
         run.own_bytes = text.len() as u32;
-        self.multi.push(MultiOpen { run: i, node, text: text.to_string() });
+        self.multi_push(MultiOpen { run: i, node, text: text.to_string() });
         (i, 0)
     }
 
+    /// Index in `multi` of open burst run `i` (they are consecutive runs).
+    fn multi_ix(&self, i: u32) -> Option<usize> {
+        let first = self.multi.first()?.run;
+        (i >= first && ((i - first) as usize) < self.multi.len()).then(|| (i - first) as usize)
+    }
+
     fn is_open(&self, i: u32) -> bool {
-        self.open.as_ref().is_some_and(|o| o.run == i) || self.multi.iter().any(|m| m.run == i)
+        self.open.as_ref().is_some_and(|o| o.run == i) || self.multi_ix(i).is_some()
     }
 
     fn open_count(&self) -> usize {
@@ -731,6 +875,11 @@ impl OpLog {
             TextLoc::Arena { len, .. } => len,
             _ => 0,
         };
+        // An inverse op that had to copy its text (its target's was gone) belongs to no
+        // undo node: it keeps the copy only while pending / undelivered.
+        if matches!(origin.kind, OriginKind::Undo | OriginKind::Redo | OriginKind::Rollback) && matches!(loc, TextLoc::Arena { .. }) {
+            self.defer(i);
+        }
     }
 
     /// Record a delete of `chars` chars at char `pos`; `removed` is the deleted text and
@@ -831,6 +980,7 @@ impl OpLog {
 
     /// Stop the open run from growing: move its text and attribution to the arena / pool.
     pub fn seal(&mut self) {
+        self.multi_len.clear();
         for m in std::mem::take(&mut self.multi) {
             let loc = self.arena.push(&m.text);
             self.runs[m.run as usize].text = loc;
@@ -869,7 +1019,7 @@ impl OpLog {
                 TextLoc::Arena { chunk, off, len } => return Ok(Cow::Borrowed(self.arena.get(chunk, off, len))),
                 TextLoc::Same(j) => i = j,
                 TextLoc::Multi => {
-                    let m = self.multi.iter().find(|m| m.run == i).expect("multi run is open");
+                    let m = &self.multi[self.multi_ix(i).expect("multi run is open")];
                     return Ok(Cow::Borrowed(m.text.as_str()));
                 }
                 TextLoc::Evicted => return Err(LogError::Evicted),
@@ -919,51 +1069,72 @@ impl OpLog {
         }
     }
 
-    /// Release the text owned by run `i` (undo budget).
+    /// Run `i`'s undo node is gone (undo budget, `clear_history`): release its text now,
+    /// or once no consumer / pending state needs it.
     pub fn evict_text(&mut self, i: u32) {
-        if self.is_open(i) {
+        if self.needs_text(i) {
+            self.defer(i);
             return;
         }
-        if (i as usize) >= self.delivered && (self.sink.is_some() || self.pulled) {
-            // Its consumer has not seen it yet: evict after delivery.
-            self.deferred_evict.push(i);
-            return;
-        }
+        self.release_text(i);
+    }
+
+    /// Drop run `i`'s text. Runs borrowing it (`Same` links, transitively: inverse ops of
+    /// it) keep it only if they still need it themselves — the first such takes it over
+    /// (and is deferred), the others borrow from that one; the rest lose it. So text
+    /// survives an evicted undo node only as long as a consumer has not received it.
+    fn release_text(&mut self, i: u32) {
         let r = self.runs[i as usize];
-        let referrers = self.text_refs.remove(&i).unwrap_or_default();
+        // Every run reaching `i`'s text through `Same` links.
+        let mut refs = Vec::new();
+        let mut stack = self.text_refs.remove(&i).unwrap_or_default();
+        while let Some(j) = stack.pop() {
+            refs.push(j);
+            if let Some(more) = self.text_refs.remove(&j) {
+                stack.extend(more);
+            }
+        }
+        refs.sort_unstable();
         match r.text {
             TextLoc::Same(t) => {
-                // `i` borrowed its text from `t`: its referrers borrow from `t` directly.
-                let refs = self.text_refs.entry(t).or_default();
-                refs.retain(|&x| x != i);
-                for &j in &referrers {
+                // `i` only borrowed: its referrers borrow from `t` directly.
+                let list = self.text_refs.entry(t).or_default();
+                list.retain(|&x| x != i);
+                for &j in &refs {
                     self.runs[j as usize].text = TextLoc::Same(t);
                 }
-                refs.extend(referrers);
-                refs.sort_unstable();
-                if refs.is_empty() {
+                list.extend(refs);
+                list.sort_unstable();
+                if list.is_empty() {
                     self.text_refs.remove(&t);
                 }
             }
-            TextLoc::Arena { chunk, len, .. } => match referrers.split_first() {
-                None => self.arena.release(chunk, len),
-                Some((&j, rest)) => {
-                    // The first referrer takes the text over; the others borrow from it.
-                    let rj = &mut self.runs[j as usize];
-                    rj.text = r.text;
-                    rj.own_bytes = r.own_bytes;
-                    for &k in rest {
-                        self.runs[k as usize].text = TextLoc::Same(j);
-                    }
-                    if !rest.is_empty() {
-                        // `j` may already lend its text (a redo of an undo): merge.
-                        let refs = self.text_refs.entry(j).or_default();
-                        refs.extend_from_slice(rest);
-                        refs.sort_unstable();
+            TextLoc::Arena { chunk, len, .. } => {
+                let needy: Vec<u32> = refs.iter().copied().filter(|&j| self.needs_text(j)).collect();
+                for &j in &refs {
+                    if !needy.contains(&j) {
+                        let rj = &mut self.runs[j as usize];
+                        rj.text = TextLoc::Evicted;
+                        rj.own_bytes = 0;
                     }
                 }
-            },
-            TextLoc::Evicted | TextLoc::Open | TextLoc::Multi => debug_assert!(referrers.is_empty(), "run {i} has referrers but no text"),
+                match needy.split_first() {
+                    None => self.arena.release(chunk, len),
+                    Some((&j, rest)) => {
+                        let rj = &mut self.runs[j as usize];
+                        rj.text = r.text;
+                        rj.own_bytes = r.own_bytes;
+                        self.defer(j);
+                        for &k in rest {
+                            self.runs[k as usize].text = TextLoc::Same(j);
+                        }
+                        if !rest.is_empty() {
+                            self.text_refs.insert(j, rest.to_vec());
+                        }
+                    }
+                }
+            }
+            TextLoc::Evicted | TextLoc::Open | TextLoc::Multi => debug_assert!(refs.is_empty(), "run {i} has referrers but no text"),
         }
         let r = &mut self.runs[i as usize];
         r.text = TextLoc::Evicted;
@@ -990,6 +1161,26 @@ impl OpLog {
                 return Err(format!("pending run {i} has no text"));
             }
         }
+        if !self.gaps.windows(2).all(|w| w[0].0 < w[1].0) || self.gaps.last().is_some_and(|g| g.0 as usize >= self.runs.len()) {
+            return Err(format!("compaction gaps out of order: {:?}", self.gaps));
+        }
+        Ok(())
+    }
+
+    /// Test check of the retention rule: a run owns text only if a live undo node needs
+    /// it (`in_node`), or it is open, or it is deferred because it still needs it.
+    pub fn check_retention(&self, in_node: &[bool]) -> Result<(), String> {
+        for (i, r) in self.runs.iter().enumerate() {
+            if let TextLoc::Arena { len, .. } = r.text {
+                let deferred = self.deferred_evict.contains(&(i as u32));
+                if !in_node[i] && !deferred {
+                    return Err(format!("run {i} ({:?}, origin {:?}) keeps {len} bytes no undo node or consumer needs", r.kind, r.origin.kind));
+                }
+                if deferred && !in_node[i] && !self.needs_text(i as u32) {
+                    return Err(format!("run {i} is deferred but needed by nobody"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1000,6 +1191,7 @@ impl OpLog {
             return;
         }
         debug_assert!(self.committed <= to, "truncating committed ops");
+        let dropped = (self.runs[to].seq, self.next_seq);
         if self.open.as_ref().is_some_and(|o| o.run as usize >= to) {
             self.open = None;
             self.scratch.clear();
@@ -1033,7 +1225,8 @@ impl OpLog {
         self.committed = self.committed.min(to);
         self.delivered = self.delivered.min(to);
         self.deferred_evict.retain(|&i| (i as usize) < to);
-        self.truncations.push(to);
+        self.gaps.retain(|&(i, _)| (i as usize) < to);
+        self.truncations.push(dropped);
         let f = self.seal_floor.load(Ordering::Relaxed);
         self.seal_floor.store(f.min(to), Ordering::Relaxed);
     }
@@ -1065,6 +1258,9 @@ impl OpLog {
             return;
         }
         self.committed = end;
+        if !self.consumer() {
+            self.evict_deferred();
+        }
     }
 
     /// Hand every committed, undelivered run to the sink as one batch. The cursor moves
@@ -1091,19 +1287,22 @@ impl OpLog {
         self.evict_deferred();
     }
 
-    /// Perform the evictions deferred until delivery (runs handed out by now).
+    /// Release the deferred texts no longer needed (delivered, or committed without a
+    /// consumer).
     pub fn evict_deferred(&mut self) {
         if self.deferred_evict.is_empty() {
             return;
         }
         let mut keep = Vec::new();
         for i in std::mem::take(&mut self.deferred_evict) {
-            if (i as usize) < self.delivered {
-                self.evict_text(i);
-            } else {
+            if self.needs_text(i) {
                 keep.push(i);
+            } else {
+                self.release_text(i);
             }
         }
+        // `release_text` may have deferred a referrer it handed the text to.
+        keep.append(&mut self.deferred_evict);
         self.deferred_evict = keep;
     }
 
@@ -1123,12 +1322,7 @@ impl OpLog {
     pub fn op_ref(&self, i: u32) -> Result<OpRef<'_>, LogError> {
         let r = &self.runs[i as usize];
         let text = self.text(i)?;
-        let parents = if i == 0 {
-            Frontier::empty()
-        } else {
-            let p = &self.runs[i as usize - 1];
-            Frontier::one(OpId { replica: self.replica(p), seq: p.seq + p.len as u64 - 1 })
-        };
+        let parents = self.parent_of(i);
         let kind = match r.kind {
             RunKind::Ins => OpKindRef::Insert { pos: r.pos, text },
             RunKind::DelF => OpKindRef::Delete { pos: r.pos, text, backward: false },
@@ -1156,6 +1350,44 @@ impl OpLog {
             origin,
             time_ms: r.time_ms,
         })
+    }
+
+    /// The parents of run `i`: the last unit of the op before it in the original log (a
+    /// compacted one is remembered in `gaps`), empty for the first op.
+    fn parent_of(&self, i: u32) -> Frontier {
+        if let Ok(g) = self.gaps.binary_search_by_key(&i, |&(r, _)| r) {
+            return Frontier::one(self.gaps[g].1);
+        }
+        if i == 0 {
+            return Frontier::empty();
+        }
+        Frontier::one(self.last_unit(i - 1))
+    }
+
+    fn last_unit(&self, i: u32) -> OpId {
+        let p = &self.runs[i as usize];
+        OpId { replica: self.replica(p), seq: p.seq + (p.len as u64).max(1) - 1 }
+    }
+
+    /// Whether ops with seq `>= seq` (or any op, for `None`) were compacted away: history
+    /// replayed from there is incomplete.
+    pub fn compacted_since(&self, seq: Option<u64>) -> bool {
+        match (self.compacted_max, seq) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(m), Some(s)) => m >= s,
+        }
+    }
+
+    /// Seq of run `i`'s first unit, or the next seq for `i == len` (a position in the log
+    /// that survives compaction, for checkpoints).
+    pub fn seq_at(&self, i: usize) -> u64 {
+        self.runs.get(i).map_or(self.next_seq, |r| r.seq)
+    }
+
+    /// Index of the first run whose seq is `>= seq` (inverse of `seq_at`).
+    pub fn index_of_seq(&self, seq: u64) -> usize {
+        self.runs.partition_point(|r| r.seq < seq)
     }
 
     /// Seal the open run and commit what can be committed.
@@ -1191,8 +1423,11 @@ impl OpLog {
         match self.find(id) {
             Some((run, _)) if (run as usize) < self.committed => OpStatus::Committed,
             Some(_) => OpStatus::Pending,
-            None if id.seq < self.next_seq => OpStatus::Discarded,
-            None => OpStatus::Unknown,
+            None if id.seq >= self.next_seq => OpStatus::Unknown,
+            None if self.truncations.iter().any(|&(a, b)| (a..b).contains(&id.seq)) => OpStatus::Discarded,
+            // Compacted away (committed and delivered long ago).
+            None if self.compacted_max.is_some_and(|m| id.seq <= m) => OpStatus::Committed,
+            None => OpStatus::Discarded,
         }
     }
 
@@ -1204,7 +1439,15 @@ impl OpLog {
         }
     }
 
+    /// The latest unit op: always a stable version id. The open runs of a multi-cursor
+    /// burst grow inside reserved seq blocks that come BEFORE later runs of the burst, so
+    /// a frontier taken mid-burst would gain units typed after it; handing one out ends
+    /// the burst (they never grow again: the next keystroke starts new runs). A single
+    /// open run only ever grows after its last unit, so it may stay open.
     pub fn frontier(&self) -> Frontier {
+        if !self.multi.is_empty() {
+            self.seal_floor_here();
+        }
         match self.runs.last() {
             None => Frontier::empty(),
             Some(r) => Frontier::one(OpId { replica: self.replica(r), seq: r.seq + r.len as u64 - 1 }),
@@ -1228,7 +1471,189 @@ impl OpLog {
             authors: self.authors_seen(),
             evicted_runs: evicted,
             retained_runs: self.deferred_evict.len(),
-            retained_bytes: self.deferred_evict.iter().map(|&i| self.text(i).map_or(0, |t| t.len())).sum(),
+            retained_bytes: self.retained_bytes(),
+        }
+    }
+
+    /// Compact the run metadata: drop every run that nothing needs any more, so the log
+    /// is bounded by what is live instead of by the session's length. `keep` arrives with
+    /// the caller's pins (runs of live undo nodes, runs the attribution map refers to);
+    /// the log adds the runs that are pending, open or (with a consumer) undelivered, the
+    /// last committed / delivered / recorded runs (frontiers), the `window` newest
+    /// unpinned runs (so revert / `version_at` / restore keep a bounded reach back), and
+    /// then everything a kept run refers to (inverted run, shared text, attribution side
+    /// lists). Ops are only ever dropped after they were committed and handed out.
+    ///
+    /// Returns `lower` (`lower[i]` = kept runs before old index `i`, for `i <= len`), the
+    /// renumbering the caller applies to its own run references, or `None` when nothing
+    /// was dropped. Never called while a hold is open.
+    pub fn compact(&mut self, keep: &mut [bool], window: usize) -> Option<Vec<u32>> {
+        let n = self.runs.len();
+        debug_assert_eq!(keep.len(), n);
+        debug_assert!(self.holds.is_empty());
+        let from = if self.consumer() { self.delivered.min(self.committed) } else { self.committed };
+        for k in &mut keep[from..] {
+            *k = true;
+        }
+        for i in [self.committed, self.delivered, n] {
+            if i > 0 {
+                keep[i - 1] = true;
+            }
+        }
+        for &i in &self.deferred_evict {
+            keep[i as usize] = true;
+        }
+        let mut w = window;
+        for i in (0..n).rev() {
+            if !keep[i] {
+                if w == 0 {
+                    break;
+                }
+                w -= 1;
+                keep[i] = true;
+            }
+        }
+        if self.open.is_some() {
+            for s in &self.scratch_attr {
+                if s.run != BASE {
+                    keep[s.run as usize] = true;
+                }
+            }
+        }
+        // References point to earlier runs only: one backward pass closes the set.
+        for i in (0..n).rev() {
+            if !keep[i] {
+                continue;
+            }
+            let r = self.runs[i];
+            if r.origin.run != NONE {
+                keep[r.origin.run as usize] = true;
+            }
+            if let TextLoc::Same(t) = r.text {
+                keep[t as usize] = true;
+            }
+            if r.attr != NONE {
+                for s in &self.pool[r.attr as usize..(r.attr + r.attr_len) as usize] {
+                    if s.run != BASE {
+                        keep[s.run as usize] = true;
+                    }
+                }
+            }
+        }
+        if keep.iter().all(|&k| k) {
+            return None;
+        }
+        self.group_watermark = super::next_group_counter();
+        let mut lower = Vec::with_capacity(n + 1);
+        let mut c = 0u32;
+        for &k in keep.iter() {
+            lower.push(c);
+            c += u32::from(k);
+        }
+        lower.push(c);
+        let map = |i: u32| lower[i as usize];
+        let mut runs = Vec::with_capacity(c as usize);
+        let mut pool = Vec::new();
+        let mut gaps = Vec::new();
+        let mut old_gaps = std::mem::take(&mut self.gaps).into_iter().peekable();
+        for i in 0..n {
+            let old_parent = match old_gaps.peek() {
+                Some(&(g, p)) if g as usize == i => {
+                    old_gaps.next();
+                    Some(p)
+                }
+                _ => None,
+            };
+            let r = self.runs[i];
+            if !keep[i] {
+                let last = r.seq + (r.len as u64).max(1) - 1;
+                self.compacted_max = Some(self.compacted_max.map_or(last, |m| m.max(last)));
+                if let TextLoc::Arena { chunk, len, .. } = r.text {
+                    self.arena.release(chunk, len);
+                }
+                continue;
+            }
+            if old_parent.is_some() || (i > 0 && !keep[i - 1]) {
+                let p = old_parent.unwrap_or_else(|| self.last_unit(i as u32 - 1));
+                gaps.push((map(i as u32), p));
+            }
+            let mut r = r;
+            if r.origin.run != NONE {
+                r.origin.run = map(r.origin.run);
+            }
+            if let TextLoc::Same(t) = r.text {
+                r.text = TextLoc::Same(map(t));
+            }
+            if r.attr != NONE {
+                let start = pool.len();
+                for s in &self.pool[r.attr as usize..(r.attr + r.attr_len) as usize] {
+                    let mut s = *s;
+                    if s.run != BASE {
+                        s.run = map(s.run);
+                    }
+                    pool_push(&mut pool, start, s);
+                }
+                r.attr = start as u32;
+                r.attr_len = (pool.len() - start) as u32;
+            }
+            runs.push(r);
+        }
+        self.runs = runs;
+        self.pool = pool;
+        self.gaps = gaps;
+        for s in self.scratch_attr.iter_mut() {
+            if s.run != BASE {
+                s.run = map(s.run);
+            }
+        }
+        if let Some(o) = self.open.as_mut() {
+            o.run = map(o.run);
+        }
+        for m in &mut self.multi {
+            m.run = map(m.run);
+        }
+        for i in &mut self.deferred_evict {
+            *i = map(*i);
+        }
+        self.committed = lower[self.committed] as usize;
+        self.delivered = lower[self.delivered] as usize;
+        let f = self.seal_floor.load(Ordering::Relaxed).min(n);
+        self.seal_floor.store(lower[f] as usize, Ordering::Relaxed);
+        self.text_refs.clear();
+        for (i, r) in self.runs.iter().enumerate() {
+            if let TextLoc::Same(t) = r.text {
+                self.text_refs.entry(t).or_default().push(i as u32);
+            }
+        }
+        self.groups = Vec::new();
+        let old = std::mem::take(&mut self.group_runs);
+        for i in 0..self.runs.len() {
+            let r = self.runs[i];
+            let first = old.get(&r.group).map_or(r.seq, |e| e.2);
+            self.index_group(r.group, r.author, first);
+        }
+        self.compact_arena();
+        Some(lower)
+    }
+
+    /// Drop arena chunks without live text (their slots would otherwise accumulate).
+    fn compact_arena(&mut self) {
+        let a = &mut self.arena;
+        let mut new_ix = vec![NONE; a.chunks.len()];
+        let mut chunks = Vec::new();
+        for (i, ch) in std::mem::take(&mut a.chunks).into_iter().enumerate() {
+            if ch.live > 0 || a.cur == Some(i as u32) {
+                new_ix[i] = chunks.len() as u32;
+                chunks.push(ch);
+            }
+        }
+        a.chunks = chunks;
+        a.cur = a.cur.map(|c| new_ix[c as usize]);
+        for r in &mut self.runs {
+            if let TextLoc::Arena { chunk, off, len } = r.text {
+                debug_assert_ne!(new_ix[chunk as usize], NONE);
+                r.text = TextLoc::Arena { chunk: new_ix[chunk as usize], off, len };
+            }
         }
     }
 
