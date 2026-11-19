@@ -459,16 +459,28 @@ fn tab_list_click_switches_and_trash_kills() {
     assert_eq!(o.tabs(), 1);
 }
 
-/// Floods tab 0 with `yes`, applies `hide`, measures pty wakes / terminal paints over 1.5 s,
-/// then applies `show`, stops the flood and checks the terminal still works.
-/// Returns (wakes, paints) accumulated by tab 0 during the measured window.
-fn flood_window(hide: &str, show: &str) -> (u64, u64) {
+/// What a flood measurement saw between its two dumps.
+struct Flood {
+    wakes: u64,
+    paints: u64,
+    /// Real time between the two dumps (the runner's own clock).
+    elapsed_ms: u64,
+}
+
+/// Floods tab 0 with `yes`, applies `hide`, then measures pty wakes / terminal paints between two
+/// dumps taken around `window` (a script step), then applies `show`, checks that the flood is
+/// still alive (wakes resume, within a deadline), stops it and checks the terminal still works.
+///
+/// Nothing here depends on how fast the machine is: a window is either a fixed pause (only used
+/// to prove that something does NOT happen, where a slow machine can only make fewer things
+/// happen) or a `wait-delta` on a counter (progress-driven; its deadline only bounds a hang).
+fn flood_window(hide: &str, window: &str, show: &str) -> Flood {
     let e = env();
     let (a, b) = (e.root.join("a.json"), e.root.join("b.json"));
     let o = run(
         &e,
         &format!(
-            "{PRELUDE}type yes\\n\nwait-term 10000 y\\ny\\ny\\ny\n{hide}\nwait 300\ndump-state {}\nwait 1500\ndump-state {}\n{show}\nkey ctrl+c\ntype echo SHOWN-$((20+22))\\n\nwait-term 10000 \\nSHOWN-42\nassert-term-text y\\ny\\ny",
+            "{PRELUDE}type yes\\n\nwait-term 10000 y\\ny\\ny\\ny\n{hide}\nwait 300\ndump-state {}\n{window}\ndump-state {}\n{show}\nwait-delta 30000 /panelViews/1/state/tabs/0/wakes 10\nkey ctrl+c\ntype echo SHOWN-$((20+22))\\n\nwait-term 10000 \\nSHOWN-42\nassert-term-text y\\ny\\ny",
             a.display(),
             b.display()
         ),
@@ -479,40 +491,55 @@ fn flood_window(hide: &str, show: &str) -> (u64, u64) {
     let (a, b) = (read(&a), read(&b));
     let w = |v: &Value| v["panelViews"][1]["state"]["tabs"][0]["wakes"].as_u64().unwrap();
     let p = |v: &Value| v["panelViews"][1]["state"]["paints"].as_u64().unwrap();
-    (w(&b) - w(&a), p(&b) - p(&a))
+    let t = |v: &Value| v["nowMs"].as_u64().unwrap();
+    Flood { wakes: w(&b) - w(&a), paints: p(&b) - p(&a), elapsed_ms: t(&b) - t(&a) }
 }
+
+/// A fixed pause, for windows that only prove something does NOT happen.
+const PAUSE: &str = "wait 1500";
+const WAKES: &str = "/panelViews/1/state/tabs/0/wakes";
 
 #[test]
 fn flooding_terminal_visible_wakes_often() {
-    // Control: proves the measurement sees the flood when the terminal is on screen.
-    let (wakes, paints) = flood_window("", "");
-    assert!(wakes > 40, "visible flood: {wakes} wakes, {paints} paints");
+    // Control: proves the measurement sees the flood when the terminal is on screen. The window
+    // ends once the terminal has woken the UI 60 times (progress, not elapsed time); a terminal
+    // whose wakes were suppressed never gets there and the step's deadline fails the run.
+    let f = flood_window("", &format!("wait-delta 30000 {WAKES} 60"), "");
+    assert!(f.wakes >= 60, "visible flood: {} wakes, {} paints in {} ms", f.wakes, f.paints, f.elapsed_ms);
+    // ...and never faster than the 8 ms rate limit (a bound that a slow machine only loosens).
+    assert!(f.wakes <= f.elapsed_ms / 8 + 5, "visible flood: {} wakes in {} ms", f.wakes, f.elapsed_ms);
 }
 
 #[test]
 fn hidden_panel_flood_does_not_wake_or_paint() {
-    let (wakes, paints) = flood_window("cmd workbench.action.terminal.toggleTerminal", "cmd workbench.action.terminal.toggleTerminal");
-    assert!(wakes <= 3 && paints == 0, "hidden panel: {wakes} wakes, {paints} paints");
+    // Upper bounds over a fixed pause hold on any machine (load only means fewer events); that the
+    // flood really ran is proved by `flood_window` seeing wakes resume once the panel is shown.
+    let f = flood_window("cmd workbench.action.terminal.toggleTerminal", PAUSE, "cmd workbench.action.terminal.toggleTerminal");
+    assert!(f.wakes <= 3 && f.paints == 0, "hidden panel: {} wakes, {} paints", f.wakes, f.paints);
 }
 
 #[test]
 fn inactive_terminal_tab_flood_does_not_wake_or_paint() {
-    let (wakes, paints) = flood_window("key ctrl+shift+`\nwait-term 20000 $", "key ctrl+pageup");
-    assert!(wakes <= 3, "inactive tab: {wakes} wakes");
+    let f = flood_window("key ctrl+shift+`\nwait-term 20000 $", PAUSE, "key ctrl+pageup");
+    assert!(f.wakes <= 3, "inactive tab: {} wakes", f.wakes);
     // Only the new, active tab paints (its own prompt); the flooding tab stays quiet. The
     // counter is the view's, so allow the few paints of the new tab appearing.
-    assert!(paints <= 12, "inactive tab: {paints} paints");
+    assert!(f.paints <= 12, "inactive tab: {} paints", f.paints);
 }
 
 #[test]
 fn other_panel_tab_flood_does_not_wake_or_paint() {
-    let (wakes, paints) = flood_window("cmd workbench.actions.view.problems", "cmd workbench.action.terminal.toggleTerminal");
-    assert!(wakes <= 3 && paints == 0, "other panel active: {wakes} wakes, {paints} paints");
+    let f = flood_window("cmd workbench.actions.view.problems", PAUSE, "cmd workbench.action.terminal.toggleTerminal");
+    assert!(f.wakes <= 3 && f.paints == 0, "other panel active: {} wakes, {} paints", f.wakes, f.paints);
 }
 
 #[test]
 fn unfocused_window_flood_is_throttled() {
-    let (wakes, _) = flood_window("blur", "focus");
-    // At most ~4 Hz while the window is unfocused.
-    assert!(wakes <= 10, "unfocused window: {wakes} wakes");
+    // The window ends once 5 throttled wakes have happened (progress, not elapsed time). Wakes are
+    // at least 250 ms apart, so 5 of them span at least 4 gaps (1 s): a lower bound on elapsed
+    // time, which a loaded machine can only lengthen. The wakes did come (not suppressed), just
+    // slowly.
+    let f = flood_window("blur", &format!("wait-delta 30000 {WAKES} 5"), "focus");
+    assert!(f.wakes >= 5, "unfocused window: {} wakes", f.wakes);
+    assert!(f.elapsed_ms >= 900, "unfocused window: {} wakes in only {} ms (throttle is 4 Hz)", f.wakes, f.elapsed_ms);
 }

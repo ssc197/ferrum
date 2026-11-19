@@ -13,6 +13,7 @@
 //! `assert-term-text <text>`, `assert-no-term-text <text>`,
 //! `wait-state [timeout_ms] <json-pointer> <json value>`,
 //! `wait-for <ms> <json-pointer> <op> <json>` (poll the dumped state until it holds),
+//! `wait-delta <ms> <json-pointer> <n>` (until a counter has grown by `n` since the step began),
 //! `ctrlclick x y`, `ctrlmove x y`, `drop <paths>`, `advance <ms>` (move the virtual clock: dialogs ignore
 //! all input for `modal::INPUT_GUARD` after they appear, measured on that clock),
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
@@ -440,6 +441,7 @@ impl Runner {
                 }
             }
             "wait-for" => self.wait_for(rest)?,
+            "wait-delta" => self.wait_delta(rest)?,
             "shot" => self.shot(rest)?,
             "assert-text" => {
                 let want = unescape(rest);
@@ -643,6 +645,30 @@ impl Runner {
         }
     }
 
+    /// wait-delta <ms> <pointer> <n>: pump until the number at `pointer` has grown by at least
+    /// `n` since this step began (fails after `ms`). Progress-driven waiting for counters such as
+    /// wakes: the deadline only bounds a hang, it never decides a count.
+    fn wait_delta(&mut self, rest: &str) -> Result<()> {
+        let mut it = rest.split_whitespace();
+        let (Some(ms), Some(ptr), Some(n)) = (it.next(), it.next(), it.next()) else {
+            bail!("wait-delta <ms> <pointer> <n>");
+        };
+        let (ms, n): (u64, u64) = (ms.parse().context("wait-delta timeout")?, n.parse().context("wait-delta n")?);
+        let read = |r: &mut Self| r.dump().pointer(ptr).and_then(Value::as_u64);
+        let start = read(self).with_context(|| format!("wait-delta: {ptr} is not a number"))?;
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let now = read(self).unwrap_or(start);
+            if now >= start + n {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("wait-delta {ptr} +{n} timed out after {ms} ms (grew by {})", now.saturating_sub(start));
+            }
+            self.pump(15);
+        }
+    }
+
     fn active_text(&self) -> String {
         self.wb
             .active_doc_view()
@@ -655,6 +681,10 @@ impl Runner {
         let mut v = self.wb.dump_state();
         if let Some(o) = v.as_object_mut() {
             o.insert("context".into(), json!(ctx.true_keys()));
+            // Milliseconds since the first dump of the process: lets a test relate a counter's
+            // growth to real elapsed time (a rate bound) without a clock of its own.
+            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            o.insert("nowMs".into(), json!(T0.get_or_init(Instant::now).elapsed().as_millis() as u64));
         }
         v
     }

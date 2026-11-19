@@ -1571,9 +1571,13 @@ pub fn run_due(wb: &mut Workbench, cx: &mut Cx, now: Instant) -> bool {
     }
     let bulb = wb.lsp.0.borrow().lightbulb_due.is_some_and(|t| t <= now);
     if bulb {
-        did = true;
+        // Only a request goes out; the bulb itself changes when the answer arrives. Asking
+        // is not a visible change (a stale timer, e.g. after the last editor closed, must not
+        // cost a frame).
+        let before = wb.lsp.0.borrow().lightbulb;
         wb.lsp.0.borrow_mut().lightbulb_due = None;
         code_actions(wb, false, None, false);
+        did |= wb.lsp.0.borrow().lightbulb != before;
     }
     if !wb.lsp.0.borrow().edit_jobs.is_empty() {
         did = true;
