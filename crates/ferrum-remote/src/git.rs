@@ -1,0 +1,236 @@
+//! `RemoteGit`: the server's `GitService` (hardened git, the client's trust flag).
+
+use crate::conn::{Chan, Connection};
+use crate::watch::{RemoteFsEvent, events_out};
+use crate::Waker;
+use ferrum_remote_proto::msg::{self, GitKindW, GitOpKind, Msg};
+use ferrum_remote_proto::RemotePath;
+use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, UntrackedPolicy};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRepoInfo {
+    pub root: RemotePath,
+    pub git_dir: RemotePath,
+    pub opened_root: Option<RemotePath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteGitStatus {
+    pub kind: GitStatusKind,
+    pub staged: bool,
+    pub index: Option<GitStatusKind>,
+    pub worktree: Option<GitStatusKind>,
+    pub renamed_from: Option<RemotePath>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteRepoState {
+    pub root: RemotePath,
+    pub opened_root: Option<RemotePath>,
+    pub branch: BranchInfo,
+    pub statuses: HashMap<RemotePath, RemoteGitStatus>,
+}
+
+impl RemoteRepoState {
+    /// Path spelled under the opened root -> the canonical root's spelling.
+    pub fn canonical_path(&self, path: &RemotePath) -> RemotePath {
+        if let Some(o) = &self.opened_root
+            && let Some(rest) = path.strip_prefix(o)
+        {
+            return self.root.join(rest);
+        }
+        path.clone()
+    }
+
+    /// Status of a file, including "inside an untracked / ignored directory".
+    pub fn status_of(&self, path: &RemotePath) -> Option<RemoteGitStatus> {
+        let p = self.canonical_path(path);
+        if let Some(s) = self.statuses.get(&p) {
+            return Some(s.clone());
+        }
+        let mut cur = p.parent();
+        while let Some(d) = cur {
+            if !d.starts_with(&self.root) {
+                break;
+            }
+            if let Some(s) = self.statuses.get(&d)
+                && matches!(s.kind, GitStatusKind::Untracked | GitStatusKind::Ignored)
+            {
+                return Some(s.clone());
+            }
+            cur = d.parent();
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RemoteGitEvent {
+    Repo(Option<RemoteRepoInfo>),
+    State(Arc<RemoteRepoState>),
+    Branches(Vec<BranchEntry>),
+    HeadContent { path: RemotePath, content: Option<String> },
+    OpDone { op: GitOp, result: Result<(), String> },
+}
+
+fn kind_in(k: GitKindW) -> GitStatusKind {
+    match k {
+        GitKindW::Modified => GitStatusKind::Modified,
+        GitKindW::Added => GitStatusKind::Added,
+        GitKindW::Deleted => GitStatusKind::Deleted,
+        GitKindW::Renamed => GitStatusKind::Renamed,
+        GitKindW::Untracked => GitStatusKind::Untracked,
+        GitKindW::Ignored => GitStatusKind::Ignored,
+        GitKindW::Conflicted => GitStatusKind::Conflicted,
+    }
+}
+
+fn op_in(k: GitOpKind) -> GitOp {
+    match k {
+        GitOpKind::Stage => GitOp::Stage,
+        GitOpKind::Unstage => GitOp::Unstage,
+        GitOpKind::Discard => GitOp::Discard,
+        GitOpKind::Commit => GitOp::Commit,
+        GitOpKind::Checkout => GitOp::Checkout,
+        GitOpKind::CreateBranch => GitOp::CreateBranch,
+    }
+}
+
+/// Mirrors `GitService`. `watch` asks the server to watch `.git` itself (the local
+/// service takes an optional `Watcher` for the same purpose).
+pub struct RemoteGit {
+    chan: Chan,
+    trusted: bool,
+    state: Option<Arc<RemoteRepoState>>,
+    repo: Option<RemoteRepoInfo>,
+}
+
+impl RemoteGit {
+    pub fn new(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool) -> RemoteGit {
+        let chan = Chan::open(conn, Msg::OpenGit(msg::OpenGit { dir, trusted: false, watch }), waker, None);
+        RemoteGit { chan, trusted: false, state: None, repo: None }
+    }
+
+    pub fn set_trusted(&mut self, trusted: bool) {
+        self.trusted = trusted;
+        self.chan.send(msg::GitSetTrusted { trusted });
+    }
+    pub fn is_trusted(&self) -> bool {
+        self.trusted
+    }
+    pub fn opened_root(&self) -> Option<&RemotePath> {
+        self.repo.as_ref().and_then(|r| r.opened_root.as_ref())
+    }
+    pub fn repo(&self) -> Option<&RemoteRepoInfo> {
+        self.repo.as_ref()
+    }
+    pub fn state(&self) -> Option<&Arc<RemoteRepoState>> {
+        self.state.as_ref()
+    }
+    pub fn dead(&self) -> Option<String> {
+        self.chan.dead()
+    }
+
+    pub fn poll(&mut self) -> Vec<RemoteGitEvent> {
+        let mut v = Vec::new();
+        for m in self.chan.drain() {
+            match m {
+                Msg::GitRepo(r) => {
+                    let repo = r.repo.map(|r| RemoteRepoInfo { root: r.root, git_dir: r.git_dir, opened_root: r.opened_root });
+                    self.repo = repo.clone();
+                    v.push(RemoteGitEvent::Repo(repo));
+                }
+                Msg::GitState(s) => {
+                    let st = RemoteRepoState {
+                        root: s.root,
+                        opened_root: s.opened_root,
+                        branch: BranchInfo {
+                            name: s.branch.name,
+                            detached: s.branch.detached,
+                            oid: s.branch.oid,
+                            upstream: s.branch.upstream,
+                            ahead: s.branch.ahead,
+                            behind: s.branch.behind,
+                        },
+                        statuses: s
+                            .statuses
+                            .into_iter()
+                            .map(|w| {
+                                (
+                                    w.path,
+                                    RemoteGitStatus {
+                                        kind: kind_in(w.kind),
+                                        staged: w.staged,
+                                        index: w.index.map(kind_in),
+                                        worktree: w.worktree.map(kind_in),
+                                        renamed_from: w.renamed_from,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    };
+                    if self.state.as_deref() == Some(&st) {
+                        continue;
+                    }
+                    let st = Arc::new(st);
+                    self.state = Some(st.clone());
+                    v.push(RemoteGitEvent::State(st));
+                }
+                Msg::GitBranches(b) => v.push(RemoteGitEvent::Branches(
+                    b.list.into_iter().map(|e| BranchEntry { name: e.name, is_current: e.is_current, is_remote: e.is_remote }).collect(),
+                )),
+                Msg::GitHeadContent(h) => v.push(RemoteGitEvent::HeadContent { path: h.path, content: h.content }),
+                Msg::GitOpDone(d) => v.push(RemoteGitEvent::OpDone { op: op_in(d.op), result: d.error.map_or(Ok(()), Err) }),
+                _ => {}
+            }
+        }
+        v
+    }
+
+    fn op(&self, op: GitOpKind, paths: Vec<RemotePath>, arg: &str, untracked: Option<msg::UntrackedW>) {
+        self.chan.send(msg::GitOpReq { op, paths, arg: arg.to_string(), untracked });
+    }
+
+    pub fn refresh(&self) {
+        self.chan.send(msg::GitRefresh {});
+    }
+    pub fn stage(&self, paths: Vec<RemotePath>) {
+        self.op(GitOpKind::Stage, paths, "", None)
+    }
+    pub fn unstage(&self, paths: Vec<RemotePath>) {
+        self.op(GitOpKind::Unstage, paths, "", None)
+    }
+    pub fn discard(&self, paths: Vec<RemotePath>) {
+        self.op(GitOpKind::Discard, paths, "", None)
+    }
+    pub fn discard_with(&self, paths: Vec<RemotePath>, untracked: UntrackedPolicy) {
+        let u = match untracked {
+            UntrackedPolicy::Skip => msg::UntrackedW::Skip,
+            UntrackedPolicy::Trash => msg::UntrackedW::Trash,
+            UntrackedPolicy::Delete => msg::UntrackedW::Delete,
+        };
+        self.op(GitOpKind::Discard, paths, "", Some(u))
+    }
+    pub fn commit(&self, message: &str) {
+        self.op(GitOpKind::Commit, vec![], message, None)
+    }
+    pub fn checkout(&self, branch: &str) {
+        self.op(GitOpKind::Checkout, vec![], branch, None)
+    }
+    pub fn create_branch(&self, branch: &str) {
+        self.op(GitOpKind::CreateBranch, vec![], branch, None)
+    }
+    pub fn list_branches(&self) {
+        self.chan.send(msg::GitListBranches {});
+    }
+    pub fn head_content(&self, path: &RemotePath) {
+        self.chan.send(msg::GitHead { path: path.clone() });
+    }
+    pub fn handle_fs_events(&self, events: &[RemoteFsEvent]) {
+        if !events.is_empty() {
+            self.chan.send(msg::GitFsEvents { events: events_out(events) });
+        }
+    }
+}

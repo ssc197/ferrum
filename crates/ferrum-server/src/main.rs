@@ -1,0 +1,101 @@
+//! `ferrum-server`: the headless half of Ferrum's remote development (WSL first).
+//!
+//! Started by the Windows client as `wsl.exe -d <distro> --cd ~ -e <path>/ferrum-server
+//! --stdio`; speaks `ferrum-remote-proto` on stdin / stdout, logs to stderr. It hosts the
+//! workspace services (file tree, watcher, finder, search, replace, git, settings), the
+//! language servers and the terminals, and owns nothing that outlives it: when stdin
+//! closes it stops every service, kills every process it started (it is a child
+//! subreaper, so grandchildren come back to it) and removes its temp dirs.
+//!
+//! Other flags: `--version` (prints `ferrum-server <version> <build id>`), `--build-id`.
+
+// The server is a Linux program; on other targets it only builds (so `cargo check
+// --workspace` works on the Windows client machine) and refuses to run.
+#[cfg(unix)]
+mod conv;
+#[cfg(unix)]
+mod env;
+#[cfg(unix)]
+mod fs;
+#[cfg(unix)]
+mod host;
+#[cfg(unix)]
+mod loginenv;
+#[cfg(unix)]
+mod lsp;
+#[cfg(unix)]
+mod services;
+#[cfg(unix)]
+mod term;
+#[cfg(unix)]
+mod tree;
+
+use std::io::Write;
+
+/// Changes whenever the binary changes: the crate version plus a hash of the executable's
+/// own build (set by the bootstrap from the file it installs, see `ferrum-remote`); a
+/// development build uses the version and the compile-time `FERRUM_BUILD_ID` if given.
+pub fn build_id() -> String {
+    option_env!("FERRUM_BUILD_ID").map(str::to_string).unwrap_or_else(|| format!("dev-{}", env!("CARGO_PKG_VERSION")))
+}
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct StderrLog {
+    level: log::LevelFilter,
+}
+
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= self.level
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let _ = writeln!(std::io::stderr(), "ferrum-server [{}] {}: {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("ferrum-server {VERSION} {}", build_id());
+            return;
+        }
+        Some("--build-id") => {
+            println!("{}", build_id());
+            return;
+        }
+        // Internal: run by the user's login shell to report its environment (see
+        // `env::capture_login_env`).
+        #[cfg(unix)]
+        Some("--printenv") => {
+            loginenv::print_env();
+            return;
+        }
+        Some("--stdio") => {}
+        _ => {
+            eprintln!("usage: ferrum-server --stdio | --version | --build-id");
+            std::process::exit(2);
+        }
+    }
+    let level = match std::env::var("FERRUM_SERVER_LOG").as_deref() {
+        Ok("trace") => log::LevelFilter::Trace,
+        Ok("debug") => log::LevelFilter::Debug,
+        Ok("info") => log::LevelFilter::Info,
+        Ok("error") => log::LevelFilter::Error,
+        _ => log::LevelFilter::Warn,
+    };
+    let logger: &'static StderrLog = Box::leak(Box::new(StderrLog { level }));
+    let _ = log::set_logger(logger);
+    log::set_max_level(level);
+    #[cfg(unix)]
+    std::process::exit(host::run());
+    #[cfg(not(unix))]
+    {
+        eprintln!("ferrum-server runs inside Linux (a WSL distro)");
+        std::process::exit(2);
+    }
+}

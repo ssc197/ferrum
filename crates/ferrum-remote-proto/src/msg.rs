@@ -1,0 +1,660 @@
+//! Every message of protocol version 1.
+//!
+//! A message is `type:u16` followed by one [`record!`](crate::record) (`u32` length + fields).
+//! Types with bit `0x8000` set are *requests*: their record's first field is `id: u64`, so a
+//! peer that does not know the type can still answer [`Error`] with [`code::UNSUPPORTED`].
+//! Unknown types decode to [`Msg::Unknown`]; a known type whose body does not decode becomes
+//! [`Msg::Invalid`] (never a panic, never a dropped connection).
+//!
+//! Channels: the client opens a channel by sending one of the `Open*` messages as the first
+//! message on a fresh channel id; the server answers [`Opened`] or [`ChannelError`] +
+//! [`Closed`]. Messages listed under a service are only valid on a channel of that kind.
+
+use crate::path::RemotePath;
+use crate::wire::{Bytes, DecodeError, Reader, Wire};
+use crate::{code_enum, record};
+
+/// Error codes carried by [`Error`] (a `u16`, so new codes do not break old peers).
+pub mod code {
+    pub const UNSUPPORTED: u16 = 1;
+    pub const INVALID: u16 = 2;
+    pub const NOT_FOUND: u16 = 3;
+    pub const TOO_LARGE: u16 = 4;
+    pub const NOT_REGULAR: u16 = 5;
+    pub const BINARY: u16 = 6;
+    pub const IO: u16 = 7;
+    pub const REFUSED: u16 = 8;
+    /// Client-side: the request's deadline passed (the server was told to cancel).
+    pub const TIMEOUT: u16 = 9;
+    pub const CANCELLED: u16 = 10;
+    pub const BUSY: u16 = 11;
+    /// Client-side: the connection is gone.
+    pub const DISCONNECTED: u16 = 12;
+    /// A service thread panicked.
+    pub const PANIC: u16 = 13;
+}
+
+// ---- shared records ------------------------------------------------------------------
+
+record! {
+    /// Modification time (seconds + nanoseconds since the Unix epoch; `None` when the file
+    /// system does not report one) and length: the identity used for external-change
+    /// detection (`DiskStamp` / `FileStamp` on the client).
+    pub struct Stamp { mtime: Option<(i64, u32)>, len: u64 }
+}
+
+code_enum! { pub enum EntryKindW { File = 0, Dir = 1, Symlink = 2 } }
+code_enum! { pub enum FsKind { Created = 0, Modified = 1, Removed = 2, Renamed = 3 } }
+code_enum! { pub enum GitKindW { Modified = 0, Added = 1, Deleted = 2, Renamed = 3, Untracked = 4, Ignored = 5, Conflicted = 6 } }
+code_enum! {
+    /// Document encodings (as `ferrum_text::Encoding`).
+    pub enum EncodingW { Utf8 = 0, Utf8Bom = 1, Utf16Le = 2, Utf16Be = 3 }
+}
+code_enum! { pub enum EolW { Lf = 0, Crlf = 1 } }
+code_enum! { pub enum SaveFailKind { ReadOnly = 0, Lossy = 1, Other = 2 } }
+code_enum! { pub enum FileOpKind { CreateFile = 0, CreateDir = 1, Rename = 2, Delete = 3, Copy = 4, Move = 5 } }
+code_enum! { pub enum GitOpKind { Stage = 0, Unstage = 1, Discard = 2, Commit = 3, Checkout = 4, CreateBranch = 5 } }
+code_enum! { pub enum UntrackedW { Skip = 0, Trash = 1, Delete = 2 } }
+
+record! { pub struct ListEntry { name: Bytes, kind: EntryKindW, is_dir: bool, ignored: bool } }
+record! { pub struct FsEventW { path: RemotePath, kind: FsKind } }
+record! { pub struct MatchW { path: RemotePath, rel_path: String, score: u32, indices: Vec<u32> } }
+record! {
+    pub struct SearchQueryW {
+        pattern: String,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        include_globs: Vec<String>,
+        exclude_globs: Vec<String>,
+        max_results: u64,
+    }
+}
+record! { pub struct LineMatchW { line_number: u64, text: String, ranges: Vec<(u32, u32)>, offset: u32 } }
+record! { pub struct FileMatchesW { path: RemotePath, matches: Vec<LineMatchW>, stamp: Option<Stamp> } }
+record! { pub struct ReplaceOutcomeW { path: RemotePath, count: u64, error: Option<String> } }
+record! { pub struct RepoInfoW { root: RemotePath, git_dir: RemotePath, opened_root: Option<RemotePath> } }
+record! {
+    pub struct BranchW {
+        name: Option<String>,
+        detached: bool,
+        oid: Option<String>,
+        upstream: Option<String>,
+        ahead: u32,
+        behind: u32,
+    }
+}
+record! {
+    pub struct StatusW {
+        path: RemotePath,
+        kind: GitKindW,
+        staged: bool,
+        index: Option<GitKindW>,
+        worktree: Option<GitKindW>,
+        renamed_from: Option<RemotePath>,
+    }
+}
+record! { pub struct BranchEntryW { name: String, is_current: bool, is_remote: bool } }
+record! { pub struct ServerKeyW { language_id: String, root: RemotePath } }
+record! {
+    pub struct ServerConfigW {
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        init_options_json: Option<String>,
+        language_ids: Vec<String>,
+        allow_utf8: bool,
+    }
+}
+record! { pub struct LspServerStatusW { server: ServerKeyW, status: u8, reason: u8 } }
+record! {
+    /// `kind`: 0 title, 1 bell, 2 exit (`code`), 3 clipboard store (`text`),
+    /// 4 clipboard blocked (`bytes`), 5 cwd changed (`path`).
+    pub struct TermEventW { kind: u8, text: String, code: Option<i32>, bytes: u64, path: Option<RemotePath> }
+}
+record! {
+    /// One changed viewport row: `cells` is the run encoding of `ferrum-remote-proto::term`.
+    pub struct TermRowW { index: u16, selection: Option<(u16, u16)>, cells: Bytes }
+}
+
+// ---- control channel -------------------------------------------------------------------
+
+record! {
+    pub struct Hello { proto: u16, min_compat: u16, build_id: String, version: String, caps: Vec<String> }
+}
+record! {
+    pub struct Welcome {
+        proto: u16,
+        min_compat: u16,
+        build_id: String,
+        version: String,
+        caps: Vec<String>,
+        pid: u32,
+        arch: String,
+        os: String,
+    }
+}
+record! { pub struct Ping { id: u64, payload: Bytes } }
+record! { pub struct Pong { id: u64, payload: Bytes } }
+record! { pub struct Shutdown {} }
+record! { pub struct Error { id: u64, code: u16, message: String } }
+record! { pub struct Cancel { id: u64 } }
+record! { pub struct Close {} }
+record! { pub struct Closed { reason: String } }
+record! { pub struct ChannelError { code: u16, message: String } }
+record! { pub struct EnvQuery { id: u64 } }
+record! {
+    pub struct EnvInfo {
+        id: u64,
+        home: RemotePath,
+        shell: String,
+        user: String,
+        uid: u32,
+        distro: String,
+        os_pretty: String,
+        os_id: String,
+        os_version: String,
+        kernel: String,
+        arch: String,
+        libc: String,
+        automount_root: String,
+        wsl2: bool,
+        server_version: String,
+        build_id: String,
+        pid: u32,
+        temp_dir: RemotePath,
+    }
+    ext {
+        /// WSL interop (running Windows programs) is enabled in the distro.
+        interop: bool = false,
+        /// The login-shell environment was captured and is the base environment of every
+        /// process the server starts (language servers, git, terminals).
+        login_env: bool = false,
+        /// What capturing it took (ms), or why it failed.
+        login_env_ms: u32 = 0,
+        login_env_error: Option<String> = None,
+        /// `PATH` as the server's children see it.
+        path: String = String::new(),
+    }
+}
+record! { pub struct PathQuery { id: u64, path: RemotePath, canonicalize: bool } }
+record! {
+    /// `kind`: 0 missing, 1 file, 2 dir, 3 symlink (dangling), 4 other.
+    pub struct PathInfo {
+        id: u64,
+        kind: u8,
+        canonical: Option<RemotePath>,
+        stamp: Option<Stamp>,
+        readonly: bool,
+    }
+}
+record! { pub struct SettingsQuery { id: u64, root: RemotePath } }
+record! {
+    /// The remote workspace layer (`<root>/.vscode/settings.json`, JSONC already parsed and
+    /// re-serialized as JSON; `{}` when absent).
+    pub struct SettingsLayer { id: u64, json: String, path: Option<RemotePath>, error: Option<String> }
+}
+record! {
+    /// Create a fresh directory under the server's temp dir (owned by this session: it is
+    /// removed on shutdown and [`RemoveTemp`] may remove it).
+    pub struct MkTemp { id: u64, prefix: String }
+}
+record! { pub struct RemoveTemp { id: u64, path: RemotePath } }
+record! { pub struct Done { id: u64, path: Option<RemotePath> } }
+
+// ---- channel opening ---------------------------------------------------------------------
+
+record! { pub struct OpenFs {} }
+record! { pub struct OpenTree { root: RemotePath, excludes: Vec<String>, use_trash: bool } }
+record! { pub struct OpenWatcher { debounce_ms: u32 } }
+record! { pub struct OpenFinder { root: RemotePath, limit: u32 } }
+record! { pub struct OpenSearch { root: RemotePath, query: SearchQueryW } }
+record! { pub struct OpenReplace { query: SearchQueryW, replacement: String, files: Vec<RemotePath> } }
+record! { pub struct OpenGit { dir: RemotePath, trusted: bool, watch: bool } }
+record! { pub struct OpenLsp {} }
+record! {
+    pub struct OpenTerminal {
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<RemotePath>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        scrollback: u32,
+        osc52: u8,
+        visibility: u8,
+    }
+}
+record! { pub struct Opened { pid: u32, info: String } }
+
+// ---- fs (documents) ----------------------------------------------------------------------
+
+record! { pub struct DocLoad { id: u64, path: RemotePath, max_bytes: u64 } }
+record! {
+    /// First reply to [`DocLoad`]: what will follow ([`DocData`] chunks totalling `size`
+    /// bytes, then [`DocEnd`]). `encoding` is BOM detection; the client decodes.
+    pub struct DocHead { id: u64, stamp: Stamp, size: u64, encoding: EncodingW, readonly: bool }
+}
+record! { pub struct DocData { id: u64, bytes: Bytes } }
+record! { pub struct DocEnd { id: u64 } }
+record! {
+    pub struct DocSaveBegin {
+        id: u64,
+        path: RemotePath,
+        encoding: EncodingW,
+        eol: EolW,
+        overwrite_readonly: bool,
+        allow_lossy: bool,
+        create_parents: bool,
+        total_len: u64,
+    }
+}
+record! { pub struct DocSaveData { id: u64, text: Bytes } }
+record! { pub struct DocSaveCommit { id: u64 } }
+record! { pub struct DocSaved { id: u64, stamp: Stamp } }
+record! { pub struct DocSaveFailed { id: u64, kind: SaveFailKind, message: String } }
+record! { pub struct Stat { id: u64, path: RemotePath } }
+record! { pub struct StatReply { id: u64, stamp: Option<Stamp> } }
+
+// ---- tree ----------------------------------------------------------------------------------
+
+record! { pub struct ListDir { id: u64, dir: RemotePath, parent_ignored: bool, limit: u32 } }
+record! { pub struct Listing { id: u64, dir: RemotePath, entries: Vec<ListEntry>, more: u64, error: Option<String> } }
+record! { pub struct SetExcludes { globs: Vec<String> } }
+record! { pub struct SetUseTrash { on: bool } }
+record! {
+    pub struct FileOp {
+        id: u64,
+        op: FileOpKind,
+        path: RemotePath,
+        dest: Option<RemotePath>,
+        new_name: Option<String>,
+        permanent: bool,
+    }
+}
+record! {
+    pub struct FileOpDone {
+        id: u64,
+        op: FileOpKind,
+        path: RemotePath,
+        dest: Option<RemotePath>,
+        error: Option<String>,
+        trashed: bool,
+        skipped: Vec<RemotePath>,
+    }
+}
+
+// ---- watcher / finder / search -------------------------------------------------------------
+
+record! {
+    /// `target`: 0 directory (its direct children), 1 single file.
+    pub struct Watch { target: u8, on: bool, path: RemotePath }
+}
+record! {
+    /// `overflowed`: the server dropped individual events under a flood and reports the
+    /// affected directories as `Modified` instead (consumers re-list them).
+    pub struct FsEvents { events: Vec<FsEventW>, overflowed: bool }
+}
+record! { pub struct FinderQuery { query: String } }
+record! { pub struct FinderRefresh {} }
+record! { pub struct FinderApply { events: Vec<FsEventW> } }
+record! { pub struct FinderLimit { limit: u32 } }
+record! {
+    pub struct FinderResults {
+        version: u64,
+        query: String,
+        matches: Vec<MatchW>,
+        indexing: bool,
+        file_count: u64,
+        index_bytes: u64,
+    }
+}
+record! { pub struct SearchFiles { files: Vec<FileMatchesW> } }
+record! { pub struct SearchDone { total_matches: u64, files_with_matches: u64, truncated: bool, cancelled: bool } }
+record! { pub struct SearchFailed { message: String } }
+record! { pub struct SearchCancel {} }
+record! { pub struct ReplaceDone { outcomes: Vec<ReplaceOutcomeW> } }
+
+// ---- git -------------------------------------------------------------------------------------
+
+record! { pub struct GitSetTrusted { trusted: bool } }
+record! { pub struct GitRefresh {} }
+record! { pub struct GitOpReq { op: GitOpKind, paths: Vec<RemotePath>, arg: String, untracked: Option<UntrackedW> } }
+record! { pub struct GitListBranches {} }
+record! { pub struct GitHead { path: RemotePath } }
+record! { pub struct GitFsEvents { events: Vec<FsEventW> } }
+record! { pub struct GitRepo { repo: Option<RepoInfoW> } }
+record! {
+    pub struct GitState { root: RemotePath, opened_root: Option<RemotePath>, branch: BranchW, statuses: Vec<StatusW> }
+}
+record! { pub struct GitBranches { list: Vec<BranchEntryW>, error: Option<String> } }
+record! { pub struct GitHeadContent { path: RemotePath, content: Option<String> } }
+record! { pub struct GitOpDone { op: GitOpKind, error: Option<String> } }
+
+// ---- lsp ---------------------------------------------------------------------------------------
+
+record! {
+    pub struct LspSetConfigs { base: Vec<ServerConfigW>, scoped: Vec<(RemotePath, Vec<ServerConfigW>)> }
+}
+record! { pub struct LspSetSettings { base_json: String, scoped: Vec<(RemotePath, String)> } }
+record! {
+    /// Trust decisions the client made (keyed client-side by `wsl+<distro>:<path>`): a
+    /// server program inside its server root runs only when that root is under a trusted
+    /// folder; a program under an untrusted folder never runs.
+    pub struct LspSetTrust { trusted: Vec<RemotePath>, untrusted: Vec<RemotePath> }
+}
+record! { pub struct LspDidOpen { root: RemotePath, uri: String, language_id: String, version: i32, text: String } }
+record! { pub struct LspDidChange { uri: String, version: i32, changes_json: String, full_text: Option<String> } }
+record! { pub struct LspDidSave { uri: String, text: Option<String> } }
+record! { pub struct LspDidClose { uri: String } }
+record! {
+    /// `req` is the client's own id (the server maps it onto the language client's id).
+    pub struct LspRequest { server: ServerKeyW, req: u64, method: String, params_json: String, supersede: Option<String> }
+}
+record! { pub struct LspCancel { req: u64 } }
+record! { pub struct LspNotify { server: ServerKeyW, method: String, params_json: String } }
+record! {
+    /// Answer to a server -> client request. `request_json` is the JSON-RPC id as sent.
+    pub struct LspRespond {
+        server: ServerKeyW,
+        request_json: String,
+        result_json: Option<String>,
+        error: Option<(i64, String)>,
+    }
+}
+record! { pub struct LspRestart { server: ServerKeyW } }
+record! { pub struct LspShutdown {} }
+record! {
+    /// One `LspEvent` of one server, as a JSON object (see the client's `lspcodec`).
+    pub struct LspEventMsg { server: ServerKeyW, event_json: String }
+}
+record! {
+    /// `kind`: 0 started (`flag` = restart, `docs` = URIs to re-open), 1 not installed
+    /// (`text` = command), 2 restarting (`num` = attempt, `num2` = delay ms), 3 failed
+    /// (`text` = reason), 4 refused (`text` = command, `text2` = reason).
+    pub struct LspManagerMsg {
+        kind: u8,
+        server: ServerKeyW,
+        text: String,
+        text2: String,
+        num: u64,
+        num2: u64,
+        flag: bool,
+        docs: Vec<String>,
+    }
+}
+record! { pub struct LspStatus { servers: Vec<LspServerStatusW> } }
+record! { pub struct LspSupervision { server: ServerKeyW, event_json: String } }
+
+// ---- terminal ----------------------------------------------------------------------------------
+
+record! { pub struct TermInput { bytes: Bytes, scroll_to_bottom: bool } }
+record! { pub struct TermPaste { text: String } }
+record! { pub struct TermResize { cols: u16, rows: u16, cell_w: u16, cell_h: u16 } }
+record! { pub struct TermVisibility { v: u8 } }
+record! {
+    /// `mode`: 0 by `delta` lines, 1 to bottom, 2 to top.
+    pub struct TermScroll { mode: u8, delta: i32 }
+}
+record! {
+    /// `op`: 0 start (`kind`), 1 update, 2 end, 3 clear, 4 select all.
+    pub struct TermSelect { op: u8, kind: u8, row: u32, col: u32, right_half: bool }
+}
+record! { pub struct TermFocus { focused: bool } }
+record! { pub struct TermPalette { colors: Vec<u32> } }
+record! { pub struct TermOsc52 { policy: u8 } }
+record! { pub struct TermMouse { kind: u8, button: u8, row: u32, col: u32, mods: u8 } }
+record! {
+    /// `kind`: 0 selection text, 1 link at (row, col), 2 link info at, 3 search
+    /// (`text`, `backward`), 4 clear search.
+    pub struct TermQuery { id: u64, kind: u8, row: u32, col: u32, text: String, backward: bool }
+}
+record! {
+    pub struct TermQueryReply { id: u64, text: Option<String>, text2: Option<String>, flag: bool, span: Option<(i32, u32, i32, u32)> }
+}
+record! {
+    /// Viewport damage: the rows that changed since the previous frame of this channel
+    /// (all rows when `all`), plus cursor, modes and scroll state.
+    pub struct TermFrame {
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        all: bool,
+        cursor: (u16, u16, u8),
+        cursor_visible: bool,
+        cursor_blinking: bool,
+        flags: u8,
+        scroll_offset: u32,
+        total_lines: u32,
+        changed: Vec<TermRowW>,
+    }
+}
+record! { pub struct TermEvents { events: Vec<TermEventW> } }
+record! {
+    /// The client applied frame `seq`. The server keeps at most two frames unacknowledged
+    /// and otherwise lets the grid absorb further output (a flood coalesces into the next
+    /// frame instead of queueing).
+    pub struct TermAck { seq: u64 }
+}
+
+impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+    }
+    fn get(r: &mut Reader<'_>) -> crate::wire::Result<Self> {
+        Ok((A::get(r)?, B::get(r)?, C::get(r)?, D::get(r)?))
+    }
+}
+
+/// Bit marking a request type.
+pub const REQUEST_BIT: u16 = 0x8000;
+
+macro_rules! messages {
+    ($( $id:literal => $v:ident ),* $(,)?) => {
+        /// A decoded message.
+        #[derive(Debug, Clone, PartialEq)]
+        #[allow(clippy::large_enum_variant)] // one value per message in flight; boxing would allocate twice
+        pub enum Msg {
+            $( $v($v), )*
+            /// A type this version does not know (from a newer peer). `id` is set for requests.
+            Unknown { ty: u16, id: Option<u64> },
+            /// A known type whose body failed to decode.
+            Invalid { ty: u16, id: Option<u64>, error: DecodeError },
+        }
+
+        $( impl From<$v> for Msg { fn from(x: $v) -> Msg { Msg::$v(x) } } )*
+
+        impl Msg {
+            pub fn type_id(&self) -> u16 {
+                match self {
+                    $( Msg::$v(_) => $id, )*
+                    Msg::Unknown { ty, .. } | Msg::Invalid { ty, .. } => *ty,
+                }
+            }
+
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $( Msg::$v(_) => stringify!($v), )*
+                    Msg::Unknown { .. } => "Unknown",
+                    Msg::Invalid { .. } => "Invalid",
+                }
+            }
+
+            /// Encode (`Unknown` / `Invalid` encode to their type id only).
+            pub fn encode(&self) -> Vec<u8> {
+                let mut w = Vec::with_capacity(64);
+                self.type_id().put(&mut w);
+                match self {
+                    $( Msg::$v(x) => x.put(&mut w), )*
+                    Msg::Unknown { .. } | Msg::Invalid { .. } => {}
+                }
+                w
+            }
+
+            /// Decode one message. Never fails: see [`Msg::Unknown`] / [`Msg::Invalid`].
+            pub fn decode(b: &[u8]) -> Msg {
+                let mut r = Reader::new(b);
+                let ty = match u16::get(&mut r) {
+                    Ok(t) => t,
+                    Err(e) => return Msg::Invalid { ty: 0, id: None, error: e },
+                };
+                let id = peek_request_id(ty, &b[2..]);
+                match ty {
+                    $( $id => match <$v as Wire>::get(&mut r) {
+                        Ok(x) => Msg::$v(x),
+                        Err(error) => Msg::Invalid { ty, id, error },
+                    }, )*
+                    _ => Msg::Unknown { ty, id },
+                }
+            }
+        }
+
+        /// Every type id this version knows (tests).
+        pub const ALL_TYPES: &[u16] = &[$( $id ),*];
+
+        /// A random message of type `ty` (tests and fuzzing).
+        pub fn arb_of_type(ty: u16, g: &mut crate::arb::Gen) -> Option<Msg> {
+            match ty {
+                $( $id => Some(Msg::$v(<$v as crate::arb::Arb>::arb(g))), )*
+                _ => None,
+            }
+        }
+    };
+}
+
+/// For a request type, the `id` field (first field of the record: after its `u32` length).
+fn peek_request_id(ty: u16, body: &[u8]) -> Option<u64> {
+    if ty & REQUEST_BIT == 0 || body.len() < 12 {
+        return None;
+    }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&body[4..12]);
+    Some(u64::from_le_bytes(a))
+}
+
+messages! {
+    0x0001 => Hello,
+    0x0002 => Welcome,
+    0x8003 => Ping,
+    0x0004 => Pong,
+    0x0005 => Shutdown,
+    0x0006 => Error,
+    0x0007 => Cancel,
+    0x0008 => Close,
+    0x0009 => Closed,
+    0x000A => ChannelError,
+    0x800B => EnvQuery,
+    0x000C => EnvInfo,
+    0x800D => PathQuery,
+    0x000E => PathInfo,
+    0x800F => SettingsQuery,
+    0x0010 => SettingsLayer,
+    0x8011 => MkTemp,
+    0x8012 => RemoveTemp,
+    0x0013 => Done,
+
+    0x0101 => OpenFs,
+    0x0102 => OpenTree,
+    0x0103 => OpenWatcher,
+    0x0104 => OpenFinder,
+    0x0105 => OpenSearch,
+    0x0106 => OpenReplace,
+    0x0107 => OpenGit,
+    0x0108 => OpenLsp,
+    0x0109 => OpenTerminal,
+    0x0110 => Opened,
+
+    0x8201 => DocLoad,
+    0x0202 => DocHead,
+    0x0203 => DocData,
+    0x0204 => DocEnd,
+    0x8205 => DocSaveBegin,
+    0x0206 => DocSaveData,
+    0x0207 => DocSaveCommit,
+    0x0208 => DocSaved,
+    0x0209 => DocSaveFailed,
+    0x820A => Stat,
+    0x020B => StatReply,
+
+    0x8301 => ListDir,
+    0x0302 => Listing,
+    0x0303 => SetExcludes,
+    0x0304 => SetUseTrash,
+    0x8305 => FileOp,
+    0x0306 => FileOpDone,
+
+    0x0401 => Watch,
+    0x0402 => FsEvents,
+
+    0x0501 => FinderQuery,
+    0x0502 => FinderRefresh,
+    0x0503 => FinderApply,
+    0x0504 => FinderResults,
+    0x0505 => FinderLimit,
+
+    0x0601 => SearchFiles,
+    0x0602 => SearchDone,
+    0x0603 => SearchFailed,
+    0x0604 => SearchCancel,
+    0x0605 => ReplaceDone,
+
+    0x0701 => GitSetTrusted,
+    0x0702 => GitRefresh,
+    0x0703 => GitOpReq,
+    0x0704 => GitListBranches,
+    0x0705 => GitHead,
+    0x0706 => GitFsEvents,
+    0x0710 => GitRepo,
+    0x0711 => GitState,
+    0x0712 => GitBranches,
+    0x0713 => GitHeadContent,
+    0x0714 => GitOpDone,
+
+    0x0801 => LspSetConfigs,
+    0x0802 => LspSetSettings,
+    0x0803 => LspSetTrust,
+    0x0804 => LspDidOpen,
+    0x0805 => LspDidChange,
+    0x0806 => LspDidSave,
+    0x0807 => LspDidClose,
+    0x0808 => LspRequest,
+    0x0809 => LspCancel,
+    0x080A => LspNotify,
+    0x080B => LspRespond,
+    0x080C => LspRestart,
+    0x080D => LspShutdown,
+    0x0820 => LspEventMsg,
+    0x0821 => LspManagerMsg,
+    0x0822 => LspStatus,
+    0x0823 => LspSupervision,
+
+    0x0901 => TermInput,
+    0x0902 => TermPaste,
+    0x0903 => TermResize,
+    0x0904 => TermVisibility,
+    0x0905 => TermScroll,
+    0x0906 => TermSelect,
+    0x0907 => TermFocus,
+    0x0908 => TermPalette,
+    0x0909 => TermOsc52,
+    0x090A => TermMouse,
+    0x890B => TermQuery,
+    0x090C => TermQueryReply,
+    0x0920 => TermFrame,
+    0x0921 => TermEvents,
+    0x0922 => TermAck,
+}
+
+impl Msg {
+    /// Request id of a request message (also of `Unknown` / `Invalid` requests).
+    pub fn request_id(&self) -> Option<u64> {
+        match self {
+            Msg::Unknown { id, .. } | Msg::Invalid { id, .. } => *id,
+            m if m.type_id() & REQUEST_BIT != 0 => peek_request_id(m.type_id(), &m.encode()[2..]),
+            _ => None,
+        }
+    }
+}
