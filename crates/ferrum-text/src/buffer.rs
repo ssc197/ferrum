@@ -1809,25 +1809,37 @@ impl Buffer {
         self.revert_set(&in_set)
     }
 
+    /// What [`Buffer::revert_group`] would report, without changing anything: `Ok` when it
+    /// would succeed now (so a multi-document revert can validate every document first).
+    pub fn check_revert_group(&mut self, group: GroupId) -> Result<(), RevertError> {
+        self.log.seal();
+        let in_set = revert::closure(&self.log, &|i| self.log.runs[i as usize].group == group);
+        match revert::plan(&self.log, &in_set, self.rope.len_chars() as u64)? {
+            Ok(_) => Ok(()),
+            Err(conflicts) => Err(RevertError::Conflicts(self.revert_conflicts(conflicts))),
+        }
+    }
+
+    fn revert_conflicts(&self, conflicts: Vec<revert::ConflictAt>) -> Vec<RevertConflict> {
+        conflicts
+            .into_iter()
+            .map(|c| {
+                let r = &self.log.runs[c.run as usize];
+                RevertConflict {
+                    range: self.rope.char_to_byte(c.chars.start as usize)..self.rope.char_to_byte(c.chars.end as usize),
+                    op: self.log.op_id(c.run, 0),
+                    author: self.log.author(r),
+                    group: r.group,
+                }
+            })
+            .collect()
+    }
+
     fn revert_set(&mut self, in_set: &[bool]) -> Result<Vec<TextEdit>, RevertError> {
         let plan = revert::plan(&self.log, in_set, self.rope.len_chars() as u64)?;
         let pieces = match plan {
             Ok(p) => p,
-            Err(conflicts) => {
-                let out = conflicts
-                    .into_iter()
-                    .map(|c| {
-                        let r = &self.log.runs[c.run as usize];
-                        RevertConflict {
-                            range: self.rope.char_to_byte(c.chars.start as usize)..self.rope.char_to_byte(c.chars.end as usize),
-                            op: self.log.op_id(c.run, 0),
-                            author: self.log.author(r),
-                            group: r.group,
-                        }
-                    })
-                    .collect();
-                return Err(RevertError::Conflicts(out));
-            }
+            Err(conflicts) => return Err(RevertError::Conflicts(self.revert_conflicts(conflicts))),
         };
         // Materialize the pieces: (byte range, text, del origin, ins origin, attribution).
         struct P {
