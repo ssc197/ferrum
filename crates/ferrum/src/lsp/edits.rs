@@ -11,7 +11,7 @@
 //! only inside the workspace folder, deletes go to the trash, renames rebind open
 //! documents, and an edit that deletes or overwrites across several files asks first.
 
-use super::state::{LspState, Pending, PendingSave, TIMER_FORMAT_SAVE, TIMER_LIGHTBULB};
+use super::state::{LspState, Pending, PendingSave, TIMER_EDIT_JOB, TIMER_FORMAT_SAVE, TIMER_LIGHTBULB};
 use crate::commands::Provenance;
 use crate::docs::DocId;
 use crate::docs::bus::EditOrigin;
@@ -41,6 +41,8 @@ pub const FORMAT_ON_SAVE_WAIT: Duration = Duration::from_millis(750);
 pub const LIGHTBULB_DELAY: Duration = Duration::from_millis(250);
 /// How long a workspace edit waits for a file it edits to load.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+/// How long a workspace edit waits for one resource operation (create / rename / delete).
+const OP_WAIT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------- text edits
 
@@ -92,6 +94,9 @@ pub fn snapshot(wb: &Workbench) -> Snapshot {
 /// Byte replacements for one document.
 type Replacements = Vec<(std::ops::Range<usize>, String)>;
 
+/// The answer of a resource operation running on a worker.
+type OpReply = Receiver<Result<fsops::Applied, String>>;
+
 /// A text edit this job applied (kept for the rollback).
 struct AppliedText {
     doc: DocId,
@@ -136,7 +141,7 @@ pub struct EditJob {
     /// A tail file this job waits to load: (path, deadline).
     waiting_open: Option<(PathBuf, Instant)>,
     /// A resource operation running on a worker (and its description).
-    waiting_op: Option<(Receiver<Result<fsops::Applied, String>>, String)>,
+    waiting_op: Option<(OpReply, String, Instant)>,
     applied_texts: Vec<AppliedText>,
     done_ops: Vec<String>,
     errors: Vec<String>,
@@ -684,6 +689,20 @@ pub fn drive_jobs(wb: &mut Workbench, cx: &mut Cx) -> Vec<(u64, bool)> {
             keep.push(job);
         }
     }
+    // A waiting job is driven again by a wake (load finished, worker done) or, if none
+    // comes, by a timer at its earliest deadline: no job waits unbounded.
+    let next = keep
+        .iter()
+        .filter_map(|j| {
+            [j.waiting_op.as_ref().map(|w| w.2), j.waiting_open.as_ref().map(|w| w.1), (!j.head_done).then_some(j.load_deadline)]
+                .into_iter()
+                .flatten()
+                .min()
+        })
+        .min();
+    if let Some(t) = next {
+        wb.timers.request(cx, t.saturating_duration_since(Instant::now()) + Duration::from_millis(10), TIMER_EDIT_JOB);
+    }
     // Jobs started while we ran (none normally) are kept too.
     let mut s = wb.lsp.0.borrow_mut();
     keep.append(&mut s.edit_jobs);
@@ -734,8 +753,10 @@ fn partial_message(label: &str, why: &str, applied: &[String], not: &[String]) -
 /// server's edit is not in the history: Ctrl+Z cannot bring it back), every view's
 /// selections, scroll and preview flag — and the LSP mirror sees one more change with a
 /// newer version. This is a snapshot restore (`Workbench::restore_doc` over
-/// `Buffer::restore`), never a second edit. Edits that cannot be rolled back (the user
-/// typed since) stay in `applied_texts` so the message names them.
+/// `Buffer::restore`), never a second edit: while the snapshot's hold is open the ops are
+/// dropped; once committed (the head commits before the tail waits) they are compensated
+/// by `Rollback` ops. Edits that cannot be rolled back (the user typed since, or the
+/// restore refused with `HistoryChanged`) stay in `applied_texts` so the message names them.
 fn roll_back(wb: &mut Workbench, job: &mut EditJob) {
     let mut kept = Vec::new();
     while let Some(a) = job.applied_texts.pop() {
@@ -876,6 +897,12 @@ fn advance_head(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> Option<bo
             Err(e) => return Some(fail(wb, job, format!("{title}: {e}"))),
         }
     }
+    // 4. Commit before anything can wait: the holds cover only this synchronous pass, so
+    // the user's typing while the tail waits (loads, file operations) is journaled and
+    // budgeted as usual. A later failure still rolls the head back (compensating ops).
+    for a in &job.applied_texts {
+        wb.commit_doc(&a.before);
+    }
     job.head_done = true;
     Some(false)
 }
@@ -890,7 +917,7 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
         }
     }
     // A resource operation in flight.
-    if let Some((rx, what)) = &job.waiting_op {
+    if let Some((rx, what, deadline)) = &job.waiting_op {
         match rx.try_recv() {
             Ok(Ok(applied)) => {
                 job.done_ops.push(what.clone());
@@ -905,7 +932,14 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                 job.waiting_op = None;
                 return fail(wb, job, e); // later steps depend on this one
             }
-            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Empty) if Instant::now() <= *deadline => return false,
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                // A file operation that never returns (a hung network mount) must not keep
+                // the job — and the edits it applied — waiting for the whole session.
+                let why = format!("{what} did not finish within {} s", OP_WAIT.as_secs());
+                job.waiting_op = None;
+                return fail(wb, job, why);
+            }
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 job.waiting_op = None;
                 return fail(wb, job, "resource operation worker died".into());
@@ -927,7 +961,7 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                 if spawned.is_err() {
                     return fail(wb, job, "cannot start a worker thread".into());
                 }
-                job.waiting_op = Some((rx, what));
+                job.waiting_op = Some((rx, what, Instant::now() + OP_WAIT));
                 return false;
             }
             Step::Text { path, edits, version } => {
@@ -947,6 +981,8 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                         match res {
                             Ok(Some((before, title))) => {
                                 let after_version = wb.docs.get(doc).map(|d| d.buffer.version()).unwrap_or(0);
+                                // Applied in one synchronous step: no hold outlives it.
+                                wb.commit_doc(&before);
                                 job.applied_texts.push(AppliedText { doc, before, after_version, title });
                             }
                             Ok(None) => {}

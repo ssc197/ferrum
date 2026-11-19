@@ -63,7 +63,8 @@ references / definition). The LSP sends every other server command back with
 `search.action.replaceAllNoConfirm`, `search.action.replaceSelected`,
 `workbench.test.caretBlink {"enabled", "idleMs"}`, `workbench.test.revertGroup {"author":
 "tool:lsp.rename"} | {"group": "<replica hex>:<counter>"}` — reverts that group in every open
-document, all or nothing, result in `/history/lastRevert`) are registered only in scripted test
+document, all or nothing, result in `/history/lastRevert`; `workbench.test.setUndoBudget
+{"bytes": N}` — the undo budget of every open document) are registered only in scripted test
 mode (`--script`), never in a normal window, and are never externally allowed.
 
 **Terminal focus.** While the terminal has focus only commands on `terminal::DEFAULT_COMMANDS_TO_SKIP_SHELL`
@@ -176,6 +177,18 @@ wb.apply_edits(doc, &[(range, text)], origin: EditOrigin, expected_version: Opti
 wb.replace_text(doc, &rope, origin)       // minimal diff through apply_edits
 ```
 Ranges are byte ranges in the current text (non-overlapping, original coordinates).
+**Minimal edits** (`docs::diff::minimize`, applied inside `apply_edits` for every origin but
+`User`, so no caller can forget it): what a server / tool sends is reduced to the text that
+really changes before it reaches the buffer — a formatter's whole-document replacement
+becomes the few lines (and within them the few chars) it changed, so unchanged text keeps
+its attribution, earlier groups stay revertable, the op log / undo history grow by the
+change, and views' selections map through the small edits (the caret stays on the same
+text). The result text is byte-identical. Rule: newline-normalise the new text; trim the
+common prefix / suffix; a single-line remainder is char-diffed (Myers, ≤ 256 changed chars,
+lines ≤ 4000 chars); a multi-line one is trimmed to whole lines, line-diffed (Myers, ≤ 1000
+changed lines), and lines paired within equal-sized changed blocks are char-diffed; past the
+line bound equal line counts are paired in order (a reindent), otherwise — or past a 50 ms
+budget per call, or above 16 MiB — the trimmed replacement is applied as given.
 with the author mapped from `origin` (`User` / `Command` -> `Human`, `Lsp` -> `Tool(LspOther)`,
 `Search`, `Scm`, `SaveHook`, `Reload`, `Virtual` -> the matching `Tool`) and a fresh `GroupId`;
 wrap calls in `wb.with_edit_context(EditContext::new(author, group), |wb| ..)` to choose both —
@@ -215,9 +228,21 @@ containing it, or a Rename / Create with `overwrite` onto it, is refused outrigh
 restores a snapshot of every participating document (`Workbench::snapshot_doc` /
 `restore_doc` over `ferrum_text::Buffer::begin_atomic` / `restore`): text, dirty state, undo
 tree, attribution, view selections / scroll / preview flags — never a second edit. The ops
-of a snapshotted document stay *pending* in its op log until `commit_doc(&snap)` (the job
-finished; `lsp::edits::finish` commits what stayed applied) or `restore_doc` (dropped from the
-log); a snapshot dropped without either is committed at the next `flush_doc_events`.
+of a snapshotted document stay *pending* in its op log only for the synchronous apply phase
+(validate → snapshot all → apply all → `commit_doc` or `restore_doc`); a job commits its
+head before it waits for anything (loads, the resource-operation worker, at most 30 s per
+operation, a timer drives the deadlines), so the user's typing meanwhile is journaled and
+budgeted as usual. A later failure still rolls the head back: `restore_doc` of a committed
+snapshot appends compensating `Rollback` ops (and a `HistoryChanged` refusal is reported, the
+edit then named as applied). A snapshot dropped without either, or a hold open longer than
+`edit::HOLD_CAP` (2 s), is committed at the next `flush_doc_events` (dump-state
+`/history/openHolds` is 0 between events). The op log releases holds individually.
+**Selective revert across documents** (`revert_group_everywhere`): every document is checked
+first (`Buffer::check_revert_group`) and a conflict changes and publishes nothing; then all
+are reverted in one pass under ONE `EditContext` (the user, a fresh group: the revert is
+itself one group across files, one undo step per file); a document whose text ends up
+identical gets `Workbench::notify_version` (a `Changed` without edits: the LSP records the
+version and sends no didChange) instead of a delete + re-insert.
 
 ### Save pipeline and file lifecycle
 Every save is `wb.save_doc(cx, doc, SaveKind::{Manual, SaveAs, SaveAll, AutoSave, ClosePrompt})`
@@ -451,7 +476,12 @@ background work is idle), `shot out.png`, `assert-text s`, `assert-no-text s`,
 `write-file path text`, `blur`, `focus`, `bench-type N`, `drop <paths>` (file drop),
 `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake system file dialog),
 `advance <ms>` (move the virtual clock the dialog input guard runs on; dialogs ignore input
-for 400 ms of it after they appear). A failing step exits with code 1.
+for 400 ms of it after they appear). A failing step exits with code 1. **Watchdog**: a step
+running longer than `FERRUM_SCRIPT_STEP_TIMEOUT` seconds (default 120) aborts the run with
+exit code 124 after printing the step, the last 50 log lines and every thread's name and CPU
+ticks to stderr; `FERRUM_SCRIPT_TRACE=1` prints each step's start. The test helpers run the
+binary through `tests/common::output` (killed and failed with its output after
+`FERRUM_TEST_CHILD_TIMEOUT` seconds, default 300).
 `wait-for <ms> <json-pointer> <op> <json>` (op `== != >= <= > < contains`) pumps background work
 until the dumped state matches (use it instead of `wait`); `ctrlclick x y` / `ctrlmove x y`.
 Integration tests in `tests/script_mode.rs` use this with `--no-render`. Dump keys added for
@@ -460,9 +490,11 @@ the lifecycle work: `/trust`, `/modalQueue`, `/pendingQuit`, `/quitRequested`, `
 `/active/{virtual,deleted,conflict,diskBytes,text,scrollX}`, `/scm/{gutter,allFresh,diffDocs,gutterWorkerDocs}`,
 `/lsp/{pendingRequests,editJobs,activeTracked,restricted,serverRoots}`,
 `/modal/{message,detail,buttons,default,selected,primary,dangerous,irreversible,background,guarded,rects}`, `/statusTooltips`, `/lsp/{workspaceKeys,workspaceKeysOutside}`, `/blink/{armed,on}`,
-`/docs/N/oplog/{runs,units,committed,pending,textBytes,heapBytes,authors,groups,attributionRuns,undoNodes,historyBytes}`,
-`/active/{attribution,undoNode,undoBranches}` (attribution: `{start,end,text,author,group,op}` runs),
-`/history/{lastRevert,outputTail}`, `/toasts` (key, level, message, sticky, button labels), `/statusRects`,
+`/docs/N/oplog/{runs,units,committed,pending,textBytes,heapBytes,authors,groups,attributionRuns,undoNodes,historyBytes,evictedRuns,retainedRuns,retainedBytes}`
+(op seqs have gaps: never assume density; `retained*` = evicted text kept for an attached journal consumer, always 0 today),
+`/active/{attribution,authorBytes,undoNode,undoBranches}` (attribution: `{start,end,text,author,group,op}` runs, finer than
+one run per op; `authorBytes`: bytes per author), `/lsp/docs/N/{version,synced}`,
+`/history/{lastRevert,outputTail,openHolds}`, `/toasts` (key, level, message, sticky, button labels), `/statusRects`,
 `/lsp/limits` (the applied default and per-language limits), `/lsp/servers/N/limits`,
 `/lsp/supervision/{usageReads,badges,sampler}`. Extra steps: `click-toast <button label>` (a real click on a
 toast button), `hover-status <status item id>` (mouse onto that item: opens its tooltip), `advance-lsp-clock <secs>`
@@ -491,7 +523,9 @@ actions. Servers come from `Language::lsp`, overridable with `ferrum.lsp.servers
 (`{ "rust": { "command", "args", "initializationOptions", "env", "enabled" } }`) and
 `ferrum.lsp.enabled` (user layer only while the folder is untrusted — and then no server runs
 at all). State for tests is dumped under `/lsp`. `ferrum-fake-lsp`
-(`src/bin/`) is a scripted server for `tests/lsp.rs`.
+(`src/bin/`) is a scripted server for `tests/lsp.rs`; a response `{"whole_document": {"trim":
+true} | {"reindent": "  "} | {"replace": [[a, b]]}}` answers with one edit replacing the whole
+document (formatter behaviour, `tests/oplog_app.rs`).
 
 ### Language-server resource supervision
 `ferrum-lsp` measures every server's process tree on one shared sampler thread and decides

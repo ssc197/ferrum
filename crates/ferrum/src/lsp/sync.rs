@@ -38,6 +38,11 @@ pub fn on_change(s: &mut LspState, doc: &Document, ch: &DocChange) {
         return;
     }
     t.synced = ch.version;
+    if edits.is_empty() {
+        // A new buffer version with the same text (`Workbench::notify_version`): the
+        // server's copy already matches it; no didChange.
+        return;
+    }
     t.version += 1;
     let changes: Vec<_> = edits
         .iter()

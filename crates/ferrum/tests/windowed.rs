@@ -3,6 +3,8 @@
 //! maximises, and after each step asserts that the buffer the software presenter presented
 //! equals a from-scratch render of the same scene (`assert-presented`).
 
+mod common;
+
 use std::process::Command;
 
 #[test]
@@ -32,7 +34,7 @@ fn real_window_presents_exactly_what_was_painted() {
         ),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .args(["--script"])
         .arg(&script)
         .arg("--windowed")
@@ -41,8 +43,7 @@ fn real_window_presents_exactly_what_was_painted() {
         .env("FERRUM_CONFIG_DIR", &cfg)
         .env("FERRUM_RENDERER", "software")
         .env("FERRUM_LOG", "warn")
-        .output()
-        .expect("run ferrum");
+        );
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     assert!(st["redraws"].as_u64().unwrap_or(0) > 3, "real frames were painted");

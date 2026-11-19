@@ -1011,6 +1011,7 @@ pub fn dump_state(wb: &Workbench) -> Value {
         docs.push(json!({
             "uri": t.uri.as_str(),
             "version": t.version,
+            "synced": t.synced,
             "language": t.language_id,
             "diagnostics": t.diags.len(),
             "text": text,

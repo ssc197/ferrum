@@ -322,7 +322,7 @@ pub struct Workbench {
     /// Author / group for `apply_edits` while set (`with_edit_context`).
     pub edit_ctx: Option<ferrum_text::oplog::EditContext>,
     /// Open atomic snapshots (`snapshot_doc`): document, liveness of the snapshot, checkpoint.
-    pub atomics: Vec<(DocId, std::rc::Weak<()>, ferrum_text::Checkpoint)>,
+    pub atomics: Vec<edit::OpenHold>,
     /// Outcome of the last test-only `workbench.test.revertGroup` (dump-state `/lastRevert`).
     pub last_revert: Value,
     /// A mouse button is believed down (set / cleared at the top of event handling).

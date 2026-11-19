@@ -262,7 +262,10 @@ impl DocSubscriber for GutterSync {
                 }
             }
             DocEvent::Changed(ch) => {
-                if let Some(d) = docs.get(ch.doc) {
+                // An empty change is a version bump with the same text.
+                if !ch.edits.is_empty()
+                    && let Some(d) = docs.get(ch.doc)
+                {
                     request_gutter(&sh, d);
                 }
             }

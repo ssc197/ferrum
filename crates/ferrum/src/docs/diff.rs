@@ -254,10 +254,381 @@ pub fn diff_ropes(old: &Rope, new: &Rope) -> Vec<TextEdit> {
     edits
 }
 
+// ---------------------------------------------------------------------------- minimal edits
+
+/// Replacements larger than this (old or new side, bytes) are applied as given.
+pub const MAX_MINIMIZE_BYTES: usize = 16 << 20;
+/// Line-level diff gives up beyond this many inserted + deleted lines (positional pairing
+/// or the trimmed replacement is used instead). Bounds the transient trace to ~4 MB.
+const MAX_LINE_D: usize = 1000;
+/// Char-level diff inside a changed line (or a small changed block).
+const MAX_CHAR_D: usize = 256;
+/// Longest line / block (chars) that is diffed char by char; longer ones are trimmed.
+const MAX_CHAR_TOKENS: usize = 4000;
+/// Wall-clock budget of one [`minimize`] call; past it, replacements are only trimmed.
+const BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Equal runs `(a_start, b_start, len)` of a shortest edit script turning `a` into `b`
+/// (Myers' O(ND) greedy algorithm), or `None` when more than `max_d` insertions +
+/// deletions are needed or `deadline` passed. Memory: `(D + 1)²` 4-byte entries.
+fn myers<T: PartialEq>(a: &[T], b: &[T], max_d: usize, deadline: std::time::Instant) -> Option<Vec<(usize, usize, usize)>> {
+    if a.len() >= i32::MAX as usize / 2 || b.len() >= i32::MAX as usize / 2 {
+        return None;
+    }
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max_d = max_d.min(a.len() + b.len()) as isize;
+    let off = max_d + 1;
+    let at = |k: isize| (k + off) as usize;
+    let snake = |mut x: isize, mut y: isize| {
+        while x < n && y < m && a[x as usize] == b[y as usize] {
+            x += 1;
+            y += 1;
+        }
+        x
+    };
+    // The x after the move into diagonal `k` at step `d` (before the snake) and the
+    // diagonal it came from, given the furthest x of step d - 1 (`get`, -1 = unreachable).
+    let pick = |get: &dyn Fn(isize) -> isize, k: isize, d: isize| -> Option<(isize, isize)> {
+        let down = (k < d).then(|| get(k + 1)).filter(|&px| px >= 0 && px - (k + 1) < m);
+        let right = (k > -d).then(|| get(k - 1)).filter(|&px| px >= 0 && px < n).map(|px| px + 1);
+        match (down, right) {
+            (Some(dx), Some(rx)) if dx >= rx => Some((dx, k + 1)),
+            (_, Some(rx)) => Some((rx, k - 1)),
+            (Some(dx), None) => Some((dx, k + 1)),
+            (None, None) => None,
+        }
+    };
+    let mut v = vec![-1isize; (2 * max_d + 3) as usize];
+    // Step d's furthest x for k in -d..=d, concatenated (step d starts at d²).
+    let mut trace: Vec<i32> = Vec::new();
+    let mut end = None;
+    for d in 0..=max_d {
+        if d & 31 == 31 && std::time::Instant::now() > deadline {
+            return None;
+        }
+        let mut k = -d;
+        while k <= d {
+            let x = if d == 0 {
+                snake(0, 0)
+            } else {
+                match pick(&|kk| v[at(kk)], k, d) {
+                    Some((x0, _)) => snake(x0, x0 - k),
+                    None => -1,
+                }
+            };
+            v[at(k)] = x;
+            k += 2;
+        }
+        trace.extend(v[at(-d)..=at(d)].iter().map(|&x| x as i32));
+        let ke = n - m;
+        if ke.abs() <= d && (d - ke) % 2 == 0 && v[at(ke)] == n {
+            end = Some(d);
+            break;
+        }
+    }
+    let end = end?;
+    let mut out = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (1..=end).rev() {
+        let base = ((d - 1) * (d - 1)) as usize;
+        let get = |kk: isize| trace[base + (kk + d - 1) as usize] as isize;
+        let k = x - y;
+        let (x0, from) = pick(&get, k, d)?;
+        let y0 = x0 - k;
+        if x > x0 {
+            out.push((x0 as usize, y0 as usize, (x - x0) as usize));
+        }
+        x = get(from);
+        y = x - from;
+    }
+    if x > 0 {
+        out.push((0, 0, x as usize));
+    }
+    out.reverse();
+    Some(out)
+}
+
+/// Changed blocks `(a range, b range)` between consecutive equal runs.
+fn hunks(eq: &[(usize, usize, usize)], n: usize, m: usize) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let (mut ai, mut bi) = (0, 0);
+    for &(ea, eb, len) in eq {
+        if ea > ai || eb > bi {
+            out.push((ai..ea, bi..eb));
+        }
+        ai = ea + len;
+        bi = eb + len;
+    }
+    if ai < n || bi < m {
+        out.push((ai..n, bi..m));
+    }
+    out
+}
+
+/// Common prefix / suffix (bytes, on char boundaries) of `a` and `b`, not overlapping.
+fn trim_common(a: &str, b: &str) -> (usize, usize) {
+    let mut p = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !(a.is_char_boundary(p) && b.is_char_boundary(p)) {
+        p -= 1;
+    }
+    let limit = a.len().min(b.len()) - p;
+    let mut s = a.bytes().rev().zip(b.bytes().rev()).take(limit).take_while(|(x, y)| x == y).count();
+    while !(a.is_char_boundary(a.len() - s) && b.is_char_boundary(b.len() - s)) {
+        s -= 1;
+    }
+    (p, s)
+}
+
+/// A line with its hash (compared by hash first, then by text: never a false match).
+struct Line<'a> {
+    h: u64,
+    s: &'a str,
+}
+
+impl PartialEq for Line<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.h == o.h && self.s == o.s
+    }
+}
+
+fn lines_of(s: &str) -> Vec<Line<'_>> {
+    s.split_inclusive('\n')
+        .map(|l| {
+            // FNV-1a
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in l.as_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            Line { h, s: l }
+        })
+        .collect()
+}
+
+/// Minimal-edit builder for one replacement of `old` (at byte `base`) by `new`.
+struct Minimizer<'o> {
+    out: &'o mut Vec<(std::ops::Range<usize>, String)>,
+    deadline: std::time::Instant,
+}
+
+impl Minimizer<'_> {
+    /// `old` at `base` becomes `new`: trimmed, then char-diffed when small enough.
+    fn chars(&mut self, base: usize, old: &str, new: &str) {
+        let (p, s) = trim_common(old, new);
+        let (o, n) = (&old[p..old.len() - s], &new[p..new.len() - s]);
+        let base = base + p;
+        if o.is_empty() || n.is_empty() {
+            if !(o.is_empty() && n.is_empty()) {
+                self.out.push((base..base + o.len(), n.to_string()));
+            }
+            return;
+        }
+        let (oc, nc): (Vec<char>, Vec<char>) = (o.chars().collect(), n.chars().collect());
+        let eq = (oc.len() <= MAX_CHAR_TOKENS && nc.len() <= MAX_CHAR_TOKENS)
+            .then(|| myers(&oc, &nc, MAX_CHAR_D, self.deadline))
+            .flatten();
+        let Some(eq) = eq else {
+            self.out.push((base..base + o.len(), n.to_string()));
+            return;
+        };
+        // Byte offset of every char boundary (index = char index).
+        let bytes = |s: &str| s.char_indices().map(|(i, _)| i).chain(std::iter::once(s.len())).collect::<Vec<_>>();
+        let (ob, nb) = (bytes(o), bytes(n));
+        for (ar, br) in hunks(&eq, oc.len(), nc.len()) {
+            self.out.push((base + ob[ar.start]..base + ob[ar.end], n[nb[br.start]..nb[br.end]].to_string()));
+        }
+    }
+
+    /// `old` at `base` becomes `new` (multi-line): line diff, then chars within changed lines.
+    fn lines(&mut self, base: usize, old: &str, new: &str) {
+        let (ol, nl) = (lines_of(old), lines_of(new));
+        let offsets = |ls: &[Line<'_>]| {
+            let mut v = Vec::with_capacity(ls.len() + 1);
+            let mut at = 0;
+            v.push(0);
+            for l in ls {
+                at += l.s.len();
+                v.push(at);
+            }
+            v
+        };
+        let (oo, no) = (offsets(&ol), offsets(&nl));
+        let hs = match myers(&ol, &nl, MAX_LINE_D, self.deadline) {
+            Some(eq) => hunks(&eq, ol.len(), nl.len()),
+            // Too different for the bounded line diff: a reindent keeps its line count, so
+            // pair the lines in order; anything else is one (trimmed) replacement.
+            None if ol.len() == nl.len() => vec![(0..ol.len(), 0..nl.len())],
+            None => {
+                self.out.push((base..base + old.len(), new.to_string()));
+                return;
+            }
+        };
+        for (ar, br) in hs {
+            if ar.len() == br.len() {
+                for (i, j) in ar.zip(br) {
+                    if ol[i] != nl[j] {
+                        // Trimming is linear; only the char diff inside is time-bounded.
+                        self.chars(base + oo[i], ol[i].s, nl[j].s);
+                    }
+                }
+            } else {
+                self.chars(base + oo[ar.start], &old[oo[ar.start]..oo[ar.end]], &new[no[br.start]..no[br.end]]);
+            }
+        }
+    }
+}
+
+/// The minimal form of non-overlapping replacements (original coordinates, as
+/// `Buffer::try_edit` takes them) against `rope`: applying the result gives byte-identical
+/// text, but unchanged text is never deleted and re-inserted (so it keeps its attribution,
+/// later groups stay revertable, the op log and undo history grow by what changed).
+///
+/// Rule: inserted text is newline-normalised first (as the buffer does); each replacement
+/// is trimmed to what differs (common prefix / suffix); a single-line remainder is
+/// char-diffed; a multi-line one is line-diffed (Myers, at most [`MAX_LINE_D`] changed
+/// lines), then lines paired within equal-sized changed blocks are char-diffed (at most
+/// [`MAX_CHAR_D`] chars changed, lines up to [`MAX_CHAR_TOKENS`] chars). Beyond the line
+/// bound, equal line counts are paired in order (a reindent); otherwise, past the 50 ms
+/// budget or above [`MAX_MINIMIZE_BYTES`], the (trimmed) replacement is kept as given.
+pub fn minimize(rope: &Rope, edits: &[(std::ops::Range<usize>, String)]) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut sorted: Vec<&(std::ops::Range<usize>, String)> = edits.iter().collect();
+    // The buffer applies edits sorted (stably) by range: keep that order for the pieces.
+    sorted.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = Vec::with_capacity(edits.len());
+    let deadline = std::time::Instant::now() + BUDGET;
+    for (r, text) in sorted {
+        let text = ferrum_text::chars::normalize_newlines(text);
+        if r.is_empty() || r.len() > MAX_MINIMIZE_BYTES || text.len() > MAX_MINIMIZE_BYTES {
+            out.push((r.clone(), text.into_owned()));
+            continue;
+        }
+        let old: String = rope.byte_slice(r.clone()).into();
+        if old == text {
+            continue;
+        }
+        let (mut p, mut s) = trim_common(&old, &text);
+        let mut m = Minimizer { out: &mut out, deadline };
+        let multi_line = old[p..old.len() - s].contains('\n') || text[p..text.len() - s].contains('\n');
+        if multi_line {
+            // Trim whole lines only, so both sides start and end on line boundaries and a
+            // reindent pairs line with line.
+            p = old[..p].rfind('\n').map_or(0, |i| i + 1);
+            s = old[old.len() - s..].find('\n').map_or(0, |i| s - (i + 1));
+        }
+        let (o, n) = (&old[p..old.len() - s], &text[p..text.len() - s]);
+        let base = r.start + p;
+        if o.is_empty() || n.is_empty() {
+            m.out.push((base..base + o.len(), n.to_string()));
+        } else if multi_line {
+            m.lines(base, o, n);
+        } else {
+            m.chars(base, o, n);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ferrum_text::{Buffer, SelectionSet, commands};
+
+    fn via_buffer(text: &str, edits: &[(std::ops::Range<usize>, String)]) -> String {
+        let mut b = Buffer::from_str(text);
+        b.try_edit(edits).expect("valid edits");
+        b.text()
+    }
+
+    /// Minimised edits give byte-identical text and touch only what changed.
+    fn check_min(text: &str, edits: &[(std::ops::Range<usize>, String)]) -> Vec<(std::ops::Range<usize>, String)> {
+        let min = minimize(&Rope::from_str(text), edits);
+        assert_eq!(via_buffer(text, &min), via_buffer(text, edits), "text {text:?} edits {edits:?} -> {min:?}");
+        min
+    }
+
+    #[test]
+    fn minimize_whole_document_replacement_to_the_changed_lines() {
+        let text: String = (0..5000).map(|i| format!("    let value_{i} = compute({i});\n")).collect();
+        let new = text.replace("let value_1000 = compute(1000);", "let value_1000 = compute( 1000 );").replace("value_4000 =", "value_4000  =");
+        let min = check_min(&text, &[(0..text.len(), new.clone())]);
+        assert_eq!(min.iter().map(|(r, t)| (r.len(), t.as_str())).collect::<Vec<_>>(), vec![(0, " "), (0, " "), (0, " ")], "{min:?}");
+        // CRLF from the server: normalised like the buffer does.
+        let crlf = new.replace('\n', "\r\n");
+        let min = check_min(&text, &[(0..text.len(), crlf)]);
+        assert_eq!(min.len(), 3);
+        // Identical text: nothing at all.
+        assert!(minimize(&Rope::from_str(&text), &[(0..text.len(), text.clone())]).is_empty());
+    }
+
+    #[test]
+    fn minimize_keeps_human_chars_inside_a_reformatted_line() {
+        let min = check_min("let a=1+2;\n", &[(0..11, "let a = 1 + 2;\n".into())]);
+        assert!(min.iter().all(|(r, t)| r.is_empty() && t == " "), "{min:?}");
+    }
+
+    #[test]
+    fn minimize_reindent_of_every_line_is_bounded_and_exact() {
+        let text: String = (0..5000).map(|i| format!("item({i}, \"x\");\n")).collect();
+        let new: String = text.lines().map(|l| format!("  {l}\n")).collect();
+        let t0 = std::time::Instant::now();
+        let min = check_min(&text, &[(0..text.len(), new)]);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(min.len(), 5000);
+        assert!(min.iter().all(|(r, t)| r.is_empty() && t == "  "));
+        // Different line counts and everything changed: one replacement, still exact.
+        let joined: String = text.lines().map(|l| format!("{l} ")).collect();
+        check_min(&text, &[(0..text.len(), joined)]);
+    }
+
+    #[test]
+    fn minimize_random_edits_match_the_original() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet = ["a", "b", "\n", " ", "é", "世", "\r\n", "ab\n"];
+        for _ in 0..3000 {
+            let text: String = (0..rnd(40)).map(|_| alphabet[rnd(alphabet.len())]).collect::<String>().replace('\r', "");
+            let b = Buffer::from_str(&text);
+            let mut cuts: Vec<usize> = (0..rnd(6)).map(|_| b.clip_offset(rnd(text.len() + 1))).collect();
+            cuts.sort();
+            let mut edits = Vec::new();
+            for w in cuts.chunks(2) {
+                let r = if w.len() == 2 { w[0]..w[1] } else { w[0]..w[0] };
+                let mut t: String = b.slice(r.clone()).into_owned();
+                for _ in 0..rnd(4) {
+                    let at = { let c: Vec<usize> = t.char_indices().map(|(i, _)| i).chain([t.len()]).collect(); c[rnd(c.len())] };
+                    t.insert_str(at, alphabet[rnd(alphabet.len())]);
+                }
+                if rnd(3) == 0 {
+                    t = t.chars().rev().collect();
+                }
+                edits.push((r, t));
+            }
+            // Insertions at one offset stay in the given order.
+            if rnd(4) == 0 && !edits.is_empty() {
+                let r = edits[0].0.start..edits[0].0.start;
+                edits.insert(0, (r, "Q".into()));
+            }
+            check_min(&text, &edits);
+        }
+    }
+
+    #[test]
+    fn myers_finds_a_shortest_script() {
+        let d = |a: &str, b: &str| {
+            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            let eq = myers(&a, &b, 100, std::time::Instant::now() + std::time::Duration::from_secs(1)).unwrap();
+            a.len() + b.len() - 2 * eq.iter().map(|e| e.2).sum::<usize>()
+        };
+        assert_eq!(d("abcabba", "cbabac"), 5);
+        assert_eq!(d("", "abc"), 3);
+        assert_eq!(d("abc", ""), 3);
+        assert_eq!(d("abc", "abc"), 0);
+        assert!(myers(&['a'; 50], &['b'; 50], 10, std::time::Instant::now() + std::time::Duration::from_secs(1)).is_none());
+    }
 
     fn apply(old: &str, edits: &[TextEdit]) -> String {
         // Sequential application.

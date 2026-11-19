@@ -1,6 +1,8 @@
 //! End-to-end tests: run the `ferrum` binary in scripted headless mode (`--no-render`)
 //! against temporary workspaces and check files / dumped state.
 
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,15 +57,14 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
     let state = e.root.join(format!("state-{}.json", rand_suffix()));
     let script_path = e.root.join(format!("script-{}.txt", rand_suffix()));
     std::fs::write(&script_path, format!("{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--no-render")
         .arg("--script")
         .arg(&script_path)
         .args(args)
         .env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_LOG", "warn")
-        .output()
-        .expect("run ferrum");
+        );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state)
         .ok()

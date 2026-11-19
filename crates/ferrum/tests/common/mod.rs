@@ -1,0 +1,85 @@
+//! Shared by the integration tests that run the `ferrum` binary: a wall-clock cap around
+//! the child process, so a hang fails the test with the captured output instead of
+//! leaving an orphan process spinning.
+#![allow(dead_code)]
+
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+/// `FERRUM_TEST_CHILD_TIMEOUT` seconds, default 300 (the script runner's own per-step
+/// watchdog, 120 s by default, normally fires first and prints the hanging step).
+pub fn child_timeout() -> Duration {
+    std::env::var("FERRUM_TEST_CHILD_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Duration::from_secs(300), Duration::from_secs)
+}
+
+fn drain(mut r: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let b = buf.clone();
+    let h = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = r.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            b.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+        }
+    });
+    (buf, h)
+}
+
+fn kill(pid: u32) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).status();
+    } else {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
+
+/// `cmd.output()` with [`child_timeout`]: past it the child is killed and the test fails
+/// with everything it printed so far.
+pub fn output(cmd: &mut Command) -> Output {
+    output_within(cmd, child_timeout())
+}
+
+/// [`output`] with an explicit cap.
+pub fn output_within(cmd: &mut Command, cap: Duration) -> Output {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn the child process");
+    let pid = child.id();
+    let (out, ho) = drain(child.stdout.take().expect("stdout"));
+    let (err, he) = drain(child.stderr.take().expect("stderr"));
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let st = child.wait();
+        let _ = tx.send(());
+        st
+    });
+    if rx.recv_timeout(cap).is_err() {
+        kill(pid);
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+        let text = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        panic!(
+            "child process {pid} ran longer than {cap:?} and was killed\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            text(&out),
+            text(&err)
+        );
+    }
+    let status = waiter.join().expect("waiter thread").expect("wait for the child");
+    // The pipes close when the child exits (unless a grandchild kept them: then give up
+    // on the rest after a bound rather than hang).
+    for h in [ho, he] {
+        let (t, r) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = h.join();
+            let _ = t.send(());
+        });
+        let _ = r.recv_timeout(Duration::from_secs(30));
+    }
+    let take = |b: Arc<Mutex<Vec<u8>>>| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+    Output { status, stdout: take(out), stderr: take(err) }
+}

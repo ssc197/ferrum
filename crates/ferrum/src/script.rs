@@ -660,6 +660,98 @@ impl Runner {
     }
 }
 
+/// Wall-clock cap of one script step: `FERRUM_SCRIPT_STEP_TIMEOUT` seconds, default 120.
+fn step_cap() -> Duration {
+    std::env::var("FERRUM_SCRIPT_STEP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(Duration::from_secs(120), Duration::from_secs_f64)
+}
+
+/// The step the script runner is on.
+struct StepState {
+    index: usize,
+    text: String,
+    started: std::time::Instant,
+}
+
+/// Aborts the process (exit code 124) when one script step runs longer than its cap,
+/// after printing the step, the last 50 log lines and every thread's name and CPU time to
+/// stderr: a hang in scripted mode can never spin unobserved. The thread sleeps on a
+/// condition variable until the current step's deadline (no periodic wakeups).
+struct Watchdog {
+    state: Arc<(Mutex<Option<StepState>>, Condvar)>,
+}
+
+impl Watchdog {
+    fn start(cap: Duration) -> Watchdog {
+        let state: Arc<(Mutex<Option<StepState>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let s = state.clone();
+        let spawned = std::thread::Builder::new().name("ferrum-watchdog".into()).spawn(move || {
+            let (lock, cv) = &*s;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let wait = match g.as_ref() {
+                    None => cap,
+                    Some(st) => match cap.checked_sub(st.started.elapsed()) {
+                        Some(left) if !left.is_zero() => left,
+                        _ => {
+                            report_hang(st, cap);
+                            std::process::exit(124);
+                        }
+                    },
+                };
+                g = cv.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        });
+        if spawned.is_err() {
+            log::warn!("script: could not start the step watchdog");
+        }
+        Watchdog { state }
+    }
+
+    fn step(&self, index: usize, text: &str) {
+        let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(StepState { index, text: text.to_string(), started: std::time::Instant::now() });
+    }
+}
+
+fn report_hang(st: &StepState, cap: Duration) {
+    let mut out = format!(
+        "ferrum --script: step {} exceeded the {:.0} s cap (running {:.1} s): {}\n--- last log lines ---\n",
+        st.index,
+        cap.as_secs_f64(),
+        st.started.elapsed().as_secs_f64(),
+        st.text
+    );
+    let n = crate::applog::len();
+    for l in crate::applog::lines(n.saturating_sub(50), n) {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out.push_str("--- threads (name, utime+stime ticks) ---\n");
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(dir) => {
+            for t in dir.flatten() {
+                let p = t.path();
+                let name = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+                let ticks = std::fs::read_to_string(p.join("stat"))
+                    .ok()
+                    .and_then(|s| {
+                        // Fields after the ")" of the command name: utime is 14th, stime 15th overall.
+                        let rest = s.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
+                        Some(rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?)
+                    })
+                    .map_or_else(|| "?".to_string(), |t| t.to_string());
+                out.push_str(&format!("{} {} {}\n", t.file_name().to_string_lossy(), name.trim(), ticks));
+            }
+        }
+        Err(_) => out.push_str("(thread list not available on this platform)\n"),
+    }
+    eprint!("{out}");
+}
+
 /// Run the scripted headless mode. Returns the process exit code.
 pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
     let mut h = Headless::new(TextConfig::default()).context("creating the offscreen renderer")?;
@@ -688,13 +780,20 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
     let mut code = 0;
     if let Some(p) = &opts.script {
         let text = std::fs::read_to_string(p).with_context(|| format!("read script {}", p.display()))?;
+        let trace = std::env::var("FERRUM_SCRIPT_TRACE").is_ok_and(|v| v == "1");
+        let watchdog = Watchdog::start(step_cap());
         for (n, line) in text.lines().enumerate() {
+            watchdog.step(n + 1, line);
+            if trace {
+                eprintln!("script step {}: {line}", n + 1);
+            }
             if let Err(e) = r.step(line) {
                 eprintln!("script line {}: {e:#}", n + 1);
                 code = 1;
                 break;
             }
         }
+        watchdog.step(text.lines().count() + 1, "(end of script: screenshot, session save, shutdown)");
     }
     if let Some(out) = &opts.screenshot {
         r.shot(&out.to_string_lossy())?;
@@ -751,6 +850,7 @@ impl Workbench {
         });
         let history = json!({
             "lastRevert": self.last_revert.clone(),
+            "openHolds": self.open_holds(),
             "outputTail": crate::applog::lines(crate::applog::len().saturating_sub(3), crate::applog::len()),
         });
         let active = self.active_doc_view().map(|(d, v)| {
@@ -784,6 +884,7 @@ impl Workbench {
                 "diskBytes": d.disk.map(|s| s.len),
                 "text": (b.len_bytes() <= 65536).then(|| b.text()),
                 "attribution": crate::workbench::history::attribution_json(b),
+                "authorBytes": crate::workbench::history::author_bytes_json(b),
                 "undoNode": b.current_undo_node().0,
                 "undoBranches": b.undo_branches().iter().map(|br| json!({ "node": br.node.0, "preview": br.preview, "marked": br.marked })).collect::<Vec<_>>(),
                 "loaded": d.is_ready(),

@@ -4,6 +4,8 @@
 //! (unrelated typing kept; typing inside it = conflict, nothing changed), and the undo
 //! tree's branches are reachable from the palette. Scripted headless mode + the fake LSP.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +68,7 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
     let state = e.root.join(format!("state-{n}.json"));
     let script_path = e.root.join(format!("script-{n}.txt"));
     std::fs::write(&script_path, format!("{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--no-render")
         .arg("--script")
         .arg(&script_path)
@@ -74,8 +76,7 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_LOG", "warn")
         .env("FERRUM_FAKE_LSP", &e.fake_cfg)
-        .output()
-        .expect("run ferrum");
+        );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     (out.status.code().unwrap_or(-1), stderr, v)

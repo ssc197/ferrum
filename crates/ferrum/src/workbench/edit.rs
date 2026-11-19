@@ -3,7 +3,8 @@
 //! * [`Workbench::apply_edits`] — every buffer mutation that is not typing in the focused
 //!   editor (LSP edits, Replace All, revert hunk, save hooks, reloads, virtual documents).
 //!   Rejects stale versions with a typed [`EditError`], validates with `Buffer::try_edit`,
-//!   un-previews every tab showing the document and publishes `Changed`.
+//!   reduces the edits to what really changes (`docs::diff::minimize`), un-previews every
+//!   tab showing the document and publishes `Changed`.
 //! * [`Workbench::notify_edit`] — typing / editor commands (`edit_active`, undo / redo)
 //!   report the edits they already applied through the same notification path.
 //! * [`Workbench::publish`] / [`Workbench::flush_doc_events`] — lifecycle events for every
@@ -73,16 +74,31 @@ impl Workbench {
     }
 
     /// Commit the pending ops of snapshots that were dropped without `commit_doc` /
-    /// `restore_doc` (a job abandoned when its servers stopped): ops are never held back
-    /// longer than their snapshot lives.
+    /// `restore_doc` (a job abandoned when its servers stopped), and of any hold older than
+    /// [`HOLD_CAP`]: holds are opened only for a synchronous apply phase, so one still open
+    /// at an event flush is a bug — it must never hold back journaling or the undo budget
+    /// of the user's own typing. A reaped live snapshot can still be restored (from its
+    /// plain checkpoint, with compensating ops).
     fn reap_atomics(&mut self) {
-        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.atomics).into_iter().partition(|(_, w, _)| w.strong_count() == 0);
+        let now = std::time::Instant::now();
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.atomics)
+            .into_iter()
+            .partition(|a| a.guard.strong_count() == 0 || now.duration_since(a.opened) > HOLD_CAP);
         self.atomics = live;
-        for (doc, _, cp) in dead {
-            if let Some(d) = self.docs.get_mut(doc) {
-                d.buffer.commit(&cp);
+        for a in dead {
+            if let Some(g) = a.guard.upgrade() {
+                log::warn!("edit hold on document {} open for {:?}: committed", a.doc, now.duration_since(a.opened));
+                g.set(true);
+            }
+            if let Some(d) = self.docs.get_mut(a.doc) {
+                d.buffer.commit(&a.cp);
             }
         }
+    }
+
+    /// Open atomic holds (dump-state `/history/openHolds`; zero between events).
+    pub fn open_holds(&self) -> usize {
+        self.atomics.len()
     }
 
     /// Apply `edits` (non-overlapping ranges in the document's current coordinates) to
@@ -116,6 +132,20 @@ impl Workbench {
             return Ok(Vec::new());
         }
         d.buffer.validate_edits(edits).map_err(|e| EditError::Invalid(format!("{e:?}")))?;
+        // Every source but direct typing (formatters, code actions, rename, completion,
+        // applyEdit, Replace, revert hunk, reload, save hooks) is reduced to the text that
+        // really changes: a whole-document replacement must not delete and re-insert the
+        // unchanged text (attribution, revertability, log / undo growth). Same result text.
+        let minimal;
+        let edits = if origin == EditOrigin::User {
+            edits
+        } else {
+            minimal = crate::docs::diff::minimize(d.buffer.rope(), edits);
+            if minimal.is_empty() {
+                return Ok(Vec::new());
+            }
+            &minimal[..]
+        };
         if undo == UndoGroup::Separate {
             d.buffer.break_undo_group();
         }
@@ -162,6 +192,16 @@ impl Workbench {
         }
     }
 
+    /// The buffer of `doc` moved to a new version without a visible change (a revert that
+    /// deleted and re-inserted identical text, a silent restore): observers get a
+    /// `Changed` with no edits — mirrors note the version (the LSP sends no `didChange`),
+    /// nothing is re-parsed, no autosave is scheduled.
+    pub fn notify_version(&mut self, doc_id: DocId, origin: EditOrigin) {
+        let Some(doc) = self.docs.get(doc_id) else { return };
+        let version = doc.buffer.version();
+        self.publish(DocEvent::Changed(Rc::new(DocChange { doc: doc_id, edits: Vec::new(), version, origin })));
+    }
+
     /// Replace the text of `doc` with `new_text` through the edit path (minimal diff).
     pub fn replace_text(&mut self, doc: DocId, new_text: &ferrum_text::Rope, origin: EditOrigin) -> Result<Vec<TextEdit>, EditError> {
         let reps = {
@@ -172,14 +212,30 @@ impl Workbench {
     }
 }
 
+/// Longest an atomic hold may stay open (see `reap_atomics`).
+pub const HOLD_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One open atomic hold in the workbench's registry.
+pub struct OpenHold {
+    pub doc: DocId,
+    /// The snapshot's flag (true once committed); dead = the snapshot was dropped.
+    guard: std::rc::Weak<std::cell::Cell<bool>>,
+    cp: ferrum_text::Checkpoint,
+    opened: std::time::Instant,
+}
+
 /// The complete state of one document and every view of it ([`Workbench::snapshot_doc`]):
 /// buffer checkpoint (text, undo / redo position, saved state) plus each view's
 /// selections, scroll and preview flag.
 pub struct DocSnapshot {
     pub doc: DocId,
+    /// The atomic checkpoint (ops since stay pending while its hold is open).
     cp: ferrum_text::Checkpoint,
-    /// Liveness of the snapshot for the workbench's registry of open atomic edits.
-    guard: Rc<()>,
+    /// The same state as a plain checkpoint: a restore after the hold was committed
+    /// appends compensating ops instead of dropping pending ones.
+    plain: ferrum_text::Checkpoint,
+    /// Liveness of the snapshot for the registry; true once its hold was committed.
+    guard: Rc<std::cell::Cell<bool>>,
     views: Vec<(ViewId, ferrum_text::SelectionSet, ferrum_gfx::ui::SmoothScroll, f32, bool)>,
 }
 
@@ -188,13 +244,20 @@ impl DocSnapshot {
     pub fn rope(&self) -> &ferrum_text::Rope {
         self.cp.rope()
     }
+
+    /// The hold was committed (`commit_doc`, or reaped): its ops are history.
+    pub fn committed(&self) -> bool {
+        self.guard.get()
+    }
 }
 
 impl Workbench {
     /// Remember everything about `doc` that an all-or-nothing edit must be able to restore,
     /// and hold the document's new ops back from the op log's committed history until
-    /// [`Workbench::commit_doc`] (or [`Workbench::restore_doc`], which drops them; a
-    /// snapshot dropped without either is committed at the next event flush).
+    /// [`Workbench::commit_doc`] (or [`Workbench::restore_doc`], which drops them). Open a
+    /// snapshot only for a synchronous validate → apply → commit-or-restore phase, never
+    /// across a wait: a hold still open at an event flush after [`HOLD_CAP`] (or whose
+    /// snapshot was dropped) is committed.
     pub fn snapshot_doc(&mut self, doc: DocId) -> Option<DocSnapshot> {
         let views = self
             .groups
@@ -205,27 +268,51 @@ impl Workbench {
             .collect();
         let d = self.docs.get_mut(doc)?;
         let cp = d.buffer.begin_atomic();
-        let guard = Rc::new(());
-        self.atomics.push((doc, Rc::downgrade(&guard), cp.clone()));
-        Some(DocSnapshot { doc, cp, guard, views })
+        let plain = d.buffer.checkpoint();
+        let guard = Rc::new(std::cell::Cell::new(false));
+        self.atomics.push(OpenHold { doc, guard: Rc::downgrade(&guard), cp: cp.clone(), opened: std::time::Instant::now() });
+        Some(DocSnapshot { doc, cp, plain, guard, views })
     }
 
-    /// The all-or-nothing edit `snap` belongs to succeeded: its ops become committed.
+    fn unregister(&mut self, snap: &DocSnapshot) {
+        self.atomics.retain(|a| !std::ptr::eq(a.guard.as_ptr(), Rc::as_ptr(&snap.guard)));
+    }
+
+    /// The all-or-nothing edit `snap` belongs to succeeded: its ops become committed. The
+    /// snapshot stays usable for a later [`Workbench::restore_doc`] (compensating ops).
     pub fn commit_doc(&mut self, snap: &DocSnapshot) {
-        self.atomics.retain(|(_, w, _)| !std::ptr::eq(w.as_ptr(), Rc::as_ptr(&snap.guard)));
+        if snap.guard.replace(true) {
+            return;
+        }
+        self.unregister(snap);
         if let Some(d) = self.docs.get_mut(snap.doc) {
             d.buffer.commit(&snap.cp);
         }
     }
 
+    /// [`Workbench::restore_doc`] for edits nobody was told about yet: the buffer returns
+    /// to the snapshot and nothing is published (follow with
+    /// [`Workbench::notify_version`]: the text is what observers already have).
+    pub(crate) fn restore_doc_quietly(&mut self, snap: &DocSnapshot) -> Result<(), ferrum_text::RestoreError> {
+        let Some(d) = self.docs.get_mut(snap.doc) else { return Err(ferrum_text::RestoreError::OtherBuffer) };
+        if snap.guard.get() { d.buffer.restore(&snap.plain)? } else { d.buffer.restore(&snap.cp)? };
+        snap.guard.set(true);
+        self.unregister(snap);
+        Ok(())
+    }
+
     /// Return `snap.doc` to the snapshot exactly: text, dirty state, undo / redo stacks
     /// (the edits since are dropped from history), every view's selections / scroll /
-    /// preview flag. Observers get one `Changed` (origin `origin`) with a newer version, so
-    /// mirrors (LSP, syntax, git gutter) stay coherent. Never schedules an autosave.
+    /// preview flag. While the hold is open the ops since are dropped from the log; once it
+    /// was committed they are compensated by `Rollback` ops. Observers get one `Changed`
+    /// (origin `origin`) with a newer version, so mirrors (LSP, syntax, git gutter) stay
+    /// coherent. Never schedules an autosave. On an error (`HistoryChanged`: the undo
+    /// budget evicted what the snapshot needs) nothing changed; the caller must surface it.
     pub fn restore_doc(&mut self, snap: &DocSnapshot, origin: EditOrigin) -> Result<(), ferrum_text::RestoreError> {
         let Some(d) = self.docs.get_mut(snap.doc) else { return Err(ferrum_text::RestoreError::OtherBuffer) };
-        let edits = d.buffer.restore(&snap.cp)?;
-        self.atomics.retain(|(_, w, _)| !std::ptr::eq(w.as_ptr(), Rc::as_ptr(&snap.guard)));
+        let edits = if snap.guard.get() { d.buffer.restore(&snap.plain)? } else { d.buffer.restore(&snap.cp)? };
+        snap.guard.set(true);
+        self.unregister(snap);
         let autosave = self.autosave_pending;
         self.notify_edit(snap.doc, None, &edits, origin);
         self.autosave_pending = autosave;

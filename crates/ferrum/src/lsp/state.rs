@@ -19,6 +19,8 @@ pub const TIMER_SIGNATURE: u64 = 1103;
 pub const TIMER_LIGHTBULB: u64 = 1104;
 pub const TIMER_FORMAT_SAVE: u64 = 1105;
 pub const TIMER_ACCEPT: u64 = 1106;
+/// A workspace edit job's next deadline (load / resource-operation wait).
+pub const TIMER_EDIT_JOB: u64 = 1107;
 
 /// A document that is open on a server.
 #[derive(Debug)]
