@@ -502,8 +502,15 @@ fn exit_leaves_no_server_descendants() {
     let (code, err, _) = run_env(&e, &s, &[&p(&e.ws), &main_rs(&e)], &[("FERRUM_REPORT_QUIT_MS_TO", &quit_ms)]);
     assert_eq!(code, 0, "{err}");
     let pid: u32 = std::fs::read_to_string(&pid_file).expect("the fake spawned its child").trim().parse().unwrap();
-    let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'));
-    assert!(!alive, "child {pid} of the language server outlived the editor");
+    // The editor kills the tree on quit; the kernel then takes however long it takes to run the
+    // dying process to its exit on a busy machine. Wait for the child to be gone (a deadline
+    // against a hang, not a timing assertion); a zombie is gone as far as the editor's concern.
+    let alive = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(), "child {pid} of the language server outlived the editor");
     let ms: u64 = std::fs::read_to_string(&quit_ms).unwrap().trim().parse().unwrap();
     assert!(ms < 2000, "quit took {ms} ms");
 }

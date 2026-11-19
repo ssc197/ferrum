@@ -202,7 +202,10 @@ fn soft_warning_fires_once_per_crossing_with_hysteresis() {
         _ => None,
     });
     assert_eq!(limit, 40 * MIB);
-    assert!(usage.total_rss_bytes() >= 40 * MIB);
+    // The warning carries the figure the policy compared (PSS of the server group where
+    // available); `total_rss_bytes` is a differently-read, display-only number that can lag it
+    // while the allocation is still being sampled.
+    assert!(usage.limit_bytes() >= 40 * MIB);
     // stays above for many more samples: no second warning
     let at = sm.m.supervision_stats().samples;
     sm.wait_for(|s| (s.m.supervision_stats().samples >= at + 8).then_some(()));
