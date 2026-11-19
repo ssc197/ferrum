@@ -1,0 +1,259 @@
+//! Background work for source control: user git operations (blocking `ferrum_workspace::git`
+//! functions run on short-lived threads) and the debounced gutter-diff worker.
+
+use crate::docs::DocId;
+use crate::workbench::Waker;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use ferrum_text::Rope;
+use ferrum_workspace::git::{self, BranchEntry, Hunk, UntrackedPolicy};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Files larger than this get no gutter diff.
+pub const GUTTER_MAX_BYTES: usize = 2 * 1024 * 1024;
+const GUTTER_DEBOUNCE: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Stage,
+    Unstage,
+    Discard,
+    Commit,
+    Checkout,
+    CreateBranch,
+    Init,
+}
+
+pub enum JobResult {
+    Op { kind: OpKind, result: Result<(), String> },
+    Branches(Result<Vec<BranchEntry>, String>),
+    Diff { path: PathBuf, head: Option<String>, work: Option<String> },
+}
+
+pub enum GutterMsg {
+    Req(GutterReq),
+    /// The document closed: drop what the worker cached for it.
+    Forget(DocId),
+}
+
+pub struct GutterReq {
+    /// HEAD commit the diff is against (`None`: unborn branch).
+    pub commit: Option<String>,
+    pub doc: DocId,
+    pub path: PathBuf,
+    pub root: PathBuf,
+    pub rope: Rope,
+    pub version: u64,
+    pub epoch: u64,
+}
+
+pub struct GutterRes {
+    pub doc: DocId,
+    pub path: PathBuf,
+    pub version: u64,
+    pub epoch: u64,
+    pub hunks: Vec<Hunk>,
+    pub head: Option<Arc<String>>,
+}
+
+pub struct Jobs {
+    tx: Sender<JobResult>,
+    pub rx: Receiver<JobResult>,
+    gtx: Sender<GutterMsg>,
+    pub grx: Receiver<GutterRes>,
+    waker: Waker,
+    pub in_flight: u32,
+    /// Documents the gutter worker holds HEAD state for (dump-state `/scm/gutterWorkerDocs`;
+    /// drops when documents close).
+    pub worker_docs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Jobs {
+    pub fn new(waker: Waker) -> Jobs {
+        let (tx, rx) = unbounded();
+        let (gtx, greq_rx) = unbounded();
+        let (gres_tx, grx) = unbounded();
+        let w = waker.clone();
+        let worker_docs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wd = worker_docs.clone();
+        let _ = std::thread::Builder::new().name("ferrum-gutter".into()).spawn(move || gutter_worker(greq_rx, gres_tx, w, wd));
+        Jobs { tx, rx, gtx, grx, waker, in_flight: 0, worker_docs }
+    }
+
+    pub fn spawn(&mut self, name: &str, f: impl FnOnce() -> JobResult + Send + 'static) {
+        let tx = self.tx.clone();
+        let w = self.waker.clone();
+        self.in_flight += 1;
+        let r = std::thread::Builder::new().name(format!("ferrum-git-{name}")).spawn(move || {
+            let res = f();
+            let _ = tx.send(res);
+            w();
+        });
+        if r.is_err() {
+            self.in_flight -= 1;
+        }
+    }
+
+    pub fn request_gutter(&self, req: GutterReq) {
+        let _ = self.gtx.send(GutterMsg::Req(req));
+    }
+
+    pub fn forget_gutter(&self, doc: DocId) {
+        let _ = self.gtx.send(GutterMsg::Forget(doc));
+    }
+}
+
+fn op(kind: OpKind, result: Result<(), String>) -> JobResult {
+    JobResult::Op { kind, result }
+}
+
+pub fn stage(root: PathBuf, paths: Vec<PathBuf>, trusted: bool) -> JobResult {
+    op(OpKind::Stage, git::stage_with(&root, &paths, trusted))
+}
+
+pub fn unstage(root: PathBuf, paths: Vec<PathBuf>, trusted: bool) -> JobResult {
+    op(OpKind::Unstage, git::unstage_with(&root, &paths, trusted))
+}
+
+/// Discard unstaged changes ("Changes" section): tracked files are restored from the
+/// index (staged content is kept), only untracked files are removed, to the trash.
+pub fn discard(root: PathBuf, paths: Vec<PathBuf>, trusted: bool) -> JobResult {
+    op(OpKind::Discard, git::discard_worktree_with(&root, &paths, trusted, UntrackedPolicy::Trash))
+}
+
+/// Optionally stage `stage_first`, then commit the index with `message`.
+pub fn commit(root: PathBuf, message: String, stage_first: Vec<PathBuf>, trusted: bool) -> JobResult {
+    if !stage_first.is_empty()
+        && let Err(e) = git::stage_with(&root, &stage_first, trusted)
+    {
+        return op(OpKind::Commit, Err(e));
+    }
+    op(OpKind::Commit, git::commit_with(&root, &message, trusted))
+}
+
+pub fn checkout(root: PathBuf, branch: String, trusted: bool) -> JobResult {
+    op(OpKind::Checkout, git::checkout_with(&root, &branch, trusted))
+}
+
+pub fn create_branch(root: PathBuf, branch: String, trusted: bool) -> JobResult {
+    op(OpKind::CreateBranch, git::create_branch_with(&root, &branch, trusted))
+}
+
+pub fn branches(root: PathBuf) -> JobResult {
+    JobResult::Branches(git::list_branches(&root))
+}
+
+/// `git init` through the workspace crate's hardened git invocation path.
+pub fn init(root: PathBuf) -> JobResult {
+    op(OpKind::Init, git::init(&root))
+}
+
+/// HEAD and working-tree contents for the diff view.
+pub fn diff_inputs(root: PathBuf, path: PathBuf) -> JobResult {
+    let head = git::head_content(&root, &path);
+    let policy = ferrum_workspace::safe_read::ReadPolicy::config().with_max(GUTTER_MAX_BYTES as u64);
+    let work = ferrum_workspace::safe_read::read_file(&path, &policy).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    JobResult::Diff { path, head, work }
+}
+
+fn norm(s: &str) -> String {
+    if s.contains('\r') { s.replace("\r\n", "\n") } else { s.to_string() }
+}
+
+/// Blob contents the gutter worker keeps (keyed by blob id, so a commit that leaves a
+/// file's blob alone costs no content read). Bounded by total bytes; the oldest go first.
+const BLOB_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct BlobCache {
+    map: HashMap<String, Arc<String>>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl BlobCache {
+    fn get(&self, oid: &str) -> Option<Arc<String>> {
+        self.map.get(oid).cloned()
+    }
+    fn put(&mut self, oid: String, text: Arc<String>) {
+        if self.map.contains_key(&oid) || text.len() > BLOB_CACHE_BYTES {
+            return;
+        }
+        self.bytes += text.len();
+        self.order.push_back(oid.clone());
+        self.map.insert(oid, text);
+        while self.bytes > BLOB_CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(t) = self.map.remove(&old) {
+                self.bytes -= t.len();
+            }
+        }
+    }
+}
+
+/// What the worker knows about one document's HEAD side.
+struct HeadEntry {
+    path: PathBuf,
+    /// The commit the entry was resolved at.
+    commit: Option<String>,
+    head: Option<Arc<String>>,
+}
+
+/// Coalesces edit bursts (150 ms) and diffs the newest text of each document against HEAD.
+/// HEAD text is resolved per (document, commit): unchanged commit = no git call at all; a
+/// new commit costs one `rev-parse` and a content read only for a blob not seen before.
+fn gutter_worker(rx: Receiver<GutterMsg>, tx: Sender<GutterRes>, waker: Waker, cached: Arc<std::sync::atomic::AtomicUsize>) {
+    let mut heads: HashMap<DocId, HeadEntry> = HashMap::new();
+    let mut blobs = BlobCache::default();
+    while let Ok(first) = rx.recv() {
+        let mut latest: HashMap<DocId, GutterReq> = HashMap::new();
+        let apply = |m: GutterMsg, latest: &mut HashMap<DocId, GutterReq>, heads: &mut HashMap<DocId, HeadEntry>| match m {
+            GutterMsg::Req(r) => {
+                latest.insert(r.doc, r);
+            }
+            GutterMsg::Forget(d) => {
+                latest.remove(&d);
+                heads.remove(&d);
+            }
+        };
+        apply(first, &mut latest, &mut heads);
+        let deadline = Instant::now() + GUTTER_DEBOUNCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(m) => apply(m, &mut latest, &mut heads),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        for (doc, req) in latest {
+            let fresh = matches!(heads.get(&doc), Some(h) if h.path == req.path && h.commit == req.commit);
+            if !fresh {
+                let head = match git::head_blob_oid(&req.root, &req.path) {
+                    None => None,
+                    Some(oid) => match blobs.get(&oid) {
+                        Some(t) => Some(t),
+                        None => git::blob_content(&req.root, &oid).map(|h| {
+                            let t = Arc::new(norm(&h));
+                            blobs.put(oid, t.clone());
+                            t
+                        }),
+                    },
+                };
+                heads.insert(doc, HeadEntry { path: req.path.clone(), commit: req.commit.clone(), head });
+            }
+            let head = heads.get(&doc).and_then(|h| h.head.clone());
+            let hunks = match &head {
+                Some(h) if req.rope.len_bytes() <= GUTTER_MAX_BYTES && h.len() <= GUTTER_MAX_BYTES => {
+                    git::diff_hunks(h, &req.rope.to_string())
+                }
+                _ => Vec::new(),
+            };
+            let _ = tx.send(GutterRes { doc, path: req.path.clone(), version: req.version, epoch: req.epoch, hunks, head });
+        }
+        cached.store(heads.len(), std::sync::atomic::Ordering::SeqCst);
+        waker();
+    }
+}

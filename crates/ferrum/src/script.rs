@@ -1,0 +1,926 @@
+//! Scripted headless mode: runs the full workbench offscreen (same code path as the
+//! window), feeds synthetic input from a script, pumps background services, writes
+//! screenshots and state dumps.
+//!
+//! Script steps (one per line, `#` comments):
+//! `key ctrl+shift+p` (space-separated keys = sequence), `type hello`, `click x y`,
+//! `rclick x y`, `mclick x y`, `dblclick x y`, `tripleclick x y`, `drag x1 y1 x2 y2`,
+//! `move x y`, `scroll x y dy`, `cmd <id> [json args]`, `wait <ms>`, `settle`,
+//! `shot <path.png>`, `assert-text <substr>`, `assert-no-text <substr>`,
+//! `assert-state <json-pointer> <json value>`, `dump-state <path.json>`,
+//! `resize w h`, `write-file <path> <text with \n escapes>`, `blur`, `focus`.
+//! Terminal: `wait-term <timeout_ms> <text>` (until the terminal screen contains text),
+//! `assert-term-text <text>`, `assert-no-term-text <text>`,
+//! `wait-state [timeout_ms] <json-pointer> <json value>`,
+//! `wait-for <ms> <json-pointer> <op> <json>` (poll the dumped state until it holds),
+//! `ctrlclick x y`, `ctrlmove x y`, `drop <paths>`, `advance <ms>` (move the virtual clock: dialogs ignore
+//! all input for `modal::INPUT_GUARD` after they appear, measured on that clock),
+//! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
+//! system file dialog: scripted runs never open a real one).
+
+use crate::workbench::{Focus, StartOptions, TIMER_AUTOSCROLL, Workbench};
+use anyhow::{Context as _, Result, bail};
+use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct ScriptOptions {
+    pub screenshot: Option<PathBuf>,
+    pub size: Size,
+    pub scale: f32,
+    pub script: Option<PathBuf>,
+    pub render: bool,
+}
+
+struct Signal {
+    flag: Mutex<bool>,
+    cv: Condvar,
+}
+
+struct Runner {
+    wb: Workbench,
+    h: Headless,
+    signal: Arc<Signal>,
+    size: Size,
+    scale: f32,
+    render: bool,
+    scene: Scene,
+}
+
+/// Text a key would insert (US layout), like winit's `KeyEvent::text`.
+pub(crate) fn key_text(k: &Keystroke) -> Option<String> {
+    if k.mods.ctrl || k.mods.alt || k.mods.meta {
+        return None;
+    }
+    match k.key {
+        Key::Space => Some(" ".into()),
+        Key::Char(c) => {
+            if !k.mods.shift {
+                return Some(c.to_string());
+            }
+            let shifted = match c {
+                'a'..='z' => c.to_ascii_uppercase(),
+                '1' => '!',
+                '2' => '@',
+                '3' => '#',
+                '4' => '$',
+                '5' => '%',
+                '6' => '^',
+                '7' => '&',
+                '8' => '*',
+                '9' => '(',
+                '0' => ')',
+                '-' => '_',
+                '=' => '+',
+                '[' => '{',
+                ']' => '}',
+                '\\' => '|',
+                ';' => ':',
+                '\'' => '"',
+                ',' => '<',
+                '.' => '>',
+                '/' => '?',
+                '`' => '~',
+                other => other,
+            };
+            Some(shifted.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("\\n", "\n").replace("\\t", "\t")
+}
+
+impl Runner {
+    fn cx(&mut self) -> &mut Cx {
+        self.h.cx()
+    }
+
+    fn event(&mut self, ev: Event) {
+        let cx = self.h.cx();
+        self.wb.handle_event(ev, cx);
+        self.count_redraw();
+        self.layout_pass();
+    }
+
+    /// A frame the windowed app would have painted: a redraw was requested since last look.
+    fn count_redraw(&mut self) {
+        if self.h.cx().take_redraw_request() {
+            self.wb.redraws += 1;
+        }
+    }
+
+    /// Paint without rendering so hit regions / line layouts are current.
+    fn layout_pass(&mut self) {
+        self.wb.size = self.size;
+        self.scene.clear(self.size, self.scale);
+        let cx = self.h.cx();
+        self.wb.paint(&mut self.scene, cx);
+    }
+
+    fn fire_timers(&mut self) {
+        let due = self.wb.timers.take_due(Instant::now());
+        for id in due {
+            let cx = self.h.cx();
+            self.wb.handle_event(Event::Timer(id), cx);
+        }
+    }
+
+    /// Pump wakes and timers for `ms`.
+    fn pump(&mut self, ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.fire_timers();
+            self.count_redraw();
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let until = self.wb.timers.next_deadline().map(|t| t.min(deadline)).unwrap_or(deadline);
+            let timeout = until.saturating_duration_since(now).max(Duration::from_millis(1));
+            let woke = {
+                let g = self.signal.flag.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut g, _) = self
+                    .signal
+                    .cv
+                    .wait_timeout_while(g, timeout, |f| !*f)
+                    .unwrap_or_else(|e| e.into_inner());
+                let w = *g;
+                *g = false;
+                w
+            };
+            if woke {
+                let cx = self.h.cx();
+                self.wb.on_wake(cx);
+                self.count_redraw();
+            }
+        }
+        // (The closing wake of a pump is bookkeeping for the script, not a window wake.)
+        let wakes = self.wb.wakes;
+        let cx = self.h.cx();
+        self.wb.on_wake(cx);
+        self.count_redraw();
+        self.wb.wakes = wakes;
+        self.layout_pass();
+    }
+
+    /// Pump until background work is done (or 10 s pass).
+    fn settle(&mut self) {
+        let start = Instant::now();
+        loop {
+            self.pump(30);
+            if self.wb.is_idle() || start.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+        }
+        self.pump(30);
+    }
+
+    fn shot(&mut self, path: &str) -> Result<()> {
+        if !self.render {
+            log::info!("--no-render: skipping screenshot {path}");
+            return Ok(());
+        }
+        let (size, scale) = (self.size, self.scale);
+        self.wb.size = size;
+        let wb = &mut self.wb;
+        let img = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+        if let Some(p) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        img.save_png(path)?;
+        println!("wrote {path} ({}x{})", img.width, img.height);
+        Ok(())
+    }
+
+    fn click(&mut self, x: f32, y: f32, button: MouseButton, count: u32, mods: Modifiers) {
+        let pos = Point::new(x, y);
+        self.event(Event::MouseMove { pos, mods });
+        self.event(Event::MouseDown { button, pos, click_count: count, mods });
+        self.event(Event::MouseUp { button, pos, mods });
+    }
+
+    fn step(&mut self, line: &str) -> Result<()> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        let (op, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let nums = |n: usize| -> Result<Vec<f32>> {
+            let v: Vec<f32> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            if v.len() < n {
+                bail!("`{op}` needs {n} numbers: {line}");
+            }
+            Ok(v)
+        };
+        match op {
+            "key" => {
+                for k in rest.split_whitespace() {
+                    let ks = Keystroke::parse(k).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let text = key_text(&ks);
+                    self.event(Event::ModifiersChanged(ks.mods));
+                    self.event(Event::KeyDown { key: ks.key, mods: ks.mods, text, repeat: false });
+                    self.event(Event::KeyUp { key: ks.key, mods: ks.mods });
+                    self.event(Event::ModifiersChanged(Modifiers::NONE));
+                }
+            }
+            "type" => {
+                let text = unescape(rest);
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        self.event(Event::KeyDown { key: Key::Enter, mods: Modifiers::NONE, text: None, repeat: false });
+                        continue;
+                    }
+                    let key = if ch == ' ' { Key::Space } else { Key::Char(ch.to_ascii_lowercase()) };
+                    let mods = if ch.is_ascii_uppercase() { Modifiers::SHIFT } else { Modifiers::NONE };
+                    self.event(Event::KeyDown { key, mods, text: Some(ch.to_string()), repeat: false });
+                }
+            }
+            "text" => self.event(Event::TextInput(unescape(rest))),
+            "bench-type" => {
+                // Typing latency: KeyDown delivery -> end of the paint showing it (+ GPU
+                // render/readback when rendering is enabled).
+                let n: usize = rest.parse().unwrap_or(100);
+                let mut cpu = Vec::with_capacity(n);
+                let mut full = Vec::with_capacity(n);
+                for i in 0..n {
+                    let ch = (b'a' + (i % 26) as u8) as char;
+                    let t0 = Instant::now();
+                    self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
+                    cpu.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if self.render {
+                        let (size, scale) = (self.size, self.scale);
+                        let wb = &mut self.wb;
+                        let _ = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                        full.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let stat = |v: &mut Vec<f64>| -> String {
+                    if v.is_empty() {
+                        return "n/a".into();
+                    }
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+                    format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
+                };
+                println!("bench-type {n} keys: event+paint {}; with GPU render+readback {}", stat(&mut cpu), stat(&mut full));
+            }
+            "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
+                let v = nums(2)?;
+                let (button, count, mods) = match op {
+                    "rclick" => (MouseButton::Right, 1, Modifiers::NONE),
+                    "mclick" => (MouseButton::Middle, 1, Modifiers::NONE),
+                    "dblclick" => (MouseButton::Left, 2, Modifiers::NONE),
+                    "tripleclick" => (MouseButton::Left, 3, Modifiers::NONE),
+                    "altclick" => (MouseButton::Left, 1, Modifiers::ALT),
+                    "shiftclick" => (MouseButton::Left, 1, Modifiers::SHIFT),
+                    "ctrlclick" => (MouseButton::Left, 1, Modifiers::CTRL),
+                    _ => (MouseButton::Left, 1, Modifiers::NONE),
+                };
+                if count > 1 {
+                    // Deliver the preceding clicks of a multi-click too.
+                    for c in 1..count {
+                        self.click(v[0], v[1], button, c, mods);
+                    }
+                }
+                self.click(v[0], v[1], button, count, mods);
+            }
+            "advance-lsp-clock" => {
+                // advance-lsp-clock <secs>: move the language-server supervisors' simulated
+                // clock (needs FERRUM_LSP_SIM_CLOCK=1). Not a command, so it is not itself a frame.
+                let secs: f64 = rest.trim().parse().context("advance-lsp-clock <secs>")?;
+                let clock = crate::lsp::SIM_CLOCK.get().context("advance-lsp-clock needs FERRUM_LSP_SIM_CLOCK=1")?;
+                clock.advance(Duration::from_secs_f64(secs));
+            }
+            "click-toast" => {
+                // click-toast <button label>: a real click on that button of a toast.
+                let label = unescape(rest);
+                let boxes = self.wb.toasts.layout(self.wb.toast_area(), &self.wb.m);
+                let target = boxes.iter().find_map(|b| {
+                    let t = self.wb.toasts.list.iter().find(|t| t.id == b.id)?;
+                    b.buttons.iter().find(|(_, i)| t.actions.get(*i).is_some_and(|a| a.label == label)).map(|(r, _)| *r)
+                });
+                let r = target.with_context(|| format!("no toast button {label:?}"))?;
+                self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Left, 1, Modifiers::NONE);
+            }
+            "hover-status" => {
+                // hover-status <status item id>: move the mouse onto that status bar item.
+                let r = self.wb.status.rect_of(rest.trim()).with_context(|| format!("no status item {rest:?}"))?;
+                self.event(Event::MouseMove { pos: Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5), mods: Modifiers::NONE });
+            }
+            "move" => {
+                let v = nums(2)?;
+                self.event(Event::MouseMove { pos: Point::new(v[0], v[1]), mods: Modifiers::NONE });
+            }
+            "tclick" | "tdblclick" | "ttripleclick" | "tctrlclick" | "tctrlmove" | "trclick" => {
+                // Terminal-cell addressed mouse steps: `tclick <row> <col>` etc. (font independent).
+                let v = nums(2)?;
+                let p = crate::terminal::cell_center(&mut self.wb, v[0] as usize, v[1] as usize).context("no terminal cell there")?;
+                match op {
+                    "tctrlmove" => {
+                        self.event(Event::ModifiersChanged(Modifiers::CTRL));
+                        self.event(Event::MouseMove { pos: p, mods: Modifiers::CTRL });
+                    }
+                    "tdblclick" => {
+                        self.click(p.x, p.y, MouseButton::Left, 1, Modifiers::NONE);
+                        self.click(p.x, p.y, MouseButton::Left, 2, Modifiers::NONE);
+                    }
+                    "ttripleclick" => {
+                        for c in 1..=3 {
+                            self.click(p.x, p.y, MouseButton::Left, c, Modifiers::NONE);
+                        }
+                    }
+                    "tctrlclick" => self.click(p.x, p.y, MouseButton::Left, 1, Modifiers::CTRL),
+                    "trclick" => self.click(p.x, p.y, MouseButton::Right, 1, Modifiers::NONE),
+                    _ => self.click(p.x, p.y, MouseButton::Left, 1, Modifiers::NONE),
+                }
+            }
+            "mousedown" | "mouseup" | "mousemove" => {
+                // Raw pointer steps for tests that need a button held across other events.
+                let v = nums(2)?;
+                let pos = Point::new(v[0], v[1]);
+                let mods = Modifiers::NONE;
+                match op {
+                    "mousedown" => {
+                        self.event(Event::MouseMove { pos, mods });
+                        self.event(Event::MouseDown { button: MouseButton::Left, pos, click_count: 1, mods });
+                    }
+                    "mouseup" => self.event(Event::MouseUp { button: MouseButton::Left, pos, mods }),
+                    _ => self.event(Event::MouseMove { pos, mods }),
+                }
+            }
+            "mouseleave" => self.event(Event::MouseLeave),
+            "ctrlmove" => {
+                let v = nums(2)?;
+                self.event(Event::ModifiersChanged(Modifiers::CTRL));
+                self.event(Event::MouseMove { pos: Point::new(v[0], v[1]), mods: Modifiers::CTRL });
+            }
+            "drag" => {
+                let v = nums(4)?;
+                let (a, b) = (Point::new(v[0], v[1]), Point::new(v[2], v[3]));
+                let mods = Modifiers::NONE;
+                self.event(Event::MouseMove { pos: a, mods });
+                self.event(Event::MouseDown { button: MouseButton::Left, pos: a, click_count: 1, mods });
+                for i in 1..=8 {
+                    let t = i as f32 / 8.0;
+                    let p = Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    self.event(Event::MouseMove { pos: p, mods });
+                }
+                self.event(Event::MouseUp { button: MouseButton::Left, pos: b, mods });
+            }
+            "scroll" => {
+                let v = nums(3)?;
+                self.event(Event::Scroll {
+                    delta: Point::new(0.0, v[2]),
+                    pos: Point::new(v[0], v[1]),
+                    mods: Modifiers::NONE,
+                    precise: true,
+                });
+            }
+            "cmd" => {
+                let (id, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let args: Value = if args.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(args.trim()).context("cmd args must be JSON")?
+                };
+                let cx = self.h.cx();
+                // A scripted command stands for the user's own input event.
+                self.wb.in_user_input = true;
+                let ok = self.wb.run_command(cx, id, &args);
+                self.wb.in_user_input = false;
+                if !ok {
+                    bail!("unknown command {id}");
+                }
+                self.layout_pass();
+            }
+            "drop" => {
+                // drop <path>...: files / folders dropped on the window.
+                let paths: Vec<PathBuf> = rest.split_whitespace().map(PathBuf::from).collect();
+                self.event(Event::FilesDropped(paths));
+            }
+            "advance" => {
+                // advance <ms>: move the workbench's virtual clock (the dialog input guard
+                // runs on it; real time spent in `wait` / `settle` does not count).
+                let ms: u64 = rest.parse().context("advance <ms>")?;
+                self.wb.clock.advance(Duration::from_millis(ms));
+            }
+            "wait" => {
+                let ms: u64 = rest.parse().context("wait <ms>")?;
+                self.pump(ms);
+            }
+            "settle" => self.settle(),
+            "wait-state" => {
+                // wait-state [timeout_ms] <json-pointer> <json value>: pump until the state
+                // matches. The timeout is optional (default 10 s); pointers start with '/'.
+                let rest = rest.trim_start();
+                let (ms, rest) = match rest.split_once(char::is_whitespace) {
+                    Some((first, tail)) if !first.starts_with('/') => {
+                        (first.parse::<u64>().context("wait-state [timeout_ms] <pointer> <json>")?, tail.trim_start())
+                    }
+                    _ => (10_000, rest),
+                };
+                let (ptr, val) = rest.split_once(char::is_whitespace).context("wait-state [timeout_ms] <pointer> <json>")?;
+                let want: Value = serde_json::from_str(val.trim()).context("wait-state value must be JSON")?;
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let got = self.dump().pointer(ptr).cloned().unwrap_or(Value::Null);
+                    if got == want {
+                        break;
+                    }
+                    if Instant::now() > deadline {
+                        bail!("wait-state {ptr}: expected {want}, still {got} after {ms} ms");
+                    }
+                    self.pump(20);
+                }
+            }
+            "wait-for" => self.wait_for(rest)?,
+            "shot" => self.shot(rest)?,
+            "assert-text" => {
+                let want = unescape(rest);
+                let text = self.active_text();
+                if !text.contains(&want) {
+                    bail!("assert-text failed: {want:?} not found in active editor:\n{text}");
+                }
+            }
+            "assert-no-text" => {
+                let want = unescape(rest);
+                let text = self.active_text();
+                if text.contains(&want) {
+                    bail!("assert-no-text failed: {want:?} found in active editor");
+                }
+            }
+            "assert-state" => {
+                let (ptr, val) = rest.split_once(char::is_whitespace).context("assert-state <pointer> <json>")?;
+                let want: Value = serde_json::from_str(val.trim()).context("assert-state value must be JSON")?;
+                let state = self.dump();
+                let got = state.pointer(ptr).cloned().unwrap_or(Value::Null);
+                if got != want {
+                    bail!("assert-state {ptr}: expected {want}, got {got}");
+                }
+            }
+            "dump-state" => {
+                let s = self.dump();
+                std::fs::write(rest, serde_json::to_string_pretty(&s)?).with_context(|| format!("write {rest}"))?;
+            }
+            "resize" => {
+                let v = nums(2)?;
+                self.size = Size::new(v[0], v[1]);
+                self.event(Event::Resize(self.size));
+            }
+            "write-file" => {
+                let (p, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                std::fs::write(p, unescape(text)).with_context(|| format!("write {p}"))?;
+            }
+            "wait-term" | "assert-term-text" | "assert-no-term-text" => {
+                let (ms, want) = if op == "wait-term" {
+                    let (ms, w) = rest.split_once(char::is_whitespace).context("wait-term <timeout_ms> <text>")?;
+                    (ms.parse::<u64>().context("wait-term <timeout_ms> <text>")?, unescape(w.trim_start()))
+                } else {
+                    (0, unescape(rest))
+                };
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let text = crate::terminal::screen_text(&mut self.wb).unwrap_or_default();
+                    let has = text.contains(&want);
+                    if op == "assert-no-term-text" {
+                        if has {
+                            bail!("assert-no-term-text failed: {want:?} found in terminal:\n{text}");
+                        }
+                        break;
+                    }
+                    if has {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("{op} failed: {want:?} not found in terminal:\n{text}");
+                    }
+                    self.pump(20);
+                }
+            }
+            "bench-paint" => {
+                // bench-paint <n> [rebuild]: scene build time per frame (and GPU render when
+                // rendering is on). `rebuild` drops the terminal row caches before each frame.
+                let n: usize = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(100);
+                let rebuild = rest.contains("rebuild");
+                let (mut cpu, mut full) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                for _ in 0..n {
+                    if rebuild {
+                        crate::terminal::invalidate_rows(&mut self.wb);
+                        if rest.contains("cold") {
+                            self.h.cx().text().clear_cache();
+                        }
+                    }
+                    let t0 = Instant::now();
+                    self.layout_pass();
+                    cpu.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if self.render {
+                        let (size, scale) = (self.size, self.scale);
+                        let wb = &mut self.wb;
+                        if rebuild {
+                            crate::terminal::invalidate_rows(wb);
+                        }
+                        if rebuild && rest.contains("cold") {
+                            self.h.cx().text().clear_cache();
+                        }
+                        let t1 = Instant::now();
+                        let _ = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                        full.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let stat = |v: &mut Vec<f64>| -> String {
+                    if v.is_empty() {
+                        return "n/a".into();
+                    }
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+                    format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
+                };
+                println!("bench-paint {n} frames{}: scene build {}; paint+GPU render+readback {}", if rebuild { " (rows rebuilt)" } else { "" }, stat(&mut cpu), stat(&mut full));
+            }
+            "assert-term-pixel" => {
+                // assert-term-pixel <row> <col> <r> <g> <b>: colour at the centre of a terminal cell.
+                let v = nums(5)?;
+                let p = crate::terminal::cell_center(&mut self.wb, v[0] as usize, v[1] as usize).context("no terminal cell there")?;
+                let (size, scale) = (self.size, self.scale);
+                let wb = &mut self.wb;
+                let img = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                let px = img.pixel((p.x * scale) as u32, (p.y * scale) as u32);
+                let want = [v[2] as u8, v[3] as u8, v[4] as u8];
+                let diff = (0..3).map(|i| (px[i] as i32 - want[i] as i32).abs()).max().unwrap_or(0);
+                if diff > 3 {
+                    bail!("assert-term-pixel: cell ({}, {}) is {:?}, expected {:?}", v[0], v[1], &px[..3], want);
+                }
+            }
+            "dialog" => self.dialog_step(rest)?,
+            "blur" => self.event(Event::Focus(false)),
+            "focus" => self.event(Event::Focus(true)),
+            other => bail!("unknown script step `{other}`"),
+        }
+        Ok(())
+    }
+
+    /// `dialog pick <path>...` / `dialog pick-noconfirm <path>...` / `dialog cancel` /
+    /// `dialog unavailable [reason]`: answer the (fake) system file dialog, then pump until
+    /// the workbench has handled the answer. A `pick` stands for a system dialog that asked
+    /// "replace?" itself for a save; `pick-noconfirm` for one that did not.
+    fn dialog_step(&mut self, rest: &str) -> Result<()> {
+        use ferrum_platform::dialog::FakeAnswer;
+        let fake = self.wb.dialogs.fake.clone().context("no fake dialog backend")?;
+        let (verb, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let paths = || -> Vec<PathBuf> { args.split_whitespace().map(PathBuf::from).collect() };
+        let a = match verb {
+            "pick" => FakeAnswer::Pick { paths: paths(), overwrite_confirmed: true },
+            "pick-noconfirm" => FakeAnswer::Pick { paths: paths(), overwrite_confirmed: false },
+            "cancel" => FakeAnswer::Cancel,
+            "unavailable" => FakeAnswer::Unavailable(if args.is_empty() { "scripted".into() } else { args.to_string() }),
+            other => bail!("dialog pick|pick-noconfirm|cancel|unavailable, not `{other}`"),
+        };
+        let was_open = self.wb.dialogs.is_open();
+        fake.answer(a);
+        if was_open {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.wb.dialogs.is_open() {
+                if Instant::now() > deadline {
+                    bail!("dialog: the answer was not delivered");
+                }
+                self.pump(5);
+            }
+        }
+        self.layout_pass();
+        Ok(())
+    }
+
+    /// `wait-for <timeout ms> <json pointer> <op> <json>` (op: == != >= <= > < contains):
+    /// pump background work until the dumped state satisfies the condition.
+    fn wait_for(&mut self, rest: &str) -> Result<()> {
+        let mut it = rest.splitn(4, char::is_whitespace);
+        let (Some(ms), Some(ptr), Some(op), Some(val)) = (it.next(), it.next(), it.next(), it.next()) else {
+            bail!("wait-for <ms> <pointer> <op> <json>");
+        };
+        let ms: u64 = ms.parse().context("wait-for timeout")?;
+        let want: Value = serde_json::from_str(val.trim()).context("wait-for value must be JSON")?;
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let got = self.dump().pointer(ptr).cloned().unwrap_or(Value::Null);
+            let num = |v: &Value| v.as_f64().or_else(|| v.as_array().map(|a| a.len() as f64)).or_else(|| v.as_str().map(|s| s.len() as f64));
+            let ok = match op {
+                "==" => got == want,
+                "!=" => got != want,
+                ">=" | "<=" | ">" | "<" => match (num(&got), want.as_f64()) {
+                    (Some(a), Some(b)) => match op {
+                        ">=" => a >= b,
+                        "<=" => a <= b,
+                        ">" => a > b,
+                        _ => a < b,
+                    },
+                    _ => false,
+                },
+                "contains" => match (&got, &want) {
+                    (Value::String(g), Value::String(w)) => g.contains(w.as_str()),
+                    (Value::Array(a), w) => {
+                        a.contains(w)
+                            || w.as_str().is_some_and(|w| {
+                                a.iter().any(|x| x.as_str().map(|x| x.contains(w)).unwrap_or_else(|| x.to_string().contains(w)))
+                            })
+                    }
+                    _ => false,
+                },
+                other => bail!("wait-for: unknown op {other}"),
+            };
+            if ok {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("wait-for {ptr} {op} {want} timed out after {ms} ms (got {got})");
+            }
+            self.pump(15);
+        }
+    }
+
+    fn active_text(&self) -> String {
+        self.wb
+            .active_doc_view()
+            .map(|(d, _)| d.buffer.text())
+            .unwrap_or_default()
+    }
+
+    fn dump(&mut self) -> Value {
+        let ctx = self.wb.context();
+        let mut v = self.wb.dump_state();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("context".into(), json!(ctx.true_keys()));
+        }
+        v
+    }
+}
+
+/// Run the scripted headless mode. Returns the process exit code.
+pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
+    let mut h = Headless::new(TextConfig::default()).context("creating the offscreen renderer")?;
+    let signal = Arc::new(Signal { flag: Mutex::new(false), cv: Condvar::new() });
+    let s2 = signal.clone();
+    let waker: crate::workbench::Waker = Arc::new(move || {
+        let mut g = s2.flag.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        s2.cv.notify_all();
+    });
+    start.headless = true;
+    start.size = Some(opts.size);
+    let wb = Workbench::new(start, waker, h.cx());
+    let mut r = Runner {
+        wb,
+        h,
+        signal,
+        size: opts.size,
+        scale: opts.scale,
+        render: opts.render,
+        scene: Scene::new(opts.size, opts.scale),
+    };
+    let _ = r.cx();
+    r.layout_pass();
+    r.settle();
+    let mut code = 0;
+    if let Some(p) = &opts.script {
+        let text = std::fs::read_to_string(p).with_context(|| format!("read script {}", p.display()))?;
+        for (n, line) in text.lines().enumerate() {
+            if let Err(e) = r.step(line) {
+                eprintln!("script line {}: {e:#}", n + 1);
+                code = 1;
+                break;
+            }
+        }
+    }
+    if let Some(out) = &opts.screenshot {
+        r.shot(&out.to_string_lossy())?;
+    }
+    r.wb.save_session();
+    let waited = r.wb.shutdown_services();
+    if let Ok(p) = std::env::var("FERRUM_REPORT_QUIT_MS_TO") {
+        let _ = std::fs::write(p, waited.as_millis().to_string());
+    }
+    // Give the background state writer a moment.
+    std::thread::sleep(Duration::from_millis(50));
+    Ok(code)
+}
+
+impl Workbench {
+    /// No background work pending (used by `settle`).
+    pub fn is_idle(&self) -> bool {
+        if self.docs.busy() {
+            return false;
+        }
+        // A language server's workspace edit still applying (file operations run on threads).
+        if !self.lsp.0.borrow().edit_jobs.is_empty() {
+            return false;
+        }
+        if self.docs.iter().any(|d| d.syntax.as_ref().is_some_and(|s| s.is_busy())) {
+            return false;
+        }
+        if let Some(ws) = &self.workspace {
+            if ws.finder.is_indexing() || ws.tree.has_pending_ops() || ws.tree.visible_rows().iter().any(|r| r.loading) {
+                return false;
+            }
+            if let Some(q) = &self.quick
+                && matches!(q.mode, crate::quick_input::QuickMode::Files)
+                && !q.text().is_empty()
+            {
+                let (query, _) = crate::quick_input::split_line_suffix(q.text().trim());
+                if ws.finder.results_with_query(1).0 != query.trim() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// JSON snapshot of the UI state for scripted tests.
+    pub fn dump_state(&mut self) -> Value {
+        self.with_active(|v, d, _| {
+            if v.find.visible {
+                let caret = v.sels.primary().start();
+                if v.find.refresh(d, caret) {
+                    v.find.sync_current(&v.sels);
+                }
+            }
+        });
+        let history = json!({
+            "lastRevert": self.last_revert.clone(),
+            "outputTail": crate::applog::lines(crate::applog::len().saturating_sub(3), crate::applog::len()),
+        });
+        let active = self.active_doc_view().map(|(d, v)| {
+            let b = &d.buffer;
+            let cursors: Vec<Value> = v
+                .sels
+                .iter()
+                .map(|s| {
+                    let p = b.offset_to_point(s.head);
+                    json!({ "line": p.row + 1, "col": b.slice(b.line_start(p.row)..s.head).chars().count() + 1 })
+                })
+                .collect();
+            let selections: Vec<String> = v
+                .sels
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| b.slice(s.range()).into_owned())
+                .collect();
+            json!({
+                "path": d.path().map(|p| p.to_string_lossy().into_owned()),
+                "title": d.title(),
+                "dirty": d.is_dirty(),
+                "language": d.language.id,
+                "lineCount": b.len_lines(),
+                "eol": format!("{:?}", b.line_ending()),
+                "encoding": format!("{:?}", b.encoding()),
+                "readOnly": d.read_only,
+                "virtual": d.is_virtual(),
+                "deleted": d.deleted_on_disk,
+                "conflict": d.conflict,
+                "diskBytes": d.disk.map(|s| s.len),
+                "text": (b.len_bytes() <= 65536).then(|| b.text()),
+                "attribution": crate::workbench::history::attribution_json(b),
+                "undoNode": b.current_undo_node().0,
+                "undoBranches": b.undo_branches().iter().map(|br| json!({ "node": br.node.0, "preview": br.preview, "marked": br.marked })).collect::<Vec<_>>(),
+                "loaded": d.is_ready(),
+                "cursors": cursors,
+                "selections": selections,
+                "scrollTop": v.scroll.value(),
+                "scrollX": v.scroll_x,
+                "find": {
+                    "visible": v.find.visible,
+                    "query": v.find.query(),
+                    "matches": v.find.matches.len(),
+                    "current": v.find.current,
+                    "label": v.find.count_label(),
+                    "replaceVisible": v.find.replace_visible,
+                },
+            })
+        });
+        let tabs: Vec<Value> = self
+            .groups
+            .iter()
+            .enumerate()
+            .flat_map(|(gi, g)| {
+                g.tabs.iter().enumerate().map(move |(ti, t)| (gi, ti, g.active == ti, t))
+            })
+            .map(|(gi, _ti, act, t)| {
+                let d = self.docs.get(t.view.doc);
+                json!({
+                    "group": gi,
+                    "title": d.map(|d| d.title()),
+                    "path": d.and_then(|d| d.path().map(|p| p.to_string_lossy().into_owned())),
+                    "dirty": d.is_some_and(|d| d.is_dirty()),
+                    "deleted": d.is_some_and(|d| d.deleted_on_disk),
+                    "preview": t.preview,
+                    "active": act,
+                })
+            })
+            .collect();
+        let quick = self.quick.as_ref().map(|q| {
+            json!({
+                "mode": q.mode.name(),
+                "text": q.text(),
+                "message": q.message,
+                "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
+                "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
+                "selected": q.selected,
+            })
+        });
+        let sidebar_views: Vec<Value> = (0..self.sidebar.views.len())
+            .map(|i| {
+                crate::workbench::views::with_sidebar(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() }))
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        let panel_views: Vec<Value> = (0..self.panel.views.len())
+            .map(|i| {
+                crate::workbench::views::with_panel(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() }))
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        let toasts: Vec<Value> = self
+            .toasts
+            .list
+            .iter()
+            .map(|t| {
+                json!({
+                    "key": t.key, "level": format!("{:?}", t.level), "message": t.message, "sticky": t.sticky,
+                    "buttons": t.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let status_rects: serde_json::Map<String, Value> = self
+            .status
+            .items()
+            .iter()
+            .filter_map(|i| self.status.rect_of(&i.id).map(|r| (i.id.clone(), json!([r.x, r.y, r.w, r.h]))))
+            .collect();
+        let mut out = json!({
+            "panelViews": panel_views,
+            "active": active,
+            "tabs": tabs,
+            "activeGroup": self.active_group,
+            "groups": self.groups.len(),
+            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel" },
+            "quickInput": quick,
+            "modal": self.modal.as_ref().map(|m| json!({
+                "message": m.message,
+                "detail": m.detail,
+                "buttons": m.buttons,
+                "default": m.buttons.get(m.default),
+                "selected": m.buttons.get(m.selected),
+                "dangerous": m.buttons.iter().enumerate().filter(|(i, _)| m.is_dangerous(*i)).map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                "irreversible": m.buttons.iter().enumerate().filter(|(i, _)| m.is_irreversible(*i)).map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                "background": m.background,
+                "guarded": m.guarded(self.clock.now()),
+                "primary": m.buttons.get(m.selected),
+                "rects": m.button_rects(),
+            })),
+            "modalQueue": self.modal_queue.iter().map(|m| m.message.clone()).collect::<Vec<_>>(),
+            "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided },
+            "pendingQuit": self.pending_quit,
+            "docCount": self.docs.iter().count(),
+            "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.path().map(|p| p.to_string_lossy().into_owned()), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer) })).collect::<Vec<_>>(),
+            "history": history,
+            "docEvents": self.bus.log.iter().cloned().collect::<Vec<_>>(),
+            "contextMenu": self.context_menu.as_ref().map(|m| m.entries.iter().filter_map(|e| match e {
+                crate::menu::MenuEntry::Item { label, .. } => Some(label.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()),
+            "contextMenuSelected": self.context_menu.as_ref().and_then(|m| m.selected),
+            "menuOpen": self.menu_open.as_ref().map(|(i, _)| self.menu_titles[*i]),
+            "sidebarVisible": self.sidebar.visible,
+            "sidebarActive": self.sidebar.active_id(),
+            "sidebarViews": sidebar_views,
+            "panelVisible": self.panel.visible,
+            "panelActive": self.panel.active_id(),
+            "theme": self.theme.name,
+            "zoom": self.zoom_level,
+            "editorFontSize": self.m.editor_font,
+            "workspace": self.workspace.as_ref().map(|w| w.root.to_string_lossy().into_owned()),
+            "notifications": self.toasts.list.iter().map(|t| t.message.clone()).collect::<Vec<_>>(),
+            "status": self.status.items().iter().map(|i| i.text.clone()).collect::<Vec<_>>(),
+            "statusById": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.text.clone()))).collect::<serde_json::Map<String, Value>>(),
+            "statusTooltips": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.tooltip.clone()))).collect::<serde_json::Map<String, Value>>(),
+            "chord": crate::keymap::format_label(&self.chord),
+            "lsp": crate::lsp::dump_state(self),
+            "scm": crate::scm::dump(self),
+            "quitRequested": self.quit_requested,
+            "redraws": self.redraws,
+            "drag": self.drag.is_some() || self.groups.iter().any(|g| g.tabs.iter().any(|t| t.view.drag.is_some())),
+            "autoscrollTimer": self.timers.list.iter().any(|t| t.1 == TIMER_AUTOSCROLL),
+            "blink": { "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_BLINK), "on": self.blink.on },
+            "wakes": self.wakes,
+        });
+        out["toasts"] = Value::Array(toasts);
+        out["dialog"] = self.dialogs.dump();
+        out["timers"] = json!(self.timers.list.iter().map(|t| t.1).collect::<Vec<_>>());
+        out["statusRects"] = Value::Object(status_rects);
+        out
+    }
+}

@@ -1,0 +1,557 @@
+# ferrum (application crate)
+
+The Ferrum workbench and editor. `src/main.rs` is a thin CLI over the library in
+`src/lib.rs`, so every type below is reachable as `ferrum::...` from tests.
+
+```
+ferrum [PATH[:LINE[:COL]]...]                 # window; a folder arg becomes the workspace
+ferrum --screenshot out.png [--size WxH] [--scale S] [--script FILE] [--no-render] [PATHS...]
+```
+
+Environment: `FERRUM_CONFIG_DIR` (default `~/.config/ferrum`: `settings.json`,
+`keybindings.json`, `themes/*.json`, `state.json`, `ui-state.json`), `FERRUM_LOG`
+(`error|warn|info|debug|trace`), `FERRUM_LOG_STARTUP=1` (print first-frame time and typing
+latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measurements).
+
+## Module map
+
+| Path | What |
+|---|---|
+| `workbench/mod.rs` | `Workbench` (all state), `Metrics` (zoom-scaled sizes), settings, `run_command` / `run_command_from`, `context()`, `edit_active` (typing), modal queue (`show_modal`), wake handling |
+| `workbench/edit.rs` | The single edit path `apply_edits` / `notify_edit`, `EditError`, `UndoGroup`, bus hooks (`subscribe`, `publish`, `flush_doc_events`), atomic snapshots (`snapshot_doc` / `commit_doc` / `restore_doc`) |
+| `workbench/history.rs` | Op-log surfaces: `EditOrigin` -> `Author`, `with_edit_context`, `history_move` (undo-tree moves of the active editor), `revert_group_everywhere`, "Undo: Show Branches", "Developer: Inspect Edit Attribution", dump-state helpers |
+| `workbench/input.rs` | Event routing: modal > menus > quick input > overlays > keybindings > focused part; mouse, sashes, drags; flushes the event bus after every dispatch |
+| `workbench/paint.rs` | Layout (`Layout`) and chrome painting (title/menu bar, activity bar, sidebar, groups, panel, status bar, popups) |
+| `workbench/files.rs` | Save pipeline (`save_doc` + `SaveKind`), close / folder-switch / quit flows, Save As merge, file move / delete rebinding, split groups, session save/restore |
+| `lsp/limits.rs`, `lsp/supervision.rs` | Language-server resource limits from settings (live) and everything the user sees about them (status badges, toasts, tooltip, menus, commands); see "Language-server resource supervision" |
+| `trust.rs` | Workspace trust service (decision store, restricted settings keys, prompt, status item) |
+| `workbench/views.rs` | `SidebarView`, `PanelView`, `ViewHost`, `FileDecorationProvider` |
+| `editor/` | `EditorView` (selections, scroll, mouse), `layout.rs` (tabs, long lines, x mapping), `paint.rs`, `find.rs` (find/replace widget), `ext.rs` (extension seam) |
+| `docs/` | `DocStore` / `Document` (shared by all views of a file; file or virtual), background load/save, `bus.rs` (document event bus), `syntax.rs` (per-document parse thread), `diff.rs` (recovers `TextEdit`s, minimal replacements) |
+| `commands/` | `CommandRegistry` + built-in workbench / editor commands |
+| `keymap/` | VS Code default keybindings, chords, `when` evaluator, user `keybindings.json` |
+| `quick_input/` | Palette, quick open, go to line, theme / language pickers, `open_pick`, `open_prompt`, `QuickMode::Path` (the built-in file dialog) |
+| `dialogs/` | File > Open Folder / Open File / Save As through the system dialog service (`ferrum_platform::dialog`), start folder, answer validation and routing, Save As double-confirmation rule; `simple.rs` is the built-in dialog (fallback, or `files.simpleDialog.enable`) |
+| `explorer.rs`, `output.rs`, `tabs.rs`, `statusbar.rs`, `menu.rs`, `modal.rs`, `notify.rs` | the respective UI parts |
+| `script.rs` | scripted headless mode (screenshots, `dump-state`, assertions) |
+
+## Seams
+
+### Add a command (and keybinding)
+```rust
+use ferrum::commands::Command;
+wb.commands.register(
+    Command::new("search.action.openNewEditor", "Open New Search Editor", |wb, cx, args| { /* ... */ })
+        .category("Search"),          // palette shows "Search: Open New Search Editor"
+);
+wb.keymap.add("ctrl+shift+j", "search.action.openNewEditor", "searchViewletFocus", serde_json::Value::Null, false);
+```
+Registering an id twice is a bug (debug assertion + error log); replacing a built-in on
+purpose is `wb.commands.override_command(..)`. Handlers are `Fn(&mut Workbench, &mut Cx, &serde_json::Value)`. Default bindings live in
+`keymap/defaults.rs` (keys, command, when); later entries win, user bindings win over
+defaults, `-command` entries remove. Built-ins are registered in
+`commands/{workbench,editor}_cmds.rs`. Use `.hidden()` to keep a command out of the palette.
+
+**Provenance.** `wb.run_command(cx, id, args)` runs on behalf of the user (keys, palette,
+menus, scripted `cmd`). Anything an external party asks for (LSP code-action / completion
+`Command`s, code lens, `workspace/executeCommand` round trips) must use
+`wb.run_command_from(cx, id, args, Provenance::External)`, which only runs ids on
+`commands::EXTERNAL_ALLOWLIST` (pure UI: trigger suggest / parameter hints / hover /
+references / definition). The LSP sends every other server command back with
+`workspace/executeCommand` if the server advertises it, else ignores it (logged).
+**Test-only commands** (`Command::new(..).test_only()`: `workbench.trust.set`,
+`search.action.replaceAllNoConfirm`, `search.action.replaceSelected`,
+`workbench.test.caretBlink {"enabled", "idleMs"}`, `workbench.test.revertGroup {"author":
+"tool:lsp.rename"} | {"group": "<replica hex>:<counter>"}` — reverts that group in every open
+document, all or nothing, result in `/history/lastRevert`) are registered only in scripted test
+mode (`--script`), never in a normal window, and are never externally allowed.
+
+**Terminal focus.** While the terminal has focus only commands on `terminal::DEFAULT_COMMANDS_TO_SKIP_SHELL`
+(plus every `workbench.action.terminal.*`, plus the `terminal.integrated.commandsToSkipShell` setting; `-id`
+removes one) are handled by the workbench; every other chord (escape, f4, ctrl+t, ctrl+w, alt+arrows ...) goes
+to the pty. `keymap::tests::self_check` fails when two default bindings with overlapping `when`
+contexts bind one chord to different commands (deliberate overrides are listed there with a reason).
+
+`when` keys provided by the workbench: `editorFocus`, `editorTextFocus`, `textInputFocus`,
+`inputFocus`, `findWidgetVisible`, `findInputFocussed`, `replaceInputFocussed`,
+`editorHasSelection`, `editorHasMultipleSelections`, `editorReadonly`, `editorLangId` /
+`resourceLangId` (strings), `resourceFilename`, `resourceExtname`, `sideBarFocus`,
+`sideBarVisible`, `panelFocus`, `panelVisible`, `terminalFocus` (panel focused and active
+panel id is `terminal`), `inQuickOpen`, `listFocus` / `filesExplorerFocus` (explorer),
+`multipleEditorGroups`, `notificationToastsVisible`, `modalOpen`, `menuOpen`.
+Views, overlays and extensions add their own keys via `context_keys` (e.g. the completion
+overlay should set `suggestWidgetVisible`).
+
+### Add a sidebar view (Search, Source Control)
+Implement `ferrum::workbench::views::SidebarView` in a new file (see `explorer.rs`):
+`id`, `title`, `icon` (an `icons::Icon`; add a vector glyph there if needed), `paint(wb,
+scene, cx, rect, focused)`, `event(wb, ev, cx, rect) -> bool`, optional `on_focus`,
+`context_keys`, `on_wake` (poll your background service; return true to redraw), `badge`,
+`dump_state`, `as_any_mut`. Then add one line in `Workbench::register_builtin_views`:
+```rust
+self.register_sidebar_view(Box::new(crate::search_view::SearchView::new()));
+```
+Use the ids `workbench.view.search` / `workbench.view.scm`: the activity bar already shows
+placeholders for them and `ctrl+shift+f` / `ctrl+shift+g` (`workbench.view.search`,
+`workbench.view.scm`) switch to a registered view with that id. From commands, reach a
+concrete view with `views::with_sidebar_of::<MyView, _>(wb, ID, |v, wb| ...)`. Views run
+"taken out" of the workbench, so they get `&mut Workbench`.
+
+### Add a panel view (Terminal, Problems)
+Implement `PanelView` and `self.register_panel_view(Box::new(...))`. Registering with id
+`terminal` replaces the placeholder (`workbench.action.terminal.toggleTerminal` / ctrl+\`
+already toggles the panel to the view with id `terminal`; the Problems command expects
+`workbench.panel.markers`). Keys reach the panel view when `wb.focus == Focus::Panel` and
+no keybinding matched (check `terminalFocus` in your bindings' `when`).
+
+### Status bar items
+```rust
+wb.status.set(StatusItem::new("lsp.status", "rust-analyzer").right(200).command("lsp.showLog"));
+wb.status.remove("lsp.status");
+```
+Higher priority = further left (both sides). Built-in items (branch, Ln/Col, indentation,
+encoding, EOL, language, bell) are refreshed in `Workbench::update_builtin_status`.
+
+### Notifications
+`wb.notify(Level::Error | Level::Warning | Level::Info, "message")` shows a toast (bottom
+right, auto-dismissed) and logs it (visible in the Output panel).
+
+Toasts with identity and buttons: `wb.toasts.push_keyed(key, level, message, actions, sticky)`
+shows THE toast with `key` (a second call with the same key updates it in place: same slot, no
+stacking; identical content only renews the expiry), `actions` are buttons
+(`ToastAction::new(label, command_id, args)`; the first is drawn primary, pressing one dismisses
+the toast and runs the command), `sticky` keeps it until dismissed (it is evicted last when more
+than four are showing, and never expires). `wb.toasts.dismiss_key(key)` removes it. Layout is the
+pure `Notifications::layout(area, metrics)`, shared by paint, mouse hit-testing and scripted tests.
+
+### Document event bus (LSP sync, git gutter, anything that mirrors documents)
+Implement `ferrum::docs::bus::DocSubscriber` and `wb.subscribe(Rc::new(sub))`:
+```rust
+fn on_event(&self, docs: &DocStore, ev: &DocEvent) -> bool   // false = busy, retry later
+```
+`DocEvent::{Opened(id), Changed(Rc<DocChange>), Saved(id), Closed { doc, path },
+Renamed { doc, old, new }, Deleted { doc, path }}`. `DocChange { doc, edits, version, origin }`:
+sequential `TextEdit`s in application order (tree-sitter points, pre-edit LSP UTF-16
+positions, `new_text`; feed them to `didChange`), `version` = `Buffer::version()` after
+them, `origin: EditOrigin::{User, Command, Lsp, Search, Scm, SaveHook, Reload, Virtual}`.
+Subscribers live outside `wb.extensions`, so delivery never depends on who holds the
+extension list (the old "empty during `on_wake`" hole is gone). Events are delivered
+synchronously when possible; a subscriber whose state is borrowed further up the stack
+returns `false` and keeps its queue (in order) until the next flush — the workbench flushes
+after every input event, wake, timer and command. Use `version` to skip changes already
+contained in a resync (the LSP records the buffer version of each didOpen). Renamed means
+"close the old URI, open the new one"; Deleted keeps the document open.
+
+### Editor extensions (LSP diagnostics, git gutter)
+Implement `ferrum::editor::ext::EditorExtension` and `wb.add_extension(Box::new(ext))`
+(decorations and polling only; document lifecycle comes from the bus above):
+- `gutter(doc, rows, out)` -> `GutterDecoration { row, lane: Glyph | Change, mark: Bar |
+  DeletedMarker | Dot | Icon }` (git bars go in `Change`, diagnostics glyphs in `Glyph`).
+- `inline(doc, byte_range, out)` -> `InlineDecoration { range, style: Squiggle | Underline |
+  Background | Border }`.
+- `overview(doc, out)` -> scrollbar overview-ruler marks.
+- `on_wake(wb, cx)` (poll your client), `context_keys`.
+Decorations are queried during paint for the visible window only; keep them cheap.
+
+### Overlay widgets (completion list, hover)
+Implement `EditorOverlay` (`doc`, `anchor` byte offset, `size`, `paint`, `event`,
+`is_closed`, `prefer_above`, `context_keys`) and `wb.show_overlay(Box::new(o))`. Overlays
+are painted on a top layer under/above the anchor line of the active view and get key /
+text events **before** keybindings while the editor has focus (return true to consume).
+
+### Opening files / locations
+`wb.open_file(cx, path, OpenOptions { goto: Some((line, col)), preview: false, ..Default::default() })`
+(1-based line/column). `wb.goto_line_col(line, col)` moves within the active editor.
+
+### Documents and edits (the single edit path)
+`wb.docs` (`DocStore`) holds one `Document` per canonical path (`buffer`, `language`,
+`syntax`, `read_only`, disk state, `conflict`, `deleted_on_disk`) plus virtual documents
+(`docs.open_virtual(key, title, read_only_reason)`: no path, never dirty, never saved;
+LSP, search, session and reopen-closed skip them; e.g. the SCM diff view, Save's Compare).
+Never edit `doc.buffer` directly. Every mutation that is not typing in the focused editor goes
+through
+```rust
+wb.apply_edits(doc, &[(range, text)], origin: EditOrigin, expected_version: Option<u64>, UndoGroup::Separate | Join)
+    -> Result<Vec<TextEdit>, EditError>   // NoDocument | NotLoaded | ReadOnly | Stale { expected, actual } | Invalid
+wb.replace_text(doc, &rope, origin)       // minimal diff through apply_edits
+```
+Ranges are byte ranges in the current text (non-overlapping, original coordinates).
+with the author mapped from `origin` (`User` / `Command` -> `Human`, `Lsp` -> `Tool(LspOther)`,
+`Search`, `Scm`, `SaveHook`, `Reload`, `Virtual` -> the matching `Tool`) and a fresh `GroupId`;
+wrap calls in `wb.with_edit_context(EditContext::new(author, group), |wb| ..)` to choose both —
+a workspace edit job uses one group for all its files (`Tool(LspRename)` for rename,
+`LspCodeAction`, `LspOther` for `workspace/applyEdit`), formatting is `LspFormat`, completion
+edits `LspCompletion`, one Replace All one `Tool(Search)` group. Typing / editor commands are
+`Human` with a group per undo transaction; undo / redo ops are authored by whoever pressed
+them. `edit_active` relies on `Buffer::begin_capture` being complete (no text diff).
+`expected_version` is the `Buffer::version()` the edits were computed against: stale edits
+are refused without touching the buffer — surface or ignore the error deliberately. The
+call validates (`Buffer::try_edit` rules), un-previews every tab showing the document,
+maps other views' selections, updates syntax and publishes `Changed`. Typing / editor
+commands use `wb.edit_active(|buf, sels, cfg| ...)` (or `wb.notify_edit(doc, Some(view),
+&edits, EditOrigin::User)` after undo / redo), which reports through the same path.
+LSP edits always pass the version their request was made at (rename, format, code action,
+late `additionalTextEdits`); `documentChanges` wins over `changes`.
+**Workspace edits** (`lsp::edits::apply_workspace_edit[_at]`) are all-or-nothing for their
+text edits: rename / code-action requests record a `Snapshot` of every open document's
+version; when the reply arrives every document it names is opened (unopened files load in
+a background tab), then ALL are validated (snapshot / `documentChanges` version / the
+server's synced version for `workspace/applyEdit`, edit validity, read-only, containment),
+then all are applied in one synchronous pass. Any failure applies nothing ("Could not apply
+X: b.rs changed while the language server computed it. Nothing was changed."), rolls back
+what was applied and closes documents opened only for the edit. Resource operations (and the
+text edits after them) run in order on a worker through `ferrum_workspace::fsops`; a failure
+there stops the job and the message lists what was and was not applied.
+**Containment**: `lsp::edits::contained(path, roots)` is the one check for text edits and
+resource operations alike — the fully resolved real path (symlinks included) must lie inside
+the workspace (no folder: the server's root) and in a trusted location; `fsops::apply`
+checks again at the moment of the operation and never writes through an existing entry
+(CreateFile `overwrite` trashes the old entry, link or file, then `create_new`). Confirmations
+(each lists the paths, Cancel default, Apply irreversible): text edits outside the workspace;
+anything under `.git/**` or `.vscode/**` (names compared case-insensitively), the real git
+directory a `.git` file names (`gitdir:`) and a `core.hooksPath` directory inside the workspace; text edits of files with more than one hard link;
+multi-file deletes / overwrites. Deleting (or renaming away) the workspace's `.git` or a folder
+containing it, or a Rename / Create with `overwrite` onto it, is refused outright; deletes go to the trash. **Rollback** of a failed edit
+restores a snapshot of every participating document (`Workbench::snapshot_doc` /
+`restore_doc` over `ferrum_text::Buffer::begin_atomic` / `restore`): text, dirty state, undo
+tree, attribution, view selections / scroll / preview flags — never a second edit. The ops
+of a snapshotted document stay *pending* in its op log until `commit_doc(&snap)` (the job
+finished; `lsp::edits::finish` commits what stayed applied) or `restore_doc` (dropped from the
+log); a snapshot dropped without either is committed at the next `flush_doc_events`.
+
+### Save pipeline and file lifecycle
+Every save is `wb.save_doc(cx, doc, SaveKind::{Manual, SaveAs, SaveAll, AutoSave, ClosePrompt})`
+(`save_active`, `save_all_dirty`, `autosave`, the close / close-all / folder-switch / quit
+prompts all call it). Steps: skip rules (autosave never writes lossy, read-only, conflicted
+or deleted documents and never shows a dialog; Save All skips conflicted ones) → `will_save`
+hooks: `lsp::format_on_save` (bounded 750 ms wait; the LSP calls `wb.resume_save(cx, doc)`),
+then trim trailing whitespace / final newline via `apply_edits(.., EditOrigin::SaveHook, ..)`
+→ conflict check (manual saves of a document changed on disk ask Overwrite / Compare /
+Cancel; "Keep My Changes" leaves the conflict unresolved) → write on a worker → `Saved`.
+Save As to an existing path confirms the overwrite (Cancel is the default; when the
+document open there has unsaved changes the dialog says so) and closes the document open
+there. A save of a document deleted on disk recreates the file and clears `(deleted)`.
+Autosave never writes a read-only / lossy / conflicted / deleted document; a dirty one it
+skipped shows the status item "Not auto-saved" (no toast) until it is saved.
+Close flows: `close_view`, `close_all_then(cx, AfterCloseAll::{Nothing, OpenFolder(..)})`,
+`request_quit` — Save All saves dirty documents one by one (each may prompt), any Cancel
+stops the flow (and clears a pending quit). `open_folder` (Open Folder, Open Recent, folder
+drop, opening a directory) goes through `close_all_then`. File moves / deletes from the
+explorer, LSP resource ops, git and the watcher call `wb.files_moved(from, to)` /
+`wb.files_deleted(path)`: documents are rebound (path, lookup, watcher, language) and get
+`Renamed`; deleted ones stay open marked `(deleted)` and get `Deleted`. Modals are a queue:
+`wb.show_modal(Modal::new(..))` never replaces the one on screen; `.for_doc(doc)` ties a
+dialog to a document, and a queued (or shown) dialog whose document closed is dropped (its
+callback runs with the cancel choice).
+
+### File dialogs (`dialogs/`)
+Open Folder (ctrl+k ctrl+o, the welcome page, the Explorer's empty-state **Open Folder** button),
+Open File (ctrl+o, several files allowed), Save As (ctrl+shift+s, and the first save of an
+untitled document, also inside the quit / close Save All flows) all go through
+`dialogs::{open_folder, open_file, save_as}`:
+1. `files.simpleDialog.enable` (default false) -> the built-in dialog (below). Otherwise a
+   `DialogRequest` goes to `wb.dialogs.service` (`ferrum_platform::dialog::DialogService`): the
+   system dialog runs on its own thread, the UI thread keeps handling input and painting, the
+   answer comes back through a channel + the waker (`dialogs::on_wake`). Backends: Windows common
+   item dialog (owned by the window, STA thread); Linux XDG portal, then zenity, then kdialog
+   (helpers resolved outside the workspace, fixed argv); under WSL (setting
+   `ferrum.dialogs.wslWindowsPicker`, default true, user layer only) the Windows picker through
+   `powershell.exe`, used only when no Linux helper exists. `Unavailable` -> the built-in dialog.
+2. One system dialog at a time: a second request is ignored (`/dialog/ignored`; Windows brings the
+   open one to the front). While it is open, our own dialogs queue behind it (`show_modal` does not
+   bring one to the front) and the status item `status.fileDialog` ("Waiting for the file dialog",
+   click = `workbench.action.files.cancelDialog`) shows. Quit (and window close) closes the dialog
+   first (`dialogs::cancel_open`, never waits); a cancelled Save As stops the save flow.
+3. Start folder (`dialogs::start_dir`): the active (or saved) file's folder, else the workspace root,
+   else `state.json`'s `last_dialog_dir` (the folder the last dialog ended in), else home.
+4. Answers are validated like any opened path (`validate_folder` / `validate_open_file` /
+   `validate_save_target`: absolute, no control characters, no FIFOs / devices / folders where a file
+   is expected, Windows device names / streams / reserved names refused) and then take the usual
+   path: Open Folder -> `request_open_folder` (unsaved-changes prompt, then the trust prompt), Open
+   File -> `open_file`, Save As -> `save_as_to_confirmed` (the save pipeline). Answers arrive in a
+   wake, so a dialog they raise is a *background* dialog (input-guard rule 3).
+5. Save As confirmation (`dialogs::save_as_confirmation`): the system save dialog already asked
+   "replace?" (Windows, portal, zenity 3 with `--confirm-overwrite` / zenity 4, kdialog, the WSL
+   picker; `BackendAnswer::overwrite_confirmed`), so a plain overwrite — and replacing a file open in
+   a CLEAN editor — is not asked again; a target open with UNSAVED changes is always asked (only we
+   know), and so is an overwrite when the dialog did not confirm (the built-in dialog, unknown zenity).
+
+**Built-in dialog** (`dialogs/simple.rs`, `QuickMode::Path`): the path prompt with a live listing of
+the typed folder (worker thread, at most 5000 entries, FIFOs / devices never opened and not listed),
+folders first with a trailing separator, hidden entries only when the typed segment starts with a dot,
+`~` and `..` (also a `../` row), Tab or Right at the end completes the highlighted entry; Open Folder
+has a **Select Folder** first row (Enter picks the typed folder; Enter on a listed folder picks it),
+Open File enters folders and opens files, Save As saves the typed name unless the selection was moved
+onto a listed file. Windows: `C:` completes to `C:\`, an empty text lists the drives, `\\server\share\`
+roots. The path rules are `ferrum_platform::dialog::simple` (both styles unit-tested on Linux).
+
+**Scripted mode never opens a real dialog**: `Workbench` uses `FakeBackend` in headless / `--script`
+runs (also windowed scripts). Steps: `dialog pick <path>...` (a system dialog that confirmed an
+overwrite itself), `dialog pick-noconfirm <path>...`, `dialog cancel`, `dialog unavailable [reason]`;
+dump-state `/dialog` (`open`, `purpose`, `request/{kind,title,startDir}`, `started`, `ignored`,
+`fallbacks`, `last`) and `/timers`. Tests: `tests/dialogs.rs`, `dialogs` unit tests,
+`ferrum-platform` `dialog::*` and `program` unit tests.
+
+### Dialogs (`modal.rs`): safe by construction
+`Modal::new(message, detail, buttons, cancel, cb)` makes the `cancel` button the default and
+every other button *dangerous*; declare non-destructive buttons with `.safe(i)` or
+`.safe_default(i)` (safe and focused first, e.g. "Save" of Save / Don't Save / Cancel), and
+mark `.irreversible(i)` what cannot be taken back (Trust Folder, Delete Permanently, Discard
+Changes, Don't Save, Reload over unsaved changes, Overwrite / Replace, server edits outside
+the workspace or in `.git` / `.vscode`). `.for_doc(doc)` / `.for_folder(root)` drop the dialog
+when its document closes / another folder opens. Input rules (widget properties):
+1. **Input guard**: every key and mouse event is ignored for `modal::INPUT_GUARD` (400 ms)
+   after the dialog became the front dialog (shown or advanced from the queue, or the window
+   regained focus), measured on `Workbench::clock` (real time in a window; a virtual clock in
+   scripted mode, moved only by the `advance <ms>` step). Key repeats never move focus or
+   activate. One exception: a dialog raised by the user's own command in the same input event
+   (Ctrl+W) takes a plain Enter inside the guard on its SAFE default button (Ctrl+W, Enter
+   saves); a swallowed Tab / arrow / click before that Enter cancels the exception.
+2. Escape = cancel; Enter activates the focused button, a dangerous / irreversible one only
+   after a focus move (Tab / Shift+Tab / arrows) made after the guard. Arrow keys stop at the
+   ends (no wrap), Tab / Shift+Tab cycle.
+3. A dialog raised by a background event (a wake, a timer — not the user's own key / click /
+   command) and every dialog advanced from the queue takes Enter only after the guard, and
+   only on a SAFE focused button (Don't Trust, Keep My Changes, Cancel); a dangerous one
+   still needs the focus move. The button a bare Enter reaches is always flagged safe
+   (`Modal::became_front` repairs a dialog built otherwise; `modal.rs` tests enumerate the builders).
+4. Mouse: press AND release on the same button, the press after the guard.
+5. Space / printable keys never activate; a dialog consumes every event. File drops and
+   window-close requests are refused while a dialog is up (the other events that skip the
+   dialog — wake, timer, resize, scale, focus — make no user-visible decision).
+6. The FOCUSED button is painted filled (primary) with a 2 px focus ring; every other button,
+   the default included once focus left it, is secondary.
+A dialog appearing mid-drag (also during a background wake) clears the drag. Paths in dialogs
+go through `crate::pathfmt` (control / bidi characters escaped, long paths shortened in the
+middle, long lists end in "… and N more"); a token wider than the dialog is broken, never clipped.
+
+### Reading files someone else controls
+`ferrum_workspace::safe_read::{read_file, read_to_string, read_optional, check_regular}`
+with a `ReadPolicy { max_bytes, symlinks: Refuse | Follow | FollowWithin(roots) }`: regular
+files only (FIFO / socket / device refused before anything blocks; opened `O_NONBLOCK`,
+re-checked with `fstat`), size cap from the metadata AND while reading. Settings layers (user:
+follow; workspace: only within the folder), keybindings, themes (and their includes), UI
+state, state, trust decisions, document loads (background loader, `MAX_FILE_BYTES`), Compare,
+the SCM diff view and search Replace go through it; `open_file` refuses non-regular files
+with a notification; `ignore`-crate walks skip directories whose `.gitignore` / `.ignore` /
+`.git/info/exclude` is not a regular file (`safe_read::guard_walk`; a missing one — including
+ENOTDIR when `.git` is a *file*, as in worktrees and submodules — is fine). `FollowWithin`
+resolves the WHOLE path (a `.vscode` directory symlinked outside the workspace is refused).
+
+### Settings key paths
+`"a.b.c": 1`, `{"a": {"b": {"c": 1}}}` and `{"a.b": {"c": 1}}` are the same key path.
+`ferrum_workspace::settings::{lookup, restrict_layer, path_restricted, layer_tree,
+flatten_layer}` are the one normalisation every consumer uses: `Settings::value` / `get*` look
+keys up by path in every spelling, and the trust restriction removes every member whose fully
+flattened path (or a dotted prefix of it) is restricted, at any depth (also inside objects in
+arrays) — so no consumer can be bypassed by spelling a key differently.
+
+### Workspace trust
+`crate::trust` is the one service. **`trust::decide(path) -> Trusted | Untrusted |
+Undecided`** answers "may code from this location run / its settings apply?" for any file or
+folder, and every consumer asks it: the LSP (a document gets a server only if its own
+location AND the server root are trusted), the workspace settings layer and Git hooks (for
+the open folder, cached in `wb.trust` / `wb.is_trusted()`; no folder = no workspace layer),
+the containment check of server edits, and the language-server program check
+(`lsp::check_command`, run by the manager before every spawn: the command is resolved to an
+absolute path; a relative path or a relative `PATH` entry is refused, so is a program in an
+untrusted folder). Rules:
+1. An **opened folder** is trusted only by a record for exactly that folder
+   (`decide_open_folder`): a trusted parent never trusts a folder opened below it (it
+   prompts; the prompt offers "Trust Folder" for that folder only — no "trust the parent").
+   `decide` applies this centrally to every path inside the open folder.
+2. **Loose files** (no folder open, or outside the open folder) are decided by the nearest
+   recorded ancestor; a folder recorded untrusted inside a trusted one is untrusted.
+3. `/`, `$HOME`, any folder with fewer than 3 path components, system folders, the user's
+   config / cache / data / state folders (and ancestors of any of these), the children of
+   `/mnt`, `/media`, `/run/media` and `/home` (whole drives, other users' homes), any mount
+   point (device differs from the parent's, or listed in `/proc/self/mountinfo`) and its
+   ancestors, and under WSL `/mnt/<drive>/Users[/<name>]` can never be recorded trusted
+   (`trust::trust_refusal`; `record_to` refuses, `decide` ignores such records; the command
+   explains and suggests trusting the project folder). The XDG Downloads / Desktop / Documents
+   folders themselves can be trusted but the prompt adds a warning line.
+4. A server root that CONTAINS a folder recorded untrusted is refused (status item names it).
+5. Records carry the folder identity: device + inode + birth time (statx `btime`, where the
+   filesystem reports it); any mismatch is undecided; undecided counts as untrusted.
+6. `Workspaces: Manage Trusted Folders` (`workbench.trust.manageFolders`) lists every record
+   and removes one.
+Nested git repositories / submodules below a trusted open folder are part of it (no separate
+prompt) unless recorded untrusted — and then rule 4 stops servers rooted above them.
+**What the identity does and does not defend against**: `rm -rf proj && git clone evil proj`
+usually reuses the inode number, but the new directory has a new birth time, so the decision
+is undecided again. A trusted record WITHOUT a birth time (older file) is undecided whenever
+the filesystem now reports one for the folder (the user is asked once; the new record stores
+it). It does not help on filesystems that report no birth time at all (9p `/mnt/c`: a reused
+inode on the same device matches; the prompt says identity checking is weaker there), nor against changes INSIDE a trusted folder (a `git pull` of
+hostile code into a folder you trusted is still trusted — trust is about who controls the
+folder, not its current content).
+Decisions persist in `<config>/workspace-trust.json` (`{"trusted": [{"path", "dev", "ino",
+"btime"}], "untrusted": [...]}`; write them with `trust::record` / `record_to`; path-only entries
+are read as untrusted / undecided; entries without `btime` match on device + inode only where the folder has no birth time either). Only an
+undecided open folder shows the prompt ("Don't Trust" is the default, trusting is irreversible:
+a deliberate focus move + Enter after the input guard, or a click). The prompt carries its
+folder and identity: it is dropped when another folder opens and its answer applies only to
+that same folder. A file outside every trusted folder (loose file, another folder's file) gets
+no server, the status item "Restricted: no language server for this file" and
+`workbench.trust.trustFileFolder` (Cancel default). Servers stop on every folder switch and
+when trust is revoked; a trust change re-reads both settings layers.
+**Language-server table**: `lsp::config::server_tables` builds the server table (command, args,
+env, initializationOptions) per server root by the same rule: user layer for every server, user +
+workspace layer of a TRUSTED open folder only for servers rooted inside it
+(`LspManager::set_configs_scoped`). **Language-server configuration** (`lsp::config::ConfigTable`): `workspace/configuration` is
+answered ONLY from the user layer plus the workspace layer of a TRUSTED open folder that
+contains the server's root (`LspManager::set_settings_scoped`); an untrusted / undecided
+folder's layer is never sent, not even its unrestricted keys. **Residual risk**: a trusted
+folder's settings may still name paths outside every trusted root (`linkedProjects`,
+`sysroot`, `tsdk`, `*.path`) that make a server load code from there; we cannot know every
+server's schema, so every workspace key sent is logged (Output: language server log) and
+listed in the language-server status tooltip, with the keys whose value is an absolute path
+outside the folder listed separately.
+While the folder is untrusted: no language server is spawned (status item
+"Restricted Mode: language servers disabled"), Git hooks / repo filters are off, and the
+settings accessor ignores workspace values for `trust::is_restricted_key` keys
+(`ferrum.lsp.*`, `ferrum.languageServer.*`, `terminal.integrated.*`, `git.*`, `files.enableTrash`,
+`explorer.confirmDelete`, `editor.formatOnSave`, and any key whose last segment names a
+path / command / program / shell / args / env / cwd / server) — this is enforced in
+`ferrum_workspace::Settings::set_workspace_restriction`, so every `wb.settings.get*` is
+trust-aware; build settings with `trust::load_settings(root, trusted)`. Reading a new
+program-selecting setting needs no extra work if its name matches the heuristic; otherwise
+add it to `is_restricted_key`. The terminal only starts a shell after a deliberate user
+action (toggle / new / focus, Enter or click on the placeholder), never because a restored
+layout shows the panel; it starts in the folder root with the trust-aware settings (it has
+no other cwd-derived behaviour).
+Explorer listings are chunked: a directory shows at most `tree::DIR_CHUNK` entries plus an
+"N more…" row that lists the next chunk (`FileTree::load_more`); copying a folder skips FIFOs /
+sockets / devices and reports them (`OpOutcome::skipped`).
+Explorer file decorations (git colors / badges): `wb.file_decorations.push(Box::new(provider))`
+implementing `FileDecorationProvider`.
+
+### Energy: what a wake may repaint
+`Workbench::on_wake` starts with "nothing changed". Views / panels / extensions return `true` from
+`on_wake` only for a VISIBLE change (an LSP log line with the Output panel hidden, a progress update that leaves
+the status text alone, an identical git state, a parse of a hidden document and a pty chunk of a hidden
+terminal return false); a signature of the chrome (toasts, dialogs, overlays, status text, tabs) catches the rest.
+Dump-state `/wakes` and `/redraws` count wakes handled and frames requested (`tests/energy.rs`).
+Edits applied during a wake get the same after-event bookkeeping as an input event (`after_wake`).
+
+### Timers (and external links)
+Terminal links open with `xdg-open` only for `http` / `https`.
+
+Use `wb.timers.request(cx, delay, id)` with ids >= `workbench::TIMER_USER_BASE` (the scripted
+runner fires these; raw `cx.request_timer` timers never fire headlessly). Unknown ids run a
+full wake (`on_wake` of every view and extension), so poll your state there.
+
+## Scripted headless mode
+`ferrum --script s.txt [--no-render] [--screenshot out.png] PATHS...` runs the real app
+offscreen. Steps: `key ctrl+k ctrl+s`, `type text\n`, `text <ime commit>`, `click x y`,
+`dblclick`, `tripleclick`, `rclick`, `mclick`, `altclick`, `shiftclick`, `move x y`,
+`drag x1 y1 x2 y2`, `mousedown x y` / `mousemove x y` / `mouseup x y` (button held across other steps), `scroll x y dy`, `cmd <id> [json]`, `wait <ms>`, `settle` (until
+background work is idle), `shot out.png`, `assert-text s`, `assert-no-text s`,
+`assert-state /json/pointer <json>`, `dump-state out.json`, `resize w h`,
+`write-file path text`, `blur`, `focus`, `bench-type N`, `drop <paths>` (file drop),
+`dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake system file dialog),
+`advance <ms>` (move the virtual clock the dialog input guard runs on; dialogs ignore input
+for 400 ms of it after they appear). A failing step exits with code 1.
+`wait-for <ms> <json-pointer> <op> <json>` (op `== != >= <= > < contains`) pumps background work
+until the dumped state matches (use it instead of `wait`); `ctrlclick x y` / `ctrlmove x y`.
+Integration tests in `tests/script_mode.rs` use this with `--no-render`. Dump keys added for
+the lifecycle work: `/trust`, `/modalQueue`, `/pendingQuit`, `/quitRequested`, `/docs`
+(every document: title, path, dirty, virtual, deleted), `/docEvents` (bus log),
+`/active/{virtual,deleted,conflict,diskBytes,text,scrollX}`, `/scm/{gutter,allFresh,diffDocs,gutterWorkerDocs}`,
+`/lsp/{pendingRequests,editJobs,activeTracked,restricted,serverRoots}`,
+`/modal/{message,detail,buttons,default,selected,primary,dangerous,irreversible,background,guarded,rects}`, `/statusTooltips`, `/lsp/{workspaceKeys,workspaceKeysOutside}`, `/blink/{armed,on}`,
+`/docs/N/oplog/{runs,units,committed,pending,textBytes,heapBytes,authors,groups,attributionRuns,undoNodes,historyBytes}`,
+`/active/{attribution,undoNode,undoBranches}` (attribution: `{start,end,text,author,group,op}` runs),
+`/history/{lastRevert,outputTail}`, `/toasts` (key, level, message, sticky, button labels), `/statusRects`,
+`/lsp/limits` (the applied default and per-language limits), `/lsp/servers/N/limits`,
+`/lsp/supervision/{usageReads,badges,sampler}`. Extra steps: `click-toast <button label>` (a real click on a
+toast button), `hover-status <status item id>` (mouse onto that item: opens its tooltip), `advance-lsp-clock <secs>`
+(with `FERRUM_LSP_SIM_CLOCK=1`: the language-server supervisors run on a simulated clock that moves only
+with this step, so hours of idle cost microseconds; it is not a command, so it is not a frame;
+`FERRUM_LSP_HARD_CONFIRM=<samples>,<ms>`, scripted mode only, shortens the "3 samples spanning 10 s"
+confirmation of an explicit hard memory limit so kill tests do not wait 10 s per kill). Scripted runs open folders with the trust
+prompt unless `<config>/workspace-trust.json` records a decision (the test helpers write one
+with `ferrum::trust::record_to`, identity included).
+Tests: `tests/lifecycle.rs` (save pipeline, folder switch, conflicts, preview tabs, rename /
+delete, Save As, quit, SCM discard), `tests/trust.rs` (Restricted Mode, provenance, resource
+ops), `tests/lsp.rs` (incl. the random-operations mirror invariant).
+
+### Windowed scripts
+`ferrum --script FILE --windowed` (or `FERRUM_SCRIPT_WINDOWED=1`) runs the same kind of script inside a REAL
+window (`src/wscript.rs`): steps run on a timer in the real event loop, `shot out.png` writes the buffer the
+software presenter presented, `assert-presented` checks it equals a from-scratch render of the same scene,
+`resize w h` / `maximize` / `restore` ask the window manager. Exit code as in headless mode. The smoke test
+`tests/windowed.rs` is `#[ignore]` (needs a display): `cargo test -p ferrum --test windowed -- --ignored`.
+
+## Language features (LSP)
+`src/lsp/` (installed from `register_builtin_views`): sync, diagnostics + Problems panel
+(`workbench.panel.markers`), completion / snippets, hover, signature help, navigation +
+back/forward history, rename, formatting (incl. `editor.formatOnSave`, 750 ms bound), code
+actions. Servers come from `Language::lsp`, overridable with `ferrum.lsp.servers`
+(`{ "rust": { "command", "args", "initializationOptions", "env", "enabled" } }`) and
+`ferrum.lsp.enabled` (user layer only while the folder is untrusted — and then no server runs
+at all). State for tests is dumped under `/lsp`. `ferrum-fake-lsp`
+(`src/bin/`) is a scripted server for `tests/lsp.rs`.
+
+### Language-server resource supervision
+`ferrum-lsp` measures every server's process tree on one shared sampler thread and decides
+(`LspManager::poll_supervision`); the app (`lsp/supervision.rs`) drains it in `lsp::wake` right after
+`LspManager::poll` and presents the result. It adds no wake of its own: the sampler wakes the UI only for a
+decision (a threshold crossed, a recovery, an idle shutdown), and a decision repaints only when something
+visible changed. `LspManager::usage*` (the last sample: a lock and a map lookup) is read only when an event
+arrives, when the status item is hovered (its tooltip opens) and when a menu / quick pick opens, never on a timer
+(dump-state `/lsp/supervision/usageReads` counts the reads).
+
+What the user sees (`<name>` is the server's name, e.g. `rust-analyzer`):
+
+| Event | Status item (`lsp.status`) | Notification |
+|---|---|---|
+| Memory above the warning level | `<name> ⚠ 3.1 GB` (cleared when it drops below 90% of the warning level) | info, once per crossing: "`<name>` is using 3.1 GB (warning threshold 3.0 GB)." — with an explicit `memoryLimitMB`: "... (limit 4.0 GB). It will be restarted if it exceeds the limit." |
+| Memory above an explicit limit (3 consecutive samples spanning ≥ 10 s) | `<name>: restarting (memory)`, then `<name>` | warning: "`<name>` used 4.2 GB (limit 4.0 GB) and was restarted." (the warning toast is replaced) |
+| Too many memory kills | `<name>: stopped (memory)` | error, stays until dismissed: "`<name>` used 4.2 GB (limit 4.0 GB) and was stopped after exceeding the limit 4 times in 10 min." Buttons **Restart Server**, **Configure Limit** |
+| Sustained CPU, nothing pending | `<name> ⚠ CPU 95%` (until it ends) | none (status hint and a log line only) |
+| Idle shutdown | `<name>: not running` where the item shows at all (it follows the active file; none is open) | none; one line in the language-server log. Opening a file starts it again |
+
+One live toast per server and kind (`lsp.mem.warn`, `lsp.mem.restarted`, `lsp.mem.stopped`, keyed by language
+and root): a repeated warning updates the one on screen; a restart of the server dismisses the warning and
+the stopped error. The tooltip (refreshed on hover) and the click menu show: state, memory of the server group
+(the figure the limits compare, with its metric PSS / RSS) and of the build tools separately, CPU time, number of processes, the limits in effect, and the actions. Commands (palette
+category "Language Server"): **Language Server: Restart** (`ferrum.lsp.restartServer`; `{language, root}`
+arguments pick one; with one server it restarts at once, with several a quick pick asks which; it goes
+through `LspManager::restart`, so the memory-stopped state is cleared, and it re-checks the trust rules and the
+program-resolution check like the first start), **Language Server: Show Resource Usage**
+(`ferrum.lsp.showResourceUsage`: one quick-pick row per server, sampled once when it opens) and the hidden
+`ferrum.lsp.configureLimit` (Configure Limit: opens the user's settings.json at the limit key).
+
+Settings (user settings.json; all live: a change is applied to the running servers through
+`set_default_limits` / `set_limits`). Defaults are in `lsp::limits::default_settings()` (the shared
+`ferrum_workspace::settings::default_settings()` is not changed: it cannot tell "absent" from `null`, which these
+keys need).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ferrum.languageServer.memoryLimitMB` | absent = none (warn only: a server is never killed for memory) | memory of the server group (PSS where available, build tools such as cargo / rustc excluded) above which the server is stopped and restarted, after 3 consecutive samples spanning at least 10 s; `null`, `false` or `0` disables the limit |
+| `ferrum.languageServer.memoryWarningMB` | absent = `max(50% of RAM, 4 GiB)` capped at 75% of RAM, at least 512 MiB (with an explicit limit: 75% of it) | warning level (never above the limit); `null` / `0` disables the warning |
+| `ferrum.languageServer.maxMemoryRestarts` | 3 | memory restarts allowed within 10 minutes; the next kill leaves the server stopped until Restart |
+| `ferrum.languageServer.idleShutdownMinutes` | 5 | shut the server down after this long without an open document (fractions allowed); `0` / `null` disables |
+| `ferrum.languageServer.cpuRunawayWarning` | true | status hint when the tree uses 90% of a core for 2 minutes with no request pending (never kills) |
+| `ferrum.lsp.servers.<lang>.limits` | none | the same five keys without the prefix, for one language's server (`{ "memoryLimitMB": 6000, "idleShutdownMinutes": 0 }`); unset members inherit the global values |
+
+SECURITY: both `ferrum.languageServer.*` and `ferrum.lsp.*` are in `trust::is_restricted_key`, so while the open
+folder is untrusted only the user layer is read (flat, nested and mixed spellings alike): a workspace can
+neither lift or disable a limit and idle shutdown nor set one so low that every server dies on start. A trusted
+folder's values apply.
+
+At exit `Workbench::shutdown_services` calls `LspManager::shutdown_blocking` (concurrently with the shells,
+within `QUIT_BOUND`), which also waits for stops that were already running detached (a memory kill or
+idle shutdown in progress), so no server descendant outlives the editor (`tests/lsp_limits.rs`).
+
+Tests: `tests/lsp_limits.rs` (soft / hard / repeated kills, buttons, live settings, untrusted spellings, idle
+shutdown, hover / menus, exit), `lsp::limits` unit tests (every spelling of every key), the energy test in
+`tests/energy.rs` (a healthy idle server over a simulated day: zero wakes and redraws). `ferrum-fake-lsp` has
+resource actions in its `on` table: `alloc_mib`, `alloc_steps`, `free`, `spin_ms`, `spawn_child_mib` (+ `pid_file`),
+each optionally `"once": <marker file>`.
+
+## Known gaps
+Word wrap, minimap, folding, drag-and-drop in the explorer, encoding changes and multiple
+windows are not implemented. Horizontal layout of split groups only (max 3).

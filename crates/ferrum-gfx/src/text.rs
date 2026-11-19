@@ -1,0 +1,1196 @@
+//! Text system: font discovery, shaping (cosmic-text / harfrust), shaped-line cache,
+//! monospace metrics and glyph rasterization (swash) for the renderer's atlas.
+//!
+//! Memory notes: fontdb only parses face *metadata* at startup (files are mmapped and
+//! dropped); face data is mmapped lazily the first time a face is actually used.
+
+use crate::geometry::Color;
+use cosmic_text::{
+    Attrs, AttrsList, CacheKey, CacheKeyFlags, Family, FeatureTag, FontFeatures, FontSystem,
+    Hinting, ShapeLine, Shaping, Style, SwashCache, SwashImage, Weight, Wrap,
+};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Handle to a configured font (family + weight + style). Cheap to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontId(pub(crate) u16);
+
+impl FontId {
+    /// The editor monospace font.
+    pub const MONO: FontId = FontId(0);
+    /// The UI sans-serif font.
+    pub const UI: FontId = FontId(1);
+}
+
+/// Description of a font to register.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSpec {
+    /// Family name (e.g. `"Hack"`). Comma-separated fallbacks are allowed
+    /// (`"Cascadia Code, Hack, monospace"`); the first installed one wins.
+    pub family: String,
+    /// CSS weight, 400 = regular.
+    pub weight: u16,
+    pub italic: bool,
+    /// Enable OpenType ligatures/contextual alternates (`liga`, `calt`).
+    pub ligatures: bool,
+}
+
+impl FontSpec {
+    pub fn new(family: impl Into<String>) -> Self {
+        Self {
+            family: family.into(),
+            weight: 400,
+            italic: false,
+            ligatures: false,
+        }
+    }
+}
+
+/// Text system configuration.
+#[derive(Clone, Debug)]
+pub struct TextConfig {
+    /// Editor font family list (comma-separated, first installed wins).
+    pub mono_family: String,
+    /// UI font family list.
+    pub ui_family: String,
+    /// Ligatures for the monospace font (off by default, like VS Code).
+    pub mono_ligatures: bool,
+    /// Use font hinting when rasterizing (crisper at low DPI).
+    pub hinting: bool,
+    /// Max cached shaped lines before unused entries are evicted.
+    pub line_cache_capacity: usize,
+}
+
+impl Default for TextConfig {
+    fn default() -> Self {
+        Self {
+            mono_family: "Cascadia Code, Cascadia Mono, JetBrains Mono, Fira Code, Hack, DejaVu Sans Mono, Ubuntu Mono, Liberation Mono, Noto Sans Mono, monospace".into(),
+            ui_family: "Segoe UI, Ubuntu, Cantarell, Noto Sans, DejaVu Sans, Liberation Sans, sans-serif".into(),
+            mono_ligatures: false,
+            hinting: true,
+            line_cache_capacity: 4096,
+        }
+    }
+}
+
+/// Per-run style for [`TextSystem::shape_line`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    pub color: Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+        }
+    }
+}
+
+impl TextStyle {
+    pub fn color(color: Color) -> Self {
+        Self {
+            color,
+            ..Default::default()
+        }
+    }
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+    fn hash_into<H: Hasher>(&self, h: &mut H) {
+        for c in [self.color.r, self.color.g, self.color.b, self.color.a] {
+            c.to_bits().hash(h);
+        }
+        (self.bold, self.italic, self.underline, self.strikethrough).hash(h);
+    }
+    /// Bitwise equality, consistent with `hash_into` (unlike `==` on floats).
+    fn same_as(&self, o: &TextStyle) -> bool {
+        let bits = |c: Color| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+        bits(self.color) == bits(o.color)
+            && (self.bold, self.italic, self.underline, self.strikethrough)
+                == (o.bold, o.italic, o.underline, o.strikethrough)
+    }
+}
+
+/// Font metrics for fast column math. All values are logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonoMetrics {
+    /// Advance width of one cell (`'0'`).
+    pub advance: f32,
+    /// Natural line height (ascent + descent + line gap), rounded up.
+    pub line_height: f32,
+    /// Distance from the line top to the baseline is `ascent` (for a box of natural height).
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+impl MonoMetrics {
+    /// Baseline offset from the top of a line box of `line_height` (vertically centered).
+    pub fn baseline_in(&self, line_height: f32) -> f32 {
+        ((line_height - (self.ascent + self.descent)) * 0.5 + self.ascent).round()
+    }
+}
+
+/// One positioned glyph (logical px, relative to the line origin on the baseline).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapedGlyph {
+    pub font_id: fontdb::ID,
+    pub glyph_id: u16,
+    pub weight: Weight,
+    pub flags: CacheKeyFlags,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub start: u32,
+    pub end: u32,
+    pub style: u16,
+}
+
+/// Underline / strikethrough segment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decoration {
+    pub x: f32,
+    pub w: f32,
+    /// Offset from the baseline (positive = down).
+    pub y: f32,
+    pub thickness: f32,
+    pub color: Color,
+}
+
+/// An immutable shaped single line. Cheap to draw repeatedly; share via `Arc`.
+#[derive(Debug)]
+pub struct ShapedLine {
+    pub(crate) text: Box<str>,
+    pub(crate) glyphs: Vec<ShapedGlyph>,
+    pub(crate) styles: Vec<TextStyle>,
+    pub(crate) decorations: Vec<Decoration>,
+    pub(crate) font_size: f32,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+impl ShapedLine {
+    /// Advance width of the whole line.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+    pub fn ascent(&self) -> f32 {
+        self.ascent
+    }
+    pub fn descent(&self) -> f32 {
+        self.descent
+    }
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+    /// Natural height (ascent + descent).
+    pub fn height(&self) -> f32 {
+        self.ascent + self.descent
+    }
+    /// Baseline offset from the top of a box of `line_height`, vertically centered.
+    pub fn baseline_in(&self, line_height: f32) -> f32 {
+        ((line_height - (self.ascent + self.descent)) * 0.5 + self.ascent).round()
+    }
+
+    /// X position (logical px, from line start) of the caret before byte `idx`.
+    /// Indices past the end map to `width()`; indices inside a multi-char cluster
+    /// (ligature) are interpolated. An index that is not on a char boundary is moved back to
+    /// the previous boundary (never panics).
+    pub fn x_for_index(&self, idx: usize) -> f32 {
+        if idx >= self.text.len() {
+            return self.width;
+        }
+        let idx = self.floor_boundary(idx) as u32;
+        for g in &self.glyphs {
+            if idx >= g.start && idx < g.end {
+                if idx == g.start {
+                    return g.x;
+                }
+                // Interpolate by character count inside the cluster.
+                let Some(cluster) = self.text.get(g.start as usize..g.end as usize) else { return g.x };
+                let total = cluster.chars().count().max(1) as f32;
+                let before = self.text[g.start as usize..idx as usize].chars().count() as f32;
+                return g.x + g.w * (before / total);
+            }
+        }
+        // Not covered by a glyph (e.g. trailing zero-width chars): next glyph start or end.
+        self.glyphs
+            .iter()
+            .filter(|g| g.start > idx)
+            .map(|g| g.x)
+            .fold(self.width, f32::min)
+    }
+
+    /// Largest char boundary `<= idx`, with `idx` clamped to the text length.
+    fn floor_boundary(&self, idx: usize) -> usize {
+        let mut i = idx.min(self.text.len());
+        while !self.text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Byte index of the caret position closest to `x` (logical px from line start).
+    /// Always returns a char boundary in `0..=len()`.
+    pub fn index_for_x(&self, x: f32) -> usize {
+        if x <= 0.0 || self.glyphs.is_empty() {
+            return if x <= 0.0 { 0 } else { self.text.len() };
+        }
+        for g in &self.glyphs {
+            if x < g.x + g.w {
+                let Some(cluster) = self.text.get(g.start as usize..g.end as usize) else { return g.start as usize };
+                let n = cluster.chars().count().max(1);
+                let rel = ((x - g.x) / g.w.max(1e-3)).clamp(0.0, 1.0);
+                let slot = (rel * n as f32).round() as usize;
+                let off = cluster
+                    .char_indices()
+                    .nth(slot)
+                    .map(|(o, _)| o)
+                    .unwrap_or(cluster.len());
+                return g.start as usize + off;
+            }
+        }
+        self.text.len()
+    }
+
+    /// Style of the run covering byte `idx` (a non-boundary index is moved back to the
+    /// previous char boundary; past the end gives the default style).
+    pub fn style_at(&self, idx: usize) -> TextStyle {
+        let idx = self.floor_boundary(idx);
+        if idx >= self.text.len() {
+            return TextStyle::default();
+        }
+        self.glyphs
+            .iter()
+            .find(|g| (idx as u32) >= g.start && (idx as u32) < g.end)
+            .map(|g| self.styles[g.style as usize])
+            .unwrap_or_default()
+    }
+}
+
+/// Resolved face for the monospace fast path.
+#[derive(Clone, Debug)]
+struct FastFace {
+    id: fontdb::ID,
+    weight: Weight,
+    flags: CacheKeyFlags,
+    /// Glyph id for ASCII 0x20..0x7f (index = byte - 0x20). 0 = missing.
+    ascii: [u16; 96],
+}
+
+struct FontEntry {
+    spec: FontSpec,
+    /// Resolved installed family name, or None to use the generic family.
+    family: Option<String>,
+    generic: GenericFamily,
+    monospace: bool,
+    /// Lazily-resolved fast faces: [regular, bold, italic, bold-italic].
+    fast: [Option<Option<FastFace>>; 4],
+    /// Metrics in units-per-em fractions: (ascent, descent, leading, underline_offset, stroke, advance_em).
+    em_metrics: Option<EmMetrics>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EmMetrics {
+    ascent: f32,
+    descent: f32,
+    leading: f32,
+    underline_offset: f32,
+    stroke: f32,
+    strikeout_offset: f32,
+    advance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenericFamily {
+    Monospace,
+    SansSerif,
+    Serif,
+}
+
+struct CacheEntry {
+    line: Arc<ShapedLine>,
+    frame: u64,
+    /// Full key, compared on every hit so a 64-bit hash collision can never return the
+    /// wrong line (text is compared via `line.text`).
+    font: FontId,
+    size_bits: u32,
+    runs: Box<[(Range<usize>, TextStyle)]>,
+}
+
+impl CacheEntry {
+    fn matches(
+        &self,
+        text: &str,
+        font: FontId,
+        size: f32,
+        runs: &[(Range<usize>, TextStyle)],
+    ) -> bool {
+        self.font == font
+            && self.size_bits == size.to_bits()
+            && *self.line.text == *text
+            && self.runs.len() == runs.len()
+            && self
+                .runs
+                .iter()
+                .zip(runs)
+                .all(|((ra, sa), (rb, sb))| ra == rb && sa.same_as(sb))
+    }
+}
+
+/// Shaping + font state. Get it from [`crate::Cx::text`].
+pub struct TextSystem {
+    fs: FontSystem,
+    swash: SwashCache,
+    config: TextConfig,
+    fonts: Vec<FontEntry>,
+    cache: HashMap<u64, CacheEntry>,
+    frame: u64,
+    stats: TextStats,
+}
+
+/// Counters for diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub fast_path: u64,
+    pub cached_lines: usize,
+}
+
+impl TextSystem {
+    /// Create with system fonts (metadata scan only; face data is loaded on demand).
+    pub fn new(config: TextConfig) -> Self {
+        Self::with_font_system(load_font_system(), config)
+    }
+
+    pub(crate) fn with_font_system(mut fs: FontSystem, config: TextConfig) -> Self {
+        let mut ts_fonts = Vec::new();
+        let mono = resolve_family(&fs, &config.mono_family, true);
+        let ui = resolve_family(&fs, &config.ui_family, false);
+        {
+            let db = fs.db_mut();
+            if let Some(m) = &mono {
+                db.set_monospace_family(m.clone());
+            }
+            if let Some(u) = &ui {
+                db.set_sans_serif_family(u.clone());
+            }
+        }
+        log::info!(
+            "fonts: mono={:?} ui={:?} ({} faces known)",
+            mono,
+            ui,
+            fs.db().len()
+        );
+        let mut mono_spec = FontSpec::new(config.mono_family.clone());
+        mono_spec.ligatures = config.mono_ligatures;
+        ts_fonts.push(FontEntry::new(
+            mono_spec,
+            mono,
+            GenericFamily::Monospace,
+            true,
+        ));
+        ts_fonts.push(FontEntry::new(
+            FontSpec::new(config.ui_family.clone()),
+            ui,
+            GenericFamily::SansSerif,
+            false,
+        ));
+        let mut ts = Self {
+            fs,
+            swash: SwashCache::new(),
+            config,
+            fonts: ts_fonts,
+            cache: HashMap::new(),
+            frame: 0,
+            stats: TextStats::default(),
+        };
+        for i in 0..ts.fonts.len() {
+            ts.fonts[i].monospace = ts.detect_monospace(FontId(i as u16));
+        }
+        ts
+    }
+
+    pub fn config(&self) -> &TextConfig {
+        &self.config
+    }
+
+    /// The editor monospace font.
+    pub fn mono(&self) -> FontId {
+        FontId::MONO
+    }
+    /// The UI font.
+    pub fn ui(&self) -> FontId {
+        FontId::UI
+    }
+
+    /// Register a font; returns an id usable with `shape_line`. Registering the same
+    /// spec twice returns the same id.
+    pub fn font(&mut self, spec: &FontSpec) -> FontId {
+        if let Some(i) = self.fonts.iter().position(|f| &f.spec == spec) {
+            return FontId(i as u16);
+        }
+        let is_mono_guess = spec.family.to_ascii_lowercase().contains("mono");
+        let family = resolve_family(&self.fs, &spec.family, is_mono_guess);
+        let generic = generic_from_list(&spec.family).unwrap_or(GenericFamily::SansSerif);
+        self.fonts
+            .push(FontEntry::new(spec.clone(), family, generic, false));
+        let id = FontId((self.fonts.len() - 1) as u16);
+        let m = self.detect_monospace(id);
+        self.fonts[id.0 as usize].monospace = m;
+        id
+    }
+
+    /// Replace the font behind an id (e.g. the user changed `editor.fontFamily`).
+    /// Clears the shaped-line cache.
+    pub fn set_font(&mut self, id: FontId, spec: FontSpec) {
+        let Some(entry) = self.fonts.get_mut(id.0 as usize) else {
+            return;
+        };
+        let family = resolve_family(
+            &self.fs,
+            &spec.family,
+            entry.generic == GenericFamily::Monospace,
+        );
+        let generic = generic_from_list(&spec.family).unwrap_or(entry.generic);
+        *entry = FontEntry::new(spec, family, generic, false);
+        let m = self.detect_monospace(id);
+        self.fonts[id.0 as usize].monospace = m;
+        self.cache.clear();
+    }
+
+    /// Name of the installed family actually used for `id` (None = generic fallback).
+    pub fn resolved_family(&self, id: FontId) -> Option<&str> {
+        self.fonts
+            .get(id.0 as usize)
+            .and_then(|f| f.family.as_deref())
+    }
+
+    /// Whether `family` is installed.
+    pub fn has_family(&self, family: &str) -> bool {
+        family_installed(&self.fs, family).is_some()
+    }
+
+    pub fn stats(&self) -> TextStats {
+        TextStats {
+            cached_lines: self.cache.len(),
+            ..self.stats
+        }
+    }
+
+    /// Metrics for column math.
+    pub fn monospace_metrics(&mut self, font: FontId, size: f32) -> MonoMetrics {
+        let m = self.em_metrics(font);
+        let ascent = m.ascent * size;
+        let descent = m.descent * size;
+        MonoMetrics {
+            advance: m.advance * size,
+            line_height: (ascent + descent + m.leading * size).ceil(),
+            ascent,
+            descent,
+        }
+    }
+
+    /// Shape `text` with a single style.
+    pub fn shape(&mut self, text: &str, font: FontId, size: f32, color: Color) -> Arc<ShapedLine> {
+        let len = text.len();
+        self.shape_line(text, font, size, &[(0..len, TextStyle::color(color))])
+    }
+
+    /// Shape a single line (newlines are not interpreted; expand tabs before calling).
+    /// Bytes not covered by `runs` get `TextStyle::default()`. Ranges must lie on char
+    /// boundaries; invalid ranges are clamped/ignored. Results are cached by content.
+    pub fn shape_line(
+        &mut self,
+        text: &str,
+        font: FontId,
+        size: f32,
+        runs: &[(Range<usize>, TextStyle)],
+    ) -> Arc<ShapedLine> {
+        let font = if (font.0 as usize) < self.fonts.len() {
+            font
+        } else {
+            FontId::MONO
+        };
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            font.0.hash(&mut h);
+            size.to_bits().hash(&mut h);
+            for (r, s) in runs {
+                r.start.hash(&mut h);
+                r.end.hash(&mut h);
+                s.hash_into(&mut h);
+            }
+            h.finish()
+        };
+        if let Some(e) = self.cache.get_mut(&key)
+            && e.matches(text, font, size, runs)
+        {
+            e.frame = self.frame;
+            self.stats.cache_hits += 1;
+            return e.line.clone();
+        }
+        self.stats.cache_misses += 1;
+        let line = Arc::new(self.shape_uncached(text, font, size, runs));
+        self.cache.insert(
+            key,
+            CacheEntry {
+                line: line.clone(),
+                frame: self.frame,
+                font,
+                size_bits: size.to_bits(),
+                runs: runs.into(),
+            },
+        );
+        line
+    }
+
+    /// Called by the runner after each frame; evicts lines unused for a while.
+    pub fn end_frame(&mut self) {
+        self.frame += 1;
+        let cap = self.config.line_cache_capacity;
+        if self.cache.len() > cap {
+            // Keep lines used in the last 2 frames; drop the rest oldest-first until under cap/2.
+            let frame = self.frame;
+            let mut ages: Vec<u64> = self.cache.values().map(|e| e.frame).collect();
+            ages.sort_unstable();
+            let cutoff_idx = self.cache.len().saturating_sub(cap / 2);
+            let cutoff = ages
+                .get(cutoff_idx)
+                .copied()
+                .unwrap_or(0)
+                .min(frame.saturating_sub(2));
+            self.cache.retain(|_, e| e.frame >= cutoff);
+        }
+    }
+
+    /// Drop all cached shaped lines.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    pub(crate) fn rasterize(&mut self, key: CacheKey) -> Option<SwashImage> {
+        self.swash.get_image_uncached(&mut self.fs, key)
+    }
+
+    pub(crate) fn hinting_flags(&self) -> CacheKeyFlags {
+        if self.config.hinting {
+            CacheKeyFlags::empty()
+        } else {
+            CacheKeyFlags::DISABLE_HINTING
+        }
+    }
+
+    // ----- internals -----
+
+    fn family_for(&self, font: FontId) -> Family<'_> {
+        let e = &self.fonts[font.0 as usize];
+        match (&e.family, e.generic) {
+            (Some(name), _) => Family::Name(name.as_str()),
+            (None, GenericFamily::Monospace) => Family::Monospace,
+            (None, GenericFamily::SansSerif) => Family::SansSerif,
+            (None, GenericFamily::Serif) => Family::Serif,
+        }
+    }
+
+    fn query_face(
+        &self,
+        font: FontId,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(fontdb::ID, Weight, CacheKeyFlags)> {
+        let e = &self.fonts[font.0 as usize];
+        let weight = if bold {
+            Weight(e.spec.weight.max(700))
+        } else {
+            Weight(e.spec.weight)
+        };
+        let italic = italic || e.spec.italic;
+        let fam = self.family_for(font);
+        let q = fontdb::Query {
+            families: &[fam],
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            style: if italic { Style::Italic } else { Style::Normal },
+        };
+        let id = self.fs.db().query(&q)?;
+        let face = self.fs.db().face(id)?;
+        let mut flags = self.hinting_flags();
+        if italic && face.style == Style::Normal {
+            flags |= CacheKeyFlags::FAKE_ITALIC;
+        }
+        Some((id, weight, flags))
+    }
+
+    fn em_metrics(&mut self, font: FontId) -> EmMetrics {
+        let font = if (font.0 as usize) < self.fonts.len() {
+            font
+        } else {
+            FontId::MONO
+        };
+        if let Some(m) = self.fonts[font.0 as usize].em_metrics {
+            return m;
+        }
+        let fallback = EmMetrics {
+            ascent: 0.93,
+            descent: 0.24,
+            leading: 0.0,
+            underline_offset: -0.1,
+            stroke: 0.06,
+            strikeout_offset: 0.3,
+            advance: 0.6,
+        };
+        let m = (|| {
+            let (id, weight, _) = self.query_face(font, false, false)?;
+            let f = self.fs.get_font(id, weight)?;
+            let sw = f.as_swash();
+            let m = sw.metrics(&[]);
+            let upm = m.units_per_em.max(1) as f32;
+            let gid = sw.charmap().map('0');
+            let adv = sw.glyph_metrics(&[]).advance_width(gid);
+            Some(EmMetrics {
+                ascent: m.ascent / upm,
+                descent: m.descent.abs() / upm,
+                leading: m.leading / upm,
+                underline_offset: m.underline_offset / upm,
+                stroke: (m.stroke_size / upm).max(0.04),
+                strikeout_offset: if m.strikeout_offset != 0.0 {
+                    m.strikeout_offset / upm
+                } else {
+                    m.x_height / upm * 0.5
+                },
+                advance: if adv > 0.0 { adv / upm } else { 0.6 },
+            })
+        })()
+        .unwrap_or(fallback);
+        self.fonts[font.0 as usize].em_metrics = Some(m);
+        m
+    }
+
+    fn detect_monospace(&mut self, font: FontId) -> bool {
+        let Some((id, weight, _)) = self.query_face(font, false, false) else {
+            return false;
+        };
+        let Some(f) = self.fs.get_font(id, weight) else {
+            return false;
+        };
+        let sw = f.as_swash();
+        let gm = sw.glyph_metrics(&[]);
+        let cm = sw.charmap();
+        let a = gm.advance_width(cm.map('i'));
+        let b = gm.advance_width(cm.map('W'));
+        let c = gm.advance_width(cm.map('0'));
+        a > 0.0 && (a - b).abs() < 0.01 && (a - c).abs() < 0.01
+    }
+
+    fn fast_face(&mut self, font: FontId, bold: bool, italic: bool) -> Option<FastFace> {
+        let slot = (bold as usize) | ((italic as usize) << 1);
+        if let Some(f) = &self.fonts[font.0 as usize].fast[slot] {
+            return f.clone();
+        }
+        let resolved = (|| {
+            let (id, weight, flags) = self.query_face(font, bold, italic)?;
+            let f = self.fs.get_font(id, weight)?;
+            let sw = f.as_swash();
+            let cm = sw.charmap();
+            let mut ascii = [0u16; 96];
+            for (i, g) in ascii.iter_mut().enumerate() {
+                *g = cm.map((0x20 + i) as u32);
+            }
+            // Space may legitimately be glyph 0 in odd fonts; require printable glyphs.
+            if ascii[1..95].contains(&0) {
+                return None;
+            }
+            Some(FastFace {
+                id,
+                weight,
+                flags,
+                ascii,
+            })
+        })();
+        self.fonts[font.0 as usize].fast[slot] = Some(resolved.clone());
+        resolved
+    }
+
+    fn shape_uncached(
+        &mut self,
+        text: &str,
+        font: FontId,
+        size: f32,
+        runs: &[(Range<usize>, TextStyle)],
+    ) -> ShapedLine {
+        let em = self.em_metrics(font);
+        // Styles table: index 0 = default.
+        let mut styles = vec![TextStyle::default()];
+        let mut valid_runs: Vec<(Range<usize>, u16)> = Vec::with_capacity(runs.len());
+        for (r, s) in runs {
+            let start = r.start.min(text.len());
+            let end = r.end.min(text.len());
+            if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                continue;
+            }
+            let idx = match styles.iter().position(|x| x == s) {
+                Some(i) => i,
+                None => {
+                    styles.push(*s);
+                    styles.len() - 1
+                }
+            };
+            valid_runs.push((start..end, idx as u16));
+        }
+        let entry_mono = self.fonts[font.0 as usize].monospace;
+        let ligatures = self.fonts[font.0 as usize].spec.ligatures;
+
+        let mut glyphs = Vec::new();
+        let mut width = 0.0;
+        let mut fast_ok = false;
+        if entry_mono && !ligatures && text.is_ascii() {
+            fast_ok = self.shape_fast(
+                text,
+                font,
+                size,
+                em,
+                &styles,
+                &valid_runs,
+                &mut glyphs,
+                &mut width,
+            );
+            if fast_ok {
+                self.stats.fast_path += 1;
+            }
+        }
+        if !fast_ok {
+            glyphs.clear();
+            width = self.shape_full(text, font, size, &styles, &valid_runs, &mut glyphs);
+        }
+
+        // Decorations (merge contiguous glyphs with the same decorated style).
+        let mut decorations = Vec::new();
+        let ul_y = (-em.underline_offset * size).max(1.0);
+        let st_y = -em.strikeout_offset * size;
+        let thick = (em.stroke * size).max(1.0);
+        for (deco_kind, y) in [(0u8, ul_y), (1u8, st_y)] {
+            let mut cur: Option<(f32, f32, u16)> = None;
+            for g in &glyphs {
+                let s = &styles[g.style as usize];
+                let on = if deco_kind == 0 {
+                    s.underline
+                } else {
+                    s.strikethrough
+                };
+                match (&mut cur, on) {
+                    (Some((_, x1, st)), true) if *st == g.style && (g.x - *x1).abs() < 0.5 => {
+                        *x1 = g.x + g.w
+                    }
+                    (_, true) => {
+                        if let Some((x0, x1, st)) = cur.take() {
+                            decorations.push(Decoration {
+                                x: x0,
+                                w: x1 - x0,
+                                y,
+                                thickness: thick,
+                                color: styles[st as usize].color,
+                            });
+                        }
+                        cur = Some((g.x, g.x + g.w, g.style));
+                    }
+                    (_, false) => {
+                        if let Some((x0, x1, st)) = cur.take() {
+                            decorations.push(Decoration {
+                                x: x0,
+                                w: x1 - x0,
+                                y,
+                                thickness: thick,
+                                color: styles[st as usize].color,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some((x0, x1, st)) = cur.take() {
+                decorations.push(Decoration {
+                    x: x0,
+                    w: x1 - x0,
+                    y,
+                    thickness: thick,
+                    color: styles[st as usize].color,
+                });
+            }
+        }
+
+        ShapedLine {
+            text: text.into(),
+            glyphs,
+            styles,
+            decorations,
+            font_size: size,
+            width,
+            ascent: em.ascent * size,
+            descent: em.descent * size,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_fast(
+        &mut self,
+        text: &str,
+        font: FontId,
+        size: f32,
+        em: EmMetrics,
+        styles: &[TextStyle],
+        runs: &[(Range<usize>, u16)],
+        out: &mut Vec<ShapedGlyph>,
+        width: &mut f32,
+    ) -> bool {
+        let adv = em.advance * size;
+        let mut faces: [Option<FastFace>; 4] = [None, None, None, None];
+        let mut run_i = 0;
+        out.reserve(text.len());
+        for (i, b) in text.bytes().enumerate() {
+            while run_i < runs.len() && runs[run_i].0.end <= i {
+                run_i += 1;
+            }
+            let style = if run_i < runs.len() && runs[run_i].0.start <= i {
+                runs[run_i].1
+            } else {
+                0
+            };
+            let s = &styles[style as usize];
+            let slot = (s.bold as usize) | ((s.italic as usize) << 1);
+            if faces[slot].is_none() {
+                match self.fast_face(font, s.bold, s.italic) {
+                    Some(f) => faces[slot] = Some(f),
+                    None => return false,
+                }
+            }
+            let Some(face) = faces[slot].as_ref() else {
+                return false;
+            };
+            let gid = if (0x20..0x7f).contains(&b) {
+                face.ascii[(b - 0x20) as usize]
+            } else {
+                face.ascii[0]
+            };
+            out.push(ShapedGlyph {
+                font_id: face.id,
+                glyph_id: gid,
+                weight: face.weight,
+                flags: face.flags,
+                x: i as f32 * adv,
+                y: 0.0,
+                w: adv,
+                start: i as u32,
+                end: i as u32 + 1,
+                style,
+            });
+        }
+        *width = text.len() as f32 * adv;
+        true
+    }
+
+    fn shape_full(
+        &mut self,
+        text: &str,
+        font: FontId,
+        size: f32,
+        styles: &[TextStyle],
+        runs: &[(Range<usize>, u16)],
+        out: &mut Vec<ShapedGlyph>,
+    ) -> f32 {
+        let e = &self.fonts[font.0 as usize];
+        let base_weight = Weight(e.spec.weight);
+        let base_italic = e.spec.italic;
+        let ligatures = e.spec.ligatures;
+        let flags = self.hinting_flags();
+        let mut features = FontFeatures::new();
+        if !ligatures {
+            features
+                .disable(FeatureTag::STANDARD_LIGATURES)
+                .disable(FeatureTag::CONTEXTUAL_ALTERNATES)
+                .disable(FeatureTag::DISCRETIONARY_LIGATURES);
+        }
+        let family = self.family_for(font);
+        let base = Attrs::new()
+            .family(family)
+            .weight(base_weight)
+            .style(if base_italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            })
+            .cache_key_flags(flags)
+            .font_features(features.clone())
+            .metadata(0);
+        let mut attrs = AttrsList::new(&base);
+        for (r, si) in runs {
+            let s = &styles[*si as usize];
+            let a = base
+                .clone()
+                .weight(if s.bold {
+                    Weight(base_weight.0.max(700))
+                } else {
+                    base_weight
+                })
+                .style(if s.italic || base_italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                })
+                .metadata(*si as usize);
+            attrs.add_span(r.clone(), &a);
+        }
+        let shape = ShapeLine::new(&mut self.fs, text, &attrs, Shaping::Advanced, 4);
+        let lines = shape.layout(size, None, Wrap::None, None, None, Hinting::Disabled);
+        let mut width = 0.0;
+        if let Some(line) = lines.first() {
+            width = line.w;
+            out.reserve(line.glyphs.len());
+            for g in &line.glyphs {
+                out.push(ShapedGlyph {
+                    font_id: g.font_id,
+                    glyph_id: g.glyph_id,
+                    weight: g.font_weight,
+                    flags: g.cache_key_flags,
+                    x: g.x + g.font_size * g.x_offset,
+                    y: g.y - g.font_size * g.y_offset,
+                    w: g.w,
+                    start: g.start as u32,
+                    end: g.end as u32,
+                    style: (g.metadata as u16).min(styles.len() as u16 - 1),
+                });
+            }
+        }
+        width
+    }
+}
+
+impl FontEntry {
+    fn new(
+        spec: FontSpec,
+        family: Option<String>,
+        generic: GenericFamily,
+        monospace: bool,
+    ) -> Self {
+        Self {
+            spec,
+            family,
+            generic,
+            monospace,
+            fast: [None, None, None, None],
+            em_metrics: None,
+        }
+    }
+}
+
+fn generic_from_list(list: &str) -> Option<GenericFamily> {
+    list.split(',')
+        .map(|s| s.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+        .find_map(|s| match s.as_str() {
+            "monospace" => Some(GenericFamily::Monospace),
+            "sans-serif" | "sans" => Some(GenericFamily::SansSerif),
+            "serif" => Some(GenericFamily::Serif),
+            _ => None,
+        })
+}
+
+fn family_installed(fs: &FontSystem, name: &str) -> Option<String> {
+    fs.db()
+        .faces()
+        .flat_map(|f| f.families.iter())
+        .find(|(fam, _)| fam.eq_ignore_ascii_case(name))
+        .map(|(fam, _)| fam.clone())
+}
+
+/// First installed family from a comma-separated list; else any monospaced face (for mono).
+fn resolve_family(fs: &FontSystem, list: &str, want_mono: bool) -> Option<String> {
+    for name in list.split(',').map(|s| s.trim().trim_matches(['"', '\''])) {
+        if name.is_empty()
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "monospace" | "sans-serif" | "serif" | "sans"
+            )
+        {
+            continue;
+        }
+        if let Some(f) = family_installed(fs, name) {
+            return Some(f);
+        }
+    }
+    if want_mono {
+        let mut faces: Vec<_> = fs
+            .db()
+            .faces()
+            .filter(|f| f.monospaced && !f.post_script_name.contains("Emoji"))
+            .collect();
+        faces.sort_by_key(|f| f.id);
+        return faces
+            .first()
+            .and_then(|f| f.families.first())
+            .map(|(n, _)| n.clone());
+    }
+    None
+}
+
+/// Build the font database. Only metadata is parsed; data is mmapped on first use.
+pub(crate) fn load_font_system() -> FontSystem {
+    let t = std::time::Instant::now();
+    let fs = FontSystem::new();
+    log::debug!("font db: {} faces in {:?}", fs.db().len(), t.elapsed());
+    fs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+
+    fn ts() -> std::sync::MutexGuard<'static, TextSystem> {
+        static TS: OnceLock<Mutex<TextSystem>> = OnceLock::new();
+        TS.get_or_init(|| Mutex::new(TextSystem::new(TextConfig::default())))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn non_boundary_indices_clamp_instead_of_panicking() {
+        let mut t = ts();
+        for text in ["h\u{e9}llo", "a\u{4e16}\u{754c}b", "x\u{1F600}y", "e\u{301}x"] {
+            let line = t.shape_line(text, FontId::MONO, 14.0, &[]);
+            for i in 0..text.len() + 4 {
+                let x = line.x_for_index(i);
+                assert!(x >= 0.0 && x <= line.width() + 0.01, "{text:?} {i}: {x}");
+                let floor = (0..=i.min(text.len())).rev().find(|&j| text.is_char_boundary(j)).unwrap();
+                if i < text.len() && !text.is_char_boundary(i) {
+                    assert_eq!(x, line.x_for_index(floor), "{text:?} {i} maps to the previous boundary");
+                }
+                let _ = line.style_at(i);
+            }
+            for k in 0..40 {
+                let idx = line.index_for_x(k as f32 * 3.0 - 5.0);
+                assert!(idx <= text.len() && text.is_char_boundary(idx));
+            }
+            assert_eq!(line.x_for_index(usize::MAX), line.width());
+        }
+    }
+
+    #[test]
+    fn mono_metrics_and_fast_path() {
+        let mut t = ts();
+        let m = t.monospace_metrics(FontId::MONO, 14.0);
+        assert!(m.advance > 5.0 && m.advance < 12.0, "advance {}", m.advance);
+        assert!(m.line_height >= 14.0);
+        let line = t.shape_line("fn main() {}", FontId::MONO, 14.0, &[]);
+        assert_eq!(line.len(), 12);
+        assert!((line.width() - 12.0 * m.advance).abs() < 0.01);
+        assert!((line.x_for_index(3) - 3.0 * m.advance).abs() < 0.01);
+        assert_eq!(line.x_for_index(100), line.width());
+        assert_eq!(line.index_for_x(-5.0), 0);
+        assert_eq!(line.index_for_x(3.4 * m.advance), 3);
+        assert_eq!(line.index_for_x(3.6 * m.advance), 4);
+        assert_eq!(line.index_for_x(1000.0), 12);
+    }
+
+    #[test]
+    fn cache_hits() {
+        let mut t = ts();
+        let a = t.shape_line("cached line", FontId::MONO, 13.0, &[]);
+        let b = t.shape_line("cached line", FontId::MONO, 13.0, &[]);
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = t.shape_line("cached line", FontId::MONO, 14.0, &[]);
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn cache_distinguishes_runs() {
+        let mut t = ts();
+        let red = [(0..4, TextStyle::color(Color::rgb(0xff0000)))];
+        let blue = [(0..4, TextStyle::color(Color::rgb(0x0000ff)))];
+        let a = t.shape_line("runs", FontId::MONO, 13.0, &red);
+        let b = t.shape_line("runs", FontId::MONO, 13.0, &blue);
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(b.style_at(0).color, Color::rgb(0x0000ff));
+        // Same key again: a hit.
+        let c = t.shape_line("runs", FontId::MONO, 13.0, &blue);
+        assert!(Arc::ptr_eq(&b, &c));
+        // Simulated hash collision: an entry whose runs differ must not be returned.
+        let key = t.cache.keys().next().copied().expect("cached");
+        let e = t.cache.get(&key).expect("entry");
+        let other = [(0..1, TextStyle::default())];
+        assert!(!e.matches(e.line.text(), e.font, f32::from_bits(e.size_bits), &other));
+    }
+
+    #[test]
+    fn unicode_and_runs() {
+        let mut t = ts();
+        let text = "héllo 世界 🙂 x";
+        let runs = [
+            (0..6, TextStyle::color(Color::rgb(0xff0000)).bold()),
+            (6..text.len(), TextStyle::default().underline()),
+        ];
+        let line = t.shape_line(text, FontId::MONO, 14.0, &runs);
+        assert!(line.width() > 0.0);
+        // Monotonic caret positions on char boundaries.
+        let mut last = -1.0;
+        for (i, _) in text.char_indices() {
+            let x = line.x_for_index(i);
+            assert!(x >= last, "x not monotonic at {i}: {x} < {last}");
+            last = x;
+            let back = line.index_for_x(x + 0.01);
+            assert!(text.is_char_boundary(back));
+        }
+        assert_eq!(line.style_at(0).color, Color::rgb(0xff0000));
+        assert!(line.style_at(7).underline);
+        assert!(!line.decorations.is_empty());
+        // Invalid ranges must not panic.
+        let _ = t.shape_line(
+            text,
+            FontId::MONO,
+            14.0,
+            &[(2..3, TextStyle::default()), (50..60, TextStyle::default())],
+        );
+        let _ = t.shape_line("", FontId::UI, 14.0, &[]);
+    }
+
+    #[test]
+    fn ui_font_proportional() {
+        let mut t = ts();
+        let a = t.shape_line("iiii", FontId::UI, 14.0, &[]);
+        let b = t.shape_line("WWWW", FontId::UI, 14.0, &[]);
+        assert!(b.width() > a.width());
+        let mid = b.x_for_index(2);
+        assert_eq!(b.index_for_x(mid), 2);
+    }
+}

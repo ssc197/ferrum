@@ -1,0 +1,376 @@
+//! Writing a [`SaveSnapshot`](crate::SaveSnapshot) to disk without losing the
+//! file's identity.
+//!
+//! Strategy:
+//! 1. Resolve symlinks of the final path component (the link is kept, its target
+//!    is written).
+//! 2. Refuse read-only targets with [`SaveError::ReadOnly`] unless
+//!    [`SaveOptions::with_overwrite_readonly`] is set.
+//! 3. Normally write a uniquely named temp file next to the target (created with
+//!    `O_EXCL` and the original mode, chowned to the original owner), fsync it and
+//!    rename it over the target.
+//! 4. Write in place (truncate + write + fsync) when the rename would change the
+//!    file's identity: hard links (nlink > 1), non-regular files, a directory we
+//!    cannot create files in, or an owner we cannot restore.
+//!
+//! Windows: the rename is `ReplaceFileW` (the target keeps its ACL, attributes,
+//! alternate data streams, creation time and short name; an ACL it cannot carry
+//! over makes it fail, and we then write in place), the hard-link count comes from
+//! `nNumberOfLinks`, and a target held open by another program without delete
+//! sharing (a sharing violation, retried for ~300 ms) is written in place instead,
+//! which only fails if that program also denies writing.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Typed save failure. Save functions return `anyhow::Error`; recover this with
+/// `err.downcast_ref::<SaveError>()`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SaveError {
+    /// The target file is read-only. Retry with
+    /// [`SaveOptions::with_overwrite_readonly`] to overwrite it anyway.
+    ReadOnly { path: PathBuf },
+    /// The buffer was decoded lossily (invalid bytes became U+FFFD); saving would
+    /// destroy the original bytes. Retry with [`SaveOptions::with_allow_lossy`], or
+    /// pick an encoding with [`Buffer::set_encoding`](crate::Buffer::set_encoding).
+    LossyEncoding { path: PathBuf },
+    /// Any other IO failure. `op` names the failing step.
+    Io { path: PathBuf, op: &'static str, source: io::Error },
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::ReadOnly { path } => write!(f, "{} is read-only", path.display()),
+            SaveError::LossyEncoding { path } => write!(
+                f,
+                "{} contained bytes invalid in its encoding; saving would replace them with U+FFFD",
+                path.display()
+            ),
+            SaveError::Io { path, op, source } => write!(f, "{op} {}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SaveError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Overrides for saving. `SaveOptions::default()` is the safe behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SaveOptions {
+    /// Overwrite a read-only file (the "Overwrite" answer to [`SaveError::ReadOnly`]).
+    pub overwrite_readonly: bool,
+    /// Save a lossily decoded buffer anyway (the answer to [`SaveError::LossyEncoding`]).
+    pub allow_lossy: bool,
+}
+
+impl SaveOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_overwrite_readonly(mut self, yes: bool) -> Self {
+        self.overwrite_readonly = yes;
+        self
+    }
+
+    pub fn with_allow_lossy(mut self, yes: bool) -> Self {
+        self.allow_lossy = yes;
+        self
+    }
+}
+
+fn io_err(path: &Path, op: &'static str, source: io::Error) -> anyhow::Error {
+    SaveError::Io { path: path.to_path_buf(), op, source }.into()
+}
+
+/// Follow symlinks of the last path component (also dangling ones, so saving
+/// through a dangling link creates its target instead of replacing the link).
+pub(crate) fn resolve_target(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = fs::read_link(&p).map_err(|e| io_err(&p, "reading link", e))?;
+                p = if link.is_absolute() {
+                    link
+                } else {
+                    p.parent().unwrap_or(Path::new("")).join(link)
+                };
+            }
+            _ => return Ok(p),
+        }
+    }
+    Err(io_err(path, "resolving", io::Error::other("too many levels of symbolic links")))
+}
+
+fn is_readonly(target: &Path, meta: &fs::Metadata) -> bool {
+    if meta.permissions().readonly() {
+        return true;
+    }
+    // Write bits may be set for someone else only (e.g. 0644 owned by another user).
+    meta.is_file()
+        && matches!(
+            OpenOptions::new().write(true).open(target),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+        )
+}
+
+/// Write `body` to `path` (see the module docs).
+pub(crate) fn write_file(
+    path: &Path,
+    opts: &SaveOptions,
+    body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+) -> anyhow::Result<()> {
+    let target = resolve_target(path)?;
+    let meta = match fs::metadata(&target) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(&target, "reading metadata of", e)),
+    };
+    if let Some(m) = &meta {
+        if m.is_dir() {
+            return Err(io_err(&target, "writing", io::Error::other("is a directory")));
+        }
+        if !opts.overwrite_readonly && is_readonly(&target, m) {
+            return Err(SaveError::ReadOnly { path: target }.into());
+        }
+        if must_write_in_place(&target, m) {
+            return write_in_place(&target, m, body);
+        }
+    }
+    match write_atomic(&target, meta.as_ref(), body) {
+        Ok(()) => Ok(()),
+        Err(Atomic::Fallback(e)) => match &meta {
+            Some(m) => {
+                log::info!("{}: atomic save not possible ({e:#}), writing in place", target.display());
+                write_in_place(&target, m, body)
+            }
+            None => Err(e),
+        },
+        Err(Atomic::Fatal(e)) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn must_write_in_place(_target: &Path, m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !m.is_file() || m.nlink() > 1
+}
+
+#[cfg(windows)]
+fn must_write_in_place(target: &Path, m: &fs::Metadata) -> bool {
+    // An unreadable link count counts as "linked": in place is the safe choice.
+    !m.is_file() || ferrum_platform::fsid::link_count(target).map_or(true, |n| n > 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn must_write_in_place(_target: &Path, m: &fs::Metadata) -> bool {
+    !m.is_file()
+}
+
+enum Atomic {
+    /// The atomic path cannot preserve the file: write in place instead.
+    Fallback(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+/// Removes the temp file on drop unless disarmed.
+struct TempGuard(Option<PathBuf>);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            fs::remove_file(&p).ok();
+        }
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_name(base: &str) -> String {
+    // Keep the name well under NAME_MAX (255) whatever the original length.
+    let mut short: String = base.chars().take(64).collect();
+    while short.len() > 128 {
+        short.pop();
+    }
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64 ^ d.as_secs().rotate_left(32));
+    format!(".{short}.ferrum-save-{}-{n}-{nanos:x}", std::process::id())
+}
+
+fn create_temp(dir: &Path, base: &str, mode: Option<u32>) -> Result<(File, PathBuf), Atomic> {
+    let mut last = None;
+    for _ in 0..64 {
+        let tmp = dir.join(temp_name(base));
+        let mut oo = OpenOptions::new();
+        oo.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Never more permissive than the original (umask can only remove bits).
+            oo.mode(mode.unwrap_or(0o666) & 0o777);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match oo.open(&tmp) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => {
+                let fallback = matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem);
+                let err = io_err(&tmp, "creating", e);
+                return Err(if fallback { Atomic::Fallback(err) } else { Atomic::Fatal(err) });
+            }
+        }
+    }
+    let e = last.unwrap_or_else(|| io::Error::other("temp name collision"));
+    Err(Atomic::Fatal(io_err(dir, "creating temp file in", e)))
+}
+
+fn write_atomic(
+    target: &Path,
+    meta: Option<&fs::Metadata>,
+    body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+) -> Result<(), Atomic> {
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    #[cfg(unix)]
+    let mode = meta.map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
+    #[cfg(not(unix))]
+    let mode: Option<u32> = None;
+    let (file, tmp) = create_temp(dir, &base, mode)?;
+    let mut guard = TempGuard(Some(tmp.clone()));
+    let fatal = |op, e| Atomic::Fatal(io_err(&tmp, op, e));
+
+    #[cfg(unix)]
+    if let Some(m) = meta {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mine = file.metadata().map_err(|e| fatal("reading metadata of", e))?;
+        if (mine.uid(), mine.gid()) != (m.uid(), m.gid())
+            && let Err(e) = std::os::unix::fs::fchown(&file, Some(m.uid()), Some(m.gid()))
+        {
+            // Renaming would hand the file to us: keep its owner by writing in place.
+            return Err(Atomic::Fallback(io_err(&tmp, "restoring owner of", e)));
+        }
+        // Exact original mode (umask-independent; chown may have cleared setuid).
+        file.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777))
+            .map_err(|e| fatal("setting permissions of", e))?;
+    }
+    // Windows: ReplaceFileW carries the target's attributes (read-only included) and ACL
+    // over; nothing to copy onto the temp file.
+    #[cfg(windows)]
+    let _ = meta;
+    #[cfg(not(any(unix, windows)))]
+    if let Some(m) = meta {
+        file.set_permissions(m.permissions()).ok();
+    }
+
+    let mut w = io::BufWriter::with_capacity(1 << 16, file);
+    body(&mut w).map_err(|e| fatal("writing", e))?;
+    let file = w.into_inner().map_err(|e| fatal("writing", e.into_error()))?;
+    sync(&file).map_err(|e| fatal("syncing", e))?;
+    drop(file);
+    replace(&tmp, target)?;
+    guard.0 = None;
+    sync_dir(dir);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace(tmp: &Path, target: &Path) -> Result<(), Atomic> {
+    fs::rename(tmp, target).map_err(|e| Atomic::Fatal(io_err(target, "renaming into", e)))
+}
+
+/// `ReplaceFileW` / `MoveFileExW`; a busy or protected target falls back to writing in
+/// place (the temp file is removed by its guard).
+#[cfg(windows)]
+fn replace(tmp: &Path, target: &Path) -> Result<(), Atomic> {
+    use ferrum_platform::fsx::{ReplaceError, replace};
+    match replace(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(ReplaceError::Busy(e)) | Err(ReplaceError::Denied(e)) if target.exists() => {
+            Err(Atomic::Fallback(io_err(target, "replacing", e)))
+        }
+        Err(e) => Err(Atomic::Fatal(io_err(target, "replacing", e.into_io()))),
+    }
+}
+
+/// Truncate and rewrite the existing file, keeping its inode, links, owner and mode.
+fn write_in_place(
+    target: &Path,
+    meta: &fs::Metadata,
+    body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+) -> anyhow::Result<()> {
+    // Forced overwrite of a read-only file: temporarily grant ourselves write access.
+    let mut restore = None;
+    if meta.is_file() && meta.permissions().readonly() {
+        let mut p = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.set_mode(p.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        fs::set_permissions(target, p).map_err(|e| io_err(target, "making writable", e))?;
+        restore = Some(meta.permissions());
+    }
+    let res = (|| {
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(meta.is_file())
+            .open(target)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    SaveError::ReadOnly { path: target.to_path_buf() }.into()
+                } else {
+                    io_err(target, "opening", e)
+                }
+            })?;
+        let mut w = io::BufWriter::with_capacity(1 << 16, file);
+        body(&mut w).map_err(|e| io_err(target, "writing", e))?;
+        let file = w.into_inner().map_err(|e| io_err(target, "writing", e.into_error()))?;
+        if meta.is_file() {
+            sync(&file).map_err(|e| io_err(target, "syncing", e))?;
+        }
+        Ok(())
+    })();
+    if let Some(p) = restore
+        && let Err(e) = fs::set_permissions(target, p)
+    {
+        log::warn!("{}: could not restore permissions: {e}", target.display());
+    }
+    res
+}
+
+/// fsync; filesystems that do not support it are not an error.
+fn sync(f: &File) -> io::Result<()> {
+    match f.sync_all() {
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        r => r,
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        d.sync_all().ok();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}

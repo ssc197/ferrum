@@ -1,0 +1,736 @@
+//! Explorer side bar view over `ferrum_workspace::FileTree`: virtualised rows, indent
+//! guides, twisties, preview/pinned opening, inline rename / new file, context menu.
+
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::menu::MenuEntry;
+use crate::workbench::views::SidebarView;
+use crate::workbench::{OpenOptions, Workbench};
+use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, TextInputStyle, visible_range};
+use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
+use serde_json::{Value, json};
+use std::any::Any;
+use std::path::{Path, PathBuf};
+
+pub const ID: &str = "workbench.view.explorer";
+
+#[derive(Clone, Debug, PartialEq)]
+enum EditKind {
+    Rename(PathBuf),
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+}
+
+struct InlineEdit {
+    kind: EditKind,
+    input: TextInput,
+}
+
+pub struct Explorer {
+    selected: Option<PathBuf>,
+    scroll: f32,
+    hover: Option<usize>,
+    rows_rect: Rect,
+    row_h: f32,
+    edit: Option<InlineEdit>,
+    pending_reveal: Option<PathBuf>,
+    scrollbar: Scrollbar,
+    focused: bool,
+    header_rect: Rect,
+    action_rects: Vec<(Rect, &'static str)>,
+    collapsed: bool,
+    /// The "Open Folder" button of the empty state (no folder open).
+    open_folder_button: Option<Rect>,
+}
+
+impl Default for Explorer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Explorer {
+    pub fn new() -> Explorer {
+        Explorer {
+            selected: None,
+            scroll: 0.0,
+            hover: None,
+            rows_rect: Rect::ZERO,
+            row_h: 22.0,
+            edit: None,
+            pending_reveal: None,
+            open_folder_button: None,
+            scrollbar: Scrollbar::vertical(),
+            focused: false,
+            header_rect: Rect::ZERO,
+            action_rects: Vec::new(),
+            collapsed: false,
+        }
+    }
+
+    fn rows_len(wb: &Workbench) -> usize {
+        wb.workspace.as_ref().map(|w| w.tree.visible_rows().len()).unwrap_or(0)
+    }
+
+    fn row_path(wb: &Workbench, i: usize) -> Option<(PathBuf, bool, bool)> {
+        let ws = wb.workspace.as_ref()?;
+        let row = ws.tree.visible_rows().get(i)?;
+        if row.more > 0 {
+            return None;
+        }
+        let e = ws.tree.entry(row.entry_id);
+        Some((e.path.clone(), row.is_dir, row.expanded))
+    }
+
+    /// The directory whose "N more…" row is row `i`.
+    fn more_row_dir(wb: &Workbench, i: usize) -> Option<PathBuf> {
+        let ws = wb.workspace.as_ref()?;
+        let row = ws.tree.visible_rows().get(i)?;
+        (row.more > 0).then(|| ws.tree.entry(row.entry_id).path.clone())
+    }
+
+    fn selected_index(&self, wb: &Workbench) -> Option<usize> {
+        let ws = wb.workspace.as_ref()?;
+        ws.tree.row_index(self.selected.as_deref()?)
+    }
+
+    /// Select (and scroll to) `path` once it is visible.
+    pub fn reveal(&mut self, wb: &mut Workbench, path: &Path) {
+        let Some(ws) = wb.workspace.as_mut() else { return };
+        if !path.starts_with(&ws.root) {
+            return;
+        }
+        ws.tree.reveal(path);
+        self.selected = Some(path.to_path_buf());
+        self.pending_reveal = Some(path.to_path_buf());
+        self.try_scroll_reveal(wb);
+    }
+
+    fn try_scroll_reveal(&mut self, wb: &Workbench) {
+        let Some(p) = self.pending_reveal.clone() else { return };
+        let Some(ws) = wb.workspace.as_ref() else { return };
+        if let Some(i) = ws.tree.row_index(&p) {
+            let vh = self.rows_rect.h.max(self.row_h);
+            self.scroll = ferrum_gfx::ui::scroll_to_reveal(self.scroll, vh, self.row_h, i);
+            self.pending_reveal = None;
+        }
+    }
+
+    fn ensure_selected_visible(&mut self, wb: &Workbench) {
+        if let Some(i) = self.selected_index(wb) {
+            let vh = self.rows_rect.h.max(self.row_h);
+            self.scroll = ferrum_gfx::ui::scroll_to_reveal(self.scroll, vh, self.row_h, i);
+        }
+    }
+
+    pub fn move_focus(&mut self, wb: &mut Workbench, delta: i64) {
+        let n = Self::rows_len(wb);
+        if n == 0 {
+            return;
+        }
+        let cur = self.selected_index(wb).map(|i| i as i64).unwrap_or(-1);
+        let mut next = (cur + delta).clamp(0, n as i64 - 1);
+        // Step over "N more…" rows (they are not entries).
+        let step = if delta < 0 { -1 } else { 1 };
+        while Self::row_path(wb, next as usize).is_none() && (0..n as i64).contains(&(next + step)) {
+            next += step;
+        }
+        if let Some((p, ..)) = Self::row_path(wb, next as usize) {
+            self.selected = Some(p);
+        }
+        self.ensure_selected_visible(wb);
+    }
+
+    pub fn focus_edge(&mut self, wb: &mut Workbench, last: bool) {
+        let n = Self::rows_len(wb);
+        if n == 0 {
+            return;
+        }
+        let i = if last { n - 1 } else { 0 };
+        if let Some((p, ..)) = Self::row_path(wb, i) {
+            self.selected = Some(p);
+        }
+        self.ensure_selected_visible(wb);
+    }
+
+    pub fn page_rows(&self) -> i64 {
+        ((self.rows_rect.h / self.row_h).floor() as i64).max(1)
+    }
+
+    /// Left arrow: collapse, or go to the parent.
+    pub fn collapse(&mut self, wb: &mut Workbench) {
+        let Some(i) = self.selected_index(wb) else { return };
+        let Some((p, is_dir, expanded)) = Self::row_path(wb, i) else { return };
+        if is_dir && expanded {
+            if let Some(ws) = wb.workspace.as_mut() {
+                ws.tree.collapse(&p);
+            }
+        } else if let Some(parent) = p.parent()
+            && wb.workspace.as_ref().is_some_and(|w| parent != w.root)
+        {
+            self.selected = Some(parent.to_path_buf());
+            self.ensure_selected_visible(wb);
+        }
+    }
+
+    /// Right arrow: expand, or go to the first child.
+    pub fn expand(&mut self, wb: &mut Workbench) {
+        let Some(i) = self.selected_index(wb) else { return };
+        let Some((p, is_dir, expanded)) = Self::row_path(wb, i) else { return };
+        if !is_dir {
+            return;
+        }
+        if !expanded {
+            if let Some(ws) = wb.workspace.as_mut() {
+                ws.tree.expand(&p);
+            }
+        } else {
+            self.move_focus(wb, 1);
+        }
+    }
+
+    pub fn toggle(&mut self, wb: &mut Workbench) {
+        let Some(i) = self.selected_index(wb) else { return };
+        if let Some((p, true, _)) = Self::row_path(wb, i)
+            && let Some(ws) = wb.workspace.as_mut()
+        {
+            ws.tree.toggle(&p);
+        }
+    }
+
+    /// Enter: open the file (pinned) or toggle the folder.
+    pub fn select(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        let Some(i) = self.selected_index(wb) else { return };
+        let Some((p, is_dir, _)) = Self::row_path(wb, i) else { return };
+        if is_dir {
+            if let Some(ws) = wb.workspace.as_mut() {
+                ws.tree.toggle(&p);
+            }
+        } else {
+            wb.open_file(cx, &p, OpenOptions { preview: false, focus: true, ..Default::default() });
+        }
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        self.selected.clone()
+    }
+
+    /// Directory new entries go into: the selected folder, else the selected file's parent.
+    fn target_dir(&self, wb: &Workbench, explicit: Option<&Path>) -> Option<PathBuf> {
+        let ws = wb.workspace.as_ref()?;
+        let p = explicit.map(Path::to_path_buf).or_else(|| self.selected.clone());
+        match p {
+            Some(p) if p.is_dir() => Some(p),
+            Some(p) => p.parent().map(Path::to_path_buf),
+            None => Some(ws.root.clone()),
+        }
+    }
+
+    pub fn start_new(&mut self, wb: &mut Workbench, folder: bool, at: Option<&Path>) {
+        let Some(dir) = self.target_dir(wb, at) else { return };
+        if let Some(ws) = wb.workspace.as_mut()
+            && dir != ws.root
+        {
+            ws.tree.expand(&dir);
+        }
+        let mut input = TextInput::new();
+        input.set_focused(true);
+        self.edit = Some(InlineEdit {
+            kind: if folder {
+                EditKind::NewFolder(dir)
+            } else {
+                EditKind::NewFile(dir)
+            },
+            input,
+        });
+        self.focused = true;
+    }
+
+    pub fn start_rename(&mut self, wb: &mut Workbench, at: Option<&Path>) {
+        let Some(p) = at.map(Path::to_path_buf).or_else(|| self.selected.clone()) else {
+            return;
+        };
+        let _ = wb;
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut input = TextInput::new();
+        input.set_text(name.clone());
+        // Select the stem like VS Code.
+        let stem = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+        input.set_selection(0, stem);
+        input.set_focused(true);
+        self.selected = Some(p.clone());
+        self.edit = Some(InlineEdit {
+            kind: EditKind::Rename(p),
+            input,
+        });
+    }
+
+    fn commit_edit(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        let Some(e) = self.edit.take() else { return };
+        let name = e.input.text().trim().to_string();
+        if name.is_empty() || name.contains('/') && matches!(e.kind, EditKind::Rename(_)) {
+            return;
+        }
+        let Some(ws) = wb.workspace.as_mut() else { return };
+        match e.kind {
+            EditKind::Rename(p) => {
+                if p.file_name().map(|n| n.to_string_lossy() == name).unwrap_or(false) {
+                    return;
+                }
+                ws.tree.rename(&p, &name);
+                if let Some(parent) = p.parent() {
+                    self.selected = Some(parent.join(&name));
+                }
+            }
+            EditKind::NewFile(dir) => {
+                let path = dir.join(&name);
+                ws.tree.create_file(&path);
+                self.selected = Some(path.clone());
+                wb.pending_open_after_create = Some(path);
+            }
+            EditKind::NewFolder(dir) => {
+                let path = dir.join(&name);
+                ws.tree.create_dir(&path);
+                self.selected = Some(path);
+            }
+        }
+        cx.request_redraw();
+    }
+
+    fn context_menu(&self, wb: &mut Workbench, pos: Point, path: Option<PathBuf>) {
+        let arg = |p: &Option<PathBuf>| match p {
+            Some(p) => json!({ "path": p.to_string_lossy() }),
+            None => Value::Null,
+        };
+        let a = arg(&path);
+        let mut entries = vec![
+            MenuEntry::with_args("New File...", "explorer.newFile", a.clone()),
+            MenuEntry::with_args("New Folder...", "explorer.newFolder", a.clone()),
+            MenuEntry::with_args("Reveal in File Manager", "revealFileInOS", a.clone()),
+            MenuEntry::Separator,
+            MenuEntry::with_args("Copy Path", "copyFilePath", a.clone()),
+            MenuEntry::with_args("Copy Relative Path", "copyRelativeFilePath", a.clone()),
+        ];
+        if path.is_some() {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::with_args("Rename...", "renameFile", a.clone()));
+            entries.push(MenuEntry::with_args("Delete", "deleteFile", a));
+        }
+        wb.open_context_menu(pos, entries);
+    }
+
+    fn paint_header(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect) {
+        let th = &wb.theme;
+        let m = &wb.m;
+        self.header_rect = r;
+        self.action_rects.clear();
+        scene.fill_rect(r, th.section_header_bg);
+        let name = wb
+            .workspace
+            .as_ref()
+            .and_then(|w| w.root.file_name())
+            .map(|n| n.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "NO FOLDER OPENED".into());
+        let is = m.px(16.0);
+        icons::draw(
+            scene,
+            if self.collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
+            Rect::new(r.x + m.px(2.0), r.y + (r.h - is) * 0.5, is, is),
+            th.section_header_fg,
+        );
+        let st = TextStyle::color(th.section_header_fg).bold();
+        let l = cx.text().shape_line(&name, FontId::UI, m.ui_small, &[(0..name.len(), st)]);
+        scene.draw_text_line(&l, Point::new(r.x + m.px(20.0), r.y), r.h);
+        if wb.workspace.is_some() {
+            let mut x = r.right() - m.px(6.0);
+            for (icon, cmd) in [
+                (Icon::Collapse, "workbench.files.action.collapseExplorerFolders"),
+                (Icon::Refresh, "workbench.files.action.refreshFilesExplorer"),
+                (Icon::NewFolder, "explorer.newFolder"),
+                (Icon::NewFile, "explorer.newFile"),
+            ] {
+                let b = Rect::new(x - m.px(22.0), r.y + (r.h - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+                icons::draw(scene, icon, b.inset(m.px(4.0)), th.icon_fg);
+                self.action_rects.push((b, cmd));
+                x -= m.px(24.0);
+            }
+        }
+    }
+}
+
+impl SidebarView for Explorer {
+    fn id(&self) -> &'static str {
+        ID
+    }
+    fn title(&self) -> String {
+        "Explorer".into()
+    }
+    fn icon(&self) -> Icon {
+        Icon::Files
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn on_focus(&mut self, wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+        if focused && self.selected.is_none() {
+            self.focus_edge(wb, false);
+        }
+        if !focused && self.edit.is_some() {
+            self.edit = None;
+        }
+    }
+
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        keys.set("explorerViewletVisible", true);
+        if focused {
+            keys.set("listFocus", self.edit.is_none());
+            keys.set("filesExplorerFocus", self.edit.is_none());
+            keys.set("explorerViewletFocus", true);
+            if self.edit.is_some() {
+                keys.set("inputFocus", true);
+            }
+        }
+    }
+
+    fn on_wake(&mut self, wb: &mut Workbench, _cx: &mut Cx) -> bool {
+        if self.pending_reveal.is_some() {
+            self.try_scroll_reveal(wb);
+            return true;
+        }
+        false
+    }
+
+    fn dump_state(&self) -> Value {
+        json!({
+            "selected": self.selected.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "editing": self.edit.as_ref().map(|e| e.input.text().to_string()),
+            "scroll": self.scroll,
+            "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
+        })
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        let m = wb.m;
+        let row_h = m.px(22.0);
+        self.row_h = row_h;
+        let (header, body) = rect.split_top(m.px(22.0));
+        self.paint_header(wb, scene, cx, header);
+        let th = &wb.theme;
+        self.rows_rect = body;
+        self.open_folder_button = None;
+        let Some(ws) = wb.workspace.as_ref() else {
+            // VS Code's empty state: a line of text and an "Open Folder" button.
+            let l = cx.text().shape("You have not yet opened a folder.", FontId::UI, m.ui, th.sidebar_fg);
+            scene.draw_text_line(&l, Point::new(body.x + m.px(20.0), body.y + m.px(8.0)), row_h);
+            let b = Rect::new(body.x + m.px(20.0), body.y + m.px(8.0) + row_h + m.px(8.0), (body.w - m.px(40.0)).max(m.px(80.0)), m.px(26.0));
+            scene.fill_rounded(b, 2.0, th.button_bg);
+            let bl = cx.text().shape("Open Folder", FontId::UI, m.ui, th.button_fg);
+            scene.draw_text_line(&bl, Point::new(b.x + (b.w - bl.width()) * 0.5, b.y), b.h);
+            self.open_folder_button = Some(b);
+            return;
+        };
+        if self.collapsed {
+            return;
+        }
+        let rows = ws.tree.visible_rows();
+        let edit_insert: Option<(usize, usize)> = match &self.edit {
+            Some(InlineEdit {
+                kind: EditKind::NewFile(d) | EditKind::NewFolder(d),
+                ..
+            }) => {
+                if *d == ws.root {
+                    Some((0, 0))
+                } else {
+                    ws.tree.row_index(d).map(|i| (i + 1, rows[i].depth + 1))
+                }
+            }
+            _ => None,
+        };
+        let n = rows.len() + usize::from(edit_insert.is_some());
+        let content_h = n as f32 * row_h;
+        self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
+        let range = visible_range(self.scroll, body.h, row_h, n, 1);
+        let indent = m.px(8.0);
+        let twistie = m.px(16.0);
+        let base_x = body.x + m.px(8.0);
+        scene.push_clip(body);
+        let sel_idx = self.selected.as_ref().and_then(|p| ws.tree.row_index(p));
+        let mut labels = Vec::new();
+        for vi in range.clone() {
+            let y = body.y + vi as f32 * row_h - self.scroll;
+            let rr = Rect::new(body.x, y, body.w, row_h);
+            // Map visual index to tree row (skipping the inline "new" row).
+            let (ri, is_edit_row) = match edit_insert {
+                Some((at, _)) if vi == at => (usize::MAX, true),
+                Some((at, _)) if vi > at => (vi - 1, false),
+                _ => (vi, false),
+            };
+            if is_edit_row {
+                let depth = edit_insert.map(|e| e.1).unwrap_or(0);
+                let x = base_x + depth as f32 * indent + twistie;
+                if let Some(e) = self.edit.as_mut() {
+                    e.input.style = input_style(wb, &m);
+                    e.input.paint(scene, cx, Rect::new(x, y + 1.0, rr.right() - x - m.px(6.0), row_h - 2.0));
+                }
+                continue;
+            }
+            let Some(row) = rows.get(ri) else { continue };
+            if row.more > 0 {
+                if self.hover == Some(vi) {
+                    scene.fill_rect(rr, th.list_hover_bg);
+                }
+                let x = base_x + row.depth as f32 * indent + twistie + m.px(4.0);
+                let l = cx.text().shape(&format!("{} more…", row.more), FontId::UI, m.ui, th.desc_fg);
+                labels.push((l, Point::new(x, y)));
+                continue;
+            }
+            let entry = ws.tree.entry(row.entry_id);
+            let selected = sel_idx == Some(ri);
+            if selected {
+                scene.fill_rect(rr, if focused { th.list_active_bg } else { th.list_inactive_bg });
+                if focused {
+                    scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                }
+            } else if self.hover == Some(vi) {
+                scene.fill_rect(rr, th.list_hover_bg);
+            }
+            // Indent guides.
+            for d in 0..row.depth {
+                let gx = (base_x + d as f32 * indent + twistie * 0.5).round();
+                scene.fill_rect(Rect::new(gx, y, 1.0, row_h), th.tree_indent_guide.fade(0.5));
+            }
+            let x = base_x + row.depth as f32 * indent;
+            if row.is_dir {
+                let is = m.px(16.0);
+                icons::draw(
+                    scene,
+                    if row.expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                    Rect::new(x, y + (row_h - is) * 0.5, is, is),
+                    th.icon_fg,
+                );
+            }
+            let deco = wb.file_decorations.iter().find_map(|d| d.decoration(&entry.path));
+            let mut fg = if selected && focused { th.list_active_fg } else { th.sidebar_fg };
+            if let Some(c) = deco.as_ref().and_then(|d| d.color) {
+                fg = c;
+            }
+            if entry.is_ignored || deco.as_ref().is_some_and(|d| d.faded) {
+                fg = fg.fade(0.55);
+            }
+            let renaming = matches!(&self.edit, Some(InlineEdit { kind: EditKind::Rename(p), .. }) if *p == entry.path);
+            let lx = x + twistie + m.px(4.0);
+            if renaming {
+                if let Some(e) = self.edit.as_mut() {
+                    e.input.style = input_style(wb, &m);
+                    e.input.paint(scene, cx, Rect::new(lx - m.px(4.0), y + 1.0, rr.right() - lx, row_h - 2.0));
+                }
+                continue;
+            }
+            let label = cx.text().shape(&entry.name, FontId::UI, m.ui, fg);
+            labels.push((label, Point::new(lx, y)));
+            if let Some(badge) = deco.as_ref().and_then(|d| d.badge.clone()) {
+                let b = cx.text().shape(&badge, FontId::UI, m.ui_small, fg);
+                labels.push((b.clone(), Point::new(rr.right() - b.width() - m.px(12.0), y)));
+            }
+            if row.loading {
+                let l = cx.text().shape("…", FontId::UI, m.ui, th.desc_fg);
+                labels.push((l, Point::new(rr.right() - m.px(20.0), y)));
+            }
+        }
+        for (l, p) in &labels {
+            scene.draw_text_line(l, *p, row_h);
+        }
+        scene.pop_clip();
+        // Scrollbar (shown on hover like VS Code; always visible here when scrollable).
+        let track = Rect::new(body.right() - m.px(10.0), body.y, m.px(10.0), body.h);
+        let sm = ScrollMetrics {
+            viewport: body.h,
+            content: content_h,
+            offset: self.scroll,
+        };
+        let style = crate::editor::paint_style(th);
+        self.scrollbar.paint(scene, track, sm, &style);
+        if self.scroll > 0.5 {
+            scene.push_clip(body);
+            scene.shadow(Rect::new(body.x - 10.0, body.y - 6.0, body.w + 20.0, 6.0), 6.0, th.scrollbar_shadow);
+            scene.pop_clip();
+        }
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        // Inline edit gets keys first.
+        if let Some(e) = self.edit.as_mut() {
+            if let Event::KeyDown { key: Key::Escape, .. } = ev {
+                self.edit = None;
+                cx.request_redraw();
+                return true;
+            }
+            let r = e.input.event(ev, cx);
+            if r.submitted {
+                self.commit_edit(wb, cx);
+                return true;
+            }
+            if r.handled {
+                return true;
+            }
+            if let Event::MouseDown { pos, .. } = ev
+                && !e.input.rect().contains(*pos)
+            {
+                // Click elsewhere commits (VS Code behaviour).
+                self.commit_edit(wb, cx);
+            }
+        }
+        let m = wb.m;
+        let row_h = self.row_h;
+        let track = Rect::new(self.rows_rect.right() - m.px(10.0), self.rows_rect.y, m.px(10.0), self.rows_rect.h);
+        let n = Self::rows_len(wb) as f32;
+        let sm = ScrollMetrics {
+            viewport: self.rows_rect.h,
+            content: n * row_h,
+            offset: self.scroll,
+        };
+        let style = crate::editor::paint_style(&wb.theme);
+        match ev {
+            Event::MouseMove { pos, .. } => {
+                if let Some(off) = self.scrollbar.mouse_move(*pos, track, sm, &style) {
+                    self.scroll = off;
+                    cx.request_redraw();
+                    return true;
+                }
+                let h = if self.rows_rect.contains(*pos) {
+                    Some(((pos.y - self.rows_rect.y + self.scroll) / row_h) as usize)
+                } else {
+                    None
+                };
+                if h != self.hover {
+                    self.hover = h;
+                    cx.request_redraw();
+                }
+                false
+            }
+            Event::MouseLeave => {
+                self.hover = None;
+                cx.request_redraw();
+                false
+            }
+            Event::MouseUp { .. } => {
+                if self.scrollbar.mouse_up() {
+                    cx.request_redraw();
+                    return true;
+                }
+                false
+            }
+            Event::Scroll { delta, pos, .. } if rect.contains(*pos) => {
+                let max = (n * row_h - self.rows_rect.h).max(0.0);
+                self.scroll = (self.scroll + delta.y).clamp(0.0, max);
+                cx.request_redraw();
+                true
+            }
+            Event::MouseDown {
+                button,
+                pos,
+                click_count,
+                ..
+            } => {
+                if let Some(off) = self.scrollbar.mouse_down(*pos, track, sm, &style) {
+                    self.scroll = off;
+                    cx.request_redraw();
+                    return true;
+                }
+                if *button == MouseButton::Left
+                    && wb.workspace.is_none()
+                    && self.open_folder_button.is_some_and(|b| b.contains(*pos))
+                {
+                    wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
+                    return true;
+                }
+                if self.header_rect.contains(*pos) {
+                    if let Some((_, cmd)) = self.action_rects.iter().find(|(r, _)| r.contains(*pos)) {
+                        let cmd = *cmd;
+                        wb.run_command(cx, cmd, &Value::Null);
+                    } else {
+                        self.collapsed = !self.collapsed;
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                if !self.rows_rect.contains(*pos) {
+                    return false;
+                }
+                let vi = ((pos.y - self.rows_rect.y + self.scroll) / row_h) as usize;
+                if *button == MouseButton::Left
+                    && let Some(dir) = Self::more_row_dir(wb, vi)
+                {
+                    if let Some(ws) = wb.workspace.as_mut() {
+                        ws.tree.load_more(&dir);
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                let hit = Self::row_path(wb, vi);
+                match button {
+                    MouseButton::Left => {
+                        let Some((p, is_dir, _)) = hit else {
+                            self.selected = None;
+                            cx.request_redraw();
+                            return true;
+                        };
+                        self.selected = Some(p.clone());
+                        if is_dir {
+                            if let Some(ws) = wb.workspace.as_mut() {
+                                ws.tree.toggle(&p);
+                            }
+                        } else {
+                            let preview = *click_count < 2;
+                            wb.open_file(
+                                cx,
+                                &p,
+                                OpenOptions {
+                                    preview,
+                                    focus: !preview,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        cx.request_redraw();
+                        true
+                    }
+                    MouseButton::Right => {
+                        let path = hit.map(|h| h.0);
+                        if path.is_some() {
+                            self.selected = path.clone();
+                        }
+                        self.context_menu(wb, *pos, path);
+                        cx.request_redraw();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn input_style(wb: &Workbench, m: &crate::workbench::Metrics) -> TextInputStyle {
+    let th = &wb.theme;
+    TextInputStyle {
+        font: FontId::UI,
+        font_size: m.ui,
+        text: th.input_fg,
+        placeholder: th.input_placeholder,
+        background: th.input_bg,
+        border: th.focus_border,
+        focus_border: th.focus_border,
+        selection: th.selection,
+        caret: th.input_fg,
+        radius: 0.0,
+        padding: m.px(3.0),
+    }
+}

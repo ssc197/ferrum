@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Ferrum per-user MSI (WiX Toolset v4/v5 syntax: `wix build`).
+  * Per-user install, no admin: %LOCALAPPDATA%\Programs\Ferrum, Scope="perUser".
+  * Optional features (Add to PATH on by default for the user's PATH only; "Open with
+    Ferrum" context menu OFF by default). No services, no auto-start, no telemetry.
+  * Signing: NOT done here. See SIGNING PLACEHOLDER in build-windows.ps1.
+  Build: wix build packaging\windows\ferrum.wxs -d BinDir=target\release -d Version=0.1.0 -o dist\Ferrum-0.1.0-x64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Ferrum" Manufacturer="Ferrum" Version="$(var.Version)" Scope="perUser"
+           UpgradeCode="6b0f6f3e-3b0a-4c43-9d55-0d2a0b6a7e11" Compressed="yes" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Ferrum is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="FerrumIcon" SourceFile="crates\ferrum\windows\ferrum.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FerrumIcon" />
+    <Property Id="ARPNOMODIFY" Value="0" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Ferrum" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="Ferrum" Level="1" AllowAbsent="no">
+      <Component Id="FerrumExe" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a01" Directory="INSTALLFOLDER">
+        <File Id="ferrum.exe" Source="$(var.BinDir)\ferrum.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+      <Component Id="StartMenu" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a02" Directory="ProgramMenuFolder">
+        <Shortcut Id="FerrumShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="AddToPath" Title="Add Ferrum to PATH (current user)" Level="1">
+      <Component Id="UserPath" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a03" Directory="INSTALLFOLDER">
+        <Environment Id="PATH" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="AddToPath" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- Off by default (Level 1000 > INSTALLLEVEL 1): "Open with Ferrum" on folders and files. -->
+    <Feature Id="ContextMenu" Title="&quot;Open with Ferrum&quot; in Explorer" Level="1000">
+      <Component Id="ContextMenuReg" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a04" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum" Value="Open with Ferrum" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum" Name="Icon" Value="[INSTALLFOLDER]ferrum.exe" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%V&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Ferrum" Value="Open with Ferrum" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%V&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\Ferrum" Value="Open with Ferrum" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\*\shell\Ferrum\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; &quot;%1&quot;" Type="string" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,194 @@
+//! Child-process hardening and containment.
+//!
+//! * [`harden`]: Windows sets `CREATE_NO_WINDOW` (a GUI app's console children would flash
+//!   a console window each) on a `Command`. Unix: nothing.
+//! * [`ProcessTree`]: Windows puts a spawned child in its own Job Object with
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: [`ProcessTree::kill`] terminates the child AND
+//!   every descendant (language servers spawn compilers, shells spawn anything), and
+//!   dropping the last handle does the same, so nothing survives Ferrum even after a crash.
+//!   `JOB_OBJECT_LIMIT_BREAKAWAY_OK` lets a descendant that explicitly asks for it
+//!   (`CREATE_BREAKAWAY_FROM_JOB`, the Windows analogue of `setsid` + daemonize) leave.
+//!   Assignment happens right after `CreateProcessW` returns, for [`spawn_contained`] and
+//!   [`ProcessTree::attach`] alike: a grandchild started in those first microseconds would
+//!   not be contained. (Starting the child suspended closes that window, but a Ferrum
+//!   process that exits between create and resume leaves a suspended orphan; the first
+//!   native test run produced exactly that, so it is not done.)
+//!   Unix: a no-op value (process groups are handled where they were before).
+
+use std::process::{Child, Command};
+
+mod usage;
+pub use usage::*;
+
+/// Spawn-time hardening (see the module docs).
+pub fn harden(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Spawn `cmd` hardened ([`harden`]) and contained ([`ProcessTree`]). Unix: `cmd.spawn()`
+/// and an inert tree.
+pub fn spawn_contained(cmd: &mut Command) -> std::io::Result<(Child, ProcessTree)> {
+    #[cfg(windows)]
+    {
+        imp::spawn_contained(cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn().map(|c| (c, ProcessTree::none()))
+    }
+}
+
+/// A child's process tree (see the module docs).
+#[derive(Debug, Default)]
+pub struct ProcessTree {
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl ProcessTree {
+    /// No containment (Unix, or a failed Job Object setup).
+    pub fn none() -> ProcessTree {
+        ProcessTree::default()
+    }
+
+    /// Contain `child` and its future descendants.
+    pub fn attach(child: &Child) -> ProcessTree {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            Self::attach_raw(child.as_raw_handle())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            ProcessTree::none()
+        }
+    }
+
+    /// [`ProcessTree::attach`] for a raw process handle (ConPTY children). The handle is
+    /// only used during the call.
+    #[cfg(windows)]
+    pub fn attach_raw(process: std::os::windows::io::RawHandle) -> ProcessTree {
+        match imp::new_job(process) {
+            Ok(job) => ProcessTree { job: Some(job) },
+            Err(e) => {
+                log::warn!("cannot contain child process in a job object: {e}");
+                ProcessTree::none()
+            }
+        }
+    }
+
+    /// Is a Job Object in place (Windows only)?
+    pub fn is_contained(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Terminate every process in the tree (Windows). Returns false when there is no job
+    /// (the caller should then kill the child itself).
+    pub fn kill(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.as_ref().is_some_and(imp::terminate)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+/// Block until the process behind `handle` has exited (Windows; no polling).
+#[cfg(windows)]
+pub fn wait_handle(handle: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    // SAFETY: the handle is owned and open for the duration of the call.
+    unsafe {
+        WaitForSingleObject(handle.as_raw_handle(), INFINITE);
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use windows_sys::Win32::System::JobObjects as jo;
+
+    pub fn new_job(process: RawHandle) -> io::Result<OwnedHandle> {
+        // SAFETY: null security attributes and name are allowed (an unnamed job, default ACL).
+        let h = unsafe { jo::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `h` is a fresh handle we own; OwnedHandle closes it.
+        let job = unsafe { OwnedHandle::from_raw_handle(h) };
+        // SAFETY: plain-data structure, all-zero is valid.
+        let mut info: jo::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = jo::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | jo::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: the job handle is open; the buffer is one JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let ok = unsafe {
+            jo::SetInformationJobObject(
+                job.as_raw_handle(),
+                jo::JobObjectExtendedLimitInformation,
+                (&info as *const jo::JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<jo::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are open for the duration of the call.
+        let ok = unsafe { jo::AssignProcessToJobObject(job.as_raw_handle(), process) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub fn spawn_contained(cmd: &mut std::process::Command) -> io::Result<(std::process::Child, super::ProcessTree)> {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let child = cmd.spawn()?;
+        let tree = match new_job(child.as_raw_handle()) {
+            Ok(job) => super::ProcessTree { job: Some(job) },
+            Err(e) => {
+                log::warn!("cannot contain child process in a job object: {e}");
+                super::ProcessTree::none()
+            }
+        };
+        Ok((child, tree))
+    }
+
+    pub fn terminate(job: &OwnedHandle) -> bool {
+        // SAFETY: the job handle is open; exit code 1 for every process in it.
+        unsafe { jo::TerminateJobObject(job.as_raw_handle(), 1) != 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_tree_is_inert() {
+        let t = ProcessTree::none();
+        assert!(!t.is_contained());
+        assert!(!t.kill());
+        let mut c = Command::new("true");
+        harden(&mut c);
+    }
+}

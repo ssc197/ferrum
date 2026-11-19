@@ -1,0 +1,497 @@
+//! Navigation: go to definition / type definition / implementation / declaration,
+//! references, document and workspace symbols, ctrl+click links, and the editor
+//! navigation history (ctrl+alt+- / ctrl+shift+-) fed by every jump through `open_file` /
+//! `goto_line_col` (quick open, go to line, LSP jumps, Problems panel, F8).
+
+use super::state::{GotoKind, NavEntry, Pending};
+use crate::docs::DocId;
+use crate::notify::Level;
+use crate::quick_input::{QuickHooks, QuickItem, open_pick};
+use crate::workbench::{OpenOptions, Workbench};
+use ferrum_gfx::{Cx, Event, MouseButton};
+use ferrum_lsp::lsp_types::{Position, Range};
+use ferrum_lsp::uri::{parse_uri, uri_to_path};
+use ferrum_text::Selection;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+// ---------------------------------------------------------------------------- history
+
+fn current_location(wb: &Workbench) -> Option<NavEntry> {
+    let (d, v) = wb.active_doc_view()?;
+    let path = d.path()?.to_path_buf();
+    if !d.is_ready() {
+        return None;
+    }
+    let b = &d.buffer;
+    let head = v.sels.primary().head;
+    let row = b.row_of(head);
+    let col = b.slice(b.line_start(row)..head).chars().count() as u32 + 1;
+    Some(NavEntry { path, line: row + 1, col })
+}
+
+/// Record the current location before a jump (hook in `open_file` / `goto_line_col`).
+pub fn before_jump(wb: &mut Workbench) {
+    let Ok(s) = wb.lsp.0.try_borrow_mut() else { return };
+    if s.nav.suppress {
+        return;
+    }
+    drop(s);
+    let Some(loc) = current_location(wb) else { return };
+    let Ok(mut s) = wb.lsp.0.try_borrow_mut() else { return };
+    if s.nav.back.last() != Some(&loc) {
+        s.nav.back.push(loc);
+        if s.nav.back.len() > 50 {
+            s.nav.back.remove(0);
+        }
+    }
+    s.nav.forward.clear();
+}
+
+fn go_to_entry(wb: &mut Workbench, cx: &mut Cx, e: &NavEntry) {
+    wb.lsp.0.borrow_mut().nav.suppress = true;
+    wb.open_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), ..Default::default() });
+    wb.lsp.0.borrow_mut().nav.suppress = false;
+}
+
+/// `workbench.action.navigateBack` / `navigateForward`.
+pub fn navigate(wb: &mut Workbench, cx: &mut Cx, back: bool) {
+    let cur = current_location(wb);
+    let target = {
+        let mut s = wb.lsp.0.borrow_mut();
+        let nav = &mut s.nav;
+        let (from, to) = if back { (&mut nav.back, &mut nav.forward) } else { (&mut nav.forward, &mut nav.back) };
+        // Skip entries equal to where we are.
+        let mut t = from.pop();
+        while t.is_some() && t == cur {
+            t = from.pop();
+        }
+        if t.is_some()
+            && let Some(c) = cur.clone()
+        {
+            to.push(c);
+        }
+        t
+    };
+    if let Some(t) = target {
+        go_to_entry(wb, cx, &t);
+    }
+}
+
+// ---------------------------------------------------------------------------- goto
+
+pub fn goto(wb: &mut Workbench, kind: GotoKind) {
+    let Some((doc, uri, _, _)) = super::active_tracked(wb) else {
+        super::no_provider(wb, kind.noun());
+        return;
+    };
+    let supported = super::has_cap(wb, doc, |c| match kind {
+        GotoKind::Definition => c.definition_provider.is_some(),
+        GotoKind::TypeDefinition => c.type_definition_provider.is_some(),
+        GotoKind::Implementation => c.implementation_provider.is_some(),
+        GotoKind::Declaration => c.declaration_provider.is_some(),
+    });
+    let ready = wb.lsp.0.borrow().caps_for_doc(doc).is_some();
+    if ready && !supported {
+        super::no_provider(wb, kind.noun());
+        return;
+    }
+    let Some(head) = wb.active_view().map(|v| v.sels.primary().head) else { return };
+    let Some(pos) = super::lsp_pos(wb, doc, head) else { return };
+    super::request(wb, doc, Pending::Goto { kind }, |c| match kind {
+        GotoKind::Definition => c.definition(&uri, pos),
+        GotoKind::TypeDefinition => c.type_definition(&uri, pos),
+        GotoKind::Implementation => c.implementation(&uri, pos),
+        GotoKind::Declaration => c.declaration(&uri, pos),
+    });
+}
+
+pub fn references(wb: &mut Workbench) {
+    let Some((doc, uri, _, _)) = super::active_tracked(wb) else {
+        super::no_provider(wb, "reference");
+        return;
+    };
+    let Some(head) = wb.active_view().map(|v| v.sels.primary().head) else { return };
+    let Some(pos) = super::lsp_pos(wb, doc, head) else { return };
+    super::request(wb, doc, Pending::References, |c| c.references(&uri, pos, true));
+}
+
+/// Parse Location | Location[] | LocationLink[] into (path, range).
+pub fn parse_locations(v: &Value) -> Vec<(PathBuf, Range)> {
+    let one = |x: &Value| -> Option<(PathBuf, Range)> {
+        let (u, r) = if let Some(t) = x.get("targetUri") {
+            (t, x.get("targetSelectionRange").or_else(|| x.get("targetRange"))?)
+        } else {
+            (x.get("uri")?, x.get("range")?)
+        };
+        let uri = parse_uri(u.as_str()?).ok()?;
+        let path = uri_to_path(&uri)?;
+        let range: Range = serde_json::from_value(r.clone()).ok()?;
+        Some((path, range))
+    };
+    let mut out: Vec<(PathBuf, Range)> = match v {
+        Value::Array(a) => a.iter().filter_map(one).collect(),
+        Value::Object(_) => one(v).into_iter().collect(),
+        _ => Vec::new(),
+    };
+    out.dedup();
+    out
+}
+
+/// Jump to an LSP location (records history through `open_file`).
+pub fn jump(wb: &mut Workbench, cx: &mut Cx, path: &Path, pos: Position) {
+    wb.open_file(cx, path, OpenOptions { goto: Some((pos.line + 1, pos.character + 1)), ..Default::default() });
+    // Exact UTF-16 column when the document is already loaded.
+    if let Some(id) = wb.docs.by_path(&crate::docs::normalize_path(path))
+        && wb.docs.get(id).is_some_and(|d| d.is_ready())
+        && wb.active_doc_id() == Some(id)
+    {
+        wb.with_active(|v, d, m| {
+            let off = d.buffer.lsp_to_offset(pos.line, pos.character);
+            v.sels.set_single(Selection::cursor(off));
+            v.reveal(d, m, true);
+        });
+    }
+}
+
+fn line_text(wb: &Workbench, path: &Path, line: u32) -> Option<String> {
+    let id = wb.docs.by_path(&crate::docs::normalize_path(path))?;
+    let d = wb.docs.get(id)?;
+    if !d.is_ready() || line > d.buffer.max_row() {
+        return None;
+    }
+    Some(d.buffer.line(line).trim().to_string())
+}
+
+fn location_items(wb: &Workbench, locs: &[(PathBuf, Range)]) -> Vec<QuickItem> {
+    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    locs.iter()
+        .map(|(p, r)| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir = p
+                .parent()
+                .map(|d| match &root {
+                    Some(rt) => d.strip_prefix(rt).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| d.to_string_lossy().into_owned()),
+                    None => d.to_string_lossy().into_owned(),
+                })
+                .unwrap_or_default();
+            let text = line_text(wb, p, r.start.line).unwrap_or_default();
+            QuickItem {
+                label: if text.is_empty() { format!("{name}:{}", r.start.line + 1) } else { text },
+                description: format!("{name}:{}:{}  {dir}", r.start.line + 1, r.start.character + 1),
+                id: format!("{}\u{0}{}\u{0}{}", p.to_string_lossy(), r.start.line, r.start.character),
+                icon: Some(crate::icons::Icon::Files),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn parse_item_id(id: &str) -> Option<(PathBuf, Position)> {
+    let mut it = id.split('\u{0}');
+    let p = PathBuf::from(it.next()?);
+    let l = it.next()?.parse().ok()?;
+    let c = it.next()?.parse().ok()?;
+    Some((p, Position::new(l, c)))
+}
+
+fn word_at_caret(wb: &Workbench) -> String {
+    wb.active_doc_view()
+        .and_then(|(d, v)| d.buffer.word_range_at(v.sels.primary().head).map(|r| d.buffer.slice(r).into_owned()))
+        .unwrap_or_default()
+}
+
+pub fn on_response(wb: &mut Workbench, cx: &mut Cx, p: Pending, result: Value) {
+    match p {
+        Pending::Goto { kind } => {
+            let locs = parse_locations(&result);
+            match locs.len() {
+                0 => {
+                    let w = word_at_caret(wb);
+                    wb.notify(Level::Info, &format!("No {} found for '{w}'", kind.noun()));
+                }
+                1 => jump(wb, cx, &locs[0].0, locs[0].1.start),
+                n => {
+                    let items = location_items(wb, &locs);
+                    open_pick(wb, &format!("{n} {}s", kind.noun()), items, |wb, cx, it| {
+                        if let Some((p, pos)) = parse_item_id(&it.id) {
+                            jump(wb, cx, &p, pos);
+                        }
+                    });
+                }
+            }
+        }
+        Pending::References => {
+            let locs = parse_locations(&result);
+            if locs.is_empty() {
+                let w = word_at_caret(wb);
+                wb.notify(Level::Info, &format!("No references found for '{w}'"));
+                return;
+            }
+            let n = locs.len();
+            let items = location_items(wb, &locs);
+            open_pick(wb, &format!("{n} reference{}", if n == 1 { "" } else { "s" }), items, |wb, cx, it| {
+                if let Some((p, pos)) = parse_item_id(&it.id) {
+                    jump(wb, cx, &p, pos);
+                }
+            });
+        }
+        Pending::DocSymbols { doc } => show_document_symbols(wb, doc, &result),
+        Pending::WorkspaceSymbols { query } => {
+            let items = workspace_symbol_items(wb, &result);
+            let ours = wb.quick.as_ref().is_some_and(|q| q.input.placeholder == WS_PLACEHOLDER && q.text().trim() == query.trim());
+            if !ours {
+                return;
+            }
+            if let Some(q) = wb.quick.as_mut()
+                && let crate::quick_input::QuickMode::Pick { items: it, .. } = &mut q.mode
+            {
+                *it = items;
+                q.computed_for = None;
+                q.message = if it.is_empty() && !query.trim().is_empty() { "No matching workspace symbols".into() } else { String::new() };
+            }
+            crate::quick_input::refresh(wb);
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------- symbols
+
+pub fn document_symbols(wb: &mut Workbench) {
+    let Some((doc, uri, _, _)) = super::active_tracked(wb) else {
+        super::no_provider(wb, "document symbol");
+        return;
+    };
+    super::request(wb, doc, Pending::DocSymbols { doc }, |c| c.document_symbol(&uri));
+}
+
+struct Sym {
+    name: String,
+    detail: String,
+    kind: u8,
+    range: Range,
+}
+
+fn flatten(v: &Value, container: &str, out: &mut Vec<Sym>) {
+    let Some(a) = v.as_array() else { return };
+    for s in a {
+        let name = s["name"].as_str().unwrap_or("").to_string();
+        let kind = s["kind"].as_u64().unwrap_or(13) as u8;
+        let range = if s.get("selectionRange").is_some() {
+            serde_json::from_value::<Range>(s["selectionRange"].clone()).ok()
+        } else {
+            serde_json::from_value::<Range>(s["location"]["range"].clone()).ok()
+        };
+        let Some(range) = range else { continue };
+        let detail = s["detail"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+            .or_else(|| s["containerName"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| container.to_string());
+        out.push(Sym { name: name.clone(), detail, kind, range });
+        if let Some(ch) = s.get("children") {
+            flatten(ch, &name, out);
+        }
+    }
+}
+
+fn show_document_symbols(wb: &mut Workbench, doc: DocId, result: &Value) {
+    if wb.active_doc_id() != Some(doc) {
+        return;
+    }
+    let mut syms = Vec::new();
+    flatten(result, "", &mut syms);
+    syms.sort_by_key(|s| (s.range.start.line, s.range.start.character));
+    let items: Vec<QuickItem> = syms
+        .iter()
+        .map(|s| QuickItem {
+            label: s.name.clone(),
+            description: s.detail.lines().next().unwrap_or("").to_string(),
+            id: format!("{}:{}:{}:{}", s.range.start.line, s.range.start.character, s.range.end.line, s.range.end.character),
+            icon: Some(crate::icons::Icon::Symbol(s.kind)),
+            ..Default::default()
+        })
+        .collect();
+    // Remember where we were for cancel / history.
+    if let Some(v) = wb.active_view() {
+        let saved = (doc, v.sels.clone(), v.scroll.value());
+        wb.lsp.0.borrow_mut().doc_symbols_restore = Some(saved);
+    }
+    let n = items.len();
+    open_pick(wb, if n == 0 { "No symbols in this file" } else { "Go to symbol in editor (type to filter)" }, items, move |wb, _cx, it| {
+        let saved = wb.lsp.0.borrow_mut().doc_symbols_restore.take();
+        // Record the pre-preview location, then land on the symbol.
+        if let Some((d, sels, scroll)) = saved
+            && wb.active_doc_id() == Some(d)
+        {
+            let cur = wb.active_view().map(|v| (v.sels.clone(), v.scroll.value()));
+            wb.with_active(|v, _, _| {
+                v.sels = sels;
+                v.scroll.jump(scroll);
+            });
+            before_jump(wb);
+            if let Some((s2, sc2)) = cur {
+                wb.with_active(|v, _, _| {
+                    v.sels = s2;
+                    v.scroll.jump(sc2);
+                });
+            }
+        }
+        preview_symbol(wb, &it.id, true);
+    });
+    if let Some(q) = wb.quick.as_mut() {
+        q.hooks = QuickHooks {
+            on_move: Some(Rc::new(|wb: &mut Workbench, it: &QuickItem| preview_symbol(wb, &it.id, false))),
+            on_cancel: Some(Rc::new(|wb: &mut Workbench| {
+                let saved = wb.lsp.0.borrow_mut().doc_symbols_restore.take();
+                if let Some((d, sels, scroll)) = saved
+                    && wb.active_doc_id() == Some(d)
+                {
+                    wb.with_active(|v, _, _| {
+                        v.sels = sels;
+                        v.scroll.jump(scroll);
+                    });
+                }
+            })),
+            on_change: None,
+        };
+    }
+    // Preview the first item right away (VS Code does the same).
+    if let Some(id) = wb.quick.as_ref().and_then(|q| q.selected_item().map(|i| i.id.clone())) {
+        preview_symbol(wb, &id, false);
+    }
+}
+
+/// Select the symbol's name range (`l:c:l:c`) in the active editor.
+fn preview_symbol(wb: &mut Workbench, id: &str, select: bool) {
+    let v: Vec<u32> = id.split(':').filter_map(|x| x.parse().ok()).collect();
+    if v.len() != 4 {
+        return;
+    }
+    wb.with_active(|view, d, m| {
+        let a = d.buffer.lsp_to_offset(v[0], v[1]);
+        let b = d.buffer.lsp_to_offset(v[2], v[3]);
+        let _ = select;
+        view.sels.set_single(Selection::new(a, b));
+        view.reveal(d, m, true);
+    });
+}
+
+pub const WS_PLACEHOLDER: &str = "Type the name of a symbol to open.";
+
+pub fn workspace_symbols(wb: &mut Workbench) {
+    let doc = wb.active_doc_id().filter(|id| wb.lsp.0.borrow().docs.contains_key(id));
+    let doc = doc.or_else(|| wb.lsp.0.borrow().docs.keys().next().copied());
+    let Some(doc) = doc else {
+        super::no_provider(wb, "workspace symbol");
+        return;
+    };
+    wb.lsp.0.borrow_mut().ws_symbols_query = None;
+    open_pick(wb, WS_PLACEHOLDER, Vec::new(), |wb, cx, it| {
+        if let Some((p, pos)) = parse_item_id(&it.id) {
+            jump(wb, cx, &p, pos);
+        }
+    });
+    if let Some(q) = wb.quick.as_mut() {
+        q.hooks.on_change = Some(Rc::new(move |wb: &mut Workbench, text: &str| {
+            let query = text.trim().to_string();
+            {
+                let mut s = wb.lsp.0.borrow_mut();
+                if s.ws_symbols_query.as_deref() == Some(query.as_str()) {
+                    return;
+                }
+                s.ws_symbols_query = Some(query.clone());
+            }
+            let q2 = query.clone();
+            super::request(wb, doc, Pending::WorkspaceSymbols { query }, |c| c.workspace_symbol(&q2));
+        }));
+    }
+    crate::quick_input::refresh(wb);
+}
+
+fn workspace_symbol_items(wb: &Workbench, v: &Value) -> Vec<QuickItem> {
+    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let Some(a) = v.as_array() else { return Vec::new() };
+    a.iter()
+        .filter_map(|s| {
+            let name = s["name"].as_str()?.to_string();
+            let kind = s["kind"].as_u64().unwrap_or(13) as u8;
+            let uri = parse_uri(s["location"]["uri"].as_str()?).ok()?;
+            let path = uri_to_path(&uri)?;
+            let r: Option<Range> = serde_json::from_value(s["location"]["range"].clone()).ok();
+            let pos = r.map(|r| r.start).unwrap_or_default();
+            let rel = match &root {
+                Some(rt) => path.strip_prefix(rt).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned()),
+                None => path.to_string_lossy().into_owned(),
+            };
+            let container = s["containerName"].as_str().unwrap_or("");
+            Some(QuickItem {
+                label: name,
+                description: if container.is_empty() { rel } else { format!("{container}  {rel}") },
+                id: format!("{}\u{0}{}\u{0}{}", path.to_string_lossy(), pos.line, pos.character),
+                icon: Some(crate::icons::Icon::Symbol(kind)),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------- mouse
+
+/// ctrl+hover underlines the word (link), ctrl+click goes to its definition.
+pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+    let m = wb.m;
+    let (pos, mods, down) = match ev {
+        Event::MouseMove { pos, mods } => (*pos, *mods, false),
+        Event::MouseDown { button: MouseButton::Left, pos, mods, click_count: 1 } => (*pos, *mods, true),
+        _ => return false,
+    };
+    let hit = (|| {
+        let g = wb.groups.get(wb.active_group)?;
+        if !g.body.contains(pos) {
+            return None;
+        }
+        let v = g.active_view()?;
+        if !v.geo.text.contains(pos) || v.find.hit(pos).is_some() {
+            return None;
+        }
+        let d = wb.docs.get(v.doc)?;
+        if !d.is_ready() {
+            return None;
+        }
+        let off = v.offset_at(d, pos, &m);
+        let w = d.buffer.word_range_at(off).filter(|r| r.end > r.start && r.start <= off && off < r.end)?;
+        Some((v.doc, off, w))
+    })();
+    let tracked = hit.as_ref().is_some_and(|(d, _, _)| wb.lsp.0.borrow().docs.contains_key(d));
+    if !down {
+        let want = if mods.ctrl && tracked { hit.as_ref().map(|(d, _, w)| (*d, w.clone())) } else { None };
+        let mut s = wb.lsp.0.borrow_mut();
+        if s.link != want {
+            s.link = want.clone();
+            cx.request_redraw();
+        }
+        drop(s);
+        if want.is_some() {
+            cx.set_cursor(ferrum_gfx::CursorIcon::Pointer);
+            return true;
+        }
+        return false;
+    }
+    if mods.ctrl
+        && !mods.alt
+        && !mods.shift
+        && let Some((_, off, _)) = hit
+        && tracked
+    {
+        wb.with_active(|v, _, _| v.sels.set_single(Selection::cursor(off)));
+        wb.lsp.0.borrow_mut().link = None;
+        goto(wb, GotoKind::Definition);
+        cx.request_redraw();
+        return true;
+    }
+    false
+}

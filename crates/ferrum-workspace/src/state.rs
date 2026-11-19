@@ -1,0 +1,152 @@
+//! Small persisted UI state (recent folders, per-workspace tabs, window size).
+
+use crate::settings::config_dir;
+use crate::util::write_atomic;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const MAX_RECENT: usize = 20;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabState {
+    pub path: PathBuf,
+    /// 0-based cursor position (byte column).
+    pub line: u32,
+    pub column: u32,
+    pub scroll_top: f32,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceState {
+    pub open_tabs: Vec<TabState>,
+    pub active_tab: Option<usize>,
+    pub expanded_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowState {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        WindowState { x: None, y: None, width: 1280, height: 800, maximized: false }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    /// Most recent first.
+    pub recent_folders: Vec<PathBuf>,
+    /// Keyed by workspace folder path.
+    pub workspaces: BTreeMap<String, WorkspaceState>,
+    pub window: Option<WindowState>,
+    /// Folder the last file / folder dialog ended in (start folder of the next one).
+    pub last_dialog_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    pub fn add_recent_folder(&mut self, p: &Path) {
+        self.recent_folders.retain(|x| x != p);
+        self.recent_folders.insert(0, p.to_path_buf());
+        self.recent_folders.truncate(MAX_RECENT);
+    }
+
+    pub fn workspace(&self, root: &Path) -> Option<&WorkspaceState> {
+        self.workspaces.get(root.to_string_lossy().as_ref())
+    }
+
+    pub fn workspace_mut(&mut self, root: &Path) -> &mut WorkspaceState {
+        self.workspaces.entry(root.to_string_lossy().into_owned()).or_default()
+    }
+}
+
+pub struct StateStore {
+    path: PathBuf,
+    pub state: AppState,
+}
+
+impl StateStore {
+    /// Load `path`; a missing or corrupt file yields default state.
+    pub fn load(path: PathBuf) -> StateStore {
+        let state = match crate::safe_read::read_to_string(&path, &crate::safe_read::ReadPolicy::config().with_max(64 * 1024 * 1024)) {
+            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
+                log::warn!("ignoring corrupt state file {}: {e}", path.display());
+                AppState::default()
+            }),
+            Err(crate::safe_read::ReadError::NotFound) => AppState::default(),
+            Err(e) => {
+                log::warn!("ignoring state file {}: {e}", path.display());
+                AppState::default()
+            }
+        };
+        StateStore { path, state }
+    }
+
+    /// `~/.config/ferrum/state.json`.
+    pub fn load_default() -> StateStore {
+        Self::load(config_dir().join("state.json"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let text = serde_json::to_string_pretty(&self.state)?;
+        write_atomic(&self.path, text.as_bytes())?;
+        Ok(())
+    }
+
+    /// Snapshot and write on a background thread (use from the UI thread).
+    pub fn save_in_background(&self) {
+        let (path, state) = (self.path.clone(), self.state.clone());
+        std::thread::spawn(move || {
+            let r = serde_json::to_string_pretty(&state)
+                .map_err(anyhow::Error::from)
+                .and_then(|t| write_atomic(&path, t.as_bytes()).map_err(Into::into));
+            if let Err(e) = r {
+                log::warn!("saving state failed: {e}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_recent_and_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/state.json");
+        let mut s = StateStore::load(p.clone());
+        assert_eq!(s.state, AppState::default());
+        for i in 0..25 {
+            s.state.add_recent_folder(Path::new(&format!("/f{i}")));
+        }
+        s.state.add_recent_folder(Path::new("/f10"));
+        assert_eq!(s.state.recent_folders.len(), MAX_RECENT);
+        assert_eq!(s.state.recent_folders[0], Path::new("/f10"));
+        let ws = s.state.workspace_mut(Path::new("/proj"));
+        ws.open_tabs.push(TabState { path: "/proj/a.rs".into(), line: 3, column: 7, ..Default::default() });
+        ws.active_tab = Some(0);
+        s.state.window = Some(WindowState { width: 900, ..Default::default() });
+        s.save().unwrap();
+        let s2 = StateStore::load(p.clone());
+        assert_eq!(s2.state, s.state);
+        assert_eq!(s2.state.workspace(Path::new("/proj")).unwrap().open_tabs[0].column, 7);
+        std::fs::write(&p, "garbage").unwrap();
+        assert_eq!(StateStore::load(p).state, AppState::default());
+    }
+}

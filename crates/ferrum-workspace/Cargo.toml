@@ -1,0 +1,31 @@
+[package]
+name = "ferrum-workspace"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+log = "0.4"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+nucleo-matcher = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "3"
+# `coinit_apartmentthreaded` only affects the Windows backend (IFileOperation wants an STA;
+# it is also compatible with the OLE STA winit sets up on the UI thread).
+trash = { version = "5", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
+dirs = "7"
+ferrum-platform = { path = "../ferrum-platform" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,460 @@
+//! Workbench commands (files, views, layout, pickers, preferences).
+
+use super::{Command, CommandRegistry};
+use crate::explorer::{self, Explorer};
+use crate::notify::Level;
+use crate::quick_input::{self, QuickItem};
+use crate::workbench::views::with_sidebar_of;
+use crate::workbench::{Focus, OpenOptions, Workbench};
+use ferrum_gfx::Cx;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+fn arg_path(wb: &Workbench, a: &Value) -> Option<PathBuf> {
+    if let Some(p) = a.get("path").and_then(Value::as_str) {
+        return Some(PathBuf::from(p));
+    }
+    if wb.focus == Focus::Sidebar
+        && let Some(i) = wb.sidebar.index_of(explorer::ID)
+        && wb.sidebar.active == i
+    {
+        // Selected explorer entry (read without taking the view out).
+        return None;
+    }
+    wb.active_doc_view().and_then(|(d, _)| d.path().map(Path::to_path_buf))
+}
+
+fn explorer_path(wb: &mut Workbench, a: &Value) -> Option<PathBuf> {
+    arg_path(wb, a).or_else(|| with_sidebar_of::<Explorer, _>(wb, explorer::ID, |e, _| e.selected_path()).flatten())
+}
+
+fn with_explorer(wb: &mut Workbench, f: impl FnOnce(&mut Explorer, &mut Workbench)) {
+    with_sidebar_of::<Explorer, _>(wb, explorer::ID, f);
+}
+
+fn open_settings_file(wb: &mut Workbench, cx: &mut Cx, path: PathBuf, template: &str) {
+    if !path.exists() {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if let Err(e) = std::fs::write(&path, template) {
+            wb.notify(Level::Error, &format!("Cannot create {}: {e}", path.display()));
+            return;
+        }
+    }
+    wb.open_file(cx, &path, OpenOptions::default());
+}
+
+fn toggle_panel_view(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    let Some(i) = wb.panel.index_of(id) else {
+        wb.notify(Level::Info, &format!("'{id}' is not available yet."));
+        return;
+    };
+    if wb.panel.visible && wb.panel.active == i && wb.focus == Focus::Panel {
+        wb.panel.visible = false;
+        wb.focus_editor(cx);
+    } else {
+        wb.panel.active = i;
+        wb.focus_panel(cx);
+    }
+}
+
+fn show_sidebar_view(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    match wb.sidebar.index_of(id) {
+        Some(i) => {
+            wb.sidebar.active = i;
+            wb.focus_sidebar(cx);
+        }
+        None => wb.notify(Level::Info, "This view is not available yet."),
+    }
+}
+
+fn zoom(wb: &mut Workbench, cx: &mut Cx, delta: f32) {
+    wb.zoom_level = if delta == 0.0 { 0.0 } else { (wb.zoom_level + delta).clamp(-5.0, 8.0) };
+    wb.recompute_metrics(cx);
+    cx.text().clear_cache();
+}
+
+fn eol_picker(wb: &mut Workbench) {
+    let items = vec![
+        QuickItem { label: "LF".into(), id: "lf".into(), ..Default::default() },
+        QuickItem { label: "CRLF".into(), id: "crlf".into(), ..Default::default() },
+    ];
+    quick_input::open_pick(wb, "Select End of Line Sequence", items, |wb, _cx, it| {
+        let le = if it.id == "crlf" { ferrum_text::LineEnding::Crlf } else { ferrum_text::LineEnding::Lf };
+        if let Some(id) = wb.active_doc_id()
+            && let Some(d) = wb.docs.get_mut(id)
+        {
+            d.buffer.set_line_ending(le);
+        }
+    });
+}
+
+fn indentation_picker(wb: &mut Workbench) {
+    let mut items = vec![
+        QuickItem { label: "Indent Using Spaces".into(), id: "spaces".into(), ..Default::default() },
+        QuickItem { label: "Indent Using Tabs".into(), id: "tabs".into(), ..Default::default() },
+    ];
+    for n in [2, 4, 8] {
+        items.push(QuickItem {
+            label: format!("Tab Size: {n}"),
+            id: format!("size{n}"),
+            ..Default::default()
+        });
+    }
+    quick_input::open_pick(wb, "Select Action", items, |wb, _cx, it| {
+        let Some(id) = wb.active_doc_id() else { return };
+        let Some(d) = wb.docs.get_mut(id) else { return };
+        let b = &mut d.buffer;
+        match it.id.as_str() {
+            "spaces" => b.indent = ferrum_text::IndentStyle::Spaces(b.tab_width),
+            "tabs" => b.indent = ferrum_text::IndentStyle::Tabs,
+            s => {
+                if let Some(n) = s.strip_prefix("size").and_then(|n| n.parse::<u32>().ok()) {
+                    b.tab_width = n;
+                    if let ferrum_text::IndentStyle::Spaces(_) = b.indent {
+                        b.indent = ferrum_text::IndentStyle::Spaces(n);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn recent_picker(wb: &mut Workbench) {
+    let items: Vec<QuickItem> = wb
+        .store
+        .state
+        .recent_folders
+        .iter()
+        .map(|p| QuickItem {
+            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            description: p.to_string_lossy().into_owned(),
+            id: p.to_string_lossy().into_owned(),
+            icon: Some(crate::icons::Icon::Files),
+            ..Default::default()
+        })
+        .collect();
+    quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| {
+        let p = PathBuf::from(&it.id);
+        wb.open_folder(cx, &p, true);
+    });
+}
+
+fn copy_path(wb: &mut Workbench, cx: &mut Cx, a: &Value, relative: bool) {
+    let Some(p) = explorer_path(wb, a) else { return };
+    let s = match (&wb.workspace, relative) {
+        (Some(ws), true) => p.strip_prefix(&ws.root).unwrap_or(&p).to_string_lossy().into_owned(),
+        _ => p.to_string_lossy().into_owned(),
+    };
+    cx.clipboard_set(s);
+}
+
+/// Explorer delete. `files.enableTrash` / `explorer.confirmDelete` come from the
+/// trust-aware settings (user layer while the folder is untrusted) and the dialog states
+/// the mode that will actually be used; a permanent delete always asks.
+fn delete_file(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let Some(p) = explorer_path(wb, a) else { return };
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&n), 80)).unwrap_or_default();
+    let trash = wb.settings.get_bool("files.enableTrash");
+    let dir = p.is_dir();
+    let doit = move |wb: &mut Workbench, _cx: &mut Cx| {
+        if let Some(ws) = wb.workspace.as_mut() {
+            if trash {
+                ws.tree.delete(&p);
+            } else {
+                ws.tree.delete_permanently(&p);
+            }
+        }
+    };
+    let what = if dir { format!("'{name}' and its contents") } else { format!("'{name}'") };
+    if trash && !wb.editor.confirm_delete {
+        doit(wb, cx);
+        return;
+    }
+    let (msg, detail, button) = if trash {
+        (
+            format!("Are you sure you want to delete {what}?"),
+            "You can restore it from the Trash.".to_string(),
+            "Move to Trash",
+        )
+    } else {
+        (
+            format!("Are you sure you want to permanently delete {what}?"),
+            "Trash is disabled (files.enableTrash): this cannot be undone.".to_string(),
+            "Delete Permanently",
+        )
+    };
+    let m = crate::modal::Modal::new(&msg, &detail, &[button, "Cancel"], 1, move |wb, cx, c| {
+        if c == 0 {
+            doit(wb, cx);
+        }
+    });
+    // Moving to the trash is recoverable (the safe default, as in VS Code); a permanent
+    // delete is dangerous: Cancel is the default and it needs a focus move + Enter.
+    wb.show_modal(if trash { m.safe_default(0) } else { m.irreversible(0) });
+}
+
+pub fn register(r: &mut CommandRegistry) {
+    let c = |id: &str, title: &str, cat: &str, h: fn(&mut Workbench, &mut Cx, &Value)| {
+        let cmd = Command::new(id, title, h);
+        if cat.is_empty() { cmd } else { cmd.category(cat) }
+    };
+    // Quick input.
+    r.register(c("workbench.action.showCommands", "Show All Commands", "", |wb, _, _| quick_input::open_commands(wb)));
+    r.register(c("workbench.action.quickOpen", "Go to File...", "", |wb, _, _| quick_input::open_files(wb, "")));
+    r.register(c("workbench.action.gotoLine", "Go to Line/Column...", "", |wb, _, _| quick_input::open_goto_line(wb)));
+    r.register(c("workbench.action.selectTheme", "Color Theme", "Preferences", |wb, _, _| quick_input::open_themes(wb)));
+    r.register(c("workbench.action.editor.changeLanguageMode", "Change Language Mode", "", |wb, _, _| {
+        if wb.active_view().is_some() {
+            quick_input::open_languages(wb)
+        }
+    }));
+    r.register(c("workbench.action.editor.changeEOL", "Change End of Line Sequence", "", |wb, _, _| eol_picker(wb)));
+    r.register(Command::new("ferrum.toggleEOL", "Toggle End of Line Sequence (LF/CRLF)", |wb, _, _| {
+        if let Some(id) = wb.active_doc_id()
+            && let Some(d) = wb.docs.get_mut(id)
+            && d.is_ready()
+        {
+            let next = match d.buffer.line_ending() {
+                ferrum_text::LineEnding::Lf => ferrum_text::LineEnding::Crlf,
+                ferrum_text::LineEnding::Crlf => ferrum_text::LineEnding::Lf,
+            };
+            d.buffer.set_line_ending(next);
+        }
+    }));
+    r.register(c("editor.action.changeIndentation", "Change Indentation", "", |wb, _, _| indentation_picker(wb)));
+    r.register(c("workbench.action.editor.changeEncoding", "Change File Encoding", "", |wb, _, _| {
+        wb.notify(Level::Info, "Changing the encoding is not supported yet; files are saved in their original encoding.");
+    }));
+    r.register(c("workbench.action.openRecent", "Open Recent...", "File", |wb, _, _| recent_picker(wb)));
+    // Files.
+    r.register(c("workbench.action.files.newUntitledFile", "New Untitled Text File", "File", |wb, cx, _| {
+        let id = wb.docs.new_untitled();
+        let vid = wb.alloc_view_id();
+        if let Some(d) = wb.docs.get_mut(id) {
+            d.views += 1;
+        }
+        let g = wb.active_group;
+        wb.groups[g].add(crate::tabs::Tab { view: crate::editor::EditorView::new(vid, id), preview: false }, |_| false);
+        wb.focus = Focus::Editor;
+        wb.reset_blink(cx);
+    }));
+    // System dialogs (or the built-in simple dialog), see `dialogs`.
+    r.register(c("workbench.action.files.openFile", "Open File...", "File", |wb, cx, _| crate::dialogs::open_file(wb, cx)));
+    r.register(c("workbench.action.files.openFolder", "Open Folder...", "File", |wb, cx, _| crate::dialogs::open_folder(wb, cx)));
+    r.register(c("workbench.action.files.save", "Save", "File", |wb, cx, _| wb.save_active(cx, false)));
+    r.register(c("workbench.action.files.saveAs", "Save As...", "File", |wb, cx, _| wb.save_active(cx, true)));
+    r.register(c("workbench.action.files.saveAll", "Save All", "File", |wb, cx, _| wb.save_all_dirty(cx, true)));
+    r.register(c("workbench.action.files.revert", "Revert File", "File", |wb, _, _| {
+        if let Some(id) = wb.active_doc_id()
+            && let Some(p) = wb.docs.get(id).and_then(|d| d.path().map(Path::to_path_buf))
+        {
+            // Mark the disk stamp unknown so the reload is applied, then treat as clean.
+            if let Some(d) = wb.docs.get_mut(id) {
+                d.disk = None;
+                if let Ok(s) = d.buffer.save_snapshot() {
+                    d.buffer.mark_saved(s.state_id);
+                }
+            }
+            wb.docs.check_external(&p);
+        }
+    }));
+    r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {
+        let next = if wb.editor.auto_save == "off" { "afterDelay" } else { "off" };
+        if let Err(e) = wb.settings.set_user("files.autoSave", Value::String(next.into())) {
+            wb.notify(Level::Error, &format!("Could not update settings: {e:#}"));
+        } else {
+            wb.editor.auto_save = next.into();
+        }
+    }));
+    r.register(c("workbench.action.closeActiveEditor", "Close Editor", "View", |wb, cx, _| wb.close_active(cx)));
+    r.register(c("workbench.action.closeAllEditors", "Close All Editors", "View", |wb, cx, _| wb.close_all(cx, false)));
+    r.register(c("workbench.action.closeOtherEditors", "Close Other Editors in Group", "View", |wb, cx, _| {
+        let g = &wb.groups[wb.active_group];
+        let keep = g.active_view().map(|v| v.id);
+        let ids: Vec<_> = g.tabs.iter().map(|t| t.view.id).filter(|id| Some(*id) != keep).collect();
+        for id in ids {
+            wb.close_view(cx, id, false);
+        }
+    }));
+    r.register(c("workbench.action.closeUnmodifiedEditors", "Close Saved Editors in Group", "View", |wb, cx, _| {
+        let ids: Vec<_> = wb.groups[wb.active_group]
+            .tabs
+            .iter()
+            .filter(|t| !wb.docs.get(t.view.doc).is_some_and(|d| d.is_dirty()))
+            .map(|t| t.view.id)
+            .collect();
+        for id in ids {
+            wb.close_view(cx, id, false);
+        }
+    }));
+    r.register(c("workbench.action.reopenClosedEditor", "Reopen Closed Editor", "View", |wb, cx, _| wb.reopen_closed(cx)));
+    r.register(c("workbench.action.keepEditor", "Keep Editor", "View", |wb, _, _| {
+        let g = wb.active_group;
+        if let Some(t) = wb.groups[g].active_tab_mut() {
+            t.preview = false;
+        }
+    }));
+    r.register(c("workbench.action.nextEditor", "Open Next Editor", "View", |wb, cx, _| {
+        let g = &mut wb.groups[wb.active_group];
+        if !g.tabs.is_empty() {
+            let n = (g.active + 1) % g.tabs.len();
+            g.activate(n);
+        }
+        wb.reset_blink(cx);
+    }));
+    r.register(c("workbench.action.previousEditor", "Open Previous Editor", "View", |wb, cx, _| {
+        let g = &mut wb.groups[wb.active_group];
+        if !g.tabs.is_empty() {
+            let n = (g.active + g.tabs.len() - 1) % g.tabs.len();
+            g.activate(n);
+        }
+        wb.reset_blink(cx);
+    }));
+    for (id, title) in [
+        ("workbench.action.openNextRecentlyUsedEditorInGroup", "Open Next Recently Used Editor in Group"),
+        ("workbench.action.openPreviousRecentlyUsedEditorInGroup", "Open Previous Recently Used Editor in Group"),
+    ] {
+        r.register(Command::new(id, title, |wb, cx, _| {
+            let g = &mut wb.groups[wb.active_group];
+            if let Some(&vid) = g.mru.get(1)
+                && let Some(i) = g.index_of_view(vid)
+            {
+                g.activate(i);
+            }
+            wb.reset_blink(cx);
+        }).category("View"));
+    }
+    r.register(c("workbench.action.splitEditor", "Split Editor", "View", |wb, cx, _| wb.split_editor(cx)));
+    r.register(c("workbench.action.focusFirstEditorGroup", "Focus First Editor Group", "View", |wb, cx, _| wb.focus_group(0, cx)));
+    r.register(c("workbench.action.focusSecondEditorGroup", "Focus Second Editor Group", "View", |wb, cx, _| wb.focus_group(1, cx)));
+    r.register(c("workbench.action.focusThirdEditorGroup", "Focus Third Editor Group", "View", |wb, cx, _| wb.focus_group(2, cx)));
+    r.register(c("workbench.action.focusLeftGroup", "Focus Left Editor Group", "View", |wb, cx, _| {
+        let i = wb.active_group.saturating_sub(1);
+        wb.focus_group(i, cx)
+    }));
+    r.register(c("workbench.action.focusRightGroup", "Focus Right Editor Group", "View", |wb, cx, _| {
+        let i = (wb.active_group + 1).min(wb.groups.len() - 1);
+        wb.focus_group(i, cx)
+    }));
+    r.register(c("workbench.action.focusActiveEditorGroup", "Focus Active Editor Group", "View", |wb, cx, _| wb.focus_editor(cx)));
+    r.register(c("workbench.action.focusSideBar", "Focus into Primary Side Bar", "View", |wb, cx, _| wb.focus_sidebar(cx)));
+    // Layout.
+    r.register(c("workbench.action.toggleSidebarVisibility", "Toggle Primary Side Bar Visibility", "View", |wb, cx, _| {
+        wb.sidebar.visible = !wb.sidebar.visible;
+        if !wb.sidebar.visible && wb.focus == Focus::Sidebar {
+            wb.focus_editor(cx);
+        }
+    }));
+    r.register(c("workbench.action.togglePanel", "Toggle Panel Visibility", "View", |wb, cx, _| {
+        wb.panel.visible = !wb.panel.visible;
+        if wb.panel.visible {
+            wb.focus_panel(cx);
+        } else if wb.focus == Focus::Panel {
+            wb.focus_editor(cx);
+        }
+    }));
+    r.register(c("workbench.action.toggleMaximizedPanel", "Toggle Maximized Panel", "View", |wb, _, _| {
+        wb.panel_maximized = !wb.panel_maximized;
+        wb.panel.visible = true;
+    }));
+    r.register(c("workbench.action.output.toggleOutput", "Toggle Output", "View", |wb, cx, _| toggle_panel_view(wb, cx, crate::output::ID)));
+    r.register(c("workbench.actions.view.problems", "Focus on Problems View", "View", |wb, cx, _| toggle_panel_view(wb, cx, "workbench.panel.markers")));
+    r.register(c("workbench.view.explorer", "Show Explorer", "View", |wb, cx, _| show_sidebar_view(wb, cx, explorer::ID)));
+    r.register(c("workbench.action.zoomIn", "Zoom In", "View", |wb, cx, _| zoom(wb, cx, 1.0)));
+    r.register(c("workbench.action.zoomOut", "Zoom Out", "View", |wb, cx, _| zoom(wb, cx, -1.0)));
+    r.register(c("workbench.action.zoomReset", "Reset Zoom", "View", |wb, cx, _| zoom(wb, cx, 0.0)));
+    r.register(c("editor.action.toggleWordWrap", "Toggle Word Wrap", "View", |wb, _, _| {
+        wb.notify(Level::Info, "Word wrap is not supported yet.");
+    }));
+    // Preferences.
+    r.register(c("workbench.action.openSettingsJson", "Open User Settings (JSON)", "Preferences", |wb, cx, _| {
+        let p = wb.settings.user_path().to_path_buf();
+        open_settings_file(wb, cx, p, "{\n    \n}\n");
+    }));
+    r.register(c("workbench.action.openSettings", "Open Settings", "Preferences", |wb, cx, _| {
+        wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
+    }));
+    r.register(c("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)", "Preferences", |wb, cx, _| {
+        let p = crate::workbench::keybindings_path();
+        open_settings_file(wb, cx, p, "// Place your key bindings in this file to override the defaults\n[\n]\n");
+    }));
+    r.register(c("workbench.action.quit", "Quit", "File", |wb, cx, _| wb.request_quit(cx)));
+    r.register(c("workbench.action.showAboutDialog", "About", "Help", |wb, _, _| {
+        wb.notify(Level::Info, &format!("Ferrum {} - a native code editor.", env!("CARGO_PKG_VERSION")));
+    }));
+    r.register(c("notifications.clearAll", "Clear All Notifications", "Notifications", |wb, _, _| wb.toasts.clear()));
+    r.register(c("notifications.hideToasts", "Hide Notification Toasts", "Notifications", |wb, _, _| wb.toasts.clear()));
+    // Explorer / lists.
+    r.register(Command::new("list.focusUp", "List Focus Up", |wb, _, _| with_explorer(wb, |e, wb| e.move_focus(wb, -1))).hidden());
+    r.register(Command::new("list.focusDown", "List Focus Down", |wb, _, _| with_explorer(wb, |e, wb| e.move_focus(wb, 1))).hidden());
+    r.register(Command::new("list.focusPageUp", "List Page Up", |wb, _, _| with_explorer(wb, |e, wb| {
+        let n = e.page_rows();
+        e.move_focus(wb, -n)
+    })).hidden());
+    r.register(Command::new("list.focusPageDown", "List Page Down", |wb, _, _| with_explorer(wb, |e, wb| {
+        let n = e.page_rows();
+        e.move_focus(wb, n)
+    })).hidden());
+    r.register(Command::new("list.focusFirst", "List Focus First", |wb, _, _| with_explorer(wb, |e, wb| e.focus_edge(wb, false))).hidden());
+    r.register(Command::new("list.focusLast", "List Focus Last", |wb, _, _| with_explorer(wb, |e, wb| e.focus_edge(wb, true))).hidden());
+    r.register(Command::new("list.collapse", "List Collapse", |wb, _, _| with_explorer(wb, |e, wb| e.collapse(wb))).hidden());
+    r.register(Command::new("list.expand", "List Expand", |wb, _, _| with_explorer(wb, |e, wb| e.expand(wb))).hidden());
+    r.register(Command::new("list.toggleExpand", "List Toggle Expand", |wb, _, _| with_explorer(wb, |e, wb| e.toggle(wb))).hidden());
+    r.register(Command::new("list.select", "List Select", |wb, cx, _| {
+        with_sidebar_of::<Explorer, _>(wb, explorer::ID, |e, wb| e.select(wb, cx));
+    }).hidden());
+    r.register(c("explorer.newFile", "New File...", "File", |wb, cx, a| {
+        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        wb.focus_sidebar(cx);
+        if let Some(i) = wb.sidebar.index_of(explorer::ID) {
+            wb.sidebar.active = i;
+        }
+        with_explorer(wb, |e, wb| e.start_new(wb, false, at.as_deref()));
+    }));
+    r.register(c("explorer.newFolder", "New Folder...", "File", |wb, cx, a| {
+        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        wb.focus_sidebar(cx);
+        with_explorer(wb, |e, wb| e.start_new(wb, true, at.as_deref()));
+    }));
+    r.register(c("renameFile", "Rename", "Explorer", |wb, cx, a| {
+        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        wb.focus_sidebar(cx);
+        with_explorer(wb, |e, wb| e.start_rename(wb, at.as_deref()));
+    }));
+    r.register(c("deleteFile", "Delete", "Explorer", delete_file));
+    r.register(c("copyFilePath", "Copy Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, false)));
+    r.register(c("copyRelativeFilePath", "Copy Relative Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, true)));
+    r.register(c("revealFileInOS", "Reveal in File Manager", "File", |wb, _, a| {
+        let Some(p) = explorer_path(wb, a) else { return };
+        let dir = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
+        // Unix: `xdg-open <dir>`; Windows: ShellExecuteW on the absolute folder (never a shell).
+        if let Err(e) = ferrum_platform::open::open_folder(&dir) {
+            wb.notify(Level::Error, &format!("Could not open file manager: {e}"));
+        }
+    }));
+    r.register(c("workbench.files.action.collapseExplorerFolders", "Collapse Folders in Explorer", "File", |wb, _, _| {
+        if let Some(ws) = wb.workspace.as_mut() {
+            for p in ws.tree.expanded_paths() {
+                ws.tree.collapse(&p);
+            }
+        }
+    }));
+    r.register(c("workbench.files.action.refreshFilesExplorer", "Refresh Explorer", "File", |wb, _, _| {
+        if let Some(ws) = wb.workspace.as_mut() {
+            ws.tree.refresh_all();
+            ws.finder.refresh();
+        }
+    }));
+    r.register(c("workbench.files.action.showActiveFileInExplorer", "Reveal Active File in Explorer View", "File", |wb, cx, _| {
+        if let Some(p) = wb.active_doc_view().and_then(|(d, _)| d.path().map(Path::to_path_buf)) {
+            wb.sidebar.visible = true;
+            if let Some(i) = wb.sidebar.index_of(explorer::ID) {
+                wb.sidebar.active = i;
+            }
+            wb.reveal_in_explorer(&p);
+            wb.focus_sidebar(cx);
+        }
+    }));
+}

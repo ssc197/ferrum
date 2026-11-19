@@ -1,0 +1,99 @@
+//! Inline diff view: a read-only editor tab titled `file (Working Tree)` whose text is the
+//! working file with removed HEAD lines interleaved. Added rows get a green tint / bar,
+//! removed rows a red one (see the extension in `scm/mod.rs`).
+
+use super::{DiffRow, Shared};
+use crate::docs::bus::EditOrigin;
+use crate::workbench::{OpenOptions, Workbench};
+use ferrum_gfx::Cx;
+use ferrum_workspace::git::diff_hunks;
+use std::path::Path;
+
+/// Merged text + per-row marks. Pure; unit tested.
+pub fn build(head: &str, work: &str) -> (String, Vec<(u32, DiffRow)>) {
+    let head = head.replace("\r\n", "\n");
+    let work = work.replace("\r\n", "\n");
+    let old: Vec<&str> = head.split_inclusive('\n').collect();
+    let new: Vec<&str> = work.split_inclusive('\n').collect();
+    let hunks = diff_hunks(&head, &work);
+    let mut out = String::new();
+    let mut marks = Vec::new();
+    let mut row = 0u32;
+    let mut push = |out: &mut String, line: &str, mark: Option<DiffRow>| {
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push('\n');
+        }
+        if let Some(m) = mark {
+            marks.push((row, m));
+        }
+        row += 1;
+    };
+    let mut ni = 0usize;
+    for h in &hunks {
+        while ni < h.new_start.min(new.len()) {
+            push(&mut out, new[ni], None);
+            ni += 1;
+        }
+        for l in old.iter().skip(h.old_start).take(h.old_lines) {
+            push(&mut out, l, Some(DiffRow::Removed));
+        }
+        for l in new.iter().skip(h.new_start).take(h.new_lines) {
+            push(&mut out, l, Some(DiffRow::Added));
+        }
+        ni = h.new_start + h.new_lines;
+    }
+    while ni < new.len() {
+        push(&mut out, new[ni], None);
+        ni += 1;
+    }
+    (out, marks)
+}
+
+/// Create / refresh the diff document and open it in a (preview) tab. The document is
+/// virtual (no file identity: LSP, search, session and reopen-closed skip it) and is
+/// refreshed through the workbench edit path, so views keep valid selections.
+pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &Path, head: Option<String>, work: Option<String>) {
+    let (text, marks) = build(head.as_deref().unwrap_or(""), work.as_deref().unwrap_or(""));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let id = wb.docs.open_virtual(&format!("diff:{}", path.display()), &format!("{name} (Working Tree)"), "Diff view");
+    let lang = wb.docs.registry.detect(Some(path), None);
+    shared.borrow_mut().diffs.insert(id, marks);
+    if let Err(e) = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), EditOrigin::Virtual) {
+        log::warn!("diff view refresh: {e}");
+    }
+    wb.docs.mark_clean(id);
+    if wb.docs.get(id).is_some_and(|d| d.language.id != lang.id) {
+        wb.docs.set_language(id, lang);
+    }
+    wb.open_doc(cx, id, OpenOptions { preview: true, focus: false, ..Default::default() });
+    // The first changed row is more useful than the top of the file.
+    let first = shared.borrow().diffs.get(&id).and_then(|m| m.first().map(|(r, _)| *r));
+    if let Some(r) = first
+        && let Some(i) = wb.groups[wb.active_group].index_of_doc(id)
+    {
+        wb.groups[wb.active_group].tabs[i].view.goto_on_load = Some((r.saturating_sub(3) + 1, 1));
+        wb.apply_pending_view_state(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_removed_and_added_rows() {
+        let (t, m) = build("a\nb\nc\n", "a\nB\nc\nd\n");
+        assert_eq!(t, "a\nb\nB\nc\nd\n");
+        assert_eq!(m, vec![(1, DiffRow::Removed), (2, DiffRow::Added), (4, DiffRow::Added)]);
+    }
+
+    #[test]
+    fn untracked_is_all_added_and_deleted_all_removed() {
+        let (t, m) = build("", "x\ny");
+        assert_eq!(t, "x\ny\n");
+        assert_eq!(m.len(), 2);
+        let (_, m) = build("x\n", "");
+        assert_eq!(m, vec![(0, DiffRow::Removed)]);
+    }
+}

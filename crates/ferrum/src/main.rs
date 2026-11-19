@@ -1,0 +1,132 @@
+//! Ferrum: a native code editor with VS Code's UX.
+//!
+//! `ferrum [paths...]` opens a window. `ferrum --screenshot out.png [--size WxH]
+//! [--scale S] [--script file] [--no-render] [paths...]` runs headlessly (see `script.rs`).
+//!
+//! Windows release builds use the GUI subsystem (no console window when started from
+//! Explorer); output of `--script` / `--screenshot` / `--help` runs still reaches the
+//! terminal they were started from (`attach_parent_console`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use ferrum::{app, applog, script, theme, workbench};
+
+use ferrum_gfx::{Color, Size, WindowConfig};
+use std::path::PathBuf;
+use workbench::StartOptions;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [PATH[:LINE[:COL]]...]"
+    );
+    std::process::exit(2);
+}
+
+fn main() {
+    let started = std::time::Instant::now();
+    #[cfg(windows)]
+    ferrum_platform::console::attach_parent_console();
+    let mut screenshot: Option<PathBuf> = None;
+    let mut script: Option<PathBuf> = None;
+    let mut size: Option<Size> = None;
+    let mut scale = 1.0f32;
+    let mut no_render = false;
+    let mut windowed = std::env::var_os("FERRUM_SCRIPT_WINDOWED").is_some_and(|v| v != "0");
+    let mut paths = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--screenshot" => screenshot = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--script" => script = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--size" => {
+                let s = args.next().unwrap_or_else(|| usage());
+                let (w, h) = s.split_once('x').unwrap_or_else(|| usage());
+                match (w.parse::<f32>(), h.parse::<f32>()) {
+                    (Ok(w), Ok(h)) if w >= 200.0 && h >= 150.0 => size = Some(Size::new(w, h)),
+                    _ => usage(),
+                }
+            }
+            "--scale" => {
+                scale = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|s: &f32| *s > 0.2 && *s <= 4.0)
+                    .unwrap_or_else(|| usage())
+            }
+            "--no-render" => no_render = true,
+            "--windowed" => windowed = true,
+            "-h" | "--help" => usage(),
+            "--" => paths.extend(args.by_ref()),
+            _ => paths.push(a),
+        }
+    }
+    // `--script FILE --windowed`: the script drives a REAL window (see `wscript.rs`).
+    let windowed_script = windowed && script.is_some() && screenshot.is_none();
+    let headless = !windowed_script && (screenshot.is_some() || script.is_some() || no_render);
+    applog::init(true);
+    log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
+    if headless {
+        let opts = script::ScriptOptions {
+            screenshot,
+            size: size.unwrap_or(Size::new(1280.0, 800.0)),
+            scale,
+            script,
+            render: !no_render,
+        };
+        let start = StartOptions {
+            paths,
+            headless: true,
+            size: Some(opts.size),
+            restore_last: false,
+            // Test-only commands exist only in scripted test mode.
+            test_mode: opts.script.is_some(),
+        };
+        let code = match script::run(opts, start) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ferrum: {e:#}");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+    let store = ferrum_workspace::StateStore::load_default();
+    let win = store.state.window.clone().unwrap_or_default();
+    let size = size.unwrap_or(Size::new(win.width.max(400) as f32, win.height.max(300) as f32));
+    let theme0 = theme::load_theme(&ferrum_workspace::Settings::load_default(None).color_theme());
+    let bg = theme0.color("editor.background").map(Color::from_u8).unwrap_or(Color::rgb(0x1e1e1e));
+    let dark = theme::UiTheme::new(theme0).dark;
+    let config = WindowConfig {
+        title: "Ferrum".into(),
+        size,
+        background: bg,
+        maximized: win.maximized,
+        dark_decorations: Some(dark),
+        ..Default::default()
+    };
+    let start = StartOptions {
+        paths,
+        headless: false,
+        size: None,
+        restore_last: !windowed_script,
+        // Test-only commands exist only in scripted test mode.
+        test_mode: windowed_script,
+    };
+    log::info!("pre-window setup {:?}", started.elapsed());
+    let mut app = app::FerrumApp::new(start);
+    if windowed_script && let Some(p) = &script {
+        match ferrum::wscript::WinScript::load(p) {
+            Ok(s) => app = app.with_script(s),
+            Err(e) => {
+                eprintln!("ferrum: {e:#}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Err(e) = ferrum_gfx::run(config, app) {
+        eprintln!("ferrum: {e:#}");
+        std::process::exit(1);
+    }
+    if windowed_script {
+        std::process::exit(ferrum::wscript::exit_code());
+    }
+}

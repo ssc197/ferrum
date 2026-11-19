@@ -1,0 +1,1373 @@
+//! Central workbench state: layout, focus, documents, editor groups, views, services.
+
+pub mod edit;
+mod files;
+pub mod history;
+mod input;
+mod paint;
+pub mod views;
+
+pub use edit::{EditError, UndoGroup};
+pub use files::{OpenOptions, SaveKind, SaveRequest};
+
+use crate::commands::CommandRegistry;
+use crate::docs::bus::{DocBus, DocEvent, EditOrigin};
+use crate::docs::{DocId, DocStore, Document, StoreEvent};
+use crate::editor::ViewId;
+use crate::editor::ext::{EditorExtension, EditorOverlay};
+use crate::editor::EditorView;
+use crate::keymap::{ContextKeys, Keymap};
+use crate::menu::PopupMenu;
+use crate::modal::Modal;
+use crate::notify::{Level, Notifications};
+use crate::quick_input::QuickInput;
+use crate::statusbar::{StatusBar, StatusItem};
+use crate::tabs::EditorGroup;
+use crate::theme::UiTheme;
+use ferrum_gfx::ui::HitMap;
+use ferrum_gfx::{Cx, FontId, FontSpec, Keystroke, Point, Size};
+use ferrum_text::commands::EditConfig;
+use ferrum_text::{Buffer, SelectionSet};
+use ferrum_workspace::tree::FileTreeConfig;
+use ferrum_workspace::{FileFinder, FileTree, GitService, Settings, StateStore, Watcher};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use views::{FileDecorationProvider, PanelView, SidebarView, ViewHost};
+
+/// Wakes the UI thread from any thread.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub const TIMER_BLINK: u64 = 1;
+pub const TIMER_SCROLL: u64 = 2;
+pub const TIMER_AUTOSAVE: u64 = 3;
+pub const TIMER_AUTOSCROLL: u64 = 4;
+pub const TIMER_TOAST: u64 = 5;
+pub const TIMER_SESSION: u64 = 6;
+/// First timer id available to extensions / views.
+pub const TIMER_USER_BASE: u64 = 1000;
+
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// The caret stops blinking (stays solid) after this much inactivity.
+const BLINK_IDLE_STOP: Duration = Duration::from_secs(10);
+
+/// Zoom-dependent sizes. All UI code reads sizes from here.
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub zoom: f32,
+    pub ui: f32,
+    pub ui_small: f32,
+    pub editor_font: f32,
+    pub editor_line_h: f32,
+    pub editor_adv: f32,
+}
+
+impl Metrics {
+    pub fn new(zoom_level: f32, editor_font: f32, cx: &mut Cx) -> Metrics {
+        let zoom = 1.2f32.powf(zoom_level);
+        let ef = (editor_font * zoom).round().max(6.0);
+        let mm = cx.text().monospace_metrics(FontId::MONO, ef);
+        Metrics {
+            zoom,
+            ui: (13.0 * zoom).round(),
+            ui_small: (11.0 * zoom).round(),
+            editor_font: ef,
+            editor_line_h: mm.line_height.max((ef * 1.36).round()),
+            editor_adv: mm.advance,
+        }
+    }
+    /// Scale a zoom-1 size.
+    pub fn px(&self, v: f32) -> f32 {
+        (v * self.zoom).round()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineNumbers {
+    On,
+    Off,
+    Relative,
+}
+
+/// Editor rendering settings (from settings.json).
+#[derive(Clone, Debug)]
+pub struct EditorSettings {
+    pub line_numbers: LineNumbers,
+    pub rulers: Vec<u32>,
+    pub indent_guides: bool,
+    pub match_brackets: bool,
+    pub render_whitespace_selection: bool,
+    pub block_cursor: bool,
+    pub blink: bool,
+    pub word_wrap: bool,
+    pub smooth_scrolling: bool,
+    pub trim_trailing_whitespace: bool,
+    pub insert_final_newline: bool,
+    pub auto_save: String,
+    pub auto_save_delay: u64,
+    pub confirm_delete: bool,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        EditorSettings {
+            line_numbers: LineNumbers::On,
+            rulers: Vec::new(),
+            indent_guides: true,
+            match_brackets: true,
+            render_whitespace_selection: true,
+            block_cursor: false,
+            blink: true,
+            word_wrap: false,
+            smooth_scrolling: true,
+            trim_trailing_whitespace: false,
+            insert_final_newline: false,
+            auto_save: "off".into(),
+            auto_save_delay: 1000,
+            confirm_delete: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    Sidebar,
+    Panel,
+}
+
+/// The opened folder and its background services.
+pub struct Workspace {
+    pub root: PathBuf,
+    pub tree: FileTree,
+    pub finder: FileFinder,
+    pub git: GitService,
+    pub branch: Option<String>,
+}
+
+/// Interactive chrome regions recorded during paint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    MenuTitle(usize),
+    Activity(usize),
+    ActivityManage,
+    SidebarSash,
+    PanelSash,
+    GroupSash(usize),
+    PanelTab(usize),
+    PanelClose,
+    PanelMaximize,
+    SidebarAction(usize),
+    Status(usize),
+    ToastClose(u64),
+    WelcomeAction(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WbDrag {
+    Sash { hit: Hit, start: Point, start_size: f32 },
+    Editor { group: usize },
+    Tab { group: usize, index: usize, start_x: f32, moved: bool },
+}
+
+/// Timers requested through the workbench (also fired by the scripted runner, whose
+/// headless context never fires timers itself).
+#[derive(Default)]
+pub struct Timers {
+    pub list: Vec<(Instant, u64)>,
+}
+
+impl Timers {
+    pub fn request(&mut self, cx: &mut Cx, after: Duration, id: u64) {
+        cx.request_timer(after, id);
+        self.list.retain(|t| t.1 != id);
+        self.list.push((Instant::now() + after, id));
+    }
+    pub fn cancel(&mut self, cx: &mut Cx, id: u64) {
+        cx.cancel_timer(id);
+        self.list.retain(|t| t.1 != id);
+    }
+    pub fn fired(&mut self, id: u64) {
+        self.list.retain(|t| t.1 != id);
+    }
+    pub fn take_due(&mut self, now: Instant) -> Vec<u64> {
+        let mut due: Vec<(Instant, u64)> = self.list.iter().filter(|t| t.0 <= now).copied().collect();
+        self.list.retain(|t| t.0 > now);
+        due.sort_by_key(|t| t.0);
+        due.into_iter().map(|t| t.1).collect()
+    }
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.list.iter().map(|t| t.0).min()
+    }
+}
+
+pub struct Blink {
+    pub on: bool,
+    pub last_activity: Instant,
+    /// The caret stops blinking (stays solid, no timer) after this much inactivity.
+    pub idle_stop: Duration,
+    /// Blink in headless mode too (scripted tests of the blink timer only).
+    pub headless_test: bool,
+}
+
+/// A closed editor, for "Reopen Closed Editor" (file documents only).
+#[derive(Clone, Debug)]
+pub struct ClosedEditor {
+    pub path: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Work to do after a document's save completes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterSave {
+    CloseView(ViewId),
+    Quit,
+    /// Continue a pending "close every editor" flow (folder switch / close all).
+    CloseAll,
+}
+
+/// What to do once every editor closed without unsaved changes being lost.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterCloseAll {
+    Nothing,
+    OpenFolder(PathBuf, bool),
+}
+
+/// Startup options from the command line.
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    /// Folders / files (files may carry `:line:col`).
+    pub paths: Vec<String>,
+    pub headless: bool,
+    pub size: Option<Size>,
+    /// Restore the most recent folder when no path is given.
+    pub restore_last: bool,
+    /// Scripted test mode (`--script`): registers test-only commands.
+    pub test_mode: bool,
+}
+
+pub struct Workbench {
+    pub size: Size,
+    pub theme: UiTheme,
+    pub m: Metrics,
+    pub zoom_level: f32,
+    pub base_editor_font: f32,
+    pub editor: EditorSettings,
+    pub commands: CommandRegistry,
+    pub keymap: Keymap,
+    pub chord: Vec<Keystroke>,
+    pub docs: DocStore,
+    pub groups: Vec<EditorGroup>,
+    pub active_group: usize,
+    /// Relative widths of the editor groups.
+    pub group_weights: Vec<f32>,
+    pub sidebar: ViewHost<dyn SidebarView>,
+    pub panel: ViewHost<dyn PanelView>,
+    pub panel_maximized: bool,
+    pub status: StatusBar,
+    pub toasts: Notifications,
+    pub quick: Option<QuickInput>,
+    /// The modal on screen; more wait in `modal_queue` (never silently replaced).
+    pub modal: Option<Modal>,
+    pub modal_queue: std::collections::VecDeque<Modal>,
+    /// Monotonic clock for time-dependent UI rules (the dialog input guard); virtual in
+    /// scripted headless mode (advanced by the script's `advance <ms>` step).
+    pub clock: crate::clock::Clock,
+    /// The user's own input event (key / mouse / text / drop, a scripted `cmd`) is being
+    /// handled: a dialog shown now was asked for by the user, not raised in the background.
+    pub in_user_input: bool,
+    /// Open menu-bar dropdown: (menu index, popup).
+    pub menu_open: Option<(usize, PopupMenu)>,
+    pub context_menu: Option<PopupMenu>,
+    pub focus: Focus,
+    pub workspace: Option<Workspace>,
+    pub watcher: Option<Watcher>,
+    pub settings: Settings,
+    pub store: StateStore,
+    pub extensions: Vec<Box<dyn EditorExtension>>,
+    pub overlays: Vec<Box<dyn EditorOverlay>>,
+    pub file_decorations: Vec<Box<dyn FileDecorationProvider>>,
+    pub waker: Waker,
+    pub timers: Timers,
+    pub hits: HitMap<Hit>,
+    pub hover: Option<Hit>,
+    pub drag: Option<WbDrag>,
+    pub closed_stack: Vec<ClosedEditor>,
+    pub recent_commands: Vec<String>,
+    pub recent_files: Vec<PathBuf>,
+    pub next_view_id: ViewId,
+    pub blink: Blink,
+    pub headless: bool,
+    pub quit_requested: bool,
+    pub window_focused: bool,
+    pub started: Instant,
+    pub first_frame_done: bool,
+    pub after_save: Vec<(DocId, AfterSave)>,
+    pub pending_open_after_create: Option<PathBuf>,
+    /// Clipboard text we last copied and whether it was a whole-line copy.
+    pub last_copy: Option<(String, bool)>,
+    /// Key press time awaiting the paint that shows it (typing latency probe).
+    pub key_probe: Option<Instant>,
+    pub latency_samples: Vec<Duration>,
+    pub pending_quit: bool,
+    /// Chrome rects of the last layout.
+    pub layout: paint::Layout,
+    pub start: StartOptions,
+    pub menu_titles: Vec<&'static str>,
+    pub frame_count: u64,
+    /// An edit happened with `files.autoSave = afterDelay`; arm the timer.
+    pub autosave_pending: bool,
+    /// Author / group for `apply_edits` while set (`with_edit_context`).
+    pub edit_ctx: Option<ferrum_text::oplog::EditContext>,
+    /// Open atomic snapshots (`snapshot_doc`): document, liveness of the snapshot, checkpoint.
+    pub atomics: Vec<(DocId, std::rc::Weak<()>, ferrum_text::Checkpoint)>,
+    /// Outcome of the last test-only `workbench.test.revertGroup` (dump-state `/lastRevert`).
+    pub last_revert: Value,
+    /// A mouse button is believed down (set / cleared at the top of event handling).
+    pub mouse_down: bool,
+    /// Last decoration colour scheme sent to the window.
+    pub window_theme_dark: Option<bool>,
+    /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
+    pub redraws: u64,
+    pub wakes: u64,
+    syntax_seen: std::collections::HashMap<DocId, u64>,
+    /// Language intelligence (LSP) state shared by its extension, overlays and commands.
+    pub lsp: crate::lsp::Lsp,
+    /// Document lifecycle event bus (see `docs::bus`).
+    pub bus: DocBus,
+    /// Workspace trust of the open folder (see `trust.rs`).
+    pub trust: crate::trust::TrustState,
+    /// A "close every editor" flow waiting for saves / answers.
+    pub pending_close_all: Option<AfterCloseAll>,
+    /// Saves waiting for their `will_save` hooks (format on save).
+    pub save_requests: std::collections::HashMap<DocId, files::SaveRequest>,
+    /// Kind of each save being written (failure handling: autosave never prompts).
+    pub save_kinds: std::collections::HashMap<DocId, SaveKind>,
+    /// System file dialogs (Open Folder / Open File / Save As), see `dialogs`.
+    pub dialogs: crate::dialogs::Dialogs,
+}
+
+impl Workbench {
+    pub fn new(start: StartOptions, waker: Waker, cx: &mut Cx) -> Workbench {
+        let settings = crate::trust::load_settings(None, true);
+        let theme_name = settings.color_theme();
+        let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
+        let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
+        let zoom_level = settings.get_f64("window.zoomLevel") as f32;
+        let m = Metrics::new(zoom_level, base_font, cx);
+        let keymap = Keymap::load(&keybindings_path());
+        if let Some(e) = &keymap.load_error {
+            log::warn!("keybindings: {e}");
+        }
+        let store = StateStore::load_default();
+        let size = start
+            .size
+            .or_else(|| {
+                store
+                    .state
+                    .window
+                    .as_ref()
+                    .map(|w| Size::new(w.width as f32, w.height as f32))
+            })
+            .unwrap_or(Size::new(1280.0, 800.0));
+        // Headless / scripted runs never open a real dialog: a fake answers the script.
+        let dialogs = crate::dialogs::Dialogs::new(&waker, start.headless || start.test_mode);
+        let mut wb = Workbench {
+            size,
+            theme,
+            m,
+            zoom_level,
+            base_editor_font: base_font,
+            editor: EditorSettings::default(),
+            commands: CommandRegistry::with_builtins(),
+            keymap,
+            chord: Vec::new(),
+            docs: DocStore::new(waker.clone()),
+            groups: vec![EditorGroup::new()],
+            active_group: 0,
+            group_weights: vec![1.0],
+            sidebar: ViewHost::new(260.0, true),
+            panel: ViewHost::new(240.0, false),
+            panel_maximized: false,
+            status: StatusBar::default(),
+            toasts: Notifications::default(),
+            quick: None,
+            modal: None,
+            modal_queue: Default::default(),
+            clock: if start.headless { crate::clock::Clock::virtual_clock() } else { crate::clock::Clock::real() },
+            in_user_input: false,
+            menu_open: None,
+            context_menu: None,
+            focus: Focus::Editor,
+            workspace: None,
+            watcher: None,
+            settings,
+            store,
+            extensions: Vec::new(),
+            overlays: Vec::new(),
+            file_decorations: Vec::new(),
+            waker,
+            timers: Timers::default(),
+            hits: HitMap::new(),
+            hover: None,
+            drag: None,
+            closed_stack: Vec::new(),
+            recent_commands: Vec::new(),
+            recent_files: Vec::new(),
+            next_view_id: 1,
+            blink: Blink {
+                on: true,
+                last_activity: Instant::now(),
+                idle_stop: BLINK_IDLE_STOP,
+                headless_test: false,
+            },
+            headless: start.headless,
+            quit_requested: false,
+            window_focused: true,
+            started: Instant::now(),
+            first_frame_done: false,
+            after_save: Vec::new(),
+            pending_open_after_create: None,
+            last_copy: None,
+            key_probe: None,
+            latency_samples: Vec::new(),
+            pending_quit: false,
+            layout: paint::Layout::default(),
+            start: start.clone(),
+            menu_titles: crate::menu::menubar().iter().map(|m| m.title).collect(),
+            frame_count: 0,
+            autosave_pending: false,
+            edit_ctx: None,
+            atomics: Vec::new(),
+            last_revert: Value::Null,
+            mouse_down: false,
+            window_theme_dark: None,
+            redraws: 0,
+            wakes: 0,
+            syntax_seen: Default::default(),
+            lsp: Default::default(),
+            bus: DocBus::default(),
+            trust: Default::default(),
+            pending_close_all: None,
+            save_requests: Default::default(),
+            save_kinds: Default::default(),
+            dialogs,
+        };
+        wb.commands.test_mode = start.test_mode;
+        wb.bus.record = start.test_mode;
+        match Watcher::new(wb.waker.clone()) {
+            Ok(w) => {
+                wb.settings.watch(&w);
+                w.watch_file(&keybindings_path());
+                wb.watcher = Some(w);
+            }
+            Err(e) => log::warn!("file watcher unavailable: {e:#}"),
+        }
+        wb.register_builtin_views();
+        wb.apply_settings(cx);
+        wb.load_ui_state_global();
+        wb.open_start_paths(cx);
+        wb.update_builtin_status();
+        wb
+    }
+
+    /// Built-in sidebar / panel views. New views register here (one line each).
+    fn register_builtin_views(&mut self) {
+        self.register_sidebar_view(Box::new(crate::explorer::Explorer::new()));
+        crate::search_view::install(self);
+        crate::scm::install(self);
+        crate::trust::register_commands(self);
+        crate::dialogs::register(self);
+        history::register(self);
+        // Scripted tests only: `{"enabled": true, "idleMs": 300}` lets the caret blink
+        // headlessly with a short idle stop (the blink timer's armed state is dumped).
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.caretBlink", "Caret Blink (test)", |wb, cx, a| {
+                wb.blink.headless_test = a.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if let Some(ms) = a.get("idleMs").and_then(Value::as_u64) {
+                    wb.blink.idle_stop = Duration::from_millis(ms);
+                }
+                wb.reset_blink(cx);
+            })
+            .test_only(),
+        );
+        self.register_panel_view(Box::new(crate::output::OutputView::new()));
+        // Seam for the terminal engineer: replace this placeholder with the real view.
+        self.register_panel_view(Box::new(crate::output::PlaceholderPanel {
+            id: "terminal",
+            title: "Terminal",
+            message: "The integrated terminal is not available in this build yet.",
+        }));
+        self.register_panel_view(Box::new(crate::terminal::TerminalView::new()));
+        crate::lsp::install(self);
+    }
+
+    pub fn register_sidebar_view(&mut self, v: Box<dyn SidebarView>) {
+        let id = v.id();
+        if let Some(i) = self.sidebar.index_of(id) {
+            self.sidebar.views[i] = Some(v);
+        } else {
+            self.sidebar.ids.push(id);
+            self.sidebar.views.push(Some(v));
+        }
+    }
+
+    pub fn register_panel_view(&mut self, v: Box<dyn PanelView>) {
+        let id = v.id();
+        if let Some(i) = self.panel.index_of(id) {
+            self.panel.views[i] = Some(v);
+        } else {
+            self.panel.ids.push(id);
+            self.panel.views.push(Some(v));
+        }
+    }
+
+    pub fn add_extension(&mut self, e: Box<dyn EditorExtension>) {
+        self.extensions.push(e);
+    }
+
+    pub fn show_overlay(&mut self, o: Box<dyn EditorOverlay>) {
+        self.overlays.push(o);
+    }
+
+    /// Show a modal dialog; if one is already showing, this one waits its turn. A dialog not
+    /// raised by the user's own input event is marked `background` (see `modal.rs`).
+    pub fn show_modal(&mut self, mut m: Modal) {
+        if !self.in_user_input {
+            m.background = true;
+        }
+        if self.modal.is_none() && !self.dialogs.is_open() {
+            m.became_front(self.clock.now());
+            self.modal = Some(m);
+        } else {
+            self.modal_queue.push_back(m);
+        }
+    }
+
+    /// Show the next queued dialog (after a system file dialog closed).
+    pub(crate) fn advance_modal_queue(&mut self, cx: &mut Cx) {
+        if self.modal.is_none() && !self.dialogs.is_open() {
+            self.next_modal(cx);
+        }
+    }
+
+    /// Make `m` the front dialog (from the queue): its input guard restarts and it counts
+    /// as a background dialog (the user did not ask for it with the input that is now
+    /// arriving).
+    pub(crate) fn set_front_modal(&mut self, mut m: Modal) {
+        m.background = true;
+        m.became_front(self.clock.now());
+        self.modal = Some(m);
+    }
+
+    /// A folder other than the one a dialog is about was opened: drop those dialogs
+    /// (shown or queued) WITHOUT running their callbacks (an answer must never apply to a
+    /// different folder).
+    pub(crate) fn drop_folder_modals(&mut self, new_root: &std::path::Path) {
+        let stale = |m: &Modal| m.folder.as_deref().is_some_and(|f| f != new_root);
+        self.modal_queue.retain(|m| {
+            let keep = !stale(m);
+            if !keep {
+                log::info!("dropping dialog about another folder: {}", m.message);
+            }
+            keep
+        });
+        if self.modal.as_ref().is_some_and(stale) {
+            if let Some(m) = self.modal.take() {
+                log::info!("dropping dialog about another folder: {}", m.message);
+            }
+            if let Some(next) = self.modal_queue.pop_front() {
+                self.set_front_modal(next);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    pub fn apply_settings(&mut self, cx: &mut Cx) {
+        let s = &self.settings;
+        let defaults = ferrum_workspace::settings::default_settings();
+        let user_set = |k: &str| s.value(k) != defaults.get(k).cloned().unwrap_or(Value::Null);
+        self.base_editor_font = s.font_size().clamp(6.0, 72.0) as f32;
+        self.zoom_level = s.get_f64("window.zoomLevel").clamp(-5.0, 8.0) as f32;
+        if user_set("editor.fontFamily") {
+            let fam = s.font_family().replace(['\'', '"'], "");
+            cx.text().set_font(FontId::MONO, FontSpec::new(fam));
+        }
+        let tab = s.tab_size().clamp(1, 16);
+        self.docs.tab_width = tab;
+        let detect = s.get_bool("editor.detectIndentation");
+        let spaces = s.insert_spaces();
+        for id in self.docs.ids() {
+            if let Some(d) = self.docs.get_mut(id) {
+                d.buffer.tab_width = tab;
+                if !detect {
+                    d.buffer.indent = if spaces {
+                        ferrum_text::IndentStyle::Spaces(tab)
+                    } else {
+                        ferrum_text::IndentStyle::Tabs
+                    };
+                }
+            }
+        }
+        let e = &mut self.editor;
+        e.line_numbers = match s.get_string("editor.lineNumbers").as_str() {
+            "off" => LineNumbers::Off,
+            "relative" => LineNumbers::Relative,
+            _ => LineNumbers::On,
+        };
+        e.rulers = s.get::<Vec<u32>>("editor.rulers").unwrap_or_default();
+        e.render_whitespace_selection = matches!(
+            s.get_string("editor.renderWhitespace").as_str(),
+            "selection" | "all" | "boundary"
+        );
+        e.block_cursor = s.get_string("editor.cursorStyle") == "block";
+        e.blink = s.get_string("editor.cursorBlinking") != "solid";
+        e.word_wrap = false; // not supported yet (see README)
+        e.trim_trailing_whitespace = s.get_bool("files.trimTrailingWhitespace");
+        e.insert_final_newline = s.get_bool("files.insertFinalNewline");
+        e.auto_save = s.auto_save();
+        e.auto_save_delay = s.get_i64("files.autoSaveDelay").clamp(50, 600_000) as u64;
+        e.confirm_delete = s.get_bool("explorer.confirmDelete");
+        if let Some(v) = s.value("editor.smoothScrolling").as_bool() {
+            e.smooth_scrolling = v;
+        }
+        if let Some(v) = s.value("editor.guides.indentation").as_bool() {
+            e.indent_guides = v;
+        }
+        let theme = s.color_theme();
+        let excludes = s.files_exclude();
+        let trash = s.get_bool("files.enableTrash");
+        if theme != self.theme.name {
+            self.set_theme(&theme, false);
+        }
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.tree.set_exclude_globs(excludes);
+            ws.tree.set_use_trash(trash);
+        }
+        if let Some(err) = self.settings.last_error.clone() {
+            self.notify(Level::Error, &format!("Failed to parse settings: {err}"));
+        }
+        self.recompute_metrics(cx);
+        crate::lsp::settings_changed(self);
+    }
+
+    pub fn recompute_metrics(&mut self, cx: &mut Cx) {
+        self.m = Metrics::new(self.zoom_level, self.base_editor_font, cx);
+    }
+
+    /// Switch the color theme. `persist` writes `workbench.colorTheme`.
+    pub fn set_theme(&mut self, name: &str, persist: bool) {
+        let t = crate::theme::load_theme(name);
+        self.theme = UiTheme::new(t);
+        if persist
+            && let Err(e) = self
+                .settings
+                .set_user("workbench.colorTheme", Value::String(self.theme.name.clone()))
+            {
+                self.notify(Level::Error, &format!("Could not save settings: {e:#}"));
+            }
+    }
+
+    // ------------------------------------------------------------------ notifications
+
+    /// Show a toast (also logged). Usable by every view / extension.
+    pub fn notify(&mut self, level: Level, message: &str) {
+        match level {
+            Level::Error => log::error!("{message}"),
+            Level::Warning => log::warn!("{message}"),
+            Level::Info => log::info!("{message}"),
+        }
+        self.toasts.push(level, message);
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    /// Run a command by id on behalf of the user. Returns false if unknown.
+    pub fn run_command(&mut self, cx: &mut Cx, id: &str, args: &Value) -> bool {
+        self.run_command_from(cx, id, args, crate::commands::Provenance::User)
+    }
+
+    /// Run a command with an explicit provenance. External requests only run ids on
+    /// `commands::EXTERNAL_ALLOWLIST` (returns false otherwise, without running anything).
+    pub fn run_command_from(&mut self, cx: &mut Cx, id: &str, args: &Value, from: crate::commands::Provenance) -> bool {
+        if from == crate::commands::Provenance::External && !crate::commands::externally_allowed(id) {
+            log::warn!("refused externally requested command {id}");
+            return false;
+        }
+        let Some(c) = self.commands.get(id) else {
+            log::warn!("command not found: {id}");
+            self.notify(Level::Warning, &format!("command '{id}' not found"));
+            return false;
+        };
+        let (h, palette) = (c.handler.clone(), c.palette);
+        h(self, cx, args);
+        if palette && from == crate::commands::Provenance::User {
+            self.recent_commands.retain(|c| c != id);
+            self.recent_commands.insert(0, id.to_string());
+            self.recent_commands.truncate(20);
+        }
+        self.flush_doc_events();
+        cx.request_redraw();
+        true
+    }
+
+    /// `when` context for keybinding evaluation.
+    pub fn context(&self) -> ContextKeys {
+        let mut k = ContextKeys::new();
+        k.set("isLinux", true);
+        let in_quick = self.quick.is_some();
+        let blocked = in_quick || self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some();
+        k.set("inQuickOpen", in_quick);
+        k.set("modalOpen", self.modal.is_some());
+        k.set("menuOpen", self.menu_open.is_some() || self.context_menu.is_some());
+        k.set("sideBarVisible", self.sidebar.visible);
+        k.set("panelVisible", self.panel.visible);
+        k.set("sideBarFocus", !blocked && self.focus == Focus::Sidebar && self.sidebar.visible);
+        let panel_focus = !blocked && self.focus == Focus::Panel && self.panel.visible;
+        k.set("panelFocus", panel_focus);
+        k.set("terminalFocus", panel_focus && self.panel.active_id() == Some("terminal"));
+        k.set("multipleEditorGroups", self.groups.len() > 1);
+        k.set("notificationToastsVisible", !self.toasts.list.is_empty());
+        k.set("workspaceFolderCount", self.workspace.is_some());
+        let editor_focus = !blocked && self.focus == Focus::Editor;
+        if let Some((doc, view)) = self.active_doc_view() {
+            k.set("editorIsOpen", true);
+            let find_focused = view.find.visible && view.find.focus != crate::editor::find::FindFocus::None;
+            k.set("editorFocus", editor_focus);
+            k.set("editorTextFocus", editor_focus && !find_focused);
+            k.set("textInputFocus", editor_focus && !find_focused);
+            k.set("findWidgetVisible", view.find.visible);
+            k.set(
+                "findInputFocussed",
+                editor_focus && view.find.focus == crate::editor::find::FindFocus::Find,
+            );
+            k.set(
+                "replaceInputFocussed",
+                editor_focus && view.find.focus == crate::editor::find::FindFocus::Replace,
+            );
+            k.set("inputFocus", in_quick || (editor_focus && find_focused));
+            k.set("editorHasSelection", view.sels.iter().any(|s| !s.is_empty()));
+            k.set("editorHasMultipleSelections", view.sels.len() > 1);
+            k.set("editorReadonly", doc.read_only.is_some() || !doc.is_ready());
+            k.set_str("editorLangId", doc.language.id);
+            k.set_str("resourceLangId", doc.language.id);
+            if let Some(p) = doc.path() {
+                k.set_str(
+                    "resourceFilename",
+                    &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                );
+                k.set_str(
+                    "resourceExtname",
+                    &p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default(),
+                );
+            }
+        } else {
+            k.set("inputFocus", in_quick);
+        }
+        for v in self.sidebar.views.iter().flatten() {
+            v.global_context_keys(&mut k);
+        }
+        if !blocked {
+            let sf = self.focus == Focus::Sidebar;
+            if let Some(Some(v)) = self.sidebar.views.get(self.sidebar.active)
+                && self.sidebar.visible
+            {
+                v.context_keys(sf, &mut k);
+            }
+            let pf = self.focus == Focus::Panel;
+            if let Some(Some(v)) = self.panel.views.get(self.panel.active)
+                && self.panel.visible
+            {
+                v.context_keys(pf, &mut k);
+            }
+        }
+        for o in &self.overlays {
+            o.context_keys(&mut k);
+        }
+        for e in &self.extensions {
+            e.context_keys(&mut k);
+        }
+        k
+    }
+
+    // ------------------------------------------------------------------ editor access
+
+    pub fn active_group(&self) -> &EditorGroup {
+        &self.groups[self.active_group.min(self.groups.len() - 1)]
+    }
+
+    pub fn active_view(&self) -> Option<&EditorView> {
+        self.groups.get(self.active_group)?.active_view()
+    }
+
+    pub fn active_view_mut(&mut self) -> Option<&mut EditorView> {
+        self.groups.get_mut(self.active_group)?.active_view_mut()
+    }
+
+    pub fn active_doc_id(&self) -> Option<DocId> {
+        self.active_view().map(|v| v.doc)
+    }
+
+    pub fn active_doc_view(&self) -> Option<(&Document, &EditorView)> {
+        let v = self.active_view()?;
+        Some((self.docs.get(v.doc)?, v))
+    }
+
+    /// Run `f` with the active view and its document (no edit tracking: movement,
+    /// scrolling, selection changes).
+    pub fn with_active<R>(&mut self, f: impl FnOnce(&mut EditorView, &mut Document, &Metrics) -> R) -> Option<R> {
+        let m = self.m;
+        let g = self.groups.get_mut(self.active_group)?;
+        let view = g.active_view_mut()?;
+        let doc = self.docs.get_mut(view.doc)?;
+        if !doc.is_ready() {
+            return None;
+        }
+        Some(f(view, doc, &m))
+    }
+
+    /// Run an editing function on the active editor; tracks the resulting edits,
+    /// notifies syntax / other views / extensions and reveals the caret.
+    pub fn edit_active(&mut self, f: impl FnOnce(&mut Buffer, &mut SelectionSet, &EditConfig)) -> bool {
+        let m = self.m;
+        let Some(g) = self.groups.get_mut(self.active_group) else { return false };
+        let Some(view) = g.active_view_mut() else { return false };
+        let Some(doc) = self.docs.get_mut(view.doc) else { return false };
+        if !doc.is_ready() {
+            return false;
+        }
+        if let Some(reason) = doc.read_only.clone() {
+            self.toasts.push(Level::Info, &format!("Cannot edit in read-only editor: {reason}"));
+            return false;
+        }
+        let v0 = doc.buffer.version();
+        let cfg = doc.edit_config.clone();
+        doc.buffer.begin_capture();
+        f(&mut doc.buffer, &mut view.sels, &cfg);
+        let (edits, calls) = doc.buffer.end_capture();
+        view.reveal(doc, &m, false);
+        if doc.buffer.version() == v0 {
+            return false;
+        }
+        // Every content change of a buffer goes through its one recording path, so the
+        // capture is complete (no text diff needed).
+        debug_assert_eq!(calls, doc.buffer.version() - v0, "buffer capture incomplete");
+        let (doc_id, vid) = (view.doc, view.id);
+        self.notify_edit(doc_id, Some(vid), &edits, EditOrigin::User);
+        true
+    }
+
+    pub fn alloc_view_id(&mut self) -> ViewId {
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        id
+    }
+
+    /// Go to a 1-based line/column in the active editor.
+    pub fn goto_line_col(&mut self, line: u32, col: u32) {
+        crate::lsp::nav::before_jump(self);
+        self.with_active(|view, doc, m| {
+            let b = &doc.buffer;
+            let row = line.saturating_sub(1).min(b.max_row());
+            let ls = b.line_start(row);
+            let line_text = b.line(row);
+            let mut off = ls;
+            for (n, (i, _)) in line_text.char_indices().enumerate() {
+                if n + 1 >= col as usize {
+                    off = ls + i;
+                    break;
+                }
+                off = ls + i + line_text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            }
+            let off = b.clip_offset(off.min(b.line_end(row)));
+            view.sels.set_single(ferrum_text::Selection::cursor(off));
+            view.reveal(doc, m, true);
+        });
+        self.focus = Focus::Editor;
+    }
+
+    pub fn set_active_language(&mut self, lang: &'static ferrum_syntax::Language) {
+        if let Some(id) = self.active_doc_id() {
+            self.docs.set_language(id, lang);
+        }
+    }
+
+    // ------------------------------------------------------------------ blink / timers
+
+    pub fn reset_blink(&mut self, cx: &mut Cx) {
+        self.blink.on = true;
+        if self.headless && !self.blink.headless_test {
+            return; // deterministic screenshots: the caret never blinks offscreen
+        }
+        self.blink.last_activity = Instant::now();
+        if self.editor.blink && self.window_focused && self.focus == Focus::Editor && self.active_view().is_some() {
+            self.timers.request(cx, BLINK_INTERVAL, TIMER_BLINK);
+        }
+    }
+
+    pub fn on_timer(&mut self, id: u64, cx: &mut Cx) {
+        self.timers.fired(id);
+        match id {
+            TIMER_BLINK => {
+                let idle = self.blink.last_activity.elapsed() > self.blink.idle_stop;
+                if !self.window_focused || self.focus != Focus::Editor || idle || !self.editor.blink {
+                    if !self.blink.on {
+                        self.blink.on = true;
+                        cx.request_redraw();
+                    }
+                    return;
+                }
+                self.blink.on = !self.blink.on;
+                self.timers.request(cx, BLINK_INTERVAL, TIMER_BLINK);
+                cx.request_redraw();
+            }
+            TIMER_SCROLL => {
+                let now = Instant::now();
+                let mut again = false;
+                for g in &mut self.groups {
+                    for t in &mut g.tabs {
+                        if t.view.scroll.is_animating() {
+                            again |= t.view.scroll.tick(now);
+                        }
+                    }
+                }
+                if again {
+                    self.timers.request(cx, ferrum_gfx::ui::SmoothScroll::FRAME, TIMER_SCROLL);
+                }
+                cx.request_redraw();
+            }
+            TIMER_AUTOSAVE => self.autosave(cx),
+            TIMER_AUTOSCROLL => self.autoscroll_tick(cx),
+            TIMER_TOAST => {
+                if let Some(next) = self.toasts.expire(Instant::now()) {
+                    self.timers.request(cx, next + Duration::from_millis(20), TIMER_TOAST);
+                }
+                cx.request_redraw();
+            }
+            TIMER_SESSION => self.save_session(),
+            // Extension / view timers: give everyone a chance to poll.
+            _ => self.on_wake(cx),
+        }
+    }
+
+    /// Start (or continue) smooth-scroll animation timers.
+    pub fn kick_scroll_animation(&mut self, cx: &mut Cx) {
+        let animating = self
+            .groups
+            .iter()
+            .any(|g| g.tabs.iter().any(|t| t.view.scroll.is_animating()));
+        if animating {
+            self.timers.request(cx, ferrum_gfx::ui::SmoothScroll::FRAME, TIMER_SCROLL);
+        }
+    }
+
+    // ------------------------------------------------------------------ wake
+
+    /// Drain every background channel (called on `Event::Wake`, and by the scripted
+    /// runner while waiting).
+    pub fn on_wake(&mut self, cx: &mut Cx) {
+        self.wakes += 1;
+        // A wake repaints only when something VISIBLE changed: each source below reports
+        // that itself, and a cheap signature of the chrome (toasts, modals, overlays,
+        // status text, tabs) catches the rest. Background noise (log lines nobody is
+        // looking at, progress with unchanged text, identical git state, parses of hidden
+        // documents) costs no frame.
+        let sig_before = self.visible_signature();
+        let mut redraw = false;
+        // File watcher -> tree, finder, git, settings, keybindings, open documents.
+        // Their visible effects arrive through the pollers below (tree reloads, git
+        // state, document reloads), not through the raw events.
+        if let Some(w) = &self.watcher {
+            let events = w.poll();
+            if !events.is_empty() {
+                crate::lsp::fs_events(self, &events);
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.tree.apply_events(&events);
+                    ws.finder.apply_events(&events);
+                    ws.git.handle_fs_events(&events);
+                }
+                let kb = keybindings_path();
+                if events.iter().any(|e| e.path == kb) {
+                    self.keymap = Keymap::load(&kb);
+                    if let Some(e) = self.keymap.load_error.clone() {
+                        self.notify(Level::Error, &format!("keybindings.json: {e}"));
+                    }
+                    redraw = true;
+                }
+                if self.settings.handle_fs_events(&events) {
+                    self.apply_settings(cx);
+                    redraw = true;
+                }
+                let open: Vec<PathBuf> = self.docs.paths();
+                for e in &events {
+                    if open.contains(&e.path) {
+                        if e.kind == ferrum_workspace::FsEventKind::Removed && !e.path.exists() {
+                            // Deleted outside the explorer (git, shell): keep the buffer.
+                            self.files_deleted(&e.path);
+                            redraw = true;
+                        } else {
+                            self.docs.check_external(&e.path);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ws) = self.workspace.as_mut() {
+            if ws.tree.poll() {
+                redraw = true;
+            }
+            for o in ws.tree.take_outcomes() {
+                redraw = true;
+                if let Err(e) = &o.result {
+                    let msg = format!("{:?} failed for {}: {e}", o.op, o.path.display());
+                    self.toasts.push(Level::Error, &msg);
+                    log::error!("{msg}");
+                } else {
+                    use ferrum_workspace::tree::FileOp;
+                    if !o.skipped.is_empty() {
+                        let names = crate::pathfmt::path_list(&o.skipped, 5);
+                        let msg = format!(
+                            "{} special file(s) (FIFO, socket or device) were not copied: {names}",
+                            o.skipped.len()
+                        );
+                        self.toasts.push(Level::Warning, &msg);
+                        log::warn!("{msg}");
+                    }
+                    match o.op {
+                        FileOp::CreateFile if self.pending_open_after_create.as_ref() == Some(&o.path) => {
+                            self.pending_open_after_create = None;
+                            let p = o.path.clone();
+                            self.open_file(cx, &p, OpenOptions::default());
+                        }
+                        FileOp::Rename | FileOp::Move => {
+                            if let Some(dest) = o.dest.clone() {
+                                self.files_moved(&o.path, &dest);
+                            }
+                        }
+                        FileOp::Delete => self.files_deleted(&o.path),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(ws) = self.workspace.as_mut() {
+            // `poll` drops states identical to the previous one, so every event is a change.
+            for ev in ws.git.poll() {
+                if let ferrum_workspace::git::GitEvent::State(s) = ev {
+                    let branch = s.branch.name.clone().or_else(|| s.branch.oid.as_ref().map(|o| o.chars().take(8).collect()));
+                    if branch != ws.branch {
+                        ws.branch = branch;
+                    }
+                    redraw = true;
+                }
+            }
+        }
+        // Documents: loads, saves, external changes.
+        for ev in self.docs.poll() {
+            redraw = true;
+            self.handle_doc_event(ev, cx);
+        }
+        // Syntax parses: only a finished parse of a document on screen changes pixels.
+        redraw |= self.syntax_changed_visible();
+        // System file dialog answers; the simple dialog's background listings.
+        redraw |= crate::dialogs::on_wake(self, cx);
+        redraw |= crate::dialogs::simple::poll(self);
+        // Quick open streaming results.
+        if let Some(q) = &self.quick
+            && matches!(q.mode, crate::quick_input::QuickMode::Files)
+            && let Some(ws) = &self.workspace
+            && ws.finder.results_version() != q.finder_version
+        {
+            crate::quick_input::refresh(self);
+            redraw = true;
+        }
+        // Views and extensions.
+        for i in 0..self.sidebar.views.len() {
+            if let Some(r) = views::with_sidebar(self, i, |v, wb| v.on_wake(wb, cx)) {
+                redraw |= r;
+            }
+        }
+        for i in 0..self.panel.views.len() {
+            if let Some(r) = views::with_panel(self, i, |v, wb| v.on_wake(wb, cx)) {
+                redraw |= r;
+            }
+        }
+        let mut exts = std::mem::take(&mut self.extensions);
+        for e in exts.iter_mut() {
+            redraw |= e.on_wake(self, cx);
+        }
+        exts.append(&mut self.extensions);
+        self.extensions = exts;
+        self.flush_doc_events();
+        // Edits applied during this wake (format, rename, search replace, reload) get the
+        // same bookkeeping an input event would trigger (autosave / LSP flags), without
+        // being mistaken for typing.
+        self.after_wake(cx);
+        if redraw || self.visible_signature() != sig_before {
+            cx.request_redraw();
+        }
+    }
+
+    /// Cheap fingerprint of chrome that background work can change without telling anyone
+    /// (toasts, dialogs, overlays, status items, tab set).
+    fn visible_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.toasts.version().hash(&mut h);
+        self.modal.is_some().hash(&mut h);
+        self.modal_queue.len().hash(&mut h);
+        self.overlays.len().hash(&mut h);
+        self.quick.is_some().hash(&mut h);
+        self.dialogs.is_open().hash(&mut h);
+        for i in self.status.items() {
+            i.id.hash(&mut h);
+            i.text.hash(&mut h);
+        }
+        for g in &self.groups {
+            g.tabs.len().hash(&mut h);
+            g.active.hash(&mut h);
+            for t in &g.tabs {
+                t.view.doc.hash(&mut h);
+                t.preview.hash(&mut h);
+            }
+        }
+        self.workspace.as_ref().and_then(|w| w.branch.as_deref()).hash(&mut h);
+        h.finish()
+    }
+
+    /// True when a document shown in some group finished a parse since we last looked
+    /// (parses of hidden documents only update the remembered generation).
+    fn syntax_changed_visible(&mut self) -> bool {
+        let visible: Vec<DocId> = self.groups.iter().filter_map(|g| g.active_view().map(|v| v.doc)).collect();
+        let mut changed = false;
+        let mut seen = std::mem::take(&mut self.syntax_seen);
+        seen.retain(|id, _| self.docs.get(*id).is_some());
+        for d in self.docs.iter() {
+            let Some(s) = d.syntax.as_ref() else { continue };
+            let g = s.generation();
+            if seen.insert(d.id, g) != Some(g) && visible.contains(&d.id) {
+                changed = true;
+            }
+        }
+        self.syntax_seen = seen;
+        changed
+    }
+
+    fn handle_doc_event(&mut self, ev: StoreEvent, cx: &mut Cx) {
+        match ev {
+            StoreEvent::Loaded(id) => {
+                self.apply_pending_view_state(id);
+                if !self.settings.get_bool("editor.detectIndentation") {
+                    let tab = self.docs.tab_width;
+                    let spaces = self.settings.insert_spaces();
+                    if let Some(d) = self.docs.get_mut(id) {
+                        d.buffer.indent = if spaces {
+                            ferrum_text::IndentStyle::Spaces(tab)
+                        } else {
+                            ferrum_text::IndentStyle::Tabs
+                        };
+                    }
+                }
+                if self.docs.get(id).is_some() {
+                    self.publish(DocEvent::Opened(id));
+                }
+            }
+            StoreEvent::LoadFailed(id, e) => {
+                let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
+                log::warn!("{title}: {e}");
+            }
+            StoreEvent::Saved(id) => {
+                if self.docs.get(id).is_some() {
+                    self.publish(DocEvent::Saved(id));
+                }
+                self.after_saved(cx, id);
+            }
+            StoreEvent::SaveFailed(id, e) => self.on_save_failed(cx, id, e),
+            StoreEvent::LoadedLossy(id) => {
+                let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
+                self.notify(
+                    Level::Warning,
+                    &format!("'{title}' is not valid UTF-8; undecodable bytes were replaced (saving will ask first)."),
+                );
+            }
+            StoreEvent::Reloaded { doc, new } => {
+                log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
+                self.apply_disk_text(doc, &new);
+            }
+            StoreEvent::ExternalConflict(id) => {
+                let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
+                self.show_modal(Modal::new(
+                    &format!("'{title}' has changed on disk."),
+                    "Reload it and discard your changes, or keep them: the file is then not saved automatically, and saving asks whether to overwrite or compare.",
+                    &["Reload", "Keep My Changes"],
+                    1,
+                    move |wb, _cx, choice| {
+                        // Keeping my changes leaves the conflict unresolved until a save
+                        // (Overwrite / Compare) or a reload decides it.
+                        if choice == 0
+                            && let Some(new) = wb.docs.resolve_conflict(id, true)
+                        {
+                            wb.apply_disk_text(id, &new);
+                        }
+                    },
+                )
+                .irreversible(0)
+                .for_doc(id));
+            }
+        }
+    }
+
+    /// Replace a document's text with what is on disk (through the edit path) and mark it
+    /// clean (external change of a clean buffer, or "Reload" in a conflict).
+    pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer) {
+        if let Err(e) = self.replace_text(doc, new.rope(), EditOrigin::Reload) {
+            log::warn!("reload failed: {e}");
+            return;
+        }
+        if let Some(d) = self.docs.get_mut(doc) {
+            d.buffer.set_line_ending(new.line_ending());
+            // An external change may add / drop a BOM or switch to UTF-16: the buffer must write
+            // what is now on disk back the same way.
+            d.buffer.set_encoding(new.encoding());
+            d.conflict = false;
+        }
+        self.docs.mark_clean(doc);
+    }
+
+    // ------------------------------------------------------------------ status bar
+
+    /// Refresh the built-in status bar items (cheap; called before each paint).
+    pub fn update_builtin_status(&mut self) {
+        let branch = self.workspace.as_ref().and_then(|w| w.branch.clone());
+        match branch {
+            Some(b) => self.status.set(
+                StatusItem::new("status.scm.branch", b)
+                    .left(100)
+                    .icon(crate::icons::Icon::Branch)
+                    .tooltip("Git branch"),
+            ),
+            None => self.status.remove("status.scm.branch"),
+        }
+        if !self.chord.is_empty() {
+            let s = format!(
+                "({}) was pressed. Waiting for second key of chord...",
+                crate::keymap::format_label(&self.chord)
+            );
+            self.status.set(StatusItem::new("status.chord", s).left(50));
+        } else {
+            self.status.remove("status.chord");
+        }
+        let info = self.active_doc_view().map(|(doc, view)| {
+            let b = &doc.buffer;
+            let head = view.sels.primary().head;
+            let row = b.row_of(head);
+            let col = b.display_col_of(head) + 1;
+            let sel = view.selected_chars(doc);
+            let pos = if view.sels.len() > 1 && sel == 0 {
+                format!("{} selections", view.sels.len())
+            } else if view.sels.len() > 1 {
+                format!("{} selections ({} characters selected)", view.sels.len(), sel)
+            } else if sel > 0 {
+                format!("Ln {}, Col {} ({} selected)", row + 1, col, sel)
+            } else {
+                format!("Ln {}, Col {}", row + 1, col)
+            };
+            let indent = match b.indent {
+                ferrum_text::IndentStyle::Tabs => format!("Tab Size: {}", b.tab_width),
+                ferrum_text::IndentStyle::Spaces(n) => format!("Spaces: {n}"),
+            };
+            let enc = match b.encoding() {
+                ferrum_text::Encoding::Utf8 => "UTF-8",
+                ferrum_text::Encoding::Utf8Bom => "UTF-8 with BOM",
+                ferrum_text::Encoding::Utf16Le => "UTF-16 LE",
+                ferrum_text::Encoding::Utf16Be => "UTF-16 BE",
+            };
+            let eol = match b.line_ending() {
+                ferrum_text::LineEnding::Lf => "LF",
+                ferrum_text::LineEnding::Crlf => "CRLF",
+            };
+            let ro = doc.read_only.is_some() && doc.is_ready();
+            let unsaved = doc.autosave_skipped.clone().filter(|_| doc.is_dirty());
+            (pos, indent, enc, eol, doc.language.name, ro, unsaved)
+        });
+        match info {
+            Some((pos, indent, enc, eol, lang, ro, unsaved)) => {
+                match unsaved {
+                    Some(why) => self.status.set(
+                        StatusItem::new("status.editor.autosaveSkipped", "Not auto-saved")
+                            .right(115)
+                            .icon(crate::icons::Icon::Warning)
+                            .command("workbench.action.files.save")
+                            .tooltip(&format!("Auto Save did not save this file: {why}. Save it explicitly.")),
+                    ),
+                    None => self.status.remove("status.editor.autosaveSkipped"),
+                }
+                self.status.set(StatusItem::new("status.editor.selection", pos).right(100).command("workbench.action.gotoLine"));
+                self.status.set(StatusItem::new("status.editor.indentation", indent).right(90).command("editor.action.changeIndentation"));
+                self.status.set(StatusItem::new("status.editor.encoding", enc).right(80).command("workbench.action.editor.changeEncoding"));
+                self.status.set(StatusItem::new("status.editor.eol", eol).right(70).command("ferrum.toggleEOL"));
+                self.status.set(StatusItem::new("status.editor.mode", lang).right(60).command("workbench.action.editor.changeLanguageMode"));
+                if ro {
+                    self.status.set(StatusItem::new("status.editor.readonly", "Read-only").right(110));
+                } else {
+                    self.status.remove("status.editor.readonly");
+                }
+            }
+            None => {
+                for id in [
+                    "status.editor.selection",
+                    "status.editor.indentation",
+                    "status.editor.encoding",
+                    "status.editor.eol",
+                    "status.editor.mode",
+                    "status.editor.readonly",
+                    "status.editor.autosaveSkipped",
+                ] {
+                    self.status.remove(id);
+                }
+            }
+        }
+        self.status.set(
+            StatusItem::new("status.notifications", "")
+                .right(-1000)
+                .icon(crate::icons::Icon::Bell)
+                .command("notifications.clearAll"),
+        );
+        crate::scm::decorate_status(self);
+        crate::trust::decorate_status(self);
+    }
+
+    pub fn request_redraw_soon(&self, cx: &mut Cx) {
+        cx.request_redraw();
+    }
+}
+
+/// `~/.config/ferrum/keybindings.json`.
+pub fn keybindings_path() -> PathBuf {
+    ferrum_workspace::settings::config_dir().join("keybindings.json")
+}
+
+/// Build the workspace services for `root` (all background, watcher-driven).
+pub fn make_workspace(root: &Path, waker: &Waker, watcher: Option<&Watcher>, settings: &Settings, trusted: bool) -> Workspace {
+    let cfg = FileTreeConfig {
+        exclude_globs: settings.files_exclude(),
+        use_trash: settings.get_bool("files.enableTrash"),
+    };
+    let mut tree = FileTree::new(root.to_path_buf(), cfg, waker.clone());
+    if let Some(w) = watcher {
+        tree.set_watcher(w.clone());
+    }
+    let finder = FileFinder::new(root.to_path_buf(), waker.clone());
+    let git = GitService::new(root.to_path_buf(), waker.clone(), watcher.cloned());
+    git.set_trusted(trusted);
+    Workspace {
+        root: root.to_path_buf(),
+        tree,
+        finder,
+        git,
+        branch: None,
+    }
+}

@@ -1,0 +1,921 @@
+//! The Source Control side bar view: commit message box, Commit button and the
+//! Merge / Staged / Changes lists, styled like the Explorer.
+
+use super::{Shared, jobs, letter};
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::modal::Modal;
+use crate::notify::Level;
+use crate::view_kit::{self, Glyph, TextArea};
+use crate::workbench::views::SidebarView;
+use crate::workbench::{OpenOptions, Workbench};
+use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, visible_range};
+use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
+use ferrum_workspace::git::{GitStatusKind, RepoState};
+use serde_json::{Value, json};
+use std::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Merge,
+    Staged,
+    Changes,
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Section::Merge => "Merge Changes",
+            Section::Staged => "Staged Changes",
+            Section::Changes => "Changes",
+        }
+    }
+    fn idx(self) -> usize {
+        match self {
+            Section::Merge => 0,
+            Section::Staged => 1,
+            Section::Changes => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    path: PathBuf,
+    name: String,
+    dir: String,
+    kind: GitStatusKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Open,
+    Stage,
+    Unstage,
+    Discard,
+    StageAll,
+    UnstageAll,
+    DiscardAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowKind {
+    Header(Section),
+    File(Section, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    Refresh,
+    Input,
+    Commit,
+    Init,
+    Row(usize),
+    RowAction(usize, Act),
+}
+
+pub struct ScmView {
+    s: Shared,
+    msg: TextArea,
+    scroll: f32,
+    row_h: f32,
+    list_rect: Rect,
+    hits: Vec<(Rect, Hit)>,
+    hover: Option<Hit>,
+    groups: [Vec<Entry>; 3],
+    groups_for: Option<Arc<RepoState>>,
+    collapsed: [bool; 3],
+    rows: Vec<RowKind>,
+    selected: Option<usize>,
+    focused: bool,
+    list_focus: bool,
+    scrollbar: Scrollbar,
+    seen_commit_seq: u64,
+}
+
+fn build_groups(st: Option<&RepoState>) -> [Vec<Entry>; 3] {
+    let mut groups: [Vec<Entry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let Some(st) = st else { return groups };
+    let mut paths: Vec<_> = st.statuses.iter().collect();
+    paths.sort_by(|a, b| a.0.cmp(b.0));
+    for (p, s) in paths {
+        let (name, dir) = rel_dir(&st.root, p);
+        let mut push = |sec: Section, kind: GitStatusKind| {
+            groups[sec.idx()].push(Entry { path: p.clone(), name: name.clone(), dir: dir.clone(), kind });
+        };
+        match s.kind {
+            GitStatusKind::Ignored => {}
+            GitStatusKind::Conflicted => push(Section::Merge, GitStatusKind::Conflicted),
+            _ => {
+                if let Some(k) = s.index {
+                    push(Section::Staged, k);
+                }
+                if let Some(k) = s.worktree {
+                    push(Section::Changes, k);
+                }
+            }
+        }
+    }
+    groups
+}
+
+fn rel_dir(root: &Path, p: &Path) -> (String, String) {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = rel.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    (name, dir)
+}
+
+impl ScmView {
+    pub fn new(s: Shared) -> ScmView {
+        ScmView {
+            s,
+            msg: TextArea::new(),
+            scroll: 0.0,
+            row_h: 22.0,
+            list_rect: Rect::ZERO,
+            hits: Vec::new(),
+            hover: None,
+            groups: [Vec::new(), Vec::new(), Vec::new()],
+            groups_for: None,
+            collapsed: [false; 3],
+            rows: Vec::new(),
+            selected: None,
+            focused: false,
+            list_focus: false,
+            scrollbar: Scrollbar::vertical(),
+            seen_commit_seq: 0,
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let st = self.s.borrow().state.clone();
+        let same = match (&st, &self.groups_for) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.groups = build_groups(st.as_deref());
+            self.groups_for = st;
+        }
+        self.rows.clear();
+        for sec in [Section::Merge, Section::Staged, Section::Changes] {
+            let g = &self.groups[sec.idx()];
+            if g.is_empty() {
+                continue;
+            }
+            self.rows.push(RowKind::Header(sec));
+            if !self.collapsed[sec.idx()] {
+                for i in 0..g.len() {
+                    self.rows.push(RowKind::File(sec, i));
+                }
+            }
+        }
+        if let Some(i) = self.selected
+            && i >= self.rows.len()
+        {
+            self.selected = self.rows.len().checked_sub(1);
+        }
+    }
+
+    fn entry(&self, sec: Section, i: usize) -> Option<&Entry> {
+        self.groups[sec.idx()].get(i)
+    }
+
+    fn do_act(&mut self, wb: &mut Workbench, cx: &mut Cx, row: usize, act: Act) {
+        let Some(kind) = self.rows.get(row).copied() else { return };
+        let (sec, file) = match kind {
+            RowKind::Header(s) => (s, None),
+            RowKind::File(s, i) => (s, self.entry(s, i).cloned()),
+        };
+        let all: Vec<PathBuf> = self.groups[sec.idx()].iter().map(|e| e.path.clone()).collect();
+        // "Staged Changes" only unstages (never touches the working tree).
+        if sec == Section::Staged && matches!(act, Act::Discard | Act::DiscardAll) {
+            return;
+        }
+        match (act, file) {
+            (Act::Open, Some(e)) => {
+                wb.open_file(cx, &e.path, OpenOptions { preview: false, focus: true, ..Default::default() });
+            }
+            (Act::Stage, Some(e)) => spawn_stage(&self.s, vec![e.path]),
+            (Act::Unstage, Some(e)) => spawn_unstage(&self.s, vec![e.path]),
+            (Act::StageAll, _) => spawn_stage(&self.s, all),
+            (Act::UnstageAll, _) => spawn_unstage(&self.s, all),
+            (Act::Discard, Some(e)) => {
+                let what = format!("Are you sure you want to discard changes in '{}'?", e.name);
+                confirm_discard(wb, &self.s, &what, vec![e.path], e.kind == GitStatusKind::Untracked);
+            }
+            (Act::DiscardAll, _) => {
+                let what = format!("Are you sure you want to discard ALL changes in {} file(s)?", all.len());
+                let untracked = self.groups[sec.idx()].iter().any(|e| e.kind == GitStatusKind::Untracked);
+                confirm_discard(wb, &self.s, &what, all, untracked);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_diff_row(&mut self, row: usize) {
+        if let Some(RowKind::File(sec, i)) = self.rows.get(row).copied()
+            && let Some(e) = self.entry(sec, i)
+        {
+            request_diff(&self.s, &e.path.clone());
+        }
+    }
+
+    fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        let Some(row) = self.selected else { return };
+        match self.rows.get(row).copied() {
+            Some(RowKind::Header(s)) => {
+                self.collapsed[s.idx()] = !self.collapsed[s.idx()];
+                self.rebuild();
+            }
+            Some(RowKind::File(..)) => {
+                self.open_diff_row(row);
+                let _ = (wb, cx);
+            }
+            None => {}
+        }
+    }
+
+    fn move_selection(&mut self, d: i64) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let cur = self.selected.map(|i| i as i64).unwrap_or(-1);
+        let n = (cur + d).clamp(0, self.rows.len() as i64 - 1) as usize;
+        self.selected = Some(n);
+        let vh = self.list_rect.h.max(self.row_h);
+        self.scroll = ferrum_gfx::ui::scroll_to_reveal(self.scroll, vh, self.row_h, n);
+    }
+
+    pub(crate) fn shared(&self) -> Shared {
+        self.s.clone()
+    }
+
+    /// Called when the view is (re)shown: focus the commit message box.
+    pub fn focus_input(&mut self) {
+        self.set_input_focus(true);
+    }
+
+    fn set_input_focus(&mut self, on: bool) {
+        self.msg.set_focused(on);
+        self.list_focus = !on;
+    }
+
+    fn try_commit(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        let msg = self.msg.text().trim().to_string();
+        commit(wb, cx, &self.s, &msg, &self.groups[Section::Staged.idx()], &self.groups[Section::Changes.idx()], &self.groups[Section::Merge.idx()]);
+    }
+
+    fn branch_label(&self) -> (String, u32, u32) {
+        let sh = self.s.borrow();
+        match &sh.state {
+            Some(st) => (
+                st.branch
+                    .name
+                    .clone()
+                    .or_else(|| st.branch.oid.as_ref().map(|o| o.chars().take(8).collect()))
+                    .unwrap_or_else(|| "HEAD".into()),
+                st.branch.ahead,
+                st.branch.behind,
+            ),
+            None => (String::new(), 0, 0),
+        }
+    }
+}
+
+/// Confirm discarding the *unstaged* changes of `paths` (staged changes are kept; only
+/// untracked files are removed, to the trash).
+pub fn confirm_discard(wb: &mut Workbench, shared: &Shared, what: &str, paths: Vec<PathBuf>, has_untracked: bool) {
+    let detail = if has_untracked {
+        "Unstaged changes are lost (staged changes are kept). Untracked files are moved to the trash."
+    } else {
+        "Unstaged changes are lost; staged changes are kept. This is irreversible."
+    };
+    let sh = shared.clone();
+    let what = crate::pathfmt::escape(what);
+    wb.show_modal(
+        Modal::new(&what, detail, &["Discard Changes", "Cancel"], 1, move |_wb, _cx, c| {
+            if c == 0 {
+                let mut s = sh.borrow_mut();
+                if let Some((root, trusted)) = s.root_and_trust() {
+                    s.jobs.spawn("discard", move || jobs::discard(root, paths, trusted));
+                }
+            }
+        })
+        .irreversible(0),
+    );
+}
+
+pub fn spawn_stage(shared: &Shared, paths: Vec<PathBuf>) {
+    let mut s = shared.borrow_mut();
+    if let Some((root, trusted)) = s.root_and_trust()
+        && !paths.is_empty()
+    {
+        s.jobs.spawn("stage", move || jobs::stage(root, paths, trusted));
+    }
+}
+
+pub fn spawn_unstage(shared: &Shared, paths: Vec<PathBuf>) {
+    let mut s = shared.borrow_mut();
+    if let Some((root, trusted)) = s.root_and_trust()
+        && !paths.is_empty()
+    {
+        s.jobs.spawn("unstage", move || jobs::unstage(root, paths, trusted));
+    }
+}
+
+pub fn request_diff(shared: &Shared, path: &Path) {
+    let mut s = shared.borrow_mut();
+    if let Some((root, _)) = s.root_and_trust() {
+        let p = path.to_path_buf();
+        s.jobs.spawn("diff", move || jobs::diff_inputs(root, p));
+    }
+}
+
+fn state_paths(shared: &Shared, f: impl Fn(&ferrum_workspace::git::GitStatus) -> bool) -> Vec<PathBuf> {
+    let sh = shared.borrow();
+    sh.state
+        .as_ref()
+        .map(|st| st.statuses.iter().filter(|(_, s)| s.kind != GitStatusKind::Ignored && f(s)).map(|(p, _)| p.clone()).collect())
+        .unwrap_or_default()
+}
+
+pub fn stage_all(_wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
+    spawn_stage(shared, state_paths(shared, |s| s.worktree.is_some() || s.kind == GitStatusKind::Conflicted));
+}
+
+pub fn unstage_all(_wb: &mut Workbench, _cx: &mut Cx, shared: &Shared) {
+    spawn_unstage(shared, state_paths(shared, |s| s.index.is_some()));
+}
+
+/// Commit the index (or offer to stage everything first, like VS Code's smart commit).
+fn commit(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, msg: &str, staged: &[Entry], changes: &[Entry], merge: &[Entry]) {
+    if msg.is_empty() {
+        wb.notify(Level::Warning, "Please provide a commit message.");
+        return;
+    }
+    if !merge.is_empty() {
+        wb.notify(Level::Warning, "Resolve merge conflicts before committing.");
+        return;
+    }
+    let msg = msg.to_string();
+    let (trusted, shown) = {
+        let s = shared.borrow();
+        (s.trusted, s.trust_note_shown)
+    };
+    let run = {
+        let sh = shared.clone();
+        move |wb: &mut Workbench, stage_first: Vec<PathBuf>| {
+            let trusted = sh.borrow().trusted;
+            if !trusted && !sh.borrow().trust_note_shown {
+                sh.borrow_mut().trust_note_shown = true;
+                wb.notify(
+                    Level::Info,
+                    "Git hooks are disabled because this folder is not trusted. Run 'Workspaces: Manage Workspace Trust' to trust the folder and enable them.",
+                );
+            }
+            let mut s = sh.borrow_mut();
+            if let Some((root, trusted)) = s.root_and_trust() {
+                s.jobs.spawn("commit", move || jobs::commit(root, msg, stage_first, trusted));
+            }
+        }
+    };
+    let _ = (trusted, shown);
+    if staged.is_empty() {
+        if changes.is_empty() {
+            wb.notify(Level::Info, "There are no changes to commit.");
+            return;
+        }
+        // Smart commit stages TRACKED changes only (untracked files are never committed
+        // implicitly, like VS Code's `git.smartCommitChanges: tracked`). Cancel is the default.
+        let paths: Vec<PathBuf> = changes.iter().filter(|e| e.kind != GitStatusKind::Untracked).map(|e| e.path.clone()).collect();
+        let untracked = changes.len() - paths.len();
+        if paths.is_empty() {
+            wb.notify(Level::Info, "There are no staged changes to commit (only untracked files: stage them first).");
+            return;
+        }
+        let n = paths.len();
+        let detail = format!(
+            "Stage the {n} changed tracked file{} and commit them directly?{}",
+            if n == 1 { "" } else { "s" },
+            if untracked > 0 {
+                format!(" {untracked} untracked file{} will not be included.", if untracked == 1 { "" } else { "s" })
+            } else {
+                String::new()
+            }
+        );
+        wb.show_modal(Modal::new(
+            "There are no staged changes to commit.",
+            &detail,
+            &[&format!("Stage {n} and Commit"), "Cancel"],
+            1,
+            move |wb, _cx, c| {
+                if c == 0 {
+                    run(wb, paths);
+                }
+            },
+        ));
+        cx.request_redraw();
+        return;
+    }
+    run(wb, Vec::new());
+}
+
+/// `git.commit` command: commit with the message currently typed in the view.
+pub fn commit_from_command(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) {
+    let sh = shared.clone();
+    crate::workbench::views::with_sidebar_of::<ScmView, _>(wb, super::SCM_VIEW_ID, |v, wb| {
+        v.rebuild();
+        v.try_commit(wb, cx);
+    });
+    let _ = sh;
+}
+
+fn text_w(cx: &mut Cx, s: &str, size: f32) -> f32 {
+    cx.text().shape(s, FontId::UI, size, ferrum_gfx::Color::WHITE).width()
+}
+
+impl SidebarView for ScmView {
+    fn id(&self) -> &'static str {
+        super::SCM_VIEW_ID
+    }
+    fn title(&self) -> String {
+        "Source Control".into()
+    }
+    fn icon(&self) -> Icon {
+        Icon::SourceControl
+    }
+    fn badge(&self) -> Option<u32> {
+        let n = self.s.borrow().status_count();
+        (n > 0).then_some(n as u32)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+        if focused {
+            if !self.list_focus {
+                self.msg.set_focused(true);
+            }
+        } else {
+            self.msg.set_focused(false);
+        }
+    }
+
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        keys.set("scmViewletVisible", true);
+        if focused {
+            keys.set("scmFocus", true);
+            if self.msg.is_focused() {
+                keys.set("inputFocus", true);
+                keys.set("scmInputFocus", true);
+            } else {
+                keys.set("scmListFocus", true);
+            }
+        }
+    }
+
+    fn on_wake(&mut self, _wb: &mut Workbench, _cx: &mut Cx) -> bool {
+        let seq = self.s.borrow().commit_ok_seq;
+        if seq != self.seen_commit_seq {
+            self.seen_commit_seq = seq;
+            self.msg.set_text("");
+        }
+        false
+    }
+
+    fn dump_state(&self) -> Value {
+        let sh = self.s.borrow();
+        let groups = build_groups(sh.state.as_deref());
+        let list = |g: &Vec<Entry>| -> Vec<Value> {
+            g.iter().map(|e| json!({ "path": e.path.to_string_lossy(), "status": letter(e.kind) })).collect()
+        };
+        let gutter: Vec<Value> = sh
+            .docs
+            .values()
+            .map(|d| {
+                json!({
+                    "path": d.path.to_string_lossy(),
+                    "hunks": d.hunks.iter().map(|h| json!({
+                        "kind": format!("{:?}", h.kind),
+                        "newStart": h.new_start, "newLines": h.new_lines,
+                        "oldStart": h.old_start, "oldLines": h.old_lines,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!({
+            "repo": sh.is_repo,
+            "branch": sh.state.as_ref().and_then(|s| s.branch.name.clone()),
+            "trusted": sh.trusted,
+            "message": self.msg.text(),
+            "merge": list(&groups[0]),
+            "staged": list(&groups[1]),
+            "changes": list(&groups[2]),
+            "badge": sh.status_count(),
+            "gutter": gutter,
+            "busy": sh.jobs.in_flight,
+            "diffDocs": sh.diffs.len(),
+            "decorations": sh.deco.iter().filter_map(|(p, (k, agg))| {
+                let rel = sh.state.as_ref().and_then(|s| p.strip_prefix(&s.root).ok())?.to_string_lossy().into_owned();
+                Some((rel, if *agg { "dot".to_string() } else { letter(*k).to_string() }))
+            }).collect::<std::collections::BTreeMap<_, _>>(),
+        })
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        self.rebuild();
+        self.hits.clear();
+        let m = wb.m;
+        let th = wb.theme.clone();
+        let row_h = m.px(22.0);
+        self.row_h = row_h;
+        self.msg.style = view_kit::input_style(&th, &m);
+        let pad = m.px(8.0);
+        let (is_repo, has_state) = {
+            let s = self.s.borrow();
+            (s.is_repo, s.state.is_some())
+        };
+        if wb.workspace.is_none() {
+            let l = cx.text().shape("You have not yet opened a folder.", FontId::UI, m.ui, th.sidebar_fg);
+            scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
+            return;
+        }
+        if is_repo == Some(false) {
+            let w = rect.w - pad * 2.0 - m.px(12.0);
+            let text = "The folder currently open doesn't have a Git repository. You can initialize a repository which will enable source control features powered by Git.";
+            let mut y = rect.y + m.px(10.0);
+            let mut line = String::new();
+            let mut lines = Vec::new();
+            for word in text.split(' ') {
+                let t = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if text_w(cx, &t, m.ui) > w && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line = word.to_string();
+                } else {
+                    line = t;
+                }
+            }
+            lines.push(line);
+            for l in lines {
+                let sl = cx.text().shape(&l, FontId::UI, m.ui, th.desc_fg);
+                scene.draw_text_line(&sl, Point::new(rect.x + pad + m.px(8.0), y), row_h);
+                y += row_h;
+            }
+            let b = Rect::new(rect.x + pad + m.px(8.0), y + m.px(8.0), rect.w - (pad + m.px(8.0)) * 2.0, m.px(26.0));
+            let hov = self.hover == Some(Hit::Init);
+            view_kit::paint_button(scene, cx, &th, &m, b, "Initialize Repository", hov, true);
+            self.hits.push((b, Hit::Init));
+            return;
+        }
+        if !has_state {
+            let l = cx.text().shape("Loading repository…", FontId::UI, m.ui, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
+            return;
+        }
+        // ---- header: branch + refresh
+        let (header, rest) = rect.split_top(row_h);
+        scene.fill_rect(header, th.section_header_bg);
+        let (branch, ahead, behind) = self.branch_label();
+        let is = m.px(16.0);
+        icons::draw(scene, Icon::Branch, Rect::new(header.x + m.px(6.0), header.y + (header.h - is) * 0.5, is, is), th.section_header_fg);
+        let mut label = branch;
+        if behind > 0 {
+            label.push_str(&format!(" \u{2193}{behind}"));
+        }
+        if ahead > 0 {
+            label.push_str(&format!(" \u{2191}{ahead}"));
+        }
+        let st = TextStyle::color(th.section_header_fg).bold();
+        let l = cx.text().shape_line(&label, FontId::UI, m.ui_small, &[(0..label.len(), st)]);
+        scene.draw_text_line(&l, Point::new(header.x + m.px(26.0), header.y), header.h);
+        let rb = Rect::new(header.right() - m.px(28.0), header.y + (header.h - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+        let hov = self.hover == Some(Hit::Refresh);
+        view_kit::icon_button(scene, &th, rb, hov, |sc, r, c| icons::draw(sc, Icon::Refresh, r, c));
+        self.hits.push((rb, Hit::Refresh));
+        // ---- message box + commit button
+        let lh = m.px(18.0);
+        let box_h = self.msg.height(lh, 3.0).max(m.px(26.0));
+        let input_r = Rect::new(rest.x + pad, rest.y + m.px(8.0), rest.w - pad * 2.0, box_h);
+        let n_staged = self.groups[Section::Staged.idx()].len();
+        let branch_name = self.s.borrow().state.as_ref().and_then(|s| s.branch.name.clone()).unwrap_or_else(|| "HEAD".into());
+        self.msg.placeholder = format!("Message (Ctrl+Enter to commit on \"{branch_name}\")");
+        self.msg.paint(scene, cx, input_r, lh);
+        self.hits.push((input_r, Hit::Input));
+        let btn_r = Rect::new(input_r.x, input_r.bottom() + m.px(6.0), input_r.w, m.px(26.0));
+        {
+            let hov = self.hover == Some(Hit::Commit);
+            let enabled = n_staged > 0 || !self.groups[Section::Changes.idx()].is_empty();
+            let bg = if hov && enabled { th.button_hover_bg } else { th.button_bg };
+            scene.fill_rounded(btn_r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+            let label = "Commit";
+            let fg = if enabled { th.button_fg } else { th.button_fg.fade(0.6) };
+            let l = cx.text().shape(label, FontId::UI, m.ui, fg);
+            let gw = m.px(14.0);
+            let total = gw + m.px(6.0) + l.width();
+            let x0 = btn_r.x + (btn_r.w - total) * 0.5;
+            view_kit::draw_glyph(scene, Glyph::Check, Rect::new(x0, btn_r.y + (btn_r.h - gw) * 0.5, gw, gw), fg);
+            scene.draw_text_line(&l, Point::new(x0 + gw + m.px(6.0), btn_r.y), btn_r.h);
+        }
+        self.hits.push((btn_r, Hit::Commit));
+        let body = Rect::new(rest.x, btn_r.bottom() + m.px(8.0), rest.w, (rect.bottom() - btn_r.bottom() - m.px(8.0)).max(0.0));
+        self.list_rect = body;
+        // ---- list
+        let n = self.rows.len();
+        let content_h = n as f32 * row_h;
+        self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
+        let range = visible_range(self.scroll, body.h, row_h, n, 1);
+        scene.push_clip(body);
+        let sel_bg = if focused && !self.msg.is_focused() { th.list_active_bg } else { th.list_inactive_bg };
+        let mut texts = Vec::new();
+        for vi in range {
+            let y = body.y + vi as f32 * row_h - self.scroll;
+            let rr = Rect::new(body.x, y, body.w - m.px(10.0), row_h);
+            let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) if i == vi);
+            let selected = self.selected == Some(vi);
+            if selected {
+                scene.fill_rect(rr, sel_bg);
+                if focused && !self.msg.is_focused() {
+                    scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                }
+            } else if hovered {
+                scene.fill_rect(rr, th.list_hover_bg);
+            }
+            self.hits.push((rr, Hit::Row(vi)));
+            let btn = m.px(20.0);
+            let by = y + (row_h - btn) * 0.5;
+            match self.rows[vi] {
+                RowKind::Header(sec) => {
+                    scene.fill_rect(rr, th.section_header_bg);
+                    if selected {
+                        scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                    }
+                    let isz = m.px(16.0);
+                    let ic = if self.collapsed[sec.idx()] { Icon::ChevronRight } else { Icon::ChevronDown };
+                    icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), y + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
+                    let title = sec.title().to_uppercase();
+                    let st = TextStyle::color(th.section_header_fg).bold();
+                    let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), st)]);
+                    scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), y), row_h);
+                    let count = self.groups[sec.idx()].len();
+                    let bw = view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), y + row_h * 0.5, count);
+                    if hovered || selected {
+                        let mut x = rr.right() - m.px(8.0) - bw - m.px(4.0);
+                        let acts: &[Act] = match sec {
+                            Section::Staged => &[Act::UnstageAll],
+                            _ => &[Act::StageAll, Act::DiscardAll],
+                        };
+                        for act in acts {
+                            let b = Rect::new(x - btn, by, btn, btn);
+                            let hv = self.hover == Some(Hit::RowAction(vi, *act));
+                            view_kit::icon_button(scene, &th, b, hv, |sc, r, c| act_glyph(sc, *act, r, c));
+                            self.hits.push((b, Hit::RowAction(vi, *act)));
+                            x -= btn + m.px(2.0);
+                        }
+                    }
+                }
+                RowKind::File(sec, i) => {
+                    let Some(e) = self.groups[sec.idx()].get(i).cloned() else { continue };
+                    let colors = self.s.borrow().colors;
+                    let col = colors.of_kind(e.kind);
+                    let letter_w = m.px(22.0);
+                    let mut right = rr.right() - letter_w;
+                    let show_actions = hovered || selected;
+                    let acts: &[Act] = match sec {
+                        Section::Staged => &[Act::Open, Act::Unstage],
+                        _ => &[Act::Open, Act::Discard, Act::Stage],
+                    };
+                    let mut action_left = rr.right() - letter_w;
+                    if show_actions {
+                        for act in acts.iter().rev() {
+                            let b = Rect::new(right - btn, by, btn, btn);
+                            let hv = self.hover == Some(Hit::RowAction(vi, *act));
+                            view_kit::icon_button(scene, &th, b, hv, |sc, r, c| act_glyph(sc, *act, r, c));
+                            self.hits.push((b, Hit::RowAction(vi, *act)));
+                            right -= btn + m.px(2.0);
+                        }
+                        action_left = right;
+                    }
+                    let x = rr.x + m.px(24.0);
+                    let deleted = e.kind == GitStatusKind::Deleted;
+                    let fg = if selected && focused && !self.msg.is_focused() { th.list_active_fg } else { col };
+                    let mut st = TextStyle::color(fg);
+                    st.strikethrough = deleted;
+                    let l = cx.text().shape_line(&e.name, FontId::UI, m.ui, &[(0..e.name.len(), st)]);
+                    let nw = l.width();
+                    let clip = Rect::new(x, y, (action_left - x - m.px(4.0)).max(0.0), row_h);
+                    texts.push((clip, l, Point::new(x, y)));
+                    if !e.dir.is_empty() {
+                        let d = cx.text().shape(&e.dir, FontId::UI, m.ui_small, th.desc_fg);
+                        texts.push((clip, d, Point::new(x + nw + m.px(6.0), y)));
+                    }
+                    let lt = letter(e.kind);
+                    let ll = cx.text().shape(lt, FontId::UI, m.ui_small, col);
+                    texts.push((rr, ll.clone(), Point::new(rr.right() - letter_w * 0.5 - ll.width() * 0.5 - m.px(2.0), y)));
+                    // status dot-less letter colouring of the name via a thin left marker
+                    let _ = col;
+                }
+            }
+        }
+        for (clip, l, p) in texts {
+            scene.push_clip(clip);
+            scene.draw_text_line(&l, p, row_h);
+            scene.pop_clip();
+        }
+        scene.pop_clip();
+        let track = Rect::new(body.right() - m.px(10.0), body.y, m.px(10.0), body.h);
+        let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
+        let style = crate::editor::paint_style(&th);
+        self.scrollbar.paint(scene, track, sm, &style);
+        if n == 0 {
+            let l = cx.text().shape("No changes.", FontId::UI, m.ui, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(body.x + m.px(20.0), body.y + m.px(2.0)), row_h);
+        }
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        // Keys / text for the message box.
+        if self.msg.is_focused() {
+            match ev {
+                Event::KeyDown { key: Key::Escape, .. } => {
+                    self.set_input_focus(false);
+                    cx.request_redraw();
+                    return true;
+                }
+                Event::KeyDown { key: Key::Tab, mods, .. } if !mods.shift => {
+                    self.set_input_focus(false);
+                    if self.selected.is_none() && !self.rows.is_empty() {
+                        self.selected = Some(0);
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. } => {
+                    let r = self.msg.event(ev, cx);
+                    if r.submitted {
+                        self.try_commit(wb, cx);
+                    }
+                    return r.handled || r.changed;
+                }
+                _ => {}
+            }
+        }
+        match ev {
+            Event::KeyDown { key, mods, .. } if self.list_focus || !self.msg.is_focused() => {
+                self.list_focus = true;
+                match key {
+                    Key::Down => self.move_selection(1),
+                    Key::Up => {
+                        if self.selected == Some(0) || self.selected.is_none() {
+                            self.set_input_focus(true);
+                        } else {
+                            self.move_selection(-1);
+                        }
+                    }
+                    Key::Home => self.selected = (!self.rows.is_empty()).then_some(0),
+                    Key::End => self.selected = self.rows.len().checked_sub(1),
+                    Key::Enter => self.activate(wb, cx),
+                    Key::Left | Key::Right => {
+                        if let Some(row) = self.selected
+                            && let Some(RowKind::Header(s)) = self.rows.get(row).copied()
+                        {
+                            self.collapsed[s.idx()] = matches!(key, Key::Left);
+                            self.rebuild();
+                        }
+                    }
+                    Key::Char('c') if mods.cmd() => return false,
+                    Key::Tab => self.set_input_focus(true),
+                    _ => return false,
+                }
+                cx.request_redraw();
+                true
+            }
+            Event::MouseMove { pos, .. } => {
+                if let Some(off) = self.scrollbar_move(wb, *pos) {
+                    self.scroll = off;
+                    cx.request_redraw();
+                    return true;
+                }
+                let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
+                // Inside the list rect only list hits count.
+                let h = match h {
+                    Some(Hit::Row(_) | Hit::RowAction(..)) if !self.list_rect.contains(*pos) => None,
+                    other => other,
+                };
+                if h != self.hover {
+                    self.hover = h;
+                    cx.request_redraw();
+                }
+                false
+            }
+            Event::MouseLeave => {
+                self.hover = None;
+                cx.request_redraw();
+                false
+            }
+            Event::MouseUp { .. } => {
+                if self.scrollbar.mouse_up() {
+                    cx.request_redraw();
+                    return true;
+                }
+                false
+            }
+            Event::Scroll { delta, pos, .. } if rect.contains(*pos) => {
+                let max = (self.rows.len() as f32 * self.row_h - self.list_rect.h).max(0.0);
+                self.scroll = (self.scroll + delta.y).clamp(0.0, max);
+                cx.request_redraw();
+                true
+            }
+            Event::MouseDown { button, pos, .. } => {
+                let m = wb.m;
+                let track = Rect::new(self.list_rect.right() - m.px(10.0), self.list_rect.y, m.px(10.0), self.list_rect.h);
+                let sm = ScrollMetrics { viewport: self.list_rect.h, content: self.rows.len() as f32 * self.row_h, offset: self.scroll };
+                let style = crate::editor::paint_style(&wb.theme);
+                if let Some(off) = self.scrollbar.mouse_down(*pos, track, sm, &style) {
+                    self.scroll = off;
+                    cx.request_redraw();
+                    return true;
+                }
+                let hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAction(..)) || self.list_rect.contains(*pos)))
+                    .map(|(_, h)| *h);
+                if !matches!(hit, Some(Hit::Input)) {
+                    self.msg.set_focused(false);
+                }
+                if *button != MouseButton::Left {
+                    return hit.is_some();
+                }
+                match hit {
+                    Some(Hit::Input) => {
+                        let _ = self.msg.event(ev, cx);
+                        self.list_focus = false;
+                    }
+                    Some(Hit::Refresh) => {
+                        if let Some(ws) = wb.workspace.as_ref() {
+                            ws.git.refresh();
+                        }
+                    }
+                    Some(Hit::Commit) => self.try_commit(wb, cx),
+                    Some(Hit::Init) => {
+                        let mut s = self.s.borrow_mut();
+                        if let Some(root) = s.root.clone() {
+                            s.jobs.spawn("init", move || jobs::init(root));
+                        }
+                    }
+                    Some(Hit::RowAction(row, act)) => {
+                        self.do_act(wb, cx, row, act);
+                        self.list_focus = true;
+                    }
+                    Some(Hit::Row(row)) => {
+                        self.list_focus = true;
+                        self.selected = Some(row);
+                        match self.rows.get(row).copied() {
+                            Some(RowKind::Header(s)) => {
+                                self.collapsed[s.idx()] = !self.collapsed[s.idx()];
+                                self.rebuild();
+                            }
+                            Some(RowKind::File(..)) => self.open_diff_row(row),
+                            None => {}
+                        }
+                    }
+                    None => {
+                        self.list_focus = true;
+                        return false;
+                    }
+                }
+                cx.request_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ScmView {
+    fn scrollbar_move(&mut self, wb: &Workbench, pos: Point) -> Option<f32> {
+        let m = wb.m;
+        let track = Rect::new(self.list_rect.right() - m.px(10.0), self.list_rect.y, m.px(10.0), self.list_rect.h);
+        let sm = ScrollMetrics { viewport: self.list_rect.h, content: self.rows.len() as f32 * self.row_h, offset: self.scroll };
+        let style = crate::editor::paint_style(&wb.theme);
+        self.scrollbar.mouse_move(pos, track, sm, &style)
+    }
+}
+
+fn act_glyph(sc: &mut Scene, act: Act, r: ferrum_gfx::Rect, c: ferrum_gfx::Color) {
+    match act {
+        Act::Open => view_kit::draw_glyph(sc, Glyph::OpenFile, r, c),
+        Act::Stage | Act::StageAll => view_kit::draw_glyph(sc, Glyph::Plus, r, c),
+        Act::Unstage | Act::UnstageAll => view_kit::draw_glyph(sc, Glyph::Minus, r, c),
+        Act::Discard | Act::DiscardAll => view_kit::draw_glyph(sc, Glyph::Discard, r, c),
+    }
+}

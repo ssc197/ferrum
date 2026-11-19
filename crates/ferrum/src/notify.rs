@@ -1,0 +1,249 @@
+//! Toast notifications (bottom right, auto-dismiss). Call `wb.notify(Level::Error, msg)`.
+
+use crate::icons::{self, Icon};
+use crate::theme::UiTheme;
+use crate::workbench::Metrics;
+use ferrum_gfx::{Cx, FontId, Point, Rect, RectStyle, Scene};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+/// A button on a toast: running `command` (with `args`) is what pressing it does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastAction {
+    pub label: String,
+    pub command: String,
+    pub args: serde_json::Value,
+}
+
+impl ToastAction {
+    pub fn new(label: &str, command: &str, args: serde_json::Value) -> Self {
+        Self { label: label.to_string(), command: command.to_string(), args }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub id: u64,
+    pub level: Level,
+    pub message: String,
+    pub expires: Instant,
+    /// Identity for update-in-place ([`Notifications::push_keyed`]).
+    pub key: Option<String>,
+    pub actions: Vec<ToastAction>,
+    /// Stays until dismissed (never expires, is evicted last).
+    pub sticky: bool,
+}
+
+/// Where one toast is drawn / hit-tested (pure function of the toast set, the area and the
+/// metrics, so painting, mouse input and scripted tests agree).
+#[derive(Clone, Debug)]
+pub struct ToastBox {
+    pub id: u64,
+    pub rect: Rect,
+    pub close: Rect,
+    /// `(rect, index into Toast::actions)`.
+    pub buttons: Vec<(Rect, usize)>,
+}
+
+#[derive(Default)]
+pub struct Notifications {
+    pub list: Vec<Toast>,
+    next: u64,
+    revision: u64,
+}
+
+const MAX_TOASTS: usize = 4;
+
+impl Notifications {
+    /// Bumped whenever the visible toast set changes (cheap "did it change" check).
+    pub fn version(&self) -> u64 {
+        self.revision
+    }
+
+    fn ttl(level: Level) -> Duration {
+        match level {
+            Level::Info => Duration::from_secs(6),
+            Level::Warning => Duration::from_secs(10),
+            Level::Error => Duration::from_secs(15),
+        }
+    }
+
+    /// Add a toast; returns its id.
+    pub fn push(&mut self, level: Level, message: &str) -> u64 {
+        self.next += 1;
+        self.revision += 1;
+        // Coalesce duplicates.
+        self.list.retain(|t| t.key.is_some() || t.message != message);
+        self.list.push(Toast {
+            id: self.next,
+            level,
+            message: message.to_string(),
+            expires: Instant::now() + Self::ttl(level),
+            key: None,
+            actions: Vec::new(),
+            sticky: false,
+        });
+        self.evict();
+        self.next
+    }
+
+    /// Add or update THE toast with `key`: a second call with the same key replaces the
+    /// message / level / buttons in place (same slot, same id) instead of stacking another.
+    /// Identical content only renews the expiry and is not a visible change.
+    pub fn push_keyed(&mut self, key: &str, level: Level, message: &str, actions: Vec<ToastAction>, sticky: bool) -> u64 {
+        let expires = Instant::now() + Self::ttl(level);
+        if let Some(t) = self.list.iter_mut().find(|t| t.key.as_deref() == Some(key)) {
+            let same = t.level == level && t.message == message && t.actions == actions && t.sticky == sticky;
+            t.level = level;
+            t.message = message.to_string();
+            t.actions = actions;
+            t.sticky = sticky;
+            t.expires = expires;
+            if !same {
+                self.revision += 1;
+            }
+            return t.id;
+        }
+        self.next += 1;
+        self.revision += 1;
+        self.list.push(Toast {
+            id: self.next,
+            level,
+            message: message.to_string(),
+            expires,
+            key: Some(key.to_string()),
+            actions,
+            sticky,
+        });
+        self.evict();
+        self.next
+    }
+
+    /// Keep at most [`MAX_TOASTS`]: the oldest non-sticky toast goes first.
+    fn evict(&mut self) {
+        while self.list.len() > MAX_TOASTS {
+            let i = self.list.iter().position(|t| !t.sticky).unwrap_or(0);
+            self.list.remove(i);
+        }
+    }
+
+    /// Drop expired toasts (sticky ones stay); returns the time until the next expiry.
+    pub fn expire(&mut self, now: Instant) -> Option<Duration> {
+        let before = self.list.len();
+        self.list.retain(|t| t.sticky || t.expires > now);
+        if self.list.len() != before {
+            self.revision += 1;
+        }
+        self.list.iter().filter(|t| !t.sticky).map(|t| t.expires - now).min()
+    }
+
+    pub fn dismiss(&mut self, id: u64) {
+        let before = self.list.len();
+        self.list.retain(|t| t.id != id);
+        if self.list.len() != before {
+            self.revision += 1;
+        }
+    }
+
+    /// Remove the toast with `key`, if any.
+    pub fn dismiss_key(&mut self, key: &str) {
+        let before = self.list.len();
+        self.list.retain(|t| t.key.as_deref() != Some(key));
+        if self.list.len() != before {
+            self.revision += 1;
+        }
+    }
+
+    /// The toast with `key`.
+    pub fn by_key(&self, key: &str) -> Option<&Toast> {
+        self.list.iter().find(|t| t.key.as_deref() == Some(key))
+    }
+
+    pub fn clear(&mut self) {
+        if !self.list.is_empty() {
+            self.revision += 1;
+        }
+        self.list.clear();
+    }
+
+    /// Positions of every toast, newest at the bottom right of `area`.
+    pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
+        let w = m.px(420.0).min(area.w - m.px(20.0));
+        let mut y = area.bottom() - m.px(10.0);
+        let mut out = Vec::new();
+        for t in self.list.iter().rev() {
+            let h = m.px(46.0) + if t.actions.is_empty() { 0.0 } else { m.px(32.0) };
+            y -= h;
+            let r = Rect::new(area.right() - w - m.px(10.0), y, w, h);
+            let close = Rect::new(r.right() - m.px(30.0), r.y + (m.px(46.0) - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+            let mut buttons = Vec::new();
+            let mut bx = r.x + m.px(38.0);
+            for (i, a) in t.actions.iter().enumerate() {
+                let bw = a.label.chars().count() as f32 * m.px(7.0) + m.px(22.0);
+                buttons.push((Rect::new(bx, r.y + m.px(44.0), bw, m.px(24.0)), i));
+                bx += bw + m.px(8.0);
+            }
+            out.push(ToastBox { id: t.id, rect: r, close, buttons });
+            y -= m.px(8.0);
+        }
+        out
+    }
+
+    /// Paint stacked toasts at the bottom right of `area` (on a top layer).
+    pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
+        if self.list.is_empty() {
+            return;
+        }
+        let boxes = self.layout(area, m);
+        scene.push_layer();
+        for b in &boxes {
+            let Some(t) = self.list.iter().find(|t| t.id == b.id) else { continue };
+            let r = b.rect;
+            let h = m.px(46.0);
+            scene.shadow_rounded(r.translate(Point::new(0.0, 2.0)), 4.0, m.px(10.0), th.shadow);
+            scene.rect(
+                r,
+                RectStyle {
+                    fill: th.notification_bg,
+                    border_color: th.notification_border,
+                    border_width: 1.0,
+                    radius: 4.0,
+                },
+            );
+            let (icon, c) = match t.level {
+                Level::Info => (Icon::Info, th.info_icon),
+                Level::Warning => (Icon::Warning, th.warning_icon),
+                Level::Error => (Icon::Error, th.error_icon),
+            };
+            let is = m.px(16.0);
+            icons::draw(scene, icon, Rect::new(r.x + m.px(12.0), r.y + (h - is) * 0.5, is, is), c);
+            let tx = r.x + m.px(38.0);
+            let maxw = b.close.x - tx - m.px(6.0);
+            let mut msg = t.message.replace('\n', " ");
+            let mut line = cx.text().shape(&msg, FontId::UI, m.ui, th.notification_fg);
+            while line.width() > maxw && msg.chars().count() > 4 {
+                let keep = msg.chars().count() * 9 / 10;
+                msg = msg.chars().take(keep.saturating_sub(1)).collect::<String>();
+                msg.push('…');
+                line = cx.text().shape(&msg, FontId::UI, m.ui, th.notification_fg);
+            }
+            scene.draw_text_line(&line, Point::new(tx, r.y), h);
+            icons::draw(scene, Icon::Close, b.close.inset(m.px(5.0)), th.icon_fg);
+            for (i, (br, ai)) in b.buttons.iter().enumerate() {
+                let Some(a) = t.actions.get(*ai) else { continue };
+                // The first button is the primary (filled) one.
+                let (bg, fg) = if i == 0 { (th.button_bg, th.button_fg) } else { (th.button_secondary_bg, th.button_secondary_fg) };
+                scene.fill_rounded(*br, 2.0, bg);
+                let l = cx.text().shape(&a.label, FontId::UI, m.ui, fg);
+                scene.draw_text_line(&l, Point::new(br.x + (br.w - l.width()) * 0.5, br.y), br.h);
+            }
+        }
+        scene.pop_layer();
+    }
+}

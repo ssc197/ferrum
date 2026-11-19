@@ -1,0 +1,1085 @@
+//! In-memory storage of a buffer's op log: compact run records, their text in a chunked
+//! arena (or, for the run still growing, in a reusable scratch buffer), attribution side
+//! lists, the commit pointer and the sink.
+//!
+//! Commit rule: a run is *committed* (and delivered to the [`OpSink`], in order, exactly
+//! once) as soon as it is sealed — it can no longer grow, because a later op did not
+//! coalesce into it, or [`OpLog::seal`] ran (undo / redo, a checkpoint, `flush_ops`) — and
+//! no atomic hold ([`Buffer::begin_atomic`](crate::Buffer::begin_atomic)) is open. Runs
+//! created while a hold is open stay pending until its `commit`, and a `restore` drops
+//! them from the log as if they never happened. Committed runs are never removed.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ropey::RopeSlice;
+
+use super::attr::{BASE, Seg};
+use super::{Author, DocKey, EditContext, Frontier, GroupId, Op, OpId, OpKind, OpOrigin, OpRange, OpSink, ReplicaId};
+
+pub(crate) const NONE: u32 = u32::MAX;
+/// Texts at least this long get their own arena chunk and never coalesce.
+const LARGE: usize = 16 << 10;
+/// The growing run stops coalescing past this many bytes.
+const MAX_OPEN: usize = 8 << 10;
+const MIN_CHUNK: usize = 1 << 10;
+const MAX_CHUNK: usize = 64 << 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunKind {
+    Ins,
+    DelF,
+    DelB,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum OriginKind {
+    Edit,
+    Undo,
+    Redo,
+    Revert,
+    Rollback,
+}
+
+/// Why an op is created: its origin kind and (for inverse ops) the run / first unit it
+/// targets (the range length is the op's own length).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub kind: OriginKind,
+    pub run: u32,
+    pub unit: u32,
+}
+
+impl Origin {
+    pub const EDIT: Origin = Origin { kind: OriginKind::Edit, run: NONE, unit: 0 };
+
+    pub fn of(kind: OriginKind, run: u32, unit: u32) -> Origin {
+        Origin { kind, run, unit }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextLoc {
+    /// In the scratch buffer of the open run.
+    Open,
+    Arena { chunk: u32, off: u32, len: u32 },
+    /// The same document-order text as another run (undo / redo / rollback ops).
+    Same(u32),
+    Evicted,
+}
+
+/// One op run (see [`Op`]); positions and lengths in chars.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run {
+    pub seq: u64,
+    pub pos: u64,
+    pub time_ms: u64,
+    pub group: GroupId,
+    pub text: TextLoc,
+    pub len: u32,
+    /// Pool range: for deletes the attribution of the removed chars, for inserts an
+    /// explicit attribution (`attr == NONE`: the run's own units).
+    pub attr: u32,
+    pub attr_len: u32,
+    pub origin: Origin,
+    pub author: u16,
+    pub replica: u16,
+    pub kind: RunKind,
+    /// Text bytes owned by this run (counted against the undo budget).
+    pub own_bytes: u32,
+}
+
+impl Run {
+    pub fn is_insert(&self) -> bool {
+        self.kind == RunKind::Ins
+    }
+}
+
+/// Why the log cannot answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogError {
+    /// The text of an op needed for the answer was evicted from memory (undo budget).
+    Evicted,
+    /// The frontier names an op this log does not contain.
+    UnknownOp(OpId),
+}
+
+impl std::fmt::Display for LogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LogError::Evicted => write!(f, "op text was evicted from memory"),
+            LogError::UnknownOp(id) => write!(f, "unknown op {id:?}"),
+        }
+    }
+}
+
+impl std::error::Error for LogError {}
+
+/// Sizes of a buffer's op log ([`Buffer::op_log_stats`](crate::Buffer::op_log_stats)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpLogStats {
+    /// Op runs in the log.
+    pub runs: usize,
+    /// Unit ops (chars inserted + deleted).
+    pub units: u64,
+    pub committed: usize,
+    pub pending: usize,
+    /// Text bytes held in memory.
+    pub text_bytes: usize,
+    /// Heap bytes of run records, arena chunks (capacity), side lists and scratch.
+    pub heap_bytes: usize,
+    pub authors: Vec<Author>,
+    /// Runs whose text was evicted by the undo budget.
+    pub evicted_runs: usize,
+}
+
+#[derive(Debug)]
+enum ChunkText {
+    Small(String),
+    /// A text of its own (>= LARGE): shared, so applying it never copies it again.
+    Large(Arc<String>),
+}
+
+#[derive(Debug)]
+struct Chunk {
+    text: ChunkText,
+    live: usize,
+}
+
+impl Chunk {
+    fn str(&self) -> &str {
+        match &self.text {
+            ChunkText::Small(s) => s,
+            ChunkText::Large(s) => s,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Arena {
+    chunks: Vec<Chunk>,
+    /// Chunk receiving small texts.
+    cur: Option<u32>,
+    bytes: usize,
+}
+
+/// Text taken out of the log (cheap for large texts), so the buffer can apply it while
+/// the log is being appended to.
+pub(crate) enum Shared {
+    Arc(Arc<String>, usize, usize),
+    Owned(String),
+}
+
+impl Shared {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Shared::Arc(s, a, b) => &s[*a..*b],
+            Shared::Owned(s) => s,
+        }
+    }
+}
+
+impl Arena {
+    fn get(&self, chunk: u32, off: u32, len: u32) -> &str {
+        &self.chunks[chunk as usize].str()[off as usize..off as usize + len as usize]
+    }
+
+    fn shared(&self, chunk: u32, off: u32, len: u32) -> Shared {
+        match &self.chunks[chunk as usize].text {
+            ChunkText::Large(a) => Shared::Arc(a.clone(), off as usize, (off + len) as usize),
+            ChunkText::Small(s) => Shared::Owned(s[off as usize..(off + len) as usize].to_string()),
+        }
+    }
+
+    fn small(&mut self, n: usize) -> (u32, &mut String) {
+        let fits = self.cur.is_some_and(|c| match &self.chunks[c as usize].text {
+            ChunkText::Small(t) => t.capacity() - t.len() >= n,
+            ChunkText::Large(_) => false,
+        });
+        if !fits {
+            let prev = self.cur.map_or(0, |c| match &self.chunks[c as usize].text {
+                ChunkText::Small(t) => t.capacity(),
+                ChunkText::Large(_) => 0,
+            });
+            let cap = (prev * 2).clamp(MIN_CHUNK, MAX_CHUNK).max(n);
+            self.chunks.push(Chunk { text: ChunkText::Small(String::with_capacity(cap)), live: 0 });
+            self.cur = Some((self.chunks.len() - 1) as u32);
+        }
+        let c = self.cur.unwrap_or(0);
+        match &mut self.chunks[c as usize].text {
+            ChunkText::Small(t) => (c, t),
+            ChunkText::Large(_) => unreachable!("current chunk is small"),
+        }
+    }
+
+    fn finish(&mut self, chunk: u32, off: usize, n: usize) -> TextLoc {
+        self.chunks[chunk as usize].live += n;
+        self.bytes += n;
+        TextLoc::Arena { chunk, off: off as u32, len: n as u32 }
+    }
+
+    fn large(&mut self, s: String) -> TextLoc {
+        let n = s.len();
+        self.chunks.push(Chunk { text: ChunkText::Large(Arc::new(s)), live: 0 });
+        let c = (self.chunks.len() - 1) as u32;
+        self.finish(c, 0, n)
+    }
+
+    fn push(&mut self, s: &str) -> TextLoc {
+        if s.len() >= LARGE {
+            return self.large(s.to_string());
+        }
+        let (c, t) = self.small(s.len());
+        let off = t.len();
+        t.push_str(s);
+        self.finish(c, off, s.len())
+    }
+
+    fn push_rev(&mut self, s: &str) -> TextLoc {
+        if s.len() >= LARGE {
+            return self.large(s.chars().rev().collect());
+        }
+        let (c, t) = self.small(s.len());
+        let off = t.len();
+        for x in s.chars().rev() {
+            t.push(x);
+        }
+        self.finish(c, off, s.len())
+    }
+
+    fn push_slice(&mut self, sl: RopeSlice<'_>) -> TextLoc {
+        let n = sl.len_bytes();
+        if n >= LARGE {
+            let mut s = String::with_capacity(n);
+            for part in sl.chunks() {
+                s.push_str(part);
+            }
+            return self.large(s);
+        }
+        let (c, t) = self.small(n);
+        let off = t.len();
+        for part in sl.chunks() {
+            t.push_str(part);
+        }
+        self.finish(c, off, n)
+    }
+
+    fn release(&mut self, chunk: u32, len: u32) {
+        let cur = self.cur;
+        let ch = &mut self.chunks[chunk as usize];
+        ch.live -= len as usize;
+        self.bytes -= len as usize;
+        if ch.live == 0 && cur != Some(chunk) {
+            ch.text = ChunkText::Small(String::new());
+        }
+    }
+
+    fn heap(&self) -> usize {
+        self.chunks.capacity() * std::mem::size_of::<Chunk>()
+            + self
+                .chunks
+                .iter()
+                .map(|c| match &c.text {
+                    ChunkText::Small(s) => s.capacity(),
+                    ChunkText::Large(s) => s.capacity(),
+                })
+                .sum::<usize>()
+    }
+}
+
+/// The growing (last, unsealed) run.
+#[derive(Debug)]
+struct Open {
+    run: u32,
+    /// Undo node the run belongs to (runs never span transactions).
+    node: u64,
+    /// Number of edits merged into it.
+    pieces: u32,
+}
+
+struct SinkBox(Box<dyn OpSink>);
+
+impl std::fmt::Debug for SinkBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpSink")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OpLog {
+    pub runs: Vec<Run>,
+    arena: Arena,
+    /// Attribution side lists (document order).
+    pool: Vec<Seg>,
+    open: Option<Open>,
+    /// Text of the open run: document order, except for backward deletes (deletion order).
+    scratch: String,
+    /// Attribution of the open delete run's removed chars, document order.
+    scratch_attr: VecDeque<Seg>,
+    /// Next unit seq: monotonic for the life of the log, never lowered (a truncation
+    /// leaves a gap), so an id once handed out — even a pending one — never names
+    /// another op.
+    next_seq: u64,
+    pub committed: usize,
+    /// Runs below this index never grow again (set by `Buffer::checkpoint(&self)`).
+    seal_floor: AtomicUsize,
+    authors: Vec<Author>,
+    replicas: Vec<ReplicaId>,
+    sink: Option<SinkBox>,
+    /// Open atomic holds (tokens, increasing).
+    pub holds: Vec<u64>,
+    next_hold: u64,
+    /// Lengths the log was truncated to (by `restore`), in order.
+    pub truncations: Vec<usize>,
+    /// Group index, maintained on every run push / truncation: groups in order of their
+    /// first run, with that run's author.
+    groups: Vec<(GroupId, u16)>,
+    /// Per group: (index in `groups`, number of runs).
+    group_runs: HashMap<GroupId, (u32, u32)>,
+    /// Text sharing: run -> the runs whose text is `TextLoc::Same(run)` (undo / redo /
+    /// rollback ops of it), increasing. Evicting a run with referrers hands its text to
+    /// them instead of releasing it, so a live op never loses its text.
+    text_refs: HashMap<u32, Vec<u32>>,
+    pub doc: DocKey,
+}
+
+impl OpLog {
+    pub fn new(doc: DocKey) -> OpLog {
+        OpLog {
+            runs: Vec::new(),
+            arena: Arena::default(),
+            pool: Vec::new(),
+            open: None,
+            scratch: String::new(),
+            scratch_attr: VecDeque::new(),
+            next_seq: 0,
+            committed: 0,
+            seal_floor: AtomicUsize::new(0),
+            authors: vec![Author::Human],
+            replicas: vec![ReplicaId::local()],
+            sink: None,
+            holds: Vec::new(),
+            next_hold: 1,
+            truncations: Vec::new(),
+            groups: Vec::new(),
+            group_runs: HashMap::new(),
+            text_refs: HashMap::new(),
+            doc,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn set_sink(&mut self, sink: Option<Box<dyn OpSink>>) {
+        self.sink = sink.map(SinkBox);
+    }
+
+    pub fn author(&self, run: &Run) -> Author {
+        self.authors[run.author as usize]
+    }
+
+    /// Whether any run of `group` is in the log: O(1).
+    pub fn has_group(&self, group: GroupId) -> bool {
+        self.group_runs.contains_key(&group)
+    }
+
+    /// The distinct groups in log order with the author of their first run: O(groups).
+    pub fn groups(&self) -> impl Iterator<Item = (GroupId, Author)> + '_ {
+        self.groups.iter().map(|&(g, a)| (g, self.authors[a as usize]))
+    }
+
+    /// Test check: the group index equals a recomputation from the runs.
+    pub fn check_groups(&self) -> Result<(), String> {
+        let mut naive: Vec<(GroupId, u16)> = Vec::new();
+        let mut counts: HashMap<GroupId, u32> = HashMap::new();
+        for r in &self.runs {
+            let c = counts.entry(r.group).or_insert(0);
+            if *c == 0 {
+                naive.push((r.group, r.author));
+            }
+            *c += 1;
+        }
+        if naive != self.groups {
+            return Err(format!("group index {:?} != recomputed {naive:?}", self.groups));
+        }
+        for (i, (g, _)) in self.groups.iter().enumerate() {
+            if self.group_runs.get(g) != Some(&(i as u32, counts[g])) {
+                return Err(format!("group {g:?}: index entry {:?}, expected ({i}, {})", self.group_runs.get(g), counts[g]));
+            }
+        }
+        if self.group_runs.len() != self.groups.len() {
+            return Err("group index has stale entries".into());
+        }
+        Ok(())
+    }
+
+    fn index_group(&mut self, group: GroupId, author: u16) {
+        let next = self.groups.len() as u32;
+        let e = self.group_runs.entry(group).or_insert((next, 0));
+        if e.1 == 0 {
+            self.groups.push((group, author));
+        }
+        e.1 += 1;
+    }
+
+    fn unindex_group(&mut self, group: GroupId) {
+        let Some(e) = self.group_runs.get_mut(&group) else { return };
+        e.1 -= 1;
+        if e.1 == 0 {
+            // Truncation removes the newest runs, so a group losing its last run is
+            // always the newest-first group still indexed.
+            debug_assert_eq!(e.0 as usize + 1, self.groups.len());
+            self.group_runs.remove(&group);
+            self.groups.pop();
+        }
+    }
+
+    pub fn replica(&self, run: &Run) -> ReplicaId {
+        self.replicas[run.replica as usize]
+    }
+
+    pub fn op_id(&self, run: u32, unit: u32) -> OpId {
+        let r = &self.runs[run as usize];
+        OpId { replica: self.replica(r), seq: r.seq + unit as u64 }
+    }
+
+    fn author_ix(&mut self, a: Author) -> u16 {
+        if let Some(i) = self.authors.iter().position(|x| *x == a) {
+            return i as u16;
+        }
+        self.authors.push(a);
+        (self.authors.len() - 1) as u16
+    }
+
+    pub fn author_index(&self, a: Author) -> Option<u16> {
+        self.authors.iter().position(|x| *x == a).map(|i| i as u16)
+    }
+
+    pub fn authors_seen(&self) -> Vec<Author> {
+        let mut seen = vec![false; self.authors.len()];
+        for r in &self.runs {
+            seen[r.author as usize] = true;
+        }
+        self.authors.iter().zip(seen).filter(|(_, s)| *s).map(|(a, _)| *a).collect()
+    }
+
+    /// Forbid coalescing into the runs that exist now (`&self`: checkpoints).
+    pub fn seal_floor_here(&self) {
+        self.seal_floor.store(self.runs.len(), Ordering::Relaxed);
+    }
+
+    /// The open run if it may still grow for `node` / `ctx`.
+    fn open_for(&mut self, node: u64, author: u16, group: GroupId) -> Option<u32> {
+        let floor = self.seal_floor.load(Ordering::Relaxed);
+        let o = self.open.as_ref()?;
+        let r = &self.runs[o.run as usize];
+        if (o.run as usize) < floor
+            || o.node != node
+            || r.author != author
+            || r.group != group
+            || self.scratch.len() > MAX_OPEN
+            || r.seq + r.len as u64 != self.next_seq
+        {
+            self.seal();
+            return None;
+        }
+        Some(o.run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_run(&mut self, kind: RunKind, pos: u64, len: u32, ctx: &EditContext, group: GroupId, origin: Origin, now_ms: u64) -> u32 {
+        let author = self.author_ix(ctx.author);
+        let seq = self.next_seq;
+        self.next_seq += len as u64;
+        self.runs.push(Run {
+            seq,
+            pos,
+            time_ms: now_ms,
+            group,
+            text: TextLoc::Evicted,
+            len,
+            attr: NONE,
+            attr_len: 0,
+            origin,
+            author,
+            replica: 0,
+            kind,
+            own_bytes: 0,
+        });
+        self.index_group(group, author);
+        (self.runs.len() - 1) as u32
+    }
+
+    /// Record an insert of `text` (`chars` chars) at char `pos`. Returns (run, first unit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_insert(
+        &mut self,
+        pos: u64,
+        chars: u64,
+        text: &str,
+        ctx: &EditContext,
+        group: GroupId,
+        node: u64,
+        origin: Origin,
+        attr: Option<&[Seg]>,
+        now_ms: u64,
+    ) -> (u32, u32) {
+        let author = self.author_ix(ctx.author);
+        if origin.kind == OriginKind::Edit
+            && attr.is_none()
+            && text.len() < LARGE
+            && let Some(i) = self.open_for(node, author, group)
+        {
+            let r = self.runs[i as usize];
+            if r.kind == RunKind::Ins && r.pos + r.len as u64 == pos {
+                self.scratch.push_str(text);
+                let run = &mut self.runs[i as usize];
+                let unit = run.len;
+                run.len += chars as u32;
+                run.own_bytes += text.len() as u32;
+                self.next_seq += chars;
+                if let Some(o) = self.open.as_mut() {
+                    o.pieces += 1;
+                }
+                return (i, unit);
+            }
+            self.seal();
+        } else {
+            self.seal();
+        }
+        let i = self.new_run(RunKind::Ins, pos, chars as u32, ctx, group, origin, now_ms);
+        if let Some(segs) = attr {
+            let start = self.pool.len();
+            for s in segs {
+                pool_push(&mut self.pool, start, *s);
+            }
+            let run = &mut self.runs[i as usize];
+            run.attr = start as u32;
+            run.attr_len = (self.pool.len() - start) as u32;
+        }
+        if origin.kind == OriginKind::Edit && attr.is_none() && text.len() < LARGE {
+            self.scratch.clear();
+            self.scratch.push_str(text);
+            let run = &mut self.runs[i as usize];
+            run.text = TextLoc::Open;
+            run.own_bytes = text.len() as u32;
+            self.open = Some(Open { run: i, node, pieces: 1 });
+        } else {
+            self.set_text(i, origin, text, None);
+        }
+        (i, 0)
+    }
+
+    /// Text storage of a sealed run created with known text.
+    fn set_text(&mut self, i: u32, origin: Origin, text: &str, slice: Option<RopeSlice<'_>>) {
+        let loc = match origin.kind {
+            // Share the inverted run's text, unless it is gone (an insert inverted after
+            // its text was evicted): then this op keeps its own copy.
+            OriginKind::Undo | OriginKind::Redo | OriginKind::Rollback if origin.run != NONE && self.has_text(origin.run) => {
+                TextLoc::Same(origin.run)
+            }
+            _ => match slice {
+                Some(s) => self.arena.push_slice(s),
+                None => self.arena.push(text),
+            },
+        };
+        if let TextLoc::Same(t) = loc {
+            self.text_refs.entry(t).or_default().push(i);
+        }
+        let run = &mut self.runs[i as usize];
+        run.text = loc;
+        run.own_bytes = match loc {
+            TextLoc::Arena { len, .. } => len,
+            _ => 0,
+        };
+    }
+
+    /// Record a delete of `chars` chars at char `pos`; `removed` is the deleted text and
+    /// `segs` its attribution (document order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_delete(
+        &mut self,
+        pos: u64,
+        chars: u64,
+        removed: RopeSlice<'_>,
+        segs: &[Seg],
+        ctx: &EditContext,
+        group: GroupId,
+        node: u64,
+        origin: Origin,
+        now_ms: u64,
+    ) -> u32 {
+        let author = self.author_ix(ctx.author);
+        let bytes = removed.len_bytes();
+        if origin.kind == OriginKind::Edit
+            && bytes < LARGE
+            && let Some(i) = self.open_for(node, author, group)
+        {
+            let r = self.runs[i as usize];
+            let pieces = self.open.as_ref().map_or(0, |o| o.pieces);
+            let fwd_ok = r.kind == RunKind::DelF || (r.kind != RunKind::Ins && pieces == 1);
+            let bwd_ok = r.kind == RunKind::DelB || (r.kind != RunKind::Ins && pieces == 1);
+            if fwd_ok && r.pos == pos {
+                if r.kind == RunKind::DelB {
+                    // one piece: deletion order -> document order
+                    reverse_chars(&mut self.scratch);
+                }
+                for part in removed.chunks() {
+                    self.scratch.push_str(part);
+                }
+                for s in segs {
+                    push_back_seg(&mut self.scratch_attr, *s);
+                }
+                self.grow_open(i, RunKind::DelF, pos, chars, bytes);
+                return i;
+            }
+            if bwd_ok && pos + chars == r.pos {
+                if r.kind == RunKind::DelF {
+                    reverse_chars(&mut self.scratch);
+                }
+                let mut it = removed.chars_at(removed.len_chars());
+                while let Some(c) = it.prev() {
+                    self.scratch.push(c);
+                }
+                for s in segs.iter().rev() {
+                    push_front_seg(&mut self.scratch_attr, *s);
+                }
+                self.grow_open(i, RunKind::DelB, pos, chars, bytes);
+                return i;
+            }
+            self.seal();
+        } else {
+            self.seal();
+        }
+        let i = self.new_run(RunKind::DelF, pos, chars as u32, ctx, group, origin, now_ms);
+        if origin.kind == OriginKind::Edit && bytes < LARGE {
+            self.scratch.clear();
+            for part in removed.chunks() {
+                self.scratch.push_str(part);
+            }
+            self.scratch_attr.clear();
+            for s in segs {
+                push_back_seg(&mut self.scratch_attr, *s);
+            }
+            let run = &mut self.runs[i as usize];
+            run.text = TextLoc::Open;
+            run.own_bytes = bytes as u32;
+            self.open = Some(Open { run: i, node, pieces: 1 });
+        } else {
+            self.set_text(i, origin, "", Some(removed));
+            let start = self.pool.len();
+            for s in segs {
+                pool_push(&mut self.pool, start, *s);
+            }
+            let run = &mut self.runs[i as usize];
+            run.attr = start as u32;
+            run.attr_len = (self.pool.len() - start) as u32;
+        }
+        i
+    }
+
+    fn grow_open(&mut self, i: u32, kind: RunKind, pos: u64, chars: u64, bytes: usize) {
+        let run = &mut self.runs[i as usize];
+        run.kind = kind;
+        run.pos = pos;
+        run.len += chars as u32;
+        run.own_bytes += bytes as u32;
+        self.next_seq += chars;
+        if let Some(o) = self.open.as_mut() {
+            o.pieces += 1;
+        }
+    }
+
+    /// Stop the open run from growing: move its text and attribution to the arena / pool.
+    pub fn seal(&mut self) {
+        let Some(o) = self.open.take() else { return };
+        let i = o.run as usize;
+        let kind = self.runs[i].kind;
+        let loc = if kind == RunKind::DelB { self.arena.push_rev(&self.scratch) } else { self.arena.push(&self.scratch) };
+        self.scratch.clear();
+        let run = &mut self.runs[i];
+        run.text = loc;
+        if kind != RunKind::Ins {
+            let start = self.pool.len();
+            for s in self.scratch_attr.drain(..) {
+                pool_push(&mut self.pool, start, s);
+            }
+            let run = &mut self.runs[i];
+            run.attr = start as u32;
+            run.attr_len = (self.pool.len() - start) as u32;
+        }
+    }
+
+    /// Text of run `i` in document order.
+    pub fn text(&self, i: u32) -> Result<Cow<'_, str>, LogError> {
+        let mut i = i;
+        loop {
+            let r = &self.runs[i as usize];
+            match r.text {
+                TextLoc::Open => {
+                    return Ok(if r.kind == RunKind::DelB {
+                        Cow::Owned(self.scratch.chars().rev().collect())
+                    } else {
+                        Cow::Borrowed(self.scratch.as_str())
+                    });
+                }
+                TextLoc::Arena { chunk, off, len } => return Ok(Cow::Borrowed(self.arena.get(chunk, off, len))),
+                TextLoc::Same(j) => i = j,
+                TextLoc::Evicted => return Err(LogError::Evicted),
+            }
+        }
+    }
+
+    /// Like [`OpLog::text`], detached from the log (large texts are shared, not copied).
+    pub fn text_shared(&self, i: u32) -> Result<Shared, LogError> {
+        let mut i = i;
+        loop {
+            let r = &self.runs[i as usize];
+            match r.text {
+                TextLoc::Arena { chunk, off, len } => return Ok(self.arena.shared(chunk, off, len)),
+                TextLoc::Same(j) => i = j,
+                TextLoc::Open => return Ok(Shared::Owned(self.text(i)?.into_owned())),
+                TextLoc::Evicted => return Err(LogError::Evicted),
+            }
+        }
+    }
+
+    pub fn has_text(&self, i: u32) -> bool {
+        let mut i = i;
+        loop {
+            match self.runs[i as usize].text {
+                TextLoc::Same(j) => i = j,
+                TextLoc::Evicted => return false,
+                _ => return true,
+            }
+        }
+    }
+
+    /// Attribution of the chars a delete run removed, or an insert run gave (document order).
+    pub fn segs(&self, i: u32, out: &mut Vec<Seg>) {
+        out.clear();
+        let r = &self.runs[i as usize];
+        if r.kind == RunKind::Ins {
+            if r.attr == NONE {
+                out.push(Seg { run: i, unit: 0, chars: r.len as u64 });
+            } else {
+                out.extend_from_slice(&self.pool[r.attr as usize..(r.attr + r.attr_len) as usize]);
+            }
+        } else if matches!(r.text, TextLoc::Open) {
+            out.extend(self.scratch_attr.iter().copied());
+        } else if r.attr != NONE {
+            out.extend_from_slice(&self.pool[r.attr as usize..(r.attr + r.attr_len) as usize]);
+        }
+    }
+
+    /// Release the text owned by run `i` (undo budget).
+    pub fn evict_text(&mut self, i: u32) {
+        if self.open.as_ref().is_some_and(|o| o.run == i) {
+            return;
+        }
+        let r = self.runs[i as usize];
+        let referrers = self.text_refs.remove(&i).unwrap_or_default();
+        match r.text {
+            TextLoc::Same(t) => {
+                // `i` borrowed its text from `t`: its referrers borrow from `t` directly.
+                let refs = self.text_refs.entry(t).or_default();
+                refs.retain(|&x| x != i);
+                for &j in &referrers {
+                    self.runs[j as usize].text = TextLoc::Same(t);
+                }
+                refs.extend(referrers);
+                refs.sort_unstable();
+                if refs.is_empty() {
+                    self.text_refs.remove(&t);
+                }
+            }
+            TextLoc::Arena { chunk, len, .. } => match referrers.split_first() {
+                None => self.arena.release(chunk, len),
+                Some((&j, rest)) => {
+                    // The first referrer takes the text over; the others borrow from it.
+                    let rj = &mut self.runs[j as usize];
+                    rj.text = r.text;
+                    rj.own_bytes = r.own_bytes;
+                    for &k in rest {
+                        self.runs[k as usize].text = TextLoc::Same(j);
+                    }
+                    if !rest.is_empty() {
+                        // `j` may already lend its text (a redo of an undo): merge.
+                        let refs = self.text_refs.entry(j).or_default();
+                        refs.extend_from_slice(rest);
+                        refs.sort_unstable();
+                    }
+                }
+            },
+            TextLoc::Evicted | TextLoc::Open => debug_assert!(referrers.is_empty(), "run {i} has referrers but no text"),
+        }
+        let r = &mut self.runs[i as usize];
+        r.text = TextLoc::Evicted;
+        r.own_bytes = 0;
+    }
+
+    /// Test check: `text_refs` is exactly the inverse of the `Same` links, and every
+    /// pending run has its text.
+    pub fn check_text(&self) -> Result<(), String> {
+        let mut inverse: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (i, r) in self.runs.iter().enumerate() {
+            if let TextLoc::Same(t) = r.text {
+                if t as usize >= i {
+                    return Err(format!("run {i} borrows text from a later run {t}"));
+                }
+                inverse.entry(t).or_default().push(i as u32);
+            }
+        }
+        if inverse != self.text_refs {
+            return Err(format!("text_refs {:?} != Same links {inverse:?}", self.text_refs));
+        }
+        for i in self.committed..self.runs.len() {
+            if !self.runs[i].is_insert() && !self.has_text(i as u32) || self.text(i as u32).is_err() {
+                return Err(format!("pending run {i} has no text"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop runs `to..` (all pending), as if they had never been recorded. Their seqs are
+    /// not reused: the log has a gap there.
+    pub fn truncate(&mut self, to: usize) {
+        if to >= self.runs.len() {
+            return;
+        }
+        debug_assert!(self.committed <= to, "truncating committed ops");
+        if self.open.as_ref().is_some_and(|o| o.run as usize >= to) {
+            self.open = None;
+            self.scratch.clear();
+            self.scratch_attr.clear();
+        }
+        for i in (to..self.runs.len()).rev() {
+            match self.runs[i].text {
+                TextLoc::Arena { chunk, len, .. } => self.arena.release(chunk, len),
+                TextLoc::Same(t) if (t as usize) < to => {
+                    if let Some(refs) = self.text_refs.get_mut(&t) {
+                        refs.retain(|&x| x as usize != i);
+                        if refs.is_empty() {
+                            self.text_refs.remove(&t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // Runs `to..` are gone: so are the lists of their referrers (all `>= to`).
+            self.text_refs.remove(&(i as u32));
+            self.unindex_group(self.runs[i].group);
+        }
+        self.runs.truncate(to);
+        // `next_seq` stays: the dropped ids were visible (frontier, attribution) and
+        // must never be reused for different ops.
+        self.committed = self.committed.min(to);
+        self.truncations.push(to);
+        let f = self.seal_floor.load(Ordering::Relaxed);
+        self.seal_floor.store(f.min(to), Ordering::Relaxed);
+    }
+
+    pub fn new_hold(&mut self) -> u64 {
+        let t = self.next_hold;
+        self.next_hold += 1;
+        self.holds.push(t);
+        t
+    }
+
+    /// Release hold `token` and every hold opened after it.
+    pub fn release_hold(&mut self, token: u64) {
+        self.holds.retain(|&t| t < token);
+    }
+
+    /// Commit (and deliver) every sealed run when no hold is open.
+    pub fn try_commit(&mut self) {
+        if !self.holds.is_empty() {
+            return;
+        }
+        let floor = self.seal_floor.load(Ordering::Relaxed);
+        if self.open.as_ref().is_some_and(|o| (o.run as usize) < floor) {
+            self.seal();
+        }
+        let end = self.runs.len() - usize::from(self.open.is_some());
+        if self.committed >= end {
+            return;
+        }
+        if self.sink.is_some() {
+            let mut ops = Vec::with_capacity(end - self.committed);
+            for i in self.committed..end {
+                match self.materialize(i as u32) {
+                    Ok(op) => ops.push(op),
+                    Err(e) => {
+                        debug_assert!(false, "committed op {i} has no text: {e}");
+                        log::error!("op log: committed op {i} has no text ({e}); not delivered");
+                    }
+                }
+            }
+            let doc = self.doc;
+            if let Some(s) = self.sink.as_mut() {
+                s.0.committed(doc, &ops);
+            }
+        }
+        self.committed = end;
+    }
+
+    /// Seal the open run and commit what can be committed.
+    pub fn flush(&mut self) {
+        self.seal();
+        self.try_commit();
+    }
+
+    /// The full [`Op`] of run `i`.
+    pub fn materialize(&self, i: u32) -> Result<Op, LogError> {
+        let r = &self.runs[i as usize];
+        let text = self.text(i)?.into_owned();
+        let parents = if i == 0 {
+            Frontier::empty()
+        } else {
+            let p = &self.runs[i as usize - 1];
+            Frontier::one(OpId { replica: self.replica(p), seq: p.seq + p.len as u64 - 1 })
+        };
+        let kind = match r.kind {
+            RunKind::Ins => OpKind::Insert { pos: r.pos, text },
+            RunKind::DelF => OpKind::Delete { pos: r.pos, text, backward: false },
+            RunKind::DelB => OpKind::Delete { pos: r.pos, text, backward: true },
+        };
+        let origin = if r.origin.kind == OriginKind::Edit {
+            OpOrigin::Edit
+        } else {
+            let range = OpRange { start: self.op_id(r.origin.run, r.origin.unit), len: r.len as u64 };
+            match r.origin.kind {
+                OriginKind::Edit => OpOrigin::Edit,
+                OriginKind::Undo => OpOrigin::Undo(range),
+                OriginKind::Redo => OpOrigin::Redo(range),
+                OriginKind::Revert => OpOrigin::Revert(range),
+                OriginKind::Rollback => OpOrigin::Rollback(range),
+            }
+        };
+        Ok(Op {
+            id: OpId { replica: self.replica(r), seq: r.seq },
+            len: r.len as u64,
+            parents,
+            author: self.author(r),
+            group: r.group,
+            kind,
+            origin,
+            time_ms: r.time_ms,
+        })
+    }
+
+    /// The run containing unit op `id`.
+    pub fn find(&self, id: OpId) -> Option<(u32, u32)> {
+        let i = self.runs.partition_point(|r| r.seq + r.len as u64 <= id.seq);
+        let r = self.runs.get(i)?;
+        if self.replica(r) != id.replica || id.seq < r.seq {
+            return None;
+        }
+        Some((i as u32, (id.seq - r.seq) as u32))
+    }
+
+    pub fn frontier(&self) -> Frontier {
+        match self.runs.last() {
+            None => Frontier::empty(),
+            Some(r) => Frontier::one(OpId { replica: self.replica(r), seq: r.seq + r.len as u64 - 1 }),
+        }
+    }
+
+    pub fn stats(&self) -> OpLogStats {
+        let evicted = self.runs.iter().filter(|r| r.text == TextLoc::Evicted).count();
+        OpLogStats {
+            runs: self.runs.len(),
+            units: self.runs.iter().map(|r| r.len as u64).sum(),
+            committed: self.committed,
+            pending: self.runs.len() - self.committed,
+            text_bytes: self.arena.bytes + self.scratch.len(),
+            heap_bytes: self.runs.capacity() * std::mem::size_of::<Run>()
+                + self.arena.heap()
+                + self.pool.capacity() * std::mem::size_of::<Seg>()
+                + self.scratch.capacity()
+                + self.scratch_attr.capacity() * std::mem::size_of::<Seg>(),
+            authors: self.authors_seen(),
+            evicted_runs: evicted,
+        }
+    }
+
+    /// `(char pos, chars to delete, text to insert)` that undoes units `from..` of run `i`
+    /// (applied to the document right after the run).
+    pub fn undo_units(&self, i: u32, from: u32) -> Result<(u64, u64, Cow<'_, str>), LogError> {
+        let r = &self.runs[i as usize];
+        let n = (r.len - from) as u64;
+        Ok(match r.kind {
+            RunKind::Ins => (r.pos + from as u64, n, Cow::Borrowed("")),
+            RunKind::DelF => (r.pos, 0, char_slice(self.text(i)?, from as usize, r.len as usize)),
+            RunKind::DelB => (r.pos, 0, char_slice(self.text(i)?, 0, n as usize)),
+        })
+    }
+}
+
+fn char_slice(s: Cow<'_, str>, from: usize, to: usize) -> Cow<'_, str> {
+    let start = s.char_indices().nth(from).map_or(s.len(), |(b, _)| b);
+    let end = s.char_indices().nth(to).map_or(s.len(), |(b, _)| b);
+    match s {
+        Cow::Borrowed(b) => Cow::Borrowed(&b[start..end]),
+        Cow::Owned(o) => Cow::Owned(o[start..end].to_string()),
+    }
+}
+
+/// Append to the pool list that starts at `start`, coalescing only within that list.
+fn pool_push(pool: &mut Vec<Seg>, start: usize, s: Seg) {
+    if s.chars == 0 {
+        return;
+    }
+    if pool.len() > start
+        && let Some(last) = pool.last_mut()
+        && last.joins(&s)
+    {
+        last.chars += s.chars;
+        return;
+    }
+    pool.push(s);
+}
+
+/// Reverse the chars of `s` (allocates only when it has more than one char).
+fn reverse_chars(s: &mut String) {
+    let mut it = s.chars();
+    if it.next().is_none() || it.next().is_none() {
+        return;
+    }
+    *s = s.chars().rev().collect();
+}
+
+fn push_back_seg(d: &mut VecDeque<Seg>, s: Seg) {
+    if s.chars == 0 {
+        return;
+    }
+    if let Some(b) = d.back_mut()
+        && b.joins(&s)
+    {
+        b.chars += s.chars;
+        return;
+    }
+    d.push_back(s);
+}
+
+fn push_front_seg(d: &mut VecDeque<Seg>, s: Seg) {
+    if s.chars == 0 {
+        return;
+    }
+    if let Some(f) = d.front_mut()
+        && s.joins(f)
+    {
+        f.chars += s.chars;
+        f.unit = s.unit;
+        if s.run == BASE {
+            f.unit = 0;
+        }
+        return;
+    }
+    d.push_front(s);
+}

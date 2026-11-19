@@ -1,0 +1,1153 @@
+//! Event dispatch: modal > menus > quick input > overlays > keybindings > focused part.
+
+use super::{Focus, Hit, TIMER_AUTOSCROLL, TIMER_TOAST, WbDrag, Workbench};
+use crate::editor::find::{FindFocus, FindHit};
+use crate::editor::{Drag, paint_style};
+use crate::keymap::Resolution;
+use crate::menu::{MenuEntry, PopupMenu};
+use crate::modal::ModalOutcome;
+use crate::notify::Level;
+use crate::quick_input::{self, QuickOutcome};
+use crate::tabs::TabHit;
+use ferrum_gfx::{CursorIcon, Cx, Event, Key, MouseButton, Point};
+use serde_json::Value;
+use std::time::Duration;
+
+impl Workbench {
+    /// Entry point for every event from the app shell (windowed or scripted).
+    pub fn handle_event(&mut self, ev: Event, cx: &mut Cx) {
+        match &ev {
+            Event::MouseDown { .. } => self.mouse_down = true,
+            Event::MouseUp { .. } => self.mouse_down = false,
+            _ => {}
+        }
+        match &ev {
+            Event::Wake => {
+                self.on_wake(cx);
+                return;
+            }
+            Event::Timer(id) => {
+                self.on_timer(*id, cx);
+                self.flush_doc_events();
+                self.after_event(cx);
+                return;
+            }
+            Event::Resize(s) => {
+                self.size = *s;
+                cx.request_redraw();
+                return;
+            }
+            Event::ScaleChanged(_) => {
+                cx.request_redraw();
+                return;
+            }
+            Event::Focus(f) => {
+                self.window_focused = *f;
+                if !*f {
+                    self.mouse_down = false;
+                    self.clear_drag(cx);
+                    // No timer while unfocused: the caret stays solid until focus returns.
+                    self.timers.cancel(cx, super::TIMER_BLINK);
+                    self.blink.on = true;
+                }
+                if *f && let Some(m) = self.modal.as_mut() {
+                    // The click that brings the window back (or the key typed right after)
+                    // must not answer a dialog that appeared while the window was unfocused:
+                    // the input guard starts over.
+                    m.became_front(self.clock.now());
+                }
+                if !*f && self.editor.auto_save == "onFocusChange" {
+                    self.autosave(cx);
+                }
+                self.reset_blink(cx);
+                cx.request_redraw();
+                return;
+            }
+            Event::CloseRequested => {
+                // Every event that skips the dialog is audited here: Wake / Timer / Resize /
+                // ScaleChanged / Focus change no user-visible decision; a drop is refused
+                // above; a close request while a dialog is up is refused too (Escape always
+                // answers the dialog, then close again).
+                if self.modal.is_some() {
+                    self.notify(Level::Info, "Answer the dialog first, then close the window.");
+                    cx.request_redraw();
+                    return;
+                }
+                self.request_quit(cx);
+                return;
+            }
+            Event::FilesDropped(paths) => {
+                // A dialog is up: a drop must not open files or switch folders under it
+                // (the dialog's answer would apply to a different state).
+                if self.modal.is_some() {
+                    self.notify(Level::Info, "Answer the dialog first; the dropped items were not opened.");
+                    cx.request_redraw();
+                    return;
+                }
+                // A dropped folder becomes the workspace (through the unsaved-changes
+                // prompt); files open as editors.
+                self.in_user_input = true;
+                for p in paths.clone() {
+                    if p.is_dir() {
+                        self.request_open_folder(cx, &p, true);
+                        break;
+                    }
+                    self.open_file(cx, &p, Default::default());
+                }
+                self.in_user_input = false;
+                self.flush_doc_events();
+                return;
+            }
+            Event::KeyDown { .. } | Event::MouseDown { .. } | Event::TextInput(_) => {
+                self.reset_blink(cx);
+                cx.request_redraw();
+            }
+            _ => {}
+        }
+        // A dialog opened while handling a key / button press / text was asked for by
+        // the user; everything else (releases, moves, wakes, timers) is "background".
+        let user = matches!(ev, Event::KeyDown { repeat: false, .. } | Event::MouseDown { .. } | Event::TextInput(_));
+        let was = std::mem::replace(&mut self.in_user_input, user);
+        self.dispatch_input(&ev, cx);
+        self.in_user_input = was;
+        self.flush_doc_events();
+        self.after_event(cx);
+    }
+
+    /// Bookkeeping at the end of a background wake: like `after_event`, minus the parts
+    /// that only make sense after a keystroke.
+    pub(super) fn after_wake(&mut self, cx: &mut Cx) {
+        self.after_event(cx);
+    }
+
+    /// Forget every drag in progress (selection / scrollbar / sash / tab drags) and stop the
+    /// autoscroll timer. Called whenever the mouse-up that would end the drag can no longer
+    /// reach us: a dialog or menu took input, focus left the window, the pointer left with no
+    /// button down.
+    pub fn clear_drag(&mut self, cx: &mut Cx) {
+        self.drag = None;
+        for g in &mut self.groups {
+            for t in &mut g.tabs {
+                t.view.drag = None;
+                t.view.drag_pos = None;
+                t.view.vbar.mouse_up();
+                t.view.hbar.mouse_up();
+            }
+        }
+        self.timers.cancel(cx, TIMER_AUTOSCROLL);
+    }
+
+    fn after_event(&mut self, cx: &mut Cx) {
+        crate::lsp::after_event(self, cx);
+        self.flush_doc_events();
+        // The dialog on screen is about a document that was closed meanwhile: cancel it.
+        if self.modal.as_ref().is_some_and(|m| m.doc.is_some_and(|d| self.docs.get(d).is_none())) {
+            if let Some(mut m) = self.modal.take() {
+                log::info!("dropping dialog for a closed document: {}", m.message);
+                let cancel = m.cancel;
+                self.next_modal(cx);
+                if let Some(cb) = m.take_callback() {
+                    cb(self, cx, cancel);
+                }
+            }
+            cx.request_redraw();
+        }
+        self.clear_drag_if_blocked(cx);
+        // A quit / close-all "Save All" waiting for a dialog or prompt to be answered.
+        self.continue_batch(cx);
+        if self.autosave_pending {
+            self.autosave_pending = false;
+            let d = Duration::from_millis(self.editor.auto_save_delay);
+            self.timers.request(cx, d, super::TIMER_AUTOSAVE);
+        }
+        if !self.toasts.list.is_empty() && !cx.has_timer(TIMER_TOAST)
+            && let Some(next) = self.toasts.expire(std::time::Instant::now()) {
+                self.timers.request(cx, next + Duration::from_millis(20), TIMER_TOAST);
+            }
+        self.kick_scroll_animation(cx);
+    }
+
+    /// Where toasts are laid out (the area above the status bar).
+    pub fn toast_area(&self) -> ferrum_gfx::Rect {
+        ferrum_gfx::Rect::new(0.0, 0.0, self.size.w, self.layout.status.y)
+    }
+
+    /// A mouse press at `pos` on a toast: close button, an action button (dismisses the
+    /// toast, then runs the command) or the toast body (swallowed). Returns whether it hit.
+    pub fn press_toast(&mut self, cx: &mut Cx, pos: ferrum_gfx::Point) -> bool {
+        if self.toasts.list.is_empty() {
+            return false;
+        }
+        let boxes = self.toasts.layout(self.toast_area(), &self.m);
+        let Some(b) = boxes.iter().find(|b| b.rect.contains(pos)) else { return false };
+        if b.close.contains(pos) {
+            self.toasts.dismiss(b.id);
+            cx.request_redraw();
+            return true;
+        }
+        if let Some((_, i)) = b.buttons.iter().find(|(r, _)| r.contains(pos)) {
+            let action = self.toasts.list.iter().find(|t| t.id == b.id).and_then(|t| t.actions.get(*i)).cloned();
+            self.toasts.dismiss(b.id);
+            cx.request_redraw();
+            if let Some(a) = action {
+                self.run_command(cx, &a.command, &a.args);
+            }
+        }
+        true
+    }
+
+    /// Any drag in progress (workbench sash / tab drag or an editor selection / scrollbar drag).
+    pub fn any_drag(&self) -> bool {
+        self.drag.is_some()
+            || self.groups.iter().any(|g| g.tabs.iter().any(|t| t.view.drag.is_some() || t.view.drag_pos.is_some()))
+    }
+
+    /// A dialog / menu / quick input took input: it gets the mouse-up that would end a drag,
+    /// so forget the drag now (also when the dialog appeared during a background wake).
+    fn clear_drag_if_blocked(&mut self, cx: &mut Cx) {
+        if (self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some() || self.quick.is_some()) && self.any_drag() {
+            self.clear_drag(cx);
+        }
+    }
+
+    /// Show the next queued dialog, dropping those whose document was closed meanwhile
+    /// (their callback runs with the cancel choice).
+    pub(crate) fn next_modal(&mut self, cx: &mut Cx) {
+        while let Some(mut m) = self.modal_queue.pop_front() {
+            if m.doc.is_some_and(|d| self.docs.get(d).is_none()) {
+                log::info!("dropping dialog for a closed document: {}", m.message);
+                let cancel = m.cancel;
+                if let Some(cb) = m.take_callback() {
+                    cb(self, cx, cancel);
+                }
+                continue;
+            }
+            if self.modal.is_none() {
+                self.set_front_modal(m);
+            } else {
+                // A callback above opened a dialog: this one waits behind it.
+                self.modal_queue.push_front(m);
+            }
+            return;
+        }
+    }
+
+    fn dispatch_input(&mut self, ev: &Event, cx: &mut Cx) {
+        self.clear_drag_if_blocked(cx);
+        // 1. Modal dialog captures everything.
+        let now = self.clock.now();
+        if let Some(m) = self.modal.as_mut() {
+            if let ModalOutcome::Chosen(i) = m.event(ev, now) {
+                let cb = self.modal.as_mut().and_then(|m| m.take_callback());
+                // The next queued dialog (if any) shows; one opened by the callback
+                // queues behind it.
+                self.modal = None;
+                self.next_modal(cx);
+                if let Some(cb) = cb {
+                    cb(self, cx, i);
+                }
+            }
+            cx.request_redraw();
+            return;
+        }
+        // 2. Menus.
+        if self.handle_menus(ev, cx) {
+            cx.request_redraw();
+            return;
+        }
+        // 3. Quick input.
+        if self.quick.is_some() && self.handle_quick(ev, cx) {
+            return;
+        }
+        // 4. Keys.
+        match ev {
+            Event::KeyDown { key, mods, text, .. } => {
+                self.key_probe = Some(std::time::Instant::now());
+                if self.focus == Focus::Editor && self.overlay_event(ev, cx) {
+                    return;
+                }
+                let ctx = self.context();
+                let ks = ferrum_gfx::Keystroke::new(*key, *mods);
+                let resolution = if ctx.get("terminalFocus") {
+                    // The shell owns every chord except the skip-shell commands.
+                    let allow = crate::terminal::skip_shell_filter(self);
+                    self.keymap.resolve_filtered(&self.chord, ks, &ctx, &allow)
+                } else {
+                    self.keymap.resolve(&self.chord, ks, &ctx)
+                };
+                match resolution {
+                    Resolution::Pending => {
+                        if !key.is_modifier() {
+                            self.chord.push(ks);
+                        }
+                        cx.request_redraw();
+                    }
+                    Resolution::Command(c, args) => {
+                        self.chord.clear();
+                        self.run_command(cx, &c, &args);
+                    }
+                    Resolution::ChordFailed => {
+                        let mut seq = self.chord.clone();
+                        seq.push(ks);
+                        self.chord.clear();
+                        self.toasts.push(
+                            Level::Info,
+                            &format!("The key combination ({}) is not a command.", crate::keymap::format_label(&seq)),
+                        );
+                        cx.request_redraw();
+                    }
+                    Resolution::None => self.deliver_key(ev, key, text.as_deref(), cx),
+                }
+                return;
+            }
+            Event::TextInput(_) | Event::ImePreedit { .. } => {
+                if self.focus == Focus::Editor && self.overlay_event(ev, cx) {
+                    return;
+                }
+                self.deliver_text(ev, cx);
+                return;
+            }
+            Event::KeyUp { .. } | Event::ModifiersChanged(_) => return,
+            _ => {}
+        }
+        // 5. Mouse.
+        self.handle_mouse(ev, cx);
+    }
+
+    fn overlay_event(&mut self, ev: &Event, cx: &mut Cx) -> bool {
+        if self.overlays.is_empty() {
+            return false;
+        }
+        // The find widget owns keys while it has focus; an overlay only hears about its own
+        // document (the active one).
+        let find_focused = self.active_view().is_some_and(|v| v.find.focus != FindFocus::None);
+        if find_focused {
+            return false;
+        }
+        let active = self.active_doc_id();
+        let mut ovs = std::mem::take(&mut self.overlays);
+        let mut handled = false;
+        for o in ovs.iter_mut().rev() {
+            if Some(o.doc()) != active {
+                continue;
+            }
+            if o.event(self, ev, cx, ferrum_gfx::Rect::ZERO) {
+                handled = true;
+                break;
+            }
+        }
+        ovs.append(&mut self.overlays);
+        self.overlays = ovs;
+        self.overlays.retain(|o| !o.is_closed());
+        if handled {
+            cx.request_redraw();
+        }
+        handled
+    }
+
+    /// A key no binding claimed: give it to the focused part.
+    fn deliver_key(&mut self, ev: &Event, key: &Key, text: Option<&str>, cx: &mut Cx) {
+        match self.focus {
+            Focus::Editor => {
+                let find_focus = self.active_view().map(|v| v.find.focus).unwrap_or(FindFocus::None);
+                if find_focus != FindFocus::None {
+                    self.find_input_event(ev, cx);
+                    return;
+                }
+                if let Some(t) = text
+                    && !t.is_empty()
+                {
+                    let t = t.to_string();
+                    self.type_text(&t);
+                    cx.request_redraw();
+                } else if *key == Key::Escape {
+                    self.overlays.clear();
+                    cx.request_redraw();
+                }
+            }
+            Focus::Sidebar => {
+                let i = self.sidebar.active;
+                let rect = self.layout.sidebar_content;
+                super::views::with_sidebar(self, i, |v, wb| v.event(wb, ev, cx, rect));
+                cx.request_redraw();
+            }
+            Focus::Panel => {
+                let i = self.panel.active;
+                let rect = self.layout.panel_content;
+                super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, rect));
+                cx.request_redraw();
+            }
+        }
+    }
+
+    fn deliver_text(&mut self, ev: &Event, cx: &mut Cx) {
+        match self.focus {
+            Focus::Editor => {
+                let find_focus = self.active_view().map(|v| v.find.focus).unwrap_or(FindFocus::None);
+                if find_focus != FindFocus::None {
+                    self.find_input_event(ev, cx);
+                } else if let Event::TextInput(t) = ev {
+                    let t = t.clone();
+                    self.type_text(&t);
+                }
+                cx.request_redraw();
+            }
+            Focus::Sidebar | Focus::Panel => self.deliver_key(ev, &Key::Unknown, None, cx),
+        }
+    }
+
+    /// Insert typed text at every caret.
+    pub fn type_text(&mut self, text: &str) {
+        let t = text.to_string();
+        self.edit_active(|b, s, cfg| ferrum_text::commands::insert_text(b, s, &t, cfg));
+    }
+
+    /// Route an event to the focused find / replace input.
+    fn find_input_event(&mut self, ev: &Event, cx: &mut Cx) {
+        let m = self.m;
+        let Some(g) = self.groups.get_mut(self.active_group) else { return };
+        let Some(view) = g.active_view_mut() else { return };
+        let before = view.find.query().to_string();
+        let (r, which) = match view.find.focus {
+            FindFocus::Replace => (view.find.replace.event(ev, cx), FindFocus::Replace),
+            _ => (view.find.input.event(ev, cx), FindFocus::Find),
+        };
+        if which == FindFocus::Find && view.find.query() != before
+            && let Some(doc) = self.docs.get(view.doc) {
+                let caret = view.sels.primary().start();
+                view.find.refresh(doc, caret);
+                // Incremental: select the first match from where the search started.
+                if let Some(i) = view.find.next_index(caret, true) {
+                    let mr = view.find.matches[i].clone();
+                    view.sels.set_single(ferrum_text::Selection::new(mr.start, mr.end));
+                    view.find.current = Some(i);
+                    view.reveal(doc, &m, true);
+                }
+            }
+        if r.handled || r.changed {
+            cx.request_redraw();
+        }
+    }
+
+    // ------------------------------------------------------------------ menus
+
+    pub fn open_context_menu(&mut self, pos: Point, entries: Vec<MenuEntry>) {
+        let keys = entries.iter().map(|e| self.entry_key(e)).collect();
+        let mut m = PopupMenu::new(entries, pos, keys);
+        m.selected = None;
+        self.context_menu = Some(m);
+    }
+
+    fn entry_key(&self, e: &MenuEntry) -> Option<String> {
+        match e {
+            MenuEntry::Item { command, key, .. } => key.clone().or_else(|| self.keymap.label_for(command)),
+            MenuEntry::Separator => None,
+        }
+    }
+
+    pub fn open_menu(&mut self, i: usize) {
+        let menus = crate::menu::menubar();
+        let Some(def) = menus.into_iter().nth(i) else { return };
+        let origin = match self.hits_rect_of(Hit::MenuTitle(i)) {
+            Some(r) => Point::new(r.x, r.bottom() + 2.0),
+            None => Point::new(0.0, self.layout.titlebar.bottom()),
+        };
+        let keys = def.entries.iter().map(|e| self.entry_key(e)).collect();
+        self.menu_open = Some((i, PopupMenu::new(def.entries, origin, keys)));
+    }
+
+    fn hits_rect_of(&self, h: Hit) -> Option<ferrum_gfx::Rect> {
+        // HitMap has no reverse lookup; recompute from the title layout via hit tests.
+        let tb = self.layout.titlebar;
+        let mut x = tb.x;
+        while x < tb.right() {
+            let p = Point::new(x, tb.y + tb.h * 0.5);
+            if let Some((r, hh)) = self.hits.hit_rect(p)
+                && hh == h
+            {
+                return Some(r);
+            }
+            x += 4.0;
+        }
+        None
+    }
+
+    /// Returns true when the event was consumed by an open menu.
+    fn handle_menus(&mut self, ev: &Event, cx: &mut Cx) -> bool {
+        let is_ctx = self.context_menu.is_some();
+        if !is_ctx && self.menu_open.is_none() {
+            return false;
+        }
+        let run: Option<(String, Value)>;
+        {
+            let menu = match (&mut self.context_menu, &mut self.menu_open) {
+                (Some(m), _) => m,
+                (None, Some((_, m))) => m,
+                _ => return false,
+            };
+            match ev {
+                Event::KeyDown { key, .. } => match key {
+                    Key::Escape => {
+                        self.context_menu = None;
+                        self.menu_open = None;
+                        return true;
+                    }
+                    Key::Down => {
+                        menu.move_selection(true);
+                        return true;
+                    }
+                    Key::Up => {
+                        menu.move_selection(false);
+                        return true;
+                    }
+                    Key::Left | Key::Right if !is_ctx => {
+                        let n = self.menu_titles.len();
+                        let cur = self.menu_open.as_ref().map(|(i, _)| *i).unwrap_or(0);
+                        let next = if *key == Key::Right { (cur + 1) % n } else { (cur + n - 1) % n };
+                        self.open_menu(next);
+                        if let Some((_, m)) = self.menu_open.as_mut() {
+                            m.move_selection(true);
+                        }
+                        return true;
+                    }
+                    Key::Enter | Key::Space => {
+                        run = match menu.selected_entry() {
+                            Some(MenuEntry::Item { command, args, .. }) => Some((command.clone(), args.clone())),
+                            _ => None,
+                        };
+                    }
+                    _ => return true,
+                },
+                Event::MouseMove { pos, .. } => {
+                    let h = menu.hit(*pos);
+                    if h.is_some() {
+                        menu.selected = h;
+                    }
+                    // Hovering another title switches menus.
+                    if !is_ctx
+                        && let Some(Hit::MenuTitle(i)) = self.hits.hit(*pos)
+                        && self.menu_open.as_ref().is_some_and(|(cur, _)| *cur != i)
+                    {
+                        self.open_menu(i);
+                    }
+                    return true;
+                }
+                Event::MouseDown { pos, .. } => {
+                    if let Some(i) = menu.hit(*pos) {
+                        run = match &menu.entries[i] {
+                            MenuEntry::Item { command, args, .. } => Some((command.clone(), args.clone())),
+                            _ => None,
+                        };
+                    } else if menu.rect.contains(*pos) {
+                        return true;
+                    } else {
+                        // Click outside closes; clicking the open title just closes.
+                        let on_title = matches!(self.hits.hit(*pos), Some(Hit::MenuTitle(_)));
+                        self.context_menu = None;
+                        self.menu_open = None;
+                        return on_title;
+                    }
+                }
+                Event::MouseUp { .. } | Event::Scroll { .. } => return true,
+                _ => return false,
+            }
+        }
+        self.context_menu = None;
+        self.menu_open = None;
+        if let Some((c, a)) = run {
+            self.run_command(cx, &c, &a);
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------ quick input
+
+    fn handle_quick(&mut self, ev: &Event, cx: &mut Cx) -> bool {
+        if !matches!(
+            ev,
+            Event::KeyDown { .. }
+                | Event::TextInput(_)
+                | Event::ImePreedit { .. }
+                | Event::MouseDown { .. }
+                | Event::MouseMove { .. }
+                | Event::MouseUp { .. }
+                | Event::Scroll { .. }
+        ) {
+            return false;
+        }
+        // Workbench-level shortcuts still work while open (e.g. ctrl+shift+p switches mode).
+        if let Event::KeyDown { key, mods, .. } = ev
+            && (mods.ctrl || matches!(key, Key::F(_)))
+            && !matches!(key, Key::Char('a' | 'c' | 'v' | 'x' | 'z' | 'y' | 'n' | 'p') if !mods.shift)
+        {
+            let ctx = self.context();
+            if let Resolution::Command(c, args) = self.keymap.resolve(&[], ferrum_gfx::Keystroke::new(*key, *mods), &ctx) {
+                self.run_command(cx, &c, &args);
+                return true;
+            }
+        }
+        let Some(q) = self.quick.as_mut() else { return false };
+        let outcome = q.event(ev, cx);
+        match outcome {
+            QuickOutcome::Accept => quick_input::accept(self, cx),
+            QuickOutcome::Cancel => quick_input::cancel(self, cx),
+            QuickOutcome::Changed => quick_input::refresh(self),
+            QuickOutcome::SelectionMoved => quick_input::selection_moved(self),
+            QuickOutcome::Complete => crate::dialogs::simple::complete(self),
+            QuickOutcome::None => {}
+        }
+        cx.request_redraw();
+        // Mouse moves outside still update hover elsewhere? Keep the quick input modal.
+        !matches!(ev, Event::MouseMove { .. }) || self.quick.as_ref().is_some_and(|q| q.rect.contains(ev.pos().unwrap_or_default()))
+    }
+
+    // ------------------------------------------------------------------ mouse
+
+    fn set_focus(&mut self, f: Focus, cx: &mut Cx) {
+        if self.focus == f {
+            return;
+        }
+        let old = self.focus;
+        self.focus = f;
+        if old == Focus::Editor && self.editor.auto_save == "onFocusChange" {
+            self.autosave(cx);
+        }
+        let si = self.sidebar.active;
+        super::views::with_sidebar(self, si, |v, wb| v.on_focus(wb, f == Focus::Sidebar));
+        let pi = self.panel.active;
+        super::views::with_panel(self, pi, |v, wb| v.on_focus(wb, f == Focus::Panel));
+        self.reset_blink(cx);
+    }
+
+    /// Focus the side bar (shows it if hidden).
+    pub fn focus_sidebar(&mut self, cx: &mut Cx) {
+        self.sidebar.visible = true;
+        self.set_focus(Focus::Sidebar, cx);
+    }
+
+    pub fn focus_panel(&mut self, cx: &mut Cx) {
+        self.panel.visible = true;
+        self.set_focus(Focus::Panel, cx);
+    }
+
+    pub fn focus_editor(&mut self, cx: &mut Cx) {
+        self.set_focus(Focus::Editor, cx);
+        if let Some(v) = self.active_view_mut() {
+            v.find.set_focus(FindFocus::None);
+        }
+    }
+
+    fn handle_mouse(&mut self, ev: &Event, cx: &mut Cx) {
+        if crate::lsp::mouse_event(self, ev, cx) {
+            return;
+        }
+        let m = self.m;
+        let l = self.layout.clone();
+        match ev {
+            Event::MouseMove { pos, .. } => {
+                let pos = *pos;
+                if self.handle_drag_move(pos, cx) {
+                    return;
+                }
+                let hover = self.hits.hit(pos);
+                if hover != self.hover {
+                    self.hover = hover;
+                    cx.request_redraw();
+                }
+                let prev_status_hover = self.status.hover;
+                self.status.hover = if l.status.contains(pos) { self.status.hit(pos) } else { None };
+                if self.status.hover != prev_status_hover
+                    && self.status.hover.and_then(|i| self.status.item(i)).is_some_and(|it| it.id == "lsp.status")
+                {
+                    // The tooltip of the language-server item opens: read the numbers now.
+                    crate::lsp::status_hovered(self);
+                }
+                let mut cursor = match hover {
+                    Some(Hit::SidebarSash) | Some(Hit::GroupSash(_)) => CursorIcon::ResizeEw,
+                    Some(Hit::PanelSash) => CursorIcon::ResizeNs,
+                    _ => CursorIcon::Default,
+                };
+                for (gi, g) in self.groups.iter_mut().enumerate() {
+                    let th = g.hit(pos);
+                    if th != g.hover {
+                        g.hover = th;
+                        cx.request_redraw();
+                    }
+                    let _ = gi;
+                    if let Some(v) = g.active_view_mut() {
+                        if v.find.visible {
+                            let h = v.find.hit(pos);
+                            if h != v.find.hover {
+                                v.find.hover = h;
+                                cx.request_redraw();
+                            }
+                            if h.is_some() {
+                                if matches!(h, Some(FindHit::FindInput | FindHit::ReplaceInput)) {
+                                    cursor = CursorIcon::Text;
+                                }
+                                continue;
+                            }
+                        }
+                        let in_text = v.geo.text.contains(pos) && hover.is_none();
+                        if in_text {
+                            cursor = CursorIcon::Text;
+                        }
+                        let doc = self.docs.get(v.doc);
+                        if let Some(doc) = doc {
+                            let vm = v.vmetrics(doc, &m);
+                            let was = v.vbar.hovered;
+                            let _ = v.vbar.mouse_move(pos, v.geo.vbar, vm, &paint_style(&self.theme));
+                            if was != v.vbar.hovered {
+                                cx.request_redraw();
+                            }
+                        }
+                    }
+                }
+                if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) {
+                    self.route_to_views(ev, pos, cx);
+                }
+                cx.set_cursor(cursor);
+            }
+            Event::MouseLeave => {
+                if !self.mouse_down {
+                    // The pointer left and no button is down: no mouse-up is coming.
+                    self.clear_drag(cx);
+                }
+                self.hover = None;
+                self.status.hover = None;
+                for g in &mut self.groups {
+                    g.hover = None;
+                }
+                cx.request_redraw();
+            }
+            Event::MouseDown {
+                button,
+                pos,
+                click_count,
+                mods,
+            } => {
+                let pos = *pos;
+                // Toasts.
+                if self.press_toast(cx, pos) {
+                    return;
+                }
+                match self.hits.hit(pos) {
+                    Some(h @ (Hit::SidebarSash | Hit::PanelSash | Hit::GroupSash(_))) => {
+                        let start_size = match h {
+                            Hit::SidebarSash => self.sidebar.size,
+                            Hit::PanelSash => self.panel.size,
+                            Hit::GroupSash(i) => self.layout.groups.get(i.saturating_sub(1)).map(|r| r.w).unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        self.drag = Some(WbDrag::Sash { hit: h, start: pos, start_size });
+                        return;
+                    }
+                    Some(Hit::MenuTitle(i)) => {
+                        self.open_menu(i);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::Activity(i)) => {
+                        self.activity_clicked(i, cx);
+                        return;
+                    }
+                    Some(Hit::ActivityManage) => {
+                        let entries = vec![
+                            MenuEntry::item("Command Palette...", "workbench.action.showCommands"),
+                            MenuEntry::Separator,
+                            MenuEntry::item("Settings (JSON)", "workbench.action.openSettingsJson"),
+                            MenuEntry::item("Keyboard Shortcuts (JSON)", "workbench.action.openGlobalKeybindingsFile"),
+                            MenuEntry::item("Color Theme", "workbench.action.selectTheme"),
+                        ];
+                        let p = Point::new(l.activity.right(), pos.y - m.px(150.0));
+                        self.open_context_menu(p, entries);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::PanelTab(i)) => {
+                        self.panel.active = i;
+                        self.set_focus(Focus::Panel, cx);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::PanelClose) => {
+                        self.panel.visible = false;
+                        self.set_focus(Focus::Editor, cx);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::PanelMaximize) => {
+                        self.panel_maximized = !self.panel_maximized;
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::Status(_)) | Some(Hit::ToastClose(_)) | Some(Hit::SidebarAction(_)) => {}
+                    Some(Hit::WelcomeAction(i)) => {
+                        if let Some((_, cmd)) = super::paint::WELCOME.get(i) {
+                            self.run_command(cx, cmd, &Value::Null);
+                        }
+                        return;
+                    }
+                    None => {}
+                }
+                if l.status.contains(pos) {
+                    if let Some(i) = self.status.hit(pos)
+                        && let Some(it) = self.status.item(i)
+                        && let Some(c) = it.command.clone()
+                    {
+                        let args = it.args.clone();
+                        self.run_command(cx, &c, &args);
+                    }
+                    return;
+                }
+                if l.sidebar.contains(pos) {
+                    self.set_focus(Focus::Sidebar, cx);
+                    self.route_to_views(ev, pos, cx);
+                    cx.request_redraw();
+                    return;
+                }
+                if l.panel.contains(pos) {
+                    self.set_focus(Focus::Panel, cx);
+                    self.route_to_views(ev, pos, cx);
+                    cx.request_redraw();
+                    return;
+                }
+                for gi in 0..self.groups.len() {
+                    if !self.groups[gi].rect.contains(pos) {
+                        continue;
+                    }
+                    if self.active_group != gi {
+                        self.active_group = gi;
+                    }
+                    self.set_focus(Focus::Editor, cx);
+                    if let Some(th) = self.groups[gi].hit(pos) {
+                        self.tab_clicked(gi, th, *button, pos, *click_count, cx);
+                    } else {
+                        self.editor_mouse_down(gi, *button, pos, *click_count, *mods, cx);
+                    }
+                    cx.request_redraw();
+                    return;
+                }
+            }
+            Event::MouseUp { pos, .. } => {
+                let drag = self.drag.take();
+                if let Some(WbDrag::Tab { group, index, moved, .. }) = drag
+                    && moved
+                {
+                    let g = &mut self.groups[group];
+                    let to = g.drop_index(pos.x);
+                    if to != index && index < g.tabs.len() {
+                        let t = g.tabs.remove(index);
+                        g.tabs.insert(to.min(g.tabs.len()), t);
+                        g.activate(to.min(g.tabs.len() - 1));
+                    }
+                }
+                for g in &mut self.groups {
+                    if let Some(v) = g.active_view_mut() {
+                        v.drag = None;
+                        v.vbar.mouse_up();
+                        v.hbar.mouse_up();
+                    }
+                }
+                self.timers.cancel(cx, TIMER_AUTOSCROLL);
+                self.route_to_views(ev, *pos, cx);
+                cx.request_redraw();
+            }
+            Event::Scroll { delta, pos, mods, precise } => {
+                let pos = *pos;
+                if mods.ctrl {
+                    let cmd = if delta.y < 0.0 { "workbench.action.zoomIn" } else { "workbench.action.zoomOut" };
+                    self.run_command(cx, cmd, &Value::Null);
+                    return;
+                }
+                if l.sidebar.contains(pos) || l.panel.contains(pos) {
+                    self.route_to_views(ev, pos, cx);
+                    return;
+                }
+                for g in &mut self.groups {
+                    if g.strip.contains(pos) {
+                        g.scroll_tabs(delta.y + delta.x);
+                        cx.request_redraw();
+                        return;
+                    }
+                    if !g.body.contains(pos) {
+                        continue;
+                    }
+                    let Some(v) = g.active_view_mut() else { return };
+                    let Some(doc) = self.docs.get(v.doc) else { return };
+                    let (dy, dx) = if mods.shift { (0.0, delta.y) } else { (delta.y, delta.x) };
+                    let precise = *precise || !self.editor.smooth_scrolling;
+                    v.wheel(doc, &m, dy, dx, precise);
+                    if let Some(Drag::Select { .. }) = v.drag
+                        && let Some(p) = v.drag_pos
+                    {
+                        v.drag_to(doc, p, &m);
+                    }
+                    cx.request_redraw();
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn route_to_views(&mut self, ev: &Event, pos: Point, cx: &mut Cx) {
+        let l = self.layout.clone();
+        if l.sidebar_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.sidebar.w > 0.0) {
+            let i = self.sidebar.active;
+            super::views::with_sidebar(self, i, |v, wb| v.event(wb, ev, cx, l.sidebar_content));
+        }
+        if l.panel_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.panel.h > 0.0) {
+            let i = self.panel.active;
+            super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, l.panel_content));
+        }
+    }
+
+    fn activity_clicked(&mut self, i: usize, cx: &mut Cx) {
+        if i >= self.sidebar.views.len() {
+            let cmd = if i == self.sidebar.views.len() { "workbench.view.search" } else { "workbench.view.scm" };
+            self.run_command(cx, cmd, &Value::Null);
+            return;
+        }
+        if self.sidebar.visible && self.sidebar.active == i {
+            self.sidebar.visible = false;
+            self.set_focus(Focus::Editor, cx);
+        } else {
+            self.sidebar.active = i;
+            self.sidebar.visible = true;
+            self.set_focus(Focus::Sidebar, cx);
+        }
+        cx.request_redraw();
+    }
+
+    fn tab_clicked(&mut self, gi: usize, th: TabHit, button: MouseButton, pos: Point, clicks: u32, cx: &mut Cx) {
+        match (th, button) {
+            (TabHit::Tab(i), MouseButton::Middle) | (TabHit::Close(i), MouseButton::Left) => {
+                if let Some(v) = self.groups[gi].tabs.get(i).map(|t| t.view.id) {
+                    self.close_view(cx, v, false);
+                }
+            }
+            (TabHit::Tab(i), MouseButton::Left) => {
+                self.groups[gi].activate(i);
+                self.drag = Some(WbDrag::Tab { group: gi, index: i, start_x: pos.x, moved: false });
+                if let Some(p) = self.active_doc_view().and_then(|(d, _)| d.path().map(|p| p.to_path_buf())) {
+                    self.reveal_in_explorer(&p);
+                }
+                self.reset_blink(cx);
+            }
+            (TabHit::Tab(i), MouseButton::Right) => {
+                self.groups[gi].activate(i);
+                let entries = vec![
+                    MenuEntry::item("Close", "workbench.action.closeActiveEditor"),
+                    MenuEntry::item("Close Others", "workbench.action.closeOtherEditors"),
+                    MenuEntry::item("Close All", "workbench.action.closeAllEditors"),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Keep Open", "workbench.action.keepEditor"),
+                    MenuEntry::item("Copy Path", "copyFilePath"),
+                    MenuEntry::item("Reveal in Explorer View", "workbench.files.action.showActiveFileInExplorer"),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Split Right", "workbench.action.splitEditor"),
+                ];
+                self.open_context_menu(pos, entries);
+            }
+            (TabHit::Split, MouseButton::Left) => self.split_editor(cx),
+            (TabHit::Strip, MouseButton::Left) if self.groups[gi].tabs.is_empty() => {}
+            _ => {}
+        }
+        if let TabHit::Tab(i) = th
+            && button == MouseButton::Left
+            && clicks >= 2
+            && let Some(t) = self.groups[gi].tabs.get_mut(i)
+        {
+            t.preview = false;
+        }
+    }
+
+    fn editor_mouse_down(&mut self, gi: usize, button: MouseButton, pos: Point, clicks: u32, mods: ferrum_gfx::Modifiers, cx: &mut Cx) {
+        let m = self.m;
+        let theme_style = paint_style(&self.theme);
+        let Some(view) = self.groups[gi].active_view_mut() else { return };
+        // Find widget.
+        if let Some(h) = view.find.hit(pos) {
+            match h {
+                FindHit::FindInput => {
+                    view.find.set_focus(FindFocus::Find);
+                    let _ = view.find.input.event(&Event::MouseDown { button, pos, click_count: clicks, mods }, cx);
+                }
+                FindHit::ReplaceInput => {
+                    view.find.set_focus(FindFocus::Replace);
+                    let _ = view.find.replace.event(&Event::MouseDown { button, pos, click_count: clicks, mods }, cx);
+                }
+                FindHit::Body => {}
+                other => {
+                    let cmd = match other {
+                        FindHit::ToggleReplace => "editor.action.toggleFindReplace",
+                        FindHit::Case => "toggleFindCaseSensitive",
+                        FindHit::Word => "toggleFindWholeWord",
+                        FindHit::Regex => "toggleFindRegex",
+                        FindHit::Prev => "editor.action.previousMatchFindAction",
+                        FindHit::Next => "editor.action.nextMatchFindAction",
+                        FindHit::Close => "closeFindWidget",
+                        FindHit::ReplaceOne => "editor.action.replaceOne",
+                        FindHit::ReplaceAll => "editor.action.replaceAll",
+                        _ => "",
+                    };
+                    self.run_command(cx, cmd, &Value::Null);
+                }
+            }
+            return;
+        }
+        let Some(doc) = self.docs.get(view.doc) else { return };
+        if !doc.is_ready() {
+            return;
+        }
+        view.find.set_focus(FindFocus::None);
+        let vm = view.vmetrics(doc, &m);
+        if let Some(off) = view.vbar.mouse_down(pos, view.geo.vbar, vm, &theme_style) {
+            view.scroll.jump(off);
+            view.drag = Some(Drag::VBar);
+            self.drag = Some(WbDrag::Editor { group: gi });
+            return;
+        }
+        if view.geo.hbar.h > 0.0
+            && let Some(off) = view.hbar.mouse_down(pos, view.geo.hbar, view.hmetrics(), &theme_style)
+        {
+            view.scroll_x = off;
+            view.drag = Some(Drag::HBar);
+            self.drag = Some(WbDrag::Editor { group: gi });
+            return;
+        }
+        let in_gutter = pos.x < view.geo.text.x && pos.x >= view.geo.rect.x;
+        match button {
+            MouseButton::Left => {
+                view.mouse_down(doc, pos, clicks, mods, &m, in_gutter);
+                view.drag_pos = Some(pos);
+                self.drag = Some(WbDrag::Editor { group: gi });
+            }
+            MouseButton::Middle => {
+                // Column selection with the middle button.
+                view.mouse_down(doc, pos, 0, ferrum_gfx::Modifiers { alt: true, shift: true, ..Default::default() }, &m, false);
+                self.drag = Some(WbDrag::Editor { group: gi });
+            }
+            MouseButton::Right => {
+                let off = view.offset_at(doc, pos, &m);
+                if !view.sels.iter().any(|s| s.range().contains(&off)) {
+                    view.sels.set_single(ferrum_text::Selection::cursor(off));
+                }
+                let entries = vec![
+                    MenuEntry::item("Cut", "editor.action.clipboardCutAction"),
+                    MenuEntry::item("Copy", "editor.action.clipboardCopyAction"),
+                    MenuEntry::item("Paste", "editor.action.clipboardPasteAction"),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Change All Occurrences", "editor.action.changeAll"),
+                    MenuEntry::item("Toggle Line Comment", "editor.action.commentLine"),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Command Palette...", "workbench.action.showCommands"),
+                ];
+                self.open_context_menu(pos, entries);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_drag_move(&mut self, pos: Point, cx: &mut Cx) -> bool {
+        let m = self.m;
+        match self.drag {
+            Some(WbDrag::Sash { hit, start, start_size }) => {
+                match hit {
+                    Hit::SidebarSash => self.sidebar.size = (start_size + pos.x - start.x).clamp(140.0, self.size.w - 300.0),
+                    Hit::PanelSash => self.panel.size = (start_size - (pos.y - start.y)).clamp(80.0, self.size.h - 150.0),
+                    Hit::GroupSash(i) => {
+                        let total: f32 = self.layout.editor_area.w;
+                        let left = (start_size + pos.x - start.x).clamp(150.0, total - 150.0);
+                        if self.group_weights.len() >= 2 && i >= 1 {
+                            let pair = self.layout.groups.get(i - 1).map(|r| r.w).unwrap_or(0.0)
+                                + self.layout.groups.get(i).map(|r| r.w).unwrap_or(0.0);
+                            let wsum = self.group_weights[i - 1] + self.group_weights[i];
+                            let lw = (left / pair.max(1.0)).clamp(0.1, 0.9);
+                            self.group_weights[i - 1] = wsum * lw;
+                            self.group_weights[i] = wsum * (1.0 - lw);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.set_cursor(if hit == Hit::PanelSash { CursorIcon::ResizeNs } else { CursorIcon::ResizeEw });
+                cx.request_redraw();
+                true
+            }
+            Some(WbDrag::Tab { group, index, start_x, .. }) => {
+                if (pos.x - start_x).abs() > 6.0 {
+                    self.drag = Some(WbDrag::Tab { group, index, start_x, moved: true });
+                    cx.set_cursor(CursorIcon::Grabbing);
+                }
+                true
+            }
+            Some(WbDrag::Editor { group }) => {
+                let style = paint_style(&self.theme);
+                let Some(view) = self.groups.get_mut(group).and_then(|g| g.active_view_mut()) else { return true };
+                let Some(doc) = self.docs.get(view.doc) else { return true };
+                match view.drag {
+                    Some(Drag::VBar) => {
+                        let vm = view.vmetrics(doc, &m);
+                        if let Some(off) = view.vbar.mouse_move(pos, view.geo.vbar, vm, &style) {
+                            view.scroll.jump(off);
+                        }
+                    }
+                    Some(Drag::HBar) => {
+                        if let Some(off) = view.hbar.mouse_move(pos, view.geo.hbar, view.hmetrics(), &style) {
+                            view.scroll_x = off;
+                        }
+                    }
+                    Some(_) => {
+                        view.drag_pos = Some(pos);
+                        view.drag_to(doc, pos, &m);
+                        let t = view.geo.text;
+                        if pos.y < t.y || pos.y > t.bottom() || pos.x > t.right() || pos.x < t.x - view.geo.gutter_w {
+                            self.timers.request(cx, Duration::from_millis(30), TIMER_AUTOSCROLL);
+                        }
+                    }
+                    None => {}
+                }
+                cx.set_cursor(CursorIcon::Text);
+                cx.request_redraw();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drag-select autoscroll when the pointer is outside the text area.
+    pub(super) fn autoscroll_tick(&mut self, cx: &mut Cx) {
+        let m = self.m;
+        let Some(WbDrag::Editor { group }) = self.drag else { return };
+        let Some(view) = self.groups.get_mut(group).and_then(|g| g.active_view_mut()) else { return };
+        let Some(doc) = self.docs.get(view.doc) else { return };
+        let Some(pos) = view.drag_pos else { return };
+        let t = view.geo.text;
+        let dy = if pos.y < t.y {
+            -(t.y - pos.y).min(200.0) * 0.5 - 2.0
+        } else if pos.y > t.bottom() {
+            (pos.y - t.bottom()).min(200.0) * 0.5 + 2.0
+        } else {
+            0.0
+        };
+        let dx = if pos.x > t.right() { (pos.x - t.right()).min(100.0) * 0.5 } else { 0.0 };
+        if dy == 0.0 && dx == 0.0 {
+            return;
+        }
+        let before = (view.scroll.value(), view.scroll_x);
+        let max = view.max_scroll_y(doc, &m);
+        let v = (view.scroll.value() + dy).clamp(0.0, max);
+        view.scroll.jump(v);
+        // Bounded by the widest line (+ a margin): at the end the timer stops re-arming.
+        let hmax = view.hmetrics().max_offset();
+        view.scroll_x = (view.scroll_x + dx).clamp(0.0, hmax.max(before.1));
+        view.drag_to(doc, pos, &m);
+        // Nothing moved (top / bottom reached): stop; the next pointer move re-arms it.
+        let after = (view.scroll.value(), view.scroll_x);
+        if after != before {
+            self.timers.request(cx, Duration::from_millis(30), TIMER_AUTOSCROLL);
+        }
+        cx.request_redraw();
+    }
+}

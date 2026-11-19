@@ -1,0 +1,254 @@
+//! Simple vector icons drawn with Scene primitives (no icon font is available).
+
+use ferrum_gfx::{Color, Point, Rect, Scene};
+
+/// Icons the workbench can draw. `Char` falls back to a Unicode symbol rendered with the
+/// UI font (only use symbols verified to exist in the installed fonts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Files,
+    Search,
+    SourceControl,
+    Extensions,
+    Output,
+    Terminal,
+    Problems,
+    Gear,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    Close,
+    ArrowUp,
+    ArrowDown,
+    Dot,
+    SplitRight,
+    Ellipsis,
+    Branch,
+    Bell,
+    Error,
+    Warning,
+    Info,
+    NewFile,
+    NewFolder,
+    Refresh,
+    Collapse,
+    ReplaceOne,
+    ReplaceAll,
+    /// Code action lightbulb (drawn by `lsp::symbols`).
+    Lightbulb,
+    /// LSP symbol / completion kind glyph (`SymbolKind` number; drawn by `lsp::symbols`).
+    Symbol(u8),
+}
+
+/// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
+pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
+    let lw = (s / 14.0).clamp(1.0, 2.2);
+    match icon {
+        Icon::Files => {
+            // Back page + front page with folded corner.
+            scene.border(
+                Rect::new(cx - 0.22 * s, cy - 0.38 * s, 0.5 * s, 0.62 * s),
+                lw,
+                1.5,
+                c,
+            );
+            let front = Rect::new(cx - 0.36 * s, cy - 0.24 * s, 0.5 * s, 0.64 * s);
+            scene.fill_rect(front.inset(lw), Color::TRANSPARENT);
+            scene.border(front, lw, 1.5, c);
+        }
+        Icon::Search => {
+            let rr = 0.22 * s;
+            let ctr = p(-0.07, -0.07);
+            scene.border(
+                Rect::new(ctr.x - rr, ctr.y - rr, rr * 2.0, rr * 2.0),
+                lw,
+                rr,
+                c,
+            );
+            scene.line(p(0.09, 0.09), p(0.34, 0.34), lw * 1.3, c);
+        }
+        Icon::SourceControl | Icon::Branch => {
+            let rr = 0.09 * s;
+            for (x, y) in [(-0.2, -0.3), (-0.2, 0.3), (0.2, -0.12)] {
+                let q = p(x, y);
+                scene.border(Rect::new(q.x - rr, q.y - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            }
+            scene.line(p(-0.2, -0.2), p(-0.2, 0.2), lw, c);
+            scene.line(p(0.2, -0.02), p(-0.15, 0.22), lw, c);
+        }
+        Icon::Extensions => {
+            let q = 0.22 * s;
+            for (x, y) in [(-0.3, -0.05), (-0.3, 0.2), (-0.05, 0.2)] {
+                let o = p(x, y);
+                scene.border(Rect::new(o.x - 0.0, o.y - 0.0, q, q), lw, 1.0, c);
+            }
+            let o = p(0.02, -0.36);
+            scene.border(Rect::new(o.x, o.y, q, q), lw, 1.0, c);
+        }
+        Icon::Output | Icon::Terminal => {
+            scene.border(
+                Rect::new(cx - 0.38 * s, cy - 0.3 * s, 0.76 * s, 0.6 * s),
+                lw,
+                2.0,
+                c,
+            );
+            scene.line(p(-0.22, -0.1), p(-0.08, 0.02), lw, c);
+            scene.line(p(-0.08, 0.02), p(-0.22, 0.14), lw, c);
+            scene.line(p(0.0, 0.15), p(0.2, 0.15), lw, c);
+        }
+        Icon::Problems | Icon::Error => {
+            let rr = 0.36 * s;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            scene.line(p(-0.13, -0.13), p(0.13, 0.13), lw, c);
+            scene.line(p(0.13, -0.13), p(-0.13, 0.13), lw, c);
+        }
+        Icon::Warning => {
+            scene.line(p(0.0, -0.36), p(-0.38, 0.3), lw, c);
+            scene.line(p(0.0, -0.36), p(0.38, 0.3), lw, c);
+            scene.line(p(-0.38, 0.3), p(0.38, 0.3), lw, c);
+            scene.line(p(0.0, -0.12), p(0.0, 0.08), lw, c);
+            scene.fill_rect(Rect::new(cx - lw * 0.5, cy + 0.15 * s, lw, lw), c);
+        }
+        Icon::Info => {
+            let rr = 0.36 * s;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            scene.line(p(0.0, -0.04), p(0.0, 0.2), lw, c);
+            scene.fill_rect(Rect::new(cx - lw * 0.5, cy - 0.18 * s, lw, lw), c);
+        }
+        Icon::Bell => {
+            scene.border(
+                Rect::new(cx - 0.22 * s, cy - 0.32 * s, 0.44 * s, 0.52 * s),
+                lw,
+                0.2 * s,
+                c,
+            );
+            scene.line(p(-0.34, 0.2), p(0.34, 0.2), lw, c);
+            scene.line(p(-0.06, 0.32), p(0.06, 0.32), lw, c);
+        }
+        Icon::Gear => {
+            let rr = 0.17 * s;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let (sn, cs) = a.sin_cos();
+                scene.line(p(cs * 0.24, sn * 0.24), p(cs * 0.36, sn * 0.36), lw * 1.4, c);
+            }
+        }
+        Icon::ChevronRight => {
+            scene.line(p(-0.1, -0.22), p(0.12, 0.0), lw, c);
+            scene.line(p(0.12, 0.0), p(-0.1, 0.22), lw, c);
+        }
+        Icon::ChevronDown => {
+            scene.line(p(-0.22, -0.1), p(0.0, 0.12), lw, c);
+            scene.line(p(0.0, 0.12), p(0.22, -0.1), lw, c);
+        }
+        Icon::ChevronUp => {
+            scene.line(p(-0.22, 0.1), p(0.0, -0.12), lw, c);
+            scene.line(p(0.0, -0.12), p(0.22, 0.1), lw, c);
+        }
+        Icon::Close => {
+            scene.line(p(-0.22, -0.22), p(0.22, 0.22), lw, c);
+            scene.line(p(0.22, -0.22), p(-0.22, 0.22), lw, c);
+        }
+        Icon::ArrowUp => {
+            scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
+            scene.line(p(-0.22, -0.08), p(0.0, -0.3), lw, c);
+            scene.line(p(0.22, -0.08), p(0.0, -0.3), lw, c);
+        }
+        Icon::ArrowDown => {
+            scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
+            scene.line(p(-0.22, 0.08), p(0.0, 0.3), lw, c);
+            scene.line(p(0.22, 0.08), p(0.0, 0.3), lw, c);
+        }
+        Icon::Dot => {
+            let rr = 0.2 * s;
+            scene.fill_rounded(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), rr, c);
+        }
+        Icon::SplitRight => {
+            scene.border(
+                Rect::new(cx - 0.36 * s, cy - 0.3 * s, 0.72 * s, 0.6 * s),
+                lw,
+                1.5,
+                c,
+            );
+            scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
+        }
+        Icon::Ellipsis => {
+            let rr = 0.06 * s;
+            for x in [-0.25, 0.0, 0.25] {
+                let q = p(x, 0.0);
+                scene.fill_rounded(Rect::new(q.x - rr, q.y - rr, rr * 2.0, rr * 2.0), rr, c);
+            }
+        }
+        Icon::NewFile | Icon::NewFolder => {
+            if icon == Icon::NewFile {
+                scene.border(
+                    Rect::new(cx - 0.3 * s, cy - 0.36 * s, 0.46 * s, 0.66 * s),
+                    lw,
+                    1.0,
+                    c,
+                );
+            } else {
+                scene.border(
+                    Rect::new(cx - 0.38 * s, cy - 0.22 * s, 0.62 * s, 0.48 * s),
+                    lw,
+                    1.0,
+                    c,
+                );
+                scene.line(p(-0.38, -0.22), p(-0.2, -0.32), lw, c);
+            }
+            scene.line(p(0.28, 0.06), p(0.28, 0.38), lw, c);
+            scene.line(p(0.12, 0.22), p(0.44, 0.22), lw, c);
+        }
+        Icon::Refresh => {
+            let rr = 0.28 * s;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            // Gap + arrow head on the top right.
+            scene.fill_rect(
+                Rect::new(cx + 0.02 * s, cy - 0.34 * s, 0.3 * s, 0.2 * s),
+                Color::TRANSPARENT,
+            );
+            scene.line(p(0.12, -0.36), p(0.28, -0.28), lw, c);
+            scene.line(p(0.28, -0.28), p(0.2, -0.12), lw, c);
+        }
+        Icon::Collapse => {
+            scene.border(
+                Rect::new(cx - 0.3 * s, cy - 0.3 * s, 0.6 * s, 0.6 * s),
+                lw,
+                1.0,
+                c,
+            );
+            scene.line(p(-0.15, 0.0), p(0.15, 0.0), lw, c);
+        }
+        Icon::ReplaceOne | Icon::ReplaceAll => {
+            scene.border(
+                Rect::new(cx - 0.36 * s, cy - 0.3 * s, 0.3 * s, 0.26 * s),
+                lw,
+                1.0,
+                c,
+            );
+            scene.line(p(0.06, -0.17), p(0.36, -0.17), lw, c);
+            scene.line(p(0.26, -0.26), p(0.36, -0.17), lw, c);
+            scene.border(
+                Rect::new(cx + 0.06 * s, cy + 0.06 * s, 0.3 * s, 0.26 * s),
+                lw,
+                1.0,
+                c,
+            );
+            if icon == Icon::ReplaceAll {
+                scene.border(
+                    Rect::new(cx - 0.36 * s, cy + 0.06 * s, 0.3 * s, 0.26 * s),
+                    lw,
+                    1.0,
+                    c,
+                );
+            }
+        }
+        Icon::Lightbulb => crate::lsp::symbols::draw_lightbulb(scene, r, c),
+        Icon::Symbol(k) => crate::lsp::symbols::draw_symbol(scene, k, r, c),
+    }
+}

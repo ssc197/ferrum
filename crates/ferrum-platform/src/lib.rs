@@ -1,0 +1,36 @@
+//! Ferrum's platform layer.
+//!
+//! Two kinds of modules:
+//!
+//! * **Pure policy** (every platform, unit-tested on Linux): [`winpath`] (Windows path
+//!   parsing, comparison, device names, streams), [`program`] (Windows program resolution
+//!   policy), [`shell`] (Windows terminal shell selection), [`quote`] (Windows command-line
+//!   quoting, batch-file argument safety), [`open::validate_url`].
+//! * **Thin OS shims** with one implementation per platform: [`paths`] (canonical paths and
+//!   path comparison), [`fsid`] (file identity, link count, "is this a regular disk file"),
+//!   [`fsx`] (guarded open, atomic replace), [`process`] (console-less spawning, process-tree
+//!   containment with Job Objects), [`open`] (open a URL / folder in the OS), `console`
+//!   (Windows: attach to the parent console), [`dialog`] (system file / folder dialogs on
+//!   their own thread: Windows common item dialog, XDG portal / zenity / kdialog, the
+//!   Windows picker under WSL; pure path / output logic tested everywhere). On Unix they keep the exact behaviour the
+//!   crates had before this layer existed.
+
+pub mod dialog;
+pub mod fsid;
+pub mod fsx;
+pub mod open;
+pub mod paths;
+pub mod process;
+pub mod program;
+pub mod quote;
+pub mod shell;
+pub mod winpath;
+
+#[cfg(windows)]
+pub mod console;
+
+#[cfg(windows)]
+pub(crate) fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}

@@ -1,0 +1,2 @@
+// Ferrum application icon (compiled by build.rs when rc.exe is available).
+1 ICON "ferrum.ico"

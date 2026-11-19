@@ -1,0 +1,36 @@
+[package]
+name = "ferrum-platform"
+version = "0.1.0"
+edition = "2024"
+description = "Ferrum platform layer: Windows path rules, program resolution policy, file identity, process containment"
+
+# Pure policy modules (winpath, program, shell, quote) compile and are unit-tested on every
+# platform. The thin OS shims (fsid, fsx, process, open, console) have one implementation per
+# platform; only the Windows one pulls in windows-sys (the version the rest of the dependency
+# tree already uses, so nothing new is compiled).
+
+[dependencies]
+log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

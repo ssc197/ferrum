@@ -1,0 +1,986 @@
+//! Integrated terminal: a `PanelView` (id `terminal`) rendering a `ferrum_term`
+//! emulator grid, with multiple terminals, selection, links, find and settings.
+//!
+//! Module map: `grid.rs` (row caches + painting), `boxdraw.rs` (box/block glyph
+//! primitives), `input.rs` (keys, mouse, wheel), `cmds.rs` (commands, default
+//! bindings, scripted-mode helpers).
+//!
+//! Rules kept: no pty is spawned until the panel is first shown; the model snapshot is
+//! taken once per painted frame; the cursor only blinks while the view and window are
+//! focused (and stops after 10 s of inactivity); resizes are debounced.
+
+mod boxdraw;
+mod cmds;
+mod grid;
+mod input;
+
+pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, screen_text, shutdown_all, skip_shell_filter, take_terminals};
+
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::notify::Level;
+use crate::workbench::views::PanelView;
+use crate::workbench::{Focus, TIMER_USER_BASE, Workbench};
+use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, TextInputStyle};
+use ferrum_gfx::{Color, Cx, Event, FontId, FontSpec, Point, Rect, Scene};
+use ferrum_term::{CursorShape, Palette, RenderBuf, SearchMatch, Terminal, TerminalConfig};
+use grid::{GridStyle, RowCache, col, edge};
+use serde_json::{Value, json};
+use std::any::Any;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub const ID: &str = "terminal";
+
+const TIMER_BLINK: u64 = TIMER_USER_BASE + 0x7E10;
+const TIMER_RESIZE: u64 = TIMER_USER_BASE + 0x7E11;
+const TIMER_BELL: u64 = TIMER_USER_BASE + 0x7E12;
+
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const BLINK_IDLE_STOP: Duration = Duration::from_secs(10);
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(70);
+const BELL_FLASH: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorStyleSetting {
+    Block,
+    Beam,
+    Underline,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TermSettings {
+    font_size: f32,
+    family: String,
+    scrollback: usize,
+    cursor_style: CursorStyleSetting,
+    blink: bool,
+    copy_on_select: bool,
+}
+
+/// Most scrollback lines a setting can ask for (VS Code's own maximum): a workspace file must
+/// not be able to make the terminal hold millions of rows. The setting is a restricted key,
+/// so while a folder is untrusted only the user's value counts.
+pub const MAX_SCROLLBACK: f64 = 100_000.0;
+
+fn clamp_scrollback(v: f64, is_number: bool) -> usize {
+    if is_number && v >= 0.0 { v.min(MAX_SCROLLBACK) as usize } else { 1000 }
+}
+
+#[cfg(test)]
+mod scrollback_tests {
+    use super::*;
+
+    #[test]
+    fn scrollback_is_capped() {
+        assert_eq!(clamp_scrollback(1e9, true), 100_000);
+        assert_eq!(clamp_scrollback(500.0, true), 500);
+        assert_eq!(clamp_scrollback(-1.0, true), 1000);
+        assert_eq!(clamp_scrollback(5.0, false), 1000);
+        assert!(crate::trust::is_restricted_key("terminal.integrated.scrollback"));
+    }
+}
+
+fn read_settings(wb: &Workbench) -> TermSettings {
+    let s = &wb.settings;
+    let fs = s.get_f64("terminal.integrated.fontSize");
+    let sb = s.get_f64("terminal.integrated.scrollback");
+    TermSettings {
+        font_size: if fs >= 6.0 { fs.min(72.0) as f32 } else { 14.0 },
+        family: s.get_string("terminal.integrated.fontFamily").replace(['\'', '"'], ""),
+        scrollback: clamp_scrollback(sb, s.value("terminal.integrated.scrollback").is_number()),
+        cursor_style: match s.get_string("terminal.integrated.cursorStyle").as_str() {
+            "line" => CursorStyleSetting::Beam,
+            "underline" => CursorStyleSetting::Underline,
+            _ => CursorStyleSetting::Block,
+        },
+        blink: s.get_bool("terminal.integrated.cursorBlinking"),
+        copy_on_select: s.get_bool("terminal.integrated.copyOnSelection"),
+    }
+}
+
+/// One terminal session.
+pub(crate) struct Tab {
+    pub term: Terminal,
+    pub buf: RenderBuf,
+    pub rows: Vec<RowCache>,
+    pub title: String,
+    pub shell_name: String,
+    pub cwd: Option<PathBuf>,
+    /// `Some(code)` once the shell exited and the tab is kept open for a non-zero code.
+    pub exited: Option<Option<i32>>,
+    pub bell_until: Option<Instant>,
+    /// Grid size last sent to the pty.
+    pub dims: (u16, u16),
+    pub pending: Option<((u16, u16), Instant)>,
+    pub last_resize: Instant,
+    pub wakes_seen: u64,
+    pub selecting: bool,
+    /// Button whose press was reported to the application (so its release is too).
+    pub reported: Option<ferrum_term::MouseButton>,
+    pub wheel_accum: f32,
+    pub find_match: Option<SearchMatch>,
+}
+
+impl Tab {
+    pub fn display_title(&self) -> &str {
+        if self.title.is_empty() { &self.shell_name } else { &self.title }
+    }
+
+    /// Snapshot into `buf` (once per frame / script poll); keeps the row caches honest.
+    pub fn snapshot(&mut self) {
+        self.term.snapshot(&mut self.buf);
+        if self.buf.all_dirty {
+            self.rows.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UiHit {
+    Tab(usize),
+    Kill(usize),
+    New,
+    KillActive,
+}
+
+/// Geometry of the last paint, used for input.
+#[derive(Clone, Default)]
+pub(crate) struct Geo {
+    pub rect: Rect,
+    pub origin: Point,
+    pub grid: Rect,
+    pub track: Rect,
+    pub cw: f32,
+    pub ch: f32,
+    pub hits: Vec<(Rect, UiHit)>,
+    pub find: Rect,
+}
+
+pub(crate) struct FindBar {
+    pub input: TextInput,
+    pub open: bool,
+}
+
+pub struct TerminalView {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active: usize,
+    want_new: u32,
+    /// Lines `runSelectedText` asked for before any shell existed: sent once it is spawned.
+    pending_text: Vec<String>,
+    spawn_failed: bool,
+    /// The user deliberately opened a terminal (toggle / new / focus command, Enter or a
+    /// click on the placeholder). A panel that is merely visible because the layout was
+    /// restored never spawns a shell on its own.
+    pub(crate) user_started: bool,
+    settings: TermSettings,
+    settings_at: Option<Instant>,
+    theme_name: String,
+    style: GridStyle,
+    font: FontId,
+    cursor_color: Color,
+    cursor_fg: Color,
+    selection_color: Color,
+    match_color: Color,
+    pub(crate) geo: Geo,
+    pub(crate) scrollbar: Scrollbar,
+    pub(crate) focused: bool,
+    blink_on: bool,
+    blink_armed: bool,
+    blink_due: Instant,
+    last_activity: Instant,
+    osc52_notified: bool,
+    pub(crate) link_shown: bool,
+    pub(crate) find: FindBar,
+    /// Total snapshots taken for painting (diagnostics).
+    pub(crate) paints: u64,
+}
+
+impl Default for TerminalView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalView {
+    pub fn new() -> TerminalView {
+        TerminalView {
+            tabs: Vec::new(),
+            active: 0,
+            want_new: 0,
+            pending_text: Vec::new(),
+            spawn_failed: false,
+            user_started: false,
+            settings: TermSettings {
+                font_size: 14.0,
+                family: String::new(),
+                scrollback: 1000,
+                cursor_style: CursorStyleSetting::Block,
+                blink: false,
+                copy_on_select: false,
+            },
+            settings_at: None,
+            theme_name: String::new(),
+            style: GridStyle { font: FontId::MONO, size: 14.0, cw: 8.0, ch: 17.0, pal: Palette::default(), epoch: 1 },
+            font: FontId::MONO,
+            cursor_color: Color::WHITE,
+            cursor_fg: Color::BLACK,
+            selection_color: Color::rgba(0x264f78ff),
+            match_color: Color::rgba(0x515c6aff),
+            geo: Geo::default(),
+            scrollbar: Scrollbar::vertical(),
+            focused: false,
+            blink_on: true,
+            blink_armed: false,
+            blink_due: Instant::now(),
+            last_activity: Instant::now(),
+            osc52_notified: false,
+            link_shown: false,
+            find: FindBar { input: TextInput::new().with_placeholder("Find"), open: false },
+            paints: 0,
+        }
+    }
+
+    pub(crate) fn active_tab(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    pub(crate) fn touch(&mut self) {
+        self.last_activity = Instant::now();
+        self.blink_on = true;
+    }
+
+    /// Ask for one more terminal; it is spawned by the next paint (with the right size).
+    pub fn request_new(&mut self) {
+        self.want_new += 1;
+        self.spawn_failed = false;
+        self.user_started = true;
+    }
+
+    /// Send `text` + Enter to the active shell; with no shell yet, one is created and the
+    /// text is sent as soon as it exists.
+    pub fn run_text(&mut self, text: String) {
+        match self.active_tab() {
+            Some(t) if t.exited.is_none() => {
+                t.term.paste(text.trim_end_matches(['\n', '\r']));
+                t.term.write(b"\r");
+            }
+            _ => {
+                self.pending_text.push(text);
+                if self.tabs.is_empty() {
+                    self.request_new();
+                }
+            }
+        }
+    }
+
+    /// A deliberate user action showed the terminal: a shell may be started.
+    pub fn user_opened(&mut self) {
+        if !self.user_started {
+            self.user_started = true;
+            self.spawn_failed = false;
+        }
+    }
+
+    pub fn invalidate_rows(&mut self) {
+        self.style.epoch += 1;
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    // ------------------------------------------------------------------ style
+
+    fn ensure_style(&mut self, wb: &Workbench, cx: &mut Cx) {
+        let now = Instant::now();
+        let mut changed = false;
+        if self.settings_at.is_none_or(|t| now.duration_since(t) > Duration::from_millis(300)) {
+            let s = read_settings(wb);
+            if s != self.settings || self.settings_at.is_none() {
+                if s.family != self.settings.family || self.settings_at.is_none() {
+                    self.font = if s.family.is_empty() {
+                        FontId::MONO
+                    } else {
+                        cx.text().font(&FontSpec::new(s.family.clone()))
+                    };
+                }
+                self.settings = s;
+                changed = true;
+            }
+            self.settings_at = Some(now);
+        }
+        if self.theme_name != wb.theme.name {
+            self.theme_name = wb.theme.name.clone();
+            let t = crate::theme::load_theme(&wb.theme.name);
+            let mut ansi = [[0u8; 4]; 16];
+            for (i, a) in ansi.iter_mut().enumerate() {
+                *a = t.ansi(i);
+            }
+            let fg = t.color("terminal.foreground").unwrap_or([204, 204, 204, 255]);
+            let bg = t.color("terminal.background").unwrap_or([24, 24, 24, 255]);
+            self.style.pal = Palette { ansi, fg, bg };
+            self.cursor_color = col(t.color("terminalCursor.foreground").unwrap_or(fg));
+            self.cursor_fg = col(t.color("terminalCursor.background").unwrap_or(bg));
+            self.selection_color = col(t.color("terminal.selectionBackground").unwrap_or([38, 79, 120, 255]));
+            self.match_color = col(t.color("terminal.findMatchHighlightBackground").unwrap_or([0x51, 0x5c, 0x6a, 255]));
+            for tab in &self.tabs {
+                tab.term.set_palette(self.style.pal.clone());
+            }
+            changed = true;
+        }
+        let size = (self.settings.font_size * wb.m.zoom).round().max(6.0);
+        let mm = cx.text().monospace_metrics(self.font, size);
+        let ch = mm.line_height.max((size * 1.15).round());
+        let (font, cw) = (self.font, mm.advance);
+        if font != self.style.font || size != self.style.size || cw != self.style.cw || ch != self.style.ch {
+            self.style.font = font;
+            self.style.size = size;
+            self.style.cw = cw;
+            self.style.ch = ch;
+            changed = true;
+        }
+        if changed {
+            self.style.epoch += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------ tabs
+
+    fn spawn_tab(&mut self, wb: &mut Workbench, cols: u16, rows: u16) {
+        let cwd = wb.workspace.as_ref().map(|w| w.root.clone()).filter(|p| p.is_dir());
+        let (shell, args, shell_name) = if cfg!(windows) {
+            match windows_shell(wb) {
+                Ok(c) => (Some(c.program), c.args, c.name),
+                Err(e) => {
+                    self.spawn_failed = true;
+                    wb.notify(Level::Error, &format!("Could not start the terminal shell: {e}"));
+                    return;
+                }
+            }
+        } else {
+            let shell = wb.settings.terminal_shell();
+            let shell_name = std::path::Path::new(
+                shell.as_deref().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| std::env::var("SHELL").ok()).as_deref().unwrap_or("bash"),
+            )
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "bash".into());
+            let args = wb.settings.get::<Vec<String>>("terminal.integrated.shellArgs.linux").unwrap_or_default();
+            (shell, args, shell_name)
+        };
+        let cfg = TerminalConfig {
+            shell,
+            args,
+            cwd,
+            cols,
+            rows,
+            scrollback_lines: self.settings.scrollback,
+            ..TerminalConfig::default()
+        };
+        match Terminal::spawn(cfg, wb.waker.clone()) {
+            Ok(term) => {
+                term.set_palette(self.style.pal.clone());
+                self.tabs.push(Tab {
+                    term,
+                    buf: RenderBuf::new(),
+                    rows: Vec::new(),
+                    title: String::new(),
+                    shell_name,
+                    cwd: None,
+                    exited: None,
+                    bell_until: None,
+                    dims: (cols, rows),
+                    pending: None,
+                    last_resize: Instant::now(),
+                    wakes_seen: 0,
+                    selecting: false,
+                    reported: None,
+                    wheel_accum: 0.0,
+                    find_match: None,
+                });
+                self.active = self.tabs.len() - 1;
+                self.touch();
+            }
+            Err(e) => {
+                self.spawn_failed = true;
+                wb.notify(Level::Error, &format!("Could not start the terminal shell: {e:#}"));
+            }
+        }
+    }
+
+    /// Close (kill) tab `i`. Hides the panel when it was the last one.
+    pub(crate) fn close_tab(&mut self, i: usize, wb: &mut Workbench, cx: &mut Cx) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(i); // dropping the Terminal hangs up the shell without blocking
+        drop(t);
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1).min(self.tabs.len().saturating_sub(1));
+        }
+        self.find.open = false;
+        if self.tabs.is_empty() {
+            if wb.panel.active_id() == Some(ID) {
+                wb.panel.visible = false;
+            }
+            if wb.focus == Focus::Panel {
+                wb.focus_editor(cx);
+            }
+        } else if let Some(t) = self.tabs.get(self.active) {
+            t.term.focus(self.focused);
+        }
+        cx.request_redraw();
+    }
+
+    pub(crate) fn switch_to(&mut self, i: usize, cx: &mut Cx) {
+        if i < self.tabs.len() && i != self.active {
+            if let Some(t) = self.tabs.get(self.active) {
+                t.term.focus(false);
+            }
+            self.active = i;
+            if let Some(t) = self.tabs.get(i) {
+                t.term.focus(self.focused);
+            }
+            self.find.open = false;
+            self.touch();
+            cx.request_redraw();
+        }
+    }
+
+    fn apply_resize(tab: &mut Tab, dims: (u16, u16), cw: f32, ch: f32) {
+        tab.term.resize_px(dims.0, dims.1, cw as u16, ch as u16);
+        tab.dims = dims;
+        tab.pending = None;
+        tab.last_resize = Instant::now();
+    }
+
+    /// Tell each pty whether its output is being looked at, so output in a terminal that is
+    /// not painted (panel hidden, other panel / terminal tab active, window occluded) never
+    /// wakes the UI, and an unfocused window only gets slow updates.
+    fn sync_visibility(&self, wb: &Workbench, cx: &Cx) {
+        use ferrum_term::Visibility;
+        let shown = wb.panel.visible && wb.panel.active_id() == Some(ID) && !cx.is_occluded();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let v = if !shown || i != self.active {
+                Visibility::Hidden
+            } else if !wb.window_focused {
+                Visibility::Throttled
+            } else {
+                Visibility::Visible
+            };
+            t.term.set_visibility(v);
+        }
+    }
+
+    fn process_events(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        use ferrum_term::TermEvent;
+        let mut redraw = false;
+        let mut to_close: Vec<usize> = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let wc = tab.term.wake_count();
+            if wc != tab.wakes_seen {
+                tab.wakes_seen = wc;
+                if i == self.active {
+                    redraw = true;
+                    self.last_activity = Instant::now();
+                }
+            }
+            for ev in tab.term.poll() {
+                redraw = true;
+                match ev {
+                    TermEvent::Title(t) => tab.title = t,
+                    TermEvent::Bell => {
+                        tab.bell_until = Some(Instant::now() + BELL_FLASH);
+                        wb.timers.request(cx, BELL_FLASH + Duration::from_millis(50), TIMER_BELL);
+                    }
+                    TermEvent::Exit(code) => match code {
+                        Some(0) | None => to_close.push(i),
+                        Some(_) => tab.exited = Some(code),
+                    },
+                    TermEvent::CwdChanged(p) => tab.cwd = Some(p),
+                    TermEvent::ClipboardStoreBlocked { .. } => {
+                        if !self.osc52_notified {
+                            self.osc52_notified = true;
+                            wb.notify(
+                                Level::Info,
+                                "A program in the terminal tried to set the clipboard (OSC 52). This is disabled for safety.",
+                            );
+                        }
+                    }
+                    TermEvent::ClipboardStore(_) => {}
+                }
+            }
+        }
+        for i in to_close.into_iter().rev() {
+            self.close_tab(i, wb, cx);
+        }
+        redraw
+    }
+
+    // ------------------------------------------------------------------ painting helpers
+
+    fn want_blink(&self, focused: bool, cx: &Cx) -> bool {
+        let Some(t) = self.tabs.get(self.active) else { return false };
+        focused
+            && cx.is_focused()
+            && !cx.is_headless()
+            && t.exited.is_none()
+            && (self.settings.blink || t.buf.cursor.blinking)
+            && self.last_activity.elapsed() < BLINK_IDLE_STOP
+    }
+
+    fn find_style(wb: &Workbench) -> TextInputStyle {
+        let th = &wb.theme;
+        TextInputStyle {
+            font: FontId::UI,
+            font_size: wb.m.ui,
+            text: th.input_fg,
+            placeholder: th.input_placeholder,
+            background: th.input_bg,
+            border: th.input_border,
+            focus_border: th.focus_border,
+            selection: th.selection,
+            caret: th.input_fg,
+            radius: 2.0,
+            padding: wb.m.px(6.0),
+        }
+    }
+
+    fn paint_tab_ui(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, list_w: f32) {
+        let th = wb.theme.clone();
+        let m = wb.m;
+        self.geo.hits.clear();
+        let mouse = cx.mouse_pos();
+        let row_h = m.px(24.0);
+        let ib = m.px(20.0);
+        let sb_w = m.px(10.0);
+        if list_w > 0.0 {
+            let lr = Rect::new(rect.right() - list_w, rect.y, list_w, rect.h);
+            scene.fill_rect(lr, th.panel_bg);
+            scene.fill_rect(Rect::new(lr.x, lr.y, 1.0, lr.h), th.panel_border);
+            // Header row with the new-terminal button.
+            let hdr = Rect::new(lr.x, lr.y, lr.w, row_h);
+            let nb = Rect::new(hdr.right() - ib - m.px(6.0), hdr.y + (row_h - ib) * 0.5, ib, ib);
+            if mouse.is_some_and(|p| nb.contains(p)) {
+                scene.fill_rounded(nb, 3.0, th.status_hover_bg);
+            }
+            draw_plus(scene, nb.inset(m.px(5.0)), th.icon_fg);
+            self.geo.hits.push((nb, UiHit::New));
+            let lt = cx.text().shape("TERMINALS", FontId::UI, m.ui_small, th.panel_title_inactive_fg);
+            scene.draw_text_line(&lt, Point::new(hdr.x + m.px(10.0), hdr.y), row_h);
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let r = Rect::new(lr.x + 1.0, lr.y + row_h * (i as f32 + 1.0), lr.w - 1.0, row_h);
+                if r.bottom() > lr.bottom() {
+                    break;
+                }
+                let hovered = mouse.is_some_and(|p| r.contains(p));
+                if i == self.active {
+                    scene.fill_rect(r, if self.focused { th.list_active_bg } else { th.list_inactive_bg });
+                } else if hovered {
+                    scene.fill_rect(r, th.list_hover_bg);
+                }
+                let fg = if i == self.active && self.focused { th.list_active_fg } else { th.fg };
+                let icon_r = Rect::new(r.x + m.px(8.0), r.y + (row_h - ib) * 0.5, ib, ib);
+                let bell = tab.bell_until.is_some_and(|t| t > Instant::now());
+                icons::draw(scene, if bell { Icon::Bell } else { Icon::Terminal }, icon_r.inset(m.px(3.0)), if bell { th.warning_icon } else { fg });
+                let mut title = tab.display_title().to_string();
+                if tab.exited.is_some() {
+                    title.push_str(" (exited)");
+                }
+                let tl = cx.text().shape(&title, FontId::UI, m.ui, fg);
+                let tx = icon_r.right() + m.px(6.0);
+                scene.push_clip(Rect::new(tx, r.y, (r.right() - tx - ib - m.px(6.0)).max(0.0), r.h));
+                scene.draw_text_line(&tl, Point::new(tx, r.y), row_h);
+                scene.pop_clip();
+                let kb = Rect::new(r.right() - ib - m.px(6.0), r.y + (row_h - ib) * 0.5, ib, ib);
+                if hovered || i == self.active {
+                    if mouse.is_some_and(|p| kb.contains(p)) {
+                        scene.fill_rounded(kb, 3.0, th.status_hover_bg);
+                    }
+                    draw_trash(scene, kb.inset(m.px(4.0)), fg);
+                }
+                self.geo.hits.push((kb, UiHit::Kill(i)));
+                self.geo.hits.push((r, UiHit::Tab(i)));
+            }
+        } else if mouse.is_some_and(|p| rect.contains(p)) {
+            // Single terminal: floating new / kill buttons at the top right (hover only).
+            let x = rect.right() - sb_w - ib * 2.0 - m.px(10.0);
+            let y = rect.y + m.px(4.0);
+            for (k, hit) in [UiHit::New, UiHit::KillActive].into_iter().enumerate() {
+                let r = Rect::new(x + k as f32 * (ib + m.px(4.0)), y, ib, ib);
+                scene.fill_rounded(r, 3.0, if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
+                if hit == UiHit::New {
+                    draw_plus(scene, r.inset(m.px(5.0)), th.icon_fg);
+                } else {
+                    draw_trash(scene, r.inset(m.px(4.0)), th.icon_fg);
+                }
+                self.geo.hits.push((r, hit));
+            }
+        }
+    }
+}
+
+fn draw_plus(scene: &mut Scene, r: Rect, c: Color) {
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    scene.fill_rect(Rect::new(r.x, cy - 0.5, r.w, 1.0), c);
+    scene.fill_rect(Rect::new(cx - 0.5, r.y, 1.0, r.h), c);
+}
+
+fn draw_trash(scene: &mut Scene, r: Rect, c: Color) {
+    let w = r.w;
+    scene.fill_rect(Rect::new(r.x, r.y + w * 0.12, w, 1.0), c); // lid
+    scene.fill_rect(Rect::new(r.x + w * 0.35, r.y, w * 0.3, 1.0), c); // handle
+    scene.border(Rect::new(r.x + w * 0.12, r.y + w * 0.2, w * 0.76, r.h - w * 0.2), 1.0, 1.0, c);
+    scene.fill_rect(Rect::new(r.x + w * 0.4, r.y + w * 0.38, 1.0, r.h * 0.45), c);
+    scene.fill_rect(Rect::new(r.x + w * 0.6, r.y + w * 0.38, 1.0, r.h * 0.45), c);
+}
+
+impl PanelView for TerminalView {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn title(&self) -> String {
+        "Terminal".into()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+        if let Some(t) = self.tabs.get(self.active) {
+            t.term.focus(focused);
+        }
+        self.touch();
+    }
+
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        keys.set("terminalFindFocus", focused && self.find.open && self.find.input.is_focused());
+        keys.set("terminalProcessSupported", true);
+        keys.set("terminalCount", !self.tabs.is_empty());
+        keys.set("terminalTabsMultiple", self.tabs.len() > 1);
+        let sel = self.tabs.get(self.active).is_some_and(|t| t.term.has_selection());
+        keys.set("terminalTextSelected", focused && sel);
+    }
+
+    fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        self.sync_visibility(wb, cx);
+        let mut redraw = self.process_events(wb, cx);
+        let now = Instant::now();
+        if self.blink_armed && now >= self.blink_due {
+            // The blink timer fires a full wake; toggle once its deadline passed.
+            self.blink_armed = false;
+            self.blink_on = !self.blink_on;
+            redraw = true;
+        }
+        let (cw, ch) = (self.style.cw, self.style.ch);
+        let active = self.active;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some((dims, due)) = tab.pending
+                && now >= due
+                && i == active
+            {
+                Self::apply_resize(tab, dims, cw, ch);
+                redraw = true;
+            }
+            if tab.bell_until.is_some_and(|t| t <= now) {
+                tab.bell_until = None;
+                redraw = true;
+            }
+        }
+        redraw && wb.panel.visible && wb.panel.active_id() == Some(ID)
+    }
+
+    fn dump_state(&self) -> Value {
+        json!({
+            "active": self.active,
+            "paints": self.paints,
+            "find": json!({
+                "open": self.find.open,
+                "query": self.find.input.text(),
+                "match": self.tabs.get(self.active).is_some_and(|t| t.find_match.is_some()),
+            }),
+            "screen": self.tabs.get(self.active).map(|t| (0..t.buf.rows).map(|r| t.buf.row_text(r)).collect::<Vec<_>>()),
+            "tabs": self.tabs.iter().map(|t| json!({
+                "wakes": t.term.wake_count(),
+                "visibility": format!("{:?}", t.term.visibility()),
+                "title": t.display_title(),
+                "exited": t.exited.map(|c| c.unwrap_or(-1)),
+                "cols": t.buf.cols,
+                "rows": t.buf.rows,
+                "ptyCols": t.dims.0,
+                "ptyRows": t.dims.1,
+                "scrollOffset": t.buf.scroll_offset,
+                "altScreen": t.buf.flags.alt_screen,
+                "selection": t.term.selection_text(),
+                "cwd": t.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        let r = self.handle_event(wb, ev, cx, rect);
+        if r {
+            cx.request_redraw();
+        }
+        r
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        self.sync_visibility(wb, cx);
+        self.ensure_style(wb, cx);
+        let m = wb.m;
+        let (cw, ch) = (self.style.cw, self.style.ch);
+        let pad_l = m.px(10.0);
+        let pad_t = m.px(4.0);
+        let sb_w = m.px(10.0);
+        let list_w = if self.tabs.len() > 1 { m.px(150.0) } else { 0.0 };
+        let grid_rect = Rect::new(
+            rect.x + pad_l,
+            rect.y + pad_t,
+            (rect.w - pad_l - sb_w - list_w).max(cw * 2.0),
+            (rect.h - pad_t).max(ch),
+        );
+        let cols = ((grid_rect.w / cw).floor() as u16).max(2);
+        let rows = ((grid_rect.h / ch).floor() as u16).max(1);
+
+        // Lazy creation: nothing is spawned until the user opened the terminal and the
+        // panel is painted (a restored layout alone shows the placeholder).
+        if self.tabs.is_empty() && !self.spawn_failed && wb.panel.visible && self.user_started {
+            self.want_new = self.want_new.max(1);
+        }
+        while self.want_new > 0 {
+            self.want_new -= 1;
+            self.spawn_tab(wb, cols, rows);
+        }
+        if !self.pending_text.is_empty()
+            && let Some(t) = self.tabs.get(self.active)
+            && t.exited.is_none()
+        {
+            for text in std::mem::take(&mut self.pending_text) {
+                t.term.paste(text.trim_end_matches(['\n', '\r']));
+                t.term.write(b"\r");
+            }
+        }
+        let list_w = if self.tabs.len() > 1 { m.px(150.0) } else { 0.0 };
+
+        let bg = col(self.style.pal.bg);
+        scene.fill_rect(Rect::new(rect.x, rect.y, rect.w - list_w, rect.h), bg);
+        self.geo.rect = rect;
+        self.geo.grid = grid_rect;
+        self.geo.origin = grid_rect.origin();
+        self.geo.cw = cw;
+        self.geo.ch = ch;
+        self.geo.track = Rect::new(rect.right() - list_w - sb_w, rect.y, sb_w, rect.h);
+
+        if self.tabs.is_empty() {
+            let msg = if self.spawn_failed {
+                "The terminal shell could not be started."
+            } else if !self.user_started {
+                "Press Enter or click here to start a terminal."
+            } else {
+                "No terminals. Use Terminal: Create New Terminal."
+            };
+            let l = cx.text().shape(msg, FontId::UI, m.ui, wb.theme.desc_fg);
+            scene.draw_text_line(&l, Point::new(rect.x + pad_l, rect.y + pad_t), m.px(22.0));
+            self.paint_tab_ui(wb, scene, cx, rect, 0.0);
+            return;
+        }
+
+        let want_blink = self.want_blink(focused, cx);
+        let blink_on = self.blink_on;
+        let ui_focused = focused && wb.window_focused;
+        let (selection_color, match_color, cursor_color, cursor_fg) =
+            (self.selection_color, self.match_color, self.cursor_color, self.cursor_fg);
+        let cursor_setting = self.settings.cursor_style;
+        let find_open = self.find.open;
+        let active = self.active;
+        {
+            let Self { tabs, style, scrollbar, .. } = &mut *self;
+            let tab = &mut tabs[active];
+            // Resize (debounced while dragging a sash).
+            let want = (cols, rows);
+            if tab.dims != want {
+                if tab.last_resize.elapsed() > Duration::from_millis(150) && tab.pending.is_none() {
+                    Self::apply_resize(tab, want, cw, ch);
+                } else {
+                    let due = Instant::now() + RESIZE_DEBOUNCE;
+                    tab.pending = Some((want, due));
+                    wb.timers.request(cx, RESIZE_DEBOUNCE + Duration::from_millis(5), TIMER_RESIZE);
+                }
+            } else {
+                tab.pending = None;
+            }
+
+            tab.snapshot();
+            let rows_n = tab.buf.rows;
+            if tab.rows.len() != rows_n {
+                tab.rows.resize_with(rows_n, RowCache::default);
+            }
+            scene.push_clip(Rect::new(rect.x, rect.y, rect.w - list_w, rect.h));
+            let origin = grid_rect.origin();
+            for r in 0..rows_n {
+                let rc = &mut tab.rows[r];
+                if !rc.valid || rc.lgen != tab.buf.line_gen[r] || rc.epoch != style.epoch {
+                    grid::build_row(rc, &tab.buf, r, style, cx.text());
+                }
+                let y = origin.y + r as f32 * ch;
+                if y > rect.bottom() {
+                    break;
+                }
+                let sel = tab.buf.selection[r].map(|(a, b)| (a, b, selection_color));
+                let fm = tab.find_match.and_then(|mt| {
+                    let line = mt.start.line + tab.buf.scroll_offset as i32;
+                    let end_line = mt.end.line + tab.buf.scroll_offset as i32;
+                    let ri = r as i32;
+                    if ri < line || ri > end_line {
+                        return None;
+                    }
+                    let a = if ri == line { mt.start.col } else { 0 };
+                    let b = if ri == end_line { mt.end.col } else { tab.buf.cols.saturating_sub(1) };
+                    Some((a, b.min(tab.buf.cols.saturating_sub(1)), match_color))
+                });
+                grid::paint_row(scene, rc, origin.x, y, style, sel, if find_open { fm } else { None });
+            }
+
+            // Cursor.
+            let cur = tab.buf.cursor;
+            if cur.visible && tab.exited.is_none() && (blink_on || !ui_focused) && cur.row < rows_n && cur.col < tab.buf.cols {
+                let cell = tab.buf.cell(cur.row, cur.col);
+                let wide = cell.flags.contains(ferrum_term::CellFlags::WIDE);
+                let x0 = origin.x + edge(cur.col, cw);
+                let x1 = origin.x + edge(cur.col + if wide { 2 } else { 1 }, cw);
+                let y = origin.y + cur.row as f32 * ch;
+                let cell_r = Rect::new(x0, y, x1 - x0, ch);
+                let shape = if !ui_focused {
+                    CursorShape::HollowBlock
+                } else if cur.shape == CursorShape::Block {
+                    match cursor_setting {
+                        CursorStyleSetting::Block => CursorShape::Block,
+                        CursorStyleSetting::Beam => CursorShape::Beam,
+                        CursorStyleSetting::Underline => CursorShape::Underline,
+                    }
+                } else {
+                    cur.shape
+                };
+                if focused {
+                    cx.set_ime_cursor_area(cell_r);
+                }
+                match shape {
+                    CursorShape::Block => {
+                        scene.fill_rect(cell_r, cursor_color);
+                        if cell.ch != ' ' {
+                            let mut s = String::new();
+                            s.push(cell.ch);
+                            if let Some(z) = &cell.zerowidth {
+                                s.extend(z.iter());
+                            }
+                            let l = cx.text().shape(&s, style.font, style.size, cursor_fg);
+                            scene.draw_text_line(&l, Point::new(x0, y), ch);
+                        }
+                    }
+                    CursorShape::Beam => scene.fill_rect(Rect::new(x0, y, m.px(2.0).max(1.0), ch), cursor_color),
+                    CursorShape::Underline => {
+                        let t = m.px(2.0).max(2.0);
+                        scene.fill_rect(Rect::new(x0, y + ch - t, x1 - x0, t), cursor_color);
+                    }
+                    CursorShape::HollowBlock => scene.border(cell_r, 1.0, 0.0, cursor_color),
+                }
+            }
+            scene.pop_clip();
+
+            // Scrollbar over the scrollback.
+            let total = tab.buf.total_lines as f32 * ch;
+            let viewport = rows_n as f32 * ch;
+            let off = (tab.buf.total_lines.saturating_sub(rows_n).saturating_sub(tab.buf.scroll_offset)) as f32 * ch;
+            let metrics = ScrollMetrics { viewport, content: total.max(viewport), offset: off };
+            let track = Rect::new(rect.right() - list_w - sb_w, rect.y, sb_w, (rows_n as f32 * ch + pad_t).min(rect.h));
+            scrollbar.paint(scene, track, metrics, &crate::editor::paint_style(&wb.theme));
+        }
+
+        // Exit banner.
+        if let Some(code) = self.tabs[active].exited {
+            let msg = format!("[Process exited with code {}] Press any key to close the terminal.", code.unwrap_or(-1));
+            let bar = Rect::new(rect.x, rect.bottom() - m.px(26.0), rect.w - list_w, m.px(26.0));
+            scene.fill_rect(bar, wb.theme.widget_bg);
+            let l = cx.text().shape(&msg, FontId::UI, m.ui, wb.theme.error_fg);
+            scene.draw_text_line(&l, Point::new(bar.x + pad_l, bar.y), bar.h);
+        }
+
+        // Find bar.
+        self.geo.find = Rect::ZERO;
+        if self.find.open {
+            let w = m.px(260.0).min(grid_rect.w);
+            let r = Rect::new(rect.right() - list_w - sb_w - w - m.px(8.0), rect.y + m.px(4.0), w, m.px(26.0));
+            self.geo.find = r;
+            self.find.input.style = Self::find_style(wb);
+            scene.shadow(r.translate(Point::new(0.0, 2.0)), m.px(6.0), wb.theme.shadow);
+            self.find.input.paint(scene, cx, r);
+        }
+
+        self.paint_tab_ui(wb, scene, cx, rect, list_w);
+
+        // Blink scheduling: only while focused (and recently used).
+        if want_blink {
+            if !self.blink_armed {
+                self.blink_armed = true;
+                self.blink_due = Instant::now() + BLINK_INTERVAL;
+                wb.timers.request(cx, BLINK_INTERVAL, TIMER_BLINK);
+            }
+        } else {
+            self.blink_on = true;
+        }
+        // A hovered-link tooltip must not outlive the Ctrl key.
+        if self.link_shown && !cx.is_headless() && !cx.modifiers().ctrl {
+            wb.status.remove("terminal.link");
+            self.link_shown = false;
+        }
+        self.paints += 1;
+    }
+}
+
+/// The Windows shell from the USER settings layer only (`terminal.integrated.shell.windows`,
+/// `shellArgs.windows`, `defaultProfile.windows`, `profiles.windows`): a workspace can never
+/// choose the program, even when trusted. While the folder is untrusted no program is
+/// looked up inside it.
+fn windows_shell(wb: &Workbench) -> Result<ferrum_platform::shell::ShellChoice, String> {
+    use ferrum_platform::shell::{Profile, Settings, select_here};
+    use serde_json::Value;
+    let user = wb.settings.user_layer();
+    let get = |k: &str| ferrum_workspace::settings::lookup(user, k);
+    let strings = |v: Option<Value>| -> Vec<String> {
+        match v {
+            Some(Value::String(s)) => vec![s],
+            Some(Value::Array(a)) => a.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut profiles = Vec::new();
+    if let Some(Value::Object(m)) = get("terminal.integrated.profiles.windows") {
+        for (name, v) in m {
+            let Value::Object(o) = v else { continue }; // null disables a profile
+            profiles.push((
+                name,
+                Profile {
+                    path: strings(o.get("path").cloned()),
+                    args: strings(o.get("args").cloned()),
+                    source: o.get("source").and_then(Value::as_str).map(str::to_string),
+                    distro: o.get("distro").and_then(Value::as_str).map(str::to_string),
+                },
+            ));
+        }
+    }
+    let s = Settings {
+        legacy_shell: get("terminal.integrated.shell.windows").and_then(|v| v.as_str().map(str::to_string)),
+        legacy_args: strings(get("terminal.integrated.shellArgs.windows")),
+        default_profile: get("terminal.integrated.defaultProfile.windows").and_then(|v| v.as_str().map(str::to_string)),
+        profiles,
+    };
+    let forbidden: Vec<std::path::PathBuf> = if wb.is_trusted() { Vec::new() } else { wb.workspace.iter().map(|w| w.root.clone()).collect() };
+    select_here(&s, &forbidden)
+}

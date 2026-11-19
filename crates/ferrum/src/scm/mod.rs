@@ -1,0 +1,708 @@
+//! Source control: Source Control sidebar view, editor git gutter, explorer decorations,
+//! branch status item / picker and the inline diff view. Workspace trust (Git hooks /
+//! repository filters) is the core service in `crate::trust`; this module only reads it.
+//!
+//! Everything is wired from one call, [`install`], made from `Workbench::register_builtin_views`.
+//! UI-thread state lives in [`ScmShared`] (an `Rc<RefCell<..>>` shared by the sidebar view, the
+//! editor extension and the explorer decoration provider); all git processes run on worker
+//! threads ([`jobs`]) and report back through the workbench wake.
+
+pub mod diffdoc;
+pub mod gutter;
+pub mod jobs;
+pub mod view;
+
+use crate::commands::Command;
+use crate::docs::bus::{DocEvent, DocSubscriber};
+use crate::docs::{DocId, DocStore, Document};
+use crate::editor::ext::{EditorExtension, GutterDecoration, GutterLane, GutterMark, InlineDecoration, InlineStyle, OverviewMark};
+use crate::notify::Level;
+use crate::quick_input::{self, QuickItem};
+use crate::workbench::Workbench;
+use crate::workbench::views::{FileDecoration, FileDecorationProvider};
+use ferrum_gfx::{Color, Cx};
+use ferrum_workspace::git::{GitStatusKind, Hunk, RepoState};
+use jobs::{GutterReq, JobResult, Jobs, OpKind};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub const SCM_VIEW_ID: &str = "workbench.view.scm";
+
+/// Theme colors the extension / provider need without a `&Workbench`.
+#[derive(Clone, Copy, Debug)]
+pub struct Colors {
+    pub added: Color,
+    pub modified: Color,
+    pub deleted: Color,
+    pub untracked: Color,
+    pub ignored: Color,
+    pub conflict: Color,
+}
+
+impl Colors {
+    pub fn of(wb: &Workbench) -> Colors {
+        let t = &wb.theme;
+        Colors {
+            added: t.git_added,
+            modified: t.git_modified,
+            deleted: t.git_deleted,
+            untracked: t.git_untracked,
+            ignored: t.git_ignored,
+            conflict: t.get("gitDecoration.conflictingResourceForeground", Color::rgb(0xe4676b)),
+        }
+    }
+    pub fn of_kind(&self, k: GitStatusKind) -> Color {
+        match k {
+            GitStatusKind::Modified => self.modified,
+            GitStatusKind::Added | GitStatusKind::Renamed => self.added,
+            GitStatusKind::Deleted => self.deleted,
+            GitStatusKind::Untracked => self.untracked,
+            GitStatusKind::Ignored => self.ignored,
+            GitStatusKind::Conflicted => self.conflict,
+        }
+    }
+}
+
+pub fn letter(k: GitStatusKind) -> &'static str {
+    match k {
+        GitStatusKind::Modified => "M",
+        GitStatusKind::Added => "A",
+        GitStatusKind::Deleted => "D",
+        GitStatusKind::Renamed => "R",
+        GitStatusKind::Untracked => "U",
+        GitStatusKind::Ignored => "I",
+        GitStatusKind::Conflicted => "C",
+    }
+}
+
+fn severity(k: GitStatusKind) -> u8 {
+    match k {
+        GitStatusKind::Conflicted => 6,
+        GitStatusKind::Deleted => 5,
+        GitStatusKind::Modified => 4,
+        GitStatusKind::Added | GitStatusKind::Renamed => 3,
+        GitStatusKind::Untracked => 2,
+        GitStatusKind::Ignored => 1,
+    }
+}
+
+/// Hunks of one open document against HEAD.
+#[derive(Default, Clone)]
+pub struct DocGit {
+    pub path: PathBuf,
+    pub hunks: Vec<Hunk>,
+    /// Buffer version the hunks were computed for.
+    pub version: u64,
+    pub head: Option<Arc<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRow {
+    Added,
+    Removed,
+}
+
+pub struct ScmShared {
+    pub root: Option<PathBuf>,
+    pub state: Option<Arc<RepoState>>,
+    pub is_repo: Option<bool>,
+    /// Bumped whenever the repository state changes (HEAD content may differ).
+    pub epoch: u64,
+    /// Path (canonical spelling) -> (strongest status, aggregated-from-children).
+    pub deco: HashMap<PathBuf, (GitStatusKind, bool)>,
+    pub docs: HashMap<DocId, DocGit>,
+    pub diffs: HashMap<DocId, Vec<(u32, DiffRow)>>,
+    pub jobs: Jobs,
+    pub colors: Colors,
+    pub trusted: bool,
+    pub trust_note_shown: bool,
+    /// Set after a successful commit so the view clears its message box.
+    pub commit_ok_seq: u64,
+    pub error: Option<String>,
+}
+
+pub type Shared = Rc<RefCell<ScmShared>>;
+
+impl ScmShared {
+    pub fn root_and_trust(&self) -> Option<(PathBuf, bool)> {
+        let r = self.state.as_ref().map(|s| s.root.clone()).or_else(|| self.root.clone())?;
+        Some((r, self.trusted))
+    }
+
+    pub fn status_count(&self) -> usize {
+        self.state
+            .as_ref()
+            .map(|s| s.statuses.values().filter(|st| st.kind != GitStatusKind::Ignored).count())
+            .unwrap_or(0)
+    }
+}
+
+/// Register the Source Control view, the git extension, decorations and commands.
+pub fn install(wb: &mut Workbench) {
+    let shared: Shared = Rc::new(RefCell::new(ScmShared {
+        root: None,
+        state: None,
+        is_repo: None,
+        epoch: 0,
+        deco: HashMap::new(),
+        docs: HashMap::new(),
+        diffs: HashMap::new(),
+        jobs: Jobs::new(wb.waker.clone()),
+        colors: Colors::of(wb),
+        trusted: false,
+        trust_note_shown: false,
+        commit_ok_seq: 0,
+        error: None,
+    }));
+    wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
+    wb.add_extension(Box::new(Controller { s: shared.clone() }));
+    wb.subscribe(Rc::new(GutterSync { s: shared.clone() }));
+    wb.file_decorations.push(Box::new(Provider { s: shared.clone() }));
+    register_commands(wb, &shared);
+}
+
+// ---------------------------------------------------------------------------------- provider
+
+struct Provider {
+    s: Shared,
+}
+
+impl FileDecorationProvider for Provider {
+    fn decoration(&self, path: &Path) -> Option<FileDecoration> {
+        let sh = self.s.borrow();
+        let st = sh.state.as_ref()?;
+        let p = st.canonical_path(path);
+        let (kind, agg) = match sh.deco.get(&*p) {
+            Some(e) => *e,
+            None => {
+                // Inside an untracked directory.
+                let s = st.status_of(&p)?;
+                (s.kind, false)
+            }
+        };
+        if kind == GitStatusKind::Ignored {
+            return Some(FileDecoration { color: None, badge: None, faded: true });
+        }
+        Some(FileDecoration {
+            color: Some(sh.colors.of_kind(kind)),
+            badge: Some(if agg { "\u{2022}".to_string() } else { letter(kind).to_string() }),
+            faded: false,
+        })
+    }
+}
+
+fn rebuild_deco(sh: &mut ScmShared) {
+    sh.deco.clear();
+    let Some(st) = sh.state.clone() else { return };
+    for (p, s) in &st.statuses {
+        sh.deco.insert(p.clone(), (s.kind, false));
+        if s.kind == GitStatusKind::Ignored {
+            continue;
+        }
+        let mut cur = p.parent();
+        while let Some(d) = cur {
+            if d == st.root || d.as_os_str().is_empty() {
+                break;
+            }
+            let e = sh.deco.entry(d.to_path_buf()).or_insert((s.kind, true));
+            if e.1 && severity(s.kind) > severity(e.0) {
+                e.0 = s.kind;
+            }
+            cur = d.parent();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------- extension
+
+struct Controller {
+    s: Shared,
+}
+
+fn request_gutter(sh: &ScmShared, doc: &Document) {
+    if sh.diffs.contains_key(&doc.id) || !doc.is_ready() || doc.untitled.is_some() {
+        return;
+    }
+    let (Some(path), Some(st)) = (doc.path(), sh.state.as_ref()) else { return };
+    if doc.buffer.len_bytes() > jobs::GUTTER_MAX_BYTES {
+        return;
+    }
+    sh.jobs.request_gutter(GutterReq {
+        doc: doc.id,
+        path: path.to_path_buf(),
+        root: st.root.clone(),
+        rope: doc.buffer.rope().clone(),
+        version: doc.buffer.version(),
+        epoch: sh.epoch,
+        commit: st.branch.oid.clone(),
+    });
+}
+
+/// Keeps the gutter diff of every open document current (bus subscriber: every edit,
+/// whoever made it, reaches it).
+struct GutterSync {
+    s: Shared,
+}
+
+impl DocSubscriber for GutterSync {
+    fn id(&self) -> &'static str {
+        "scm"
+    }
+    fn on_event(&self, docs: &DocStore, ev: &DocEvent) -> bool {
+        let Ok(mut sh) = self.s.try_borrow_mut() else { return false };
+        match ev {
+            DocEvent::Opened(id) | DocEvent::Saved(id) => {
+                if let Some(d) = docs.get(*id) {
+                    request_gutter(&sh, d);
+                }
+            }
+            DocEvent::Changed(ch) => {
+                if let Some(d) = docs.get(ch.doc) {
+                    request_gutter(&sh, d);
+                }
+            }
+            DocEvent::Renamed { doc, .. } => {
+                sh.docs.remove(doc);
+                if let Some(d) = docs.get(*doc) {
+                    request_gutter(&sh, d);
+                }
+            }
+            DocEvent::Closed { doc, .. } => {
+                sh.docs.remove(doc);
+                sh.diffs.remove(doc);
+                sh.jobs.forget_gutter(*doc);
+            }
+            DocEvent::Deleted { doc, .. } => {
+                sh.docs.remove(doc);
+                sh.diffs.remove(doc);
+            }
+        }
+        true
+    }
+}
+
+impl EditorExtension for Controller {
+    fn id(&self) -> &'static str {
+        "scm"
+    }
+
+    fn gutter(&self, doc: &Document, rows: Range<u32>, out: &mut Vec<GutterDecoration>) {
+        let sh = self.s.borrow();
+        if let Some(marks) = sh.diffs.get(&doc.id) {
+            for (row, kind) in marks.iter().filter(|(r, _)| rows.contains(r)) {
+                let c = match kind {
+                    DiffRow::Added => sh.colors.added,
+                    DiffRow::Removed => sh.colors.deleted,
+                };
+                out.push(GutterDecoration { row: *row, lane: GutterLane::Change, mark: GutterMark::Bar(c) });
+            }
+            return;
+        }
+        let Some(g) = sh.docs.get(&doc.id) else { return };
+        let last = doc.buffer.max_row();
+        for h in &g.hunks {
+            match h.kind {
+                ferrum_workspace::HunkKind::Deleted => {
+                    let row = (h.new_start as u32).min(last);
+                    if rows.contains(&row) {
+                        out.push(GutterDecoration {
+                            row,
+                            lane: GutterLane::Change,
+                            mark: GutterMark::DeletedMarker(sh.colors.deleted),
+                        });
+                    }
+                }
+                k => {
+                    let c = if k == ferrum_workspace::HunkKind::Added { sh.colors.added } else { sh.colors.modified };
+                    let (a, b) = (h.new_start as u32, (h.new_start + h.new_lines) as u32);
+                    for row in a.max(rows.start)..b.min(rows.end) {
+                        out.push(GutterDecoration { row, lane: GutterLane::Change, mark: GutterMark::Bar(c) });
+                    }
+                }
+            }
+        }
+    }
+
+    fn inline(&self, doc: &Document, range: Range<usize>, out: &mut Vec<InlineDecoration>) {
+        let sh = self.s.borrow();
+        let Some(marks) = sh.diffs.get(&doc.id) else { return };
+        let b = &doc.buffer;
+        let (r0, r1) = (b.row_of(range.start), b.row_of(range.end.min(b.len_bytes())));
+        for (row, kind) in marks.iter().filter(|(r, _)| *r >= r0 && *r <= r1) {
+            let c = match kind {
+                DiffRow::Added => sh.colors.added.with_alpha(0.22),
+                DiffRow::Removed => sh.colors.deleted.with_alpha(0.22),
+            };
+            let (s, e) = (b.line_start(*row), b.line_end(*row));
+            // Include the line break so empty lines are tinted too.
+            out.push(InlineDecoration { range: s..(e + 1).min(b.len_bytes()).max(e), style: InlineStyle::Background(c) });
+        }
+    }
+
+    fn overview(&self, doc: &Document, out: &mut Vec<OverviewMark>) {
+        let sh = self.s.borrow();
+        let c = &sh.colors;
+        if let Some(marks) = sh.diffs.get(&doc.id) {
+            for (row, kind) in marks.iter().take(4000) {
+                let color = if *kind == DiffRow::Added { c.added } else { c.deleted };
+                out.push(OverviewMark { row: *row, color });
+            }
+            return;
+        }
+        let Some(g) = sh.docs.get(&doc.id) else { return };
+        for h in &g.hunks {
+            let color = match h.kind {
+                ferrum_workspace::HunkKind::Added => c.added,
+                ferrum_workspace::HunkKind::Modified => c.modified,
+                ferrum_workspace::HunkKind::Deleted => c.deleted,
+            };
+            let n = h.new_lines.clamp(1, 200);
+            for i in 0..n {
+                out.push(OverviewMark { row: (h.new_start + i) as u32, color });
+            }
+        }
+    }
+
+    fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        let sh_rc = self.s.clone();
+        sync(wb, cx, &sh_rc)
+    }
+}
+
+/// Poll workspace / git state and background results (called on every UI wake).
+fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
+    let mut redraw = false;
+    let mut state_changed = false;
+    {
+        let mut sh = shared.borrow_mut();
+        sh.colors = Colors::of(wb);
+        let root = wb.workspace.as_ref().map(|w| w.root.clone());
+        if root != sh.root {
+            sh.root = root.clone();
+            sh.state = None;
+            sh.docs.clear();
+            sh.deco.clear();
+            sh.trust_note_shown = false;
+            sh.is_repo = root.as_deref().map(|r| r.ancestors().any(|a| a.join(".git").exists()));
+            sh.trusted = wb.is_trusted();
+            redraw = true;
+        }
+        if let Some(ws) = wb.workspace.as_ref() {
+            let new = ws.git.state().cloned();
+            let changed = match (&sh.state, &new) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                // Only a different HEAD commit (or a repository appearing / vanishing) can
+                // change what a gutter diffs against; staging, status and branch-name
+                // changes cannot, so they never re-run the per-document git work.
+                let old_commit = sh.state.as_ref().map(|s| (s.root.clone(), s.branch.oid.clone()));
+                let new_commit = new.as_ref().map(|s| (s.root.clone(), s.branch.oid.clone()));
+                state_changed = old_commit != new_commit;
+                sh.state = new;
+                rebuild_deco(&mut sh);
+                if state_changed {
+                    sh.epoch += 1;
+                }
+                redraw = true;
+            }
+            if sh.state.is_some() && sh.is_repo != Some(true) {
+                sh.is_repo = Some(true);
+                redraw = true;
+            }
+            sh.trusted = ws.git.is_trusted();
+        }
+        if state_changed {
+            for d in wb.docs.iter() {
+                request_gutter(&sh, d);
+            }
+        }
+    }
+    // Gutter results.
+    {
+        let mut sh = shared.borrow_mut();
+        while let Ok(r) = sh.jobs.grx.try_recv() {
+            // A result for a document that closed meanwhile is dropped (it would re-insert
+            // up to 2 MB of HEAD text for a document nobody can see).
+            if wb.docs.get(r.doc).is_none() {
+                continue;
+            }
+            if r.epoch != sh.epoch && sh.docs.get(&r.doc).is_some_and(|d| d.version > r.version) {
+                continue;
+            }
+            let same = sh.docs.get(&r.doc).is_some_and(|d| d.version == r.version && d.hunks == r.hunks);
+            sh.docs.insert(r.doc, DocGit { path: r.path, hunks: r.hunks, version: r.version, head: r.head });
+            if !same {
+                redraw = true;
+            }
+        }
+    }
+    // Job results.
+    let results: Vec<JobResult> = {
+        let mut sh = shared.borrow_mut();
+        let v: Vec<JobResult> = sh.jobs.rx.try_iter().collect();
+        sh.jobs.in_flight = sh.jobs.in_flight.saturating_sub(v.len() as u32);
+        v
+    };
+    for r in results {
+        redraw = true;
+        match r {
+            JobResult::Op { kind, result } => {
+                if let Some(ws) = wb.workspace.as_ref() {
+                    ws.git.refresh();
+                }
+                if matches!(kind, OpKind::Discard | OpKind::Checkout)
+                    && let Some(root) = wb.workspace.as_ref().map(|w| w.root.clone())
+                {
+                    // Files the operation removed stay open as unsaved buffers.
+                    wb.files_deleted(&root);
+                }
+                match result {
+                    Ok(()) => {
+                        if kind == OpKind::Commit {
+                            shared.borrow_mut().commit_ok_seq += 1;
+                            wb.notify(Level::Info, "Committed.");
+                        }
+                        if kind == OpKind::Init {
+                            // Re-discover the repository by reopening the folder's services.
+                            if let Some(root) = wb.workspace.as_ref().map(|w| w.root.clone()) {
+                                wb.workspace = None;
+                                wb.open_folder(cx, &root, false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.trim().to_string();
+                        shared.borrow_mut().error = Some(msg.clone());
+                        wb.notify(Level::Error, &format!("Git: {msg}"));
+                    }
+                }
+            }
+            JobResult::Branches(Ok(list)) => open_branch_picker(wb, shared, list),
+            JobResult::Branches(Err(e)) => wb.notify(Level::Error, &format!("Git: {e}")),
+            JobResult::Diff { path, head, work } => diffdoc::open_diff(wb, cx, shared, &path, head, work),
+        }
+    }
+    redraw
+}
+
+/// Workspace trust changed (core service): Git operations started from now on use it.
+pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
+    if let Some(sh) = crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared()) {
+        sh.borrow_mut().trusted = trusted;
+    }
+}
+
+/// Gutter state for scripted tests (`dump-state` → `/scm`): per open document its hunks,
+/// the buffer version they were computed for and whether that is the current version.
+pub fn dump(wb: &mut Workbench) -> Value {
+    let Some(sh) = crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared()) else {
+        return Value::Null;
+    };
+    let sh = sh.borrow();
+    // Only documents that are still open (a late result for a closed one is not a gutter).
+    let mut docs: Vec<Value> = sh
+        .docs
+        .iter()
+        .filter(|(id, _)| wb.docs.get(**id).is_some())
+        .map(|(id, g)| {
+            let cur = wb.docs.get(*id).map(|d| d.buffer.version());
+            serde_json::json!({
+                "path": g.path.to_string_lossy(),
+                "fresh": cur == Some(g.version),
+                "hunks": g.hunks.iter().map(|h| serde_json::json!({
+                    "kind": format!("{:?}", h.kind), "newStart": h.new_start, "newLines": h.new_lines,
+                    "oldStart": h.old_start, "oldLines": h.old_lines,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    docs.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    let all_fresh = docs.iter().all(|d| d["fresh"] == true);
+    serde_json::json!({
+        "gutter": docs, "allFresh": all_fresh, "diffDocs": sh.diffs.len(),
+        "gitContentReads": ferrum_workspace::git::content_reads(),
+        "gutterEntries": sh.docs.len(),
+        "gutterWorkerDocs": sh.jobs.worker_docs.load(std::sync::atomic::Ordering::SeqCst),
+    })
+}
+
+// ---------------------------------------------------------------------------------- status bar
+
+/// Called from `Workbench::update_builtin_status`: makes the branch item clickable and
+/// adds ahead/behind counts (the "Restricted Mode" item belongs to `crate::trust`).
+pub fn decorate_status(wb: &mut Workbench) {
+    let Some(ws) = wb.workspace.as_ref() else {
+        return;
+    };
+    let ab = ws.git.state().map(|s| (s.branch.ahead, s.branch.behind)).unwrap_or((0, 0));
+    if let Some(item) = wb.status.get("status.scm.branch").cloned() {
+        let mut it = item;
+        if !it.text.contains('\u{2193}') && !it.text.contains('\u{2191}') {
+            if ab.1 > 0 {
+                it.text.push_str(&format!(" \u{2193}{}", ab.1));
+            }
+            if ab.0 > 0 {
+                it.text.push_str(&format!(" \u{2191}{}", ab.0));
+            }
+        }
+        it.command = Some("git.checkout".into());
+        it.tooltip = "Checkout branch/tag...".into();
+        wb.status.set(it);
+    }
+}
+
+// ---------------------------------------------------------------------------------- branches
+
+fn open_branch_picker(wb: &mut Workbench, shared: &Shared, list: Vec<ferrum_workspace::git::BranchEntry>) {
+    let mut items = vec![QuickItem { label: "+ Create new branch...".into(), id: "\u{0}new".into(), ..Default::default() }];
+    for b in list.iter().filter(|b| !b.is_remote).chain(list.iter().filter(|b| b.is_remote)) {
+        items.push(QuickItem {
+            label: b.name.clone(),
+            description: if b.is_current {
+                "current".into()
+            } else if b.is_remote {
+                "remote".into()
+            } else {
+                String::new()
+            },
+            id: b.name.clone(),
+            icon: Some(crate::icons::Icon::Branch),
+            ..Default::default()
+        });
+    }
+    let sh = shared.clone();
+    quick_input::open_pick(wb, "Select a branch or create a new branch", items, move |wb, cx, it| {
+        if it.id == "\u{0}new" {
+            create_branch_prompt(wb, &sh);
+        } else if !it.description.eq("current") {
+            let name = it.id.clone();
+            let mut s = sh.borrow_mut();
+            if let Some((root, trusted)) = s.root_and_trust() {
+                s.jobs.spawn("checkout", move || jobs::checkout(root, name, trusted));
+            }
+        }
+        cx.request_redraw();
+    });
+}
+
+fn create_branch_prompt(wb: &mut Workbench, shared: &Shared) {
+    let sh = shared.clone();
+    quick_input::open_prompt(wb, "Branch name", "", None, move |_wb, _cx, name| {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut s = sh.borrow_mut();
+        if let Some((root, trusted)) = s.root_and_trust() {
+            s.jobs.spawn("branch", move || jobs::create_branch(root, name, trusted));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------- commands
+
+fn register_commands(wb: &mut Workbench, shared: &Shared) {
+    wb.commands.register(Command::new("workbench.view.scm", "Show Source Control", |wb, cx, _| {
+        if let Some(i) = wb.sidebar.index_of(SCM_VIEW_ID) {
+            wb.sidebar.active = i;
+            wb.focus_sidebar(cx);
+        }
+        crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.focus_input());
+    }).category("View"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.checkout", "Checkout to...", move |wb, _cx, _| {
+        let mut s = sh.borrow_mut();
+        match s.root_and_trust() {
+            Some((root, _)) if s.state.is_some() => s.jobs.spawn("branches", move || jobs::branches(root)),
+            _ => {
+                drop(s);
+                wb.notify(Level::Info, "The open folder is not a Git repository.");
+            }
+        }
+    }).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.branch", "Create Branch...", move |wb, _cx, _| create_branch_prompt(wb, &sh)).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.refresh", "Refresh", move |wb, _cx, _| {
+        if let Some(ws) = wb.workspace.as_ref() {
+            ws.git.refresh();
+        }
+        let _ = &sh;
+    }).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.init", "Initialize Repository", move |_wb, _cx, _| {
+        let mut s = sh.borrow_mut();
+        if let Some(root) = s.root.clone() {
+            s.jobs.spawn("init", move || jobs::init(root));
+        }
+    }).category("Git"));
+    // Per-path commands: args {"path": "..."} (default: the active editor's file).
+    for (id, title, which) in [("git.stage", "Stage Changes", 0u8), ("git.unstage", "Unstage Changes", 1), ("git.clean", "Discard Changes", 2)] {
+        let sh = shared.clone();
+        wb.commands.register(
+            Command::new(id, title, move |wb, _cx, a| {
+                let path = a
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| wb.active_doc_view().and_then(|(d, _)| d.path().map(Path::to_path_buf)));
+                let Some(p) = path else { return };
+                match which {
+                    0 => view::spawn_stage(&sh, vec![p]),
+                    1 => view::spawn_unstage(&sh, vec![p]),
+                    _ => {
+                        let untracked = sh.borrow().state.as_ref().and_then(|s| s.status_of(&p)).is_some_and(|s| s.kind == GitStatusKind::Untracked);
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        // Like the "Changes" section: unstaged changes only.
+                        view::confirm_discard(wb, &sh, &format!("Are you sure you want to discard changes in '{name}'?"), vec![p], untracked)
+                    }
+                }
+            })
+            .category("Git"),
+        );
+    }
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.stageAll", "Stage All Changes", move |wb, cx, _| view::stage_all(wb, cx, &sh)).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.unstageAll", "Unstage All Changes", move |wb, cx, _| view::unstage_all(wb, cx, &sh)).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(Command::new("git.commit", "Commit", move |wb, cx, _| view::commit_from_command(wb, cx, &sh)).category("Git"));
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("editor.action.dirtydiff.next", "Go to Next Change", move |wb, cx, _| gutter::goto_change(wb, cx, &sh, true))
+            .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("editor.action.dirtydiff.previous", "Go to Previous Change", move |wb, cx, _| {
+            gutter::goto_change(wb, cx, &sh, false)
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.revertSelectedRanges", "Revert Selected Ranges", move |wb, cx, _| {
+            gutter::revert_selected(wb, cx, &sh)
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.openChange", "Open Changes", move |wb, _cx, a| {
+            if let Some(p) = a.get("path").and_then(Value::as_str) {
+                view::request_diff(&sh, Path::new(p));
+            } else if let Some(p) = wb.active_doc_view().and_then(|(d, _)| d.path().map(Path::to_path_buf)) {
+                view::request_diff(&sh, &p);
+            }
+        })
+        .category("Git"),
+    );
+}

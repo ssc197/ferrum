@@ -1,0 +1,433 @@
+//! Small shared widgets for the Search and Source Control views: vector glyphs that the
+//! central icon set lacks, option toggles, hover icon buttons, a multi-line text area and a
+//! couple of paint helpers. Kept separate from `icons.rs` so feature branches do not collide.
+
+use crate::theme::UiTheme;
+use crate::workbench::Metrics;
+use ferrum_gfx::ui::{TextInputResponse, TextInputStyle};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, RectStyle, Scene, TextStyle};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Plus,
+    Minus,
+    Discard,
+    OpenFile,
+    Check,
+    ClearAll,
+}
+
+/// Draw `g` centered in `r` (stroke color `c`).
+pub fn draw_glyph(scene: &mut Scene, g: Glyph, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
+    let lw = (s / 14.0).clamp(1.0, 2.0);
+    match g {
+        Glyph::Plus => {
+            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
+            scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
+        }
+        Glyph::Minus => scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c),
+        Glyph::Discard => {
+            // Counter-clockwise arrow: arrow head at the left, hook going back down.
+            scene.line(p(-0.32, -0.12), p(-0.1, -0.34), lw, c);
+            scene.line(p(-0.32, -0.12), p(-0.1, 0.08), lw, c);
+            scene.line(p(-0.32, -0.12), p(0.12, -0.12), lw, c);
+            scene.line(p(0.12, -0.12), p(0.34, 0.06), lw, c);
+            scene.line(p(0.34, 0.06), p(0.2, 0.3), lw, c);
+            scene.line(p(0.2, 0.3), p(-0.1, 0.3), lw, c);
+        }
+        Glyph::OpenFile => {
+            scene.border(Rect::new(cx - 0.26 * s, cy - 0.36 * s, 0.52 * s, 0.72 * s), lw, 1.0, c);
+            scene.line(p(-0.12, -0.12), p(0.12, -0.12), lw, c);
+            scene.line(p(-0.12, 0.04), p(0.12, 0.04), lw, c);
+            scene.line(p(-0.12, 0.2), p(0.04, 0.2), lw, c);
+        }
+        Glyph::Check => {
+            scene.line(p(-0.34, 0.02), p(-0.1, 0.26), lw * 1.2, c);
+            scene.line(p(-0.1, 0.26), p(0.36, -0.28), lw * 1.2, c);
+        }
+        Glyph::ClearAll => {
+            scene.line(p(-0.36, -0.22), p(0.12, -0.22), lw, c);
+            scene.line(p(-0.36, 0.0), p(0.0, 0.0), lw, c);
+            scene.line(p(-0.36, 0.22), p(-0.1, 0.22), lw, c);
+            scene.line(p(0.12, 0.02), p(0.36, 0.26), lw, c);
+            scene.line(p(0.36, 0.02), p(0.12, 0.26), lw, c);
+        }
+    }
+}
+
+/// A square hover button with an icon drawn by `draw`.
+pub fn icon_button(
+    scene: &mut Scene,
+    th: &UiTheme,
+    rect: Rect,
+    hover: bool,
+    draw: impl FnOnce(&mut Scene, Rect, Color),
+) {
+    if hover {
+        scene.fill_rounded(rect, 3.0, th.list_hover_bg.lerp(th.fg, 0.12));
+    }
+    draw(scene, rect.inset(rect.w * 0.2), th.icon_fg);
+}
+
+/// Standard text-input style (identical to the Explorer's inline input).
+pub fn input_style(th: &UiTheme, m: &Metrics) -> TextInputStyle {
+    TextInputStyle {
+        font: FontId::UI,
+        font_size: m.ui,
+        text: th.input_fg,
+        placeholder: th.input_placeholder,
+        background: th.input_bg,
+        border: th.input_border,
+        focus_border: th.focus_border,
+        selection: th.selection,
+        caret: th.input_fg,
+        radius: 2.0,
+        padding: m.px(4.0),
+    }
+}
+
+/// An option toggle (`Aa`, `ab`, `.*`): a small square with a label.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_toggle(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, active: bool, hover: bool) {
+    if active {
+        scene.fill_rounded(r, 3.0, th.input_option_active_bg);
+        scene.border(r, 1.0, 3.0, th.input_option_active_border);
+    } else if hover {
+        scene.fill_rounded(r, 3.0, th.list_hover_bg);
+    }
+    let col = if active { th.input_fg } else { th.icon_fg };
+    let st = TextStyle::color(col);
+    let mut st2 = st;
+    if label == "ab" {
+        st2.underline = true;
+    }
+    let l = cx.text().shape_line(label, FontId::MONO, m.ui_small + 1.0, &[(0..label.len(), st2)]);
+    scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+}
+
+/// A filled primary button (Commit).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_button(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
+    let bg = if hover && enabled { th.button_hover_bg } else { th.button_bg };
+    scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+    let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { th.button_fg } else { th.button_fg.fade(0.6) });
+    scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+}
+
+/// Count badge (pill) right-aligned ending at `right`; returns its width.
+pub fn paint_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, right: f32, cy: f32, n: usize) -> f32 {
+    let s = n.to_string();
+    let l = cx.text().shape(&s, FontId::UI, m.ui_small, th.badge_fg);
+    let w = l.width() + m.px(10.0);
+    let h = m.px(16.0);
+    let r = Rect::new(right - w, cy - h * 0.5, w, h);
+    scene.fill_rounded(r, h * 0.5, th.badge_bg);
+    scene.draw_text_line(&l, Point::new(r.x + m.px(5.0), r.y), r.h);
+    w
+}
+
+/// Activity-bar badge (count on the icon's lower right corner).
+pub fn paint_activity_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, cell: Rect, n: u32) {
+    let s = if n > 99 { "99+".to_string() } else { n.to_string() };
+    let l = cx.text().shape(&s, FontId::UI, m.ui_small - 1.0, th.badge_fg);
+    let h = m.px(16.0);
+    let w = (l.width() + m.px(8.0)).max(h);
+    let r = Rect::new(cell.right() - w - m.px(6.0), cell.bottom() - h - m.px(6.0), w, h);
+    scene.fill_rounded(r, h * 0.5, th.badge_bg);
+    scene.draw_text_line(&l, Point::new(r.x + (w - l.width()) * 0.5, r.y), r.h);
+}
+
+/// Multi-line text area that grows with its content (commit message box).
+#[derive(Clone, Debug)]
+pub struct TextArea {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+    focused: bool,
+    pub placeholder: String,
+    pub style: TextInputStyle,
+    rect: Rect,
+    line_h: f32,
+    pub max_lines: usize,
+    scroll_lines: usize,
+}
+
+impl Default for TextArea {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextArea {
+    pub fn new() -> TextArea {
+        TextArea {
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+            focused: false,
+            placeholder: String::new(),
+            style: TextInputStyle::default(),
+            rect: Rect::ZERO,
+            line_h: 18.0,
+            max_lines: 8,
+            scroll_lines: 0,
+        }
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn set_text(&mut self, t: &str) {
+        self.text = t.replace('\r', "");
+        self.cursor = self.text.len();
+        self.anchor = self.cursor;
+    }
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+    pub fn set_focused(&mut self, f: bool) {
+        self.focused = f;
+    }
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+    pub fn line_count(&self) -> usize {
+        self.text.split('\n').count()
+    }
+    /// Height for the current content at line height `lh`.
+    pub fn height(&self, lh: f32, pad: f32) -> f32 {
+        self.line_count().clamp(1, self.max_lines) as f32 * lh + pad * 2.0
+    }
+
+    fn sel(&self) -> Range<usize> {
+        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    fn insert(&mut self, s: &str) {
+        let r = self.sel();
+        self.text.replace_range(r.clone(), &s.replace('\r', ""));
+        self.cursor = r.start + s.replace('\r', "").len();
+        self.anchor = self.cursor;
+    }
+    fn prev(&self, i: usize) -> usize {
+        self.text[..i].char_indices().next_back().map(|(o, _)| o).unwrap_or(0)
+    }
+    fn next(&self, i: usize) -> usize {
+        self.text[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(self.text.len())
+    }
+    fn line_start(&self, i: usize) -> usize {
+        self.text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0)
+    }
+    fn line_end(&self, i: usize) -> usize {
+        self.text[i..].find('\n').map(|p| i + p).unwrap_or(self.text.len())
+    }
+    fn move_to(&mut self, i: usize, select: bool) {
+        self.cursor = i;
+        if !select {
+            self.anchor = i;
+        }
+    }
+    fn vertical(&mut self, down: bool, select: bool) {
+        let ls = self.line_start(self.cursor);
+        let col = self.text[ls..self.cursor].chars().count();
+        let target = if down {
+            let le = self.line_end(self.cursor);
+            if le >= self.text.len() {
+                self.move_to(self.text.len(), select);
+                return;
+            }
+            le + 1
+        } else {
+            if ls == 0 {
+                self.move_to(0, select);
+                return;
+            }
+            self.line_start(ls - 1)
+        };
+        let te = self.line_end(target);
+        let mut idx = target;
+        for (n, (o, _)) in self.text[target..te].char_indices().enumerate() {
+            if n >= col {
+                break;
+            }
+            idx = target + o + self.text[target + o..].chars().next().map(char::len_utf8).unwrap_or(0);
+        }
+        if col == 0 {
+            idx = target;
+        }
+        self.move_to(idx.min(te), select);
+    }
+
+    fn index_at(&self, cx: &mut Cx, pos: Point) -> usize {
+        let row = (((pos.y - self.rect.y - 3.0) / self.line_h).floor().max(0.0) as usize) + self.scroll_lines;
+        let mut start = 0usize;
+        for (n, line) in self.text.split('\n').enumerate() {
+            if n == row {
+                let l = cx.text().shape(line, self.style.font, self.style.font_size, self.style.text);
+                let x = pos.x - self.rect.x - self.style.padding;
+                let mut i = l.index_for_x(x.max(0.0)).min(line.len());
+                while !line.is_char_boundary(i) {
+                    i -= 1;
+                }
+                return start + i;
+            }
+            start += line.len() + 1;
+        }
+        self.text.len()
+    }
+
+    /// Handle an event. `submitted` is set for ctrl+enter.
+    pub fn event(&mut self, ev: &Event, cx: &mut Cx) -> TextInputResponse {
+        let mut r = TextInputResponse::default();
+        let before = self.text.len();
+        let before_text_changed = |s: &TextArea| s.text.len() != before;
+        match ev {
+            Event::MouseDown { button: MouseButton::Left, pos, mods, .. } => {
+                if self.rect.contains(*pos) {
+                    self.focused = true;
+                    let i = self.index_at(cx, *pos);
+                    self.move_to(i, mods.shift);
+                    r.handled = true;
+                } else if self.focused {
+                    self.focused = false;
+                    cx.request_redraw();
+                }
+            }
+            Event::TextInput(s) if self.focused => {
+                self.insert(s);
+                r.handled = true;
+                r.changed = true;
+            }
+            Event::KeyDown { key, mods, text, .. } if self.focused => {
+                let cmd = mods.cmd();
+                r.handled = true;
+                match key {
+                    Key::Enter if cmd => r.submitted = true,
+                    Key::Enter => {
+                        self.insert("\n");
+                        r.changed = true;
+                    }
+                    Key::Escape => r.cancelled = true,
+                    Key::Left => {
+                        let i = if !self.sel().is_empty() && !mods.shift { self.sel().start } else { self.prev(self.cursor) };
+                        self.move_to(i, mods.shift);
+                    }
+                    Key::Right => {
+                        let i = if !self.sel().is_empty() && !mods.shift { self.sel().end } else { self.next(self.cursor) };
+                        self.move_to(i, mods.shift);
+                    }
+                    Key::Up => self.vertical(false, mods.shift),
+                    Key::Down => self.vertical(true, mods.shift),
+                    Key::Home => self.move_to(self.line_start(self.cursor), mods.shift),
+                    Key::End => self.move_to(self.line_end(self.cursor), mods.shift),
+                    Key::Backspace => {
+                        if self.sel().is_empty() {
+                            self.anchor = self.prev(self.cursor);
+                        }
+                        self.insert("");
+                        r.changed = true;
+                    }
+                    Key::Delete => {
+                        if self.sel().is_empty() {
+                            self.anchor = self.next(self.cursor);
+                        }
+                        self.insert("");
+                        r.changed = true;
+                    }
+                    Key::Char('a') if cmd => {
+                        self.anchor = 0;
+                        self.cursor = self.text.len();
+                    }
+                    Key::Char('c') if cmd => {
+                        if !self.sel().is_empty() {
+                            cx.clipboard_set(self.text[self.sel()].to_string());
+                        }
+                    }
+                    Key::Char('x') if cmd => {
+                        if !self.sel().is_empty() {
+                            cx.clipboard_set(self.text[self.sel()].to_string());
+                            self.insert("");
+                            r.changed = true;
+                        }
+                    }
+                    Key::Char('v') if cmd => {
+                        if let Some(t) = cx.clipboard_get() {
+                            self.insert(&t);
+                            r.changed = true;
+                        }
+                    }
+                    _ => match text {
+                        Some(t) if !mods.has_command_mods() => {
+                            self.insert(t);
+                            r.changed = true;
+                        }
+                        _ => r.handled = key.is_modifier(),
+                    },
+                }
+            }
+            _ => {}
+        }
+        r.changed = r.changed || before_text_changed(self);
+        if r.handled || r.changed {
+            cx.request_redraw();
+        }
+        r
+    }
+
+    pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, rect: Rect, lh: f32) {
+        self.rect = rect;
+        self.line_h = lh;
+        let st = self.style;
+        scene.rect(
+            rect,
+            RectStyle {
+                fill: st.background,
+                border_color: if self.focused { st.focus_border } else { st.border },
+                border_width: 1.0,
+                radius: st.radius,
+            },
+        );
+        let inner = Rect::new(rect.x + st.padding, rect.y + 3.0, rect.w - st.padding * 2.0, rect.h - 6.0);
+        scene.push_clip(inner);
+        let lines: Vec<&str> = self.text.split('\n').collect();
+        // Keep the caret line visible.
+        let caret_row = self.text[..self.cursor].matches('\n').count();
+        let vis = ((inner.h / lh).floor() as usize).max(1);
+        if caret_row < self.scroll_lines {
+            self.scroll_lines = caret_row;
+        } else if caret_row >= self.scroll_lines + vis {
+            self.scroll_lines = caret_row + 1 - vis;
+        }
+        if self.text.is_empty() {
+            let l = cx.text().shape(&self.placeholder, st.font, st.font_size, st.placeholder);
+            scene.draw_text_line(&l, Point::new(inner.x, inner.y), lh);
+        }
+        let mut offset = 0usize;
+        let sel = self.sel();
+        for (n, line) in lines.iter().enumerate() {
+            let ls = offset;
+            offset += line.len() + 1;
+            if n < self.scroll_lines || n >= self.scroll_lines + vis {
+                continue;
+            }
+            let y = inner.y + (n - self.scroll_lines) as f32 * lh;
+            let l = cx.text().shape(line, st.font, st.font_size, st.text);
+            if self.focused && !sel.is_empty() && sel.start <= ls + line.len() && sel.end >= ls {
+                let a = sel.start.max(ls) - ls;
+                let b = sel.end.min(ls + line.len()) - ls;
+                let (xa, xb) = (l.x_for_index(a), l.x_for_index(b));
+                scene.fill_rect(Rect::new(inner.x + xa, y, (xb - xa).max(3.0), lh), st.selection);
+            }
+            scene.draw_text_line(&l, Point::new(inner.x, y), lh);
+            if self.focused && caret_row == n {
+                let ci = self.cursor - ls;
+                let x = l.x_for_index(ci.min(line.len())).round();
+                scene.fill_rect(Rect::new(inner.x + x, y + 1.0, 1.0, lh - 2.0), st.caret);
+                cx.set_ime_cursor_area(Rect::new(inner.x + x, y, 1.0, lh));
+            }
+        }
+        scene.pop_clip();
+    }
+}

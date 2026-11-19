@@ -1,0 +1,16 @@
+[package]
+name = "ferrum-text"
+version = "0.1.0"
+edition = "2024"
+description = "Ferrum text engine: rope buffer, selections, undo, edit commands, find/replace"
+
+[dependencies]
+# Default features pull in `unicode_lines` (CR, U+2028, NEL... as line breaks).
+# The buffer stores LF-only text, so LF is the only line break we want ropey to see.
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+regex = "1.13"
+anyhow = "1"
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+ferrum-platform = { path = "../ferrum-platform" }
