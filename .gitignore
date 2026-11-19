@@ -3,3 +3,4 @@ target/
 !assets/**/*.png
 .work/
 ferrum-preview
+.claude/
