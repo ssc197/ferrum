@@ -356,3 +356,246 @@ fn revert_cost_is_not_quadratic_in_later_ops() {
     // History::check is O(nodes x depth), ~10 s at 60k nodes.)
     assert!(el.as_millis() < 1_000, "revert after 60k later runs took {el:?}");
 }
+
+#[derive(Clone, Default)]
+struct Calls(std::sync::Arc<std::sync::Mutex<Vec<usize>>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl OpSink for Calls {
+    fn committed(&mut self, _doc: DocKey, ops: &[Op]) {
+        self.0.lock().unwrap().push(ops.len());
+        if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("sink fails once");
+        }
+    }
+}
+
+/// The sink ran on the editing thread at every seal (with a String copy per
+/// op), and a panicking sink left the cursor unchanged so its ops came again. Now:
+/// batches only at flush_ops / commit, at-most-once, and a borrowed pull API.
+#[test]
+fn sink_batches_at_flush_points_and_never_redelivers() {
+    let calls = Calls::default();
+    let mut b = Buffer::from_str("");
+    b.set_op_sink(Some(Box::new(calls.clone())));
+    let mut s = SelectionSet::cursor(0);
+    let cfg = commands::EditConfig::default();
+    for i in 0..50 {
+        b.break_undo_group(); // every keystroke its own transaction: a seal each time
+        commands::insert_text(&mut b, &mut s, if i % 2 == 0 { "a" } else { "b" }, &cfg);
+    }
+    assert!(b.committed_ops() >= 49);
+    assert!(calls.0.lock().unwrap().is_empty(), "sink called while typing: {:?}", calls.0.lock().unwrap());
+    b.flush_ops();
+    assert_eq!(*calls.0.lock().unwrap(), vec![50], "one batch with every op");
+    // A sink that panics loses that batch; the next flush delivers only newer ops.
+    b.edit(&[(0..0, "x")]);
+    calls.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.flush_ops()));
+    assert!(r.is_err());
+    b.edit(&[(0..0, "y")]);
+    b.flush_ops();
+    assert_eq!(*calls.0.lock().unwrap(), vec![50, 1, 1], "nothing delivered twice");
+}
+
+/// The pull API and delivery vs eviction: `take_committed` borrows the ops (no
+/// copy until encoded) and shares the cursor; text of undelivered ops survives the undo
+/// budget until it is handed out.
+#[test]
+fn take_committed_borrows_and_keeps_undelivered_text() {
+    let mut b = Buffer::from_str("base\n");
+    let _ = b.take_committed().count(); // start pulling
+    for i in 0..20 {
+        b.break_undo_group();
+        b.edit(&[(0..4, format!("w{i:02}x"))]);
+    }
+    b.set_undo_budget(1); // evicts history text, but these ops were not handed out yet
+    let all = b.ops_from(0).expect("undelivered ops keep their text");
+    let got: Vec<OpRef<'_>> = b.take_committed().collect::<Result<_, _>>().unwrap();
+    assert_eq!(got.len(), all.len());
+    for (r, op) in got.iter().zip(&all) {
+        assert_eq!(&r.to_op(), op);
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        encode_ref(r, &mut x);
+        encode(op, &mut y);
+        assert_eq!(x, y);
+    }
+    drop(got);
+    assert_eq!(b.take_committed().len(), 0, "handed out once");
+    // Now the deferred evictions happen.
+    let _ = b.take_committed().count();
+    assert!(b.op_log_stats().evicted_runs > 0);
+    b.debug_check().unwrap();
+}
+
+/// Seq started at 0 in every Buffer while the replica was per process, so two
+/// windows on one file, or reopening it, produced identical OpIds for different ops; a
+/// per-install replica (set_local) would have repeated them across restarts too. Now
+/// every Buffer (editing session) has its own random replica, groups are
+/// (process-session replica, counter), and pending/discarded ids are distinguishable.
+#[test]
+fn identity_is_unique_per_editing_session() {
+    use std::collections::HashSet;
+    let mut ids: HashSet<OpId> = HashSet::new();
+    let mut replicas = HashSet::new();
+    // Two windows on the same file, then the file reopened twice: four sessions.
+    for _ in 0..4 {
+        let mut b = Buffer::from_str("same file\n");
+        assert!(replicas.insert(b.replica()), "a replica id repeated");
+        for i in 0..5 {
+            b.break_undo_group();
+            b.edit(&[(i..i, "x")]);
+        }
+        b.flush_ops();
+        for op in b.ops().unwrap() {
+            for k in 0..op.len {
+                assert!(ids.insert(OpId { replica: op.id.replica, seq: op.id.seq + k }), "op id {:?} repeated", op.id);
+            }
+            assert_eq!(op.id.replica, b.replica());
+        }
+    }
+    let groups: HashSet<GroupId> = (0..1000).map(|_| GroupId::fresh()).collect();
+    assert_eq!(groups.len(), 1000);
+    assert!(groups.iter().all(|g| g.replica == ReplicaId::local()));
+
+    // Document identity: random per buffer, adoptable only before the first edit.
+    let mut b = Buffer::from_str("x\n");
+    let a = Buffer::from_str("x\n").document_id();
+    assert_ne!(a, b.document_id());
+    assert!(b.set_document_id(a));
+    assert_eq!(b.document_id(), a);
+    b.edit(&[(0..0, "y")]);
+    assert!(!b.set_document_id(DocumentId::random()));
+    assert_eq!(b.document_id(), a);
+
+    // Op status: committed / pending / discarded / unknown.
+    b.flush_ops();
+    let committed = b.frontier().as_slice()[0];
+    assert_eq!(b.op_status(committed), OpStatus::Committed);
+    assert_eq!(b.committed_frontier(), b.frontier());
+    let cp = b.begin_atomic();
+    b.edit(&[(0..0, "z")]);
+    let pending = b.frontier().as_slice()[0];
+    assert_eq!(b.op_status(pending), OpStatus::Pending);
+    assert_ne!(b.committed_frontier(), b.frontier());
+    b.restore(&cp).unwrap();
+    assert_eq!(b.op_status(pending), OpStatus::Discarded);
+    assert_eq!(b.op_status(OpId { replica: ReplicaId(12345), seq: 0 }), OpStatus::Unknown);
+    assert_eq!(b.op_status(OpId { replica: b.replica(), seq: 1 << 40 }), OpStatus::Unknown);
+}
+
+/// A session's committed ops pulled with
+/// `take_committed`, written with checkpoints, read back (also after a crash cut the
+/// last frame), replay to the buffer's text, and the checkpoint hashes match.
+#[test]
+fn journal_round_trip_from_a_session() {
+    let base = "fn main() {\n    println!(\"hi\");\n}\n";
+    let mut b = Buffer::from_str(base);
+    let header = JournalHeader {
+        format: JOURNAL_FORMAT,
+        document: b.document_id(),
+        replica: b.replica(),
+        start_ms: 1_795_000_000_000,
+        base_chars: base.chars().count() as u64,
+        base_hash: text_hash(base),
+    };
+    let mut file = Vec::new();
+    let mut w = JournalWriter::new(&header, &mut file);
+    let cfg = commands::EditConfig::default();
+    let mut s = SelectionSet::cursor(11);
+    let agent = EditContext::new(Author::Agent(AgentId(3)), GroupId::fresh());
+    for round in 0..30 {
+        match round % 4 {
+            0 => commands::insert_text(&mut b, &mut s, "x", &cfg),
+            1 => {
+                b.with_context(agent, |b| b.edit(&[(0..2, "FN")]));
+            }
+            2 => {
+                b.undo();
+            }
+            _ => commands::backspace(&mut b, &mut s, &cfg),
+        }
+        for op in b.take_committed() {
+            w.write_op(&op.unwrap(), &mut file);
+        }
+        if round % 10 == 9 {
+            let t = b.text();
+            w.write_checkpoint(
+                &CheckpointRecord { frontier: b.committed_frontier(), text_chars: t.chars().count() as u64, text_hash: text_hash(&t) },
+                &mut file,
+            );
+        }
+    }
+    for op in b.take_committed() {
+        w.write_op(&op.unwrap(), &mut file);
+    }
+    let rec = read_journal(&file);
+    assert_eq!(rec.header.as_ref(), Some(&header));
+    assert!(rec.losses.is_empty() && rec.torn_tail.is_none());
+    let ops: Vec<Op> = rec.ops().cloned().collect();
+    assert_eq!(ops, b.ops().unwrap());
+    assert_eq!(replay(base, &ops).unwrap().to_string(), b.text());
+    // Each checkpoint matches the replay of the ops before it.
+    let mut n = 0;
+    for item in &rec.items {
+        match item {
+            JournalItem::Op(_) => n += 1,
+            JournalItem::Checkpoint(cp) => {
+                let t = replay(base, &ops[..n]).unwrap().to_string();
+                assert_eq!((t.chars().count() as u64, text_hash(&t)), (cp.text_chars, cp.text_hash));
+            }
+        }
+    }
+    // A crash in the middle of the last write: everything before it survives.
+    let cut = read_journal(&file[..file.len() - 3]);
+    assert!(cut.torn_tail.is_some() && cut.losses.is_empty());
+    assert_eq!(cut.items, rec.items[..rec.items.len() - 1]);
+}
+
+/// Multi-cursor typing recorded one run (and one attribution segment) per
+/// cursor per keystroke (100 cursors x 10k keystrokes = 1M runs, ~140 MB). Now one open
+/// run per cursor per burst (each growing in a reserved seq block).
+#[test]
+fn multi_cursor_typing_keeps_one_run_per_cursor() {
+    let cursors = 100;
+    let line = "fn f() {}\n";
+    let base = line.repeat(cursors);
+    let mut b = Buffer::from_str(&base);
+    b.set_undo_merge_timeout(std::time::Duration::from_secs(3600));
+    let sink = Collect::default();
+    b.set_op_sink(Some(Box::new(sink.clone())));
+    let sels: Vec<Selection> = (0..cursors).map(|i| Selection::cursor(i * line.len() + 8)).collect();
+    let mut s = SelectionSet::from_vec(sels, 0);
+    let cfg = commands::EditConfig::default();
+    let keys = 200;
+    for k in 0..keys {
+        let ch = (b'a' + (k % 26) as u8) as char;
+        commands::insert_text(&mut b, &mut s, &ch.to_string(), &cfg);
+    }
+    b.flush_ops();
+    let runs = b.op_log_stats().runs;
+    assert!(runs <= cursors + 1, "{runs} runs for {cursors} cursors x {keys} keystrokes");
+    let typed: String = (0..keys).map(|k| (b'a' + (k % 26) as u8) as char).collect();
+    let expect = format!("fn f() {{{typed}}}\n").repeat(cursors);
+    assert_eq!(b.text(), expect);
+    // The log is a valid history: replay, per-char ids distinct and consecutive per cursor.
+    let ops = sink.0.lock().unwrap().clone();
+    assert_eq!(replay(&base, &ops).unwrap().to_string(), expect);
+    let mut seen = std::collections::HashSet::new();
+    for c in 0..cursors {
+        let at = c * (line.len() + keys) + 8;
+        let first = b.attribution_at(at).unwrap().op().unwrap();
+        for k in 0..keys {
+            let id = b.attribution_at(at + k).unwrap().op().unwrap();
+            assert_eq!(id.seq, first.seq + k as u64, "cursor {c} char {k}");
+            assert!(seen.insert(id));
+        }
+    }
+    assert_eq!(b.version_at(&Frontier::empty()).unwrap().to_string(), base);
+    b.debug_check().unwrap();
+    // One undo removes the whole burst; redo brings it back.
+    b.undo();
+    assert_eq!(b.text(), base);
+    b.redo();
+    assert_eq!(b.text(), expect);
+    b.debug_check().unwrap();
+}

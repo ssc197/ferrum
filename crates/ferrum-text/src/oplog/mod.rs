@@ -34,6 +34,7 @@
 
 pub(crate) mod attr;
 mod encode;
+pub(crate) mod journal;
 pub(crate) mod log;
 mod replay;
 pub(crate) mod revert;
@@ -42,38 +43,81 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use attr::{AttrSource, Attribution, LineAttribution};
-pub use encode::{DecodeError, FORMAT_VERSION, MAX_PARENTS, MAX_TEXT_BYTES, decode, encode};
-pub use log::{LogError, OpLogStats};
+pub use encode::{DecodeError, FORMAT_VERSION, MAX_PARENTS, MAX_TEXT_BYTES, decode, encode, encode_ref};
+pub use journal::{
+    CheckpointRecord, JOURNAL_FORMAT, JOURNAL_MAGIC, JournalHeader, JournalItem, JournalLoss, JournalWriter, Recovered, read_journal, text_hash,
+};
+pub use log::{CommittedOps, LogError, OpLogStats};
 pub use replay::{OpGraph, ReplayError, replay, version_at};
 pub use revert::{RevertConflict, RevertError};
 
-/// Identifies one writer instance (an editor install, later a remote peer).
+/// Identifies one writer of ops.
+///
+/// Identity scheme (what persistence relies on): every `Buffer` (one *editing session*
+/// of one document) gets a fresh random replica id ([`ReplicaId::random`]). Its ops are
+/// `OpId { replica, seq }` with `seq` increasing for the session and never reused
+/// (dropped pending ops leave gaps). Reopening a file, restarting, or a second window on
+/// the same file starts a new session and so a new replica: ids never collide, and no
+/// seq high-water mark has to be persisted. [`ReplicaId::local`] is the process
+/// session's id; it is only used to allocate [`GroupId`]s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReplicaId(pub u64);
 
 static LOCAL_REPLICA: OnceLock<ReplicaId> = OnceLock::new();
 
 impl ReplicaId {
-    /// The replica id of this process: set once by [`ReplicaId::set_local`] (persistence
-    /// will supply a per-install id there), else random per process on first use.
+    /// The id of this process session: random, chosen on first use, never persisted (so a
+    /// restart can never reuse the group ids of an earlier process).
     pub fn local() -> ReplicaId {
-        *LOCAL_REPLICA.get_or_init(random_replica)
+        *LOCAL_REPLICA.get_or_init(ReplicaId::random)
     }
 
-    /// Fix the local replica id. Must run before the first edit; returns false (and
-    /// changes nothing) when an id was already chosen.
-    pub fn set_local(id: ReplicaId) -> bool {
-        LOCAL_REPLICA.set(id).is_ok()
+    /// A fresh random replica id (never 0, which keeps "no replica" representable).
+    pub fn random() -> ReplicaId {
+        ReplicaId(random_u64().max(1))
     }
 }
 
-fn random_replica() -> ReplicaId {
+/// 64 random bits: `RandomState`'s OS-seeded keys (distinct per call) over the clock, the
+/// process id and a process-wide counter.
+pub(crate) fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     h.write_u32(std::process::id());
-    // 0 is never a replica id (keeps "no replica" representable in encodings).
-    ReplicaId(h.finish().max(1))
+    h.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
+/// Stable identity of a document, independent of its path (a moved file keeps it). For
+/// the journal header; [`Buffer::set_document_id`](crate::Buffer::set_document_id) adopts
+/// a persisted one before the first edit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DocumentId(pub u128);
+
+impl DocumentId {
+    pub fn random() -> DocumentId {
+        DocumentId(((random_u64() as u128) << 64) | random_u64() as u128)
+    }
+}
+
+/// Where an op id stands in a buffer's log ([`Buffer::op_status`](crate::Buffer::op_status)).
+///
+/// Public queries ([`Buffer::frontier`](crate::Buffer::frontier), the attribution queries)
+/// may name *pending* ops. Pending ids are never reused: once dropped they become
+/// `Discarded` for good. Only committed ids reach a journal
+/// ([`Buffer::take_committed`](crate::Buffer::take_committed),
+/// [`Buffer::committed_frontier`](crate::Buffer::committed_frontier)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpStatus {
+    Committed,
+    /// Recorded but not committed yet (growing run, open atomic hold).
+    Pending,
+    /// An id of this session that names no op (dropped by a restore) and never will.
+    Discarded,
+    /// Not an id of this log.
+    Unknown,
 }
 
 /// One unit operation: `seq` increases per replica per document and is never reused;
@@ -98,7 +142,8 @@ impl OpRange {
 }
 
 /// One logical action (a human undo transaction, an LSP rename across files, an agent
-/// run). Allocated by the caller, so it can span documents.
+/// run). Allocated by the caller, so it can span documents: `(process session replica,
+/// counter)`, unique across documents, sessions and restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GroupId {
     pub replica: ReplicaId,
@@ -108,7 +153,7 @@ pub struct GroupId {
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 
 impl GroupId {
-    /// A new process-unique group of the local replica.
+    /// A new group: `(ReplicaId::local(), next counter)`.
     pub fn fresh() -> GroupId {
         GroupId { replica: ReplicaId::local(), counter: NEXT_GROUP.fetch_add(1, Ordering::Relaxed) }
     }
@@ -315,7 +360,52 @@ pub struct Op {
     pub time_ms: u64,
 }
 
+/// An [`Op`] whose text is borrowed from the log ([`Buffer::take_committed`](crate::Buffer::take_committed)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpRef<'a> {
+    pub id: OpId,
+    pub len: u64,
+    pub parents: Frontier,
+    pub author: Author,
+    pub group: GroupId,
+    pub kind: OpKindRef<'a>,
+    pub origin: OpOrigin,
+    pub time_ms: u64,
+}
+
+/// [`OpKind`] with borrowed text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpKindRef<'a> {
+    Insert { pos: u64, text: std::borrow::Cow<'a, str> },
+    Delete { pos: u64, text: std::borrow::Cow<'a, str>, backward: bool },
+}
+
+impl OpRef<'_> {
+    pub fn text(&self) -> &str {
+        match &self.kind {
+            OpKindRef::Insert { text, .. } | OpKindRef::Delete { text, .. } => text,
+        }
+    }
+
+    pub fn to_op(&self) -> Op {
+        let kind = match &self.kind {
+            OpKindRef::Insert { pos, text } => OpKind::Insert { pos: *pos, text: text.to_string() },
+            OpKindRef::Delete { pos, text, backward } => OpKind::Delete { pos: *pos, text: text.to_string(), backward: *backward },
+        };
+        Op { id: self.id, len: self.len, parents: self.parents.clone(), author: self.author, group: self.group, kind, origin: self.origin, time_ms: self.time_ms }
+    }
+}
+
 impl Op {
+    /// Borrowing view (for [`encode_ref`]).
+    pub fn as_ref(&self) -> OpRef<'_> {
+        let kind = match &self.kind {
+            OpKind::Insert { pos, text } => OpKindRef::Insert { pos: *pos, text: text.as_str().into() },
+            OpKind::Delete { pos, text, backward } => OpKindRef::Delete { pos: *pos, text: text.as_str().into(), backward: *backward },
+        };
+        OpRef { id: self.id, len: self.len, parents: self.parents.clone(), author: self.author, group: self.group, kind, origin: self.origin, time_ms: self.time_ms }
+    }
+
     pub fn pos(&self) -> u64 {
         match &self.kind {
             OpKind::Insert { pos, .. } | OpKind::Delete { pos, .. } => *pos,
@@ -376,12 +466,21 @@ impl Op {
     }
 }
 
-/// Identifies a document for an [`OpSink`] (the buffer's process-unique id for now).
+/// Identifies a document for an [`OpSink`] within this process (a routing key; the
+/// persistent identity is [`DocumentId`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DocKey(pub u64);
 
-/// Receives committed ops, in log order, exactly once (the crash journal implements it).
-/// See [`Buffer::set_op_sink`](crate::Buffer::set_op_sink) for when ops commit.
+/// Push receiver of committed ops ([`Buffer::set_op_sink`](crate::Buffer::set_op_sink)).
+///
+/// Called with the committed ops not delivered yet, in log order, as ONE batch, and only
+/// from [`Buffer::flush_ops`](crate::Buffer::flush_ops) and
+/// [`Buffer::commit`](crate::Buffer::commit): never per keystroke or per seal. Each op is
+/// delivered at most once: the delivery cursor moves before the call, so a sink that
+/// panics loses that batch instead of receiving it again. A sink should only enqueue (the
+/// call runs on the editing thread); IO belongs on another thread. Consumers that want
+/// no copies pull borrowed batches with
+/// [`Buffer::take_committed`](crate::Buffer::take_committed) instead (same cursor).
 pub trait OpSink: Send {
     fn committed(&mut self, doc: DocKey, ops: &[Op]);
 }

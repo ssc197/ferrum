@@ -293,3 +293,40 @@ fn revert_cost_after_many_later_runs() {
         );
     }
 }
+
+/// 100 cursors x 10k keystrokes (before: 1M runs, 101.7 MB log + 37.8 MB
+/// attribution, undo of the transaction 1.75 s).
+#[test]
+#[ignore]
+fn multi_cursor_typing_cost() {
+    use ferrum_text::{Selection, SelectionSet};
+    let (cursors, keys) = (100usize, 10_000usize);
+    let line = "fn f() {}\n";
+    let mut b = Buffer::from_str(&line.repeat(cursors));
+    b.set_undo_merge_timeout(Duration::from_secs(3600));
+    b.set_undo_budget(usize::MAX / 2);
+    let mut s = SelectionSet::from_vec((0..cursors).map(|i| Selection::cursor(i * line.len() + 8)).collect(), 0);
+    let cfg = EditConfig::default();
+    let live0 = LIVE.with(|l| l.get());
+    let t = Instant::now();
+    for k in 0..keys {
+        let ch = (b'a' + (k % 26) as u8) as char;
+        commands::insert_text(&mut b, &mut s, &ch.to_string(), &cfg);
+    }
+    let typing = t.elapsed();
+    b.flush_ops();
+    let live = LIVE.with(|l| l.get()) - live0;
+    let st = b.op_log_stats();
+    let (segs, _) = b.attribution_stats();
+    let t = Instant::now();
+    b.undo();
+    let undo = t.elapsed();
+    println!(
+        "multi-cursor {cursors} x {keys}: {} runs, log heap {:.1} MB, {segs} attribution segments, live heap +{:.1} MB, typing {:.2} us/keystroke/cursor, undo {:.1} ms",
+        st.runs,
+        st.heap_bytes as f64 / 1e6,
+        live as f64 / 1e6,
+        typing.as_secs_f64() * 1e6 / (cursors * keys) as f64,
+        undo.as_secs_f64() * 1e3
+    );
+}

@@ -261,9 +261,10 @@ struct Session {
 
 impl Session {
     fn all_ops(&self) -> Vec<Op> {
+        // The sink holds a prefix of the committed ops (it is fed at flush points only).
         let mut ops = self.sink.0.lock().unwrap().clone();
-        assert_eq!(ops.len(), self.b.committed_ops(), "sink saw exactly the committed ops");
-        ops.extend(self.b.ops_from(self.b.committed_ops()).expect("pending ops have text"));
+        assert!(ops.len() <= self.b.committed_ops(), "sink saw more than the committed ops");
+        ops.extend(self.b.ops_from(ops.len()).expect("undelivered ops have text"));
         ops
     }
 
@@ -482,6 +483,7 @@ fn run_seed(seed: u64) {
             }
             14 => {
                 // atomic: pending ops, then commit or restore (dropped from the log)
+                s.b.flush_ops(); // deliver what is committed so far
                 let ops_before = s.b.ops().map(|o| o.len()).ok();
                 let cp = s.b.begin_atomic();
                 let committed_before = s.sink.0.lock().unwrap().len();

@@ -1,4 +1,8 @@
-//! Compact, versioned, self-delimiting binary encoding of one [`Op`].
+//! Compact, versioned, self-delimiting binary encoding of one [`Op`] (a standalone
+//! record for interchange and tests). Crash journals use the framed format of
+//! [`journal`](super::journal) (format v2), which shares this op payload codec but frames
+//! records with a magic byte, a record type and a header CRC, and writes replica table
+//! indices instead of 64-bit replica ids.
 //!
 //! ```text
 //! record  = version:u8  payload_len:varint  payload  crc32:u32le
@@ -15,7 +19,7 @@
 //! panics, never allocates more than the input it has actually seen, and returns only
 //! ops that pass [`Op::validate`].
 
-use super::{AgentId, Author, Frontier, GroupId, Op, OpId, OpKind, OpOrigin, OpRange, ReplicaId, ToolKind};
+use super::{AgentId, Author, Frontier, GroupId, Op, OpId, OpKind, OpKindRef, OpOrigin, OpRange, OpRef, ReplicaId, ToolKind};
 
 /// Version byte of the record format.
 pub const FORMAT_VERSION: u8 = 1;
@@ -49,7 +53,7 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -61,19 +65,19 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    at: usize,
+pub(crate) struct Reader<'a> {
+    pub buf: &'a [u8],
+    pub at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn u8(&mut self) -> Result<u8, DecodeError> {
+    pub fn u8(&mut self) -> Result<u8, DecodeError> {
         let b = *self.buf.get(self.at).ok_or(DecodeError::Truncated)?;
         self.at += 1;
         Ok(b)
     }
 
-    fn varint(&mut self) -> Result<u64, DecodeError> {
+    pub fn varint(&mut self) -> Result<u64, DecodeError> {
         let mut v: u64 = 0;
         for i in 0..10 {
             let b = self.u8()?;
@@ -92,34 +96,51 @@ impl<'a> Reader<'a> {
         Err(DecodeError::BadVarint)
     }
 
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let end = self.at.checked_add(n).ok_or(DecodeError::TooLarge)?;
         let s = self.buf.get(self.at..end).ok_or(DecodeError::Truncated)?;
         self.at = end;
         Ok(s)
     }
 
-    fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.buf.len() - self.at
     }
 }
 
 /// Append the encoding of `op` to `out`.
 pub fn encode(op: &Op, out: &mut Vec<u8>) {
+    encode_ref(&op.as_ref(), out);
+}
+
+/// [`encode`] of a borrowed op (no text copy).
+pub fn encode_ref(op: &OpRef<'_>, out: &mut Vec<u8>) {
     let mut p = Vec::with_capacity(48 + op.text().len());
-    put_varint(&mut p, op.id.replica.0);
-    put_varint(&mut p, op.id.seq);
-    put_varint(&mut p, op.len);
-    put_varint(&mut p, op.parents.len() as u64);
+    encode_payload(op, &mut p, &mut |r| r.0, 0);
+    let start = out.len();
+    out.push(FORMAT_VERSION);
+    put_varint(out, p.len() as u64);
+    out.extend_from_slice(&p);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// The op payload. `rep` maps a replica id to what is written (v1: the id itself; the
+/// journal: an index into its replica table); times are written relative to `time_base`.
+pub(crate) fn encode_payload(op: &OpRef<'_>, p: &mut Vec<u8>, rep: &mut dyn FnMut(ReplicaId) -> u64, time_base: u64) {
+    put_varint(p, rep(op.id.replica));
+    put_varint(p, op.id.seq);
+    put_varint(p, op.len);
+    put_varint(p, op.parents.len() as u64);
     for id in op.parents.as_slice() {
-        put_varint(&mut p, id.replica.0);
-        put_varint(&mut p, id.seq);
+        put_varint(p, rep(id.replica));
+        put_varint(p, id.seq);
     }
     match op.author {
         Author::Human => p.push(0),
         Author::Agent(a) => {
             p.push(1);
-            put_varint(&mut p, a.0);
+            put_varint(p, a.0);
         }
         Author::Tool(t) => {
             p.push(2);
@@ -127,19 +148,19 @@ pub fn encode(op: &Op, out: &mut Vec<u8>) {
         }
         Author::Remote(r) => {
             p.push(3);
-            put_varint(&mut p, r.0);
+            put_varint(p, rep(r));
         }
     }
-    put_varint(&mut p, op.group.replica.0);
-    put_varint(&mut p, op.group.counter);
-    put_varint(&mut p, op.time_ms);
+    put_varint(p, rep(op.group.replica));
+    put_varint(p, op.group.counter);
+    put_varint(p, op.time_ms.wrapping_sub(time_base));
     let (tag, pos, text) = match &op.kind {
-        OpKind::Insert { pos, text } => (0u8, *pos, text),
-        OpKind::Delete { pos, text, backward: false } => (1, *pos, text),
-        OpKind::Delete { pos, text, backward: true } => (2, *pos, text),
+        OpKindRef::Insert { pos, text } => (0u8, *pos, text),
+        OpKindRef::Delete { pos, text, backward: false } => (1, *pos, text),
+        OpKindRef::Delete { pos, text, backward: true } => (2, *pos, text),
     };
     p.push(tag);
-    put_varint(&mut p, pos);
+    put_varint(p, pos);
     let (otag, target) = match op.origin {
         OpOrigin::Edit => (0u8, None),
         OpOrigin::Undo(r) => (1, Some(r)),
@@ -149,18 +170,12 @@ pub fn encode(op: &Op, out: &mut Vec<u8>) {
     };
     p.push(otag);
     if let Some(r) = target {
-        put_varint(&mut p, r.start.replica.0);
-        put_varint(&mut p, r.start.seq);
+        put_varint(p, rep(r.start.replica));
+        put_varint(p, r.start.seq);
     }
-    put_varint(&mut p, text.len() as u64);
+    put_varint(p, text.len() as u64);
     p.extend_from_slice(text.as_bytes());
 
-    let start = out.len();
-    out.push(FORMAT_VERSION);
-    put_varint(out, p.len() as u64);
-    out.extend_from_slice(&p);
-    let crc = crc32(&out[start..]);
-    out.extend_from_slice(&crc.to_le_bytes());
 }
 
 /// Decode one record from the start of `buf`. Returns the op and the bytes consumed.
@@ -188,14 +203,16 @@ pub fn decode(buf: &[u8]) -> Result<(Op, usize), DecodeError> {
         return Err(DecodeError::BadChecksum);
     }
     let payload = &buf[r.at..body_end];
-    let op = decode_payload(payload)?;
+    let op = decode_payload(payload, &|x| Some(ReplicaId(x)), 0)?;
     op.validate().map_err(DecodeError::Invalid)?;
     Ok((op, crc_at + 4))
 }
 
-fn decode_payload(payload: &[u8]) -> Result<Op, DecodeError> {
+/// Inverse of [`encode_payload`]: `rep` maps a written replica value back (None: unknown).
+pub(crate) fn decode_payload(payload: &[u8], rep: &dyn Fn(u64) -> Option<ReplicaId>, time_base: u64) -> Result<Op, DecodeError> {
     let mut r = Reader { buf: payload, at: 0 };
-    let replica = ReplicaId(r.varint()?);
+    let replica_of = |r: &mut Reader<'_>| -> Result<ReplicaId, DecodeError> { rep(r.varint()?).ok_or(DecodeError::Invalid("unknown replica")) };
+    let replica = replica_of(&mut r)?;
     let seq = r.varint()?;
     let len = r.varint()?;
     let np = r.varint()?;
@@ -208,7 +225,7 @@ fn decode_payload(payload: &[u8]) -> Result<Op, DecodeError> {
     }
     let mut parents: Vec<OpId> = Vec::with_capacity(np as usize);
     for _ in 0..np {
-        let rep = ReplicaId(r.varint()?);
+        let rep = replica_of(&mut r)?;
         let s = r.varint()?;
         let id = OpId { replica: rep, seq: s };
         // Canonical form: the encoder writes a frontier's ids sorted and unique, so any
@@ -225,11 +242,11 @@ fn decode_payload(payload: &[u8]) -> Result<Op, DecodeError> {
             let t = r.u8()?;
             Author::Tool(ToolKind::from_u8(t).ok_or(DecodeError::BadTag("tool", t))?)
         }
-        3 => Author::Remote(ReplicaId(r.varint()?)),
+        3 => Author::Remote(replica_of(&mut r)?),
         t => return Err(DecodeError::BadTag("author", t)),
     };
-    let group = GroupId { replica: ReplicaId(r.varint()?), counter: r.varint()? };
-    let time_ms = r.varint()?;
+    let group = GroupId { replica: replica_of(&mut r)?, counter: r.varint()? };
+    let time_ms = r.varint()?.wrapping_add(time_base);
     let kind_tag = r.u8()?;
     if kind_tag > 2 {
         return Err(DecodeError::BadTag("kind", kind_tag));
@@ -242,7 +259,7 @@ fn decode_payload(payload: &[u8]) -> Result<Op, DecodeError> {
     let target = if otag == 0 {
         None
     } else {
-        Some(OpRange { start: OpId { replica: ReplicaId(r.varint()?), seq: r.varint()? }, len })
+        Some(OpRange { start: OpId { replica: replica_of(&mut r)?, seq: r.varint()? }, len })
     };
     let tlen = r.varint()?;
     if tlen > MAX_TEXT_BYTES as u64 {

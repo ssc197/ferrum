@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ropey::RopeSlice;
 
 use super::attr::{BASE, Seg};
-use super::{Author, DocKey, EditContext, Frontier, GroupId, Op, OpId, OpKind, OpOrigin, OpRange, OpSink, ReplicaId};
+use super::{Author, DocKey, EditContext, Frontier, GroupId, Op, OpId, OpKindRef, OpOrigin, OpRange, OpRef, OpSink, OpStatus, ReplicaId};
 
 pub(crate) const NONE: u32 = u32::MAX;
 /// Texts at least this long get their own arena chunk and never coalesce.
@@ -68,6 +68,8 @@ pub(crate) enum TextLoc {
     Arena { chunk: u32, off: u32, len: u32 },
     /// The same document-order text as another run (undo / redo / rollback ops).
     Same(u32),
+    /// An open insert run of a multi-cursor burst (text in `OpLog::multi`).
+    Multi,
     Evicted,
 }
 
@@ -300,6 +302,17 @@ struct Open {
     pieces: u32,
 }
 
+/// One open insert run of a multi-cursor burst (see `OpLog::multi_insert`).
+#[derive(Debug)]
+struct MultiOpen {
+    run: u32,
+    node: u64,
+    text: String,
+}
+
+/// Seqs reserved per multi-cursor run (a run grows inside its block; unused seqs are a gap).
+const MULTI_RESERVE: u64 = 256;
+
 struct SinkBox(Box<dyn OpSink>);
 
 impl std::fmt::Debug for SinkBox {
@@ -319,11 +332,20 @@ pub(crate) struct OpLog {
     scratch: String,
     /// Attribution of the open delete run's removed chars, document order.
     scratch_attr: VecDeque<Seg>,
+    /// Open insert runs of a multi-cursor burst, in creation order (= decreasing
+    /// position; they are the last runs of the log). Empty or `open` is None.
+    multi: Vec<MultiOpen>,
     /// Next unit seq: monotonic for the life of the log, never lowered (a truncation
     /// leaves a gap), so an id once handed out — even a pending one — never names
     /// another op.
     next_seq: u64,
     pub committed: usize,
+    /// Committed runs below this were handed out (sink or `take_committed`).
+    delivered: usize,
+    /// `take_committed` was used: undelivered runs are kept for it.
+    pulled: bool,
+    /// Text evictions of runs not delivered yet, done once they are.
+    deferred_evict: Vec<u32>,
     /// Runs below this index never grow again (set by `Buffer::checkpoint(&self)`).
     seal_floor: AtomicUsize,
     authors: Vec<Author>,
@@ -355,11 +377,16 @@ impl OpLog {
             open: None,
             scratch: String::new(),
             scratch_attr: VecDeque::new(),
+            multi: Vec::new(),
             next_seq: 0,
             committed: 0,
+            delivered: 0,
+            pulled: false,
+            deferred_evict: Vec::new(),
             seal_floor: AtomicUsize::new(0),
             authors: vec![Author::Human],
-            replicas: vec![ReplicaId::local()],
+            // One editing session = one fresh replica (see `ReplicaId`).
+            replicas: vec![ReplicaId::random()],
             sink: None,
             holds: Vec::new(),
             next_hold: 1,
@@ -377,6 +404,8 @@ impl OpLog {
 
     pub fn set_sink(&mut self, sink: Option<Box<dyn OpSink>>) {
         self.sink = sink.map(SinkBox);
+        // Ops committed before the sink was installed are not delivered to it.
+        self.delivered = self.committed;
     }
 
     pub fn author(&self, run: &Run) -> Author {
@@ -533,6 +562,13 @@ impl OpLog {
         if origin.kind == OriginKind::Edit
             && attr.is_none()
             && text.len() < LARGE
+            && let Some(res) = self.multi_insert(pos, chars, text, ctx, group, node, now_ms)
+        {
+            return res;
+        }
+        if origin.kind == OriginKind::Edit
+            && attr.is_none()
+            && text.len() < LARGE
             && let Some(i) = self.open_for(node, author, group)
         {
             let r = self.runs[i as usize];
@@ -573,6 +609,99 @@ impl OpLog {
             self.set_text(i, origin, text, None);
         }
         (i, 0)
+    }
+
+    /// Multi-cursor typing: a change set is applied last to first, so within one burst
+    /// every new insert run lies at or below the start of every run opened before it.
+    /// Then the log order of those runs is a valid sequential history with each run's
+    /// stored position unchanged, and they may all stay open: one run per cursor instead
+    /// of one per cursor per keystroke. Each reserves `MULTI_RESERVE` seqs to grow in.
+    /// Returns None (after sealing whatever no longer fits) for the ordinary path.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_insert(&mut self, pos: u64, chars: u64, text: &str, ctx: &EditContext, group: GroupId, node: u64, now_ms: u64) -> Option<(u32, u32)> {
+        let author = self.author_ix(ctx.author);
+        let floor = self.seal_floor.load(Ordering::Relaxed);
+        if self.multi.is_empty() {
+            // Enter: the open single insert run, and an insert at or below its start.
+            let o = self.open.as_ref()?;
+            let r = self.runs[o.run as usize];
+            if r.kind != RunKind::Ins
+                || (o.run as usize) < floor
+                || o.node != node
+                || r.author != author
+                || r.group != group
+                || pos > r.pos
+                || r.seq + r.len as u64 != self.next_seq
+                || r.len as u64 + chars > MULTI_RESERVE
+                || self.scratch.len() > MAX_OPEN
+            {
+                return None;
+            }
+            let run = o.run;
+            self.open = None;
+            let t = std::mem::take(&mut self.scratch);
+            self.runs[run as usize].text = TextLoc::Multi;
+            self.multi.push(MultiOpen { run, node, text: t });
+            self.next_seq = r.seq + MULTI_RESERVE;
+            return Some(self.multi_new(pos, chars, text, ctx, group, node, now_ms));
+        }
+        let first = self.multi[0].run as usize;
+        let r0 = self.runs[first];
+        if first < floor || self.multi[0].node != node || r0.author != author || r0.group != group {
+            self.seal();
+            return None;
+        }
+        // The current end of run k is its stored end shifted by the runs opened after it
+        // (all of them lie before it in the document).
+        let mut shift = 0u64;
+        let mut hit = None;
+        for k in (0..self.multi.len()).rev() {
+            let r = &self.runs[self.multi[k].run as usize];
+            if r.pos + r.len as u64 + shift == pos {
+                hit = Some(k);
+                break;
+            }
+            shift += r.len as u64;
+        }
+        if let Some(k) = hit {
+            let i = self.multi[k].run;
+            let r = self.runs[i as usize];
+            if r.len as u64 + chars > MULTI_RESERVE || self.multi[k].text.len() > MAX_OPEN {
+                self.seal();
+                return None;
+            }
+            self.multi[k].text.push_str(text);
+            let run = &mut self.runs[i as usize];
+            let unit = run.len;
+            run.len += chars as u32;
+            run.own_bytes += text.len() as u32;
+            return Some((i, unit));
+        }
+        let lowest = self.runs[self.multi.last().unwrap().run as usize].pos;
+        if pos <= lowest {
+            return Some(self.multi_new(pos, chars, text, ctx, group, node, now_ms));
+        }
+        self.seal();
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multi_new(&mut self, pos: u64, chars: u64, text: &str, ctx: &EditContext, group: GroupId, node: u64, now_ms: u64) -> (u32, u32) {
+        let i = self.new_run(RunKind::Ins, pos, chars as u32, ctx, group, Origin::EDIT, now_ms);
+        self.next_seq = self.runs[i as usize].seq + MULTI_RESERVE;
+        let run = &mut self.runs[i as usize];
+        run.text = TextLoc::Multi;
+        run.own_bytes = text.len() as u32;
+        self.multi.push(MultiOpen { run: i, node, text: text.to_string() });
+        (i, 0)
+    }
+
+    fn is_open(&self, i: u32) -> bool {
+        self.open.as_ref().is_some_and(|o| o.run == i) || self.multi.iter().any(|m| m.run == i)
+    }
+
+    fn open_count(&self) -> usize {
+        usize::from(self.open.is_some()) + self.multi.len()
     }
 
     /// Text storage of a sealed run created with known text.
@@ -697,6 +826,10 @@ impl OpLog {
 
     /// Stop the open run from growing: move its text and attribution to the arena / pool.
     pub fn seal(&mut self) {
+        for m in std::mem::take(&mut self.multi) {
+            let loc = self.arena.push(&m.text);
+            self.runs[m.run as usize].text = loc;
+        }
         let Some(o) = self.open.take() else { return };
         let i = o.run as usize;
         let kind = self.runs[i].kind;
@@ -730,6 +863,10 @@ impl OpLog {
                 }
                 TextLoc::Arena { chunk, off, len } => return Ok(Cow::Borrowed(self.arena.get(chunk, off, len))),
                 TextLoc::Same(j) => i = j,
+                TextLoc::Multi => {
+                    let m = self.multi.iter().find(|m| m.run == i).expect("multi run is open");
+                    return Ok(Cow::Borrowed(m.text.as_str()));
+                }
                 TextLoc::Evicted => return Err(LogError::Evicted),
             }
         }
@@ -743,7 +880,7 @@ impl OpLog {
             match r.text {
                 TextLoc::Arena { chunk, off, len } => return Ok(self.arena.shared(chunk, off, len)),
                 TextLoc::Same(j) => i = j,
-                TextLoc::Open => return Ok(Shared::Owned(self.text(i)?.into_owned())),
+                TextLoc::Open | TextLoc::Multi => return Ok(Shared::Owned(self.text(i)?.into_owned())),
                 TextLoc::Evicted => return Err(LogError::Evicted),
             }
         }
@@ -779,7 +916,12 @@ impl OpLog {
 
     /// Release the text owned by run `i` (undo budget).
     pub fn evict_text(&mut self, i: u32) {
-        if self.open.as_ref().is_some_and(|o| o.run == i) {
+        if self.is_open(i) {
+            return;
+        }
+        if (i as usize) >= self.delivered && (self.sink.is_some() || self.pulled) {
+            // Its consumer has not seen it yet: evict after delivery.
+            self.deferred_evict.push(i);
             return;
         }
         let r = self.runs[i as usize];
@@ -816,7 +958,7 @@ impl OpLog {
                     }
                 }
             },
-            TextLoc::Evicted | TextLoc::Open => debug_assert!(referrers.is_empty(), "run {i} has referrers but no text"),
+            TextLoc::Evicted | TextLoc::Open | TextLoc::Multi => debug_assert!(referrers.is_empty(), "run {i} has referrers but no text"),
         }
         let r = &mut self.runs[i as usize];
         r.text = TextLoc::Evicted;
@@ -858,6 +1000,11 @@ impl OpLog {
             self.scratch.clear();
             self.scratch_attr.clear();
         }
+        if self.multi.iter().any(|m| m.run as usize >= to) {
+            // Callers seal before truncating; never keep a half-truncated burst.
+            debug_assert!(false, "truncating open multi-cursor runs");
+            self.seal();
+        }
         for i in (to..self.runs.len()).rev() {
             match self.runs[i].text {
                 TextLoc::Arena { chunk, len, .. } => self.arena.release(chunk, len),
@@ -879,6 +1026,8 @@ impl OpLog {
         // `next_seq` stays: the dropped ids were visible (frontier, attribution) and
         // must never be reused for different ops.
         self.committed = self.committed.min(to);
+        self.delivered = self.delivered.min(to);
+        self.deferred_evict.retain(|&i| (i as usize) < to);
         self.truncations.push(to);
         let f = self.seal_floor.load(Ordering::Relaxed);
         self.seal_floor.store(f.min(to), Ordering::Relaxed);
@@ -902,42 +1051,72 @@ impl OpLog {
             return;
         }
         let floor = self.seal_floor.load(Ordering::Relaxed);
-        if self.open.as_ref().is_some_and(|o| (o.run as usize) < floor) {
+        if self.open.as_ref().is_some_and(|o| (o.run as usize) < floor) || self.multi.first().is_some_and(|m| (m.run as usize) < floor) {
             self.seal();
         }
-        let end = self.runs.len() - usize::from(self.open.is_some());
+        let end = self.runs.len() - self.open_count();
         if self.committed >= end {
             return;
-        }
-        if self.sink.is_some() {
-            let mut ops = Vec::with_capacity(end - self.committed);
-            for i in self.committed..end {
-                match self.materialize(i as u32) {
-                    Ok(op) => ops.push(op),
-                    Err(e) => {
-                        debug_assert!(false, "committed op {i} has no text: {e}");
-                        log::error!("op log: committed op {i} has no text ({e}); not delivered");
-                    }
-                }
-            }
-            let doc = self.doc;
-            if let Some(s) = self.sink.as_mut() {
-                s.0.committed(doc, &ops);
-            }
         }
         self.committed = end;
     }
 
-    /// Seal the open run and commit what can be committed.
-    pub fn flush(&mut self) {
-        self.seal();
-        self.try_commit();
+    /// Hand every committed, undelivered run to the sink as one batch. The cursor moves
+    /// BEFORE the call, so a sink that panics never sees the same ops twice.
+    pub fn deliver(&mut self) {
+        if self.sink.is_none() || self.delivered >= self.committed {
+            return;
+        }
+        let range = self.take_range();
+        let mut ops = Vec::with_capacity(range.len());
+        for i in range {
+            match self.materialize(i as u32) {
+                Ok(op) => ops.push(op),
+                Err(e) => {
+                    debug_assert!(false, "committed op {i} has no text: {e}");
+                    log::error!("op log: committed op {i} has no text ({e}); not delivered");
+                }
+            }
+        }
+        let doc = self.doc;
+        if let Some(s) = self.sink.as_mut() {
+            s.0.committed(doc, &ops);
+        }
+        self.evict_deferred();
     }
 
-    /// The full [`Op`] of run `i`.
-    pub fn materialize(&self, i: u32) -> Result<Op, LogError> {
+    /// Perform the evictions deferred until delivery (runs handed out by now).
+    pub fn evict_deferred(&mut self) {
+        if self.deferred_evict.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for i in std::mem::take(&mut self.deferred_evict) {
+            if (i as usize) < self.delivered {
+                self.evict_text(i);
+            } else {
+                keep.push(i);
+            }
+        }
+        self.deferred_evict = keep;
+    }
+
+    /// Mark that a puller consumes committed ops (undelivered text is kept for it).
+    pub fn set_pulled(&mut self) {
+        self.pulled = true;
+    }
+
+    /// The committed runs not handed out yet; marks them handed out.
+    pub fn take_range(&mut self) -> std::ops::Range<usize> {
+        let r = self.delivered..self.committed;
+        self.delivered = self.committed;
+        r
+    }
+
+    /// Run `i` as a borrowed op (its text is not copied).
+    pub fn op_ref(&self, i: u32) -> Result<OpRef<'_>, LogError> {
         let r = &self.runs[i as usize];
-        let text = self.text(i)?.into_owned();
+        let text = self.text(i)?;
         let parents = if i == 0 {
             Frontier::empty()
         } else {
@@ -945,9 +1124,9 @@ impl OpLog {
             Frontier::one(OpId { replica: self.replica(p), seq: p.seq + p.len as u64 - 1 })
         };
         let kind = match r.kind {
-            RunKind::Ins => OpKind::Insert { pos: r.pos, text },
-            RunKind::DelF => OpKind::Delete { pos: r.pos, text, backward: false },
-            RunKind::DelB => OpKind::Delete { pos: r.pos, text, backward: true },
+            RunKind::Ins => OpKindRef::Insert { pos: r.pos, text },
+            RunKind::DelF => OpKindRef::Delete { pos: r.pos, text, backward: false },
+            RunKind::DelB => OpKindRef::Delete { pos: r.pos, text, backward: true },
         };
         let origin = if r.origin.kind == OriginKind::Edit {
             OpOrigin::Edit
@@ -961,7 +1140,7 @@ impl OpLog {
                 OriginKind::Rollback => OpOrigin::Rollback(range),
             }
         };
-        Ok(Op {
+        Ok(OpRef {
             id: OpId { replica: self.replica(r), seq: r.seq },
             len: r.len as u64,
             parents,
@@ -973,6 +1152,17 @@ impl OpLog {
         })
     }
 
+    /// Seal the open run and commit what can be committed.
+    pub fn flush(&mut self) {
+        self.seal();
+        self.try_commit();
+    }
+
+    /// The full [`Op`] of run `i`.
+    pub fn materialize(&self, i: u32) -> Result<Op, LogError> {
+        Ok(self.op_ref(i)?.to_op())
+    }
+
     /// The run containing unit op `id`.
     pub fn find(&self, id: OpId) -> Option<(u32, u32)> {
         let i = self.runs.partition_point(|r| r.seq + r.len as u64 <= id.seq);
@@ -981,6 +1171,31 @@ impl OpLog {
             return None;
         }
         Some((i as u32, (id.seq - r.seq) as u32))
+    }
+
+    /// This log's own replica (the session's).
+    pub fn own_replica(&self) -> ReplicaId {
+        self.replicas[0]
+    }
+
+    pub fn status(&self, id: OpId) -> OpStatus {
+        if id.replica != self.own_replica() {
+            return OpStatus::Unknown;
+        }
+        match self.find(id) {
+            Some((run, _)) if (run as usize) < self.committed => OpStatus::Committed,
+            Some(_) => OpStatus::Pending,
+            None if id.seq < self.next_seq => OpStatus::Discarded,
+            None => OpStatus::Unknown,
+        }
+    }
+
+    /// The latest committed unit op (empty: none).
+    pub fn committed_frontier(&self) -> Frontier {
+        match self.committed.checked_sub(1).map(|i| &self.runs[i]) {
+            None => Frontier::empty(),
+            Some(r) => Frontier::one(OpId { replica: self.replica(r), seq: r.seq + r.len as u64 - 1 }),
+        }
     }
 
     pub fn frontier(&self) -> Frontier {
@@ -997,12 +1212,13 @@ impl OpLog {
             units: self.runs.iter().map(|r| r.len as u64).sum(),
             committed: self.committed,
             pending: self.runs.len() - self.committed,
-            text_bytes: self.arena.bytes + self.scratch.len(),
+            text_bytes: self.arena.bytes + self.scratch.len() + self.multi.iter().map(|m| m.text.len()).sum::<usize>(),
             heap_bytes: self.runs.capacity() * std::mem::size_of::<Run>()
                 + self.arena.heap()
                 + self.pool.capacity() * std::mem::size_of::<Seg>()
                 + self.scratch.capacity()
-                + self.scratch_attr.capacity() * std::mem::size_of::<Seg>(),
+                + self.scratch_attr.capacity() * std::mem::size_of::<Seg>()
+                + self.multi.iter().map(|m| m.text.capacity()).sum::<usize>(),
             authors: self.authors_seen(),
             evicted_runs: evicted,
         }
@@ -1083,3 +1299,35 @@ fn push_front_seg(d: &mut VecDeque<Seg>, s: Seg) {
     }
     d.push_front(s);
 }
+
+/// Committed ops not handed out yet, borrowed from the log
+/// ([`Buffer::take_committed`](crate::Buffer::take_committed)).
+pub struct CommittedOps<'a> {
+    log: &'a OpLog,
+    next: usize,
+    end: usize,
+}
+
+impl<'a> CommittedOps<'a> {
+    pub(crate) fn new(log: &'a OpLog, range: std::ops::Range<usize>) -> Self {
+        CommittedOps { log, next: range.start, end: range.end }
+    }
+}
+
+impl<'a> Iterator for CommittedOps<'a> {
+    type Item = Result<OpRef<'a>, LogError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        self.next += 1;
+        Some(self.log.op_ref((self.next - 1) as u32))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.end - self.next, Some(self.end - self.next))
+    }
+}
+
+impl ExactSizeIterator for CommittedOps<'_> {}

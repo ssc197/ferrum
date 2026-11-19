@@ -16,7 +16,8 @@ use crate::oplog::attr::{self, AttrMap, Seg};
 use crate::oplog::log::{NONE, OpLog, Origin, OriginKind, RunKind};
 use crate::oplog::revert;
 use crate::oplog::{
-    AttrSource, Attribution, Author, DocKey, EditContext, Frontier, GroupId, LineAttribution, LogError, Op, OpLogStats, OpSink,
+    AttrSource, Attribution, Author, CommittedOps, DocKey, DocumentId, EditContext, Frontier, GroupId, LineAttribution, LogError, Op, OpId,
+    OpLogStats, OpSink, OpStatus, ReplicaId,
     RevertConflict, RevertError,
 };
 use crate::save::{SaveError, SaveOptions};
@@ -416,6 +417,8 @@ pub struct Buffer {
     ctx: EditContext,
     /// Scratch for removed attribution segments (no allocation per keystroke).
     seg_buf: Vec<Seg>,
+    /// Path-independent identity of the document (journal header).
+    document_id: DocumentId,
 }
 
 impl Default for Buffer {
@@ -448,6 +451,7 @@ impl Buffer {
             attr: AttrMap::new(0),
             ctx: EditContext::default(),
             seg_buf: Vec::new(),
+            document_id: DocumentId::random(),
         }
     }
 
@@ -1542,16 +1546,63 @@ impl Buffer {
         DocKey(self.id)
     }
 
+    /// The document's path-independent identity (random for a new buffer).
+    pub fn document_id(&self) -> DocumentId {
+        self.document_id
+    }
+
+    /// Adopt a persisted document identity. Only before the first edit (returns false and
+    /// changes nothing afterwards): ops already recorded belong to the old identity.
+    pub fn set_document_id(&mut self, id: DocumentId) -> bool {
+        if self.log.len() > 0 {
+            return false;
+        }
+        self.document_id = id;
+        true
+    }
+
+    /// The replica of this editing session: every op this buffer records has it.
+    pub fn replica(&self) -> ReplicaId {
+        self.log.own_replica()
+    }
+
+    /// Whether `id` names a committed, pending, discarded or unknown op of this log.
+    pub fn op_status(&self, id: OpId) -> OpStatus {
+        self.log.status(id)
+    }
+
+    /// The latest committed unit op (what a journal may reference; [`Buffer::frontier`]
+    /// can name pending ops).
+    pub fn committed_frontier(&self) -> Frontier {
+        self.log.committed_frontier()
+    }
+
     /// Deliver committed ops to `sink` from now on (ops committed earlier are not
-    /// re-delivered). Without a sink committing costs nothing.
+    /// delivered to it), in batches at [`Buffer::flush_ops`] and [`Buffer::commit`] only;
+    /// see [`OpSink`] for the contract. While a sink (or a [`Buffer::take_committed`]
+    /// puller) is attached, the text of ops not handed out yet is kept even if the undo
+    /// budget drops their history. Without either, committing costs nothing.
     pub fn set_op_sink(&mut self, sink: Option<Box<dyn OpSink>>) {
         self.log.set_sink(sink);
     }
 
-    /// Seal the growing op run and commit (deliver) every op that can be committed. The
-    /// journal calls this on its timer; typing alone keeps the last run open.
+    /// Seal the growing op run, commit every op that can be committed and deliver the
+    /// undelivered ones to the sink as one batch. The journal calls this on its timer;
+    /// typing alone keeps the last run open and never calls the sink.
     pub fn flush_ops(&mut self) {
         self.log.flush();
+        self.log.deliver();
+    }
+
+    /// Seal the growing run and take the committed ops not handed out yet (to the sink
+    /// or by an earlier call), borrowed: nothing is copied until the caller encodes them
+    /// ([`encode_ref`](crate::oplog::encode_ref)). Shares the delivery cursor with the sink.
+    pub fn take_committed(&mut self) -> CommittedOps<'_> {
+        self.log.set_pulled();
+        self.log.evict_deferred();
+        self.log.flush();
+        let range = self.log.take_range();
+        CommittedOps::new(&self.log, range)
     }
 
     /// The latest unit op (empty: no ops since the base text).
@@ -1938,6 +1989,7 @@ impl Buffer {
             self.log.release_hold(t);
             self.after_hold_change();
             self.log.try_commit();
+            self.log.deliver();
             self.enforce_undo_budget();
         }
     }
