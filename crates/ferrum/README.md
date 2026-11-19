@@ -187,8 +187,15 @@ text). The result text is byte-identical. Rule: newline-normalise the new text; 
 common prefix / suffix; a single-line remainder is char-diffed (Myers, ≤ 256 changed chars,
 lines ≤ 4000 chars); a multi-line one is trimmed to whole lines, line-diffed (Myers, ≤ 1000
 changed lines), and lines paired within equal-sized changed blocks are char-diffed; past the
-line bound equal line counts are paired in order (a reindent), otherwise — or past a 50 ms
-budget per call, or above 16 MiB — the trimmed replacement is applied as given.
+line bound equal line counts are paired in order (a reindent), otherwise — or above 16 MiB —
+the trimmed replacement is applied as given. Cost model (a piece costs ~150 B of log
+whatever its size): a paired block with more than half its lines changed is replaced line
+by line (trimmed, no char diff), and as one replacement when over 90% of the changed lines'
+bytes differ; pieces split by ≤ 3 equal chars on a line are merged; at most 5000 pieces per
+call and 32 per KB of the replacement (merging across the shortest equal runs); the 50 ms
+budget is checked every few thousand units of work and, once spent, the rest is emitted as
+trimmed per-line / block replacements; no piece boundary inside a grapheme cluster. All of
+it runs synchronously on the UI thread (bounded: the budget plus linear passes).
 with the author mapped from `origin` (`User` / `Command` -> `Human`, `Lsp` -> `Tool(LspOther)`,
 `Search`, `Scm`, `SaveHook`, `Reload`, `Virtual` -> the matching `Tool`) and a fresh `GroupId`;
 wrap calls in `wb.with_edit_context(EditContext::new(author, group), |wb| ..)` to choose both —

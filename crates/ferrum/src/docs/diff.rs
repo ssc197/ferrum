@@ -255,6 +255,26 @@ pub fn diff_ropes(old: &Rope, new: &Rope) -> Vec<TextEdit> {
 }
 
 // ---------------------------------------------------------------------------- minimal edits
+//
+// Cost model. A piece (one replacement the buffer applies) costs about a run record plus an
+// attribution split in the op log (~150 B) whatever its size; text that is deleted and
+// re-inserted costs its bytes twice and loses its attribution. So small edits inside mostly
+// unchanged text are worth finding exactly, and a region where most of the text changed is
+// cheaper — and no less truthful — as a few coarse replacements:
+// - a region whose changed lines are paired one to one is char-diffed only when at most
+//   half of its lines changed; past that each changed line is one (trimmed) replacement,
+//   and when nearly every byte of the changed lines differs, the block is one replacement;
+// - a chain of `SHORT_CHAIN`+ pieces separated by equal runs of at most `SHORT_GAP` chars on
+//   one line is merged (a shredded line is one piece, not a dozen; spacing fixes around a
+//   few operators stay exact);
+// - the pieces of one call never cost more than `MAX_PIECES` ops (an insertion or deletion
+//   is one, a replacement two), nor more than `PIECES_PER_KB` per KB of the replacement
+//   given: past that, pieces separated by the shortest equal runs are merged until it fits;
+// - the wall-clock budget is checked every few thousand units of work (a snake step, a
+//   diagonal, a line); once it passes nothing more is refined: the rest of the input is
+//   emitted as trimmed per-line or whole-block replacements (linear time);
+// - a piece boundary never falls inside a grapheme cluster (a base char and its combining
+//   marks, emoji modifier / ZWJ sequences, flags) unless the caller's own edit does.
 
 /// Replacements larger than this (old or new side, bytes) are applied as given.
 pub const MAX_MINIMIZE_BYTES: usize = 16 << 20;
@@ -267,12 +287,56 @@ const MAX_CHAR_D: usize = 256;
 const MAX_CHAR_TOKENS: usize = 4000;
 /// Wall-clock budget of one [`minimize`] call; past it, replacements are only trimmed.
 const BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+/// Most ops (a pure insertion or deletion is one, a replacement two) the pieces of one call
+/// cost in the log, beyond two per edit given.
+pub const MAX_PIECES: usize = 5000;
+/// Most ops per KB of a replacement (old + new bytes), and the least ever allowed.
+const PIECES_PER_KB: usize = 100;
+const MIN_PIECES: usize = 32;
+/// A chain of at least `SHORT_CHAIN` pieces separated by at most `SHORT_GAP` equal chars
+/// (no newline) becomes one piece.
+const SHORT_GAP: usize = 3;
+const SHORT_CHAIN: usize = 6;
+/// Above this share (per mille) of changed lines in a region, lines are replaced
+/// whole (trimmed) instead of char-diffed.
+const LINES_COARSE: usize = 500;
+/// Above this share (per mille) of changed bytes in the changed lines, the block is one
+/// replacement.
+const BYTES_WHOLE: usize = 900;
+/// Work units between two clock reads.
+const TICK: u32 = 4096;
+
+/// The wall-clock budget of one call, read every `TICK` units of work.
+struct Budget {
+    deadline: std::time::Instant,
+    work: u32,
+    expired: bool,
+}
+
+impl Budget {
+    fn new(d: std::time::Duration) -> Budget {
+        Budget { deadline: std::time::Instant::now() + d, work: 0, expired: false }
+    }
+
+    /// Account `n` units of work; true once the budget is spent.
+    #[inline]
+    fn tick(&mut self, n: usize) -> bool {
+        if !self.expired {
+            self.work = self.work.saturating_add(n as u32 + 1);
+            if self.work >= TICK {
+                self.work = 0;
+                self.expired = std::time::Instant::now() > self.deadline;
+            }
+        }
+        self.expired
+    }
+}
 
 /// Equal runs `(a_start, b_start, len)` of a shortest edit script turning `a` into `b`
 /// (Myers' O(ND) greedy algorithm), or `None` when more than `max_d` insertions +
-/// deletions are needed or `deadline` passed. Memory: `(D + 1)²` 4-byte entries.
-fn myers<T: PartialEq>(a: &[T], b: &[T], max_d: usize, deadline: std::time::Instant) -> Option<Vec<(usize, usize, usize)>> {
-    if a.len() >= i32::MAX as usize / 2 || b.len() >= i32::MAX as usize / 2 {
+/// deletions are needed or the budget ran out. Memory: `(D + 1)²` 4-byte entries.
+fn myers<T: PartialEq>(a: &[T], b: &[T], max_d: usize, budget: &mut Budget) -> Option<Vec<(usize, usize, usize)>> {
+    if a.len() >= i32::MAX as usize / 2 || b.len() >= i32::MAX as usize / 2 || budget.tick(0) {
         return None;
     }
     let (n, m) = (a.len() as isize, b.len() as isize);
@@ -303,19 +367,20 @@ fn myers<T: PartialEq>(a: &[T], b: &[T], max_d: usize, deadline: std::time::Inst
     let mut trace: Vec<i32> = Vec::new();
     let mut end = None;
     for d in 0..=max_d {
-        if d & 31 == 31 && std::time::Instant::now() > deadline {
-            return None;
-        }
         let mut k = -d;
         while k <= d {
-            let x = if d == 0 {
-                snake(0, 0)
+            let (x, from) = if d == 0 {
+                (snake(0, 0), 0)
             } else {
                 match pick(&|kk| v[at(kk)], k, d) {
-                    Some((x0, _)) => snake(x0, x0 - k),
-                    None => -1,
+                    Some((x0, _)) => (snake(x0, x0 - k), x0),
+                    None => (-1, -1),
                 }
             };
+            // Every diagonal and snake step is work: the budget is honoured mid-round.
+            if budget.tick((x - from).max(0) as usize) {
+                return None;
+            }
             v[at(k)] = x;
             k += 2;
         }
@@ -365,15 +430,45 @@ fn hunks(eq: &[(usize, usize, usize)], n: usize, m: usize) -> Vec<(std::ops::Ran
     out
 }
 
-/// Common prefix / suffix (bytes, on char boundaries) of `a` and `b`, not overlapping.
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Whether byte `i` of `s` (a char boundary) is a grapheme cluster boundary, with the
+/// engine's cluster rules (`ferrum_text::chars`): not before a combining mark / variation
+/// selector / emoji modifier / ZWJ, not after a ZWJ, not inside a run of regional
+/// indicators (flags).
+/// The ends of `s` are boundaries.
+fn is_cluster_boundary(s: &str, i: usize) -> bool {
+    if i == 0 || i >= s.len() {
+        return true;
+    }
+    let (Some(p), Some(n)) = (s[..i].chars().next_back(), s[i..].chars().next()) else { return true };
+    if n == '\n' || p == '\n' {
+        return true;
+    }
+    if ferrum_text::chars::is_extend(n) || n == '\u{200D}' || p == '\u{200D}' {
+        return false;
+    }
+    // Never between two regional indicators: which of them pair into flags depends on
+    // text before `s` (a substring), so a run of them is kept whole.
+    !(is_regional_indicator(p) && is_regional_indicator(n))
+}
+
+/// Common prefix / suffix (bytes) of `a` and `b`, not overlapping, ending on grapheme
+/// cluster boundaries of both (so no piece starts or ends inside a cluster).
 fn trim_common(a: &str, b: &str) -> (usize, usize) {
     let mut p = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    while !(a.is_char_boundary(p) && b.is_char_boundary(p)) {
+    while !(a.is_char_boundary(p) && b.is_char_boundary(p) && is_cluster_boundary(a, p) && is_cluster_boundary(b, p)) {
         p -= 1;
     }
     let limit = a.len().min(b.len()) - p;
     let mut s = a.bytes().rev().zip(b.bytes().rev()).take(limit).take_while(|(x, y)| x == y).count();
-    while !(a.is_char_boundary(a.len() - s) && b.is_char_boundary(b.len() - s)) {
+    while !(a.is_char_boundary(a.len() - s)
+        && b.is_char_boundary(b.len() - s)
+        && is_cluster_boundary(a, a.len() - s)
+        && is_cluster_boundary(b, b.len() - s))
+    {
         s -= 1;
     }
     (p, s)
@@ -404,14 +499,26 @@ fn lines_of(s: &str) -> Vec<Line<'_>> {
         .collect()
 }
 
+type Piece = (std::ops::Range<usize>, String);
+
 /// Minimal-edit builder for one replacement of `old` (at byte `base`) by `new`.
 struct Minimizer<'o> {
-    out: &'o mut Vec<(std::ops::Range<usize>, String)>,
-    deadline: std::time::Instant,
+    out: &'o mut Vec<Piece>,
+    budget: &'o mut Budget,
 }
 
 impl Minimizer<'_> {
-    /// `old` at `base` becomes `new`: trimmed, then char-diffed when small enough.
+    /// `old` at `base` becomes `new`, as one piece trimmed to what differs.
+    fn trimmed(&mut self, base: usize, old: &str, new: &str) {
+        let (p, s) = trim_common(old, new);
+        let (o, n) = (&old[p..old.len() - s], &new[p..new.len() - s]);
+        if !(o.is_empty() && n.is_empty()) {
+            self.out.push((base + p..base + p + o.len(), n.to_string()));
+        }
+    }
+
+    /// `old` at `base` becomes `new`: trimmed, then char-diffed when small enough and the
+    /// budget allows.
     fn chars(&mut self, base: usize, old: &str, new: &str) {
         let (p, s) = trim_common(old, new);
         let (o, n) = (&old[p..old.len() - s], &new[p..new.len() - s]);
@@ -424,7 +531,7 @@ impl Minimizer<'_> {
         }
         let (oc, nc): (Vec<char>, Vec<char>) = (o.chars().collect(), n.chars().collect());
         let eq = (oc.len() <= MAX_CHAR_TOKENS && nc.len() <= MAX_CHAR_TOKENS)
-            .then(|| myers(&oc, &nc, MAX_CHAR_D, self.deadline))
+            .then(|| myers(&oc, &nc, MAX_CHAR_D, self.budget))
             .flatten();
         let Some(eq) = eq else {
             self.out.push((base..base + o.len(), n.to_string()));
@@ -433,14 +540,42 @@ impl Minimizer<'_> {
         // Byte offset of every char boundary (index = char index).
         let bytes = |s: &str| s.char_indices().map(|(i, _)| i).chain(std::iter::once(s.len())).collect::<Vec<_>>();
         let (ob, nb) = (bytes(o), bytes(n));
-        for (ar, br) in hunks(&eq, oc.len(), nc.len()) {
+        // Widen every hunk over the equal chars around it to cluster boundaries of both
+        // sides (merging hunks that meet): a hunk never splits a cluster.
+        // Widening only crosses equal chars: it stops at the neighbouring hunk, and a hunk
+        // that reaches its neighbour without finding a boundary is merged with it.
+        let raw = hunks(&eq, oc.len(), nc.len());
+        let mut hs: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+        for (k, (ar0, br0)) in raw.iter().enumerate() {
+            let (mut ar, mut br) = (ar0.clone(), br0.clone());
+            let (la, lb) = hs.last().map_or((0, 0), |(pa, pb)| (pa.end, pb.end));
+            while ar.start > la && br.start > lb && !(is_cluster_boundary(o, ob[ar.start]) && is_cluster_boundary(n, nb[br.start])) {
+                ar.start -= 1;
+                br.start -= 1;
+            }
+            let (ra, rb) = raw.get(k + 1).map_or((oc.len(), nc.len()), |(a, b)| (a.start, b.start));
+            while ar.end < ra && br.end < rb && !(is_cluster_boundary(o, ob[ar.end]) && is_cluster_boundary(n, nb[br.end])) {
+                ar.end += 1;
+                br.end += 1;
+            }
+            let boundary_at_start = is_cluster_boundary(o, ob[ar.start]) && is_cluster_boundary(n, nb[br.start]);
+            match hs.last_mut() {
+                Some((pa, pb)) if ar.start <= pa.end || br.start <= pb.end || !boundary_at_start => {
+                    pa.end = ar.end;
+                    pb.end = br.end;
+                }
+                _ => hs.push((ar, br)),
+            }
+        }
+        for (ar, br) in hs {
             self.out.push((base + ob[ar.start]..base + ob[ar.end], n[nb[br.start]..nb[br.end]].to_string()));
         }
     }
 
-    /// `old` at `base` becomes `new` (multi-line): line diff, then chars within changed lines.
+    /// `old` at `base` becomes `new` (multi-line): line diff, then the changed blocks.
     fn lines(&mut self, base: usize, old: &str, new: &str) {
         let (ol, nl) = (lines_of(old), lines_of(new));
+        self.budget.tick(ol.len() + nl.len());
         let offsets = |ls: &[Line<'_>]| {
             let mut v = Vec::with_capacity(ls.len() + 1);
             let mut at = 0;
@@ -452,61 +587,207 @@ impl Minimizer<'_> {
             v
         };
         let (oo, no) = (offsets(&ol), offsets(&nl));
-        let hs = match myers(&ol, &nl, MAX_LINE_D, self.deadline) {
+        let hs = match myers(&ol, &nl, MAX_LINE_D, self.budget) {
             Some(eq) => hunks(&eq, ol.len(), nl.len()),
-            // Too different for the bounded line diff: a reindent keeps its line count, so
-            // pair the lines in order; anything else is one (trimmed) replacement.
+            // Too different for the bounded line diff (or out of time): a reindent keeps
+            // its line count, so pair the lines in order; anything else is one (trimmed)
+            // replacement.
             None if ol.len() == nl.len() => vec![(0..ol.len(), 0..nl.len())],
             None => {
-                self.out.push((base..base + old.len(), new.to_string()));
+                self.trimmed(base, old, new);
                 return;
             }
         };
+        // Share of the region's lines that changed: past LINES_COARSE, changed lines are
+        // replaced whole rather than char-diffed.
+        let changed: usize = hs
+            .iter()
+            .map(|(a, b)| if a.len() == b.len() { a.clone().filter(|&i| ol[i] != nl[b.start + i - a.start]).count() } else { a.len().max(b.len()) })
+            .sum();
+        let coarse = changed * 1000 > ol.len().max(nl.len()) * LINES_COARSE;
         for (ar, br) in hs {
             if ar.len() == br.len() {
-                for (i, j) in ar.zip(br) {
-                    if ol[i] != nl[j] {
-                        // Trimming is linear; only the char diff inside is time-bounded.
-                        self.chars(base + oo[i], ol[i].s, nl[j].s);
-                    }
-                }
+                self.paired(base, old, new, (&ol, &nl), (&oo, &no), ar, br.start, coarse);
+            } else if self.budget.tick(0) {
+                self.trimmed(base + oo[ar.start], &old[oo[ar.start]..oo[ar.end]], &new[no[br.start]..no[br.end]]);
             } else {
                 self.chars(base + oo[ar.start], &old[oo[ar.start]..oo[ar.end]], &new[no[br.start]..no[br.end]]);
             }
         }
     }
+
+    /// Lines `ar` of `old` paired one to one with the lines from `b0` of `new`.
+    #[allow(clippy::too_many_arguments)]
+    fn paired(
+        &mut self,
+        base: usize,
+        old: &str,
+        new: &str,
+        (ol, nl): (&[Line<'_>], &[Line<'_>]),
+        (oo, no): (&[usize], &[usize]),
+        ar: std::ops::Range<usize>,
+        b0: usize,
+        coarse: bool,
+    ) {
+        let mut changed = Vec::new();
+        let (mut diff_bytes, mut all_bytes) = (0usize, 0usize);
+        for i in ar.clone() {
+            let (a, b) = (ol[i].s, nl[b0 + i - ar.start].s);
+            if ol[i] != nl[b0 + i - ar.start] {
+                let (p, s) = trim_common(a, b);
+                diff_bytes += a.len() + b.len() - 2 * (p + s);
+                all_bytes += a.len() + b.len();
+                changed.push(i);
+            }
+        }
+        self.budget.tick(ar.len());
+        let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else { return };
+        if changed.len() >= 2 && diff_bytes * 1000 > all_bytes * BYTES_WHOLE {
+            // Nearly everything in the changed lines differs: one replacement.
+            let (j0, j1) = (b0 + first - ar.start, b0 + last - ar.start);
+            self.trimmed(base + oo[first], &old[oo[first]..oo[last + 1]], &new[no[j0]..no[j1 + 1]]);
+            return;
+        }
+        for i in changed {
+            let b = nl[b0 + i - ar.start].s;
+            if coarse || self.budget.tick(0) {
+                self.trimmed(base + oo[i], ol[i].s, b);
+            } else {
+                self.chars(base + oo[i], ol[i].s, b);
+            }
+        }
+    }
+}
+
+/// Merge chains of at least `SHORT_CHAIN` consecutive pieces (of one edit, over `old` at
+/// `base`) each separated by at most `SHORT_GAP` equal chars on one line: a line the char
+/// diff shredded into many tiny pieces becomes one; a few separate small edits (spacing
+/// around operators) stay exact.
+fn merge_short_gaps(old: &str, base: usize, pieces: &mut Vec<Piece>) {
+    if pieces.len() < SHORT_CHAIN {
+        return;
+    }
+    let short = |a: &Piece, b: &Piece| {
+        let gap = &old[a.0.end - base..b.0.start - base];
+        gap.chars().nth(SHORT_GAP).is_none() && !gap.contains('\n')
+    };
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut i = 0;
+    while i < pieces.len() {
+        let mut j = i;
+        while j + 1 < pieces.len() && short(&pieces[j], &pieces[j + 1]) {
+            j += 1;
+        }
+        if j + 1 - i >= SHORT_CHAIN {
+            let mut t = String::new();
+            for k in i..=j {
+                if k > i {
+                    t.push_str(&old[pieces[k - 1].0.end - base..pieces[k].0.start - base]);
+                }
+                t.push_str(&pieces[k].1);
+            }
+            out.push((pieces[i].0.start..pieces[j].0.end, t));
+        } else {
+            out.extend(pieces[i..=j].iter().cloned());
+        }
+        i = j + 1;
+    }
+    *pieces = out;
+}
+
+/// Ops a piece costs in the log: a deletion and / or an insertion.
+fn weight(p: &Piece) -> usize {
+    usize::from(!p.0.is_empty()) + usize::from(!p.1.is_empty())
+}
+
+/// Merge pieces (of one edit) across the shortest equal runs until they cost at most
+/// `cap` ops (a pure insertion or deletion is one op, a replacement two).
+fn coarsen(old: &str, base: usize, pieces: &mut Vec<Piece>, cap: usize) {
+    let cap = cap.max(1);
+    let mut total: usize = pieces.iter().map(weight).sum();
+    if total <= cap || pieces.len() < 2 {
+        return;
+    }
+    let n = pieces.len();
+    let mut order: Vec<usize> = (0..n - 1).collect();
+    order.sort_by_key(|&i| (pieces[i + 1].0.start - pieces[i].0.end, i));
+    // Groups of consecutive pieces: `left[i]` leads to the group's first piece (union-find),
+    // which holds whether the group deletes / inserts anything.
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut del: Vec<bool> = pieces.iter().map(|p| !p.0.is_empty()).collect();
+    let mut ins: Vec<bool> = pieces.iter().map(|p| !p.1.is_empty()).collect();
+    fn find(left: &mut [usize], mut i: usize) -> usize {
+        while left[i] != i {
+            left[i] = left[left[i]];
+            i = left[i];
+        }
+        i
+    }
+    let mut join = vec![false; n];
+    for &i in &order {
+        if total <= cap {
+            break;
+        }
+        let (l, r) = (find(&mut left, i), i + 1);
+        let gap = pieces[i + 1].0.start > pieces[i].0.end;
+        let before = usize::from(del[l]) + usize::from(ins[l]) + usize::from(del[r]) + usize::from(ins[r]);
+        del[l] = del[l] || del[r] || gap;
+        ins[l] = ins[l] || ins[r] || gap;
+        left[r] = l;
+        join[i] = true;
+        total = total + usize::from(del[l]) + usize::from(ins[l]) - before;
+    }
+    let mut out: Vec<Piece> = Vec::new();
+    let mut joining = false;
+    for (i, (r, t)) in pieces.drain(..).enumerate() {
+        if joining && let Some((pr, pt)) = out.last_mut() {
+            pt.push_str(&old[pr.end - base..r.start - base]);
+            pt.push_str(&t);
+            pr.end = r.end;
+        } else {
+            out.push((r, t));
+        }
+        joining = join[i];
+    }
+    *pieces = out;
 }
 
 /// The minimal form of non-overlapping replacements (original coordinates, as
 /// `Buffer::try_edit` takes them) against `rope`: applying the result gives byte-identical
-/// text, but unchanged text is never deleted and re-inserted (so it keeps its attribution,
-/// later groups stay revertable, the op log and undo history grow by what changed).
+/// text, but unchanged text is never deleted and re-inserted where the edit is genuinely
+/// small (so it keeps its attribution, later groups stay revertable, the op log and undo
+/// history grow by what changed), and a mostly rewritten region costs a bounded number of
+/// coarse pieces (see the cost model above).
 ///
 /// Rule: inserted text is newline-normalised first (as the buffer does); each replacement
 /// is trimmed to what differs (common prefix / suffix); a single-line remainder is
 /// char-diffed; a multi-line one is line-diffed (Myers, at most [`MAX_LINE_D`] changed
 /// lines), then lines paired within equal-sized changed blocks are char-diffed (at most
-/// [`MAX_CHAR_D`] chars changed, lines up to [`MAX_CHAR_TOKENS`] chars). Beyond the line
-/// bound, equal line counts are paired in order (a reindent); otherwise, past the 50 ms
-/// budget or above [`MAX_MINIMIZE_BYTES`], the (trimmed) replacement is kept as given.
+/// [`MAX_CHAR_D`] chars changed, lines up to [`MAX_CHAR_TOKENS`] chars) or replaced whole
+/// when most lines / bytes changed. Beyond the line bound, equal line counts are paired in
+/// order (a reindent); otherwise, past the 50 ms budget or above [`MAX_MINIMIZE_BYTES`],
+/// the (trimmed) replacement is kept as given. At most [`MAX_PIECES`] ops (plus two per
+/// edit given).
 pub fn minimize(rope: &Rope, edits: &[(std::ops::Range<usize>, String)]) -> Vec<(std::ops::Range<usize>, String)> {
     let mut sorted: Vec<&(std::ops::Range<usize>, String)> = edits.iter().collect();
     // The buffer applies edits sorted (stably) by range: keep that order for the pieces.
     sorted.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut out = Vec::with_capacity(edits.len());
-    let deadline = std::time::Instant::now() + BUDGET;
+    let mut budget = Budget::new(BUDGET);
+    // Per edit: its pieces, and its old text (for merging).
+    let mut per_edit: Vec<(usize, String, Vec<Piece>)> = Vec::with_capacity(sorted.len());
     for (r, text) in sorted {
         let text = ferrum_text::chars::normalize_newlines(text);
         if r.is_empty() || r.len() > MAX_MINIMIZE_BYTES || text.len() > MAX_MINIMIZE_BYTES {
-            out.push((r.clone(), text.into_owned()));
+            per_edit.push((r.start, String::new(), vec![(r.clone(), text.into_owned())]));
             continue;
         }
         let old: String = rope.byte_slice(r.clone()).into();
         if old == text {
             continue;
         }
+        let mut pieces = Vec::new();
         let (mut p, mut s) = trim_common(&old, &text);
-        let mut m = Minimizer { out: &mut out, deadline };
+        let mut m = Minimizer { out: &mut pieces, budget: &mut budget };
         let multi_line = old[p..old.len() - s].contains('\n') || text[p..text.len() - s].contains('\n');
         if multi_line {
             // Trim whole lines only, so both sides start and end on line boundaries and a
@@ -523,8 +804,21 @@ pub fn minimize(rope: &Rope, edits: &[(std::ops::Range<usize>, String)]) -> Vec<
         } else {
             m.chars(base, o, n);
         }
+        merge_short_gaps(&old, r.start, &mut pieces);
+        let cap = ((old.len() + text.len()) * PIECES_PER_KB / 1024).max(MIN_PIECES);
+        coarsen(&old, r.start, &mut pieces, cap);
+        per_edit.push((r.start, old, pieces));
     }
-    out
+    // The call's cap, shared in proportion (pieces never merge across the caller's edits:
+    // offsets between them must map exactly as through the edits given).
+    let total: usize = per_edit.iter().flat_map(|e| e.2.iter()).map(weight).sum();
+    if total > MAX_PIECES + 2 * per_edit.len() {
+        for (base, old, pieces) in &mut per_edit {
+            let w: usize = pieces.iter().map(weight).sum();
+            coarsen(old, *base, pieces, (w * MAX_PIECES / total).max(2));
+        }
+    }
+    per_edit.into_iter().flat_map(|e| e.2).collect()
 }
 
 #[cfg(test)]
@@ -620,14 +914,14 @@ mod tests {
     fn myers_finds_a_shortest_script() {
         let d = |a: &str, b: &str| {
             let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-            let eq = myers(&a, &b, 100, std::time::Instant::now() + std::time::Duration::from_secs(1)).unwrap();
+            let eq = myers(&a, &b, 100, &mut Budget::new(std::time::Duration::from_secs(1))).unwrap();
             a.len() + b.len() - 2 * eq.iter().map(|e| e.2).sum::<usize>()
         };
         assert_eq!(d("abcabba", "cbabac"), 5);
         assert_eq!(d("", "abc"), 3);
         assert_eq!(d("abc", ""), 3);
         assert_eq!(d("abc", "abc"), 0);
-        assert!(myers(&['a'; 50], &['b'; 50], 10, std::time::Instant::now() + std::time::Duration::from_secs(1)).is_none());
+        assert!(myers(&['a'; 50], &['b'; 50], 10, &mut Budget::new(std::time::Duration::from_secs(1))).is_none());
     }
 
     fn apply(old: &str, edits: &[TextEdit]) -> String {
