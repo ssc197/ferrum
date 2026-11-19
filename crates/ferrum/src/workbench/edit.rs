@@ -167,6 +167,7 @@ impl Workbench {
             return;
         }
         self.docs.after_edit(doc_id, edits);
+        self.journal.note_edit(doc_id);
         let Some(doc) = self.docs.get(doc_id) else { return };
         let unpreview = !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual);
         for g in &mut self.groups {

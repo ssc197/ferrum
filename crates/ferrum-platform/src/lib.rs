@@ -20,6 +20,7 @@ pub mod fsid;
 pub mod fsx;
 pub mod open;
 pub mod paths;
+pub mod private;
 pub mod process;
 pub mod program;
 pub mod quote;

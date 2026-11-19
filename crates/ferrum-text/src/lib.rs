@@ -16,6 +16,7 @@ pub mod bracket;
 mod buffer;
 pub mod chars;
 pub mod commands;
+pub mod hash;
 mod history;
 pub mod oplog;
 mod save;
@@ -26,7 +27,7 @@ pub use buffer::{
     Buffer, Checkpoint, EditError, Encoding, IndentStyle, RestoreError, LineEnding, LoadReport, LoadedText, Point, SaveSnapshot, TextEdit,
     UndoBranch, UndoResult, decode_bytes, decode_bytes_with_report,
 };
-pub use save::{SaveError, SaveOptions};
+pub use save::{CommitHook, SaveError, SaveOptions, WrittenBytes};
 pub use chars::{CharClass, byte_col_at_display_col, char_class, display_col};
 pub use history::{EditKind, UndoNodeId};
 pub use search::{Finder, SearchOptions, replace_all, replace_one, search};

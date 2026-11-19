@@ -624,6 +624,8 @@ pub fn is_restricted_key(k: &str) -> bool {
         "editor.codeActionsOnSave",
         // Which programs show file dialogs (WSL: powershell.exe).
         "ferrum.dialogs.",
+        // Crash recovery: a workspace must not disable it, shrink it or redirect it.
+        "ferrum.journal.",
     ];
     if PREFIXES.iter().any(|p| k == p.trim_end_matches('.') || k.starts_with(p)) {
         return true;

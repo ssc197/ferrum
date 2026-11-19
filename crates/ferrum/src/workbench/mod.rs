@@ -45,6 +45,8 @@ pub const TIMER_AUTOSAVE: u64 = 3;
 pub const TIMER_AUTOSCROLL: u64 = 4;
 pub const TIMER_TOAST: u64 = 5;
 pub const TIMER_SESSION: u64 = 6;
+/// Crash-recovery journal flush (armed only while edits wait to be journaled).
+pub const TIMER_JOURNAL: u64 = 7;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;
 
@@ -347,6 +349,8 @@ pub struct Workbench {
     pub save_kinds: std::collections::HashMap<DocId, SaveKind>,
     /// System file dialogs (Open Folder / Open File / Save As), see `dialogs`.
     pub dialogs: crate::dialogs::Dialogs,
+    /// Crash-recovery journal (see `journal`).
+    pub journal: crate::journal::Journal,
 }
 
 impl Workbench {
@@ -374,6 +378,7 @@ impl Workbench {
             .unwrap_or(Size::new(1280.0, 800.0));
         // Headless / scripted runs never open a real dialog: a fake answers the script.
         let dialogs = crate::dialogs::Dialogs::new(&waker, start.headless || start.test_mode);
+        let journal = crate::journal::Journal::new(crate::journal::Config::from_settings(&settings));
         let mut wb = Workbench {
             size,
             theme,
@@ -454,8 +459,14 @@ impl Workbench {
             save_requests: Default::default(),
             save_kinds: Default::default(),
             dialogs,
+            journal,
         };
+        wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
+        crate::journal::ui::register(&mut wb.commands);
+        if start.test_mode {
+            crate::journal::ui::register_test(&mut wb.commands);
+        }
         wb.bus.record = start.test_mode;
         match Watcher::new(wb.waker.clone()) {
             Ok(w) => {
@@ -469,6 +480,9 @@ impl Workbench {
         wb.apply_settings(cx);
         wb.load_ui_state_global();
         wb.open_start_paths(cx);
+        // Leftover journals of an earlier session (a crash): found off the UI thread.
+        let w = wb.waker.clone();
+        wb.journal.start_scan(w);
         wb.update_builtin_status();
         wb
     }
@@ -652,6 +666,11 @@ impl Workbench {
         }
         self.recompute_metrics(cx);
         crate::lsp::settings_changed(self);
+        let jc = crate::journal::Config::from_settings(&self.settings);
+        if jc != self.journal.cfg {
+            self.journal.configure(jc, &mut self.docs);
+            self.docs.journal_root = self.journal.loader_root();
+        }
     }
 
     pub fn recompute_metrics(&mut self, cx: &mut Cx) {
@@ -948,6 +967,10 @@ impl Workbench {
                 cx.request_redraw();
             }
             TIMER_SESSION => self.save_session(),
+            TIMER_JOURNAL => {
+                self.journal.timer_armed = false;
+                self.journal.flush(&mut self.docs, false);
+            }
             // Extension / view timers: give everyone a chance to poll.
             _ => self.on_wake(cx),
         }
@@ -1072,6 +1095,8 @@ impl Workbench {
         }
         // Syntax parses: only a finished parse of a document on screen changes pixels.
         redraw |= self.syntax_changed_visible();
+        // Leftover crash-recovery journals found at startup.
+        redraw |= crate::journal::ui::on_wake(self, cx);
         // System file dialog answers; the simple dialog's background listings.
         redraw |= crate::dialogs::on_wake(self, cx);
         redraw |= crate::dialogs::simple::poll(self);
@@ -1171,10 +1196,12 @@ impl Workbench {
                         };
                     }
                 }
+                self.journal.loaded(&mut self.docs, id);
                 if self.docs.get(id).is_some() {
                     self.publish(DocEvent::Opened(id));
                 }
             }
+            StoreEvent::Recovered { doc, info } => crate::journal::ui::recovered(self, cx, doc, *info),
             StoreEvent::LoadFailed(id, e) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 log::warn!("{title}: {e}");
@@ -1183,6 +1210,9 @@ impl Workbench {
                 if self.docs.get(id).is_some() {
                     self.publish(DocEvent::Saved(id));
                 }
+                // Clean now: the journal is closed and deleted (the save was recorded in it
+                // before the rename, so a crash at any point recovers the right state).
+                self.journal.disk_synced(&mut self.docs, id);
                 self.after_saved(cx, id);
             }
             StoreEvent::SaveFailed(id, e) => self.on_save_failed(cx, id, e),
@@ -1193,8 +1223,11 @@ impl Workbench {
                     &format!("'{title}' is not valid UTF-8; undecodable bytes were replaced (saving will ask first)."),
                 );
             }
-            StoreEvent::Reloaded { doc, new } => {
+            StoreEvent::Reloaded { doc, new, ident } => {
                 log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
+                if let Some(d) = self.docs.get_mut(doc) {
+                    d.disk_ident = ident;
+                }
                 self.apply_disk_text(doc, &new);
             }
             StoreEvent::ExternalConflict(id) => {
@@ -1235,6 +1268,7 @@ impl Workbench {
             d.conflict = false;
         }
         self.docs.mark_clean(doc);
+        self.journal.disk_synced(&mut self.docs, doc);
     }
 
     // ------------------------------------------------------------------ status bar

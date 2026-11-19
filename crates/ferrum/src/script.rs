@@ -559,6 +559,8 @@ impl Runner {
             }
             "dialog" => self.dialog_step(rest)?,
             "blur" => self.event(Event::Focus(false)),
+            // crash: end the process like a kill (no quit, no shutdown, no journal close).
+            "crash" => crate::journal::faults::crash("script"),
             "focus" => self.event(Event::Focus(true)),
             other => bail!("unknown script step `{other}`"),
         }
@@ -800,6 +802,9 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
     }
     r.wb.save_session();
     let waited = r.wb.shutdown_services();
+    // The end of a script is not a crash (that is the `crash` step): like a quit after the
+    // user decided, no journal of this session is left behind, so runs stay independent.
+    r.wb.journal.remove_session_files();
     if let Ok(p) = std::env::var("FERRUM_REPORT_QUIT_MS_TO") {
         let _ = std::fs::write(p, waited.as_millis().to_string());
     }
@@ -1021,6 +1026,7 @@ impl Workbench {
         out["toasts"] = Value::Array(toasts);
         out["dialog"] = self.dialogs.dump();
         out["timers"] = json!(self.timers.list.iter().map(|t| t.1).collect::<Vec<_>>());
+        out["journal"] = self.journal.dump(&self.docs);
         out["statusRects"] = Value::Object(status_rects);
         out
     }

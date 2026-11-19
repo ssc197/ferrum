@@ -59,6 +59,15 @@ impl Workbench {
                 if !*f && self.editor.auto_save == "onFocusChange" {
                     self.autosave(cx);
                 }
+                if !*f {
+                    // Focus loss: journal what is pending now (the user may be about to
+                    // close the lid); no timer stays armed.
+                    self.journal.flush(&mut self.docs, false);
+                    if self.journal.timer_armed {
+                        self.timers.cancel(cx, super::TIMER_JOURNAL);
+                        self.journal.timer_armed = false;
+                    }
+                }
                 self.reset_blink(cx);
                 cx.request_redraw();
                 return;
@@ -159,6 +168,12 @@ impl Workbench {
             self.autosave_pending = false;
             let d = Duration::from_millis(self.editor.auto_save_delay);
             self.timers.request(cx, d, super::TIMER_AUTOSAVE);
+        }
+        if self.journal.wants_timer() {
+            // One coalescing deadline after the first unjournaled edit.
+            self.journal.timer_armed = true;
+            let d = self.journal.cfg.interval;
+            self.timers.request(cx, d, super::TIMER_JOURNAL);
         }
         if !self.toasts.list.is_empty() && !cx.has_timer(TIMER_TOAST)
             && let Some(next) = self.toasts.expire(std::time::Instant::now()) {
