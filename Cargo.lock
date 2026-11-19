@@ -773,6 +773,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "ferrum-lsp",
+ "ferrum-platform",
+ "ferrum-remote-proto",
+ "ferrum-term",
+ "ferrum-text",
+ "ferrum-workspace",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ferrum-remote-proto"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "ferrum-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "ferrum-lsp",
+ "ferrum-platform",
+ "ferrum-remote",
+ "ferrum-remote-proto",
+ "ferrum-term",
+ "ferrum-text",
+ "ferrum-workspace",
+ "globset",
+ "ignore",
+ "libc",
+ "log",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ferrum-syntax"
 version = "0.1.0"
 dependencies = [

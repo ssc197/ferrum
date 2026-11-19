@@ -1,0 +1,154 @@
+//! Service types <-> wire types (server side).
+
+use ferrum_remote_proto::msg::*;
+use ferrum_remote_proto::RemotePath;
+use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatus, GitStatusKind, RepoInfo, RepoState};
+use ferrum_workspace::{FsEvent, FsEventKind, SearchQuery};
+use std::path::{Path, PathBuf};
+
+pub fn rp(p: &Path) -> RemotePath {
+    RemotePath::from_native(p)
+}
+
+pub fn np(p: &RemotePath) -> PathBuf {
+    p.to_native()
+}
+
+pub fn stamp_of(md: &std::fs::Metadata) -> Stamp {
+    let mtime = md.modified().ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0), (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000)
+        }
+    });
+    Stamp { mtime, len: md.len() }
+}
+
+pub fn fs_kind(k: FsEventKind) -> FsKind {
+    match k {
+        FsEventKind::Created => FsKind::Created,
+        FsEventKind::Modified => FsKind::Modified,
+        FsEventKind::Removed => FsKind::Removed,
+        FsEventKind::Renamed => FsKind::Renamed,
+    }
+}
+
+pub fn fs_event_kind(k: FsKind) -> FsEventKind {
+    match k {
+        FsKind::Created => FsEventKind::Created,
+        FsKind::Modified => FsEventKind::Modified,
+        FsKind::Removed => FsEventKind::Removed,
+        FsKind::Renamed => FsEventKind::Renamed,
+    }
+}
+
+pub fn events_in(ev: &[FsEventW]) -> Vec<FsEvent> {
+    ev.iter().map(|e| FsEvent { path: np(&e.path), kind: fs_event_kind(e.kind) }).collect()
+}
+
+pub fn query(q: &SearchQueryW) -> SearchQuery {
+    SearchQuery {
+        pattern: q.pattern.clone(),
+        regex: q.regex,
+        case_sensitive: q.case_sensitive,
+        whole_word: q.whole_word,
+        include_globs: q.include_globs.clone(),
+        exclude_globs: q.exclude_globs.clone(),
+        max_results: usize::try_from(q.max_results).unwrap_or(usize::MAX).min(1_000_000),
+    }
+}
+
+fn git_kind(k: GitStatusKind) -> GitKindW {
+    match k {
+        GitStatusKind::Modified => GitKindW::Modified,
+        GitStatusKind::Added => GitKindW::Added,
+        GitStatusKind::Deleted => GitKindW::Deleted,
+        GitStatusKind::Renamed => GitKindW::Renamed,
+        GitStatusKind::Untracked => GitKindW::Untracked,
+        GitStatusKind::Ignored => GitKindW::Ignored,
+        GitStatusKind::Conflicted => GitKindW::Conflicted,
+    }
+}
+
+pub fn status(path: &Path, s: &GitStatus) -> StatusW {
+    StatusW {
+        path: rp(path),
+        kind: git_kind(s.kind),
+        staged: s.staged,
+        index: s.index.map(git_kind),
+        worktree: s.worktree.map(git_kind),
+        renamed_from: s.renamed_from.as_deref().map(rp),
+    }
+}
+
+pub fn branch(b: &BranchInfo) -> BranchW {
+    BranchW {
+        name: b.name.clone(),
+        detached: b.detached,
+        oid: b.oid.clone(),
+        upstream: b.upstream.clone(),
+        ahead: b.ahead,
+        behind: b.behind,
+    }
+}
+
+pub fn repo(r: &RepoInfo) -> RepoInfoW {
+    RepoInfoW { root: rp(&r.root), git_dir: rp(&r.git_dir), opened_root: r.opened_root.as_deref().map(rp) }
+}
+
+pub fn state(s: &RepoState) -> GitState {
+    let mut statuses: Vec<StatusW> = s.statuses.iter().map(|(p, st)| status(p, st)).collect();
+    statuses.sort_by(|a, b| a.path.cmp(&b.path));
+    GitState { root: rp(&s.root), opened_root: s.opened_root.as_deref().map(rp), branch: branch(&s.branch), statuses }
+}
+
+pub fn branch_entry(b: &BranchEntry) -> BranchEntryW {
+    BranchEntryW { name: b.name.clone(), is_current: b.is_current, is_remote: b.is_remote }
+}
+
+pub fn git_op(op: GitOp) -> GitOpKind {
+    match op {
+        GitOp::Stage => GitOpKind::Stage,
+        GitOp::Unstage => GitOpKind::Unstage,
+        GitOp::Discard => GitOpKind::Discard,
+        GitOp::Commit => GitOpKind::Commit,
+        GitOp::Checkout => GitOpKind::Checkout,
+        GitOp::CreateBranch => GitOpKind::CreateBranch,
+    }
+}
+
+pub fn server_key(k: &ferrum_lsp::ServerKey) -> ServerKeyW {
+    ServerKeyW { language_id: k.language_id.clone(), root: rp(&k.root) }
+}
+
+pub fn key_in(k: &ServerKeyW) -> ferrum_lsp::ServerKey {
+    ferrum_lsp::ServerKey { language_id: k.language_id.clone(), root: np(&k.root) }
+}
+
+pub fn server_config(c: &ServerConfigW) -> ferrum_lsp::ServerConfig {
+    ferrum_lsp::ServerConfig {
+        command: c.command.clone(),
+        args: c.args.clone(),
+        env: c.env.iter().cloned().collect(),
+        initialization_options: c.init_options_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
+        language_ids: c.language_ids.clone(),
+        allow_utf8_positions: c.allow_utf8,
+    }
+}
+
+pub fn encoding_in(e: EncodingW) -> ferrum_text::Encoding {
+    match e {
+        EncodingW::Utf8 => ferrum_text::Encoding::Utf8,
+        EncodingW::Utf8Bom => ferrum_text::Encoding::Utf8Bom,
+        EncodingW::Utf16Le => ferrum_text::Encoding::Utf16Le,
+        EncodingW::Utf16Be => ferrum_text::Encoding::Utf16Be,
+    }
+}
+
+pub fn eol_in(e: EolW) -> ferrum_text::LineEnding {
+    match e {
+        EolW::Lf => ferrum_text::LineEnding::Lf,
+        EolW::Crlf => ferrum_text::LineEnding::Crlf,
+    }
+}

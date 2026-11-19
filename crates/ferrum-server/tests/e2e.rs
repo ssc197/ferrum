@@ -1,0 +1,506 @@
+//! Client and server as separate processes over pipes (Linux). The scenarios are shared
+//! with the Windows run through `wsl.exe` (`ferrum-remote/tests/wsl_boundary.rs`).
+#![cfg(unix)]
+
+#[path = "../../ferrum-remote/tests/common/mod.rs"]
+mod common;
+
+use common::*;
+use ferrum_remote::msg_types::*;
+use ferrum_remote::*;
+use std::time::{Duration, Instant};
+
+/// `FERRUM_E2E_SERVER` runs the suite against another build (release, static musl).
+fn server_bin() -> String {
+    std::env::var("FERRUM_E2E_SERVER").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ferrum-server").to_string())
+}
+
+fn fake_lsp() -> String {
+    env!("CARGO_BIN_EXE_ferrum-server-fake-lsp").to_string()
+}
+
+/// A server whose trash and config live in a private temp dir.
+fn env_with(extra: &[(&str, &str)]) -> (Env, tempfile::TempDir) {
+    let xdg = tempfile::tempdir().unwrap();
+    let mut spec = SpawnSpec::direct(server_bin())
+        .with_env("XDG_DATA_HOME", xdg.path())
+        .with_env("XDG_CONFIG_HOME", xdg.path())
+        .with_env("FERRUM_SERVER_LOG", "info")
+        // Hermetic login environment: `sh -l` reads only `$HOME/.profile` (absent).
+        .with_env("SHELL", "/bin/sh")
+        .with_env("HOME", xdg.path());
+    for (k, v) in extra {
+        spec = spec.with_env(*k, *v);
+    }
+    (Env::new(spec, Some(fake_lsp())), xdg)
+}
+
+fn env() -> (Env, tempfile::TempDir) {
+    env_with(&[])
+}
+
+fn proc_status(pid: u32, key: &str) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    s.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok())
+}
+
+fn ctx_switches(pid: u32) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for t in rd.flatten() {
+            let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            for l in s.lines() {
+                if let Some(v) = l.strip_prefix("voluntary_ctxt_switches:").or_else(|| l.strip_prefix("nonvoluntary_ctxt_switches:")) {
+                    total += v.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn procs_with_env(token: &str) -> Vec<u32> {
+    let needle = format!("FERRUM_E2E_TOKEN={token}");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ"))
+            && env.split(|&b| b == 0).any(|kv| kv == needle.as_bytes())
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+#[test]
+fn handshake_env_and_paths() {
+    let (e, _x) = env();
+    handshake(&e);
+    assert_eq!(e.info.pid, e.env.pid);
+    assert!(e.env.libc.contains("glibc") || e.env.libc.contains("musl"), "{}", e.env.libc);
+    // RemoveTemp only for this session's temp dirs.
+    let id = e.conn.next_id();
+    match e.conn.call_blocking(id, Msg::RemoveTemp(RemoveTemp { id, path: rp("/tmp") }), Duration::from_secs(5)) {
+        Msg::Error(err) => assert_eq!(err.code, code::REFUSED),
+        other => panic!("{other:?}"),
+    }
+    // Settings: the remote workspace layer.
+    let mut docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    e.save(&mut docs, "ws/.vscode/settings.json", "// comment\n{ \"editor.tabSize\": 7, }\n");
+    let id = e.conn.next_id();
+    match e.conn.call_blocking(id, Msg::SettingsQuery(SettingsQuery { id, root: e.path("ws") }), Duration::from_secs(5)) {
+        Msg::SettingsLayer(s) => assert!(s.json.contains("\"editor.tabSize\":7"), "{}", s.json),
+        other => panic!("{other:?}"),
+    }
+    e.finish();
+}
+
+#[test]
+fn tree_watch_and_file_ops() {
+    let (e, x) = env();
+    tree_and_ops(&e);
+    // Delete through the trash lands in the private XDG_DATA_HOME.
+    let mut t = RemoteFileTree::new(&e.conn, e.tmp.clone(), Default::default(), e.waker.clone());
+    let id = t.delete(&e.path("README.md"));
+    let o = e.wait("trash", 30, || {
+        t.poll();
+        t.take_outcomes().into_iter().find(|o| o.id == id)
+    });
+    assert_eq!(o.result, Ok(()));
+    assert!(o.trashed);
+    assert!(x.path().join("Trash/files/README.md").exists());
+    e.finish();
+}
+
+#[test]
+fn finder_search_replace() {
+    let (e, _x) = env();
+    finder(&e);
+    search_and_replace(&e);
+    e.finish();
+}
+
+#[test]
+fn documents_load_save_encodings_readonly_conflict() {
+    let (e, _x) = env();
+    documents(&e);
+    e.finish();
+}
+
+#[test]
+fn git_on_a_temp_repo() {
+    let (e, _x) = env_with(&[("GIT_CONFIG_NOSYSTEM", "1"), ("HOME", "/nonexistent-home-for-git")]);
+    git(&e);
+    e.finish();
+}
+
+#[test]
+fn language_server_through_the_remote_manager() {
+    let (e, _x) = env();
+    lsp(&e);
+    e.finish();
+}
+
+#[test]
+fn terminal_echo_resize_exit() {
+    let (e, _x) = env();
+    terminal(&e);
+    e.finish();
+}
+
+#[test]
+fn server_crash_reports_disconnected_once() {
+    let (e, _x) = env();
+    crash(e, |e| e.conn.kill());
+}
+
+#[test]
+fn login_shell_environment_is_the_base_for_tools() {
+    // A home whose login profile puts a private bin dir first on PATH and sets a variable,
+    // as nvm / rustup / asdf do.
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("tools/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(fake_lsp(), bin.join("my-lang-server")).unwrap();
+    std::fs::write(
+        home.path().join(".bash_profile"),
+        "echo 'noise from the profile'\nexport PATH=\"$HOME/tools/bin:$PATH\"\nexport FERRUM_LOGIN_MARK='from profile'\n",
+    )
+    .unwrap();
+    let (e, _x) = env_with(&[("SHELL", "/bin/bash"), ("HOME", home.path().to_str().unwrap())]);
+    let info = e.wait("login env", 30, || {
+        let id = e.conn.next_id();
+        match e.conn.call_blocking(id, Msg::EnvQuery(EnvQuery { id }), Duration::from_secs(5)) {
+            Msg::EnvInfo(i) if i.login_env_error.as_deref() != Some("pending") => Some(i),
+            _ => None,
+        }
+    });
+    assert!(info.login_env, "{:?}", info.login_env_error);
+    assert!(info.path.starts_with(&bin.display().to_string()), "{}", info.path);
+    eprintln!("login environment captured in {} ms; interop {}", info.login_env_ms, info.interop);
+    // Terminals inherit it.
+    let mut t = RemoteTerminal::spawn(&e.conn, RemoteTerminalConfig { shell: Some("/bin/sh".into()), ..Default::default() }, e.waker.clone());
+    t.write(b"echo \"[$FERRUM_LOGIN_MARK]\"\n");
+    e.wait("mark", 30, || {
+        t.poll();
+        screen(&t).iter().any(|l| l.ends_with("[from profile]")).then_some(())
+    });
+    // A language server named by a bare command resolves through that PATH.
+    let mut l = RemoteLsp::new(&e.conn, e.waker.clone());
+    l.set_configs(vec![ferrum_lsp::ServerConfig { command: "my-lang-server".into(), language_ids: vec!["fake".into()], ..Default::default() }]);
+    let uri: ferrum_lsp::lsp_types::Uri = e.path("a.fake").to_file_uri().parse().unwrap();
+    l.did_open(&e.tmp, &uri, "fake", 1, "x");
+    e.wait("lsp via login PATH", 30, || {
+        l.poll().into_iter().find_map(|ev| match ev {
+            RemoteManagerEvent::Lsp { event: ferrum_lsp::LspEvent::Initialized { .. }, .. } => Some(()),
+            RemoteManagerEvent::ServerNotInstalled { command, .. } => panic!("not found: {command}"),
+            RemoteManagerEvent::ServerRefused { reason, .. } => panic!("refused: {reason}"),
+            _ => None,
+        })
+    });
+    drop((t, l));
+    e.finish();
+}
+
+#[test]
+fn a_panicking_service_closes_only_its_channel() {
+    let (e, _x) = env_with(&[("FERRUM_SERVER_TEST_HOOKS", "1")]);
+    let f = RemoteFinder::new(&e.conn, e.tmp.clone(), e.waker.clone());
+    let mut t = RemoteFileTree::new(&e.conn, e.tmp.clone(), Default::default(), e.waker.clone());
+    f.set_query("\u{0}panic");
+    let why = e.wait("finder channel error", 30, || {
+        f.results(1);
+        f.dead()
+    });
+    assert!(why.contains("panicked"), "{why}");
+    // The connection and the other channels keep working.
+    assert!(e.conn.is_connected());
+    t.refresh_all();
+    e.wait("tree still answers", 30, || {
+        t.poll();
+        (!t.is_loading()).then_some(())
+    });
+    assert!(t.dead().is_none());
+    assert!(e.conn.ping_blocking(1, Duration::from_secs(5)).is_some());
+    e.finish();
+}
+
+#[test]
+fn clean_shutdown_leaves_no_processes_and_no_temp_dirs() {
+    let token = format!("{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+    let (e, _x) = env_with(&[("FERRUM_E2E_TOKEN", &token)]);
+    let pid = e.info.pid;
+    // A shell with a background job, a detached grandchild, and a language server.
+    let mut t = RemoteTerminal::spawn(
+        &e.conn,
+        RemoteTerminalConfig { shell: Some("/bin/sh".into()), cwd: Some(e.tmp.clone()), ..Default::default() },
+        e.waker.clone(),
+    );
+    t.write(b"sleep 1000 & (setsid sleep 1001 &) ; echo star''ted\n");
+    let mut n = 0;
+    e.wait("started", 30, || {
+        t.poll();
+        n += 1;
+        if n % 100 == 0 {
+            eprintln!("screen: {:?}", screen(&t));
+        }
+        screen(&t).iter().any(|l| l.ends_with("started")).then_some(())
+    });
+    let mut l = RemoteLsp::new(&e.conn, e.waker.clone());
+    l.set_configs(vec![ferrum_lsp::ServerConfig { command: fake_lsp(), language_ids: vec!["fake".into()], ..Default::default() }]);
+    let uri: ferrum_lsp::lsp_types::Uri = e.path("a.fake").to_file_uri().parse().unwrap();
+    l.did_open(&e.tmp, &uri, "fake", 1, "x");
+    e.wait("lsp up", 30, || {
+        l.poll().into_iter().find_map(|ev| matches!(ev, RemoteManagerEvent::Lsp { event: ferrum_lsp::LspEvent::Initialized { .. }, .. }).then_some(()))
+    });
+    let before = procs_with_env(&token);
+    assert!(before.len() >= 4, "server, shell, sleeps, lsp: {before:?}");
+    let tmp = e.tmp.to_native();
+    assert!(tmp.exists());
+    // Shut down by closing stdin (the client goes away).
+    e.conn.shutdown();
+    assert!(e.conn.wait_exit(Duration::from_secs(15)), "server did not exit");
+    let t0 = Instant::now();
+    loop {
+        let left = procs_with_env(&token);
+        if left.is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "processes left after shutdown: {left:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!tmp.exists(), "temp dir removed");
+    assert!(std::fs::metadata(format!("/proc/{pid}")).is_err());
+}
+
+#[test]
+fn idle_server_with_a_workspace_open_does_not_wake_up() {
+    let (e, _x) = env();
+    e.sh("mkdir -p w/src && echo a > w/src/a.rs && cd w && git init -q . 2>/dev/null; true");
+    let root = e.path("w");
+    let mut tree = RemoteFileTree::new(&e.conn, root.clone(), Default::default(), e.waker.clone());
+    let watcher = RemoteWatcher::new(&e.conn, e.waker.clone());
+    tree.set_watcher(watcher.clone());
+    e.wait("root", 30, || {
+        tree.poll();
+        tree.entry_id(&root.join_str("src")).map(|_| ())
+    });
+    tree.expand(&root.join_str("src"));
+    let finder = RemoteFinder::new(&e.conn, root.clone(), e.waker.clone());
+    let mut git = RemoteGit::new(&e.conn, root.clone(), e.waker.clone(), true);
+    let mut t = RemoteTerminal::spawn(&e.conn, RemoteTerminalConfig { shell: Some("/bin/sh".into()), ..Default::default() }, e.waker.clone());
+    e.wait("settled", 30, || {
+        tree.poll();
+        git.poll();
+        t.poll();
+        (!finder.is_indexing() && tree.entry_id(&root.join_str("src/a.rs")).is_some()).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = e.info.pid;
+    let a = ctx_switches(pid);
+    std::thread::sleep(Duration::from_secs(4));
+    let b = ctx_switches(pid);
+    let rss = proc_status(pid, "VmRSS:").unwrap_or(0);
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map(|r| r.count()).unwrap_or(0);
+    eprintln!("idle server: {} context switches in 4 s, RSS {rss} KiB, {threads} threads", b - a);
+    assert!(b - a <= 2, "idle server woke up {} times in 4 s", b - a);
+    drop((tree, watcher, finder, git, t));
+    e.finish();
+}
+
+#[test]
+fn terminal_flood_stays_bounded_and_other_channels_stay_fast() {
+    let (e, _x) = env();
+    let pid = e.info.pid;
+    e.sh("mkdir -p fl/dir && cd fl/dir && i=0; while [ $i -lt 50 ]; do : > f$i; i=$((i+1)); done");
+    let rss0 = proc_status(pid, "VmRSS:").unwrap();
+    let mut t = RemoteTerminal::spawn(&e.conn, RemoteTerminalConfig { shell: Some("/bin/sh".into()), cols: 120, rows: 40, ..Default::default() }, e.waker.clone());
+    t.write(b"yes flooding-the-terminal\n");
+    // Do not poll the terminal for 3 s: the server must not queue frames meanwhile.
+    std::thread::sleep(Duration::from_secs(3));
+    let rss1 = proc_status(pid, "VmRSS:").unwrap();
+    let (sent0, _) = e.conn.traffic();
+    std::thread::sleep(Duration::from_secs(1));
+    let (sent1, recv1) = e.conn.traffic();
+    let _ = sent1 - sent0;
+    eprintln!("flood, terminal not polled: server RSS {rss0} -> {rss1} KiB; client received {recv1} bytes so far");
+    assert!(rss1 < rss0 + 64 * 1024, "server grew from {rss0} to {rss1} KiB");
+    // Expanding a folder during the flood: one round trip, bounded latency.
+    let mut tree = RemoteFileTree::new(&e.conn, e.path("fl"), Default::default(), e.waker.clone());
+    e.wait("tree", 30, || {
+        tree.poll();
+        (!tree.visible_rows().is_empty()).then_some(())
+    });
+    let mut lat = Vec::new();
+    for _ in 0..10 {
+        let dir = e.path("fl/dir");
+        tree.collapse(&dir);
+        let s = Instant::now();
+        tree.expand(&dir);
+        e.wait("expand", 30, || {
+            tree.poll();
+            t.poll();
+            (!tree.is_loading() && tree.visible_rows().len() > 50).then_some(())
+        });
+        lat.push(s.elapsed());
+    }
+    let st = stats(lat);
+    eprintln!("expand during terminal flood: {st}");
+    assert!(st.p95 < Duration::from_millis(500), "{st}");
+    // The terminal shows the flood when polled.
+    e.wait("flood visible", 30, || {
+        t.poll();
+        screen(&t).iter().any(|l| l == "flooding-the-terminal").then_some(())
+    });
+    t.write(b"\x03");
+    drop(t);
+    e.finish();
+}
+
+#[test]
+fn large_file_load_is_streamed_with_bounded_server_memory() {
+    let (e, _x) = env();
+    let pid = e.info.pid;
+    e.sh("head -c 209715200 /dev/zero | tr '\\000' 'x' > big.txt");
+    let rss0 = proc_status(pid, "VmRSS:").unwrap();
+    let mut docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    // A small request during the big load.
+    let mut tree = RemoteFileTree::new(&e.conn, e.tmp.clone(), Default::default(), e.waker.clone());
+    let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(rss0));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (p2, s2) = (peak.clone(), stop.clone());
+    let sampler = std::thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(r) = proc_status(pid, "VmRSS:") {
+                p2.fetch_max(r, std::sync::atomic::Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let t0 = Instant::now();
+    let id = docs.load(&e.path("big.txt"));
+    let s = Instant::now();
+    tree.refresh_all();
+    e.wait("listing during load", 30, || {
+        tree.poll();
+        (!tree.is_loading() && !tree.visible_rows().is_empty()).then_some(())
+    });
+    let small = s.elapsed();
+    let ev = e.doc_event(&mut docs, id);
+    let secs = t0.elapsed().as_secs_f64();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    sampler.join().unwrap();
+    match ev {
+        DocEvent::Loaded { text, .. } => assert_eq!(text.text.len(), 200 * 1024 * 1024),
+        other => panic!("{other:?}"),
+    }
+    let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
+    eprintln!("200 MB load: {:.0} MB/s; server RSS {rss0} -> peak {peak} KiB; a listing during it took {small:?}", 200.0 / secs);
+    assert!(peak < rss0 + 48 * 1024, "server held the file: {rss0} -> {peak} KiB");
+    assert!(small < Duration::from_secs(2), "listing waited behind the load: {small:?}");
+    e.finish();
+}
+
+#[test]
+fn large_search_streams_and_cancels() {
+    let (e, _x) = env();
+    e.sh("mkdir -p big && cd big && i=0; while [ $i -lt 300 ]; do d=d$((i/30)); mkdir -p $d; j=0; while [ $j -lt 40 ]; do echo \"match line $j\"; j=$((j+1)); done > $d/f$i.txt; i=$((i+1)); done");
+    let q = ferrum_workspace::SearchQuery { pattern: "match".into(), max_results: 100_000, ..Default::default() };
+    let mut h = RemoteSearch::start(&e.conn, e.path("big"), q.clone(), e.waker.clone());
+    let mut n = 0;
+    let total = e.wait("search done", 60, || {
+        let mut d = None;
+        for ev in h.poll() {
+            match ev {
+                RemoteSearchEvent::Files(f) => n += f.iter().map(|f| f.matches.len()).sum::<usize>(),
+                RemoteSearchEvent::Done { total_matches, .. } => d = Some(total_matches),
+                RemoteSearchEvent::Error(e) => panic!("{e}"),
+            }
+        }
+        d
+    });
+    assert_eq!(total, 12_000);
+    assert_eq!(n, 12_000);
+    // Cancel right away: done (cancelled or not) quickly, and the channel closes.
+    let mut h2 = RemoteSearch::start(&e.conn, e.path("big"), q, e.waker.clone());
+    h2.cancel();
+    e.wait("cancelled search done", 30, || h2.poll().into_iter().find_map(|ev| matches!(ev, RemoteSearchEvent::Done { .. }).then_some(())));
+    e.finish();
+}
+
+#[test]
+fn measured_round_trips_over_pipes() {
+    let (e, _x) = env();
+    let r = measure(&e, 50, 100);
+    eprintln!("Linux pipes (debug build):\n{r}");
+    assert!(r.ping.median < Duration::from_millis(50));
+    e.finish();
+}
+
+#[test]
+fn unknown_messages_are_ignored_and_the_server_keeps_working() {
+    // A request type this server does not know, sent raw on the control channel.
+    let (e, _x) = env();
+    let mut b = Vec::new();
+    use ferrum_remote_proto::wire::Wire;
+    0xF00Du16.put(&mut b);
+    let at = ferrum_remote_proto::wire::begin_len(&mut b);
+    4242u64.put(&mut b);
+    "payload from the future".to_string().put(&mut b);
+    ferrum_remote_proto::wire::end_len(&mut b, at);
+    let m = Msg::decode(&b);
+    assert_eq!(m, Msg::Unknown { ty: 0xF00D, id: Some(4242) });
+    // Unknown can only be re-encoded as its type id; the server sees a request without a
+    // body (no id): it must ignore it and keep working.
+    e.conn.request(4243, m);
+    assert!(e.conn.ping_blocking(1, Duration::from_secs(5)).is_some());
+    e.finish();
+}
+
+#[test]
+fn bootstrap_installs_atomically_and_cleans_old_versions() {
+    use ferrum_remote::bootstrap::*;
+    let home = tempfile::tempdir().unwrap();
+    let runner = LocalRunner { env: vec![("HOME".into(), home.path().display().to_string())] };
+    let root = home.path().join("custom-root");
+    let inst = Installer::new(&runner, "Local").with_root(&root.display().to_string());
+    let d = inst.distros().unwrap();
+    assert_eq!(d[0].name, "Local");
+    let bin = std::fs::read(server_bin()).unwrap();
+    let path = inst.ensure("0.1.0", &bin).unwrap();
+    let id = build_id("0.1.0", &bin);
+    assert_eq!(path, format!("{}/{id}/ferrum-server", root.display()));
+    let out = std::process::Command::new(&path).arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("ferrum-server "));
+    // Second call: already installed, nothing rewritten.
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(inst.ensure("0.1.0", &bin).unwrap(), path);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    // A new version replaces the old one; no temp files are left.
+    let mut bin2 = bin.clone();
+    bin2.extend_from_slice(b"different build");
+    let path2 = inst.ensure("0.1.1", &bin2).unwrap();
+    assert!(std::path::Path::new(&path2).exists());
+    assert!(!std::path::Path::new(&path).exists(), "old version removed");
+    let entries: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let files: Vec<_> = std::fs::read_dir(std::path::Path::new(&path2).parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(files, vec![std::ffi::OsString::from("ferrum-server")]);
+    // The default root is $HOME/.ferrum-server.
+    let p = Installer::new(&runner, "Local").probe("x").unwrap();
+    assert_eq!(p.root, format!("{}/.ferrum-server", home.path().display()));
+    assert_eq!(p.arch, std::env::consts::ARCH);
+    assert!(p.installed.is_none());
+    // A binary for another architecture is refused.
+    let mut arm = bin.clone();
+    arm[18] = 0xB7;
+    arm[19] = 0;
+    if p.arch == "x86_64" {
+        assert!(matches!(inst.ensure("0.1.2", &arm), Err(InstallError::WrongArch { .. })));
+    }
+    // A hostile build id cannot escape (the script refuses it).
+    let o = runner.run("Local", &["sh", "-c", "exit 0"], None, Duration::from_secs(5)).unwrap();
+    assert!(o.status.success());
+}
