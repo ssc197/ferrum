@@ -1549,9 +1549,9 @@ mod tests {
         assert_eq!(info.expect("GIT_DIR of the base env ignored").root, r);
         svc.set_trusted(true);
         svc.stage(vec![r.join("a.txt")]);
-        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { Some(result.unwrap()) } else { None });
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { result.unwrap(); Some(()) } else { None });
         svc.commit("with env");
-        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { Some(result.unwrap()) } else { None });
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { result.unwrap(); Some(()) } else { None });
         let log = Command::new("git").arg("-C").arg(&r).args(["log", "-1", "--format=%an <%ae>"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Env Author <env@example.com>");
         if cfg!(unix) {
@@ -1561,9 +1561,9 @@ mod tests {
         svc.set_env(None);
         fs::write(r.join("a.txt"), "two\n").unwrap();
         svc.stage(vec![r.join("a.txt")]);
-        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { Some(result.unwrap()) } else { None });
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Stage, result } = e { result.unwrap(); Some(()) } else { None });
         svc.commit("without env");
-        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { Some(result.unwrap()) } else { None });
+        wait_event(&mut svc, |e| if let GitEvent::OpDone { op: GitOp::Commit, result } = e { result.unwrap(); Some(()) } else { None });
         let log = Command::new("git").arg("-C").arg(&r).args(["log", "-1", "--format=%an <%ae>"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Test <t@example.com>");
     }
