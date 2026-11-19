@@ -267,9 +267,8 @@ pub fn remote_refusal(path: &str, home: Option<&str>, mount_point: bool, contain
 
 /// The folder facts of a server `PathInfo` answer for the opened folder.
 pub fn remote_facts(info: &ferrum_remote::msg_types::PathInfo, canonical: ferrum_remote::RemotePath) -> crate::host::FolderFacts {
-    // MERGE-PENDING: identity ext fields of PathInfo (server side) not merged yet.
-    let _ = info;
-    crate::host::FolderFacts { canonical, ident: None, mount_point: false, contains_mount: false }
+    let ident = ferrum_remote::path_identity(info).map(|(dev, ino, btime)| Identity { dev, ino, btime });
+    crate::host::FolderFacts { canonical, ident, mount_point: info.mount_point, contains_mount: info.contains_mount }
 }
 
 /// The decision for the folder recorded under `key` whose identity is now `now` (rule 1:
@@ -910,7 +909,7 @@ impl Workbench {
                         }
                     },
                 )
-                .for_folder(&root),
+                .for_folder(root.as_path()),
             );
         } else {
             self.show_modal(trust_modal(&root));

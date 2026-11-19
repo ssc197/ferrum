@@ -119,7 +119,7 @@ pub fn replace_on_disk(q: &SearchQuery, replacement: &str, jobs: &[FileJob]) -> 
             if let ResultStamp::Disk(Some(want)) = j.stamp
                 && FileStamp::of(&j.path) != Some(want)
             {
-                return (j.path.clone(), Err("file changed since the search".to_string()));
+                return (crate::host::HostPath::Local(j.path.clone()), Err("file changed since the search".to_string()));
             }
             let r = match &j.targets {
                 None => replace_in_files(q, replacement, std::slice::from_ref(&j.path))

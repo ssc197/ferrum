@@ -207,7 +207,7 @@ impl Workbench {
         crate::trust::set_open_folder(Some(&root));
         let decision = crate::trust::decide_open_folder(&root);
         let trusted = decision == crate::trust::Decision::Trusted;
-        self.trust = crate::trust::TrustState { root: Some(root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided };
+        self.trust = crate::trust::TrustState { root: Some(crate::host::HostPath::Local(root.clone())), trusted, decided: decision != crate::trust::Decision::Undecided };
         self.settings = crate::trust::load_settings(Some(&root), trusted);
         if let Some(w) = &self.watcher {
             self.settings.watch(w);

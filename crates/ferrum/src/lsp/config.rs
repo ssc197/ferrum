@@ -47,7 +47,7 @@ pub struct ServerTables {
 fn trusted_folder(wb: &crate::workbench::Workbench) -> Option<PathBuf> {
     wb.workspace
         .as_ref()
-        .map(|w| w.root.clone())
+        .and_then(|w| w.local_root())
         .filter(|r| wb.trust.trusted && crate::trust::decide_open_folder(r) == crate::trust::Decision::Trusted)
 }
 

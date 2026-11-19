@@ -1307,7 +1307,7 @@ impl SidebarView for SearchView {
                 "path": f.path.display(),
                 "matches": f.matches.iter().map(|m| json!({"line": m.line_number, "text": m.line_text, "ranges": m.ranges.len()})).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
-            "selected": self.selected.as_ref().map(|(p, m)| json!({"path": p.to_string_lossy(), "match": m})),
+            "selected": self.selected.as_ref().map(|(p, m)| json!({"path": p.display(), "match": m})),
             "scroll": self.scroll,
             "rows": self.rows.len(),
             "replacing": self.replace_busy,

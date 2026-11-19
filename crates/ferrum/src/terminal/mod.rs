@@ -120,8 +120,6 @@ pub(crate) enum Ask {
     Find,
     /// `runSelectedText` from the terminal selection.
     RunSelected,
-    /// Scripted dump-state (`selection`).
-    Dump,
 }
 
 /// One terminal session.
@@ -596,11 +594,11 @@ impl TerminalView {
                         let Some(ask) = tab.asks.remove(&id) else { continue };
                         match ask {
                             Ask::Copy => {
+                                tab.last_selection = text.clone();
                                 if let Some(t) = text.filter(|t| !t.is_empty()) {
                                     cx.clipboard_set(t);
                                 }
                             }
-                            Ask::Dump => tab.last_selection = text,
                             Ask::RunSelected => {
                                 if let Some(t) = text.filter(|t| !t.is_empty()) {
                                     run.push(t);

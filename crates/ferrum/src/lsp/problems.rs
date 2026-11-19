@@ -77,7 +77,7 @@ impl ProblemsView {
 
 /// Every problem as panel rows (files sorted by path, problems by position).
 pub fn rows(wb: &Workbench, s: &LspState, collapsed: &HashSet<String>) -> Vec<Row> {
-    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
     let mut files: Vec<(&String, &super::state::FileDiags)> = s.files.iter().collect();
     files.sort_by(|a, b| a.1.path.cmp(&b.1.path));
     let mut out = Vec::new();
@@ -192,7 +192,7 @@ impl PanelView for ProblemsView {
             let key = RowsKey {
                 problems_version: s.problems_version,
                 collapsed_rev: self.collapsed_rev,
-                root: wb.workspace.as_ref().map(|w| w.root.clone()),
+                root: wb.workspace.as_ref().and_then(|w| w.local_root()),
                 tracked_docs: s.docs.len(),
             };
             if self.key.as_ref() != Some(&key) {

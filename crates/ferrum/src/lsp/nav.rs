@@ -165,7 +165,7 @@ fn line_text(wb: &Workbench, path: &Path, line: u32) -> Option<String> {
 }
 
 fn location_items(wb: &Workbench, locs: &[(PathBuf, Range)]) -> Vec<QuickItem> {
-    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
     locs.iter()
         .map(|(p, r)| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -413,7 +413,7 @@ pub fn workspace_symbols(wb: &mut Workbench) {
 }
 
 fn workspace_symbol_items(wb: &Workbench, v: &Value) -> Vec<QuickItem> {
-    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
     let Some(a) = v.as_array() else { return Vec::new() };
     a.iter()
         .filter_map(|s| {

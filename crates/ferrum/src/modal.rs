@@ -35,7 +35,6 @@
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, RectStyle, Scene};
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub type ModalCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, usize)>;

@@ -651,14 +651,15 @@ impl HostGit {
     }
 }
 
-/// The remote finder of a workspace.
+/// The remote finder of a workspace (the server feeds it its own watcher events when it
+/// supports that; otherwise the proxy forwards ours).
 pub fn remote_finder(conn: &Connection, root: &RemotePath, waker: &Waker) -> ferrum_remote::RemoteFinder {
-    ferrum_remote::RemoteFinder::new(conn, root.clone(), waker.clone())
+    ferrum_remote::RemoteFinder::with_server_events(conn, root.clone(), 200, waker.clone())
 }
 
 /// The remote git service of a workspace (the server watches `.git` itself).
 pub fn remote_git(conn: &Connection, root: &RemotePath, waker: &Waker) -> ferrum_remote::RemoteGit {
-    ferrum_remote::RemoteGit::new(conn, root.clone(), waker.clone(), true)
+    ferrum_remote::RemoteGit::with_server_events(conn, root.clone(), waker.clone(), true)
 }
 
 /// Remote paths of a list of host paths (the remote git / replace calls take these).

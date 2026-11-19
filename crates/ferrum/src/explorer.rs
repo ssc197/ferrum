@@ -419,7 +419,7 @@ impl SidebarView for Explorer {
 
     fn dump_state(&self) -> Value {
         json!({
-            "selected": self.selected.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "selected": self.selected.as_ref().map(|p| p.display()),
             "editing": self.edit.as_ref().map(|e| e.input.text().to_string()),
             "scroll": self.scroll,
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
