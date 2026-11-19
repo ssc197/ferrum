@@ -35,6 +35,7 @@ struct FinderState {
 pub struct RemoteFinder {
     chan: Chan,
     s: Mutex<FinderState>,
+    server_events: bool,
 }
 
 impl RemoteFinder {
@@ -43,8 +44,35 @@ impl RemoteFinder {
     }
 
     pub fn with_limit(conn: &Connection, root: RemotePath, limit: u32, waker: Waker) -> RemoteFinder {
-        let chan = Chan::open(conn, Msg::OpenFinder(msg::OpenFinder { root, limit }), waker, None);
-        RemoteFinder { chan, s: Mutex::new(FinderState { indexing: true, ..Default::default() }) }
+        Self::open(conn, root, limit, waker, false)
+    }
+
+    /// Like [`RemoteFinder::with_limit`], but the server feeds the finder the fs events of
+    /// every [`RemoteWatcher`](crate::RemoteWatcher) of this connection itself (no client
+    /// round trip): [`RemoteFinder::apply_events`] becomes a no-op, so the app may keep
+    /// calling it unchanged. Needs a server with the `fs-subscriptions` capability and a
+    /// connected [`Connection`]; otherwise (handshake not done, older server) this is
+    /// `with_limit` and `apply_events` forwards as before: check
+    /// [`RemoteFinder::server_events`].
+    pub fn with_server_events(conn: &Connection, root: RemotePath, limit: u32, waker: Waker) -> RemoteFinder {
+        let on = conn.server_has(ferrum_remote_proto::version::CAP_FS_SUBSCRIPTIONS);
+        Self::open(conn, root, limit, waker, on)
+    }
+
+    fn open(conn: &Connection, root: RemotePath, limit: u32, waker: Waker, server_events: bool) -> RemoteFinder {
+        let chan = Chan::open(conn, Msg::OpenFinder(msg::OpenFinder { root, limit, server_events }), waker, None);
+        RemoteFinder { chan, s: Mutex::new(FinderState { indexing: true, ..Default::default() }), server_events }
+    }
+
+    /// The server feeds this finder its watcher events (see
+    /// [`RemoteFinder::with_server_events`]).
+    pub fn server_events(&self) -> bool {
+        self.server_events
+    }
+
+    /// Messages this proxy sent to the server after opening (tests, diagnostics).
+    pub fn sent_messages(&self) -> u64 {
+        self.chan.sent()
     }
 
     fn sync(&self) {
@@ -108,7 +136,12 @@ impl RemoteFinder {
         lock(&self.s).index_bytes
     }
 
+    /// Forward watcher events (`FinderApply`). A no-op when the server feeds the finder
+    /// itself ([`RemoteFinder::server_events`]).
     pub fn apply_events(&self, events: &[RemoteFsEvent]) {
+        if self.server_events {
+            return;
+        }
         let ev: Vec<_> = events.iter().filter(|e| e.kind != ferrum_workspace::FsEventKind::Modified).cloned().collect();
         if !ev.is_empty() {
             self.chan.send(msg::FinderApply { events: events_out(&ev) });

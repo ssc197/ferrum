@@ -183,6 +183,56 @@ pub fn vars() -> &'static [(String, String)] {
     wait(WAIT).map_or(&[], |s| s.vars.as_slice())
 }
 
+/// Variables never taken from the login environment into git's: they would point git at
+/// another repository, object store or index than the workspace's (an rc file exporting
+/// `GIT_DIR` for a dotfiles repository is common). The git hardening of `ferrum-workspace`
+/// removes or overrides `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+/// `GIT_CONFIG_PARAMETERS`, the pager / editor / askpass / prompt variables and the
+/// external diff / ssh / proxy commands on top of whatever base it gets anyway; `GIT_CONFIG*`
+/// pointing at the user's own config files is kept (user-level config is trusted, as in the
+/// user's terminal).
+const GIT_ENV_STRIP: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// The base environment of git processes: the captured login environment minus
+/// [`GIT_ENV_STRIP`]. `None` while the capture runs, or when it failed / is disabled (git
+/// then keeps the server's own environment). Never waits.
+pub fn git_env() -> Option<ferrum_workspace::git::GitEnv> {
+    static GIT_ENV: std::sync::OnceLock<Option<ferrum_workspace::git::GitEnv>> = std::sync::OnceLock::new();
+    let st = wait(Duration::ZERO)?;
+    GIT_ENV.get_or_init(|| git_env_from(st)).clone()
+}
+
+fn git_env_from(st: &LoginEnvState) -> Option<ferrum_workspace::git::GitEnv> {
+    if !st.ok {
+        return None;
+    }
+    let vars = st
+        .vars
+        .iter()
+        .filter(|(k, _)| !GIT_ENV_STRIP.contains(&k.as_str()))
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect::<Vec<(std::ffi::OsString, std::ffi::OsString)>>();
+    Some(std::sync::Arc::new(vars))
+}
+
 /// `PATH` children get: the captured one, else this process's.
 pub fn path() -> String {
     vars().iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok()).unwrap_or_default()
@@ -235,6 +285,27 @@ mod tests {
         let p = "/home/u/.cargo/bin:/usr/bin:/mnt/c/Windows/system32:/mnt/c/Program Files/nodejs:/mnt/data/bin:/mnt/wsl/x";
         assert_eq!(linux_only_path(p, "/mnt/"), "/home/u/.cargo/bin:/usr/bin:/mnt/data/bin:/mnt/wsl/x");
         assert_eq!(linux_only_path("/win/c/x:/usr/bin", "/win"), "/usr/bin");
+    }
+
+    #[test]
+    fn git_env_strips_repository_location_variables() {
+        let st = LoginEnvState {
+            ok: true,
+            ms: 1,
+            error: None,
+            vars: vec![
+                ("PATH".into(), "/home/u/bin:/usr/bin".into()),
+                ("SSH_AUTH_SOCK".into(), "/tmp/ssh-x/agent.1".into()),
+                ("GIT_DIR".into(), "/home/u/.dotfiles".into()),
+                ("GIT_WORK_TREE".into(), "/home/u".into()),
+                ("GIT_OBJECT_DIRECTORY".into(), "/elsewhere".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/home/u/.config/git/work".into()),
+            ],
+        };
+        let env = git_env_from(&st).unwrap();
+        let keys: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(keys, ["PATH", "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL"]);
+        assert!(git_env_from(&LoginEnvState { ok: false, ms: 0, error: Some("x".into()), vars: vec![] }).is_none());
     }
 
     #[test]

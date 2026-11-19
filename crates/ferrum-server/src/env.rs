@@ -257,14 +257,146 @@ fn path_info(id: u64, path: &RemotePath, canonicalize: bool) -> msg::PathInfo {
         (Ok(l), Err(_)) if l.file_type().is_symlink() => 3,
         _ => 4,
     };
-    let canonical = if canonicalize { std::fs::canonicalize(&p).ok().map(|c| rp(&c)) } else { None };
+    let canon = if canonicalize { std::fs::canonicalize(&p).ok() } else { None };
+    let canonical = canon.as_ref().map(|c| rp(c));
+    let id_path = canon.as_deref().unwrap_or(&p);
+    let ident = identity(id_path);
     msg::PathInfo {
         id,
         kind,
         canonical,
         stamp: md.as_ref().ok().map(stamp_of),
         readonly: md.as_ref().map(|m| readonly(&p, m)).unwrap_or(false),
+        ident: ident.is_some(),
+        dev: ident.as_ref().map_or(0, |i| i.dev),
+        ino: ident.as_ref().map_or(0, |i| i.ino),
+        btime: ident.as_ref().and_then(|i| i.btime),
+        mount_point: ident.as_ref().is_some_and(|i| i.mount_point),
+        contains_mount: ident.as_ref().is_some_and(|i| i.contains_mount),
     }
+}
+
+/// Identity of a path on this machine (what trust decisions key a remote folder by).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub dev: u64,
+    pub ino: u64,
+    pub btime: Option<(i64, u32)>,
+    pub mount_point: bool,
+    pub contains_mount: bool,
+}
+
+/// `None` when `p` cannot be stat'ed (following symlinks).
+#[cfg(unix)]
+pub fn identity(p: &Path) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(p).ok()?;
+    let (btime, mount_root) = statx_btime(p);
+    // The kernel's own answer when it gives one (STATX_ATTR_MOUNT_ROOT, Linux 5.8+); else a
+    // device change against the parent (misses bind mounts of the same file system, which
+    // the mount table below catches).
+    let parent_dev = p.parent().and_then(|d| std::fs::metadata(d).ok()).map(|m| m.dev());
+    let mounts = mount_points();
+    let listed = mounts.iter().any(|m| m.as_path() == p);
+    let mount_point = mount_root == Some(true) || parent_dev.is_some_and(|d| d != md.dev()) || listed || p == Path::new("/");
+    let contains_mount = mounts.iter().any(|m| m.as_path() != p && m.starts_with(p));
+    Some(Identity {
+        dev: md.dev(),
+        ino: md.ino(),
+        btime: btime.or_else(|| created(&md)),
+        mount_point,
+        contains_mount,
+    })
+}
+
+fn created(md: &std::fs::Metadata) -> Option<(i64, u32)> {
+    let t = md.created().ok()?;
+    Some(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            // Before the epoch: floor seconds, positive nanoseconds.
+            let d = e.duration();
+            let (s, n) = (d.as_secs() as i64, d.subsec_nanos());
+            if n == 0 { (-s, 0) } else { (-s - 1, 1_000_000_000 - n) }
+        }
+    })
+}
+
+/// Birth time and "is a mount root" from `statx` directly: std's `Metadata::created` has no
+/// birth time on musl (the static server build), and the mount-root attribute is not
+/// exposed by std at all. `(None, None)` where the kernel / file system reports neither.
+#[cfg(target_os = "linux")]
+fn statx_btime(p: &Path) -> (Option<(i64, u32)>, Option<bool>) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return (None, None) };
+    // SAFETY: an all-zero `statx` is a valid value of this plain C struct; the syscall
+    // writes at most `size_of::<statx>()` bytes into it; `c` is NUL-terminated.
+    let (r, st) = unsafe {
+        let mut st: libc::statx = std::mem::zeroed();
+        let r = libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            libc::AT_STATX_SYNC_AS_STAT,
+            libc::STATX_BTIME | libc::STATX_INO,
+            &mut st as *mut libc::statx,
+        );
+        (r, st)
+    };
+    if r != 0 {
+        return (None, None);
+    }
+    let btime = (st.stx_mask & libc::STATX_BTIME != 0).then_some((st.stx_btime.tv_sec, st.stx_btime.tv_nsec));
+    let attr = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let mount_root = (st.stx_attributes_mask & attr != 0).then_some(st.stx_attributes & attr != 0);
+    (btime, mount_root)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn statx_btime(_p: &Path) -> (Option<(i64, u32)>, Option<bool>) {
+    (None, None)
+}
+
+/// Mount points of `/proc/self/mountinfo` (field 5, octal escapes decoded). Empty when it
+/// cannot be read; at most 8 MiB of it are read.
+pub fn mount_points() -> Vec<PathBuf> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    if let Ok(f) = File::open("/proc/self/mountinfo") {
+        let _ = f.take(8 * 1024 * 1024).read_to_end(&mut raw);
+    }
+    parse_mountinfo(&raw)
+}
+
+pub fn parse_mountinfo(raw: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    raw.split(|&b| b == b'\n')
+        .filter_map(|l| l.split(|&b| b == b' ').nth(4))
+        .filter(|f| f.starts_with(b"/"))
+        .map(|f| PathBuf::from(std::ffi::OsString::from_vec(unescape_octal(f))))
+        .collect()
+}
+
+/// `\040` -> space etc. (the kernel escapes space, tab, newline and backslash).
+fn unescape_octal(f: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f.len());
+    let mut i = 0;
+    while i < f.len() {
+        if f[i] == b'\\'
+            && i + 3 < f.len()
+            && f[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = (f[i + 1] - b'0') as u32 * 64 + (f[i + 2] - b'0') as u32 * 8 + (f[i + 3] - b'0') as u32;
+            if let Ok(b) = u8::try_from(v) {
+                out.push(b);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(f[i]);
+        i += 1;
+    }
+    out
 }
 
 static TEMP_N: AtomicU64 = AtomicU64::new(0);
@@ -353,5 +485,41 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 log::debug!("ignored control message {}", other.name());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_fields_and_escapes() {
+        let raw = b"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+                    30 22 0:5 / /proc rw - proc proc rw\n\
+                    40 22 0:9 /x /mnt/with\\040space\\134b rw - 9p drvfs rw\n\
+                    garbage\n";
+        let m = parse_mountinfo(raw);
+        assert_eq!(m, vec![PathBuf::from("/"), PathBuf::from("/proc"), PathBuf::from("/mnt/with space\\b")]);
+        assert_eq!(unescape_octal(b"a\\0"), b"a\\0".to_vec(), "truncated escape kept");
+        assert_eq!(unescape_octal(b"\\777"), b"\\777".to_vec(), "out of range kept");
+    }
+
+    #[test]
+    fn identity_of_real_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        let a = identity(&p).unwrap();
+        assert!(a.ino != 0);
+        assert!(!a.mount_point, "a fresh temp dir is not a mount point: {a:?}");
+        assert_eq!(identity(&p), Some(a.clone()), "stable");
+        // `/` is a mount point that contains mounts (at least /proc).
+        let root = identity(Path::new("/")).unwrap();
+        assert!(root.mount_point && root.contains_mount, "{root:?}");
+        if mount_points().iter().any(|m| m == Path::new("/proc")) {
+            let proc = identity(Path::new("/proc")).unwrap();
+            assert!(proc.mount_point, "{proc:?}");
+            assert!(!proc.contains_mount || mount_points().iter().any(|m| m != Path::new("/proc") && m.starts_with("/proc")));
+        }
+        assert!(identity(&p.join("missing")).is_none());
     }
 }

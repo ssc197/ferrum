@@ -647,6 +647,12 @@ impl Connection {
     pub fn traffic(&self) -> (u64, u64) {
         self.link().map_or((0, 0), |l| (l.bytes_sent(), l.bytes_received()))
     }
+
+    /// Whether the connected server lists capability `cap` in its `Welcome`
+    /// (`ferrum_remote_proto::version::CAP_*`); `false` before the handshake completed.
+    pub fn server_has(&self, cap: &str) -> bool {
+        matches!(self.state(), ConnState::Connected(info) if info.caps.iter().any(|c| c == cap))
+    }
 }
 
 impl Drop for Conn {
@@ -713,6 +719,8 @@ pub(crate) struct Chan {
     link: Option<Link>,
     q: Arc<ChanQueue>,
     closed: AtomicBool,
+    /// Messages this proxy sent on the channel after the open message.
+    sent: AtomicU64,
 }
 
 impl Chan {
@@ -726,7 +734,7 @@ impl Chan {
         if let Some(l) = &link {
             l.send(id, &open);
         }
-        Chan { conn: conn.clone(), id, link, q, closed: AtomicBool::new(false) }
+        Chan { conn: conn.clone(), id, link, q, closed: AtomicBool::new(false), sent: AtomicU64::new(0) }
     }
 
     pub fn new_queue(waker: Waker) -> Arc<ChanQueue> {
@@ -735,9 +743,17 @@ impl Chan {
 
     pub fn send(&self, m: impl Into<Msg>) -> bool {
         match &self.link {
-            Some(l) => l.send(self.id, &m.into()),
+            Some(l) => {
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                l.send(self.id, &m.into())
+            }
             None => false,
         }
+    }
+
+    /// Messages sent on this channel after the open message.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// Send a request and arm its deadline.

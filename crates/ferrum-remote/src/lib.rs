@@ -49,3 +49,19 @@ pub use watch::{RemoteFsEvent, RemoteWatcher};
 
 /// Called from background threads after they enqueue something.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Server-side identity of a path from a `PathInfo` reply (`ConnEvent::Reply { msg:
+/// Msg::PathInfo(..) }` to a `PathQuery`): `(dev, ino, birth time in ns since the Unix
+/// epoch)`. `None` when the server did not report one (path missing, or a server without
+/// the `path-identity` capability). The birth time is `None` where the file system has
+/// none; it is negative-free: times before 1970 are clamped to 0. Mount facts are in the
+/// record itself (`mount_point`, `contains_mount`).
+pub fn path_identity(info: &msg_types::PathInfo) -> Option<(u64, u64, Option<u128>)> {
+    if !info.ident {
+        return None;
+    }
+    let btime = info.btime.map(|(s, ns)| {
+        if s < 0 { 0 } else { s as u128 * 1_000_000_000 + ns.min(999_999_999) as u128 }
+    });
+    Some((info.dev, info.ino, btime))
+}
