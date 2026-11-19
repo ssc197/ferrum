@@ -11,6 +11,7 @@ pub mod editor;
 pub mod explorer;
 pub mod fuzzy;
 pub mod icons;
+pub mod journal;
 pub mod keymap;
 pub mod lsp;
 pub mod menu;

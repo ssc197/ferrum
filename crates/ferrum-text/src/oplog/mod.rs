@@ -45,10 +45,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use attr::{AttrSource, Attribution, LineAttribution};
 pub use encode::{DecodeError, FORMAT_VERSION, MAX_PARENTS, MAX_TEXT_BYTES, decode, encode, encode_ref};
 pub use journal::{
-    CheckpointRecord, JOURNAL_FORMAT, JOURNAL_MAGIC, JournalHeader, JournalItem, JournalLoss, JournalWriter, Recovered, read_journal, text_hash,
+    BaseSource, CheckpointRecord, CloseReason, DiskIdentity, FRAME_OVERHEAD, JOURNAL_FORMAT, JOURNAL_MAGIC, JOURNAL_MIN_READER, JournalError,
+    JournalHeader, JournalItem, JournalReader, JournalScan, JournalWriter, LOADER_VERSION, Loss, LossKind, MAX_FRAME_PAYLOAD, MAX_RECORD_BYTES,
+    OpEncoder, RecoverOptions, Recovery, RecoveryBase, RecoveryStatus, SavedRecord, ScanReport, SnapshotRecord, read_journal, recover,
+    recover_with, text_hash,
 };
 pub use log::{CommittedOps, LogError, OpLogStats};
-pub use replay::{OpGraph, ReplayError, replay, version_at};
+pub use replay::{OpGraph, ReplayError, replay, replay_from, version_at};
 pub use revert::{RevertConflict, RevertError};
 
 /// Identifies one writer of ops.

@@ -335,6 +335,14 @@ impl SaveSnapshot {
         crate::save::write_file(&self.path, opts, &|w| self.encode_into(w))
     }
 
+    /// [`SaveSnapshot::write_with`], calling `hook` with the length and
+    /// [`hash128`](crate::hash::hash128) of the exact bytes written once they are durable in
+    /// the temp file and before the rename makes them the file (in-place writes: before the
+    /// file is truncated). The crash journal records the save there.
+    pub fn write_with_hook(&self, opts: &SaveOptions, hook: crate::save::CommitHook<'_>) -> anyhow::Result<()> {
+        crate::save::write_file_hooked(&self.path, opts, &|w| self.encode_into(w), Some(hook))
+    }
+
     /// Encode the text into `w` (BOM, line endings, encoding).
     pub fn write_to(&self, w: &mut dyn Write) -> anyhow::Result<()> {
         Ok(self.encode_into(w)?)

@@ -61,22 +61,34 @@ fn apply_prefix(rope: &mut Rope, op: &Op, units: u64, index: usize) -> Result<()
     Ok(())
 }
 
-fn check_linear(ops: &[Op], i: usize) -> Result<(), ReplayError> {
+/// Validate op `i` and that it continues the linear history: op 0 must start exactly at
+/// `base` (the frontier of the base text: a hole before the first op is never accepted),
+/// every later op at the previous op's last unit.
+fn check_linear(ops: &[Op], i: usize, base: &Frontier) -> Result<(), ReplayError> {
     let op = &ops[i];
     op.validate().map_err(|why| ReplayError::Invalid { index: i, why })?;
-    let ok = if i == 0 {
-        true // the first op may start from any frontier of the base text
-    } else {
-        op.parents.as_slice() == [ops[i - 1].last_id()]
-    };
+    let ok = if i == 0 { op.parents == *base } else { op.parents.as_slice() == [ops[i - 1].last_id()] };
     if ok { Ok(()) } else { Err(ReplayError::NotLinear { index: i }) }
 }
 
-/// Replay a linear log (each op's parent is the previous op's last unit) onto `base`.
+/// Validate and apply one whole op (index `index` for errors).
+pub(crate) fn apply_op(rope: &mut Rope, op: &Op, index: usize) -> Result<(), ReplayError> {
+    op.validate().map_err(|why| ReplayError::Invalid { index, why })?;
+    apply_prefix(rope, op, u64::MAX, index)
+}
+
+/// Replay a linear log onto `base`, the text at the empty frontier (a buffer's whole
+/// log): op 0 must have no parents, each later op the previous op's last unit.
 pub fn replay(base: &str, ops: &[Op]) -> Result<Rope, ReplayError> {
+    replay_from(base, &Frontier::empty(), ops)
+}
+
+/// Replay a linear log onto `base`, the text at `base_frontier`: op 0's parents must be
+/// exactly `base_frontier`.
+pub fn replay_from(base: &str, base_frontier: &Frontier, ops: &[Op]) -> Result<Rope, ReplayError> {
     let mut rope = Rope::from_str(base);
     for (i, op) in ops.iter().enumerate() {
-        check_linear(ops, i)?;
+        check_linear(ops, i, base_frontier)?;
         apply_prefix(&mut rope, op, u64::MAX, i)?;
     }
     Ok(rope)
@@ -91,7 +103,7 @@ pub fn version_at(base: &str, ops: &[Op], frontier: &Frontier) -> Result<Rope, R
         return Err(ReplayError::UnknownFrontier);
     }
     for (i, op) in ops.iter().enumerate() {
-        check_linear(ops, i)?;
+        check_linear(ops, i, &Frontier::empty())?;
         if op.range().contains(target) {
             apply_prefix(&mut rope, op, target.seq - op.id.seq + 1, i)?;
             return Ok(rope);

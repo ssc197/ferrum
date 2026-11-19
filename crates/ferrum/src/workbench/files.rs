@@ -359,6 +359,9 @@ impl Workbench {
         {
             w.unwatch_file(p);
         }
+        // Closed = the user decided (saved, or "Don't Save"): the journal goes.
+        let dirty = self.docs.get(doc_id).is_some_and(|d| d.is_dirty());
+        self.journal.closed(doc_id, dirty);
         self.docs.close(doc_id);
         self.save_requests.remove(&doc_id);
         self.after_save.retain(|(d, _)| *d != doc_id);
@@ -675,7 +678,10 @@ impl Workbench {
             self.bind_save_as(doc_id, &p);
         }
         self.save_kinds.insert(doc_id, req.kind);
-        match self.docs.start_save(doc_id, None, req.opts) {
+        // The journal gets the ops up to the saved state now; the save worker records the
+        // save in it (durably) before the rename.
+        let hook = self.journal.before_save(&mut self.docs, doc_id);
+        match self.docs.start_save(doc_id, None, req.opts, hook) {
             Ok(()) => true,
             Err(e) => {
                 self.on_save_failed(cx, doc_id, e);
@@ -1070,6 +1076,9 @@ impl Workbench {
     }
 
     pub fn quit_now(&mut self, cx: &mut Cx) {
+        // The user decided about every unsaved document (or there were none): no journal
+        // survives a clean quit.
+        self.journal.quit(&self.docs);
         self.save_session();
         if let Err(e) = self.store.save() {
             log::warn!("saving state: {e:#}");
@@ -1084,6 +1093,9 @@ impl Workbench {
     /// going on its own detached reaper thread. Returns how long it waited.
     pub fn shutdown_services(&mut self) -> Duration {
         let t0 = Instant::now();
+        // Whatever is pending is journaled and the writer stops (journals of documents with
+        // unsaved changes stay: no decision was made).
+        self.journal.shutdown(&mut self.docs);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
         let terms = crate::terminal::take_terminals(self);

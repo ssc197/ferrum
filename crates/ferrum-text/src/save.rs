@@ -127,11 +127,50 @@ fn is_readonly(target: &Path, meta: &fs::Metadata) -> bool {
         )
 }
 
+/// The bytes a save is about to make visible: length and [`hash128`](crate::hash::hash128).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrittenBytes {
+    pub len: u64,
+    pub hash: u128,
+}
+
+/// Called with the exact bytes' identity after they are written and synced to the temp
+/// file and BEFORE the rename makes them the file (in-place writes: before the file is
+/// truncated). The crash journal makes its `saved` record durable here.
+pub type CommitHook<'a> = &'a dyn Fn(&WrittenBytes);
+
+/// Counts and hashes everything written through it.
+struct Tee<'a> {
+    inner: &'a mut dyn Write,
+    h: crate::hash::Hasher128,
+}
+
+impl Write for Tee<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.h.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Write `body` to `path` (see the module docs).
 pub(crate) fn write_file(
     path: &Path,
     opts: &SaveOptions,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+) -> anyhow::Result<()> {
+    write_file_hooked(path, opts, body, None)
+}
+
+/// [`write_file`] calling `hook` right before the new bytes become visible.
+pub(crate) fn write_file_hooked(
+    path: &Path,
+    opts: &SaveOptions,
+    body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+    hook: Option<CommitHook<'_>>,
 ) -> anyhow::Result<()> {
     let target = resolve_target(path)?;
     let meta = match fs::metadata(&target) {
@@ -147,15 +186,15 @@ pub(crate) fn write_file(
             return Err(SaveError::ReadOnly { path: target }.into());
         }
         if must_write_in_place(&target, m) {
-            return write_in_place(&target, m, body);
+            return write_in_place(&target, m, body, hook);
         }
     }
-    match write_atomic(&target, meta.as_ref(), body) {
+    match write_atomic(&target, meta.as_ref(), body, hook) {
         Ok(()) => Ok(()),
         Err(Atomic::Fallback(e)) => match &meta {
             Some(m) => {
                 log::info!("{}: atomic save not possible ({e:#}), writing in place", target.display());
-                write_in_place(&target, m, body)
+                write_in_place(&target, m, body, hook)
             }
             None => Err(e),
         },
@@ -244,6 +283,7 @@ fn write_atomic(
     target: &Path,
     meta: Option<&fs::Metadata>,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+    hook: Option<CommitHook<'_>>,
 ) -> Result<(), Atomic> {
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -279,10 +319,15 @@ fn write_atomic(
     }
 
     let mut w = io::BufWriter::with_capacity(1 << 16, file);
-    body(&mut w).map_err(|e| fatal("writing", e))?;
+    let mut tee = Tee { inner: &mut w, h: crate::hash::Hasher128::new() };
+    body(&mut tee).map_err(|e| fatal("writing", e))?;
+    let written = WrittenBytes { len: tee.h.len(), hash: tee.h.finish() };
     let file = w.into_inner().map_err(|e| fatal("writing", e.into_error()))?;
     sync(&file).map_err(|e| fatal("syncing", e))?;
     drop(file);
+    if let Some(h) = hook {
+        h(&written);
+    }
     replace(&tmp, target)?;
     guard.0 = None;
     sync_dir(dir);
@@ -313,7 +358,15 @@ fn write_in_place(
     target: &Path,
     meta: &fs::Metadata,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+    hook: Option<CommitHook<'_>>,
 ) -> anyhow::Result<()> {
+    if let Some(h) = hook {
+        // The bytes become visible as they are written: identify them first (one extra
+        // encoding pass, on the saving thread).
+        let mut sink = crate::hash::Hasher128::new();
+        body(&mut sink).map_err(|e| io_err(target, "encoding", e))?;
+        h(&WrittenBytes { len: sink.len(), hash: sink.finish() });
+    }
     // Forced overwrite of a read-only file: temporarily grant ourselves write access.
     let mut restore = None;
     if meta.is_file() && meta.permissions().readonly() {

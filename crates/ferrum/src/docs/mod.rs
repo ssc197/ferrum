@@ -74,6 +74,9 @@ pub struct Document {
     /// Auto Save skipped this dirty document (why: read-only file, ...): shown once in the
     /// status bar, cleared by a save.
     pub autosave_skipped: Option<String>,
+    /// Identity of the file's bytes as last loaded / saved (length + hash, encoding...):
+    /// the base a crash-recovery journal is matched against.
+    pub disk_ident: Option<ferrum_text::oplog::DiskIdentity>,
 }
 
 impl Document {
@@ -202,7 +205,11 @@ impl Document {
 
 struct Loaded {
     buffer: Buffer,
-    stamp: DiskStamp,
+    /// None: the file does not exist (only loaded to recover its journal).
+    stamp: Option<DiskStamp>,
+    ident: Option<ferrum_text::oplog::DiskIdentity>,
+    /// Leftover crash-recovery journals of the file, recovered on this thread.
+    restored: Option<Box<crate::journal::restore::Restored>>,
 }
 
 enum LoadMsg {
@@ -216,6 +223,8 @@ pub struct SaveDone {
     pub state_id: u64,
     pub result: Result<DiskStamp, SaveFailure>,
     pub allowed_lossy: bool,
+    /// Identity of the bytes written.
+    pub written: Option<ferrum_text::oplog::DiskIdentity>,
 }
 
 /// Why a save failed (the first two can be retried with an override).
@@ -250,10 +259,14 @@ pub enum StoreEvent {
     Reloaded {
         doc: DocId,
         new: Box<Buffer>,
+        ident: Option<ferrum_text::oplog::DiskIdentity>,
     },
     ExternalConflict(DocId),
     /// Loaded, but invalid bytes were replaced with U+FFFD.
     LoadedLossy(DocId),
+    /// Leftover crash-recovery journals were found when the file was opened (after
+    /// `Loaded`; the document's buffer is already the restored one when they applied).
+    Recovered { doc: DocId, info: Box<crate::journal::restore::Restored> },
 }
 
 pub struct DocStore {
@@ -271,7 +284,11 @@ pub struct DocStore {
     pub tab_width: u32,
     /// Pending reload contents for conflicted docs (applied if the user chooses Reload).
     pending_reload: HashMap<DocId, Buffer>,
+    pending_ident: HashMap<DocId, Option<ferrum_text::oplog::DiskIdentity>>,
     in_flight: usize,
+    /// Where leftover crash-recovery journals are looked for when a file is opened (None:
+    /// journaling disabled).
+    pub journal_root: Option<PathBuf>,
 }
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
@@ -302,10 +319,28 @@ fn stamp_of(meta: &std::fs::Metadata) -> DiskStamp {
     }
 }
 
+/// The journal directory of `path` under `root`, if it exists (one stat).
+pub fn journal_dir(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
+    let d = root?.join(crate::journal::dir_key_for_path(path));
+    std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()).then_some(d)
+}
+
 /// Background loader: kind / size checked before reading (`safe_read`: regular files only,
 /// opened non-blocking, at most `MAX_FILE_BYTES` read even from files that report size 0).
-fn load_file(path: &Path) -> Result<Loaded, String> {
+/// With `journal`: the file's leftover crash-recovery journals are recovered against the
+/// bytes just read (on this thread).
+fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
     use ferrum_workspace::safe_read::{ReadError, ReadPolicy, Symlinks, read_file};
+    let jdir = journal_dir(journal, path);
+    if jdir.is_some() && !path.exists() {
+        // Only the journal remains (the file was deleted, or never written).
+        let mut base = Buffer::new();
+        base.set_path(Some(path.to_path_buf()));
+        let restored = jdir.and_then(|d| crate::journal::restore::recover_dir(&d, None, crate::journal::READ_CAP, || base));
+        let mut buffer = Buffer::new();
+        buffer.set_path(Some(path.to_path_buf()));
+        return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new) });
+    }
     let policy = ReadPolicy { max_bytes: MAX_FILE_BYTES, symlinks: Symlinks::Follow };
     let bytes = match read_file(path, &policy) {
         Ok(b) => b,
@@ -320,13 +355,24 @@ fn load_file(path: &Path) -> Result<Loaded, String> {
     if !utf16 && head.contains(&0) {
         return Err("The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.".into());
     }
+    let (len, hash) = (bytes.len() as u64, ferrum_text::hash::hash128(&bytes));
+    let raw = jdir.as_ref().map(|_| bytes.clone());
     let (loaded, report) = decode_bytes_with_report(bytes);
-    let mut buffer = Buffer::from_loaded_with_report(loaded, report);
+    let ident = ferrum_text::oplog::DiskIdentity::from_parts(len, hash, loaded.encoding, loaded.line_ending, loaded.lossy, report.mixed_line_endings);
+    let mut buffer = Buffer::from_loaded_with_report(loaded.clone(), report);
     buffer.set_path(Some(path.to_path_buf()));
-    Ok(Loaded {
-        buffer,
-        stamp: stamp_of(&meta),
-    })
+    let restored = match (jdir, raw) {
+        (Some(d), Some(raw)) => {
+            let p = path.to_path_buf();
+            crate::journal::restore::recover_dir(&d, Some(&raw), crate::journal::READ_CAP, move || {
+                let mut b = Buffer::from_loaded_with_report(loaded, report);
+                b.set_path(Some(p));
+                b
+            })
+        }
+        _ => None,
+    };
+    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored: restored.map(Box::new) })
 }
 
 fn edit_config(lang: &Language) -> EditConfig {
@@ -366,7 +412,9 @@ impl DocStore {
             registry: LanguageRegistry::builtin(),
             tab_width: 4,
             pending_reload: HashMap::new(),
+            pending_ident: HashMap::new(),
             in_flight: 0,
+            journal_root: None,
         }
     }
 
@@ -416,6 +464,7 @@ impl DocStore {
                 virtual_name: None,
                 deleted_on_disk: false,
                 autosave_skipped: None,
+                disk_ident: None,
             },
         );
         id
@@ -444,7 +493,8 @@ impl DocStore {
         let mut b = Buffer::new();
         b.set_path(Some(path.clone()));
         b.tab_width = self.tab_width;
-        let exists = path.exists();
+        // A missing file is loaded anyway when crash-recovery data for it remains.
+        let exists = path.exists() || journal_dir(self.journal_root.as_deref(), &path).is_some();
         let id = self.new_doc(b, if exists { LoadState::Loading } else { LoadState::Ready });
         self.by_path.insert(path.clone(), id);
         if exists {
@@ -504,11 +554,14 @@ impl DocStore {
     fn spawn_load(&mut self, id: DocId, path: PathBuf, reload: bool) {
         let tx = self.load_tx.clone();
         let waker = self.waker.clone();
+        // Leftover journals are looked for on the first load only (a reload is our own
+        // document: its journal is live).
+        let journal = if reload { None } else { self.journal_root.clone() };
         self.in_flight += 1;
         let r = std::thread::Builder::new()
             .name("ferrum-load".into())
             .spawn(move || {
-                let res = load_file(&path);
+                let res = load_file(&path, journal.as_deref());
                 let _ = tx.send(if reload {
                     LoadMsg::Reload(id, res)
                 } else {
@@ -568,7 +621,7 @@ impl DocStore {
     }
 
     /// Start writing the document (on a worker). `path` overrides the target (Save As).
-    pub fn start_save(&mut self, id: DocId, path: Option<PathBuf>, opts: SaveOptions) -> Result<(), SaveFailure> {
+    pub fn start_save(&mut self, id: DocId, path: Option<PathBuf>, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
         let Some(d) = self.docs.get_mut(&id) else {
             return Err(SaveFailure::Other("no such document".into()));
         };
@@ -596,19 +649,33 @@ impl DocStore {
             {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // The crash journal records the save (durably) right before the new bytes become
+            // the file: see `journal::SaveHook`.
+            let written = std::cell::Cell::new(None);
+            let hook = |w: &ferrum_text::WrittenBytes| {
+                written.set(Some(*w));
+                if let Some(j) = &journal {
+                    j.record(w, &snap);
+                }
+            };
             let result = snap
-                .write_with(&opts)
+                .write_with_hook(&opts, &hook)
                 .map_err(|e| SaveFailure::from_err(&e))
                 .and_then(|_| {
                     std::fs::metadata(&snap.path)
                         .map(|m| stamp_of(&m))
                         .map_err(|e| SaveFailure::Other(e.to_string()))
                 });
+            if result.is_ok() {
+                crate::journal::faults::hit("save.afterRename");
+            }
+            let written = written.get().map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, snap.encoding, snap.line_ending, false, false));
             let _ = tx.send(SaveDone {
                 doc: id,
                 state_id: snap.state_id,
                 result,
                 allowed_lossy,
+                written,
             });
             waker();
         });
@@ -631,14 +698,26 @@ impl DocStore {
                 LoadMsg::Open(id, Ok(l)) => {
                     let tab_width = self.tab_width;
                     if let Some(d) = self.docs.get_mut(&id) {
-                        let mut b = l.buffer;
+                        let mut restored = l.restored;
+                        // Restored from a crash journal: the rebuilt (dirty) buffer replaces
+                        // the file's text; `disk` stays the file's identity.
+                        let mut b = match restored.as_mut().and_then(|r| r.buffer.take()) {
+                            Some(rb) => rb,
+                            None => l.buffer,
+                        };
                         b.tab_width = tab_width;
                         d.large = b.len_bytes() > LARGE_FILE_BYTES;
                         let lossy = b.was_lossy();
                         d.buffer = b;
-                        d.disk = Some(l.stamp);
+                        d.disk = l.stamp;
+                        d.disk_ident = l.ident;
                         d.load = LoadState::Ready;
                         self.detect_language(id);
+                        // Recovered first: its new journal takes the restored ops before
+                        // `Loaded` would make the text the journal's base.
+                        if let Some(info) = restored {
+                            out.push(StoreEvent::Recovered { doc: id, info });
+                        }
                         out.push(StoreEvent::Loaded(id));
                         if lossy {
                             out.push(StoreEvent::LoadedLossy(id));
@@ -654,23 +733,24 @@ impl DocStore {
                 }
                 LoadMsg::Reload(id, Ok(l)) => {
                     let Some(d) = self.docs.get_mut(&id) else { continue };
-                    if d.disk == Some(l.stamp) {
+                    if d.disk == l.stamp {
                         continue; // our own save, or nothing changed
                     }
                     if d.buffer.is_dirty() || d.conflict {
                         // Keep the newest disk text; ask only once per conflict.
                         let first = !d.conflict;
                         d.conflict = true;
-                        d.disk = Some(l.stamp);
+                        d.disk = l.stamp;
                         self.pending_reload.insert(id, l.buffer);
+                        self.pending_ident.insert(id, l.ident);
                         if first {
                             out.push(StoreEvent::ExternalConflict(id));
                         }
                         continue;
                     }
-                    d.disk = Some(l.stamp);
+                    d.disk = l.stamp;
                     d.deleted_on_disk = false;
-                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer) });
+                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident });
                 }
                 LoadMsg::Reload(_, Err(e)) => log::debug!("reload failed: {e}"),
             }
@@ -682,6 +762,7 @@ impl DocStore {
             d.saving = None;
             match s.result {
                 Ok(stamp) => {
+                    d.disk_ident = s.written.or(d.disk_ident);
                     d.buffer.mark_saved(s.state_id);
                     if s.allowed_lossy {
                         d.buffer.clear_lossy();
@@ -713,9 +794,17 @@ impl DocStore {
     /// workbench edit path) when `reload` is chosen; the conflict flag is cleared either way.
     pub fn resolve_conflict(&mut self, id: DocId, reload: bool) -> Option<Buffer> {
         let pending = self.pending_reload.remove(&id);
+        let ident = self.pending_ident.remove(&id).flatten();
         let d = self.docs.get_mut(&id)?;
         d.conflict = false;
-        if reload { pending } else { None }
+        if reload {
+            if pending.is_some() {
+                d.disk_ident = ident;
+            }
+            pending
+        } else {
+            None
+        }
     }
 
     /// The newest disk text of a conflicted document (re-read when a later external change
@@ -734,6 +823,7 @@ impl DocStore {
         }
         self.by_virtual.retain(|_, v| *v != id);
         self.pending_reload.remove(&id);
+        self.pending_ident.remove(&id);
     }
 
     /// Paths of every open file document.
@@ -774,7 +864,7 @@ mod tests {
             store.poll();
         }
         while rx.try_recv().is_ok() {}
-        store.start_save(id, None, SaveOptions::default()).unwrap();
+        store.start_save(id, None, SaveOptions::default(), None).unwrap();
         wait_wake(&rx); // the worker finished writing; its result is not drained yet
         // Someone else writes the file now (different length, so a different stamp).
         std::fs::write(&path, "written by another program\n").unwrap();

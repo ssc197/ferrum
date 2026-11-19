@@ -483,23 +483,16 @@ fn identity_is_unique_per_editing_session() {
     assert_eq!(b.op_status(OpId { replica: b.replica(), seq: 1 << 40 }), OpStatus::Unknown);
 }
 
-/// A session's committed ops pulled with
+/// The journal (format v3), end to end: a session's committed ops pulled with
 /// `take_committed`, written with checkpoints, read back (also after a crash cut the
 /// last frame), replay to the buffer's text, and the checkpoint hashes match.
 #[test]
 fn journal_round_trip_from_a_session() {
     let base = "fn main() {\n    println!(\"hi\");\n}\n";
     let mut b = Buffer::from_str(base);
-    let header = JournalHeader {
-        format: JOURNAL_FORMAT,
-        document: b.document_id(),
-        replica: b.replica(),
-        start_ms: 1_795_000_000_000,
-        base_chars: base.chars().count() as u64,
-        base_hash: text_hash(base),
-    };
+    let header = JournalHeader::new(b.document_id(), b.replica(), b.rope(), BaseSource::Empty);
     let mut file = Vec::new();
-    let mut w = JournalWriter::new(&header, &mut file);
+    let mut w = JournalWriter::create(&header, &mut file).unwrap();
     let cfg = commands::EditConfig::default();
     let mut s = SelectionSet::cursor(11);
     let agent = EditContext::new(Author::Agent(AgentId(3)), GroupId::fresh());
@@ -515,22 +508,19 @@ fn journal_round_trip_from_a_session() {
             _ => commands::backspace(&mut b, &mut s, &cfg),
         }
         for op in b.take_committed() {
-            w.write_op(&op.unwrap(), &mut file);
+            w.write_op(&op.unwrap(), &mut file).unwrap();
         }
         if round % 10 == 9 {
             let t = b.text();
-            w.write_checkpoint(
-                &CheckpointRecord { frontier: b.committed_frontier(), text_chars: t.chars().count() as u64, text_hash: text_hash(&t) },
-                &mut file,
-            );
+            w.write_checkpoint(&b.committed_frontier(), t.chars().count() as u64, Some(text_hash(&t)), &mut file).unwrap();
         }
     }
     for op in b.take_committed() {
-        w.write_op(&op.unwrap(), &mut file);
+        w.write_op(&op.unwrap(), &mut file).unwrap();
     }
     let rec = read_journal(&file);
     assert_eq!(rec.header.as_ref(), Some(&header));
-    assert!(rec.losses.is_empty() && rec.torn_tail.is_none());
+    assert_eq!(rec.report.first_loss, None);
     let ops: Vec<Op> = rec.ops().cloned().collect();
     assert_eq!(ops, b.ops().unwrap());
     assert_eq!(replay(base, &ops).unwrap().to_string(), b.text());
@@ -541,13 +531,14 @@ fn journal_round_trip_from_a_session() {
             JournalItem::Op(_) => n += 1,
             JournalItem::Checkpoint(cp) => {
                 let t = replay(base, &ops[..n]).unwrap().to_string();
-                assert_eq!((t.chars().count() as u64, text_hash(&t)), (cp.text_chars, cp.text_hash));
+                assert_eq!((t.chars().count() as u64, Some(text_hash(&t))), (cp.text_chars, cp.text_hash));
             }
+            other => panic!("unexpected {other:?}"),
         }
     }
     // A crash in the middle of the last write: everything before it survives.
     let cut = read_journal(&file[..file.len() - 3]);
-    assert!(cut.torn_tail.is_some() && cut.losses.is_empty());
+    assert!(cut.report.first_loss.as_ref().is_some_and(Loss::is_torn_tail), "{:?}", cut.report);
     assert_eq!(cut.items, rec.items[..rec.items.len() - 1]);
 }
 

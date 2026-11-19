@@ -231,6 +231,7 @@ pub fn register(r: &mut CommandRegistry) {
     // Files.
     r.register(c("workbench.action.files.newUntitledFile", "New Untitled Text File", "File", |wb, cx, _| {
         let id = wb.docs.new_untitled();
+        wb.journal.loaded(&mut wb.docs, id);
         let vid = wb.alloc_view_id();
         if let Some(d) = wb.docs.get_mut(id) {
             d.views += 1;

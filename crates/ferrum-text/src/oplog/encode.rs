@@ -1,8 +1,7 @@
 //! Compact, versioned, self-delimiting binary encoding of one [`Op`] (a standalone
-//! record for interchange and tests). Crash journals use the framed format of
-//! [`journal`](super::journal) (format v2), which shares this op payload codec but frames
-//! records with a magic byte, a record type and a header CRC, and writes replica table
-//! indices instead of 64-bit replica ids.
+//! record for interchange and tests). Crash journals use the framed format v3 of
+//! [`journal`](super::journal), which has its own op payload (replica implicit in the
+//! header, a replica table, extensible records) and salted, sequenced frames.
 //!
 //! ```text
 //! record  = version:u8  payload_len:varint  payload  crc32:u32le
@@ -285,8 +284,10 @@ pub(crate) fn decode_payload(payload: &[u8], rep: &dyn Fn(u64) -> Option<Replica
     Ok(Op { id: OpId { replica, seq }, len, parents: Frontier::from_ids(parents), author, group, kind, origin, time_ms })
 }
 
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
+/// CRC-32 (IEEE, reflected 0xEDB88320) tables for slicing-by-8 (several GB/s: an 80 MB
+/// paste is checksummed in tens of milliseconds on the journal thread).
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -295,20 +296,48 @@ const fn crc_table() -> [u32; 256] {
             c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        t[i] = c;
+        t[0][i] = c;
         i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
     }
     t
 }
 
-static CRC: [u32; 256] = crc_table();
+static CRC: [[u32; 256]; 8] = crc_tables();
+
+/// Feed `data` into a running (not yet inverted) CRC-32 register. The checksum of `data`
+/// alone is `!crc_update(0xFFFF_FFFF, data)`.
+pub(crate) fn crc_update(mut c: u32, data: &[u8]) -> u32 {
+    let mut chunks = data.chunks_exact(8);
+    for b in &mut chunks {
+        let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        c = CRC[7][(lo & 0xff) as usize]
+            ^ CRC[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC[4][(lo >> 24) as usize]
+            ^ CRC[3][(hi & 0xff) as usize]
+            ^ CRC[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        c = CRC[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    c
+}
 
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = CRC[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
+    !crc_update(0xFFFF_FFFF, data)
 }
 
 #[cfg(test)]
