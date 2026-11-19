@@ -580,19 +580,29 @@ impl Connection {
         if let Some(l) = &link {
             l.send(CONTROL, &Msg::Shutdown(msg::Shutdown {}));
         }
-        let child = lock(&self.inner.child).take();
+        // The child stays in the connection (so `wait_exit` sees it); a weak handle lets the
+        // connection go away meanwhile.
+        let conn = Arc::downgrade(&self.inner);
         let _ = std::thread::Builder::new().name("ferrum-remote-shutdown".into()).spawn(move || {
             if let Some(l) = link {
                 l.flush_and_close(Duration::from_millis(300), "client shut down");
             }
-            if let Some(mut ch) = child {
-                let t = Instant::now();
-                while t.elapsed() < Duration::from_secs(8) {
-                    if let Ok(Some(_)) = ch.try_wait() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(8) {
+                let Some(c) = conn.upgrade() else { return };
+                let exited = match lock(&c.child).as_mut() {
+                    Some(ch) => matches!(ch.try_wait(), Ok(Some(_))),
+                    None => true,
+                };
+                if exited {
+                    return;
                 }
+                drop(c);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some(c) = conn.upgrade()
+                && let Some(ch) = lock(&c.child).as_mut()
+            {
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
