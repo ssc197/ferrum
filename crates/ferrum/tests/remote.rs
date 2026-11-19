@@ -416,3 +416,30 @@ fn local_terminal_beside_the_remote_one() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert!(r.state["panelViews"][1]["state"]["tabs"][0]["title"].as_str().unwrap().ends_with("(local)"));
 }
+
+/// Screenshots for review (`FERRUM_REMOTE_SHOTS=<dir> cargo test -p ferrum --test remote
+/// screenshots -- --ignored`): the remote indicator with explorer + terminal, the remote
+/// menu, the disconnected banner.
+#[test]
+#[ignore]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("FERRUM_REMOTE_SHOTS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = env();
+    std::fs::write(e.ws.join(".vscode/settings.json"), "{ \"editor.tabSize\": 4 }").unwrap();
+    record_remote_trust(&e, true);
+    let shot = |n: &str| dir.join(n).display().to_string();
+    let script = format!(
+        "wait-for 10000 /remote/tree contains \"src/\"\ncmd workbench.view.explorer\nkey down\nkey right\nwait-for 10000 /remote/tree contains \"src/main.rs\"\n\
+         cmd workbench.action.quickOpen\ntype main\nwait-for 10000 /quickInput/items contains \"main.rs\"\nkey enter\nwait-for 10000 /active/text contains \"needle\"\n\
+         cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         type export PS1='me@Ubuntu:~/proj$ '\\n\nwait-term 10000 $\ntype clear; git status --short; uname -o\\n\nwait-term 10000 Linux\nsettle\nshot {}\n\
+         cmd workbench.action.remote.showMenu\nwait-for 5000 /quickInput/items contains \"Show Log\"\nshot {}\nkey escape\n\
+         cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nwait-for 5000 /panelViews/1/state/tabs/0/lost != null\nsettle\nshot {}",
+        shot("remote-explorer-terminal.png"),
+        shot("remote-menu.png"),
+        shot("remote-disconnected.png")
+    );
+    let r = run_with(&e, &script, &[], Some(&dir.join("final.png")));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+}

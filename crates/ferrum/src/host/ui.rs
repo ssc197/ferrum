@@ -53,6 +53,13 @@ pub fn decorate_status(wb: &mut Workbench) {
             Phase::Failed(why) => (format!("{}: not connected", r.label()), format!("Could not connect: {why}. Click for options.")),
         },
     };
+    // Lost / failed: the warning colors (nothing on this host works until reconnected).
+    let lost = wb.host.remote().is_some_and(|r| matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)));
+    let (bg, fg) = if lost {
+        (wb.theme.get("statusBarItem.warningBackground", Color::rgb(0x7a6400)), wb.theme.get("statusBarItem.warningForeground", Color::rgb(0xffffff)))
+    } else {
+        (bg, fg)
+    };
     let mut it = StatusItem::new(STATUS_ID, text).left(i32::MAX).icon(crate::icons::Icon::Remote).command("workbench.action.remote.showMenu");
     it.tooltip = tooltip;
     it.background = Some(bg);
@@ -76,7 +83,7 @@ pub fn show_disconnected(wb: &mut Workbench, label: &str) {
     wb.toasts.push_keyed(
         TOAST_DISCONNECTED,
         Level::Warning,
-        &format!("Disconnected from {label}. Files, Git, search and terminals in the distribution are unavailable until you reconnect."),
+        &format!("Disconnected from {label}"),
         vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null), ToastAction::new("Close Remote", "workbench.action.remote.close", Value::Null)],
         true,
     );
@@ -159,7 +166,7 @@ fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
 pub fn show_menu(wb: &mut Workbench) {
     let mut items = Vec::new();
     let mut add = |label: &str, id: &str, description: &str| {
-        items.push(QuickItem { label: label.into(), id: id.into(), description: description.into(), icon: Some(crate::icons::Icon::Remote), ..Default::default() })
+        items.push(QuickItem { label: label.into(), id: id.into(), description: description.into(), ..Default::default() })
     };
     match &wb.host {
         Host::Remote(r) => {

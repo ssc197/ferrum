@@ -330,9 +330,9 @@ impl Workbench {
         let title = root.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "/".into());
         self.set_window_title(cx, Some(&title));
         log::info!("opened remote folder {} on {} ({})", root.display(), self.host.label(), if trusted { "trusted" } else { "restricted" });
-        if was != trusted {
-            self.trust_changed(cx, was);
-        }
+        // (Trust was applied above while building the services, as for a local folder: no
+        // "trust changed" notification for opening a folder.)
+        let _ = was;
         crate::host::ui::maybe_warn_mnt(self);
         self.prompt_trust_if_undecided();
         self.update_builtin_status();
