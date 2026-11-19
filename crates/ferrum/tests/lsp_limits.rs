@@ -28,6 +28,14 @@ fn p(path: &Path) -> String {
     if cfg!(windows) { s.replace('/', "\\") } else { s }
 }
 
+/// JSON text for a script's `write-file` step. The script runner turns the two characters
+/// `\n` / `\t` into a newline / tab, which also hits a Windows path JSON-encoded as
+/// `C:\\target\\...` (`\t` inside `\\target`) and corrupts it. So the escapes the runner would
+/// touch are written as `\uXXXX` (the same JSON value, nothing left for it to rewrite).
+fn script_json(v: &Value) -> String {
+    v.to_string().replace("\\\\", "\\u005c").replace("\\n", "\\u000a").replace("\\t", "\\u0009")
+}
+
 /// A workspace with `src/main.rs`, a Rust server that is the fake (configured by `fake`),
 /// and user `settings` merged over the server table.
 fn env(trusted: bool, fake: Value, settings: Value) -> Env {
@@ -311,13 +319,13 @@ fn settings_changes_apply_live() {
         for (k, v) in extra.as_object().unwrap() {
             s[k] = v.clone();
         }
-        s.to_string()
+        s
     };
-    let lowered = user(json!({ "ferrum.languageServer.memoryLimitMB": 40 }));
+    let lowered = script_json(&user(json!({ "ferrum.languageServer.memoryLimitMB": 40 })));
     let per_lang = {
-        let mut s: Value = serde_json::from_str(&user(json!({ "ferrum.languageServer.memoryLimitMB": 40 }))).unwrap();
+        let mut s = user(json!({ "ferrum.languageServer.memoryLimitMB": 40 }));
         s["ferrum.lsp.servers"]["rust"]["limits"] = json!({ "memoryLimitMB": 500, "idleShutdownMinutes": 0, "cpuRunawayWarning": false });
-        s.to_string()
+        script_json(&s)
     };
     let settings = p(&e.cfg.join("settings.json"));
     let s = format!(

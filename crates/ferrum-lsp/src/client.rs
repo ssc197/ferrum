@@ -1461,7 +1461,15 @@ impl Inner {
                 group_killed = true;
                 self.kill_group_while_pinned();
             }
-            match c.try_wait() {
+            // Unix: never reap before the group kill. `try_wait` can win the race against
+            // the exit becoming visible (stdout EOF arrives while the server is still
+            // exiting, so the check above can say "running" and `try_wait` then reap the
+            // fresh zombie): the group would be left alive and its id free for reuse.
+            // So until the zombie was seen (and the group killed) only wait, up to the
+            // grace period, which falls through to the kill-then-reap path below.
+            let may_reap = group_killed || !cfg!(unix);
+            let waited = if may_reap { c.try_wait() } else { Ok(None) };
+            match waited {
                 Ok(Some(status)) => {
                     lock(&self.trace).push("reaped");
                     code = status.code();

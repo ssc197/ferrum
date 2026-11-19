@@ -690,8 +690,19 @@ mod win {
         (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
     }
 
-    /// (working set, creation time, lower-case image name without `.exe`).
-    fn proc_info(pid: u32) -> Option<(u64, u64, String)> {
+    /// Is `path` the system's console host (`%SystemRoot%\System32\conhost.exe`)? A
+    /// `CREATE_NO_WINDOW` child that is a console program gets one, hidden, and it lands in
+    /// the child's Job Object. It is Windows plumbing, not part of the server: not counted
+    /// as a process nor in its memory. Matched by full path so a workspace cannot hide a
+    /// process by naming it `conhost.exe`.
+    fn is_console_host(path: &str) -> bool {
+        let Some(root) = std::env::var_os("SystemRoot") else { return false };
+        let want = format!("{}\\system32\\conhost.exe", root.to_string_lossy().trim_end_matches('\\'));
+        path.eq_ignore_ascii_case(&want)
+    }
+
+    /// (working set, creation time, lower-case image name without `.exe`, is the console host).
+    fn proc_info(pid: u32) -> Option<(u64, u64, String, bool)> {
         // SAFETY: plain query-only open; the handle is closed below.
         let h: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
@@ -711,8 +722,10 @@ mod win {
         let mut len = buf.len() as u32;
         // SAFETY: `h` is open and `buf` is writable for `len` UTF-16 units.
         let named = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0;
+        let mut host = false;
         let name = if named {
             let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            host = is_console_host(&path);
             let base = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
             base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
         } else {
@@ -722,7 +735,7 @@ mod win {
         unsafe {
             CloseHandle(h);
         }
-        Some((rss?, start, name))
+        Some((rss?, start, name, host))
     }
 
     pub fn sample_job(job: &OwnedHandle, root_pid: u32, opts: &SampleOptions<'_>) -> Option<TreeSample> {
@@ -730,7 +743,13 @@ mod win {
         let mut usage = TreeUsage::default();
         let mut members = Vec::new();
         for pid in pids {
-            let Some((rss, start, name)) = proc_info(pid) else { continue };
+            let Some((rss, start, name, host)) = proc_info(pid) else { continue };
+            if host && pid != root_pid {
+                // still a member: it dies with the job and with the group kill, it just is
+                // not measured
+                members.push(ProcId { pid, start });
+                continue;
+            }
             if pid == root_pid {
                 usage.rss_bytes = rss;
             } else {
