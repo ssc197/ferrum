@@ -217,3 +217,46 @@ fn codex_profile_mode_and_auto_rejects() {
     h.turn_end();
     assert!(h.agent_text(&sid).contains("\"optionId\":\"reject\""));
 }
+
+#[test]
+fn review_of_a_real_turn_and_revert_alone_check() {
+    use ferrum_agent::review::{FileChange, ReviewInput, Revertable, Risk, can_revert, review, side_effects};
+    let mut h = Harness::start(
+        json!({"turns": [[
+            {"replace": {"path": "$ROOT/src/lib.rs", "find": "pub fn old() {}\n", "with": "pub fn new_name() {\n    let _ = std::process::Command::new(\"ls\");\n}\n"}},
+            {"replace": {"path": "$ROOT/Cargo.toml", "find": "[dependencies]\n", "with": "[dependencies]\nreqwest = \"0.12\"\n"}}
+        ]]}),
+        Opts {
+            files: vec![("src/lib.rs", "pub fn old() {}\npub fn keep() {}\n".into()), ("Cargo.toml", "[package]\nname = \"x\"\n[dependencies]\n".into())],
+            ..Default::default()
+        },
+    );
+    let sid = h.session();
+    let t = h.rt.prompt(&sid, "go").unwrap();
+    h.turn_end();
+    let turn = h.rt.turn(t).unwrap().clone();
+    let files: Vec<FileChange> = turn
+        .files
+        .iter()
+        .map(|(p, tf)| {
+            let rel = p.strip_prefix(&h.root).unwrap().to_string_lossy().into_owned();
+            FileChange::from_buffer(p.clone(), rel, h.host.buf(p), tf, turn.group).unwrap()
+        })
+        .collect();
+    let r = review(&ReviewInput { files, side_effects: side_effects(h.rt.activity(), t), ..Default::default() });
+    assert_eq!(r.order.len(), 2);
+    assert!(r.files.iter().all(|f| !f.hunks.is_empty() && !f.facts.is_empty()));
+    let has = |pred: &dyn Fn(&Risk) -> bool| r.files.iter().any(|f| f.facts.iter().any(|x| pred(&x.risk)));
+    assert!(has(&|x| matches!(x, Risk::NewDependency { name, .. } if name == "reqwest")));
+    assert!(has(&|x| matches!(x, Risk::CallSite { .. })));
+    assert!(has(&|x| matches!(x, Risk::PublicApiChanged { .. })));
+    // revert alone: fine now; after the user types inside the agent's text it is not
+    let lib = h.path("src/lib.rs");
+    assert_eq!(can_revert(h.host.buf_mut(&lib), turn.group), Revertable::Yes);
+    let at = h.host.buf(&lib).text().find("new_name").unwrap() + 3;
+    h.host.user_type(&lib, at, "USER");
+    match can_revert(h.host.buf_mut(&lib), turn.group) {
+        Revertable::Conflicts(c) => assert!(!c.is_empty() && c[0].author == ferrum_text::oplog::Author::Human),
+        other => panic!("{other:?}"),
+    }
+}
