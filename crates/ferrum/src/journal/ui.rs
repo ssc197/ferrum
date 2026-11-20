@@ -40,6 +40,7 @@ pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
         CopyWhy::Changed => format!("Unsaved changes to '{title}' from a previous session were not restored because the file changed on disk since. You can open them as a copy."),
         CopyWhy::Missing => format!("'{title}' no longer exists. Its unsaved changes from a previous session can be opened as a copy."),
         CopyWhy::OtherSession => format!("Another Ferrum session also had unsaved changes to '{title}'. They were not applied to the file; you can open them as a copy."),
+        CopyWhy::EditedHere => format!("Unsaved changes from a previous session were found for '{title}' (made to a file with the same contents), but you had already edited it here, so they were not applied. You can open them as a copy."),
         CopyWhy::Moved(p) => format!(
             "Unsaved changes from a previous session belong to '{}' (it was renamed or saved under that name). You can open them as a copy.",
             p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
@@ -680,7 +681,7 @@ fn moved_restore(wb: &mut Workbench, cx: &mut Cx, doc: DocId, mut r: Restored) {
         // Edited meanwhile: offered as a copy instead (never mixed into the user's edits).
         let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
         let files: Vec<super::store::Target> = std::mem::take(&mut r.old_files).into_iter().chain(std::mem::take(&mut r.held_original)).collect();
-        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::Changed, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
+        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::EditedHere, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
         r.status = RecoveryStatus::StaleOrForeign;
         r.recovery = None;
     }

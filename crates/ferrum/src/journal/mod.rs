@@ -2349,7 +2349,10 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
             }
             continue;
         }
-        if startup && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
+        // (Only a document the journal NAMES is reopened: a folder of damaged journals whose
+        // header cannot be read — local, remote or untitled, nothing says — is listed.)
+        let named = i.path.is_some() || i.untitled > 0;
+        if startup && named && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
             auto += 1;
             match &i.path {
                 Some(p) => {
@@ -2390,7 +2393,8 @@ fn remote_leftover(i: &DirInfo, key: &str) -> Leftover {
 fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     let title = match &i.path {
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
-        None if i.untitled == 0 => "(damaged recovery data)".to_string(),
+        // Damaged recovery data whose header cannot be read: whose file it is is unknown.
+        None if i.untitled == 0 => "Unknown file".to_string(),
         None => format!("Untitled-{}", i.untitled),
     };
     let mut status = None;
@@ -2422,7 +2426,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
         if r.status == RecoveryStatus::Partial { LeftoverStatus::Damaged } else { LeftoverStatus::Unsaved }
     } else if let Some(c) = r.copies.first() {
         match &c.why {
-            restore::CopyWhy::Changed | restore::CopyWhy::OtherSession => LeftoverStatus::Changed,
+            restore::CopyWhy::Changed | restore::CopyWhy::OtherSession | restore::CopyWhy::EditedHere => LeftoverStatus::Changed,
             restore::CopyWhy::Missing => LeftoverStatus::Missing,
             restore::CopyWhy::Moved(p) => LeftoverStatus::Moved(p.clone()),
             restore::CopyWhy::Salvaged { .. } => LeftoverStatus::DamagedParts,

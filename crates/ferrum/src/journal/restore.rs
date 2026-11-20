@@ -154,6 +154,9 @@ pub enum CopyWhy {
     Missing,
     /// Another, independent session also had unsaved changes to this file.
     OtherSession,
+    /// The document open here was edited before the changes (found for a file with the same
+    /// contents) could be applied: they are not mixed into those edits.
+    EditedHere,
     /// The document was renamed / saved under another path (shown) while it was edited.
     Moved(PathBuf),
     /// Damaged recovery data: `records` intact records after the damage could not be

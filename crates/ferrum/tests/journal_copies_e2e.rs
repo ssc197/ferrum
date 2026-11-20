@@ -289,3 +289,18 @@ fn keep_by_save_removes_the_damaged_original_only_after_a_durable_save() {
     assert!(std::fs::read_to_string(&f).unwrap().contains("FIRST_"), "saved: {}", d["docs"]);
     assert!(!original.exists(), "the durable save was the Keep: the damaged original went");
 }
+
+/// Damaged recovery data whose header cannot be read (it may belong to a remote or a
+/// local file; nothing says which) is never presented as an "Untitled" document: it is
+/// listed as an unknown file's damaged recovery data.
+#[test]
+fn unreadable_recovery_data_is_never_called_untitled() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let d = e.journals().join("0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("000000000000000a-0000.fjl"), b"\x07garbage that is not a journal header but holds bytes").unwrap();
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 500\nsettle\nDUMP\ncrash\n", &[]);
+    let t = toasts(&d);
+    assert!(!t.iter().any(|x| x.contains("Untitled")), "{t:?}");
+    assert!(d["journal"]["leftoverTitles"].as_array().is_some_and(|a| a.iter().any(|x| x == "Unknown file")), "listed: {}", d["journal"]);
+}

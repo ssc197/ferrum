@@ -179,3 +179,13 @@ fn a_stale_press_never_authorises_a_later_deletion() {
         }
     }
 }
+
+/// A moved-restore that cannot be applied because the document was edited here says
+/// so (never "the file changed on disk").
+#[test]
+fn an_edited_document_is_not_called_changed_on_disk() {
+    let m = ferrum::journal::ui::copy_message("a.txt", &CopyWhy::EditedHere, false);
+    assert!(m.contains("you had already edited it here") && !m.contains("changed on disk"), "{m}");
+    let m = ferrum::journal::ui::moved_note(Path::new("/old/a.txt"));
+    assert_eq!(m, " This file has the same contents as the one the changes were made to (/old/a.txt).");
+}
