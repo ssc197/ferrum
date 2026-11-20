@@ -115,10 +115,13 @@ this folder, and relays its questions to you. The agent reads files, writes file
 commands itself, with your user's permissions, anywhere your account can reach; Ferrum
 cannot confine it to this folder (Codex's own sandbox does limit it in its Read-only, Ask
 and Auto-edit modes). A permission card is the agent asking: allowing lets it act, denying
-relies on the agent honouring the answer. The agent also follows the project's own
-configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve
-actions, run hooks and start tools: open agents only in repositories whose configuration
-you have read. Ferrum observes the files the agent changes in this folder and lets you
+relies on the agent honouring the answer. A project can ship its own agent
+configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/): Ferrum shows what it
+found before every start of the agent. Claude Code through Ferrum's bridge starts without
+the project's settings, MCP servers and hooks (where the installed claude supports those
+switches); its instruction files may still be read, and Codex still reads AGENTS.md and,
+once it trusts the project, parts of .codex/config.toml: open agents only in repositories
+whose configuration you have read. Ferrum observes the files the agent changes in this folder and lets you
 review and revert them in the editor; it cannot see changes outside the folder, cannot undo
 commands, and reverting changes the editor buffers until you save. Ferrum stores no key.
 What you type and attach, plus whatever the agent reads, goes to the agent's provider.
@@ -135,7 +138,10 @@ carries no Claude or Anthropic branding in its name or UI chrome. By default the
 
 Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
-gate and the per-turn folder snapshots. Lifecycle hooks (keep them): `agent::stop_all` on
+gate (a fresh bounded scan, SHA-256 keyed, before every start of an agent process) and the
+per-turn folder snapshots; `ferrum_agent::command_class` classifies commands,
+`ferrum_agent::contain` keeps the agent tree contained beyond the reaper (cgroup v2 where
+delegated, else the sampled tree). Lifecycle hooks (keep them): `agent::stop_all` on
 folder switch / host switch (`workbench/files.rs`), `agent::trust_changed` in
 `trust_changed`, `agent::begin_shutdown` / `finish_shutdown` in `shutdown_services`; the
 `ferrum` binary's `--ferrum-agent-reaper` mode (`main.rs`) is the Linux agent supervisor.
