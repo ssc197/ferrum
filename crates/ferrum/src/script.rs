@@ -850,10 +850,7 @@ impl Workbench {
                 return false;
             }
         }
-        if crate::host::preview::busy(self) {
-            return false;
-        }
-        true
+        !crate::host::preview::busy(self)
     }
 
     /// JSON snapshot of the UI state for scripted tests.
