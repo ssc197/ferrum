@@ -260,6 +260,7 @@ enum Pending {
     NewSession { purpose: Purpose, cwd: PathBuf },
     SetMode { session: String, mode: String },
     Prompt { turn: TurnId },
+    Config { what: String },
 }
 
 /// See the module docs.
@@ -385,6 +386,18 @@ impl AgentRuntime {
         let id = self.conn.request("session/new", params, Some(Duration::from_secs(120)));
         self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf() });
         Ok(id)
+    }
+
+    /// Set a session config option the agent offered (`session/set_config_option`, e.g.
+    /// `model` = `haiku` for a fast inline-edit session). Fire and forget: a refusal is
+    /// reported as a notice.
+    pub fn set_config_option(&mut self, session: &str, config_id: &str, value: &str) {
+        let id = self.conn.request(
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": config_id, "value": value }),
+            Some(Duration::from_secs(30)),
+        );
+        self.pending.insert(id, Pending::Config { what: format!("{config_id} = {value}") });
     }
 
     /// Send a user prompt. Starts a turn with a fresh group.
@@ -730,6 +743,11 @@ impl AgentRuntime {
                     )));
                 }
                 self.out.push(RuntimeEvent::SessionReady { session });
+            }
+            Pending::Config { what } => {
+                if let Err(e) = result {
+                    self.out.push(RuntimeEvent::Notice(format!("{} refused setting {what}: {e}", self.cfg.agent_name)));
+                }
             }
             Pending::Prompt { turn } => {
                 let now = self.now();

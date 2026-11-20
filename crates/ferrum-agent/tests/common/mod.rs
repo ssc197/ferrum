@@ -57,6 +57,18 @@ impl MemHost {
         &mut self.docs.get_mut(path).unwrap().buf
     }
 
+    /// What the app does when its watcher sees `path` change on disk: reload the open
+    /// document through minimal edits attributed to `ctx` (the agent's group when the
+    /// runtime attributes the change, a reload tool otherwise).
+    pub fn reload_from_disk(&mut self, path: &Path, ctx: EditContext) {
+        let new = std::fs::read_to_string(path).unwrap();
+        let b = self.open(path);
+        let edits = ferrum_agent::diff::minimal_edits(&b.text(), &new);
+        b.with_context(ctx, |b| b.try_edit(&edits).unwrap());
+        b.flush_ops();
+        b.mark_saved(b.state_ids().0);
+    }
+
     /// The user types `text` at byte `at`.
     pub fn user_type(&mut self, path: &Path, at: usize, text: &str) {
         let b = self.open(path);
@@ -245,6 +257,17 @@ impl Default for Opts {
 
 impl Harness {
     pub fn start(script: serde_json::Value, opts: Opts) -> Harness {
+        Harness::start_with(script, opts, |root, script_path| SpawnSpec {
+            program: fake_agent(),
+            args: vec![script_path.into()],
+            env: EnvSpec { inherit: true, set: vec![], remove: vec![] },
+            cwd: root.to_path_buf(),
+            target: SpawnTarget::Local,
+        })
+    }
+
+    /// Start with a custom spawn spec (real agents).
+    pub fn start_with(script: serde_json::Value, opts: Opts, spec: impl FnOnce(&Path, &Path) -> SpawnSpec) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
         std::fs::create_dir_all(&root).unwrap();
@@ -257,13 +280,7 @@ impl Harness {
         let s = script.to_string().replace("$ROOT", &root.to_string_lossy());
         let script_path = root.parent().unwrap().join("script.json");
         std::fs::write(&script_path, s).unwrap();
-        let spec = SpawnSpec {
-            program: fake_agent(),
-            args: vec![script_path.clone().into()],
-            env: EnvSpec { inherit: true, set: vec![], remove: vec![] },
-            cwd: root.clone(),
-            target: SpawnTarget::Local,
-        };
+        let spec = spec(&root, &script_path);
         let transport = spawn_local(&spec).unwrap();
         let wakes = Arc::new(AtomicU64::new(0));
         let w = wakes.clone();
