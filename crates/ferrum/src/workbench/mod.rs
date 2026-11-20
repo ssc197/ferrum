@@ -2,6 +2,7 @@
 
 pub mod edit;
 mod files;
+pub use files::restored_close_detail;
 pub mod history;
 mod input;
 mod paint;

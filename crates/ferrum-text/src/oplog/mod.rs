@@ -48,7 +48,7 @@ pub use journal::{
     BaseSource, CheckpointRecord, CloseReason, DiskIdentity, FRAME_OVERHEAD, JOURNAL_FORMAT, JOURNAL_MAGIC, JOURNAL_MIN_READER, JournalError,
     JournalHeader, JournalItem, JournalReader, JournalScan, JournalWriter, LOADER_VERSION, LinkKind, Loss, LossKind, MAX_FRAME_PAYLOAD,
     MAX_RECORD_BYTES, OpEncoder, PathRecord, RawPath, RecoverOptions, Recovery, RecoveryBase, RecoveryStatus, SavedRecord, ScanReport,
-    SnapshotRecord, Successor, read_journal, recover, recover_with, text_hash,
+    Salvage, SnapshotRecord, Successor, read_journal, recover, recover_with, salvage, text_hash,
 };
 pub use log::{CommittedOps, LogError, OpLogStats};
 pub use replay::{OpGraph, ReplayError, replay, replay_from, version_at};

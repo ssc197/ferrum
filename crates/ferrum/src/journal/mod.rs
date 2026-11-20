@@ -166,6 +166,9 @@ enum Want {
     Fresh,
     /// Retry after a write failure.
     Retry,
+    /// The user decided about a restore from damaged recovery data: a segment without the
+    /// "damaged, undecided" mark.
+    Decided,
 }
 
 #[derive(Default)]
@@ -187,6 +190,11 @@ struct DocJ {
     link: Option<(u64, LinkKind)>,
     /// Recovered work was adopted into this document's journal (never this run's own).
     adopted: bool,
+    /// An undecided restore from damaged recovery data: the salt every new segment names
+    /// (`JournalHeader::damaged_origin`), and the damaged original journals, kept (locked)
+    /// until the user chooses Keep or Discard.
+    damaged_origin: u64,
+    held_original: Vec<Target>,
 }
 
 /// What the user decides about a recovery (toast buttons, by token).
@@ -226,11 +234,20 @@ pub enum LeftoverStatus {
     Moved(PathBuf),
     /// Written by a newer Ferrum.
     Newer,
+    /// Damaged recovery data: what its intact records show can be opened as a copy.
+    DamagedParts,
+    /// Conflicting history links: each journal can be opened as a copy.
+    Conflicting,
+    /// Damaged recovery data of which nothing can be read (kept until Discard).
+    Unreadable,
 }
 
 impl LeftoverStatus {
     pub fn label(&self) -> String {
         match self {
+            LeftoverStatus::DamagedParts => "recovery data damaged: parts can be opened as a copy".into(),
+            LeftoverStatus::Conflicting => "conflicting recovery data: can be opened as a copy".into(),
+            LeftoverStatus::Unreadable => "recovery data damaged: nothing can be read".into(),
             LeftoverStatus::Unsaved => "unsaved changes".into(),
             LeftoverStatus::Damaged => "unsaved changes (recovery data damaged)".into(),
             LeftoverStatus::Changed => "the file changed on disk since".into(),
@@ -244,8 +261,21 @@ impl LeftoverStatus {
     pub fn can_restore(&self) -> bool {
         matches!(self, LeftoverStatus::Unsaved | LeftoverStatus::Damaged)
     }
+    /// "Open Recovered Copy" is offered. An unreachable file's journal is read without the
+    /// file (its snapshot, when it has one: most journals do) — work stays reachable when
+    /// paths change.
     pub fn can_copy(&self) -> bool {
-        matches!(self, LeftoverStatus::Unsaved | LeftoverStatus::Damaged | LeftoverStatus::Changed | LeftoverStatus::Missing | LeftoverStatus::Moved(_))
+        matches!(
+            self,
+            LeftoverStatus::Unsaved
+                | LeftoverStatus::Damaged
+                | LeftoverStatus::Changed
+                | LeftoverStatus::Missing
+                | LeftoverStatus::Moved(_)
+                | LeftoverStatus::Unreachable(_)
+                | LeftoverStatus::DamagedParts
+                | LeftoverStatus::Conflicting
+        )
     }
 }
 
@@ -1088,6 +1118,14 @@ impl Journal {
         let tx = self.tx.clone();
         let j = self.entry(id);
         j.rotating = None;
+        // The damaged original of an undecided restore goes only with the user's press.
+        let held = std::mem::take(&mut j.held_original);
+        j.damaged_origin = 0;
+        if let (Some(tx), Some(r @ Reason::User(_))) = (&tx, &reason)
+            && !held.is_empty()
+        {
+            let _ = tx.send(Msg::Remove { files: held, reason: r.clone() });
+        }
         if j.seg.take().is_some()
             && let Some(tx) = tx
         {
@@ -1116,8 +1154,15 @@ impl Journal {
         self.pending.retain(|x| *x != id);
         self.undecided.remove(&id);
         let pressed = self.pressed.remove(&id);
-        if let Some(j) = self.docs.remove(&id) {
+        if let Some(mut j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
+            // The damaged original of an undecided restore: only with the press (otherwise its
+            // handles close here and it stays, offered again).
+            if let (Some(c), Some(tx)) = (pressed.filter(|_| was_dirty), &self.tx)
+                && !j.held_original.is_empty()
+            {
+                let _ = tx.send(Msg::Remove { files: std::mem::take(&mut j.held_original), reason: Reason::User(UserProof::pressed(c)) });
+            }
             if (j.seg.is_some() || j.rotating.is_some())
                 && let Some(tx) = &self.tx
             {
@@ -1244,9 +1289,40 @@ impl Journal {
         self.undecided.get(&doc) == Some(&true)
     }
 
-    /// The user decided about a restored document (Keep, an explicit save).
+    /// The user decided about a restored document (Keep, an explicit save of it). A restore
+    /// from damaged recovery data: its damaged original goes now (`Reason::User(Keep)`), and
+    /// its journal rotates into a segment that no longer says "damaged, undecided" (until
+    /// that is durable a crash still shows the damage: never the other way round).
     pub fn decide(&mut self, doc: DocId) {
         self.undecided.remove(&doc);
+        let tx = self.tx.clone();
+        let Some(j) = self.docs.get_mut(&doc) else { return };
+        if j.damaged_origin == 0 && j.held_original.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut j.held_original);
+        j.damaged_origin = 0;
+        if j.seg.is_some() {
+            j.want = Some(Want::Decided);
+        }
+        if let Some(tx) = tx
+            && !held.is_empty()
+        {
+            let _ = tx.send(Msg::Remove { files: held, reason: Reason::User(UserProof::pressed(Choice::Keep)) });
+        }
+        self.note_edit(doc);
+    }
+
+    /// Before [`Journal::adopt`] of a restore from damaged recovery data (`origin` != 0):
+    /// every segment of the document names `origin` until the user decides, and `files` —
+    /// the damaged original journals — are held (locked) until Keep / Discard / Don't Save.
+    pub fn hold_damaged(&mut self, id: DocId, origin: u64, files: Vec<Target>) {
+        if origin == 0 && files.is_empty() {
+            return;
+        }
+        let j = self.entry(id);
+        j.damaged_origin = origin;
+        j.held_original.extend(files);
     }
 
     /// "Discard" of a restored document whose text was put back to the file's: its journal
@@ -1477,6 +1553,7 @@ fn start_segment(root: &Path, j: &mut DocJ, d: &Document, base: Base, predecesso
         predecessor,
         link,
         path_raw: raw,
+        damaged_origin: j.damaged_origin,
     };
     let enc = OpEncoder::new(&header);
     let dir = root.join(dir_key);
@@ -1552,6 +1629,8 @@ struct DirInfo {
     untitled: u32,
     process: u64,
     mtime: u64,
+    /// The identity (raw length, raw hash) of the file the journal started from.
+    disk: Option<(u64, u128)>,
 }
 
 /// A quick look at one journal directory (headers and times, no recovery). None: nothing
@@ -1562,6 +1641,8 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(u64, JournalHeader)> = None;
     let mut any = false;
+    // Journal files without a readable header (damaged): still listed, never assumed empty.
+    let mut headerless: Option<u64> = None;
     for e in rd.flatten().take(restore::MAX_FILES_PER_DIR) {
         let p = e.path();
         any = true;
@@ -1573,6 +1654,7 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
             return None; // a live session holds a journal of this document
         }
         let mtime = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+        headerless = headerless.max(Some(mtime));
         let h = ferrum_text::oplog::JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
         if let Some(h) = h
             && best.as_ref().is_none_or(|b| mtime >= b.0)
@@ -1585,7 +1667,10 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
         let _ = stats;
         return None;
     }
-    let (mtime, h) = best?;
+    let Some((mtime, h)) = best else {
+        // Only damaged journals (or empty ones, which recovery removes): listed by folder.
+        return headerless.map(|mtime| DirInfo { dir: dir.to_path_buf(), path: None, untitled: 0, process: 0, mtime, disk: None });
+    };
     let untitled = name.starts_with("u-");
     let path = (!untitled && !h.path.is_empty()).then(|| restore::header_path(&h));
     if let Some(p) = &path
@@ -1593,7 +1678,7 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     {
         return None; // a renamed / planted directory: not opened
     }
-    Some(DirInfo { dir: dir.to_path_buf(), path, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime })
+    Some(DirInfo { dir: dir.to_path_buf(), path, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk: h.disk.map(|d| (d.len, d.hash)) })
 }
 
 /// The scan (its own thread).
@@ -1668,6 +1753,7 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
 fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     let title = match &i.path {
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
+        None if i.untitled == 0 => "(damaged recovery data)".to_string(),
         None => format!("Untitled-{}", i.untitled),
     };
     let mut status = None;
@@ -1702,12 +1788,15 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
             restore::CopyWhy::Changed | restore::CopyWhy::OtherSession => LeftoverStatus::Changed,
             restore::CopyWhy::Missing => LeftoverStatus::Missing,
             restore::CopyWhy::Moved(p) => LeftoverStatus::Moved(p.clone()),
+            restore::CopyWhy::Salvaged { .. } => LeftoverStatus::DamagedParts,
+            restore::CopyWhy::Ambiguous => LeftoverStatus::Conflicting,
         }
     } else {
         // Nothing kept either: it held nothing (cleaned above).
         match r.kept.first()?.why {
             restore::KeptWhy::NewerVersion => LeftoverStatus::Newer,
             restore::KeptWhy::BaseGone { .. } => LeftoverStatus::NoCopy,
+            restore::KeptWhy::Damaged => LeftoverStatus::Unreadable,
         }
     };
     drop(r); // (its locks)

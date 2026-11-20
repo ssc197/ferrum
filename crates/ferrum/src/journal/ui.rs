@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 // ---------------------------------------------------------------- texts (exact; tests and docs quote them)
 
 pub fn restored_message(title: &str, lost: u64, partial: bool) -> String {
-    if partial {
+    if partial && lost == 0 {
+        // (How much is missing is not known: e.g. the damaged original was removed since.)
+        format!("Restored unsaved changes to '{title}' from a previous session. The recovery data was damaged: some of the last changes may be missing.")
+    } else if partial {
         format!(
             "Restored unsaved changes to '{title}' from a previous session. The recovery data was damaged: the last {lost} change record{} could not be restored.",
             if lost == 1 { "" } else { "s" }
@@ -41,8 +44,22 @@ pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
             "Unsaved changes from a previous session belong to '{}' (it was renamed or saved under that name). You can open them as a copy.",
             p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
         ),
+        CopyWhy::Salvaged { records, whole: true } => format!(
+            "Part of the recovery data of '{title}' is damaged. A later version of its text was found after the damage ({records} intact record{}); it can be opened as a copy (changes made after that version are missing).",
+            if *records == 1 { "" } else { "s" }
+        ),
+        CopyWhy::Salvaged { records, whole: false } => format!(
+            "Part of the recovery data of '{title}' is damaged: {records} intact change record{} after the damage could not be applied. The text they insert can be opened as a copy (fragments, not a complete version).",
+            if *records == 1 { "" } else { "s" }
+        ),
+        CopyWhy::Ambiguous => format!("The recovery data of '{title}' has conflicting history links. Nothing was applied or deleted; this version of the unsaved changes can be opened as a copy."),
     };
-    if damaged { format!("{base} The recovery data was damaged: the last changes may be missing.") } else { base }
+    if damaged && !matches!(why, CopyWhy::Salvaged { .. }) { format!("{base} The recovery data was damaged: the last changes may be missing.") } else { base }
+}
+
+/// Damaged recovery data of which nothing can be read: kept.
+pub fn unreadable_message(title: &str) -> String {
+    format!("Recovery data for '{title}' is damaged and cannot be read. It was kept untouched; Discard deletes it.")
 }
 
 /// Journals kept untouched because their text cannot be rebuilt now.
@@ -169,7 +186,6 @@ fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<f
     if d.path().is_none() {
         // A restored untitled document: discarding it closes it (and deletes its journal:
         // this "Discard" press is the proof).
-        wb.journal.decide(doc);
         wb.journal.pressed.insert(doc, Choice::Discard);
         wb.close_doc_views(doc);
         return;
@@ -436,6 +452,7 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     d.load = LoadState::Ready;
     let title = d.title();
     let partial = r.status == RecoveryStatus::Partial;
+    wb.journal.hold_damaged(id, r.damaged_origin, std::mem::take(&mut r.held_original));
     let token = wb.journal.adopt(&mut wb.docs, id, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);
     wb.open_doc(cx, id, OpenOptions { preview: false, ..Default::default() });
     let lost = r.lost_records;
@@ -486,6 +503,7 @@ fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
         let msg = match k.why {
             KeptWhy::NewerVersion => newer_message(title),
             KeptWhy::BaseGone { missing } => kept_message(title, missing),
+            KeptWhy::Damaged => unreadable_message(title),
         };
         record(wb, title, r, &msg);
         let token = wb.journal.hold_kept(k.files);
@@ -513,6 +531,7 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
         let partial = r.status == RecoveryStatus::Partial;
         let msg = restored_message(&title, r.lost_records, partial);
         record(wb, &title, &r, &msg);
+        wb.journal.hold_damaged(doc, r.damaged_origin, std::mem::take(&mut r.held_original));
         let token = wb.journal.adopt(&mut wb.docs, doc, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);
         wb.toasts.push_keyed(
             &key,

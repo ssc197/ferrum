@@ -29,6 +29,44 @@ use std::path::{Path, PathBuf};
 /// Most journal files looked at in one directory.
 pub const MAX_FILES_PER_DIR: usize = 1000;
 
+thread_local! {
+    /// Tests (the damage harness): every journal file this thread reads fails with EIO from
+    /// this byte offset on. Never set by the app.
+    static READ_FAULT_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: inject a read error (EIO) at `offset` into every journal read of this thread.
+#[doc(hidden)]
+pub fn inject_read_error_at(offset: Option<u64>) {
+    READ_FAULT_AT.with(|c| c.set(offset));
+}
+
+/// A journal file read from its start (with the test fault, when one is injected).
+struct JournalRead<'a> {
+    f: &'a File,
+    pos: u64,
+    fault: Option<u64>,
+}
+
+impl std::io::Read for JournalRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = buf.len();
+        if let Some(at) = self.fault {
+            if self.pos >= at {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            n = n.min((at - self.pos) as usize);
+        }
+        let k = (&mut &*self.f).read(&mut buf[..n])?;
+        self.pos += k as u64;
+        Ok(k)
+    }
+}
+
+fn journal_read(f: &File) -> JournalRead<'_> {
+    JournalRead { f, pos: 0, fault: READ_FAULT_AT.with(|c| c.get()) }
+}
+
 /// Journal directories this process is looking at right now (the loader of an opened file,
 /// the startup scan): file locks keep OTHER processes out; this keeps two threads of this
 /// one from mistaking each other for a live window.
@@ -89,7 +127,7 @@ pub fn segments(dir: &Path) -> (Vec<SegFile>, usize) {
             locked += 1;
             continue; // a live session (this process or another) holds it
         }
-        let h = JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
+        let h = JournalReader::new(std::io::BufReader::new(journal_read(&f)), 1 << 20).header().cloned();
         let mtime_ms = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
         out.push(SegFile { path: p, header: h, file: f, mtime_ms });
     }
@@ -108,6 +146,13 @@ pub enum CopyWhy {
     OtherSession,
     /// The document was renamed / saved under another path (shown) while it was edited.
     Moved(PathBuf),
+    /// Damaged recovery data: `records` intact records after the damage could not be
+    /// applied; the copy is what they show — a whole later version of the text (`whole`, from
+    /// a snapshot record) or the inserted text fragments. Never applied in place.
+    Salvaged { records: u64, whole: bool },
+    /// The journals' history links are inconsistent (two successors, a cycle, mismatched
+    /// links): no chain is trusted, each journal is offered by itself (newest work first).
+    Ambiguous,
 }
 
 /// Recoverable text that may not be applied to the file.
@@ -131,6 +176,9 @@ pub enum KeptWhy {
     /// The ops apply to a version of the file that is not on disk (changed or missing) and
     /// the journal holds no copy of the text: it is restored if that version comes back.
     BaseGone { missing: bool },
+    /// Damaged recovery data of which nothing can be read (an unreadable header, a read
+    /// error): never deleted without the user's Discard.
+    Damaged,
 }
 
 pub struct Kept {
@@ -175,6 +223,12 @@ pub struct Restored {
     pub unreachable: Option<String>,
     /// The file's path (for messages; raw bytes preserved).
     pub path: Option<PathBuf>,
+    /// The in-place restore is from DAMAGED recovery data (or re-journals one the user has
+    /// not decided about): the salt the new journal carries in `damaged_origin` (0: not).
+    pub damaged_origin: u64,
+    /// The damaged original journals that restore came from: kept (locked) until the user
+    /// chooses Keep or Discard — they may hold more than was recovered.
+    pub held_original: Vec<Target>,
 }
 
 impl Restored {
@@ -195,6 +249,8 @@ impl Restored {
             live_elsewhere: 0,
             unreachable: None,
             path: None,
+            damaged_origin: 0,
+            held_original: Vec::new(),
         }
     }
 
@@ -229,6 +285,14 @@ struct ChainResult {
     /// Its newest journal was superseded by a successor elsewhere (a rebind) that exists
     /// and is intact: that successor holds the same work.
     covered_by: Option<PathBuf>,
+    /// The journal `rec` was read from (index into the segments).
+    read_idx: usize,
+    /// That successor elsewhere is held by a live window: the chain is live (nothing is
+    /// offered, nothing removed).
+    live: bool,
+    /// The chain's links contradict each other (a close record naming another successor
+    /// than the header links say): not trusted.
+    inconsistent: bool,
 }
 
 /// Recover every chain in `dir` against `disk` (the file's bytes now; None: an untitled
@@ -254,7 +318,7 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     let mut drop_idx: Vec<usize> = Vec::new();
     for (i, s) in segs.iter().enumerate() {
         match &s.header {
-            None => drop_idx.push(i), // no header: not a journal (holds nothing)
+            None => drop_idx.push(i), // no readable header: looked at below (never assumed empty)
             Some(h) => {
                 // A journal is only used from the directory its own header names (a file
                 // copied or planted elsewhere is left alone: it is not this file's).
@@ -297,28 +361,66 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     }
     let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
     groups.sort();
+    // Only a SIMPLE, consistent chain is trusted (one root, at most one successor each, the
+    // same document, monotonic segments of one replica for rotations, close records that
+    // agree with the headers). Anything else: no journal of the group is classified covered
+    // or empty, none is restored in place; each is offered by itself (`loose`).
+    let mut loose: Vec<usize> = Vec::new();
     let mut results: Vec<ChainResult> = Vec::new();
     for g in groups {
+        if !chain_is_simple(&segs, &g) {
+            loose.extend(g);
+            continue;
+        }
         if let Some(r) = recover_chain(&mut segs, &g, dir, disk, max_bytes) {
+            if r.inconsistent {
+                loose.extend(g);
+                continue;
+            }
             results.push(r);
+        }
+    }
+    // Damaged originals: the chain an undecided restore from damaged recovery data was
+    // rebuilt from (named by the restore's journal header): held, never offered twice.
+    let salt_of = |segs: &[SegFile], i: usize| segs[i].header.as_ref().map_or(0, |h| h.salt);
+    let flags: Vec<u64> = results.iter().filter_map(|r| r.rec.header.as_ref().map(|h| h.damaged_origin)).filter(|f| *f != 0).collect();
+    let mut held: Vec<(u64, ChainResult)> = Vec::new();
+    let mut rest: Vec<ChainResult> = Vec::new();
+    for r in results {
+        let own = r.rec.header.as_ref().map_or(0, |h| h.damaged_origin);
+        match flags.iter().copied().find(|f| *f != own && r.files.iter().any(|&i| salt_of(&segs, i) == *f)) {
+            Some(f) => held.push((f, r)),
+            None => rest.push(r),
         }
     }
     // Sort the outcomes.
     let mut in_place: Vec<ChainResult> = Vec::new();
     let mut take: Vec<(Vec<usize>, Disposition)> = Vec::new();
-    for r in results {
+    let mut salvaged: Vec<CopyOffer> = Vec::new();
+    for r in rest {
+        if r.live {
+            take.push((r.files.clone(), Disposition::Untouched));
+            continue;
+        }
         if let Some(by) = &r.covered_by {
             take.push((r.files.clone(), Disposition::Covered(by.clone())));
             continue;
         }
+        // Intact records after the damage: say so, and offer what they show as a copy.
+        if let Some(c) = salvage_offer(&mut segs[r.read_idx], &r.rec, max_bytes) {
+            salvaged.push(c);
+        }
+        let lossless = is_lossless(&r.rec);
         let copy = |why: CopyWhy, text: String| Disposition::Copy { text, why, damaged: is_damaged(&r.rec), when: r.when_ms, tail: r.tail_salt, untitled: r.rec.header.as_ref().map_or(0, |h| h.untitled) };
-        // No op at all in the journal (and nothing unreadable after it): no unsaved work.
-        let no_work = r.rec.ops_after_base == 0 && r.rec.report.lost_records == 0;
+        // No op at all in the journal, read completely and without damage: no unsaved work.
+        let no_work = r.rec.ops_after_base == 0 && lossless;
         let d = match (&r.rebound_to, r.rec.status) {
-            (_, RecoveryStatus::NothingToRecover) => Disposition::Empty(super::store::Nothing::NothingToRecover),
+            (_, RecoveryStatus::NothingToRecover) if lossless => Disposition::Empty(super::store::Nothing::NothingToRecover),
+            (_, RecoveryStatus::NothingToRecover) => Disposition::Kept(KeptWhy::Damaged),
             (Some(to), _) => match r.rec.text.clone() {
                 Some(text) => copy(CopyWhy::Moved(to.clone()), text),
                 None if no_work => Disposition::Empty(super::store::Nothing::NothingToRecover),
+                None if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
                 None => Disposition::Kept(KeptWhy::BaseGone { missing: true }),
             },
             (None, RecoveryStatus::Exact | RecoveryStatus::Partial) => {
@@ -328,11 +430,14 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             (None, RecoveryStatus::StaleOrForeign) => match r.rec.text.clone() {
                 Some(text) => copy(if disk.is_none() { CopyWhy::Missing } else { CopyWhy::Changed }, text),
                 None if no_work => Disposition::Empty(super::store::Nothing::NothingToRecover),
+                None if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
                 None => Disposition::Kept(KeptWhy::BaseGone { missing: disk.is_none() }),
             },
             (None, RecoveryStatus::Unreadable) => {
                 let future = matches!(r.rec.lost.as_ref().map(|l| &l.kind), Some(LossKind::UnknownFutureVersion { .. }));
-                if future { Disposition::Kept(KeptWhy::NewerVersion) } else { Disposition::Empty(super::store::Nothing::NotAJournal) }
+                // Never "not a journal": it has a valid header (only a newer reader, or the
+                // damage, keeps it from being read).
+                if future { Disposition::Kept(KeptWhy::NewerVersion) } else { Disposition::Kept(KeptWhy::Damaged) }
             }
         };
         take.push((r.files.clone(), d));
@@ -349,12 +454,36 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             take.push((r.files.clone(), Disposition::Copy { text, why: CopyWhy::OtherSession, damaged: is_damaged(&r.rec), when: r.when_ms, tail: r.tail_salt, untitled }));
         }
     }
+    // Files without a readable header: "not a journal" only when there is nothing in them at
+    // all (empty, or zeros only, read completely); otherwise damaged recovery data: what its
+    // intact records show is offered as a copy, or it is kept.
+    for &i in &drop_idx {
+        let d = if is_blank(&mut segs[i].file, max_bytes) {
+            Disposition::Empty(super::store::Nothing::NotAJournal)
+        } else {
+            let sv = read_salvage(&mut segs[i].file, max_bytes, 0);
+            match sv.text() {
+                Some((text, whole)) => Disposition::Copy { text, why: CopyWhy::Salvaged { records: sv.records, whole }, damaged: true, when: segs[i].mtime_ms, tail: 0, untitled: 0 },
+                None => Disposition::Kept(KeptWhy::Damaged),
+            }
+        };
+        take.push((vec![i], d));
+    }
+    // Journals of a group whose links are not a simple chain: each by itself, newest work
+    // first; never empty, never covered, never in place.
+    let mut loose_recs: Vec<(usize, Recovery)> = loose.iter().filter_map(|&i| read(&mut segs[i].file, disk, max_bytes).map(|r| (i, r))).collect();
+    loose_recs.sort_by_key(|(i, r)| std::cmp::Reverse((last_op_ms(r), segs[*i].mtime_ms)));
+    for (i, rec) in loose_recs {
+        let untitled = rec.header.as_ref().map_or(0, |h| h.untitled);
+        let d = match rec.text.clone() {
+            Some(text) => Disposition::Copy { text, why: CopyWhy::Ambiguous, damaged: is_damaged(&rec), when: segs[i].mtime_ms, tail: salt_of(&segs, i), untitled },
+            None => Disposition::Kept(KeptWhy::Damaged),
+        };
+        take.push((vec![i], d));
+    }
     // Hand out the file handles.
     let mut handles: Vec<Option<SegFile>> = segs.into_iter().map(Some).collect();
     let mut grab = |idx: &[usize]| -> Vec<Target> { idx.iter().filter_map(|&i| handles[i].take()).map(|s| Target { path: s.path, handle: Some(s.file) }).collect() };
-    for i in drop_idx.clone() {
-        out.empty.extend(grab(&[i]).into_iter().map(|t| (t, super::store::Nothing::NotAJournal)));
-    }
     if let Some(r) = primary {
         let b = base();
         out.start_rope = Some(b.rope().clone());
@@ -364,8 +493,31 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
         out.header = r.rec.header.clone();
         out.tail_salt = r.tail_salt;
         out.old_files = grab(&r.files);
+        let flag = r.rec.header.as_ref().map_or(0, |h| h.damaged_origin);
+        if flag != 0
+            && let Some(k) = held.iter().position(|(f, _)| *f == flag)
+        {
+            let (_, o) = held.remove(k);
+            out.lost_records += o.rec.report.lost_records + o.rec.ops_not_applied;
+            out.held_original = grab(&o.files);
+        }
+        if is_damaged(&r.rec) {
+            // Damaged itself: these journals are the original, kept until the user decides
+            // (the new journal does not cover them: no adoption link).
+            out.damaged_origin = r.tail_salt;
+            let own = std::mem::take(&mut out.old_files);
+            out.held_original.extend(own);
+            out.tail_salt = 0;
+        } else if flag != 0 {
+            out.damaged_origin = flag;
+        }
+        if out.damaged_origin != 0 {
+            out.status = RecoveryStatus::Partial;
+        }
         out.recovery = Some(r.rec);
     }
+    // Damaged originals no restore of this directory uses now: left exactly as they are.
+    drop(held);
     for (files, d) in take {
         match d {
             Disposition::Copy { text, why, damaged, when, tail, untitled } => {
@@ -377,8 +529,10 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             }
             Disposition::Empty(n) => out.empty.extend(grab(&files).into_iter().map(|t| (t, n))),
             Disposition::Covered(by) => out.covered.extend(grab(&files).into_iter().map(|t| (t, by.clone()))),
+            Disposition::Untouched => {}
         }
     }
+    out.copies.extend(salvaged);
     if out.buffer.is_none() && (!out.copies.is_empty() || !out.kept.is_empty()) {
         out.status = RecoveryStatus::StaleOrForeign;
     }
@@ -392,10 +546,18 @@ enum Disposition {
     Kept(KeptWhy),
     Empty(super::store::Nothing),
     Covered(PathBuf),
+    /// Live elsewhere / held: nothing offered, nothing removed.
+    Untouched,
 }
 
 fn is_damaged(r: &Recovery) -> bool {
     r.lost.as_ref().is_some_and(|l| !l.is_torn_tail())
+}
+
+/// Read completely with no loss but a torn tail after the last complete batch, and no
+/// intact record after a loss: only then can "nothing to recover" be concluded.
+fn is_lossless(r: &Recovery) -> bool {
+    !is_damaged(r) && r.report.lost_records == 0
 }
 
 fn last_op_ms(r: &Recovery) -> u64 {
@@ -408,6 +570,102 @@ pub fn header_path(h: &JournalHeader) -> PathBuf {
         Some(r) => r.to_path(),
         None => PathBuf::from(&h.path),
     }
+}
+
+/// A file that holds nothing at all: empty or zeros only, read completely without error.
+fn is_blank(f: &mut File, max_bytes: u64) -> bool {
+    use std::io::Read;
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 64 << 10];
+    let mut r = journal_read(f);
+    let mut seen = 0u64;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return false;
+                }
+                seen += n as u64;
+                if seen >= max_bytes {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false, // never "empty" on a read error
+        }
+    }
+}
+
+fn read_salvage(f: &mut File, max_bytes: u64, after: u64) -> ferrum_text::oplog::Salvage {
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return ferrum_text::oplog::Salvage { incomplete: true, ..Default::default() };
+    }
+    ferrum_text::oplog::salvage(std::io::BufReader::new(journal_read(f)), max_bytes.min(SALVAGE_MAX), after)
+}
+
+/// [`salvage`](ferrum_text::oplog::salvage) reads at most this much of a damaged journal.
+const SALVAGE_MAX: u64 = 256 << 20;
+
+/// The copy offer of what a damaged journal's intact records after its first loss show.
+fn salvage_offer(s: &mut SegFile, rec: &Recovery, max_bytes: u64) -> Option<CopyOffer> {
+    let loss = rec.report.first_loss.as_ref()?;
+    if rec.report.lost_records == 0 {
+        return None;
+    }
+    let sv = read_salvage(&mut s.file, max_bytes, loss.offset);
+    let (text, whole) = sv.text()?;
+    Some(CopyOffer {
+        text,
+        why: CopyWhy::Salvaged { records: rec.report.lost_records, whole },
+        damaged: true,
+        when_ms: s.mtime_ms,
+        files: Vec::new(),
+        tail_salt: 0,
+        untitled: rec.header.as_ref().map_or(0, |h| h.untitled),
+    })
+}
+
+/// Is the group a simple, consistent chain? (Header links only; close records are checked
+/// while it is read.)
+fn chain_is_simple(segs: &[SegFile], g: &[usize]) -> bool {
+    if g.len() <= 1 {
+        return true;
+    }
+    let hs: Vec<&JournalHeader> = g.iter().filter_map(|&i| segs[i].header.as_ref()).collect();
+    if hs.len() != g.len() {
+        return false;
+    }
+    let mut salts: Vec<u64> = hs.iter().map(|h| h.salt).collect();
+    salts.sort_unstable();
+    salts.dedup();
+    if salts.len() != hs.len() {
+        return false; // two journals with one salt
+    }
+    let mut roots = 0;
+    for h in &hs {
+        if hs.iter().filter(|x| x.predecessor == h.salt).count() > 1 {
+            return false; // two successors
+        }
+        match hs.iter().find(|x| h.predecessor != 0 && x.salt == h.predecessor) {
+            None => roots += 1,
+            Some(p) => {
+                if h.link == LinkKind::None {
+                    return false;
+                }
+                // A rotation continues its own document's, own replica's earlier segment (an
+                // adoption is a new session: another replica, segments from 0).
+                if matches!(h.link, LinkKind::Rotation | LinkKind::Rebind) && (p.document != h.document || p.replica != h.replica || p.segment >= h.segment) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Connected (one union-find group), n - 1 links, one root, at most one successor each:
+    // a simple path (no cycle, no fork).
+    roots == 1
 }
 
 /// Recover one chain (indices into `segs`): from its newest journal that is intact for
@@ -433,10 +691,19 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
     let tail_salt = order.last().map_or(0, |&i| salt_of(i));
     let when_ms = g.iter().map(|&i| segs[i].mtime_ms).max().unwrap_or(0);
     let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut fallback: Option<Recovery> = None;
-    for &i in order.iter().rev() {
+    let mk = |rec: Recovery, read_idx: usize, inconsistent: bool| ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None, covered_by: None, read_idx, live: false, inconsistent };
+    let mut fallback: Option<(usize, Recovery)> = None;
+    let mut inconsistent = false;
+    for (k, &i) in order.iter().enumerate().rev() {
         let link = segs[i].header.as_ref().map_or(LinkKind::None, |h| h.link);
         let Some(rec) = read(&mut segs[i].file, disk, max_bytes) else { continue };
+        // A close record naming a successor in this directory must name the next journal.
+        if let Some(next) = rec.successor()
+            && salts.contains(&next.salt)
+            && order.get(k + 1).map(|&j| salt_of(j)) != Some(next.salt)
+        {
+            inconsistent = true;
+        }
         // A later session decided (saved / discarded): the whole chain holds nothing.
         let decided = matches!(rec.closed(), Some(CloseReason::Clean | CloseReason::Discarded)) && rec.lost.is_none();
         let intact = decided
@@ -452,17 +719,28 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
                 LinkKind::None => rec.status != RecoveryStatus::Unreadable,
             };
         // Superseded by a successor outside this chain (a rebind into another directory):
-        // when that successor is there and intact, it holds this work.
+        // when that successor is there, links back to this one and holds its text, it holds
+        // this work; held by a live window, the chain is live.
         if Some(i) == order.last().copied()
             && rec.closed() == Some(CloseReason::Superseded)
             && rec.lost.is_none()
-            && let Some(next) = rec.successor()
+            && let Some(next) = rec.successor().cloned()
             && !all_salts.contains(&next.salt)
             && let Some(root) = dir.parent()
-            && successor_intact(&root.join(&next.name), next.salt, max_bytes)
         {
-            let by = root.join(&next.name);
-            return Some(ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None, covered_by: Some(by) });
+            match successor_state(root, &next, salt_of(i), max_bytes) {
+                SuccessorState::Intact(by) => {
+                    let mut r = mk(rec, i, inconsistent);
+                    r.covered_by = Some(by);
+                    return Some(r);
+                }
+                SuccessorState::Live => {
+                    let mut r = mk(rec, i, inconsistent);
+                    r.live = true;
+                    return Some(r);
+                }
+                SuccessorState::Broken => {}
+            }
         }
         let has_pred = order.iter().any(|&j| salt_of(j) == pred_of(i));
         if intact || !has_pred {
@@ -472,27 +750,104 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
                 Some(_) if disk.is_some() => read(&mut segs[i].file, None, max_bytes).unwrap_or(rec),
                 _ => rec,
             };
-            return Some(ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to, covered_by: None });
+            let mut r = mk(rec, i, inconsistent);
+            r.rebound_to = rebound_to;
+            return Some(r);
         }
         if fallback.is_none() {
-            fallback = Some(rec);
+            fallback = Some((i, rec));
         }
     }
-    fallback.map(|rec| ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None, covered_by: None })
+    fallback.map(|(i, rec)| mk(rec, i, inconsistent))
 }
 
-/// Is the journal at `p` the successor with `salt`, and does it hold its base text in full
-/// (or was it closed by a decision)? Read link-free, never locked: only looked at.
-fn successor_intact(p: &Path, salt: u64, max_bytes: u64) -> bool {
-    let Ok(f) = ferrum_platform::private::open_private_read(p) else { return false };
-    let rec = recover_with(std::io::BufReader::new(f), None, RecoverOptions { max_bytes });
-    rec.header.as_ref().is_some_and(|h| h.salt == salt)
-        && (rec.text.is_some() || matches!(rec.closed(), Some(CloseReason::Clean | CloseReason::Discarded)))
+/// What a superseded journal's successor in another directory amounts to.
+enum SuccessorState {
+    /// It links back to the superseded journal, holds its whole text, and its own
+    /// successors (if any) form a simple chain: it covers the superseded one.
+    Intact(PathBuf),
+    /// A live window holds it (locked): the chain is live — nothing is offered or removed.
+    Live,
+    /// Missing, damaged, not linking back, part of a cycle: it covers nothing.
+    Broken,
+}
+
+/// Follow at most this many successor hops across directories.
+const MAX_SUCCESSOR_HOPS: usize = 64;
+
+/// Is `name` (from a close record: hostile input) `<directory key>/<file>.fjl`?
+fn successor_name_ok(name: &str) -> bool {
+    let mut parts = name.split('/');
+    let (Some(d), Some(f), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let ok = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['\\', ':', '\0']);
+    ok(d) && ok(f) && f.ends_with(".fjl")
+}
+
+/// Classify a failed read of a successor (pure: unit-tested on every platform): a Windows
+/// lock violation means another window holds it (live), anything else is damage.
+pub fn read_failure_is_live(raw: Option<i32>, windows: bool) -> bool {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    windows && raw == Some(ERROR_LOCK_VIOLATION)
+}
+
+/// Look at the successor `first` of the journal with salt `pred` (read link-free, never
+/// kept locked), and at its own successors: see [`SuccessorState`].
+fn successor_state(root: &Path, first: &ferrum_text::oplog::Successor, pred: u64, max_bytes: u64) -> SuccessorState {
+    use std::io::Read;
+    let mut visited = vec![pred];
+    let (mut name, mut salt, mut pred) = (first.name.clone(), first.salt, pred);
+    let mut covering = None;
+    for hop in 0..MAX_SUCCESSOR_HOPS {
+        if visited.contains(&salt) || !successor_name_ok(&name) {
+            return SuccessorState::Broken; // a cycle / a name outside the journals root
+        }
+        visited.push(salt);
+        let p = root.join(&name);
+        let f = match ferrum_platform::private::open_private_read(&p) {
+            Ok(f) => f,
+            // A later hop gone: the one before it holds the work (complete up to its close).
+            Err(_) if hop > 0 => break,
+            Err(_) => return SuccessorState::Broken,
+        };
+        // A live window holds it: the chain is live.
+        if f.try_lock_shared().is_err() {
+            return SuccessorState::Live;
+        }
+        let mut probe = [0u8; 1];
+        if let Err(e) = (&f).read(&mut probe) {
+            let _ = f.unlock();
+            return if read_failure_is_live(e.raw_os_error(), cfg!(windows)) { SuccessorState::Live } else { SuccessorState::Broken };
+        }
+        let rec = recover_with(std::io::BufReader::new(&f), None, RecoverOptions { max_bytes });
+        let _ = f.unlock();
+        let Some(h) = rec.header.as_ref() else { return SuccessorState::Broken };
+        if h.salt != salt || h.predecessor != pred || !matches!(h.link, LinkKind::Rotation | LinkKind::Rebind) {
+            return SuccessorState::Broken;
+        }
+        if hop == 0 {
+            if !(rec.text.is_some() || matches!(rec.closed(), Some(CloseReason::Clean | CloseReason::Discarded))) {
+                return SuccessorState::Broken;
+            }
+            covering = Some(p.clone());
+        }
+        match (rec.closed(), rec.successor()) {
+            (Some(CloseReason::Superseded), Some(n)) if rec.lost.is_none() => {
+                pred = salt;
+                salt = n.salt;
+                name = n.name.clone();
+            }
+            _ => break,
+        }
+        if hop + 1 == MAX_SUCCESSOR_HOPS {
+            return SuccessorState::Broken;
+        }
+    }
+    covering.map_or(SuccessorState::Broken, SuccessorState::Intact)
 }
 
 fn read(f: &mut File, disk: Option<&[u8]>, max_bytes: u64) -> Option<Recovery> {
     f.seek(SeekFrom::Start(0)).ok()?;
-    Some(recover_with(std::io::BufReader::with_capacity(256 << 10, &*f), disk, RecoverOptions { max_bytes }))
+    Some(recover_with(std::io::BufReader::with_capacity(256 << 10, journal_read(f)), disk, RecoverOptions { max_bytes }))
 }
 
 /// Replay a recovery onto `b` (whose text should be the recovery's base): each op with

@@ -162,6 +162,11 @@ pub struct JournalHeader {
     pub link: LinkKind,
     /// The path as raw OS bytes (names that are not UTF-8 survive; `path` is for display).
     pub path_raw: Option<RawPath>,
+    /// Non-zero: this journal re-journals a restore from DAMAGED recovery data that the user
+    /// has not decided about yet; the value is the salt of the damaged original journal it
+    /// was rebuilt from (kept on disk until the user chooses Keep or Discard). Carried by
+    /// every segment of the document until then.
+    pub damaged_origin: u64,
 }
 
 /// How a journal continues the journal its header names as predecessor.
@@ -309,6 +314,7 @@ impl JournalHeader {
             predecessor: 0,
             link: LinkKind::None,
             path_raw: None,
+            damaged_origin: 0,
         }
     }
 }
@@ -580,6 +586,8 @@ fn encode_header(h: &JournalHeader) -> Vec<u8> {
     put_u64(&mut p, h.predecessor);
     p.push(h.link.tag());
     put_raw_path(&mut p, h.path_raw.as_ref());
+    // Appended later still (absent: 0).
+    put_u64(&mut p, h.damaged_origin);
     p
 }
 
@@ -613,6 +621,7 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
         predecessor: 0,
         link: LinkKind::None,
         path_raw: None,
+        damaged_origin: 0,
     };
     if min_reader > JOURNAL_FORMAT {
         return Ok(h); // the caller refuses it; nothing else can be trusted to parse
@@ -634,6 +643,9 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
         h.predecessor = get_u64(&mut r)?;
         h.link = LinkKind::from_tag(r.u8()?);
         h.path_raw = get_raw_path(&mut r)?;
+        if r.remaining() >= 8 {
+            h.damaged_origin = get_u64(&mut r)?;
+        }
     }
     if h.base_source == BaseSource::Disk && h.disk.is_none() {
         return Err(DecodeError::Invalid("disk base without a disk identity"));
@@ -1193,6 +1205,12 @@ impl<R: Read> JournalReader<R> {
     }
 
     fn lose(&mut self, kind: LossKind) {
+        // A short read caused by a read error is that error, never a torn tail (an "end"
+        // that is not one: what follows may hold durable work).
+        let kind = match (&self.read_error, kind) {
+            (Some(e), LossKind::TornTail { .. } | LossKind::BadHeader) => LossKind::ReadError(e.clone()),
+            (_, k) => k,
+        };
         if self.report.first_loss.is_none() {
             self.report.first_loss = Some(Loss { offset: self.at_off(), record: self.next_seq, kind });
         }
@@ -1586,6 +1604,114 @@ pub fn read_journal(buf: &[u8]) -> JournalScan {
     JournalScan { header: r.header.clone(), items, report: r.report.clone() }
 }
 
+/// What can still be read from a damaged journal ([`salvage`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Salvage {
+    /// CRC-valid frames found after `after` (the first loss): intact records nothing used.
+    pub records: u64,
+    /// The text of the LAST complete, hash-verified SNAPSHOT record after `after` (a whole
+    /// version of the document the session had; changes after it are not applied).
+    pub snapshot: Option<String>,
+    /// The text inserted by the CRC-valid op records after `after` and after that snapshot
+    /// (fragments in file order: they cannot be placed without the records that were lost).
+    pub inserts: Vec<String>,
+    /// The bytes looked at were not the whole file (read error or the bound).
+    pub incomplete: bool,
+}
+
+impl Salvage {
+    /// What can be shown as a copy, if anything: (text, it is a whole version).
+    /// Inserts after the last snapshot: the fragments (the version alone would miss them);
+    /// none: the snapshot as a whole version.
+    pub fn text(&self) -> Option<(String, bool)> {
+        let parts: Vec<&str> = self.inserts.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).collect();
+        if !parts.is_empty() {
+            return Some((parts.join("\n"), false));
+        }
+        self.snapshot.clone().map(|s| (s, true))
+    }
+}
+
+/// Look at every frame of a damaged journal (one whose header cannot be read included) that
+/// is CRC-valid under the salt the file's first header names, past byte offset `after`:
+/// count them and collect what they show (the last snapshot, inserted text). Reads at most
+/// `max_bytes`. Never used to restore in place — only to tell the user that intact records
+/// exist after the damage and to offer what they hold as a copy.
+pub fn salvage(mut journal: impl Read, max_bytes: u64, after: u64) -> Salvage {
+    let mut out = Salvage::default();
+    let mut buf = Vec::new();
+    match (&mut journal).take(max_bytes).read_to_end(&mut buf) {
+        Ok(_) => out.incomplete = buf.len() as u64 >= max_bytes,
+        Err(_) => out.incomplete = true,
+    }
+    // The header payload starts at HEAD: salt, format, min_reader, document, replica,
+    // process replica, created_ms (fixed offsets even when the rest of it is damaged).
+    let at = |o: usize, n: usize| buf.get(HEAD + o..HEAD + o + n);
+    let (Some(salt), Some(rep), Some(proc_rep), Some(created)) = (at(0, 8), at(28, 8), at(36, 8), at(44, 8)) else { return out };
+    let u64le = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    let seed = seed_of(u64le(salt));
+    let mut h = JournalHeader::new(DocumentId(0), ReplicaId(u64le(rep)), &Rope::new(), BaseSource::Empty);
+    h.process_replica = ReplicaId(u64le(proc_rep));
+    h.created_ms = u64le(created);
+    let mut table = Table::for_header(&h);
+    let mut inserted = 0usize;
+    let mut pos = 0usize;
+    while pos + HEAD <= buf.len() {
+        let f = &buf[pos..];
+        let head_ok = f[0] == JOURNAL_MAGIC && !crc_update(seed, &f[..11]) == u32::from_le_bytes([f[11], f[12], f[13], f[14]]);
+        let len = u32::from_le_bytes([f[3], f[4], f[5], f[6]]) as usize;
+        let total = HEAD + len + 4;
+        if !head_ok || len > MAX_FRAME_PAYLOAD || total > f.len() || !frame_crcs_ok(seed, &f[..total]) {
+            pos += 1;
+            continue;
+        }
+        let (ty, flags, payload) = (f[1], f[2], &f[HEAD..HEAD + len]);
+        if (pos as u64) < after && ty == T_OP && flags & F_MORE == 0 {
+            let _ = decode_op(payload, &mut table, &h); // (replicas it declares)
+        }
+        if pos as u64 >= after && ty != T_HEADER {
+            out.records += 1;
+            if flags & F_MORE == 0 {
+                match ty {
+                    T_OP => {
+                        if let Ok(op) = decode_op(payload, &mut table, &h)
+                            && let OpKind::Insert { text, .. } = op.kind
+                            && inserted + text.len() <= SNAPSHOT_SALVAGE_MAX
+                        {
+                            inserted += text.len();
+                            out.inserts.push(text);
+                        }
+                    }
+                    T_SNAPSHOT => {
+                        // A whole version: what was inserted before it is in it.
+                        let mut r = Reader { buf: payload, at: 0 };
+                        let snap = (|| {
+                            get_frontier(&mut r, &table).ok()?;
+                            let chars = r.varint().ok()?;
+                            let hash = get_u128(&mut r).ok()?;
+                            let n = r.varint().ok()? as usize;
+                            let raw = r.bytes(n.min(r.remaining())).ok()?;
+                            let t = std::str::from_utf8(raw).ok()?;
+                            (hash128(raw) == hash && t.chars().count() as u64 == chars).then(|| t.to_string())
+                        })();
+                        if snap.is_some() {
+                            out.snapshot = snap;
+                            out.inserts.clear();
+                            inserted = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pos += total;
+    }
+    out
+}
+
+/// At most this much inserted text is collected by [`salvage`].
+const SNAPSHOT_SALVAGE_MAX: usize = 16 << 20;
+
 // ---------------------------------------------------------------- recovery
 
 /// The outcome of [`recover`].
@@ -1868,7 +1994,11 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
     // Nothing to restore = the result equals what the document is without the journal
     // (the file on disk, or an empty untitled document).
     let reference = if disk.is_some() && h.untitled == 0 { decoded_text() } else { String::new() };
-    let same = text == reference && !copy_only;
+    // "Nothing to recover" needs a COMPLETE, LOSSLESS read: damage (a corrupt record, a read
+    // error, a record missing...) may have hidden work, so the text equalling the file then
+    // proves nothing: such a journal is Partial (kept and shown as damaged).
+    let lossless = lost.as_ref().is_none_or(Loss::is_torn_tail) && out.report.lost_records == 0;
+    let same = text == reference && !copy_only && lossless;
     out.base_text = Some(cand.text);
     out.text = Some(text);
     out.lost = lost.clone();

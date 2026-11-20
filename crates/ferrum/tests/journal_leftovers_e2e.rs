@@ -245,3 +245,65 @@ fn file_size_limit_is_a_write_error_not_a_kill() {
     assert_eq!(out.status.code(), Some(CRASH), "the editor survived the file-size limit (no SIGXFSZ, exit 153): {err}");
     assert!(err.contains("Crash recovery is not available for 'a.txt'"), "told: {err}");
 }
+
+// ----------------------------------------------------------------
+
+/// Six batches typed, then one bit flipped two thirds into the journal: a damaged restore.
+fn damaged_restore_env() -> (Env, PathBuf, String) {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let mut s = String::from("settle\n");
+    for i in 0..6 {
+        s.push_str(&format!("type B{i}_{}\n{FLUSH}\n", "w".repeat(300)));
+    }
+    s.push_str("crash\n");
+    let (code, _, _) = run(&e, &s, &[&fs]);
+    assert_eq!(code, CRASH);
+    let files = e.journal_files();
+    assert_eq!(files.len(), 1);
+    let mut b = std::fs::read(&files[0]).unwrap();
+    let at = b.len() * 2 / 3;
+    b[at] ^= 0x10;
+    std::fs::write(&files[0], &b).unwrap();
+    (e, f, fs)
+}
+
+///  A
+/// damaged restore, then a second crash before the user decided: the next start still says
+/// damaged, typing does not count as Keep, and the damaged original is still on disk.
+#[test]
+fn damaged_restore_survives_a_second_crash_undecided() {
+    let (e, f, fs) = damaged_restore_env();
+    let original = e.journal_files();
+    let (_, _, d1) = run(&e, &format!("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nwait 1000\n{FLUSH}\nsettle\nDUMP\ncrash\n"), &[&fs]);
+    assert!(toasts(&d1).iter().any(|t| t.contains("recovery data was damaged")), "run 2: {:?}", toasts(&d1));
+    assert!(original.iter().all(|p| p.exists()), "the damaged original stays until Keep / Discard");
+    let (_, _, d2) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ntype X\nsettle\nwait 300\nDUMP\ncrash\n", &[&fs]);
+    assert!(toasts(&d2).iter().any(|t| t.contains("damaged")), "run 3: still shown as damaged: {:?}", toasts(&d2));
+    assert_eq!(d2["journal"]["undecided"].as_array().map(Vec::len), Some(1), "run 3: typing is not Keep");
+    assert!(original.iter().all(|p| p.exists()), "still kept");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n");
+    // Keep: the original goes, and after one more crash the restore is no longer "damaged".
+    let (_, err, _) = run(&e, &format!("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nclick-toast Keep\nsettle\ntype K\n{FLUSH}\nsettle\nwait-for 5000 /journal/rotations >= 1\n{FLUSH}\nsettle\nwait 300\ncrash\n"), &[&fs]);
+    assert!(original.iter().all(|p| !p.exists()), "Keep removed the damaged original: {err}");
+    let (_, _, d4) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
+    assert!(!toasts(&d4).iter().any(|t| t.contains("damaged")), "decided: {:?}", toasts(&d4));
+}
+
+///  Ctrl+W
+/// then Enter on an undecided damaged restore: the prompt says so, Enter does not write.
+#[test]
+fn close_prompt_enter_never_writes_an_undecided_damaged_restore() {
+    let (e, f, fs) = damaged_restore_env();
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nkey ctrl+w\nDUMP\nkey enter\nsettle\nwait 500\nsettle\ncrash\n", &[&fs]);
+    let detail = d["modal"]["detail"].as_str().unwrap_or("").to_string();
+    assert_eq!(detail, ferrum::workbench::restored_close_detail("a.txt", true), "{}", d["modal"]);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n", "Enter did not write the damaged restore");
+    // The quit prompt lists it separately, damaged marked; Enter does not save it either.
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\ncmd workbench.action.quit\nsettle\nDUMP\nkey enter\nsettle\nwait 500\nsettle\ncrash\n", &[&fs]);
+    let detail = d["modal"]["detail"].as_str().unwrap_or("").to_string();
+    assert!(detail.contains("Restored from a previous session — not yet reviewed: a.txt (recovery data damaged)."), "{detail}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n");
+}

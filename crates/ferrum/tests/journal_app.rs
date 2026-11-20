@@ -284,11 +284,13 @@ fn corrupted_and_foreign_journals_are_refused_safely() {
     assert_eq!(d["active"]["text"], "hello\n");
     assert_eq!(d["active"]["dirty"], false);
     assert!(toasts(&d).iter().all(|t| !t.contains("Restored")), "{:?}", toasts(&d));
-    // Garbage (no valid header) holds no work and is removed; a foreign journal (valid, but
-    // its header names another file) is never used here and never deleted either: it is
-    // someone's unsaved work.
-    let left: Vec<String> = std::fs::read_dir(&a_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    assert_eq!(left, vec!["0000000000000001-0000.fjl".to_string()], "garbage removed, foreign journal kept untouched");
+    // Garbage (no valid header, but not empty) cannot be proven to hold no work: kept, and
+    // the user is told; a foreign journal (valid, but its header names another
+    // file) is never used here and never deleted either: it is someone's unsaved work.
+    let mut left: Vec<String> = std::fs::read_dir(&a_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, vec!["0000000000000001-0000.fjl".to_string(), "0000000000000002-0000.fjl".to_string()], "nothing deleted");
+    assert!(toasts(&d).contains(&"Recovery data for 'a.txt' is damaged and cannot be read. It was kept untouched; Discard deletes it.".to_string()), "{:?}", toasts(&d));
 }
 
 /// Plant the journal of a crashed session of ANOTHER process (snapshot base + one op), its
