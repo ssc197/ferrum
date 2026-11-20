@@ -35,6 +35,9 @@ fn turns() -> serde_json::Value {
         {"usage": {"used": 12000, "size": 200000}},
         {"sleep_ms": 400},
         {"text": "Updated the greeting. I did not run `cargo check`."}
+    ], [
+        {"sleep_ms": 300},
+        {"text": "```rust\n    println!(\"hello, friend\");\n```"}
     ]])
 }
 
@@ -52,13 +55,16 @@ fn screenshots() {
             "{OPEN}{}type Make the greeting friendlier\nkey enter\nwait-for 15000 /agent/cards >= 1\nwait 300\n{}\
              cmd agent.showPermission {{\"id\": 1}}\nadvance 500\nkey tab\nkey enter\n{}wait 300\n{}\
              cmd agent.followInSideGroup\nwait 300\n{}\
-             cmd agent.reviewLastTurn\nwait 300\n{}",
+             cmd agent.reviewLastTurn\nwait 300\n{}\
+             cmd agent.followOff\ncmd workbench.action.focusActiveEditorGroup\nkey ctrl+home\nkey down\nkey ctrl+i\ntype Greet a friend\nkey enter\n\
+             wait-for 15000 /agent/inline/hasProposal == true\n{}",
             shot("first-run"),
             shot("chat-permission"),
             turn_done(0),
             shot("chat-done"),
             shot("follow"),
             shot("review"),
+            shot("inline"),
         );
         let (code, out) = run_shots(&e, &s, &[&p(&e.ws), &p(&e.ws.join("src/main.rs"))]);
         assert_eq!(code, 0, "{out}");
