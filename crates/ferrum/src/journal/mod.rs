@@ -86,6 +86,11 @@ pub fn state_dir() -> PathBuf {
     if let Some(c) = std::env::var_os("FERRUM_CONFIG_DIR") {
         return PathBuf::from(c).join("state");
     }
+    default_state_dir()
+}
+
+/// The state directory Ferrum uses when none is named (the user's real one).
+pub fn default_state_dir() -> PathBuf {
     #[cfg(windows)]
     let base = dirs::data_local_dir();
     #[cfg(not(windows))]
@@ -512,8 +517,22 @@ struct Press {
     version: u64,
 }
 
+/// Was the state folder named explicitly for this process — and is it NOT the real one? A
+/// named folder that resolves to the user's real state folder (same canonical path, or the
+/// same directory identity through a link) is not private.
 pub fn private_state_dir() -> bool {
-    std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some()
+    let named = std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some();
+    named && !same_dir(&state_dir(), &default_state_dir())
+}
+
+/// Do `a` and `b` name the same directory? Canonical paths, then file identity (dev + inode
+/// / volume serial + file id) when both exist; lexically equal paths otherwise.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| ferrum_platform::paths::canonicalize(p).ok();
+    match (canon(a), canon(b)) {
+        (Some(x), Some(y)) => x == y || matches!((ferrum_platform::fsid::path_id(&x), ferrum_platform::fsid::path_id(&y)), (Ok(i), Ok(j)) if i == j),
+        _ => a == b,
+    }
 }
 
 /// What a run that is not an interactive window prints when it leaves recovery data alone.
@@ -2458,6 +2477,23 @@ mod tests {
         assert!(matches!(classify_reach(Some(K::PermissionDenied), Ok(true)), Reach::Unreachable(_)));
         assert!(matches!(classify_reach(Some(K::NotFound), Err(K::PermissionDenied)), Reach::Unreachable(_)));
         assert!(matches!(classify_reach(Some(K::Other), Ok(true)), Reach::Unreachable(_)), "an IO error is not 'deleted'");
+    }
+
+    /// OwnRun: a "private" state folder that resolves to the real one is not private.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_state_folder_that_is_the_real_one_is_not_private() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_dir(&real, &link), "through a link");
+        assert!(same_dir(&real, &real.join(".")), "another spelling");
+        let other = t.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!same_dir(&real, &other));
+        assert!(!same_dir(&real, &t.path().join("missing")));
     }
 
     #[cfg(unix)]
