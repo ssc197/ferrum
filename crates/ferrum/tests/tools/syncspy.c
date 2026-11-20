@@ -20,7 +20,7 @@ static void logline(const char *what, const char *a, const char *b, int rc) {
     clock_gettime(CLOCK_REALTIME, &ts);
     char line[4600];
     int n = snprintf(line, sizeof line, "%ld.%06ld %s rc=%d %s %s\n", (long)ts.tv_sec, ts.tv_nsec / 1000, what, rc, a ? a : "", b ? b : "");
-    if (n > 0) write(fd, line, n > (int)sizeof line ? (int)sizeof line : n);
+    if (n > 0 && write(fd, line, n > (int)sizeof line ? (int)sizeof line : n) < 0) { /* best effort */ }
     close(fd);
 }
 
