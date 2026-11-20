@@ -89,8 +89,9 @@ pub struct Conn {
     pub release_held: bool,
     pub inline_session: Option<String>,
     pub creating_inline: bool,
-    /// Activity entries already looked at (preloading of announced files).
-    pub scanned: usize,
+    /// The newest activity entry already looked at (preloading of announced files). An id,
+    /// not an index: whole old turns are evicted from the log.
+    pub scanned: u64,
     pub started_ms: u64,
 }
 
@@ -787,6 +788,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     if wb.agent.attribution.has_pending() && attribution::process(wb) {
         wb.agent.want_work_timer = true;
     }
+    if !wb.agent.kept.is_empty() {
+        if live_turn(wb, ferrum_agent::util::now_ms()).is_none() {
+            release_preloaded(wb);
+        } else if !wb.agent.any_running() && !wb.timers.list.iter().any(|t| t.1 == TIMER_WORK) {
+            // look again once the grace period is over (one timer, not a tick)
+            wb.timers.request(cx, Duration::from_millis(attribution::GRACE_MS + 100), TIMER_WORK);
+        }
+    }
     if follow::tick(wb, cx) {
         visible = true;
     }
@@ -832,18 +841,26 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     visible
 }
 
+/// Documents preloaded for agent-announced writes (all agents together): at most this many...
+pub const PRELOAD_MAX_DOCS: usize = 64;
+/// ...this many bytes in all...
+pub const PRELOAD_MAX_BYTES: u64 = 32 << 20;
+/// ...and files of at most this size.
+pub const PRELOAD_FILE_BYTES: u64 = 4 << 20;
+
 /// Look at new activity entries: preload documents the agent announced it will write
 /// (their history must exist before the write lands), feed follow / presence.
 fn scan_activity(wb: &mut Workbench, id: &str) {
     let Some(root) = root(wb) else { return };
-    let (new, upto): (Vec<PathBuf>, usize) = {
+    let (new, upto): (Vec<PathBuf>, u64) = {
         let Some(c) = wb.agent.conns.get(id) else { return };
         let Some(rt) = c.rt.as_ref() else { return };
         let entries = rt.activity().entries();
-        if entries.len() == c.scanned {
+        let last = entries.last().map_or(0, |e| e.id.0);
+        if last <= c.scanned {
             return;
         }
-        let from = c.scanned.min(entries.len());
+        let from = entries.partition_point(|e| e.id.0 <= c.scanned);
         let mut paths = Vec::new();
         for e in &entries[from..] {
             if e.provenance != Provenance::Claimed || !is_chat_turn(rt, e.turn) {
@@ -859,27 +876,65 @@ fn scan_activity(wb: &mut Workbench, id: &str) {
                 }
             }
         }
-        (paths, entries.len())
+        (paths, last)
     };
     if let Some(c) = wb.agent.conns.get_mut(id) {
         c.scanned = upto;
     }
-    for p in new.into_iter().take(200) {
-        if wb.docs.by_path(&p).is_none() && !p.is_dir() {
-            let small = std::fs::metadata(&p).map(|m| m.len() <= 16 << 20).unwrap_or(true);
-            if small {
-                let doc = wb.docs.open(&p);
-                keep_doc(wb, doc, &p);
-            }
-        } else if let Some(doc) = wb.docs.by_path(&p)
-            && let Some(w) = &wb.watcher
-        {
-            let _ = doc;
-            w.watch_file(&p);
-        }
-    }
+    preload(wb, new);
     wb.agent.decor_dirty = true;
     wb.agent.chat_dirty = true;
+}
+
+/// Open (without a tab) files an agent announced it will write, so their history exists
+/// before the write lands. Agent-supplied paths are untrusted: the caller passed only paths
+/// the policy may show inside the folder; here only REGULAR files (no FIFO / device /
+/// directory), within the global count and byte budget; a path that does not exist creates
+/// nothing (its folder is watched instead).
+fn preload(wb: &mut Workbench, paths: Vec<PathBuf>) {
+    let mut bytes: u64 = wb.agent.kept.iter().filter_map(|d| wb.docs.get(*d)).map(|d| d.buffer.len_bytes() as u64).sum();
+    for p in paths {
+        if wb.docs.by_path(&p).is_some() {
+            if let Some(w) = &wb.watcher {
+                w.watch_file(&p);
+            }
+            continue;
+        }
+        let Ok(m) = std::fs::metadata(&p) else {
+            if let (Some(w), Some(dir)) = (&wb.watcher, p.parent().filter(|d| d.is_dir())) {
+                w.watch_dir(dir);
+            }
+            continue;
+        };
+        if !m.is_file() || m.len() > PRELOAD_FILE_BYTES || bytes + m.len() > PRELOAD_MAX_BYTES || wb.agent.kept.len() >= PRELOAD_MAX_DOCS {
+            continue;
+        }
+        bytes += m.len();
+        let doc = wb.docs.open(&p);
+        keep_doc(wb, doc, &p);
+    }
+}
+
+/// After a turn and its grace period: drop the preloaded documents the agent did not
+/// change and the user never opened (a document a turn changed stays: it holds what
+/// Review shows and reverts).
+fn release_preloaded(wb: &mut Workbench) {
+    let changed: BTreeSet<PathBuf> = wb.agent.conns.values().filter_map(|c| c.rt.as_ref()).flat_map(|rt| rt.turns().iter().flat_map(|t| t.files.keys().cloned())).collect();
+    let ids: Vec<crate::docs::DocId> = wb.agent.kept.iter().copied().collect();
+    for id in ids {
+        let Some(d) = wb.docs.get(id) else {
+            wb.agent.kept.remove(&id);
+            continue;
+        };
+        if d.views > 0 || d.is_dirty() || d.path().is_some_and(|p| changed.contains(p)) {
+            if d.views > 0 {
+                wb.agent.kept.remove(&id); // the user's now
+            }
+            continue;
+        }
+        wb.agent.kept.remove(&id);
+        wb.drop_doc(id);
+    }
 }
 
 /// Open (without a tab) the files the session's unfinished write-kind tool calls name
@@ -910,14 +965,7 @@ fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
         }
         v
     };
-    for p in paths.into_iter().take(200) {
-        if wb.docs.by_path(&p).is_none() && !p.is_dir() && std::fs::metadata(&p).map(|m| m.len() <= 16 << 20).unwrap_or(true) {
-            let doc = wb.docs.open(&p);
-            keep_doc(wb, doc, &p);
-        } else if let Some(w) = &wb.watcher {
-            w.watch_file(&p);
-        }
-    }
+    preload(wb, paths);
 }
 
 fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {

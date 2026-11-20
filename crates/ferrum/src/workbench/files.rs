@@ -499,7 +499,7 @@ impl Workbench {
     }
 
     /// Forget a document nobody shows any more (publishes `Closed`).
-    fn drop_doc(&mut self, doc_id: DocId) {
+    pub(crate) fn drop_doc(&mut self, doc_id: DocId) {
         let path = self.docs.get(doc_id).and_then(|d| d.host_path());
         if let Some(p) = path.as_ref().and_then(|p| p.as_local())
             && let Some(w) = &self.watcher

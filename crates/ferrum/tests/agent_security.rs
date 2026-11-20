@@ -596,7 +596,7 @@ fn a15_preloading_agent_paths_is_bounded_and_ends_with_the_turn() {
     steps.push(json!({"text": "done"}));
     let script = json!({"profile": "claude", "turns": [steps]}).to_string().replace("$ROOT", &e.ws.to_string_lossy());
     std::fs::write(e.root.join("fake.json"), script).unwrap();
-    let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/kept >= 1\nwait 300\n{}{}wait 500\n{}", dump(&e, "during.json"), turn_done(0), dump(&e, "end.json"));
+    let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/kept >= 1\nwait 300\n{}{}wait-for 10000 /agent/kept == 0\n{}", dump(&e, "during.json"), turn_done(0), dump(&e, "end.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let d = state(&e, "during.json");
