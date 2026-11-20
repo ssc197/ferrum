@@ -55,6 +55,57 @@ pub fn replace(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
     imp::replace(tmp, target)
 }
 
+/// Rename `from` to `to` WITHOUT replacing an existing `to` (fails with
+/// `ErrorKind::AlreadyExists` then). Linux: `renameat2(RENAME_NOREPLACE)`, falling back to
+/// `link` + `unlink` where the file system does not support the flag; other Unix: `link` +
+/// `unlink`; Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` (write-through).
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    imp::rename_noreplace(from, to)
+}
+
+/// Does `a` (the identity of a file handle we held) still name the same file as `b` (the
+/// identity at its path now)? Pure: unknown identities never match.
+pub fn same_held_identity(a: Option<crate::fsid::FileId>, b: Option<crate::fsid::FileId>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a == b)
+}
+
+/// Delete `path`, a file we hold open as `handle` (and may hold locked), without a window in
+/// which another process could take its name: Unix unlinks while the handle (and its lock)
+/// is still held — after checking that the name still refers to that file; Windows (an
+/// open file without share-delete cannot be deleted) closes the handle and deletes only if
+/// the name still has the identity the handle had (volume serial + file id). Returns
+/// `Ok(false)` when the name now refers to another file (nothing deleted).
+pub fn remove_held(path: &Path, handle: Option<File>) -> io::Result<bool> {
+    let Some(f) = handle else {
+        std::fs::remove_file(path)?;
+        return Ok(true);
+    };
+    let held = crate::fsid::file_id(&f).ok();
+    #[cfg(unix)]
+    {
+        let now = std::fs::symlink_metadata(path).map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            crate::fsid::FileId { dev: m.dev(), ino: m.ino() }
+        })?;
+        if !same_held_identity(held, Some(now)) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        drop(f);
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        drop(f);
+        let now = crate::fsid::path_id(path)?;
+        if !same_held_identity(held, Some(now)) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        Ok(true)
+    }
+}
+
 /// Recreate the symbolic link `src` at `dst` with the same target (never follows it).
 /// Windows: a directory link (or junction) becomes a directory symlink, anything else a
 /// file symlink; this needs Developer Mode or `SeCreateSymbolicLinkPrivilege`.
@@ -95,6 +146,36 @@ mod imp {
 
     pub fn replace(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
         std::fs::rename(tmp, target).map_err(ReplaceError::Other)
+    }
+
+    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let (a, b) = (std::ffi::CString::new(from.as_os_str().as_bytes())?, std::ffi::CString::new(to.as_os_str().as_bytes())?);
+            // SAFETY: both are NUL-terminated paths that outlive the call; AT_FDCWD resolves
+            // them like rename(2).
+            let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+            if r == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            // Not supported by this kernel / file system: the portable fallback below.
+            if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+                return Err(e);
+            }
+        }
+        link_unlink(from, to)
+    }
+
+    /// `link(2)` fails with EEXIST when `to` exists: never replaces.
+    fn link_unlink(from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::hard_link(from, to)?;
+        if let Err(e) = std::fs::remove_file(from) {
+            // Both names refer to the file now; the new one is what counts.
+            log::debug!("rename_noreplace: {} stays as a second name: {e}", from.display());
+        }
+        Ok(())
     }
 }
 
@@ -166,6 +247,15 @@ mod imp {
         }
     }
 
+    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+        let (t, r) = (crate::wide(to.as_os_str()), crate::wide(from.as_os_str()));
+        // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
+        // Without MOVEFILE_REPLACE_EXISTING an existing target fails with
+        // ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS (ErrorKind::AlreadyExists).
+        let ok = unsafe { fs::MoveFileExW(r.as_ptr(), t.as_ptr(), fs::MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
     fn move_replace(tmp: &Path, target: &Path) -> io::Result<()> {
         let (t, r) = (crate::wide(target.as_os_str()), crate::wide(tmp.as_os_str()));
         // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
@@ -198,4 +288,32 @@ mod tests {
             assert!(open_read(&d.path().join("l"), false).is_ok());
         }
     }
+
+    #[test]
+    fn rename_noreplace_never_replaces_and_remove_held_checks_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a.part"), d.path().join("a.fjl"));
+        std::fs::write(&a, "mine").unwrap();
+        std::fs::write(&b, "theirs").unwrap();
+        let e = rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "theirs", "never replaced");
+        std::fs::remove_file(&b).unwrap();
+        rename_noreplace(&a, &b).unwrap();
+        assert!(!a.exists() && std::fs::read_to_string(&b).unwrap() == "mine");
+        // remove_held: the name replaced by another file -> nothing deleted.
+        let f = File::open(&b).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        std::fs::write(&b, "another file").unwrap();
+        assert!(!remove_held(&b, Some(f)).unwrap(), "another file now has the name");
+        assert!(b.exists());
+        let f = File::open(&b).unwrap();
+        assert!(remove_held(&b, Some(f)).unwrap());
+        assert!(!b.exists());
+        use crate::fsid::FileId;
+        assert!(same_held_identity(Some(FileId { dev: 1, ino: 2 }), Some(FileId { dev: 1, ino: 2 })));
+        assert!(!same_held_identity(Some(FileId { dev: 1, ino: 2 }), Some(FileId { dev: 1, ino: 3 })));
+        assert!(!same_held_identity(None, Some(FileId { dev: 1, ino: 2 })), "unknown never matches");
+    }
+
 }
