@@ -162,7 +162,8 @@ pub fn register(c: &mut CommandRegistry) {
     // "Retry" on the result of a Delete Recovery Data that partly failed: the user's press
     // repeats exactly what failed in the deletion they confirmed (the token's scope), once.
     c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, args| {
-        if let Some(t) = token_arg(args) {
+        // (Without a token — the palette / a script — the latest failed result's scope.)
+        if let Some(t) = token_arg(args).or_else(|| wb.journal.latest_retry_delete()) {
             wb.journal.retry_delete_recovery_data(&mut wb.docs, t);
         }
     }).hidden());
@@ -201,6 +202,16 @@ pub fn register_test(c: &mut CommandRegistry) {
         // What the writer answered is handled as the event loop would (a wake).
         on_wake(wb, cx);
     }).test_only());
+    c.register(Command::new("workbench.test.holdSaves", "Hold Saves After Their Hooks", |wb, _cx, _args| {
+        wb.test_hold_saves = true;
+    }).test_only());
+    c.register(Command::new("workbench.test.resumeSaves", "Resume Held Saves", |wb, cx, _args| {
+        wb.test_hold_saves = false;
+        let ids: Vec<DocId> = wb.save_requests.keys().copied().collect();
+        for id in ids {
+            wb.resume_save(cx, id);
+        }
+    }).test_only());
     c.register(Command::new("workbench.test.crashAt", "Journal: Crash At", |_wb, _cx, args| {
         super::faults::arm(args.get("point").and_then(Value::as_str));
     }).test_only());
@@ -219,8 +230,9 @@ fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<f
     if !d.is_file() {
         // A restored untitled document: discarding it closes it (and deletes its journal:
         // this "Discard" press is the proof).
-        wb.journal.pressed.insert(doc, Choice::Discard);
+        wb.journal.discard_pressed(&wb.docs, doc);
         wb.close_doc_views(doc);
+        wb.journal.expire_presses(&[doc]);
         return;
     }
     let Some(disk) = disk else { return };

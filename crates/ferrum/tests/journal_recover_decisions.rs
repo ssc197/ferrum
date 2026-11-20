@@ -110,3 +110,72 @@ fn retry_of_delete_recovery_data_acts_only_on_what_failed() {
     assert!(b.exists());
     j.shutdown(&mut docs);
 }
+
+fn open_file(docs: &mut ferrum::docs::DocStore, p: &Path) -> ferrum::docs::DocId {
+    let id = docs.open(p);
+    let t0 = std::time::Instant::now();
+    while !docs.get(id).is_some_and(|d| d.is_ready()) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "load");
+        std::thread::yield_now();
+        let _ = docs.poll();
+    }
+    id
+}
+
+fn fjl_files(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    for d in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        v.extend(std::fs::read_dir(d.path()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl")));
+    }
+    v
+}
+
+/// UserProof holes (b) and (d): a registered press is consumed once by the action it
+/// authorises and never authorises a later deletion — not after the document changed, not
+/// after its dialog's action is over (expired), not after a reload used it.
+#[test]
+fn a_stale_press_never_authorises_a_later_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "base\n").unwrap();
+    let root = tmp.path().join("journals");
+    for case in ["typed-after-press", "expired", "reload-used-it"] {
+        let mut docs = store();
+        let id = open_file(&mut docs, &file);
+        let mut j = ferrum::journal::Journal::with_root(journal_cfg(), root.clone());
+        j.loaded(&mut docs, id);
+        docs.get_mut(id).unwrap().buffer.edit(&[(0..0, "WORK ")]);
+        j.note_edit(id);
+        j.flush(&mut docs, true);
+        let _ = settle(&mut j, &docs);
+        let before = fjl_files(&root);
+        assert!(!before.is_empty(), "{case}: journaled");
+        match case {
+            "typed-after-press" => {
+                j.dont_save_pressed(&docs, &[id]);
+                docs.get_mut(id).unwrap().buffer.edit(&[(0..0, "MORE ")]);
+                j.note_edit(id);
+                j.flush(&mut docs, true);
+            }
+            "expired" => {
+                j.dont_save_pressed(&docs, &[id]);
+                j.expire_presses(&[id]); // its dialog's action is over (the view had vanished)
+            }
+            _ => {
+                j.reload_pressed(&docs, id);
+                j.reloaded(&mut docs, id, ferrum::journal::ReloadWhy::External); // (dirty: nothing retired)
+            }
+        }
+        assert!(!j.has_press(id) || case == "typed-after-press", "{case}: no press outlives its action");
+        // A later prompt-less close of the dirty document: its journal is KEPT.
+        j.closed(&docs, id);
+        let _ = settle(&mut j, &docs);
+        assert!(!j.has_press(id));
+        let after = fjl_files(&root);
+        assert!(!after.is_empty() && before.iter().all(|p| after.contains(p) || !p.exists()) && after.iter().any(|p| std::fs::read(p).unwrap().windows(4).any(|w| w == b"WORK")), "{case}: the journal is kept: {after:?}");
+        j.shutdown(&mut docs);
+        for p in fjl_files(&root) {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+}

@@ -335,6 +335,9 @@ pub struct Workbench {
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
+    /// Tests (`workbench.test.holdSaves`): saves wait after their will-save hooks until
+    /// `workbench.test.resumeSaves` — a format-on-save that takes its time.
+    pub test_hold_saves: bool,
     /// The next local folder open skips the "reopen in WSL?" check ("Reopen Folder in
     /// Windows" was chosen).
     pub skip_wsl_prompt: bool,
@@ -479,6 +482,7 @@ impl Workbench {
             headless: start.headless,
             quit_requested: false,
             keep_journals_at_exit: false,
+            test_hold_saves: false,
             skip_wsl_prompt: false,
             bench_type: None,
             window_focused: true,
@@ -1397,8 +1401,9 @@ impl Workbench {
                             && let Some(new) = wb.docs.resolve_conflict(id, true)
                         {
                             // The press that lets the discarded changes' recovery data go.
-                            wb.journal.reload_pressed(id);
+                            wb.journal.reload_pressed(&wb.docs, id);
                             wb.apply_disk_text(id, &new, crate::journal::ReloadWhy::ReloadPressed);
+                            wb.journal.expire_presses(&[id]);
                         }
                     },
                 )

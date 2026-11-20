@@ -489,14 +489,24 @@ pub struct Journal {
     private_state: bool,
     /// Journaling can never be turned on in this run (unattended, real state folder).
     forced_off: bool,
-    /// "Don't Save" / "Replace" presses of the workbench's prompts, per document: the only
-    /// way a dirty document's journal goes when it is closed ([`store::UserProof`]).
-    pressed: HashMap<DocId, Choice>,
+    /// "Don't Save" / "Replace" / "Reload" / "Discard" presses of the workbench's prompts, per
+    /// document: the only way a dirty document's journal goes when it is closed
+    /// ([`store::UserProof`]). Each is tied to the document's version at the press, consumed
+    /// once by the action it authorises, and expired by the caller right after that action
+    /// ([`Journal::expire_presses`]) — a press never outlives its dialog.
+    pressed: HashMap<DocId, Press>,
     /// Segment sizes the invariant check saw last (a protected segment never shrinks).
     inv_seen: Mutex<HashMap<PathBuf, u64>>,
     /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
     /// that confirmed operation (consumed by the Retry press, once).
     retry_scopes: HashMap<u64, (Vec<PathBuf>, Vec<DocId>)>,
+}
+
+/// A registered press: what was chosen, for the document at which version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Press {
+    choice: Choice,
+    version: u64,
 }
 
 pub fn private_state_dir() -> bool {
@@ -747,16 +757,45 @@ impl Journal {
     /// documents (or "Replace" over a document open with unsaved changes): when each is
     /// closed its journal goes (`Reason::User`). Without this press a dirty document's
     /// journal is never deleted by closing.
-    pub fn dont_save_pressed(&mut self, ids: &[DocId]) {
+    pub fn dont_save_pressed(&mut self, docs: &DocStore, ids: &[DocId]) {
         for id in ids {
-            self.pressed.insert(*id, Choice::DontSave);
+            if let Some(d) = docs.get(*id) {
+                self.pressed.insert(*id, Press { choice: Choice::DontSave, version: d.buffer.version() });
+            }
         }
     }
 
     /// The user pressed "Reload" in the "changed on disk" prompt of this document: its
     /// unsaved changes are discarded (see [`Journal::reloaded`]).
-    pub fn reload_pressed(&mut self, id: DocId) {
-        self.pressed.insert(id, Choice::Discard);
+    pub fn reload_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.pressed.insert(id, Press { choice: Choice::Discard, version: d.buffer.version() });
+        }
+    }
+
+    /// "Discard" of a restored untitled document (its notification): closing it deletes its
+    /// journal.
+    pub fn discard_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.pressed.insert(id, Press { choice: Choice::Discard, version: d.buffer.version() });
+        }
+    }
+
+    /// The dialog / action the presses for `ids` were made in is over: whatever was not
+    /// consumed by it (a view that vanished, a close that did not happen, a reload that
+    /// failed) can never authorise a later deletion.
+    pub fn expire_presses(&mut self, ids: &[DocId]) {
+        if self.pressed.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.pressed.remove(id);
+        }
+    }
+
+    /// Is a press registered for `id`? (Tests / dump.)
+    pub fn has_press(&self, id: DocId) -> bool {
+        self.pressed.contains_key(&id)
     }
 
     // ---------------------------------------------------------------- edits
@@ -1435,9 +1474,11 @@ impl Journal {
     pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, why: ReloadWhy) {
         let reason = match why {
             ReloadWhy::External => docs.get(id).and_then(Nothing::clean_document).map(Reason::Nothing),
-            ReloadWhy::ReloadPressed => (self.pressed.remove(&id) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
+            ReloadWhy::ReloadPressed => (self.pressed.get(&id).map(|p| p.choice) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
             ReloadWhy::Revert => Some(Reason::User(UserProof::pressed(Choice::Revert))),
         };
+        // Whatever press there was is used up by this reload (never by a later close).
+        self.pressed.remove(&id);
         self.retire_clean(docs, id, reason);
     }
 
@@ -1498,7 +1539,9 @@ impl Journal {
         let clean = if was_dirty { None } else { docs.get(id).and_then(Nothing::clean_document) };
         self.pending.retain(|x| *x != id);
         self.undecided.remove(&id);
-        let pressed = self.pressed.remove(&id);
+        // A press counts only for the document as it was when it was pressed (typed since:
+        // stale, ignored); it is consumed here either way.
+        let pressed = self.pressed.remove(&id).filter(|p| docs.get(id).is_some_and(|d| d.buffer.version() == p.version)).map(|p| p.choice);
         if let Some(mut j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
             // The damaged original of an undecided restore: only with the press (otherwise its
@@ -1882,6 +1925,11 @@ impl Journal {
         }
         self.flush(docs, false);
         true
+    }
+
+    /// The Retry token of the latest Delete Recovery Data result that partly failed.
+    pub fn latest_retry_delete(&self) -> Option<u64> {
+        self.retry_scopes.keys().max().copied()
     }
 
     /// How many of this window's documents have live journals (for the confirmation).

@@ -175,3 +175,36 @@ fn part_file_with_the_only_copy_of_work_is_offered_and_never_removed() {
     assert!(t.contains("ONLY_IN_PART_R5"), "offered again: {t:?}");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n", "nothing written to the file");
 }
+
+fn quick_open(name: &str) -> String {
+    format!("cmd workbench.action.quickOpen\ntype {name}\nsettle\nkey enter\nsettle\n")
+}
+
+/// Save As over a file open in a CLEAN editor (the system dialog confirmed the
+/// replace), and that editor becomes dirty while the save waits after its hooks (a slow
+/// format-on-save): at the commit the target is checked again — the user is asked, the
+/// dirty editor is never closed without a prompt, nothing is written.
+#[test]
+fn save_as_rechecks_the_target_editor_at_commit_and_asks() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let (a, b) = (e.ws.join("a.txt"), e.ws.join("b.txt"));
+    std::fs::write(&a, "a disk\n").unwrap();
+    std::fs::write(&b, "b disk\n").unwrap();
+    let ws = e.ws.to_string_lossy().into_owned();
+    let s = format!(
+        "settle\n{}{}type A_WORK\ncmd workbench.test.holdSaves\ncmd workbench.action.files.saveAs\nadvance 2000\ndialog pick {}\nsettle\n{}type B_UNSAVED\n{FLUSH}\ncmd workbench.test.resumeSaves\nsettle\nwait 300\nsettle\nDUMP\nkey enter\nsettle\nwait 300\nsettle\ncrash\n",
+        quick_open("b.txt"),
+        quick_open("a.txt"),
+        b.display(),
+        quick_open("b.txt")
+    );
+    let (code, err, d) = run(&e, &s, &[&ws]);
+    assert_eq!(code, CRASH, "{err}");
+    let msg = d["modal"]["message"].as_str().unwrap_or("").to_string();
+    assert!(msg.contains("'b.txt' is open with unsaved changes"), "asked at the commit: {}", d["modal"]);
+    assert_eq!(d["modal"]["default"], "Cancel");
+    let bd = d["docs"].as_array().into_iter().flatten().find(|x| x["path"].as_str().is_some_and(|p| p.ends_with("b.txt")) && x["text"].as_str().unwrap_or("").contains("B_UNSAVED"));
+    assert!(bd.is_some_and(|x| x["dirty"] == true), "the dirty editor is still open: {}", d["docs"]);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b disk\n", "nothing written before the answer (Cancel)");
+    assert!(e.journals_contain("B_UNSAVED"), "its unsaved work is protected");
+}
