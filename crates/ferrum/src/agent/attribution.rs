@@ -357,6 +357,11 @@ pub fn process(wb: &mut Workbench) -> bool {
         } else {
             "modified"
         };
+        if claims.is_empty() && !exists && wb.docs.by_path(&obs.path).is_none() {
+            // Gone, never open, never named: a temporary file (an atomic write's), or a
+            // deletion nobody here can attribute or review: not listed.
+            continue;
+        }
         if claims.is_empty() {
             wb.agent.attribution.record(&obs, kind_s, Verdict::External { why: "no tool call of the agent named this file".into() });
             wb.agent.chat_dirty = true;

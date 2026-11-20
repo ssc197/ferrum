@@ -1156,6 +1156,18 @@ impl AgentRuntime {
         let mut tc = self.sessions.get(&req.session_id).and_then(|s| s.tool_calls.get(&req.tool_call.id).cloned()).unwrap_or_default();
         tc.id = req.tool_call.id.clone();
         tc.merge(req.tool_call.clone());
+        // The request carries the tool call's details (agents such as Claude Code send the
+        // diff and locations here, not in an earlier update): keep them with the tool call.
+        if let Some(s) = self.sessions.get_mut(&req.session_id)
+            && (s.tool_calls.contains_key(&tc.id) || s.tool_calls.len() < 10_000)
+        {
+            if !s.tool_calls.contains_key(&tc.id) {
+                let max = self.cfg.max_transcript_bytes;
+                push_transcript(s, TranscriptItem::Tool(tc.id.clone()), max);
+            }
+            s.tool_calls.insert(tc.id.clone(), tc.clone());
+            self.activity.on_tool_call(turn, now, &tc, true);
+        }
         let (facts, auto_reject) = self.describe_tool(&tc);
         let what = format!("{} wants to {}", self.cfg.agent_name, tool_verb(tc.kind.as_ref()));
         let loc = tc.locations.as_ref().and_then(|l| l.first()).map(|l| Location { path: l.path.clone(), lines: l.line.map(|n| n - 1..n) });

@@ -19,9 +19,15 @@ fn real(id: &str, var: &str, mode: Option<&str>) -> Option<Env> {
     if let Some(m) = mode {
         agents[id] = json!({"mode": m});
     }
+    // An adapter given as its `.js` entry point runs under `FERRUM_NODE` (absolute node).
+    let custom = if adapter.ends_with(".js") {
+        json!({"id": id, "command": std::env::var("FERRUM_NODE").unwrap_or_else(|_| "node".into()), "args": [adapter]})
+    } else {
+        json!({"id": id, "command": adapter})
+    };
     let e = env_with(true, "generic", json!([]), json!({
         "ferrum.agent.defaultAgent": id,
-        "ferrum.agent.customAgents": [{"id": id, "command": adapter}],
+        "ferrum.agent.customAgents": [custom],
         "ferrum.agent.agents": agents,
     }));
     std::fs::write(e.ws.join("a.txt"), "hello\n").unwrap();
@@ -48,7 +54,7 @@ fn check(e: &Env, a: &Value) {
 fn claude_code_one_line_change_with_permission_review_and_revert() {
     let Some(e) = real("claude-code", "FERRUM_CLAUDE_ACP", None) else { return eprintln!("FERRUM_CLAUDE_ACP not set") };
     let s = format!(
-        "{OPEN}{PROMPT}wait-for 180000 /agent/cards >= 1\n{}cmd agent.showPermission {{\"id\": 1}}\nadvance 500\nkey tab\nkey enter\n\
+        "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/claude-code == \"ready\"\n{PROMPT}wait-for 180000 /agent/cards >= 1\n{}cmd agent.showPermission {{\"id\": 1}}\nadvance 500\nkey tab\nkey enter\n\
          wait-for 240000 /agent/conns/0/turns/0/running == false\nwait 2000\ncmd agent.reviewLastTurn\nwait 200\ncmd agent.revertTurn\nwait 200\n{}",
         dump(&e, "card.json"),
         dump(&e, "end.json")
@@ -66,7 +72,7 @@ fn claude_code_one_line_change_with_permission_review_and_revert() {
 fn codex_workspace_write_one_line_change_review_and_revert() {
     let Some(e) = real("codex", "FERRUM_CODEX_ACP", Some("workspace-write")) else { return eprintln!("FERRUM_CODEX_ACP not set") };
     let s = format!(
-        "{OPEN}{PROMPT}wait-for 300000 /agent/conns/0/turns/0/running == false\nwait 2000\ncmd agent.reviewLastTurn\nwait 200\ncmd agent.revertTurn\nwait 200\n{}",
+        "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/codex == \"ready\"\n{PROMPT}wait-for 300000 /agent/conns/0/turns/0/running == false\nwait 2000\ncmd agent.reviewLastTurn\nwait 200\ncmd agent.revertTurn\nwait 200\n{}",
         dump(&e, "end.json")
     );
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);

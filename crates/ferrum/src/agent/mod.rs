@@ -802,6 +802,44 @@ fn scan_activity(wb: &mut Workbench, id: &str) {
     wb.agent.chat_dirty = true;
 }
 
+/// Open (without a tab) the files the session's unfinished write-kind tool calls name
+/// (agents like Claude Code send the paths and the diff with the permission request): their
+/// history must exist before the agent writes them.
+fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
+    let Some(root) = root(wb) else { return };
+    let paths: Vec<PathBuf> = {
+        let Some(rt) = wb.agent.rt(id) else { return };
+        let Some(s) = rt.session(session) else { return };
+        let mut v = Vec::new();
+        for tc in s.tool_calls.values() {
+            if tc.status.as_ref().is_some_and(|x| x.is_final()) {
+                continue;
+            }
+            let diffs: Vec<PathBuf> = tc.content.iter().flatten().filter_map(|c| match c {
+                ferrum_agent::protocol::ToolContent::Diff { path, .. } => Some(path.clone()),
+                _ => None,
+            }).collect();
+            if !(tc.kind.as_ref().is_some_and(|k| k.writes()) || !diffs.is_empty()) {
+                continue;
+            }
+            for p in tc.locations.iter().flatten().map(|l| l.path.clone()).chain(diffs) {
+                if p.starts_with(&root) && !v.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
+                    v.push(p);
+                }
+            }
+        }
+        v
+    };
+    for p in paths.into_iter().take(200) {
+        if wb.docs.by_path(&p).is_none() && !p.is_dir() && std::fs::metadata(&p).map(|m| m.len() <= 16 << 20).unwrap_or(true) {
+            let doc = wb.docs.open(&p);
+            keep_doc(wb, doc, &p);
+        } else if let Some(w) = &wb.watcher {
+            w.watch_file(&p);
+        }
+    }
+}
+
 fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
     for ev in events {
         match ev {
@@ -897,6 +935,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
             }
             RuntimeEvent::SessionChanged { .. } | RuntimeEvent::ModeChanged { .. } => wb.agent.chat_dirty = true,
             RuntimeEvent::PermissionNeeded(p) => {
+                preload_announced(wb, id, &p.session);
                 let sid = p.session.clone();
                 let at = wb.agent.rt(id).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
                 let pid = p.id;
