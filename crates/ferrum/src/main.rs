@@ -22,6 +22,14 @@ fn usage() -> ! {
 }
 
 fn main() {
+    // `ferrum --ferrum-agent-reaper <agent> <args>...`: the small supervisor every agent is
+    // started through (Linux; `ferrum_agent::transport` module docs). Nothing else runs.
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if argv.get(1).is_some_and(|a| a == ferrum_agent::transport::REAPER_ARG) {
+            ferrum_agent::transport::reaper_main(&argv[2..]);
+        }
+    }
     let started = std::time::Instant::now();
     // A file-size limit (`ulimit -f`) must surface as EFBIG (a journal write error the user
     // is told about), never as SIGXFSZ killing the editor.

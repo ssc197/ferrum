@@ -397,7 +397,7 @@ impl StopReason {
 }
 
 /// `PermissionOptionKind` (open enum).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PermissionKind {
     AllowOnce,
     AllowAlways,

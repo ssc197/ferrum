@@ -12,7 +12,11 @@
 //! `write`, `replace`, `terminal`, `permission`, `sleep_ms`, `wait_cancel`, `raw`, `big`,
 //! `crash`, `hang`, `stop`, `spawn_child`; agent-side file changes like Claude Code / Codex
 //! make them (an announced tool call, then the write on disk): `write_disk`,
-//! `delete_disk`, `rename_disk`; `usage`, `update_flood`.
+//! `delete_disk`, `rename_disk`; `usage`, `update_flood`; hostile / lifecycle probes:
+//! `delete_quiet` (delete without a tool call), `pid` / `pwd` (report the agent's pid / cwd),
+//! `spawn_detached` (a child in its own process group). `permission` takes `options` (the
+//! option list) and `no_wait` (send and go on); the top-level `refuse_set_mode` makes
+//! `session/set_mode` fail.
 //! Everything received is appended to `FAKE_ACP_LOG` (if set), one JSON line each.
 
 use std::collections::VecDeque;
@@ -182,6 +186,9 @@ pub fn main() {
             ("session/set_config_option", Some(id)) => {
                 a.send(&json!({"jsonrpc":"2.0","id": id, "result": {}}));
             }
+            ("session/set_mode", Some(id)) if script.get("refuse_set_mode").and_then(Value::as_bool) == Some(true) => {
+                a.send(&json!({"jsonrpc":"2.0","id": id, "error": {"code": -32603, "message": "no"}}));
+            }
             ("session/set_mode", Some(id)) => {
                 let mode = m["params"]["modeId"].as_str().unwrap_or("").to_string();
                 a.send(&json!({"jsonrpc":"2.0","id": id, "result": {}}));
@@ -316,13 +323,19 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         let tool_id = p.get("tool_id").cloned().unwrap_or(json!("t"));
         let mut tc = p.get("tool_call").cloned().unwrap_or(json!({}));
         tc["toolCallId"] = tool_id;
-        let r = a.request(
-            "session/request_permission",
-            json!({"sessionId": sid, "toolCall": tc, "options": [
+        // `options` overrides the option list; `no_wait` sends the request and goes on
+        // (several requests pending at once; the answers are logged via FAKE_ACP_LOG).
+        let options = p.get("options").cloned().unwrap_or(json!([
                 {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
                 {"optionId": "always", "name": "Always allow edits in this folder", "kind": "allow_always"},
-                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}),
-        );
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]));
+        if p.get("no_wait").and_then(Value::as_bool) == Some(true) {
+            let id = a.next_id;
+            a.next_id += 1;
+            a.send(&json!({"jsonrpc":"2.0","id": id, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": tc, "options": options}}));
+            return None;
+        }
+        let r = a.request("session/request_permission", json!({"sessionId": sid, "toolCall": tc, "options": options}));
         a.last = r.clone();
         report(a, "permission");
         let allowed = r.pointer("/result/outcome/optionId").and_then(Value::as_str).is_some_and(|o| o == "allow" || o == "always");
@@ -386,6 +399,27 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         let _ = std::fs::write(&path, &content);
         if announce {
             a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));
+        }
+    } else if let Some(d) = step.get("delete_quiet") {
+        // Delete without any tool call (what a buggy / hostile agent can do).
+        let _ = std::fs::remove_file(s(d, "path"));
+    } else if step.get("pid").is_some() {
+        a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("agentpid:{}", std::process::id())}}));
+    } else if step.get("pwd").is_some() {
+        let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("cwd:{cwd}")}}));
+    } else if step.get("spawn_detached").is_some() {
+        // A child in its own process group (node's `detached: true` does setsid).
+        #[cfg(unix)]
+        {
+            let mut c = std::process::Command::new("/bin/sleep");
+            c.arg("1000");
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
+            if let Ok(c) = c.spawn() {
+                let pid = c.id();
+                std::mem::forget(c);
+                a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("detached:{pid}")}}));
+            }
         }
     } else if let Some(d) = step.get("delete_disk") {
         let path = s(d, "path");

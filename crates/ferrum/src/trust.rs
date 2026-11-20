@@ -829,6 +829,7 @@ impl Workbench {
         }
         crate::scm::trust_changed(self, trusted);
         crate::lsp::trust_changed(self, was_trusted && !trusted);
+        crate::agent::trust_changed(self, trusted);
         // The configuration answered to servers depends on trust (lsp::config).
         crate::lsp::settings_changed(self);
         if was_trusted != trusted {
@@ -1110,7 +1111,7 @@ fn trust_modal(root: &Path) -> Modal {
          Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
          file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
          folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
-         from a source you know."
+         from a source you know. Coding agents started here also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools."
     );
     for extra in broad_folder_note(root).into_iter().chain(weak_identity_note(root).map(str::to_string)) {
         detail.push('\n');
@@ -1147,7 +1148,7 @@ fn remote_trust_modal(wb: &Workbench) -> Option<Modal> {
          Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
          file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
          folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
-         from a source you know.",
+         from a source you know. Coding agents started here also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools.",
         r.label()
     );
     if let Some(why) = &refusal {

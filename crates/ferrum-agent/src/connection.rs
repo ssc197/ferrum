@@ -410,6 +410,22 @@ impl AgentConnection {
     }
 }
 
+/// How long a stopping agent gets after its stdin closed before its tree is killed.
+pub const STOP_BOUND: Duration = Duration::from_secs(1);
+
+impl AgentConnection {
+    /// Begin stopping without waiting: stdin is closed (a well-behaved agent exits).
+    pub fn begin_stop(&self) {
+        self.shared.exit_expected.store(true, Ordering::SeqCst);
+        *lock(&self.shared.writer) = None;
+    }
+
+    /// Has the agent process exited?
+    pub fn has_exited(&self) -> bool {
+        self.shared.exited.load(Ordering::SeqCst)
+    }
+}
+
 impl Drop for AgentConnection {
     fn drop(&mut self) {
         self.shared.exit_expected.store(true, Ordering::SeqCst);
@@ -424,13 +440,12 @@ impl Drop for AgentConnection {
         if let Some(sup) = self.shared.supervisor.clone() {
             let shared = self.shared.clone();
             let _ = std::thread::Builder::new().name("acp-stop".into()).spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + STOP_BOUND;
                 while !shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if !shared.exited.load(Ordering::SeqCst) {
-                    sup.kill();
-                }
+                // Always: also after a clean exit, descendants that outlived it go.
+                sup.kill();
             });
         }
     }

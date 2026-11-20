@@ -125,19 +125,21 @@ pub enum Msg {
 /// What the writer tells the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The segment with this salt is durable (header + base fsynced, its folder too).
-    Started { key: u64, salt: u64 },
+    /// The segment with this salt is durable (header + base fsynced, its folder too), under
+    /// `path` (a name taken meanwhile gets another one).
+    Started { key: u64, salt: u64, path: PathBuf },
     /// It could not be started: the document is not protected.
     StartFailed { key: u64, salt: u64, cause: Cause, detail: String },
     /// Writing `key`'s live journal failed: no more is written (what is durable stays).
     WriteFailed { key: u64, detail: String },
-    /// The rotation to `salt` is done (the old segment is closed and removed).
-    Rotated { key: u64, salt: u64 },
+    /// The rotation to `salt` is done (the old segment is closed and removed); its file.
+    Rotated { key: u64, salt: u64, path: PathBuf },
     /// The rotation to `salt` failed: the old segment stays live.
     RotationFailed { key: u64, salt: u64, detail: String },
-    /// A removal the UI asked for finished: files removed, files skipped (in use), files
-    /// that could not be removed (an error: they are still there).
-    Removed { tag: u64, removed: usize, in_use: usize, failed: usize },
+    /// A removal the UI asked for finished: files removed, files skipped (in use), the files
+    /// that could not be removed (an error: they are still there — exactly these are what a
+    /// Retry of a Delete Recovery Data may act on).
+    Removed { tag: u64, removed: usize, in_use: usize, failed: Vec<PathBuf> },
     /// A rotation's old segment (successor `salt`) was removed (`gone`) or not (`detail`).
     Superseded { key: u64, salt: u64, gone: bool, detail: String },
     /// The file of `key`'s live segment is not the one it created (removed or replaced by
@@ -203,8 +205,9 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     match start(*seg, &stats) {
                         Ok((o, rep)) => {
                             expose(&rep);
+                            let path = o.path.clone();
                             open.insert(key, o);
-                            events(Event::Started { key, salt });
+                            events(Event::Started { key, salt, path });
                         }
                         Err((cause, e)) => {
                             stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -239,13 +242,17 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                                 faults::hit("journal.rotateBeforeRemove");
                                 let Open { file, path, .. } = o;
                                 let file = file.into_inner().ok();
-                                let r = store::remove(vec![Target { path, handle: file }], &Reason::Covered(CoverProof::durable_successor(&new.path)), &stats);
-                                let res = r.first().map_or(store::Removal::Missing, |x| x.1);
+                                // (Its start fsynced the header and the base snapshot: batch 0.)
+                                let res = match CoverProof::durable_successor(&new.path, new.durable_batch, 0) {
+                                    Some(p) => store::remove(vec![Target { path, handle: file }], &Reason::Covered(p), &stats).first().map_or(store::Removal::Missing, |x| x.1),
+                                    None => store::Removal::Failed,
+                                };
                                 let gone = matches!(res, store::Removal::Gone | store::Removal::Missing);
                                 events(Event::Superseded { key, salt, gone, detail: if gone { String::new() } else { format!("the old recovery file could not be deleted ({res:?})") } });
                             }
+                            let path = new.path.clone();
                             open.insert(key, new);
-                            events(Event::Rotated { key, salt });
+                            events(Event::Rotated { key, salt, path });
                         }
                         Err((cause, e)) => {
                             stats.rotation_failures.fetch_add(1, Ordering::Relaxed);
@@ -328,13 +335,13 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     store::remove(files, &reason, &stats);
                 }
                 Msg::RemoveUnlocked { files, reason, tag } => {
-                    let (removed, in_use, failed) = remove_unlocked_counted(files, &reason, &stats);
+                    let (removed, in_use, failed) = remove_unlocked_failed(files, &reason, &stats);
                     events(Event::Removed { tag, removed, in_use, failed });
                 }
                 Msg::RemoveHeld { files, reason, tag } => {
                     let r = store::remove(files, &reason, &stats);
                     let removed = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
-                    let failed = r.iter().filter(|x| x.1 == store::Removal::Failed).count();
+                    let failed = failed_of(r);
                     events(Event::Removed { tag, removed, in_use: 0, failed });
                 }
                 Msg::Sync { ack } => acks.extend(ack),
@@ -344,10 +351,12 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     let reason = Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData));
                     let own: Vec<Target> = adopt.drain(..).flat_map(|(_, _, f)| f).collect();
                     let r = store::remove(own, &reason, &stats);
-                    let (r0, f0) = (r.iter().filter(|x| x.1 == store::Removal::Gone).count(), r.iter().filter(|x| x.1 == store::Removal::Failed).count());
+                    let r0 = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let mut failed = failed_of(r);
                     let mine: Vec<PathBuf> = open.values().map(|o| o.path.clone()).collect();
-                    let (removed, in_use, failed) = delete_unlocked_counted(&root, &mine, &stats);
-                    events(Event::Removed { tag, removed: removed + r0, in_use, failed: failed + f0 });
+                    let (removed, in_use, f1) = delete_unlocked_failed(&root, &mine, &stats);
+                    failed.extend(f1);
+                    events(Event::Removed { tag, removed: removed + r0, in_use, failed });
                 }
                 Msg::Stop { ack } => stop = Some(ack),
             }
@@ -369,9 +378,10 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
         }
         // Adopted leftovers go once the journal holding their work is durable.
         adopt.retain_mut(|(k, through, files)| {
-            let ready = open.get(k).is_some_and(|o| !o.failed && o.durable_batch >= *through);
-            if ready && let Some(o) = open.get(k) {
-                store::remove(std::mem::take(files), &Reason::Covered(CoverProof::durable_successor(&o.path)), &stats);
+            let proof = open.get(k).filter(|o| !o.failed).and_then(|o| CoverProof::durable_successor(&o.path, o.durable_batch, *through));
+            let ready = proof.is_some();
+            if let Some(p) = proof {
+                store::remove(std::mem::take(files), &Reason::Covered(p), &stats);
             }
             !ready
         });
@@ -436,7 +446,7 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     // used at all (Windows: an unlocked journal could be recovered or deleted by another
     // window while this one writes it).
     if let Err(e) = file.try_lock().map_err(std::io::Error::from) {
-        store::remove(vec![Target { path: part, handle: Some(file) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+        remove_part_without_text(&part, Some(file), stats);
         return Err((Cause::Lock, e));
     }
     // Locked: is it still the file at that name (nobody removed / replaced it meanwhile)?
@@ -457,12 +467,24 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         stats.fsyncs.fetch_add(1, Ordering::Relaxed);
         Ok::<_, std::io::Error>((file, w))
     })();
-    // Durable: it becomes a journal (renamed under its final name, still locked).
+    // Durable: it becomes a journal (renamed under its final name, still locked). The rename
+    // never replaces a file: a name taken meanwhile gets the next free one.
     let created = created.and_then(|(file, w)| {
         if !still_named(file.get_ref(), &part) {
             return Err(std::io::Error::other("the new recovery file was removed while it was being written"));
         }
-        std::fs::rename(&part, &path)?;
+        let stem = path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".fjl").to_string()).unwrap_or_default();
+        let mut k = 0;
+        loop {
+            match ferrum_platform::fsx::rename_noreplace(&part, &path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 8 => {
+                    k += 1;
+                    path = dir.join(format!("{stem}-n{k}.fjl"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if !still_named(file.get_ref(), &path) {
             return Err(std::io::Error::other("the new recovery file was replaced while it was being renamed"));
         }
@@ -476,11 +498,22 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
             Ok((Open { file, path, dir, w, salt: header.salt, unsynced: false, checkpoints: 0, last_batch: 0, durable_batch: 0, failed: false }, rep))
         }
         Err(e) => {
-            // Never acknowledged and it holds no op: it is not a journal of any work.
-            store::remove(vec![Target::path(&part)], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+            // Never acknowledged. Removed only when it holds no text (a part with a complete
+            // snapshot is recovery data: offered after a crash, like a journal).
+            remove_part_without_text(&part, None, stats);
             Err((Cause::Start, e))
         }
     }
+}
+
+/// Remove a `.fjl.part` only with the evidence that it holds no text
+/// ([`Nothing::part_without_text`]); otherwise it stays (recovery data).
+pub(super) fn remove_part_without_text(part: &Path, handle: Option<File>, stats: &Stats) -> bool {
+    let Ok(mut f) = ferrum_platform::private::open_private_read(part) else { return false };
+    let Some(n) = Nothing::part_without_text(&mut f, super::READ_CAP) else { return false };
+    drop(f);
+    store::remove(vec![Target { path: part.to_path_buf(), handle }], &Reason::Nothing(n), stats);
+    true
 }
 
 /// `<name>.fjl` -> `<name>.fjl.part` (a segment being started).
@@ -491,22 +524,22 @@ pub fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Is `f` (still) the file named `p`? Unix: same device and inode. Elsewhere: the name
-/// still exists
-fn still_named(f: &File, p: &Path) -> bool {
-    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
-    same_file_identity(file_id(&a), file_id(&b))
-}
-
+/// Is `f` (still) the file named `p`? Unix: same device and inode (the name not followed
+/// through a link). Windows: same volume serial number and file id
+/// (`ferrum_platform::fsid`, `GetFileInformationByHandleEx(FileIdInfo)`; unverified
+/// natively).
 #[cfg(unix)]
-fn file_id(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn still_named(f: &File, p: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    Some((m.dev(), m.ino()))
+    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
+    same_file_identity(Some((a.dev(), a.ino())), Some((b.dev(), b.ino())))
 }
 
 #[cfg(not(unix))]
-fn file_id(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
+fn still_named(f: &File, p: &Path) -> bool {
+    use ferrum_platform::fsid;
+    let (Ok(a), Ok(b)) = (fsid::file_id(f), fsid::path_id(p)) else { return false };
+    same_file_identity(Some((a.dev, a.ino)), Some((b.dev, b.ino)))
 }
 
 /// Pure: identities (device, inode) compare equal; unknown identities (a platform without
@@ -599,9 +632,20 @@ pub fn remove_unlocked(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (
     (removed, in_use)
 }
 
+/// The paths of the removals that failed.
+pub fn failed_of(r: Vec<(PathBuf, store::Removal)>) -> Vec<PathBuf> {
+    r.into_iter().filter(|x| x.1 == store::Removal::Failed).map(|x| x.0).collect()
+}
+
 /// [`remove_unlocked`], also counting the files that could not be removed (an error, not
 /// "in use": they are still there and the user is told).
 pub fn remove_unlocked_counted(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize, usize) {
+    let (r, u, f) = remove_unlocked_failed(files, reason, stats);
+    (r, u, f.len())
+}
+
+/// [`remove_unlocked_counted`] with the paths of the files that could not be removed.
+pub fn remove_unlocked_failed(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize, Vec<PathBuf>) {
     let mut targets = Vec::new();
     let mut in_use = 0;
     for p in files {
@@ -614,8 +658,7 @@ pub fn remove_unlocked_counted(files: Vec<PathBuf>, reason: &Reason, stats: &Sta
     }
     let r = store::remove(targets, reason, stats);
     let removed = r.iter().filter(|r| r.1 == store::Removal::Gone).count();
-    let failed = r.iter().filter(|r| r.1 == store::Removal::Failed).count();
-    (removed, in_use, failed)
+    (removed, in_use, failed_of(r))
 }
 
 /// Every journal file below `root` that no live session holds (bounded: 20k folders);
@@ -628,8 +671,14 @@ pub fn delete_unlocked(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, 
 /// [`delete_unlocked`] with the count of files that could not be removed. Segments being
 /// started (`*.fjl.part`) that no live session holds go too (they may hold a snapshot).
 pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize, usize) {
-    let (mut removed, mut in_use, mut failed) = (0, 0, 0);
-    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0, 0) };
+    let (r, u, f) = delete_unlocked_failed(root, mine, stats);
+    (r, u, f.len())
+}
+
+/// [`delete_unlocked_counted`] with the paths of the files that could not be removed.
+pub fn delete_unlocked_failed(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize, Vec<PathBuf>) {
+    let (mut removed, mut in_use, mut failed) = (0, 0, Vec::new());
+    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0, Vec::new()) };
     for d in dirs.flatten().take(20_000) {
         let Ok(ft) = d.file_type() else { continue };
         if !ft.is_dir() {
@@ -638,10 +687,10 @@ pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> 
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
         let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl" || e == PART_EXT) && !mine.contains(p)).collect();
         let empty = ps.is_empty();
-        let (r, u, f) = remove_unlocked_counted(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
+        let (r, u, f) = remove_unlocked_failed(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
         removed += r;
         in_use += u;
-        failed += f;
+        failed.extend(f);
         if empty {
             store::remove_dir_if_empty(&d.path());
         }

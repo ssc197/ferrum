@@ -14,7 +14,12 @@
 //! that keeps the exact count, the number of distinct paths and a sample. Per-file read
 //! coverage (what audit and presence need) is kept exactly in a side index regardless.
 //! Edits, commands and permission requests are never coalesced. The log holds at most
-//! `cap` entries; past that one [`Kind::Overflow`] entry counts what was dropped.
+//! `cap` entries: when it is full, the OLDEST TURN is evicted whole (never a turn in part,
+//! never the running one); only a single turn larger than the cap ends in one
+//! [`Kind::Overflow`] entry that counts what was dropped. What the agent claimed to WRITE is
+//! kept apart in a per-turn index ([`ActivityLog::write_claims_for`]) that eviction and
+//! overflow never touch (bounded to the last [`CLAIM_TURNS`] turns), so attribution and
+//! review of a turn never depend on the log's fill level.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -209,6 +214,26 @@ const COALESCE_PATHS: usize = 4096;
 const MAX_COVERAGE_FILES: usize = 20_000;
 /// Spans kept per file.
 const MAX_SPANS_PER_FILE: usize = 256;
+/// Turns whose write claims are kept (older ones are no longer reviewable here).
+pub const CLAIM_TURNS: usize = 64;
+/// Tool calls with write claims kept per turn.
+const CLAIMS_PER_TURN: usize = 100_000;
+/// Paths kept per claimed tool call.
+const PATHS_PER_CLAIM: usize = 64;
+
+/// What one agent tool call claimed to write (merged over its reports).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WriteClaim {
+    pub kind: Option<ToolKind>,
+    pub paths: Vec<PathBuf>,
+    pub has_diff: bool,
+}
+
+impl WriteClaim {
+    pub fn writes(&self) -> bool {
+        self.has_diff || self.kind.as_ref().is_some_and(ToolKind::writes)
+    }
+}
 
 #[derive(Default)]
 struct Window {
@@ -230,6 +255,10 @@ pub struct ActivityLog {
     coverage: HashMap<PathBuf, Vec<ReadSpan>>,
     generation: u64,
     current_turn: Option<TurnId>,
+    /// Per turn: tool call id -> what it claimed to write (see the module docs).
+    claims: std::collections::BTreeMap<TurnId, HashMap<String, WriteClaim>>,
+    /// Entries dropped by whole-turn eviction (diagnostics).
+    pub evicted: u64,
 }
 
 impl Default for ActivityLog {
@@ -250,7 +279,77 @@ impl ActivityLog {
             coverage: HashMap::new(),
             generation: 0,
             current_turn: None,
+            claims: std::collections::BTreeMap::new(),
+            evicted: 0,
         }
+    }
+
+    /// The tool calls of `turn` that claimed to write `path` (by location or diff), with
+    /// their kind: never affected by eviction or overflow.
+    pub fn write_claims_for(&self, turn: TurnId, path: &std::path::Path) -> Vec<(String, ToolKind)> {
+        let Some(m) = self.claims.get(&turn) else { return vec![] };
+        let mut v: Vec<(String, ToolKind)> =
+            m.iter().filter(|(_, c)| c.writes() && c.paths.iter().any(|p| p == path)).map(|(id, c)| (id.clone(), c.kind.clone().unwrap_or(ToolKind::Other("other".into())))).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Every write claim of `turn` (tool call id -> claim).
+    pub fn write_claims(&self, turn: TurnId) -> Option<&HashMap<String, WriteClaim>> {
+        self.claims.get(&turn)
+    }
+
+    fn note_claim(&mut self, turn: TurnId, fields: &ToolCallFields) {
+        let m = self.claims.entry(turn).or_default();
+        if !m.contains_key(&fields.id) && m.len() >= CLAIMS_PER_TURN {
+            return;
+        }
+        let c = m.entry(fields.id.clone()).or_default();
+        if let Some(k) = &fields.kind {
+            c.kind = Some(k.clone());
+        }
+        let mut add = |p: &PathBuf| {
+            if c.paths.len() < PATHS_PER_CLAIM && !c.paths.contains(p) {
+                c.paths.push(p.clone());
+            }
+        };
+        for l in fields.locations.iter().flatten() {
+            add(&l.path);
+        }
+        for x in fields.content.iter().flatten() {
+            if let ToolContent::Diff { path, .. } = x {
+                add(path);
+                c.has_diff = true;
+            }
+        }
+        while self.claims.len() > CLAIM_TURNS {
+            let Some(first) = self.claims.keys().next().copied() else { break };
+            self.claims.remove(&first);
+        }
+    }
+
+    /// Evict the oldest turn that is not running (all of its entries). False when there is
+    /// none to evict.
+    fn evict_oldest_turn(&mut self) -> bool {
+        let Some(victim) = self.entries.iter().map(|e| e.turn).find(|t| Some(*t) != self.current_turn) else { return false };
+        let before = self.entries.len();
+        self.entries.retain(|e| e.turn != victim);
+        self.evicted += (before - self.entries.len()) as u64;
+        // indices moved: rebuild what points into `entries`
+        self.tool_entries.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.provenance == Provenance::Claimed
+                && matches!(e.kind, Kind::Tool { .. })
+                && let Some(t) = &e.tool_call
+            {
+                self.tool_entries.insert(t.clone(), i);
+            }
+        }
+        self.overflow = self.entries.iter().position(|e| matches!(e.kind, Kind::Overflow { .. }));
+        for w in &mut self.windows {
+            w.coalesced = None;
+        }
+        true
     }
 
     /// Bumps on every change (a cheap "repaint needed" key for the UI).
@@ -387,6 +486,7 @@ impl ActivityLog {
     ) -> EntryId {
         let id = EntryId(self.next);
         self.next += 1;
+        while self.entries.len() >= self.cap && self.evict_oldest_turn() {}
         if self.entries.len() >= self.cap {
             // keep the overflow counter as the last word
             match self.overflow {
@@ -432,6 +532,7 @@ impl ActivityLog {
     /// Create or update the claimed entry of an agent tool call.
     pub fn on_tool_call(&mut self, turn: TurnId, at_ms: u64, fields: &ToolCallFields, create: bool) -> Option<EntryId> {
         self.generation += 1;
+        self.note_claim(turn, fields);
         if let Some(&i) = self.tool_entries.get(&fields.id)
             && i < self.entries.len()
             && self.entries[i].tool_call.as_deref() == Some(fields.id.as_str())
@@ -572,4 +673,39 @@ fn claimed_diffs(c: &[ToolContent]) -> Vec<(PathBuf, u32, u32)> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tc(id: &str, kind: &str, path: &str) -> ToolCallFields {
+        ToolCallFields::parse(&serde_json::json!({"toolCallId": id, "kind": kind, "status": "completed", "locations": [{"path": path}]})).unwrap()
+    }
+
+    #[test]
+    fn a_full_log_evicts_whole_old_turns_and_keeps_write_claims() {
+        let mut log = ActivityLog::new(100);
+        log.begin_turn(TurnId(1), 0, 1);
+        for i in 0..150 {
+            log.on_tool_call(TurnId(1), i, &tc(&format!("e{i}"), "edit", &format!("/w/f{}", i % 7)), true);
+        }
+        log.end_turn(TurnId(1), 200, "done");
+        // turn 1 alone overflowed (it was running): the overflow counter is the last word
+        assert!(log.entries().iter().any(|e| matches!(e.kind, Kind::Overflow { .. })));
+        // ... but every write claim of it is kept
+        assert_eq!(log.write_claims_for(TurnId(1), std::path::Path::new("/w/f3")).len(), (0..150).filter(|i| i % 7 == 3).count());
+        log.begin_turn(TurnId(2), 300, 1);
+        log.on_tool_call(TurnId(2), 301, &tc("a", "edit", "/w/a.txt"), true);
+        // turn 1 was evicted WHOLE, turn 2 is complete
+        assert!(log.entries().iter().all(|e| e.turn == TurnId(2)), "{:?}", log.entries().iter().map(|e| e.turn).collect::<Vec<_>>());
+        assert!(log.turn_entries(TurnId(2)).any(|e| e.tool_call.as_deref() == Some("a")));
+        assert_eq!(log.write_claims_for(TurnId(2), std::path::Path::new("/w/a.txt")), vec![("a".to_string(), ToolKind::Edit)]);
+        // an update of the claimed tool call still finds its entry after the eviction
+        let mut u = tc("a", "edit", "/w/a.txt");
+        u.status = Some(ToolStatus::InProgress);
+        log.on_tool_call(TurnId(2), 302, &u, false);
+        assert_eq!(log.turn_entries(TurnId(2)).filter(|e| e.tool_call.as_deref() == Some("a")).count(), 1);
+        assert!(log.evicted > 0);
+    }
 }

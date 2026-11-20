@@ -60,6 +60,8 @@ pub struct ReviewState {
     pub cache: Option<Computed>,
     pub last_action: Option<String>,
     pub replay_step: Option<usize>,
+    /// Files the reverted turn created (still on disk): offered for deletion.
+    pub created: Vec<PathBuf>,
 }
 
 impl ReviewState {
@@ -218,20 +220,54 @@ pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     wb.agent.decor_dirty = true;
 }
 
-/// Revert This Turn: all files or nothing (the op log's cross-file group revert).
-pub fn revert_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+/// Files the turn created that still exist (a revert empties their buffer; deleting them is
+/// offered instead).
+fn created_files(wb: &Workbench, conn: &str, turn: TurnId) -> Vec<PathBuf> {
+    let Some(rt) = wb.agent.rt(conn) else { return vec![] };
+    let mut out: Vec<PathBuf> = rt.turn(turn).map(|t| t.files.iter().filter(|(_, f)| f.created).map(|(p, _)| p.clone()).collect()).unwrap_or_default();
+    for e in rt.activity().turn_entries(turn) {
+        if let ferrum_agent::activity::Kind::Create { path } = &e.kind
+            && e.provenance != ferrum_agent::activity::Provenance::Claimed
+            && !out.contains(path)
+        {
+            out.push(path.clone());
+        }
+    }
+    out.retain(|p| p.is_file());
+    out
+}
+
+/// Revert This Turn: all files or nothing (the op log's cross-file group revert). Reverted
+/// documents that had no tab (preloaded for the agent) are opened in one, so the unsaved
+/// revert is visible; files the turn created are offered for deletion (a revert would only
+/// empty them).
+pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     arg_turn(wb, a);
     let Some(c) = compute(wb) else { return };
     let not_undone = if c.side_effects.is_empty() { String::new() } else { format!(" Not undone: {}.", c.side_effects.join("; ")) };
     match wb.revert_group_everywhere(c.group) {
         Ok(docs) => {
+            for id in &docs {
+                if wb.docs.get(*id).is_some_and(|d| d.views == 0) {
+                    let focus = wb.focus;
+                    wb.open_doc(cx, *id, crate::workbench::OpenOptions { preview: false, focus: false, ..Default::default() });
+                    wb.focus = focus;
+                    wb.agent.kept.remove(id);
+                }
+            }
+            let created = created_files(wb, &c.conn, c.turn);
             let msg = format!(
-                "Reverted turn {} in {} file{}. The files on disk keep the agent's version until you save.{not_undone}",
+                "Reverted turn {} in {} file{}. The files on disk keep the agent's version until you save (they are open in tabs).{not_undone}",
                 c.turn.0,
                 docs.len(),
                 if docs.len() == 1 { "" } else { "s" }
             );
-            wb.toasts.push_keyed("agent.revert", Level::Info, &msg, vec![ToastAction::new("Save All", "workbench.action.files.saveAll", Value::Null)], false);
+            let mut actions = vec![ToastAction::new("Save All", "workbench.action.files.saveAll", Value::Null)];
+            if !created.is_empty() {
+                actions.push(ToastAction::new("Delete Files the Agent Created\u{2026}", "agent.deleteCreatedFiles", Value::Null));
+            }
+            wb.toasts.push_keyed("agent.revert", Level::Info, &msg, actions, !created.is_empty());
+            wb.agent.review.created = created;
             wb.agent.review.last_action = Some(msg);
         }
         Err(conflicts) => {
@@ -243,6 +279,47 @@ pub fn revert_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     }
     wb.agent.review.invalidate();
     wb.agent.decor_dirty = true;
+}
+
+/// Agent: Delete Files the Agent Created (after Revert This Turn): a dialog lists them;
+/// Cancel is the default, deleting is irreversible.
+pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
+    let files: Vec<PathBuf> = wb.agent.review.created.iter().filter(|p| p.is_file()).cloned().collect();
+    if files.is_empty() {
+        return;
+    }
+    let names: Vec<String> = files.iter().map(|p| crate::pathfmt::path(p)).collect();
+    let detail = format!("{}\nThe agent created these files during the reverted turn. Deleting removes them from disk (not to the trash).", crate::pathfmt::path_list(&names, 10));
+    let m = crate::modal::Modal::new(
+        &format!("Delete {} file{} the agent created?", files.len(), if files.len() == 1 { "" } else { "s" }),
+        &detail,
+        &["Delete", "Cancel"],
+        1,
+        move |wb, _cx, choice| {
+            if choice != 0 {
+                return;
+            }
+            let mut failed = Vec::new();
+            for p in &files {
+                if let Some(id) = wb.docs.by_path(p)
+                    && wb.docs.get(id).is_some_and(|d| d.views == 0)
+                {
+                    wb.drop_doc(id);
+                }
+                if let Err(e) = std::fs::remove_file(p) {
+                    failed.push(format!("{}: {e}", crate::pathfmt::path(p)));
+                }
+            }
+            wb.agent.review.created.clear();
+            wb.toasts.dismiss_key("agent.revert");
+            if !failed.is_empty() {
+                wb.notify(Level::Warning, &format!("Some files could not be deleted: {}", failed.join("; ")));
+            }
+            wb.agent.review.invalidate();
+        },
+    )
+    .irreversible(0);
+    wb.show_modal(m);
 }
 
 /// Revert one file: the turn's group in that document only.
@@ -357,10 +434,29 @@ pub fn mark(wb: &mut Workbench, key: HunkKey, reviewed: bool) {
     wb.agent.decor_dirty = true;
 }
 
+/// The Review lines of the turn's unattributed changes (dangerous ones first).
+pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> {
+    let (conn, turn) = target(wb)?;
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let (v, truncated) = super::guard::unannounced(wb, &conn, turn)?;
+    let lines = v
+        .iter()
+        .map(|u| {
+            let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
+            match u.dangerous {
+                Some(why) => (format!("\u{26a0} {rel} {} \u{2014} DANGEROUS: {why}", u.change), true),
+                None => (format!("{rel} {} \u{2014} unannounced during this turn \u{2014} not attributed", u.change), false),
+            }
+        })
+        .collect();
+    Some((lines, truncated))
+}
+
 pub fn dump(wb: &Workbench) -> Value {
     let r = &wb.agent.review;
     let c = r.cache.as_ref();
     json!({
+        "unannounced": unannounced_lines(wb).map(|(l, _)| l.into_iter().map(|x| x.0).collect::<Vec<_>>()),
         "generation": r.generation,
         "turn": c.map(|c| c.turn.0),
         "files": c.map(|c| c.review.order.iter().filter_map(|&i| c.review.files.get(i)).map(|f| json!({
@@ -378,6 +474,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "missing": c.map(|c| c.missing.iter().map(|m| m.1.clone()).collect::<Vec<_>>()),
         "claim": c.and_then(|c| c.claim.clone()),
         "lastAction": r.last_action,
+        "created": r.created.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "replayStep": r.replay_step,
     })
 }
@@ -537,6 +634,26 @@ impl SidebarView for ReviewView {
             crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
             *y += l.height + m.px(3.0);
         };
+        // Everything that changed in the folder during the turn without being attributed to
+        // the agent (also never-open files, deletes, .git): control files first.
+        match unannounced_lines(wb) {
+            None => para(cx, scene, &mut y, "Checking the folder for changes the agent did not announce\u{2026}", th.desc_fg, false),
+            Some((lines, truncated)) => {
+                if !lines.is_empty() {
+                    para(cx, scene, &mut y, &format!("Changed in this folder during the turn, not attributed to {name} ({})", lines.len()), th.fg, true);
+                    for (l, danger) in lines.iter().take(40) {
+                        para(cx, scene, &mut y, &format!("\u{2022} {l}"), if *danger { th.error_fg } else { th.warning_icon }, false);
+                    }
+                    if lines.len() > 40 {
+                        para(cx, scene, &mut y, &format!("\u{2026} and {} more", lines.len() - 40), th.desc_fg, false);
+                    }
+                }
+                if truncated {
+                    para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);
+                }
+            }
+        }
+        para(cx, scene, &mut y, "Review cannot see changes outside this folder, and a revert does not undo what commands did.", th.desc_fg, false);
         para(cx, scene, &mut y, "Evidence (computed by Ferrum)", th.fg, true);
         if c.evidence.is_empty() {
             para(cx, scene, &mut y, "\u{2022} No test, build or check command was run in this turn.", th.warning_icon, false);
@@ -568,7 +685,7 @@ impl SidebarView for ReviewView {
         }
         if let Some(cl) = &c.claim {
             para(cx, scene, &mut y, &format!("{name} says (a claim, not checked):"), th.desc_fg, true);
-            let short: String = cl.chars().take(600).collect();
+            let short: String = ferrum_agent::policy::reveal_text(&cl.chars().take(600).collect::<String>());
             para(cx, scene, &mut y, &format!("\u{201c}{}\u{201d}", short.trim()), th.desc_fg, false);
         }
         y += m.px(6.0);

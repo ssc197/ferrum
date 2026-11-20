@@ -214,6 +214,7 @@ impl Workbench {
         // Servers of the previous folder (or of loose files) never outlive a folder switch:
         // whatever the new folder allows is started again by the next reconcile.
         crate::lsp::stop_all(self, "folder switched");
+        crate::agent::stop_all(self, "folder switched");
         // Dialogs about the previous folder (the trust prompt...) never apply to this one.
         self.drop_folder_modals(&crate::host::HostPath::Local(root.clone()));
         crate::trust::set_open_folder(Some(&root));
@@ -265,6 +266,7 @@ impl Workbench {
         }
         self.force_close_all(cx);
         crate::lsp::stop_all(self, "host switched");
+        crate::agent::stop_all(self, "host switched");
         // Shells of the old host never outlive the switch.
         for t in crate::terminal::take_terminals(self) {
             drop(t);
@@ -497,16 +499,15 @@ impl Workbench {
     }
 
     /// Forget a document nobody shows any more (publishes `Closed`).
-    fn drop_doc(&mut self, doc_id: DocId) {
+    pub(crate) fn drop_doc(&mut self, doc_id: DocId) {
         let path = self.docs.get(doc_id).and_then(|d| d.host_path());
         if let Some(p) = path.as_ref().and_then(|p| p.as_local())
             && let Some(w) = &self.watcher
         {
             w.unwatch_file(p);
         }
-        // Closed = the user decided (saved, or "Don't Save"): the journal goes.
-        let dirty = self.docs.get(doc_id).is_some_and(|d| d.is_dirty());
-        self.journal.closed(doc_id, dirty);
+        // Closed: the journal goes only with a proof (clean as a fact, or "Don't Save").
+        self.journal.closed(&self.docs, doc_id);
         self.docs.close(doc_id);
         self.save_requests.remove(&doc_id);
         self.after_save.retain(|(d, _)| *d != doc_id);
@@ -550,8 +551,10 @@ impl Workbench {
                     }
                     1 => {
                         // The press that lets this document's recovery data go.
-                        wb.journal.dont_save_pressed(&[doc_id]);
-                        wb.close_view(cx, vid, true)
+                        wb.journal.dont_save_pressed(&wb.docs, &[doc_id]);
+                        wb.close_view(cx, vid, true);
+                        // (Consumed by the close; a view that vanished meanwhile: dropped.)
+                        wb.journal.expire_presses(&[doc_id]);
                     }
                     _ => {}
                 },
@@ -611,8 +614,9 @@ impl Workbench {
                 }
                 1 => {
                     // The press that lets the listed documents' recovery data go.
-                    wb.journal.dont_save_pressed(&ids);
+                    wb.journal.dont_save_pressed(&wb.docs, &ids);
                     wb.force_close_all(cx);
+                    wb.journal.expire_presses(&ids);
                     wb.run_after_close_all(cx, then);
                 }
                 _ => {}
@@ -926,7 +930,7 @@ impl Workbench {
     /// when its edits arrive or the bounded wait expires), then the rest of the pipeline.
     fn begin_save(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
         self.save_requests.insert(doc_id, req);
-        if crate::lsp::format_on_save(self, cx, doc_id) {
+        if self.test_hold_saves || crate::lsp::format_on_save(self, cx, doc_id) {
             return true;
         }
         self.resume_save(cx, doc_id)
@@ -949,6 +953,19 @@ impl Workbench {
     }
 
     fn write_doc(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
+        // The Save As target's editor is checked again NOW (it may have become dirty
+        // while the save waited after the confirmation, e.g. for format-on-save): a dirty
+        // editor there is never closed without asking.
+        let other = match (&req.target, &req.remote_target) {
+            (Some(p), _) => self.docs.by_path(&crate::docs::normalize_path(p)),
+            (None, Some(r)) => self.docs.by_remote(&crate::host::path::normalize_remote(r)),
+            _ => None,
+        }
+        .filter(|o| *o != doc_id && self.docs.get(*o).is_some_and(|d| d.is_dirty()));
+        if let Some(o) = other {
+            self.ask_replace_dirty_target(cx, doc_id, o, req);
+            return true;
+        }
         if let Some(p) = req.remote_target.clone() {
             self.bind_save_as_remote(doc_id, &p);
         }
@@ -957,8 +974,8 @@ impl Workbench {
         }
         self.save_kinds.insert(doc_id, req.kind);
         // A save the user asked for decides a restored document (auto-save never gets here
-        // for one; Save All asks first).
-        self.journal.decide(doc_id);
+        // for one; Save All asks first); a damaged original goes once the save is durable.
+        self.journal.decide_by_save(doc_id);
         // The journal gets the ops up to the saved state now; the save worker records the
         // save in it (durably) before the rename.
         let hook = self.journal.before_save(&mut self.docs, doc_id);
@@ -969,6 +986,36 @@ impl Workbench {
                 false
             }
         }
+    }
+
+    /// A Save As about to replace the file of `other`, which has unsaved changes now: ask
+    /// (Cancel is the default). Replace discards them (the press) and the save goes on;
+    /// Cancel stops the save.
+    fn ask_replace_dirty_target(&mut self, cx: &mut Cx, doc_id: DocId, other: DocId, req: SaveRequest) {
+        let name = self.docs.get(other).map(|d| crate::pathfmt::middle(&crate::pathfmt::escape(&d.title()), 80)).unwrap_or_default();
+        self.show_modal(
+            Modal::new(
+                &format!("'{name}' is open with unsaved changes. Replace it and discard those changes?"),
+                &format!("'{name}' was changed after you chose to save over it. Replacing it discards those changes and closes that editor."),
+                &["Replace", "Cancel"],
+                1,
+                move |wb, cx, c| {
+                    if c != 0 || wb.docs.get(doc_id).is_none() {
+                        wb.save_cancelled(doc_id);
+                        return;
+                    }
+                    if wb.docs.get(other).is_some() {
+                        wb.journal.dont_save_pressed(&wb.docs, &[other]);
+                        wb.close_doc_views(other);
+                        wb.journal.expire_presses(&[other]);
+                    }
+                    wb.write_doc(cx, doc_id, req.clone());
+                },
+            )
+            .irreversible(0)
+            .for_doc(doc_id),
+        );
+        cx.request_redraw();
     }
 
     /// Rebind `doc_id` to its Save As target (the other document open there, if any, was
@@ -990,6 +1037,8 @@ impl Workbench {
         if let Some(d) = self.docs.get_mut(doc_id) {
             d.conflict = false;
             d.disk = None;
+            // Nothing is confirmed on disk at the new path until this save completes.
+            d.disk_text = None;
         }
         let _ = self.docs.resolve_conflict(doc_id, false);
         if let Some(d) = self.docs.get(doc_id) {
@@ -1029,6 +1078,7 @@ impl Workbench {
             d.disk = None;
             d.disk_readonly = false;
             d.save_uncertain = None;
+            d.disk_text = None;
         }
         let _ = self.docs.resolve_conflict(doc_id, false);
         if let Some(d) = self.docs.get(doc_id) {
@@ -1179,8 +1229,9 @@ impl Workbench {
                         return;
                     }
                     if let Some(o) = wb.docs.by_path(&target).filter(|o| *o != doc_id) {
-                        wb.journal.dont_save_pressed(&[o]); // "Replace" discards its changes
+                        wb.journal.dont_save_pressed(&wb.docs, &[o]); // "Replace" discards its changes
                         wb.close_doc_views(o);
+                        wb.journal.expire_presses(&[o]);
                     }
                     wb.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target), remote_target: None });
                 },
@@ -1206,6 +1257,7 @@ impl Workbench {
             move |wb, cx, c| match c {
                 0 => {
                     let _ = wb.docs.resolve_conflict(doc_id, false);
+                    wb.journal.expire_presses(&[doc_id]);
                     wb.begin_save(cx, doc_id, SaveRequest { kind, opts, target, remote_target: None });
                 }
                 1 => {
@@ -1451,7 +1503,7 @@ impl Workbench {
                 move |wb, cx, c| {
                     if c == 0 {
                         for id in restored {
-                            wb.journal.decide(id);
+                            wb.journal.decide_by_save(id);
                             wb.save_doc(cx, id, SaveKind::SaveAll);
                         }
                     }
@@ -1511,7 +1563,7 @@ impl Workbench {
                         0 => wb.quit_keep_journals(cx),
                         1 => {
                             // The press that lets the listed documents' recovery data go.
-                            wb.journal.dont_save_pressed(&ids);
+                            wb.journal.dont_save_pressed(&wb.docs, &ids);
                             wb.quit_now(cx)
                         }
                         _ => wb.pending_quit = false,
@@ -1535,7 +1587,7 @@ impl Workbench {
                 }
                 1 => {
                     // The press that lets the listed documents' recovery data go.
-                    wb.journal.dont_save_pressed(&ids);
+                    wb.journal.dont_save_pressed(&wb.docs, &ids);
                     wb.quit_now(cx)
                 }
                 _ => wb.pending_quit = false,
@@ -1599,6 +1651,7 @@ impl Workbench {
         crate::dialogs::cancel_open(self);
         let terms = crate::terminal::take_terminals(self);
         let mgr = crate::lsp::take_manager(self);
+        let agents = crate::agent::begin_shutdown(self);
         let (tx, rx) = crossbeam_channel::unbounded::<()>();
         let mut pending = 0usize;
         for t in terms {
@@ -1637,6 +1690,7 @@ impl Workbench {
                 break;
             }
         }
+        crate::agent::finish_shutdown(agents, t0 + ferrum_agent::connection::STOP_BOUND);
         t0.elapsed()
     }
 

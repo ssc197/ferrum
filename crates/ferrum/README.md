@@ -109,6 +109,30 @@ saved per workspace in `ui-state.json`), commands `workbench.action.toggleAuxili
 `auxiliaryBarFocus`. An aux view paints its own title row above its content rect.
 
 ### AI agents (`agent/`)
+What Ferrum does and does not do with an agent (also in the chat's first-run panel):
+With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in
+this folder, and relays its questions to you. The agent reads files, writes files and runs
+commands itself, with your user's permissions, anywhere your account can reach; Ferrum
+cannot confine it to this folder (Codex's own sandbox does limit it in Read-only and
+Workspace modes). A permission card is the agent asking: allowing lets it act, denying
+relies on the agent honouring the answer. The agent also follows the project's own
+configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve
+actions, run hooks and start tools: open agents only in repositories whose configuration
+you have read. Ferrum observes the files the agent changes in this folder and lets you
+review and revert them in the editor; it cannot see changes outside the folder, cannot undo
+commands, and reverting changes the editor buffers until you save. Ferrum stores no key.
+What you type and attach, plus whatever the agent reads, goes to the agent's provider.
+
+is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
+gate and the per-turn folder snapshots. Lifecycle hooks (keep them): `agent::stop_all` on
+folder switch / host switch (`workbench/files.rs`), `agent::trust_changed` in
+`trust_changed`, `agent::begin_shutdown` / `finish_shutdown` in `shutdown_services`; the
+`ferrum` binary's `--ferrum-agent-reaper` mode (`main.rs`) is the Linux agent supervisor.
+Rules for agent code: never answer a permission by index (`Choice` identities and the
+prompt's content signature), never run a probe or start an agent while
+`agent::unavailable_reason` is `Some`, never show agent text without `policy::reveal` /
+`reveal_text`, never link or preload an agent path without `may_show` + a regular-file
+check. Hooks in
 the workbench: `agent::on_wake` (polls the agents, reports visible changes),
 `agent::attribution::fs_events` (watcher events, before the store reloads),
 `agent::reload_context` / `attribution::after_reload` around `apply_disk_text` (an agent's
@@ -119,9 +143,13 @@ disk write becomes the agent's edit in its turn group), `attribution::external_c
 `chatFocus`, `chatInputFocus`). Settings `ferrum.agent.*` are user-layer only. Dump-state
 `/agent` (`avail`, `availKind`, `conns[].{transcript,turns,mode,configOptions,usage,plan,
 stats}`, `cards`, `extras`, `attribution`, `follow`, `review`, `inline`, `catchup`,
-`chatFrames`, `agentThreads`, `view`), `/auxVisible`, `/auxWidth`. Test-only command
+`chatFrames`, `agentThreads`, `view`), `/auxVisible`, `/auxWidth`; cards carry `checked` /
+`reported` (the two sections), `kinds`, `toolCall`, `diff`, `diffSource` (`ferrum` /
+`agent` / `none`); `conns[].held` (a prompt held because the asking mode was refused);
+`conns[].turns[].{scanned,unannounced}` (the folder comparison of the turn); `review.
+{unannounced,created}`. Test-only command
 `agent.test.answer {"id", "option"}`. Script step `bench-type-busy N gap_ms` (typing latency
-with pending wakes handled first). Tests: `tests/agent_{chat,follow,review,inline,energy}.rs`
+with pending wakes handled first). Tests: `tests/agent_{chat,follow,review,inline,energy,security}.rs`
 with `ferrum-fake-acp-agent` (the `ferrum-agent` fake, built here too) as a user-settings
 custom agent; screenshots `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_shots -- --ignored`.
 
@@ -330,10 +358,15 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   an in-place save). A save drains the ops, the save worker writes + fsyncs the `saved` record
   (preceded by a snapshot for an in-place write) from the `SaveSnapshot::write_with_hook` hook
   (after the temp file is synced, BEFORE the rename), then renames; once the document is clean
-  the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`; `reloaded`; Discard:
-  the user's press). Closing a document (clean, or "Don't Save" PRESSED for it: a dirty one closed
-  without that press keeps its journal) and a quit after the user
-  decided write `close` and remove. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
+  the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`, only when the bytes
+  written are the ones of the saved record the writer acknowledged — `SavedProof::of_save`;
+  `reloaded(ReloadWhy)`; Discard: the user's press). "Clean" is a fact: `Document::disk_text`
+  is the identity of the text a completed load / save / reload confirmed, `DocStore::mark_clean`
+  refuses otherwise, and Revert File (`DocStore::revert`) is clean only when its reload lands
+  (else `StoreEvent::RevertFailed`, told). Closing a document (clean as a fact —
+  `Nothing::clean_document` — or "Don't Save" PRESSED for it at its current version: a dirty
+  one closed without that press keeps its journal) and a quit after the user decided write
+  `close` and remove; presses expire right after the action they authorise. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
   and past 2× the document size) or 200k ops, on a rebind (`Journal::rebound`: Save As,
   explorer / LSP rename — into the new path's directory, the old one gets a PATH record first),
   on Delete Recovery Data and on Retry: a new segment from a snapshot, chained to the old one,
@@ -571,8 +604,9 @@ a deliberate focus move + Enter after the input guard, or a click). The prompt c
 folder and identity: it is dropped when another folder opens and its answer applies only to
 that same folder. A file outside every trusted folder (loose file, another folder's file) gets
 no server, the status item "Restricted: no language server for this file" and
-`workbench.trust.trustFileFolder` (Cancel default). Servers stop on every folder switch and
-when trust is revoked; a trust change re-reads both settings layers.
+`workbench.trust.trustFileFolder` (Cancel default). Servers and agents stop on every folder
+switch and when trust is revoked; a trust change re-reads both settings layers. The trust
+prompt also says that coding agents follow the folder's own agent configuration.
 **Language-server table**: `lsp::config::server_tables` builds the server table (command, args,
 env, initializationOptions) per server root by the same rule: user layer for every server, user +
 workspace layer of a TRUSTED open folder only for servers rooted inside it
