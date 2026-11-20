@@ -125,6 +125,8 @@ pub struct ConnStats {
     pub queue_peak_bytes: u64,
     pub queue_peak_events: u64,
     pub backpressure_waits: u64,
+    /// Iterations of the timer thread (each is one wakeup of it): flat while idle.
+    pub ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,6 +583,7 @@ impl Shared {
                 return;
             }
             t.dirty = false;
+            lock(&self.stats).ticks += 1;
             let now = Instant::now();
             // wake, if requested and the interval has passed
             let mut next: Option<Instant> = None;

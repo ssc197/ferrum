@@ -251,20 +251,26 @@ fn idle_connected_agent_causes_zero_wakeups() {
     h.turn_end();
     // drain anything left
     let _ = h.rt.poll(&mut h.host);
+    std::thread::sleep(Duration::from_millis(100));
     let w0 = h.wakes.load(std::sync::atomic::Ordering::SeqCst);
-    let cpu0 = cpu_ms();
+    let s0 = h.rt.connection().stats();
     std::thread::sleep(Duration::from_millis(1500));
+    let s1 = h.rt.connection().stats();
     assert_eq!(h.wakes.load(std::sync::atomic::Ordering::SeqCst), w0, "no wake while idle");
-    let cpu = cpu_ms() - cpu0;
-    assert!(cpu < 50, "process CPU while idle: {cpu} ms");
+    assert_eq!(s1.ticks, s0.ticks, "the timer thread stays blocked");
+    assert_eq!(s1.messages_in, s0.messages_in, "the reader thread stays blocked");
+    // the agent process itself is idle too (its CPU time does not grow)
+    let pid = h.rt.connection().supervisor().unwrap().pid().unwrap();
+    let c0 = proc_cpu_ticks(pid);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(proc_cpu_ticks(pid) - c0 <= 2, "agent process CPU while idle");
 }
 
-fn cpu_ms() -> u64 {
-    // utime + stime of this process, from /proc/self/stat (clock ticks, 100 Hz)
-    let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+fn proc_cpu_ticks(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let rest = &s[s.rfind(')').unwrap() + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
-    (f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()) * 10
+    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
 }
 
 #[test]
