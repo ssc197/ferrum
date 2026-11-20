@@ -1032,3 +1032,171 @@ fn remote_random_operations_keep_every_mirror_exact() {
         assert_eq!(g["hunks"], serde_json::json!(expect), "gutter of {rel} differs from a fresh diff");
     }
 }
+
+/// The app on the remote test host as a child process the test can kill (stdout / stderr
+/// to files in `e.root`).
+fn spawn_app(e: &Env, script: &str) -> std::process::Child {
+    let sp = e.root.join(format!("script-{}.txt", n()));
+    let prelude = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\n";
+    std::fs::write(&sp, format!("{prelude}{}", deliberate(script))).unwrap();
+    let log = std::fs::File::create(e.root.join(format!("kill-{}.log", n()))).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--no-render")
+        .arg("--script")
+        .arg(&sp)
+        .arg("--remote")
+        .arg("test+direct:Ubuntu")
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_TEST_SERVER", server_bin())
+        .env("HOME", &e.home)
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("FERRUM_LOG", "warn")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .spawn()
+        .expect("spawn ferrum")
+}
+
+/// Kill harness, client side (>= 100 kills): the editor is SIGKILLed at a pseudo-random
+/// moment while typing / journaling / saving a remote document. After every kill: the remote
+/// file is exactly one of the states that were saved (never partial), no save temp file
+/// survives (the server aborts a prepared save when the pipe closes), and the next start
+/// recovers every change that was durable (a marker file written right after the journal
+/// flush proves durability) — nothing beyond what was typed.
+#[test]
+fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    std::fs::write(&f, "start\n").unwrap();
+    let kills: u64 = std::env::var("FERRUM_KILLS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut disk = "start\n".to_string();
+    let mut restored_any = 0;
+    for i in 0..kills {
+        let marker_l = e.root.join(format!("durable-L-{i}"));
+        let marker_u = e.root.join(format!("durable-U-{i}"));
+        let state = e.root.join(format!("kill-state-{i}.json"));
+        // Start: open (a leftover journal is recovered on load), dump what we found, then
+        // type a saved line and an unsaved tail, journaling each durably.
+        let script = format!(
+            "{}wait 50\nsettle\ndump-state {}\nkey ctrl+end\ntype L{i}\\n\ncmd workbench.test.journalFlush\nwrite-file {} x\n\
+             key ctrl+s\nwait-for 10000 /active/saving == false\ntype U{i}\ncmd workbench.test.journalFlush\nwrite-file {} x\nwait 100000",
+            open_cmd(&f),
+            state.display(),
+            marker_l.display(),
+            marker_u.display()
+        );
+        let mut child = spawn_app(&e, &script);
+        // Pseudo-random kill moment (the app reaches the edit phase after ~50-150 ms).
+        let delay = 40 + rnd(400);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(delay) {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // The server notices the closed pipe and exits; it aborts a prepared save.
+        let t0 = std::time::Instant::now();
+        while !save_temps(&e.ws).is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(save_temps(&e.ws).is_empty(), "kill {i}: temp left {:?}", save_temps(&e.ws));
+        // What the start of this run saw (restored from the previous kill's journal).
+        if let Ok(t) = std::fs::read_to_string(&state)
+            && let Ok(v) = serde_json::from_str::<Value>(&t)
+            && let Some(text) = v["active"]["text"].as_str()
+        {
+            if v["active"]["dirty"] == true {
+                restored_any += 1;
+            }
+            // The restored text is the disk text, or the disk text plus what the previous run
+            // typed (both its lines, or just the saved one), nothing else.
+            assert!(text.starts_with(&disk[..disk.len().min(text.len())]) || text == disk, "kill {i}: restored {text:?} vs disk {disk:?}");
+        }
+        let now = std::fs::read_to_string(&f).unwrap();
+        // Never partial: the file is the previous state, or the previous state plus this
+        // run's saved line, plus (only from a restored previous run) that run's tail.
+        let ok = now == disk || now.ends_with(&format!("L{i}\n")) && now.len() > disk.len();
+        assert!(ok, "kill {i}: disk {now:?} (was {disk:?})");
+        disk = now;
+        // Durable work is recoverable: start again (no kill) and look at the document.
+        if marker_l.exists() || marker_u.exists() {
+            let r = run(&e, &format!("{}wait 50\nsettle", open_cmd(&f)));
+            assert_eq!(r.code, 0, "kill {i}: {}", tail(&r.err));
+            let text = r.state["active"]["text"].as_str().unwrap_or("").to_string();
+            if r.state["active"]["dirty"] == true {
+                restored_any += 1;
+            }
+            if marker_u.exists() {
+                assert!(text.contains(&format!("U{i}")), "kill {i}: durable unsaved tail lost: {text:?}");
+            }
+            if marker_l.exists() {
+                assert!(text.contains(&format!("L{i}")), "kill {i}: durable line lost: {text:?}");
+            }
+            // That run ended normally (decided quit: no journal left); keep the disk state as
+            // the base of the next round, and drop the recovered tail: the next run starts
+            // from the disk text.
+            let _ = std::fs::remove_dir_all(e.cfg.join("state").join("journals"));
+        }
+    }
+    eprintln!("{kills} client kills; restored a dirty document {restored_any} times; final disk {} bytes", disk.len());
+    assert!(kills < 50 || restored_any > 0, "no kill ever left durable unsaved work to recover: the harness does not reach the edit phase");
+}
+
+/// Kill harness, server side (>= 100 kills): the server is killed at pseudo-random points
+/// around saves of a remote document (before the save, right after Ctrl+S, after it
+/// completed); each time the window reconnects, the document is re-validated (a save whose
+/// commit landed before the kill is recognised by the bytes' identity), saved again, and in
+/// the end the file equals the buffer exactly; no temp file is ever left behind once a later
+/// save swept it.
+#[test]
+fn kill_harness_server_kills_around_remote_saves() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    std::fs::write(&f, "start\n").unwrap();
+    let kills: u64 = std::env::var("FERRUM_KILLS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut script = open_cmd(&f);
+    for i in 0..kills {
+        script.push_str(&format!("key ctrl+end\ntype k{i}\\n\n"));
+        match rnd(3) {
+            0 => script.push_str("cmd workbench.test.remote.kill\n"),
+            1 => script.push_str("key ctrl+s\ncmd workbench.test.remote.kill\n"),
+            _ => script.push_str("key ctrl+s\nwait-for 10000 /active/saving == false\ncmd workbench.test.remote.kill\n"),
+        }
+        script.push_str(
+            "wait-for 10000 /remote/state == \"disconnected\"\ncmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nsettle\n\
+             key ctrl+s\nwait-for 10000 /active/dirty == false\n",
+        );
+    }
+    script.push_str("settle\nassert-state /active/dirty false");
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["modal"], r.state["toasts"]);
+    let text = r.state["active"]["text"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "the file differs from the buffer");
+    for i in 0..kills {
+        assert!(text.contains(&format!("k{i}\n")), "edit {i} lost");
+    }
+    assert!(save_temps(&e.ws).is_empty(), "temps: {:?}", save_temps(&e.ws));
+    eprintln!("{kills} server kills; final file {} bytes", text.len());
+}
