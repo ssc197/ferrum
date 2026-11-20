@@ -1486,6 +1486,11 @@ impl AgentRuntime {
     /// reject automatically (a write the policy would deny outright).
     fn describe_tool(&self, tc: &ToolCallFields, host: &mut dyn Host) -> Described {
         let mut d = Described::default();
+        // A bound was exceeded while parsing: Ferrum could not check all of it, so the
+        // request is refused (never a card that shows and checks a part).
+        if let Some(why) = &tc.refused {
+            d.auto_reject = Some(format!("Ferrum could not check all of this request: {why}"));
+        }
         let mut paths: Vec<PathBuf> = tc.locations.iter().flatten().map(|l| l.path.clone()).collect();
         let diffs: Vec<(PathBuf, Option<String>, String)> = tc
             .content

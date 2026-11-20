@@ -47,6 +47,26 @@ fn list(v: Option<&Value>) -> &[Value] {
     }
 }
 
+/// A string that decides what is allowed or what runs (a path, a command, an argument):
+/// never cut. Longer than [`caps::SHORT`] = `Err` (the request is refused, not truncated).
+fn exact(v: Option<&Value>, what: &str) -> Result<Option<String>, String> {
+    match v.and_then(Value::as_str) {
+        Some(s) if s.len() > caps::SHORT => Err(format!("{what} is longer than {} bytes ({} bytes)", caps::SHORT, s.len())),
+        Some(s) => Ok(Some(s.to_string())),
+        None => Ok(None),
+    }
+}
+
+/// A list whose every entry matters to a decision: never cut. More than [`caps::LIST`]
+/// entries = `Err` (refused).
+fn list_all<'a>(v: Option<&'a Value>, what: &str) -> Result<&'a [Value], String> {
+    match v.and_then(Value::as_array) {
+        Some(a) if a.len() > caps::LIST => Err(format!("{} {what} (more than {} Ferrum checks)", a.len(), caps::LIST)),
+        Some(a) => Ok(a),
+        None => Ok(&[]),
+    }
+}
+
 /// An ACP tool kind (`ToolKind`): an open enum.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ToolKind {
@@ -187,8 +207,14 @@ pub struct ToolLocation {
 }
 
 impl ToolLocation {
-    fn parse(v: &Value) -> Option<ToolLocation> {
-        let path = short(v.get("path"))?;
+    fn parse(v: &Value, refused: &mut Option<String>) -> Option<ToolLocation> {
+        let path = match exact(v.get("path"), "a location's path") {
+            Ok(p) => p?,
+            Err(e) => {
+                refused.get_or_insert(e);
+                return None;
+            }
+        };
         let line = v.get("line").and_then(Value::as_u64).and_then(|l| u32::try_from(l).ok()).filter(|&l| l > 0);
         Some(ToolLocation { path: PathBuf::from(path), line })
     }
@@ -204,15 +230,23 @@ pub enum ToolContent {
 }
 
 impl ToolContent {
-    fn parse(v: &Value) -> ToolContent {
+    fn parse(v: &Value, refused: &mut Option<String>) -> ToolContent {
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "content" => ToolContent::Content(v.get("content").map(ContentBlock::parse).unwrap_or(ContentBlock::Other(String::new()))),
             "diff" => {
                 let old = v.get("oldText").and_then(Value::as_str).map(|s| cap(s, caps::DIFF_TEXT));
                 let new = cap(v.get("newText").and_then(Value::as_str).unwrap_or(""), caps::DIFF_TEXT);
+                let path = exact(v.get("path"), "a diff's path").unwrap_or_else(|e| {
+                    refused.get_or_insert(e);
+                    None
+                });
+                let truncated = new.1 || old.as_ref().is_some_and(|o| o.1);
+                if truncated {
+                    refused.get_or_insert(format!("a diff is larger than {} MiB (Ferrum would show and check only part of it)", caps::DIFF_TEXT >> 20));
+                }
                 ToolContent::Diff {
-                    path: PathBuf::from(short(v.get("path")).unwrap_or_default()),
-                    truncated: new.1 || old.as_ref().is_some_and(|o| o.1),
+                    path: PathBuf::from(path.unwrap_or_default()),
+                    truncated,
                     old_text: old.map(|o| o.0),
                     new_text: new.0,
                 }
@@ -244,6 +278,12 @@ pub struct ToolCallFields {
     pub locations: Option<Vec<ToolLocation>>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
+    /// Something that decides what the call does exceeded a parse bound (more than
+    /// [`caps::LIST`] locations or content items, a path over [`caps::SHORT`] bytes, a diff
+    /// over [`caps::DIFF_TEXT`], a `rawInput` over [`MAX_RAW_BYTES`]): Ferrum could not
+    /// check all of it, so a permission request for this call is refused with this reason
+    /// (never a card that shows a part). Sticky across updates.
+    pub refused: Option<String>,
 }
 
 /// `rawInput` / `rawOutput` larger than this (serialized) are dropped.
@@ -258,19 +298,33 @@ fn raw(v: Option<&Value>) -> Option<Value> {
 impl ToolCallFields {
     pub fn parse(v: &Value) -> Option<ToolCallFields> {
         let id = short(v.get("toolCallId"))?;
+        let mut refused = None;
+        let mut all = |key: &str, what: &str| -> &[Value] {
+            list_all(v.get(key), what).unwrap_or_else(|e| {
+                refused.get_or_insert(e);
+                &[]
+            })
+        };
+        let content_v = all("content", "content items");
+        let locations_v = all("locations", "locations");
+        let mut refused2 = None;
+        let content = v.get("content").and_then(Value::as_array).map(|_| content_v.iter().map(|c| ToolContent::parse(c, &mut refused2)).collect());
+        let locations = v.get("locations").and_then(Value::as_array).map(|_| locations_v.iter().filter_map(|l| ToolLocation::parse(l, &mut refused2)).collect());
+        let raw_input = raw(v.get("rawInput"));
+        if raw_input.as_ref().is_some_and(|r| r.get("_ferrum").is_some()) {
+            refused2.get_or_insert(format!("its input is larger than {} KiB (Ferrum would show and check only part of it)", MAX_RAW_BYTES >> 10));
+        }
         Some(ToolCallFields {
             id,
             title: short(v.get("title")),
             name: short(v.get("name")),
             kind: v.get("kind").and_then(Value::as_str).map(ToolKind::parse),
             status: v.get("status").and_then(Value::as_str).map(ToolStatus::parse),
-            content: v.get("content").and_then(Value::as_array).map(|_| list(v.get("content")).iter().map(ToolContent::parse).collect()),
-            locations: v
-                .get("locations")
-                .and_then(Value::as_array)
-                .map(|_| list(v.get("locations")).iter().filter_map(ToolLocation::parse).collect()),
-            raw_input: raw(v.get("rawInput")),
+            content,
+            locations,
+            raw_input,
             raw_output: raw(v.get("rawOutput")),
+            refused: refused.or(refused2),
         })
     }
 
@@ -278,6 +332,9 @@ impl ToolCallFields {
     pub fn merge(&mut self, u: ToolCallFields) {
         macro_rules! take {
             ($($f:ident),*) => { $( if u.$f.is_some() { self.$f = u.$f; } )* };
+        }
+        if self.refused.is_none() {
+            self.refused = u.refused.clone();
         }
         take!(title, name, kind, status, content, locations, raw_input, raw_output);
     }
@@ -472,7 +529,7 @@ impl FsReadParams {
         let num = |k: &str| p.get(k).and_then(Value::as_u64).map(|n| n.min(u32::MAX as u64) as u32);
         Some(FsReadParams {
             session_id: short(p.get("sessionId"))?,
-            path: PathBuf::from(short(p.get("path"))?),
+            path: PathBuf::from(exact(p.get("path"), "path").ok()??),
             line: num("line"),
             limit: num("limit"),
         })
@@ -492,7 +549,7 @@ impl FsWriteParams {
     pub fn parse(p: &Value) -> Option<FsWriteParams> {
         Some(FsWriteParams {
             session_id: short(p.get("sessionId"))?,
-            path: PathBuf::from(short(p.get("path"))?),
+            path: PathBuf::from(exact(p.get("path"), "path").ok()??),
             content: p.get("content")?.as_str()?.to_string(),
         })
     }
@@ -510,13 +567,25 @@ pub struct TerminalCreateParams {
 }
 
 impl TerminalCreateParams {
+    /// The exact argv / environment or nothing: an argument, variable or path over the
+    /// bounds, more than [`caps::LIST`] of them, or a non-string entry makes the request
+    /// invalid (it is refused, never run with a part of it).
     pub fn parse(p: &Value) -> Option<TerminalCreateParams> {
+        let args = list_all(p.get("args"), "arguments").ok()?.iter().map(|a| a.as_str().filter(|s| s.len() <= caps::SHORT).map(str::to_string)).collect::<Option<Vec<_>>>()?;
+        let env = list_all(p.get("env"), "environment variables")
+            .ok()?
+            .iter()
+            .map(|e| Some((exact(e.get("name"), "name").ok()??, exact(e.get("value"), "value").ok()?.unwrap_or_default())))
+            .collect::<Option<Vec<_>>>()?;
         Some(TerminalCreateParams {
             session_id: short(p.get("sessionId"))?,
-            command: short(p.get("command"))?,
-            args: list(p.get("args")).iter().filter_map(|a| short(Some(a))).collect(),
-            env: list(p.get("env")).iter().filter_map(|e| Some((short(e.get("name"))?, short(e.get("value")).unwrap_or_default()))).collect(),
-            cwd: short(p.get("cwd")).map(PathBuf::from),
+            command: exact(p.get("command"), "command").ok()??,
+            args,
+            env,
+            cwd: match exact(p.get("cwd"), "cwd").ok()? {
+                Some(c) => Some(PathBuf::from(c)),
+                None => None,
+            },
             output_byte_limit: p.get("outputByteLimit").and_then(Value::as_u64),
         })
     }
@@ -717,6 +786,31 @@ mod tests {
         let ContentBlock::Text { text, truncated } = b else { panic!() };
         assert!(truncated);
         assert!(text.len() <= caps::TEXT);
+    }
+
+    /// Nothing that decides a permission or what runs is cut at parse time.
+    #[test]
+    fn deciding_lists_and_strings_over_the_bounds_refuse_instead_of_truncating() {
+        let locs: Vec<Value> = (0..=caps::LIST).map(|i| json!({"path": format!("/w/f{i}")})).collect();
+        let t = ToolCallFields::parse(&json!({"toolCallId": "t", "locations": locs})).unwrap();
+        assert!(t.refused.as_deref().is_some_and(|r| r.contains("513 locations")), "{:?}", t.refused);
+        let ok: Vec<Value> = (0..caps::LIST).map(|i| json!({"path": format!("/w/f{i}")})).collect();
+        assert!(ToolCallFields::parse(&json!({"toolCallId": "t", "locations": ok})).unwrap().refused.is_none());
+        let long = "x".repeat(caps::SHORT + 1);
+        assert!(ToolCallFields::parse(&json!({"toolCallId": "t", "content": [{"type": "diff", "path": long, "newText": "y"}]})).unwrap().refused.is_some());
+        assert!(ToolCallFields::parse(&json!({"toolCallId": "t", "rawInput": {"command": "y".repeat(MAX_RAW_BYTES)}})).unwrap().refused.is_some());
+        // sticky across updates
+        let mut base = ToolCallFields::parse(&json!({"toolCallId": "t", "locations": locs})).unwrap();
+        base.merge(ToolCallFields::parse(&json!({"toolCallId": "t", "title": "x"})).unwrap());
+        assert!(base.refused.is_some());
+        // a terminal is run with its exact argv or not at all
+        let args: Vec<Value> = (0..=caps::LIST).map(|i| json!(format!("a{i}"))).collect();
+        assert!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "args": args})).is_none());
+        assert!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "args": ["-l", 3]})).is_none());
+        assert!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": long.clone()})).is_none());
+        assert!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "env": [{"name": "A", "value": long}]})).is_none());
+        assert_eq!(TerminalCreateParams::parse(&json!({"sessionId": "s", "command": "ls", "args": ["-l"]})).unwrap().args, vec!["-l".to_string()]);
+        assert!(FsWriteParams::parse(&json!({"sessionId": "s", "path": "x".repeat(caps::SHORT + 1), "content": ""})).is_none());
     }
 
     #[test]
