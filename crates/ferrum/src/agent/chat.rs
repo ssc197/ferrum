@@ -1956,6 +1956,12 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
     crate::quick_input::open_pick(wb, "Select the agent's mode (the agent's own modes)", items, move |wb, _cx, it| {
         let id = wb.agent.selected.clone();
         let m = it.id.clone();
+        // A held prompt (the agent refused the asking mode) is sent once this mode is confirmed.
+        if let Some(c) = wb.agent.conns.get_mut(&id)
+            && c.held.is_some()
+        {
+            c.release_held = true;
+        }
         super::with_rt(wb, &id, |rt, _| rt.set_mode(&sid, &m));
     });
 }

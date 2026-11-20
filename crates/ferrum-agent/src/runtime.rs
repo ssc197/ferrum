@@ -53,6 +53,10 @@ pub struct RuntimeConfig {
     /// Session mode to select after `session/new` when offered (e.g. Claude Code
     /// "default" = ask before edits; Codex "read-only" = ask before edits / network).
     pub preferred_mode: Option<String>,
+    /// Modes for inline-edit sessions, most restrictive first: the first one the agent
+    /// offers is selected before anything is sent; when none can be set the inline session
+    /// fails (nothing is sent).
+    pub restrictive_modes: Vec<String>,
     /// The agent uses the client file system methods (then the runtime tells it, via the
     /// session system prompt where supported, that writes land in unsaved buffers).
     pub uses_client_fs: bool,
@@ -69,6 +73,7 @@ impl RuntimeConfig {
             agent,
             agent_name: agent_name.into(),
             preferred_mode: None,
+            restrictive_modes: Vec::new(),
             uses_client_fs: true,
             clock: Arc::new(crate::util::now_ms),
             resolve_program: Arc::new(crate::registry::resolve_on_path),
@@ -213,6 +218,10 @@ pub enum RuntimeEvent {
     /// `new` (if any) shows the changed content and needs its own answer.
     PermissionSuperseded { old: PromptId, new: Option<PromptId>, why: String },
     ModeChanged { session: String, mode: String },
+    /// The agent refused (or failed) the switch of a chat session to the mode that asks
+    /// before changes: the session stays in the mode the agent reports; nothing queued may be
+    /// sent before the user chooses.
+    ModeRefused { session: String, wanted: String, error: String },
     /// A user-facing notice (agent notices, protocol errors).
     Notice(String),
     AgentExited { info: ExitInfo, expected: bool },
@@ -843,7 +852,20 @@ impl AgentRuntime {
                         ..Default::default()
                     };
                     let want = match purpose {
-                        Purpose::InlineEdit => None,
+                        Purpose::InlineEdit => {
+                            // The most restrictive mode the agent offers; none = no inline edit.
+                            let pick = self.cfg.restrictive_modes.iter().find(|m| ns.modes.contains(m)).cloned();
+                            if pick.is_none() && (!ns.modes.is_empty() || !self.cfg.uses_client_fs) {
+                                self.out.push(RuntimeEvent::SessionFailed {
+                                    error: format!(
+                                        "{} offers no mode Ferrum can select for an inline edit (one that asks before or refuses every change): nothing was sent.",
+                                        self.cfg.agent_name
+                                    ),
+                                });
+                                return;
+                            }
+                            pick
+                        }
                         Purpose::Chat => self.cfg.preferred_mode.clone(),
                     };
                     let mut waiting = false;
@@ -874,18 +896,27 @@ impl AgentRuntime {
                 }
             },
             Pending::SetMode { session, mode } => {
-                if result.is_ok()
-                    && let Some(s) = self.sessions.get_mut(&session)
-                {
-                    s.mode = Some(mode.clone());
-                    self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
-                } else {
-                    self.out.push(RuntimeEvent::Notice(format!(
-                        "{} did not switch to the mode that asks before changes; it may act without asking",
-                        self.cfg.agent_name
-                    )));
+                let inline = self.sessions.get(&session).and_then(|s| s.purpose) == Some(Purpose::InlineEdit);
+                match result {
+                    Ok(_) => {
+                        if let Some(s) = self.sessions.get_mut(&session) {
+                            s.mode = Some(mode.clone());
+                        }
+                        self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
+                        self.out.push(RuntimeEvent::SessionReady { session });
+                    }
+                    Err(e) if inline => {
+                        // Never an inline prompt in a mode nobody confirmed.
+                        self.sessions.remove(&session);
+                        self.out.push(RuntimeEvent::SessionFailed {
+                            error: format!("{} refused the restrictive mode `{mode}` for inline edits ({e}): nothing was sent.", self.cfg.agent_name),
+                        });
+                    }
+                    Err(e) => {
+                        self.out.push(RuntimeEvent::ModeRefused { session: session.clone(), wanted: mode, error: e.to_string() });
+                        self.out.push(RuntimeEvent::SessionReady { session });
+                    }
                 }
-                self.out.push(RuntimeEvent::SessionReady { session });
             }
             Pending::Config { what } => {
                 if let Err(e) = result {

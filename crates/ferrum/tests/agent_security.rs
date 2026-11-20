@@ -34,7 +34,7 @@ fn gone_within(pid: u32, ms: u64) -> bool {
 }
 
 fn kill(pid: u32) {
-    let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status();
+    let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).stderr(std::process::Stdio::null()).status();
 }
 
 fn pid_after(text: &str, tag: &str) -> Option<u32> {

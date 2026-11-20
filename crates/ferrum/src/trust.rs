@@ -829,6 +829,7 @@ impl Workbench {
         }
         crate::scm::trust_changed(self, trusted);
         crate::lsp::trust_changed(self, was_trusted && !trusted);
+        crate::agent::trust_changed(self, trusted);
         // The configuration answered to servers depends on trust (lsp::config).
         crate::lsp::settings_changed(self);
         if was_trusted != trusted {

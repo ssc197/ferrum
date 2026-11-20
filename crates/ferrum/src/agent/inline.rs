@@ -149,12 +149,8 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx) {
         wb.agent.decor.borrow_mut().inline_range = Some((p, sel));
     }
     wb.show_overlay(Box::new(InlineOverlay { ui }));
-    super::ensure_detect(wb, false);
-    // warm the agent and its inline session now (the user is typing the instruction)
-    let id = inline_agent(wb);
-    if super::start(wb, &id).is_ok() {
-        ensure_session(wb, &id);
-    }
+    // Nothing starts here (no detection, no agent, no session): a single keystroke must not
+    // run an agent. The first Enter (`send`) starts it.
     cx.request_redraw();
 }
 
@@ -185,6 +181,10 @@ pub fn send(wb: &mut Workbench) {
     let id = inline_agent(wb);
     wb.agent.inline.conn = id.clone();
     wb.agent.inline.instruction = text;
+    if let Some(why) = super::unavailable_reason(wb) {
+        set_phase(wb, Phase::Error(why.clone()), &why);
+        return;
+    }
     if let Err(e) = super::start(wb, &id) {
         if matches!(wb.agent.avail.get(&id), None | Some(super::Avail::Detecting) | Some(super::Avail::Unknown)) {
             wb.agent.inline.pending = true;
@@ -270,15 +270,16 @@ pub fn poll(wb: &mut Workbench, _cx: &mut Cx) {
     if wb.agent.inline.ui.is_none() {
         return;
     }
-    // Detection finished after Ctrl+I: start the agent and its inline session now.
+    // After the first Enter only: detection finished, start the agent and its session.
     let id = inline_agent(wb);
-    if !wb.agent.conns.contains_key(&id)
+    if wb.agent.inline.pending
+        && !wb.agent.conns.contains_key(&id)
         && matches!(wb.agent.avail.get(&id), Some(super::Avail::Ready { .. }))
         && let Err(e) = super::start(wb, &id)
     {
         set_phase(wb, Phase::Error(e.clone()), &e);
     }
-    if wb.agent.conns.get(&id).is_some_and(|c| c.ready && c.inline_session.is_none() && !c.creating_inline) {
+    if wb.agent.inline.pending && wb.agent.conns.get(&id).is_some_and(|c| c.ready && c.inline_session.is_none() && !c.creating_inline) {
         ensure_session(wb, &id);
     }
     let st = &wb.agent.inline;

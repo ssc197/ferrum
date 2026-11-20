@@ -80,6 +80,13 @@ pub struct Conn {
     pub creating_session: bool,
     /// A prompt sent before the session existed.
     pub queued: Option<(String, Vec<Value>)>,
+    /// A prompt NOT sent because the agent refused the switch to the asking mode: it waits
+    /// for the user's choice (a mode picked and confirmed, or Agent: Send Held Message).
+    pub held: Option<(String, Vec<Value>)>,
+    /// The asking mode the agent refused (why the next prompt is held).
+    pub mode_refused: Option<String>,
+    /// The user picked a mode while a prompt was held: send it once the agent confirms.
+    pub release_held: bool,
     pub inline_session: Option<String>,
     pub creating_inline: bool,
     /// Activity entries already looked at (preloading of announced files).
@@ -289,9 +296,12 @@ pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
     None
 }
 
-/// Start detection (once; `force` re-runs it). Runs on a short-lived thread.
+/// Start detection (once; `force` re-runs it). Runs on a short-lived thread. Never in a
+/// window where agents are unavailable (Restricted Mode, no folder, WSL, turned off): a
+/// probe runs the agent's CLI, which reads configuration. Probes run with a neutral
+/// working directory and a PATH without relative entries (`registry::StdRunner`).
 pub fn ensure_detect(wb: &mut Workbench, force: bool) {
-    if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) {
+    if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) || unavailable_reason(wb).is_some() {
         return;
     }
     let roots: Vec<PathBuf> = wb.workspace.as_ref().and_then(|w| w.local_root()).into_iter().collect();
@@ -362,13 +372,18 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         }
     };
     let root = root(wb).ok_or("no folder")?;
-    let spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program);
+    let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
+        .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
+    // Linux: through the reaper (this binary), so every descendant dies with the agent and
+    // the agent with Ferrum, also after a crash (`ferrum_agent::transport`).
+    spec.reaper = std::env::current_exe().ok().filter(|_| cfg!(target_os = "linux"));
     let transport = ferrum_agent::transport::spawn_local(&spec).map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
     let conn = AgentConnection::start(transport, ConnectionConfig::default(), wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
     rc.preferred_mode = wb.agent.settings.mode_for(id).or(entry.quirks.preferred_mode.clone());
+    rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), Box::new(StdFs), rc);
     wb.agent.conns.insert(
@@ -384,6 +399,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             history: Vec::new(),
             creating_session: false,
             queued: None,
+            held: None,
+            mode_refused: None,
+            release_held: false,
             inline_session: None,
             creating_inline: false,
             scanned: 0,
@@ -394,21 +412,74 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop every agent (folder switch, trust revoked, window close).
+/// Stop every agent (folder switch, host switch, trust revoked): each connection's stdin is
+/// closed, and at most `connection::STOP_BOUND` (1 s) later its process group and every
+/// descendant are killed (a background thread per connection; never waits here). Its
+/// requests, cards and inline state go with it.
 pub fn stop_all(wb: &mut Workbench, why: &str) {
-    if wb.agent.conns.is_empty() {
+    if wb.agent.conns.is_empty() && wb.agent.detect_rx.is_none() {
         return;
     }
     log::info!("stopping agents: {why}");
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
-        if let Some(rt) = c.rt.take() {
-            rt.connection().kill();
-        }
+        drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }
     wb.agent.terms.kill_all();
     wb.agent.cards.clear();
+    for t in wb.toasts.list.iter().filter_map(|t| t.key.clone()).filter(|k| k.starts_with("agent.permission.")).collect::<Vec<_>>() {
+        wb.toasts.dismiss_key(&t);
+    }
     wb.agent.inline = Default::default();
+    wb.agent.kept.clear();
+    // What was detected belongs to the old folder / trust state.
+    wb.agent.avail.clear();
+    wb.agent.detect_rx = None;
     wb.agent.chat_dirty = true;
+}
+
+/// Quit, step 1: close every agent's stdin now (they stop while the rest shuts down).
+pub fn begin_shutdown(wb: &mut Workbench) -> Vec<AgentRuntime> {
+    let rts: Vec<AgentRuntime> = std::mem::take(&mut wb.agent.conns).into_values().filter_map(|mut c| c.rt.take()).collect();
+    for rt in &rts {
+        rt.connection().begin_stop();
+    }
+    wb.agent.terms.kill_all();
+    rts
+}
+
+/// Quit, step 2: wait until `deadline` at most for the agents to exit, then kill each
+/// process group and every tracked descendant (also after a clean exit).
+pub fn finish_shutdown(rts: Vec<AgentRuntime>, deadline: std::time::Instant) {
+    while rts.iter().any(|rt| !rt.connection().has_exited()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for rt in &rts {
+        rt.connection().kill();
+    }
+}
+
+/// Trust of the open folder changed: the runtime policies never keep a stale trust flag,
+/// and revoking trust stops every agent at once.
+pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
+    if !trusted {
+        stop_all(wb, "workspace trust revoked");
+        return;
+    }
+    sync_trust(wb);
+}
+
+/// Bring every runtime's policy in line with the window's trust decision.
+fn sync_trust(wb: &mut Workbench) {
+    let trusted = wb.is_trusted();
+    for c in wb.agent.conns.values_mut() {
+        if let Some(rt) = c.rt.as_mut()
+            && rt.policy().config().trusted != trusted
+        {
+            let mut cfg = rt.policy().config().clone();
+            cfg.trusted = trusted;
+            rt.policy_mut().set_config(cfg);
+        }
+    }
 }
 
 /// Run `f` with the runtime of `id` taken out of the workbench (it needs `&mut Workbench`
@@ -684,6 +755,13 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         return false;
     }
     let mut visible = false;
+    if !wb.agent.conns.is_empty() {
+        if unavailable_reason(wb).is_some() {
+            stop_all(wb, "agents became unavailable in this window");
+        } else {
+            sync_trust(wb);
+        }
+    }
     if let Some(rx) = &wb.agent.detect_rx
         && let Ok(results) = rx.try_recv()
     {
@@ -890,12 +968,24 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         }
                     });
                 }
+                let refused = wb.agent.conns.get(id).and_then(|c| c.mode_refused.clone());
                 if let Some((text, blocks)) = queued {
-                    let r = with_rt(wb, id, |rt, _| rt.prompt_with(&session, &text, blocks));
-                    match r {
-                        Some(Ok(_)) => wb.agent.turns_started += 1,
-                        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
-                        None => {}
+                    if let Some(wanted) = refused {
+                        // Never a prompt in a mode the user did not confirm.
+                        let mode = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.mode.clone()).unwrap_or_else(|| "its own default".into());
+                        let name = wb.agent.display_name(id);
+                        if let Some(c) = wb.agent.conns.get_mut(id) {
+                            c.held = Some((text, blocks));
+                        }
+                        push_extra(
+                            wb,
+                            id,
+                            Extra::Error(format!(
+                                "{name} did not switch to the mode that asks before changes (`{wanted}`); it is in mode `{mode}`. Your message was NOT sent. Choose a mode in the mode picker (the message is sent once {name} confirms it), or run Agent: Send Held Message to send it in mode `{mode}`."
+                            )),
+                        );
+                    } else {
+                        send_queued(wb, id, &session, text, blocks);
                     }
                 }
             }
@@ -935,7 +1025,25 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 end_of_turn(wb, id, turn);
             }
-            RuntimeEvent::SessionChanged { .. } | RuntimeEvent::ModeChanged { .. } => wb.agent.chat_dirty = true,
+            RuntimeEvent::ModeRefused { session: _, wanted, error } => {
+                log::warn!("agent {id} refused mode {wanted}: {error}");
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.mode_refused = Some(wanted);
+                }
+            }
+            RuntimeEvent::ModeChanged { session, .. } => {
+                // A mode the user picked, confirmed by the agent, releases a held prompt.
+                let release = wb.agent.conns.get(id).is_some_and(|c| c.release_held && c.held.is_some() && c.session.as_deref() == Some(session.as_str()));
+                if release && let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.release_held = false;
+                    c.mode_refused = None;
+                    if let Some((text, blocks)) = c.held.take() {
+                        send_queued(wb, id, &session, text, blocks);
+                    }
+                }
+                wb.agent.chat_dirty = true;
+            }
+            RuntimeEvent::SessionChanged { .. } => wb.agent.chat_dirty = true,
             RuntimeEvent::PermissionNeeded(p) => {
                 preload_announced(wb, id, &p.session);
                 let sid = p.session.clone();
@@ -1006,6 +1114,25 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
             }
         }
     }
+}
+
+fn send_queued(wb: &mut Workbench, id: &str, session: &str, text: String, blocks: Vec<Value>) {
+    let r = with_rt(wb, id, |rt, _| rt.prompt_with(session, &text, blocks));
+    match r {
+        Some(Ok(_)) => wb.agent.turns_started += 1,
+        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
+        None => {}
+    }
+}
+
+/// Agent: Send Held Message (the user's explicit choice to send it in the current mode).
+pub fn send_held(wb: &mut Workbench) {
+    let id = wb.agent.selected.clone();
+    let Some(c) = wb.agent.conns.get_mut(&id) else { return };
+    let (Some(sid), Some((text, blocks))) = (c.session.clone(), c.held.take()) else { return };
+    c.mode_refused = None;
+    c.release_held = false;
+    send_queued(wb, &id, &sid, text, blocks);
 }
 
 /// A chat turn ended: context audit, review data, follow / presence dimming.
@@ -1089,6 +1216,16 @@ fn register_commands(wb: &mut Workbench) {
     .category("Chat"));
     c.register(Command::new("agent.stop", "Stop", |wb, _cx, _| {
         cancel(wb);
+    })
+    .category("Agent"));
+    c.register(Command::new("agent.sendHeldMessage", "Send Held Message in the Current Mode", |wb, _cx, _| send_held(wb)).category("Agent"));
+    c.register(Command::new("agent.discardHeldMessage", "Discard Held Message", |wb, _cx, _| {
+        let id = wb.agent.selected.clone();
+        if let Some(c) = wb.agent.conns.get_mut(&id) {
+            c.held = None;
+            c.release_held = false;
+        }
+        wb.agent.chat_dirty = true;
     })
     .category("Agent"));
     c.register(Command::new("agent.pause", "Pause Before Next Action", |wb, _cx, _| run_control(wb, "pause")).category("Agent"));
@@ -1186,6 +1323,7 @@ pub fn dump(wb: &Workbench) -> Value {
                 "ready": c.ready,
                 "exited": c.exited,
                 "session": c.session,
+                "held": c.held.as_ref().map(|h| h.0.clone()),
                 "history": c.history,
                 "mode": sess.and_then(|s| s.mode.clone()),
                 "modes": sess.map(|s| s.modes.clone()),
