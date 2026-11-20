@@ -579,3 +579,77 @@ fn remote_save_as_into_the_distro() {
     assert_eq!(std::fs::read_to_string(e.ws.join("fresh.txt")).unwrap(), "fresh");
     assert_eq!(r.state["active"]["remote"], true);
 }
+
+/// Disconnect with unsaved remote work: documents stay open and editable, saving fails fast
+/// with "Not connected to WSL: Ubuntu" + Reconnect (no dialog), the journal keeps
+/// protecting them; after reconnect each document is re-validated: unchanged -> nothing,
+/// changed on disk -> the normal conflict flow. Nothing is lost or silently reloaded.
+#[test]
+fn remote_documents_survive_a_disconnect_and_are_revalidated_on_reconnect() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let a = e.ws.join("notes.txt");
+    let b = e.ws.join("src/main.rs");
+    let script = format!(
+        "{}key ctrl+end\ntype AAA\n{}key ctrl+end\ntype BBB\n\
+         cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\n\
+         type CCC\nassert-state /active/dirty true\nkey ctrl+s\n\
+         wait-for 5000 /toasts contains \"Not connected to WSL: Ubuntu\"\nassert-state /modal null\n\
+         cmd workbench.test.journalFlush\n\
+         write-file {} changed while away\\n\n\
+         dump-state {}\n\
+         cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\n\
+         wait-for 10000 /modal/message contains \"'notes.txt' has changed on disk.\"\nkey enter\nsettle\n\
+         assert-state /modal null",
+        open_cmd(&a),
+        open_cmd(&b),
+        a.display(),
+        e.root.join("away.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["toasts"], r.state["modal"]);
+    let away: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("away.json")).unwrap()).unwrap();
+    let toast = away["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "remote.saveOffline").expect("offline toast");
+    assert_eq!(toast["message"], "Not connected to WSL: Ubuntu: 'main.rs' was not saved. Your changes are kept (and protected by the recovery journal).");
+    assert!(toast["buttons"].as_array().unwrap().iter().any(|b| b == "Reconnect"));
+    // Journals protect both documents while disconnected.
+    assert_eq!(away["journal"]["segments"].as_array().unwrap().len(), 2, "{}", away["journal"]);
+    let docs = r.state["docs"].as_array().unwrap();
+    let by = |name: &str| docs.iter().find(|d| d["title"] == name).cloned().unwrap();
+    // main.rs: unchanged on disk -> kept as it was (dirty, my text); notes.txt: changed on
+    // disk -> asked, I kept my changes (conflict), nothing silently reloaded.
+    assert_eq!(by("main.rs")["dirty"], true);
+    assert!(by("main.rs")["text"].as_str().unwrap().ends_with("BBBCCC"));
+    assert_eq!(by("notes.txt")["dirty"], true);
+    assert!(by("notes.txt")["text"].as_str().unwrap().ends_with("AAA"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "changed while away\n");
+}
+
+/// The link stalls (server SIGSTOPped): typing stays responsive (nothing waits for the
+/// server), a save times out cleanly with a non-blocking message (the file untouched, the
+/// document dirty), and after SIGCONT the next save goes through.
+#[test]
+fn typing_never_waits_for_a_stalled_server_and_saves_recover() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}cmd workbench.test.remote.timeout {{\"ms\": 600}}\ncmd workbench.test.remote.stop\n\
+         key ctrl+end\nbench-type 300\nassert-state /active/dirty true\nkey ctrl+s\n\
+         wait-for 15000 /toasts contains \"did not complete\"\nassert-state /modal null\nassert-state /active/dirty true\n\
+         type more\ndump-state {}\n\
+         cmd workbench.test.remote.cont\ncmd workbench.test.remote.timeout {{\"ms\": 30000}}\nkey ctrl+s\nwait-for 15000 /active/dirty == false",
+        open_cmd(&f),
+        e.root.join("stalled.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["toasts"]);
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("stalled.json")).unwrap()).unwrap();
+    let toast = st["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "remote.saveIncomplete").expect("toast");
+    assert!(toast["message"].as_str().unwrap().contains("The file was not changed; your changes are kept."), "{toast}");
+    // Typing latency while the server was stopped (bench-type measures keypress to frame).
+    let p95 = st["benchType"]["p95_ms"].as_f64().expect("bench-type stats");
+    assert!(p95 < 50.0, "typing p95 {p95} ms while the server was stalled");
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.starts_with("a needle\nb changed\n") && text.ends_with("more"), "{text}");
+}

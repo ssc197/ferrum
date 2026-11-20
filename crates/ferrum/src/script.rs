@@ -270,6 +270,10 @@ impl Runner {
                     format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
                 };
                 println!("bench-type {n} keys: event+paint {}; with GPU render+readback {}", stat(&mut cpu), stat(&mut full));
+                {
+                    let q = |f: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * f).round() as usize] };
+                    self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0)}));
+                }
             }
             "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
                 let v = nums(2)?;
@@ -1068,6 +1072,7 @@ impl Workbench {
             "blink": { "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_BLINK), "on": self.blink.on },
             "wakes": self.wakes,
         });
+        out["benchType"] = self.bench_type.clone().unwrap_or(Value::Null);
         out["toasts"] = Value::Array(toasts);
         out["dialog"] = self.dialogs.dump();
         out["timers"] = json!(self.timers.list.iter().map(|t| t.1).collect::<Vec<_>>());

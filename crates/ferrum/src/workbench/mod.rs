@@ -325,6 +325,8 @@ pub struct Workbench {
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
+    /// Scripted `bench-type`: the last run's keypress-to-frame statistics.
+    pub bench_type: Option<serde_json::Value>,
     pub window_focused: bool,
     pub started: Instant,
     pub first_frame_done: bool,
@@ -461,6 +463,7 @@ impl Workbench {
             headless: start.headless,
             quit_requested: false,
             keep_journals_at_exit: false,
+            bench_type: None,
             window_focused: true,
             started: Instant::now(),
             first_frame_done: false,
