@@ -29,6 +29,39 @@ use std::path::{Path, PathBuf};
 /// Most journal files looked at in one directory.
 pub const MAX_FILES_PER_DIR: usize = 1000;
 
+/// Journal directories this process is looking at right now (the loader of an opened file,
+/// the startup scan): file locks keep OTHER processes out; this keeps two threads of this
+/// one from mistaking each other for a live window.
+static BUSY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static BUSY_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// This process's claim on a journal directory (released on drop).
+pub struct Claim(PathBuf);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        b.retain(|d| *d != self.0);
+        BUSY_CV.notify_all();
+    }
+}
+
+/// Claim `dir` for this thread. `wait`: wait (bounded) for another thread of this process to
+/// finish with it; otherwise None when it is busy.
+pub fn claim(dir: &Path, wait: bool) -> Option<Claim> {
+    let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while b.iter().any(|d| d == dir) {
+        let now = std::time::Instant::now();
+        if !wait || now >= deadline {
+            return None;
+        }
+        b = BUSY_CV.wait_timeout(b, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    b.push(dir.to_path_buf());
+    Some(Claim(dir.to_path_buf()))
+}
+
 /// One journal file this process holds (opened link-free, exclusively locked: no other
 /// window can recover, adopt or delete it while we decide).
 pub struct SegFile {
@@ -196,6 +229,12 @@ struct ChainResult {
 /// buffer the in-place chain's ops are replayed on (the freshly loaded file, or an empty
 /// untitled buffer). None: no journal in `dir` at all.
 pub fn recover_dir(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base: impl FnOnce() -> Buffer) -> Option<Restored> {
+    let _claim = claim(dir, true);
+    recover_dir_claimed(dir, disk, max_bytes, base)
+}
+
+/// [`recover_dir`] by a caller that holds the directory's [`claim`].
+pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base: impl FnOnce() -> Buffer) -> Option<Restored> {
     let (mut segs, locked) = segments(dir);
     if segs.is_empty() && locked == 0 {
         return None;

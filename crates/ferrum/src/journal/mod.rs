@@ -1441,6 +1441,8 @@ struct DirInfo {
 /// A quick look at one journal directory (headers and times, no recovery). None: nothing
 /// usable (empty: removed; live elsewhere; planted).
 fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
+    // A loader of this process is recovering it (the file was just opened): its business.
+    let _claim = restore::claim(dir, false)?;
     let rd = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(u64, JournalHeader)> = None;
     let mut any = false;
@@ -1568,7 +1570,8 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     if let Some(s) = status {
         return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files });
     }
-    let mut r = restore::recover_dir(&i.dir, disk.as_deref(), READ_CAP, Buffer::new)?;
+    let _claim = restore::claim(&i.dir, false)?;
+    let mut r = restore::recover_dir_claimed(&i.dir, disk.as_deref(), READ_CAP, Buffer::new)?;
     let empty: Vec<(Target, Nothing)> = std::mem::take(&mut r.empty);
     for (t, n) in empty {
         store::remove(vec![t], &Reason::Nothing(n), stats);
