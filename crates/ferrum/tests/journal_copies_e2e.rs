@@ -208,3 +208,53 @@ fn save_as_rechecks_the_target_editor_at_commit_and_asks() {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "b disk\n", "nothing written before the answer (Cancel)");
     assert!(e.journals_contain("B_UNSAVED"), "its unsaved work is protected");
 }
+
+/// Leftovers whose file is merely UNREACHABLE (its folder renamed / not mounted) are
+/// never matched as "moved" to an identical file elsewhere; a MISSING one (deleted, its
+/// folder there) is, with the true wording ("has the same contents"), as an undecided restore
+/// whose original journal stays until the user decides.
+#[test]
+fn moved_restores_only_missing_files_and_keep_the_original_until_decided() {
+    for case in ["unreachable", "missing"] {
+        let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+        let old = e.ws.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        let f = old.join("a.txt");
+        std::fs::write(&f, "the same base text\n").unwrap();
+        let (code, _, _) = run(&e, &format!("settle\ntype MOVED_WORK_\n{FLUSH}\nsettle\ncrash\n"), &[&f.to_string_lossy()]);
+        assert_eq!(code, CRASH);
+        let old_dir = e.journals().join(ferrum::journal::dir_key_for_path(&f));
+        assert!(old_dir.is_dir());
+        // The same session had more recent work in 20 other documents: a.txt's leftover is
+        // listed (not reopened at its old path) at the next start.
+        let more = "cmd workbench.action.files.newUntitledFile\ntype u\n".repeat(ferrum::journal::AUTO_RESTORE_MAX);
+        let (code, _, _) = run(&e, &format!("settle\nwait 50\n{more}{FLUSH}\nsettle\ncrash\n"), &[]);
+        assert_eq!(code, CRASH);
+        let elsewhere = match case {
+            "unreachable" => {
+                std::fs::rename(&old, e.ws.join("old2")).unwrap();
+                e.ws.join("old2").join("a.txt")
+            }
+            _ => {
+                std::fs::remove_file(&f).unwrap();
+                let n = e.ws.join("new");
+                std::fs::create_dir_all(&n).unwrap();
+                std::fs::write(n.join("a.txt"), "the same base text\n").unwrap();
+                n.join("a.txt")
+            }
+        };
+        let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/scanDone == true\nwait 1500\nsettle\nDUMP\ncrash\n", &[&elsewhere.to_string_lossy()]);
+        let here = d["docs"].as_array().into_iter().flatten().find(|x| x["path"].as_str() == Some(&*elsewhere.to_string_lossy())).cloned().unwrap_or(Value::Null);
+        let t = toasts(&d);
+        if case == "unreachable" {
+            assert_eq!(here["dirty"], false, "an unreachable file's work is never applied elsewhere: {here} {t:?}");
+            assert!(!t.iter().any(|x| x.contains("same contents") || x.contains("not there any more")), "{t:?}");
+        } else {
+            assert!(here["text"].as_str().unwrap_or("").contains("MOVED_WORK_"), "restored: {here} {t:?}");
+            assert!(t.iter().any(|x| x.contains(&format!("This file has the same contents as the one the changes were made to ({})", f.display()))), "{t:?}");
+            assert!(!t.iter().any(|x| x.contains("this file is the one they were made to")), "{t:?}");
+            assert!(d["journal"]["undecided"].as_array().is_some_and(|a| !a.is_empty()), "an undecided restore: {}", d["journal"]);
+        }
+        assert!(std::fs::read_dir(&old_dir).into_iter().flatten().flatten().any(|x| x.path().extension().is_some_and(|x| x == "fjl")), "{case}: the original journal is kept until the user decides");
+    }
+}

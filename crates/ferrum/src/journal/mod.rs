@@ -2140,8 +2140,9 @@ struct DirInfo {
     disk: Option<(u64, u128)>,
 }
 
-/// Leftovers whose file is not at its path any more (missing, or its folder unreachable:
-/// renamed, moved), by the identity of the file their journal started from — (raw length,
+/// Leftovers whose file is MISSING (deleted / renamed away, its folder still there — never
+/// merely unreachable: a folder not mounted says nothing about where the file is), by the
+/// identity of the file their journal started from — (raw length,
 /// raw hash) -> journal folders. Rebuilt by every scan (one entry per leftover folder: the
 /// headers were read anyway), consulted by the loader of every opened file that has no
 /// journal of its own: work stays reachable when paths change.
@@ -2179,7 +2180,7 @@ fn index_moved(infos: &[DirInfo]) {
         }
         if let (Some(p), Some(k)) = (&i.path, i.disk)
             && k.0 > 0
-            && restore_reach(p) != Reach::Present
+            && restore_reach(p) == Reach::Missing
         {
             idx.entry(k).or_default().push(i.dir.clone());
         }

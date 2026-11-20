@@ -661,9 +661,10 @@ fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
     }
 }
 
-/// Appended to the restore notification of a file that moved: where the work was made.
+/// Appended to the restore notification of a file that moved: where the work was made
+/// (only what is known: the bytes are the same; Discard puts this file back as it is).
 pub fn moved_note(old: &std::path::Path) -> String {
-    format!(" They were made to '{}', which is not there any more; this file is the one they were made to.", old.display())
+    format!(" This file has the same contents as the one the changes were made to ({}).", old.display())
 }
 
 /// A leftover whose file moved to where the open, unedited document `doc` is: its text is
@@ -720,6 +721,11 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
             && old != now
         {
             msg.push_str(&moved_note(&old));
+            // The original journal (of the old path) stays until the user decides about this
+            // restore (Keep / an explicit save / Discard / Don't Save): never covered away.
+            let orig = std::mem::take(&mut r.old_files);
+            r.held_original.extend(orig);
+            r.tail_salt = 0;
         }
         record(wb, &title, &r, &msg);
         wb.journal.hold_damaged(doc, r.damaged_origin, std::mem::take(&mut r.held_original));
