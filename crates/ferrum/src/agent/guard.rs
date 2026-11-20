@@ -122,9 +122,9 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, cfg: Arc<ProjectConfig>) {
         .map(|m| m.limit.to_string())
         .collect();
     let detail = format!(
-        "{}\n\nThe agent follows this configuration when it starts here: it can pre-approve actions, run hooks and start tools with your permissions. Ferrum cannot switch these off for the installed agents ({} not available). Start the agent only if you have read these files and trust them. Ferrum asks again when any of them changes.",
+        "{}\n\nThe agent follows this configuration when it starts here: it can pre-approve actions, run hooks and start tools with your permissions. Ferrum cannot switch these off for the installed agents (no launch switch for: {}). Start the agent only if you have read these files and trust them. Ferrum asks again when any of them changes.",
         cfg.summary(40),
-        if mapping.is_empty() { "nothing".to_string() } else { mapping.join(", ") }
+        if mapping.is_empty() { "none".to_string() } else { mapping.join(", ") }
     );
     let hash = cfg.hash;
     let r2 = root.clone();

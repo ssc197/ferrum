@@ -1274,7 +1274,7 @@ impl ChatView {
         let name = wb.agent.display_name(&sel);
         let Some((_, rt, sid)) = wb.agent.current() else {
             // agent starting / not started: a hint row
-            let l = shape(cx, &format!("Ask {name} anything about this folder. It starts when you send the first message."), m.ui, th.desc_fg);
+            let l = fit(cx, &format!("Ask {name} anything about this folder. It starts when you send the first message."), m.ui, th.desc_fg, cw);
             scene.draw_text_line(&l, Point::new(tr.x + pad, tr.y + m.px(16.0)), m.px(22.0));
             let extras = wb.agent.extras.get(&format!("~{sel}")).cloned().unwrap_or_default();
             let mut y = tr.y + m.px(44.0);
@@ -1757,12 +1757,19 @@ enum TextKind {
 /// The card's content: "Ferrum checked" (computed by Ferrum from ground truth, with the
 /// diff Ferrum recomputed when it could), "The agent reports" (its title, command text and
 /// diff, unchecked), and why it asks. The diff is the card's OWN tool call's, or none.
-fn card_items(_wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
+fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     use ferrum_agent::runtime::DiffSource;
     let p = &c.prompt;
+    // Paths inside the folder are shown relative to it (as VS Code does); the check was made
+    // on the real path and says "inside the workspace" / "OUTSIDE the workspace" itself.
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| ferrum_platform::paths::canonicalize(&r).unwrap_or(r));
+    let short = |t: &str| match &root {
+        Some(r) => t.replace(&format!("{}{}", r.display(), std::path::MAIN_SEPARATOR), ""),
+        None => t.to_string(),
+    };
     let mut out = vec![CardItem::Text("Ferrum checked".into(), TextKind::Head)];
     for f in &p.facts {
-        out.push(CardItem::Text(format!("\u{2022} {f}"), TextKind::Fact));
+        out.push(CardItem::Text(format!("\u{2022} {}", short(f)), TextKind::Fact));
     }
     if p.diff_source == DiffSource::Ferrum && !p.diff.is_empty() {
         out.push(CardItem::Diff(p.diff.clone()));
@@ -1773,7 +1780,7 @@ fn card_items(_wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
             out.push(CardItem::Text("\u{2022} nothing beyond the tool kind".into(), TextKind::Claim));
         }
         for cl in &p.claims {
-            out.push(CardItem::Text(format!("\u{2022} {cl}"), TextKind::Claim));
+            out.push(CardItem::Text(format!("\u{2022} {}", short(cl)), TextKind::Claim));
         }
         if p.diff_source == DiffSource::Agent && !p.diff.is_empty() {
             out.push(CardItem::Diff(p.diff.clone()));
