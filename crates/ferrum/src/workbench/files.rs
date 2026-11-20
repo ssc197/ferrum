@@ -1365,6 +1365,9 @@ impl Workbench {
 
     /// Bookkeeping after a document was written (`Saved` already published).
     pub(super) fn after_saved(&mut self, cx: &mut Cx, id: DocId) {
+        // what Ferrum's own save pipeline wrote is attributed as such in an agent turn's Review
+        let silent = self.save_kinds.get(&id).is_some_and(|k| k.silent());
+        crate::agent::note_saved(self, id, silent);
         self.save_kinds.remove(&id);
         let todo: Vec<AfterSave> = self.after_save.iter().filter(|(d, _)| *d == id).map(|(_, a)| a.clone()).collect();
         self.after_save.retain(|(d, _)| *d != id);

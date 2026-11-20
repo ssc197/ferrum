@@ -483,17 +483,31 @@ pub struct Unannounced {
     pub path: PathBuf,
     pub change: &'static str,
     pub dangerous: Option<&'static str>,
+    /// Written by Ferrum's own save pipeline during the turn ("saved by you" / "saved by
+    /// format on save" / "saved by auto save"): the file still has exactly the stamp the save
+    /// left, so nothing else wrote it after.
+    pub saved: Option<&'static str>,
 }
 
 /// The unattributed changes of `turn` (None: not compared yet), and whether the folder was
 /// larger than the snapshot bound.
 pub fn unannounced(wb: &Workbench, conn: &str, turn: TurnId) -> Option<(Vec<Unannounced>, bool)> {
     let (diffs, truncated) = wb.agent.scans.results.get(&(conn.to_string(), turn))?;
-    let files = wb.agent.rt(conn).and_then(|rt| rt.turn(turn)).map(|t| t.files.clone()).unwrap_or_default();
+    let t = wb.agent.rt(conn).and_then(|rt| rt.turn(turn));
+    let files = t.map(|t| t.files.clone()).unwrap_or_default();
+    let started = t.map(|t| t.started_ms).unwrap_or(0);
     let attributed = |p: &Path| {
         files.contains_key(p) || wb.agent.attribution.records.iter().any(|r| r.conn == conn && r.turn == turn && r.path == p && matches!(r.verdict, Verdict::Agent { .. }))
     };
+    let saved = |d: &Diff| -> Option<&'static str> {
+        let after = d.after?;
+        wb.agent.saves.iter().rev().find(|s| s.path == d.path && s.ms >= started).filter(|s| s.stamp == after).map(|s| s.how)
+    };
     // A dangerous file is listed even when attributed: its change matters by itself.
-    let v = diffs.iter().filter(|d| d.dangerous.is_some() || !attributed(&d.path)).map(|d| Unannounced { path: d.path.clone(), change: d.change.as_str(), dangerous: d.dangerous }).collect();
+    let v = diffs
+        .iter()
+        .filter(|d| d.dangerous.is_some() || !attributed(&d.path))
+        .map(|d| Unannounced { path: d.path.clone(), change: d.change.as_str(), dangerous: d.dangerous, saved: saved(d) })
+        .collect();
     Some((v, *truncated))
 }

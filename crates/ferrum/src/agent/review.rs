@@ -453,6 +453,7 @@ pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> 
     let (v, truncated) = super::guard::unannounced(wb, &conn, turn)?;
     let lines = v
         .iter()
+        .filter(|u| u.saved.is_none())
         .map(|u| {
             let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
             match u.dangerous {
@@ -464,11 +465,29 @@ pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> 
     Some((lines, truncated))
 }
 
+/// What Ferrum's own save pipeline wrote during the turn (attributed with certainty: shown
+/// apart from the unannounced changes, collapsed into one line).
+pub fn saved_lines(wb: &Workbench) -> Option<Vec<String>> {
+    let (conn, turn) = target(wb)?;
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let (v, _) = super::guard::unannounced(wb, &conn, turn)?;
+    Some(
+        v.iter()
+            .filter_map(|u| {
+                let how = u.saved?;
+                let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
+                Some(format!("{rel} \u{2014} {how}{}", if u.dangerous.is_some() { " (a control file)" } else { "" }))
+            })
+            .collect(),
+    )
+}
+
 pub fn dump(wb: &Workbench) -> Value {
     let r = &wb.agent.review;
     let c = r.cache.as_ref();
     json!({
         "unannounced": unannounced_lines(wb).map(|(l, _)| l.into_iter().map(|x| x.0).collect::<Vec<_>>()),
+        "savedInFerrum": saved_lines(wb),
         "generation": r.generation,
         "turn": c.map(|c| c.turn.0),
         "files": c.map(|c| c.review.order.iter().filter_map(|&i| c.review.files.get(i)).map(|f| json!({
@@ -659,6 +678,12 @@ impl SidebarView for ReviewView {
                     if lines.len() > 40 {
                         para(cx, scene, &mut y, &format!("\u{2026} and {} more", lines.len() - 40), th.desc_fg, false);
                     }
+                }
+                if let Some(saved) = saved_lines(wb).filter(|s| !s.is_empty()) {
+                    // attributed with certainty: one collapsed line, never "unannounced"
+                    let names: Vec<String> = saved.iter().map(|l| l.split(" \u{2014} ").next().unwrap_or("").to_string()).collect();
+                    let shown = if names.len() > 6 { format!("{} and {} more", names[..6].join(", "), names.len() - 6) } else { names.join(", ") };
+                    para(cx, scene, &mut y, &format!("Saved in Ferrum during the turn ({}): {shown}", saved.len()), th.desc_fg, false);
                 }
                 if truncated {
                     para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);

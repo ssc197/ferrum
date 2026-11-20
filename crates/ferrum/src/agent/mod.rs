@@ -207,6 +207,19 @@ pub struct AgentService {
     /// process it starts itself.
     pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
     pub next_conn_seq: u64,
+    /// Files Ferrum's own save pipeline wrote (path, the file's stamp right after the write,
+    /// when, how): a turn's Review attributes such a change with certainty when the file
+    /// still has exactly that stamp.
+    pub saves: std::collections::VecDeque<SavedByFerrum>,
+}
+
+/// One write of Ferrum's save pipeline.
+#[derive(Clone, Debug)]
+pub struct SavedByFerrum {
+    pub path: PathBuf,
+    pub stamp: ferrum_agent::manifest::Stamp,
+    pub ms: u64,
+    pub how: &'static str,
 }
 
 impl Default for AgentService {
@@ -250,6 +263,7 @@ impl Default for AgentService {
             scans: Default::default(),
             gates: BTreeMap::new(),
             next_conn_seq: 1,
+            saves: std::collections::VecDeque::new(),
         }
     }
 }
@@ -500,6 +514,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.scans = Default::default();
     wb.agent.project = Default::default();
     wb.agent.gates.clear();
+    wb.agent.saves.clear();
     wb.agent.extras.clear();
     wb.agent.audits.clear();
     wb.agent.focus_card = None;
@@ -601,6 +616,26 @@ pub fn live_turn(wb: &Workbench, now: u64) -> Option<(String, TurnId)> {
         }
     }
     best.map(|(c, t, _)| (c, t))
+}
+
+/// Ferrum's save pipeline wrote document `doc` (`silent`: auto save). Recorded only while
+/// an agent is connected (cheap: one `lstat`), bounded.
+pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
+    if wb.agent.conns.is_empty() {
+        return;
+    }
+    let Some(path) = wb.docs.get(doc).and_then(|d| d.path().map(Path::to_path_buf)) else { return };
+    let Some(stamp) = ferrum_agent::manifest::stamp_of(&path) else { return };
+    let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
+    let how = match (silent, formatted) {
+        (_, true) => "saved by format on save",
+        (true, false) => "saved by auto save",
+        (false, false) => "saved by you",
+    };
+    wb.agent.saves.push_back(SavedByFerrum { path, stamp, ms: ferrum_agent::util::now_ms(), how });
+    while wb.agent.saves.len() > 512 {
+        wb.agent.saves.pop_front();
+    }
 }
 
 /// Attach an editor-side note to a turn (shown in the activity and the turn summary).

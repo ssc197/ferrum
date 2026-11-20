@@ -556,3 +556,32 @@ fn walk_names(d: &Path) -> Vec<String> {
     }
     out
 }
+
+/// A file the user saves through Ferrum during a turn is attributed with certainty
+/// ("saved by you"), shown apart, never under "unannounced"; an agent's silent write still is.
+#[test]
+fn saves_by_ferrum_are_attributed_not_unannounced() {
+    let turns = json!([[
+        {"sleep_ms": 2500},
+        {"write_disk": {"path": "$ROOT/agent.txt", "content": "silent\n", "announce": false}},
+        {"text": "done"}
+    ]]);
+    let e = env(true, "claude", turns);
+    std::fs::write(e.ws.join("u.txt"), "mine\n").unwrap();
+    std::fs::write(e.ws.join("agent.txt"), "before\n").unwrap();
+    let s = format!(
+        "{OPEN}{SUBMIT}wait 400\ndrop {}\nwait 400\ntype more \nkey ctrl+s\nwait 300\n{}wait-for 15000 /agent/conns/0/turns/0/scanned == true\ncmd agent.reviewLastTurn\nwait 300\n{}",
+        e.ws.join("u.txt").display(),
+        turn_done(0),
+        dump(&e, "end.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let end = state(&e, "end.json");
+    let review = &end["agent"]["review"];
+    eprintln!("unannounced {} saved {}; u.txt now {:?}", review["unannounced"], review["savedInFerrum"], std::fs::read_to_string(e.ws.join("u.txt")));
+    assert!(std::fs::read_to_string(e.ws.join("u.txt")).unwrap().contains("more"), "the user's save happened");
+    assert!(!review["unannounced"].to_string().contains("u.txt"), "not unannounced");
+    assert!(review["savedInFerrum"].to_string().contains("u.txt \u{2014} saved by you"), "{}", review["savedInFerrum"]);
+    assert!(review["unannounced"].to_string().contains("agent.txt"), "the agent's silent write still is");
+}
