@@ -319,3 +319,195 @@ fn streaming_text_above_a_pending_card_does_not_move_it() {
     assert!(deny_y(&a).is_some());
     assert_eq!(deny_y(&a), deny_y(&b), "the card did not move");
 }
+
+/// More locations than the card shows: the card says how many are not shown (as a
+/// Ferrum-checked fact, OUTSIDE ones counted) and expands in place.
+#[test]
+fn more_paths_than_fit_are_counted_and_expand() {
+    let locs: Vec<Value> = (0..40).map(|i| json!({"path": format!("$ROOT/f{i}.txt")})).collect();
+    let content: Vec<Value> = (0..3).map(|i| json!({"type": "diff", "path": format!("$ROOT/f{i}.txt"), "oldText": "x\n", "newText": "a\nb\nc\nd\ne\nf\n"})).collect();
+    let steps = json!([
+        {"tool": {"id": "t1", "kind": "edit", "title": "Edit files", "status": "pending", "locations": locs, "content": content}},
+        {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "edit", "title": "Edit files"}}},
+        {"sleep_ms": 3000}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    for i in 0..40 {
+        std::fs::write(e.ws.join(format!("f{i}.txt")), "x\n").unwrap();
+    }
+    let s = format!(
+        "{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}cmd agent.test.expandCard {{\"id\": 1}}\nwait 200\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    let ca = &a["agent"]["cards"][0];
+    let more = ca["notShown"].as_str().unwrap_or("");
+    eprintln!("not shown: {more}; diff lines shown {} of {}", ca["diffLinesShown"], ca["diff"].as_array().map(Vec::len).unwrap_or(0));
+    assert!(more.contains("28 more paths") && more.contains("more diff line") && more.contains("Ferrum checked all of it"), "{more}");
+    let cb = &b["agent"]["cards"][0];
+    assert_eq!(cb["expanded"], true);
+    assert_eq!(cb["diffLinesShown"].as_u64(), cb["diff"].as_array().map(|d| d.len() as u64), "expanded: every line");
+    assert!(cb["notShown"].is_null() || !cb["notShown"].as_str().unwrap_or("").contains("more path"));
+}
+
+/// A writing tool call with a path the policy cannot
+/// resolve (`<folder>/../outside.txt`) is refused like an outside path, never offered.
+#[test]
+fn an_unresolvable_write_path_is_refused() {
+    let steps = json!([
+        {"tool": {"id": "t1", "kind": "edit", "title": "Write", "status": "pending", "locations": [{"path": "$ROOT/../outside.txt"}],
+            "content": [{"type": "diff", "path": "$ROOT/../outside.txt", "newText": "pwned\n"}]}},
+        {"permission": {"tool_id": "t1", "tool_call": {"kind": "edit", "title": "Write"}}},
+        {"text": "after"}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    let s = format!("{OPEN}{SUBMIT}{}{}", turn_done(0), dump(&e, "c.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "c.json");
+    let t = transcript(&st);
+    assert!(st["agent"]["cards"].as_array().is_none_or(|c| c.iter().all(|c| !c["answer"].is_null())), "no live card: {}", st["agent"]["cards"]);
+    assert!(t.contains("reject"), "the agent got the reject answer: {t}");
+}
+
+/// The full command is classified, and the card says how
+/// much of it it does not show.
+#[test]
+fn a_long_command_is_classified_in_full_and_the_card_says_what_is_hidden() {
+    let cmd = format!("echo ok #{}\nrm -rf ~", " ".repeat(50_000));
+    let steps = json!([
+        {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "execute", "title": "Run", "rawInput": {"command": cmd}}}},
+        {"sleep_ms": 2000}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}", dump(&e, "c.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let c = &state(&e, "c.json")["agent"]["cards"][0];
+    let checked = c["checked"].to_string();
+    assert!(checked.contains("Dangerous: segment `rm -rf ~`"), "classified in full: {}", checked.chars().take(600).collect::<String>());
+    assert!(c["notShown"].as_str().unwrap_or("").contains("more characters"), "{}", c["notShown"]);
+}
+
+/// Input fields the card does not render are named, the ones that
+/// change how the action runs are dangerous facts.
+#[test]
+fn m6b_other_inputs_are_listed_and_sandbox_flags_are_dangerous() {
+    let steps = json!([
+        {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "execute", "title": "Run", "rawInput": {"command": "ls", "dangerouslyDisableSandbox": true, "run_in_background": true, "timeout": 5}}}},
+        {"sleep_ms": 2000}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}", dump(&e, "c.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let c = &state(&e, "c.json")["agent"]["cards"][0];
+    let checked = c["checked"].to_string();
+    eprintln!("{checked}");
+    assert!(checked.contains("Dangerous: the agent sent `dangerouslyDisableSandbox: true`"), "{checked}");
+    assert!(checked.contains("Dangerous: the agent sent `run_in_background: true`"), "{checked}");
+    assert!(checked.contains("Other inputs the agent sent (not shown above)") && checked.contains("timeout: 5"), "{checked}");
+    assert_eq!(c["dangerous"], true);
+}
+
+/// The file a pending card's diff was recomputed from changes: the diff is recomputed,
+/// the old card becomes inert and a new one shows the new content (its guard re-armed).
+#[test]
+fn a_file_change_while_a_card_waits_recomputes_its_diff() {
+    let steps = json!([
+        {"tool": {"id": "t1", "kind": "edit", "title": "Edit a.txt", "status": "pending", "locations": [{"path": "$ROOT/a.txt"}],
+            "content": [{"type": "diff", "path": "$ROOT/a.txt", "oldText": "one\n", "newText": "two\n"}]}},
+        {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "edit", "title": "Edit a.txt"}}},
+        {"sleep_ms": 800},
+        {"write_disk": {"path": "$ROOT/a.txt", "content": "one\none\n", "announce": false}},
+        {"text": "touched"},
+        {"sleep_ms": 3000}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    std::fs::write(e.ws.join("a.txt"), "one\n").unwrap();
+    let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\nwait-for 15000 /agent/conns/0/transcript contains \"touched\"\nwait 500\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let cards = state(&e, "a.json")["agent"]["cards"].as_array().cloned().unwrap_or_default();
+    eprintln!("{}", cards.iter().map(|c| format!("{} {} {}", c["id"], c["answer"], c["diff"])).collect::<Vec<_>>().join(" | "));
+    let live: Vec<&Value> = cards.iter().filter(|c| c["answer"].is_null()).collect();
+    assert_eq!(live.len(), 1, "one live card");
+    assert!(live[0]["checked"].to_string().contains("occurs more than once"), "the live card is recomputed against the new file: {}", live[0]["checked"]);
+    assert!(cards.iter().any(|c| c["answer"].as_str().unwrap_or("").contains("the file changed")), "the old card is inert");
+}
+
+/// The native bridges' binaries (built by `cargo build --workspace --bins`), beside ferrum.
+fn sibling_bin(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_BIN_EXE_ferrum")).with_file_name(name)
+}
+
+/// Through the Codex bridge: a mode the user picks is applied to the next turn
+/// (`turn/start` carries its policy), never another one.
+#[test]
+fn codex_mode_pick_is_applied_per_turn() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(sibling_bin("ferrum-fake-codex"), bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
+    let log = e.root.join("codex.log");
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}{}cmd workbench.action.chat.selectMode\nwait 200\ntype Read-only\nwait 200\nkey enter\nwait-for 15000 /agent/conns/0/mode == \"read-only\"\n{SUBMIT}{}{}",
+        turn_done(0),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, &s).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
+        .env("FAKE_CODEX_LOG", &log)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let l = std::fs::read_to_string(&log).unwrap_or_default();
+    let starts: Vec<&str> = l.lines().filter(|x| x.contains("\"turn/start\"")).collect();
+    eprintln!("{}", starts.join("\n"));
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].contains("workspaceWrite") && starts[1].contains("readOnly"), "the picked mode applies from the next turn");
+}
+
+/// Through the Claude bridge: a mode switch the CLI refuses changes nothing (the
+/// session keeps the mode the CLI confirmed), and the next message runs there.
+#[test]
+fn claude_refused_mode_switch_changes_nothing() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(sibling_bin("fake_claude"), bin.join("claude")).unwrap();
+    let script = e.root.join("claude.json");
+    std::fs::write(&script, json!({"set_mode": "error", "turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
+    let log = e.root.join("claude.log");
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SUBMIT}{}cmd workbench.action.chat.selectMode\nwait 200\ntype Plan\nwait 200\nkey enter\nwait 1500\n{}{SUBMIT}{}{}",
+        turn_done(0),
+        dump(&e, "m.json"),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, &s).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
+        .env("FAKE_CLAUDE_SCRIPT", &script).env("FAKE_CLAUDE_LOG", &log)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let m = state(&e, "m.json");
+    let a = state(&e, "a.json");
+    let mode0 = m["agent"]["conns"][0]["mode"].clone();
+    eprintln!("mode after the refused pick: {mode0}; after the turn {}", a["agent"]["conns"][0]["mode"]);
+    assert_ne!(mode0, "plan", "the refused mode is not shown as current");
+    assert_eq!(a["agent"]["conns"][0]["mode"], mode0);
+    assert!(a["agent"]["conns"][0]["transcript"].to_string().contains("two"));
+}

@@ -26,11 +26,11 @@ use std::time::Duration;
 use ferrum_agent::activity::{Entry, Kind, Provenance, Status, TurnId};
 use ferrum_agent::audit::Flag;
 use ferrum_agent::protocol::{PermissionKind, ToolContent, ToolKind, ToolStatus};
-use ferrum_agent::runtime::{Choice, PromptId, TranscriptItem};
+use ferrum_agent::runtime::{Choice, TranscriptItem};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, ShapedLine, TextStyle};
 use serde_json::{Value, json};
 
-use super::{Avail, Extra, VIEW_ID};
+use super::{Avail, CardId, Extra, VIEW_ID};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::lsp::markdown::{self, Laid};
@@ -61,7 +61,9 @@ enum Act {
     ToggleThought(usize),
     Open(PathBuf, u32),
     /// A card button: the prompt and the option's identity (never a position).
-    Card(PromptId, Choice),
+    Card(CardId, Choice),
+    /// Show everything a card holds (paths, diff lines, command text it hides).
+    ExpandCard(CardId),
     Copy(String),
     Refresh,
     ToggleActivity,
@@ -120,10 +122,10 @@ pub struct ChatView {
     pub attachments: Vec<Attachment>,
     /// The card button a deliberate focus move landed on after that card's input guard
     /// (an allow option takes Enter only then). Cleared whenever the card is re-armed.
-    card_moved: Option<(PromptId, Choice)>,
+    card_moved: Option<(CardId, Choice)>,
     /// What each card looked like when last painted (content signature, place on screen):
     /// any change re-arms its input guard.
-    card_layout: HashMap<PromptId, (u64, [i32; 4])>,
+    card_layout: HashMap<CardId, (u64, [i32; 4])>,
     catchup_open: bool,
     last_width: f32,
     session_seen: Option<String>,
@@ -1037,14 +1039,14 @@ pub fn link_allowed(wb: &Workbench, p: &std::path::Path) -> bool {
 }
 
 /// A click on a card option counts only when its press came after the guard.
-fn card_press_ok(wb: &Workbench, pid: PromptId, pressed_at: Duration) -> bool {
+fn card_press_ok(wb: &Workbench, pid: CardId, pressed_at: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
     c.answer.is_none() && c.shown_at.is_some_and(|s| pressed_at >= s + crate::modal::INPUT_GUARD)
 }
 
 /// Enter on a card option: after the guard; an option that may allow only when a
 /// deliberate focus move made after the guard landed on exactly this option.
-fn card_key_ok(wb: &Workbench, pid: PromptId, choice: &Choice, moved_here_after_guard: bool, now: Duration) -> bool {
+fn card_key_ok(wb: &Workbench, pid: CardId, choice: &Choice, moved_here_after_guard: bool, now: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
     if c.answer.is_some() || c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD) {
         return false;
@@ -1106,6 +1108,12 @@ impl ChatView {
                 }
             }
             Act::Card(pid, choice) => super::answer(wb, pid, &choice),
+            Act::ExpandCard(pid) => {
+                if let Some(c) = wb.agent.cards.get_mut(&pid) {
+                    c.expanded = !c.expanded;
+                }
+                wb.agent.chat_dirty = true;
+            }
             Act::Copy(t) => cx.clipboard_set(t),
             Act::Refresh => super::ensure_detect(wb, true),
             Act::ToggleActivity => self.activity_open = !self.activity_open,
@@ -1278,7 +1286,7 @@ impl ChatView {
             // agent starting / not started: a hint row
             let l = fit(cx, &format!("Ask {name} anything about this folder. It starts when you send the first message."), m.ui, th.desc_fg, cw);
             scene.draw_text_line(&l, Point::new(tr.x + pad, tr.y + m.px(16.0)), m.px(22.0));
-            let extras = wb.agent.extras.get(&format!("~{sel}")).cloned().unwrap_or_default();
+            let extras = wb.agent.extras.get(&super::extras_key(&sel, &format!("~{sel}"))).cloned().unwrap_or_default();
             let mut y = tr.y + m.px(44.0);
             for (_, e) in extras {
                 if let Extra::Error(t) | Extra::Notice(t) = e {
@@ -1300,7 +1308,7 @@ impl ChatView {
             self.stick_bottom = true;
         }
         let Some(sess) = rt.session(&sid) else { return };
-        let extras = wb.agent.extras.get(&sid).cloned().unwrap_or_default();
+        let extras = wb.agent.extras.get(&super::extras_key(&sel, &sid)).cloned().unwrap_or_default();
         let running = rt.running_turn().is_some_and(|t| t.session == sid);
         let caps = super::caps(wb, &sel);
         // Rows: (kind, height) computed first (heights cached), then painted when visible.
@@ -1401,7 +1409,7 @@ impl ChatView {
         let max = (total - tr.h).max(0.0);
         // A pending request already on screen holds the scroll: new output below it never
         // moves it (a move would re-arm its guard, see below).
-        let hold = wb.agent.cards.values().any(|c| c.session == sid && c.answer.is_none() && c.shown_at.is_some());
+        let hold = wb.agent.cards.values().any(|c| c.conn == sel && c.session == sid && c.answer.is_none() && c.shown_at.is_some());
         if self.stick_bottom && !hold {
             self.scroll = max;
         }
@@ -1409,8 +1417,8 @@ impl ChatView {
         let mut y = tr.y + m.px(4.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
-        let mut newly_shown: Vec<PromptId> = Vec::new();
-        let mut rearm: Vec<PromptId> = Vec::new();
+        let mut newly_shown: Vec<CardId> = Vec::new();
+        let mut rearm: Vec<CardId> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
             let h = heights[ri];
             let visible = y + h >= tr.y && y <= tr.bottom();
@@ -1693,12 +1701,13 @@ impl ChatView {
                 }
                 CardItem::Diff(lines) => {
                     let code = (m.editor_font - 1.5).max(8.0);
-                    let dh = lines.len().min(12) as f32 * m.px(17.0) + m.px(6.0);
+                    // card_items bounded the lines (and said what it left out)
+                    let dh = lines.len() as f32 * m.px(17.0) + m.px(6.0);
                     let dr = Rect::new(x, y + m.px(2.0), inner, dh);
                     scene.fill_rounded(dr, 3.0, th.editor_bg);
                     let mut yy = dr.y + m.px(3.0);
                     scene.push_clip(dr);
-                    for (t, k) in lines.iter().take(12) {
+                    for (t, k) in lines.iter() {
                         let bg = match k {
                             '+' => th.git_added.fade(0.2),
                             '-' => th.git_deleted.fade(0.2),
@@ -1713,6 +1722,17 @@ impl ChatView {
                     }
                     scene.pop_clip();
                     y += dh + m.px(6.0);
+                }
+                CardItem::More(text, expanded) => {
+                    let st = markdown::Style { th, m: &m, fg: if expanded { th.fg } else { th.error_fg }, default_lang: None };
+                    let l = markdown::layout(cx, &markdown::plain(&text), &st, inner);
+                    markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
+                    y += l.height + m.px(2.0);
+                    let label = if expanded { "Show Less" } else { "Show All" };
+                    let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+                    let cid = super::card_id(wb, &c.conn, c.prompt.id);
+                    self.button(scene, cx, wb, Rect::new(x, y, w.min(inner), m.px(24.0)), label, Act::ExpandCard(cid), false, true);
+                    y += m.px(28.0);
                 }
             }
         }
@@ -1731,7 +1751,7 @@ impl ChatView {
             }
             let br = Rect::new(bx, by, w.min(inner), bh);
             let primary = choice == Choice::Deny;
-            self.button(scene, cx, wb, br, &label, Act::Card(c.prompt.id, choice), primary, !guarded);
+            self.button(scene, cx, wb, br, &label, Act::Card(super::card_id(wb, &c.conn, c.prompt.id), choice), primary, !guarded);
             bx += w + m.px(6.0);
         }
         if labels.iter().any(|l| l.starts_with("Always")) {
@@ -1746,6 +1766,50 @@ impl ChatView {
 enum CardItem {
     Text(String, TextKind),
     Diff(Vec<(String, char)>),
+    /// The Ferrum-checked fact of what the card does not show (with Show All / Show Less);
+    /// `true`: expanded.
+    More(String, bool),
+}
+
+/// Display bounds of a card while not expanded. EVERYTHING is checked by Ferrum; what a
+/// bound leaves out is counted in a Ferrum-checked fact with a way to show it.
+const CARD_PATHS: usize = 12;
+const CARD_DIFF_LINES: usize = 12;
+const CARD_TEXT_CHARS: usize = 600;
+
+/// `t` cut to `CARD_TEXT_CHARS` (unless expanded); the characters left out are counted.
+fn cap_text(t: &str, expanded: bool, hidden: &mut usize) -> String {
+    let n = t.chars().count();
+    if expanded || n <= CARD_TEXT_CHARS {
+        return t.to_string();
+    }
+    *hidden += n - CARD_TEXT_CHARS;
+    t.chars().take(CARD_TEXT_CHARS).collect::<String>() + "\u{2026}"
+}
+
+/// Strip the folder `root` (+ separator) from paths in `t` where a path starts (start of
+/// the text or after a space, quote, bracket or backquote): a prefix strip of each path,
+/// never a substring replace inside another path.
+pub fn shorten_paths(t: &str, root: &str) -> String {
+    let pre = format!("{root}{}", std::path::MAIN_SEPARATOR);
+    if root.is_empty() || !t.contains(&pre) {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i..].starts_with(&pre) {
+            let prev = t[..i].chars().next_back();
+            if prev.is_none_or(|c| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | '[' | '{' | '\u{201c}')) {
+                i += pre.len();
+                continue;
+            }
+        }
+        let c = t[i..].chars().next().expect("char");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1765,16 +1829,38 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     // Paths inside the folder are shown relative to it (as VS Code does); the check was made
     // on the real path and says "inside the workspace" / "OUTSIDE the workspace" itself.
     let root = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| ferrum_platform::paths::canonicalize(&r).unwrap_or(r));
-    let short = |t: &str| match &root {
-        Some(r) => t.replace(&format!("{}{}", r.display(), std::path::MAIN_SEPARATOR), ""),
-        None => t.to_string(),
-    };
+    let rs = root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+    let short = |t: &str| shorten_paths(t, &rs);
+    let ex = c.expanded;
+    let (mut hid_paths, mut hid_outside, mut hid_lines, mut hid_files, mut hid_chars) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut out = vec![CardItem::Text("Ferrum checked".into(), TextKind::Head)];
-    for f in &p.facts {
-        out.push(CardItem::Text(format!("\u{2022} {}", short(f)), TextKind::Fact));
+    // path facts: the ones outside the workspace first, at most CARD_PATHS unless expanded
+    let is_path = |f: &str| f.starts_with("Writes: ") || f.starts_with("Uses: ");
+    let mut paths: Vec<&String> = p.facts.iter().filter(|f| is_path(f)).collect();
+    paths.sort_by_key(|f| !f.contains("OUTSIDE"));
+    let shown_paths = if ex { paths.len() } else { paths.len().min(CARD_PATHS) };
+    for f in &paths[shown_paths..] {
+        hid_paths += 1;
+        if f.contains("OUTSIDE") {
+            hid_outside += 1;
+        }
     }
+    for f in paths.iter().take(shown_paths) {
+        out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(f), ex, &mut hid_chars)), TextKind::Fact));
+    }
+    for f in p.facts.iter().filter(|f| !is_path(f)) {
+        out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(f), ex, &mut hid_chars)), TextKind::Fact));
+    }
+    let diff_shown = |d: &[(String, char)], hid_lines: &mut usize, hid_files: &mut usize| -> Vec<(String, char)> {
+        if ex || d.len() <= CARD_DIFF_LINES {
+            return d.to_vec();
+        }
+        *hid_lines += d[CARD_DIFF_LINES..].iter().filter(|l| l.1 != 'f').count();
+        *hid_files += d[CARD_DIFF_LINES..].iter().filter(|l| l.1 == 'f').count();
+        d[..CARD_DIFF_LINES].to_vec()
+    };
     if p.diff_source == DiffSource::Ferrum && !p.diff.is_empty() {
-        out.push(CardItem::Diff(p.diff.clone()));
+        out.push(CardItem::Diff(diff_shown(&p.diff, &mut hid_lines, &mut hid_files)));
     }
     if p.agent_side {
         out.push(CardItem::Text(format!("{name} reports (not checked by Ferrum)"), TextKind::Head));
@@ -1782,10 +1868,10 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
             out.push(CardItem::Text("\u{2022} nothing beyond the tool kind".into(), TextKind::Claim));
         }
         for cl in &p.claims {
-            out.push(CardItem::Text(format!("\u{2022} {}", short(cl)), TextKind::Claim));
+            out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(cl), ex, &mut hid_chars)), TextKind::Claim));
         }
         if p.diff_source == DiffSource::Agent && !p.diff.is_empty() {
-            out.push(CardItem::Diff(p.diff.clone()));
+            out.push(CardItem::Diff(diff_shown(&p.diff, &mut hid_lines, &mut hid_files)));
         }
         out.push(CardItem::Text(
             format!("Why you are asked: {name} asks before this kind of action in its current mode. If you allow it, {name} performs the action itself; if you deny it, Ferrum relies on {name} honouring the answer."),
@@ -1793,14 +1879,42 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
         ));
     } else {
         for cl in &p.claims {
-            out.push(CardItem::Text(format!("\u{2022} {cl}"), TextKind::Claim));
+            out.push(CardItem::Text(format!("\u{2022} {}", cap_text(cl, ex, &mut hid_chars)), TextKind::Claim));
         }
         out.push(CardItem::Text("Why you are asked: Ferrum's policy for this action (see the checks above). Ferrum performs it only if you allow it.".into(), TextKind::Note));
+    }
+    // What the bounds left out: a Ferrum-checked fact (dangerous: Allow still needs the
+    // deliberate move), placed before the buttons, with a way to see it all.
+    let mut parts = Vec::new();
+    if hid_paths > 0 {
+        parts.push(format!("{hid_paths} more path{}{}", if hid_paths == 1 { "" } else { "s" }, if hid_outside > 0 { format!(" ({hid_outside} OUTSIDE the workspace)") } else { String::new() }));
+    }
+    if hid_lines > 0 || hid_files > 0 {
+        parts.push(format!("{hid_lines} more diff line{}{}", if hid_lines == 1 { "" } else { "s" }, if hid_files > 0 { format!(" in {hid_files} more file{}", if hid_files == 1 { "" } else { "s" }) } else { String::new() }));
+    }
+    if hid_chars > 0 {
+        parts.push(format!("{hid_chars} more characters of text (command, paths, reports)"));
+    }
+    if !parts.is_empty() {
+        let at = out.iter().rposition(|i| matches!(i, CardItem::Text(_, TextKind::Note))).unwrap_or(out.len());
+        out.insert(at, CardItem::More(format!("Dangerous: not shown here: {}. Ferrum checked all of it (the policy ran over every path and diff; the command was classified in full).", parts.join(", ")), false));
+    } else if ex {
+        let at = out.iter().rposition(|i| matches!(i, CardItem::Text(_, TextKind::Note))).unwrap_or(out.len());
+        out.insert(at, CardItem::More("Showing everything Ferrum checked.".into(), true));
     }
     out
 }
 
 /// The diff a card shows: its own tool call's (captured when the request arrived), or none.
+/// The card's "not shown here" fact and the diff lines it shows (dump-state).
+pub fn card_shown(wb: &Workbench, c: &super::Card) -> (Option<String>, usize) {
+    let name = wb.agent.display_name(&c.conn);
+    let items = card_items(wb, c, &name);
+    let more = items.iter().find_map(|i| if let CardItem::More(t, _) = i { Some(t.clone()) } else { None });
+    let lines = items.iter().map(|i| if let CardItem::Diff(l) = i { l.len() } else { 0 }).sum();
+    (more, lines)
+}
+
 pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
     c.prompt.diff.clone()
 }
@@ -1818,7 +1932,8 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     for item in card_items(wb, c, &name) {
         match item {
             CardItem::Text(t, _) => h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0),
-            CardItem::Diff(lines) => h += lines.len().min(12) as f32 * m.px(17.0) + m.px(14.0),
+            CardItem::Diff(lines) => h += lines.len() as f32 * m.px(17.0) + m.px(14.0),
+            CardItem::More(t, _) => h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0) + m.px(28.0),
         }
     }
     // the option rows, wrapped like the paint does
@@ -2009,7 +2124,7 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
         if let Some(c) = wb.agent.conns.get_mut(&id)
             && c.held.is_some()
         {
-            c.release_held = true;
+            c.release_held = Some(m.clone());
         }
         super::with_rt(wb, &id, |rt, _| rt.set_mode(&sid, &m));
     });
