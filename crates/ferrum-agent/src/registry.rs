@@ -164,6 +164,72 @@ pub fn builtin() -> Vec<AgentEntry> {
     ]
 }
 
+/// What Ferrum asks of an agent at launch to limit the project's own configuration
+/// Agent-neutral; each registry entry maps what its launch
+/// interface VERIFIABLY supports ([`launch_limits_mapping`]); unmapped items are listed as
+/// such and covered by the project-configuration warning shown before the first start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchLimits {
+    /// Read settings from the user's own configuration only (not the project's / local).
+    pub user_settings_only: bool,
+    /// Run no hooks (commands configured to run on agent events).
+    pub no_hooks: bool,
+    /// Built-in tools to switch off, by the agent's own tool names.
+    pub disabled_tools: Vec<String>,
+    /// Start every session in the most restrictive mode the agent offers (inline edits) /
+    /// the mode that asks before changes (chat).
+    pub restrictive_mode: bool,
+}
+
+impl Default for LaunchLimits {
+    fn default() -> Self {
+        LaunchLimits { user_settings_only: true, no_hooks: true, disabled_tools: Vec::new(), restrictive_mode: true }
+    }
+}
+
+/// How one limit is applied for an agent: `Some(how)` when mapped, `None` with the reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitMapping {
+    pub limit: &'static str,
+    pub mapped: Option<String>,
+    pub why: String,
+}
+
+/// The mapping of [`LaunchLimits`] for `entry` (shown in the docs and the warning). Nothing is
+/// guessed: the ACP adapters in use (`claude-agent-acp`, `codex-acp`) have no verified argv /
+/// environment switch for setting sources, hooks or tool disables (Claude's adapter takes
+/// such options only through `session/new` `_meta`, which Ferrum does not use: the native
+/// bridges of the next work item replace the adapters).
+pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
+    let adapter = match entry.id.as_str() {
+        "claude-code" => "claude-agent-acp",
+        "codex" => "codex-acp",
+        _ => "this agent",
+    };
+    let unmapped = |limit: &'static str| LimitMapping {
+        limit,
+        mapped: None,
+        why: format!("not mapped: {adapter} has no verified launch argument or environment variable for it"),
+    };
+    let modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect::<Vec<_>>() } else { entry.quirks.restrictive_modes.clone() };
+    vec![
+        unmapped("settings from the user only"),
+        unmapped("no hooks"),
+        unmapped("disabled tools"),
+        LimitMapping {
+            limit: "restrictive mode",
+            mapped: (!modes.is_empty() || entry.quirks.preferred_mode.is_some()).then(|| {
+                format!(
+                    "session/set_mode after session/new: chat `{}`, inline edits the first offered of `{}` (refused when none can be set)",
+                    entry.quirks.preferred_mode.clone().unwrap_or_else(|| "-".into()),
+                    modes.join("`, `")
+                )
+            }),
+            why: "ACP session/set_mode (verified with the fake agent and, for chat, the real adapters)".into(),
+        },
+    ]
+}
+
 /// Merge USER-settings entries (`agent.customAgents`: a list of objects with `id`,
 /// `name`, `command`, `args`, `env`, `preferredMode`, `usesClientFs`,
 /// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
