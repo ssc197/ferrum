@@ -141,6 +141,8 @@ pub struct ScmShared {
     pub remote_heads: HashMap<ferrum_remote::RemotePath, (Option<String>, Option<Arc<String>>)>,
     pub remote_heads_wanted: std::cell::RefCell<Vec<ferrum_remote::RemotePath>>,
     pub remote_heads_pending: std::collections::HashSet<ferrum_remote::RemotePath>,
+    /// The window's host is unreachable (`Host::offline`): views show nothing that looks live.
+    pub offline: bool,
 }
 
 /// The two halves of a remote diff view (`None` = not here yet; `Some(None)` = absent).
@@ -162,6 +164,10 @@ impl ScmShared {
     }
 
     pub fn status_count(&self) -> usize {
+        // Disconnected from the remote host: no badge (the count would look live).
+        if self.offline {
+            return 0;
+        }
         self.state
             .as_ref()
             .map(|s| s.statuses.values().filter(|st| st.kind != GitStatusKind::Ignored).count())
@@ -191,6 +197,7 @@ pub fn install(wb: &mut Workbench) {
         remote_heads: HashMap::new(),
         remote_heads_wanted: Default::default(),
         remote_heads_pending: Default::default(),
+        offline: false,
     }));
     wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
     wb.add_extension(Box::new(Controller { s: shared.clone() }));
@@ -432,6 +439,11 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
     {
         let mut sh = shared.borrow_mut();
         sh.colors = Colors::of(wb);
+        let offline = wb.host.offline().is_some();
+        if sh.offline != offline {
+            sh.offline = offline;
+            redraw = true;
+        }
         let root = wb.workspace.as_ref().map(|w| w.root.clone());
         let generation = wb.workspace.as_ref().map(|w| w.generation);
         if root != sh.root || generation != sh.generation {

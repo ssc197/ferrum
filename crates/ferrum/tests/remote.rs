@@ -345,6 +345,8 @@ fn disconnect_shows_the_banner_and_reconnect_restores_the_workspace() {
     assert_eq!(toast["buttons"], serde_json::json!(["Reconnect", "Close Remote"]));
     assert_eq!(toast["sticky"], true);
     assert_eq!(d["remote"]["generation"], 1);
+    // The Source Control badge does not show a stale count while disconnected.
+    assert_eq!(d["sidebarViews"][2]["state"]["badge"], 0, "{}", d["sidebarViews"][2]["state"]);
     assert!(r.state["notifications"].as_array().unwrap().iter().any(|n| n == "Reconnected to WSL: Ubuntu."));
     assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.disconnected"));
 }
