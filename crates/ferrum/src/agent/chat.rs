@@ -129,6 +129,8 @@ pub struct ChatView {
     session_seen: Option<String>,
     /// Card option labels as shown (dump-state).
     shown_cards: Vec<Value>,
+    /// Agent-supplied paths checked for links (policy + regular file), per session.
+    link_ok: HashMap<PathBuf, bool>,
 }
 
 impl ChatView {
@@ -161,6 +163,7 @@ impl ChatView {
             last_width: 0.0,
             session_seen: None,
             shown_cards: Vec::new(),
+            link_ok: HashMap::new(),
         }
     }
 }
@@ -426,6 +429,20 @@ impl ChatView {
     fn push(&mut self, r: Rect, a: Act) -> usize {
         self.acts.push((r, a));
         self.acts.len() - 1
+    }
+
+    /// May an agent-supplied path be offered as a link? Only what the agent's policy may
+    /// show (inside the folder, not editor / credential data) and only a regular file
+    /// (never a FIFO, device or directory). Cached per path for the session.
+    fn link_allowed(&mut self, wb: &Workbench, p: &std::path::Path) -> bool {
+        if let Some(ok) = self.link_ok.get(p) {
+            return *ok;
+        }
+        let ok = link_allowed(wb, p);
+        if self.link_ok.len() < 4096 {
+            self.link_ok.insert(p.to_path_buf(), ok);
+        }
+        ok
     }
 
     fn is_hot(&self, i: usize) -> bool {
@@ -1000,6 +1017,13 @@ impl SidebarView for ChatView {
     }
 }
 
+/// See [`ChatView::link_allowed`].
+pub fn link_allowed(wb: &Workbench, p: &std::path::Path) -> bool {
+    let sel = wb.agent.selected.clone();
+    let Some(rt) = wb.agent.rt(&sel) else { return false };
+    rt.policy().may_show(rt.fs(), p) && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
 /// A click on a card option counts only when its press came after the guard.
 fn card_press_ok(wb: &Workbench, pid: PromptId, pressed_at: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
@@ -1061,6 +1085,7 @@ impl ChatView {
                     self.expanded_thoughts.insert(i);
                 }
             }
+            Act::Open(p, _) if !link_allowed(wb, &p) => {}
             Act::Open(p, line) => {
                 // A click moves focus to the file; Enter from the chat keeps typing focus here.
                 wb.open_file(cx, &p, OpenOptions { preview: true, goto: Some((line.max(1), 1)), focus: clicked, ..Default::default() });
@@ -1184,9 +1209,10 @@ impl ChatView {
         let mut y = body.y - scroll + first as f32 * row_h;
         let mut rows: Vec<ActRow> = Vec::new();
         let visible_rows = (body_h / row_h).ceil() as usize + 1;
-        for e in entries.iter().skip(first).take(visible_rows) {
+        let visible: Vec<&Entry> = entries.iter().skip(first).take(visible_rows).copied().collect();
+        for e in visible {
             let text = entry_text(wb, e).unwrap_or_default();
-            let loc = e.location.as_ref().map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
+            let loc = e.location.as_ref().filter(|l| self.link_allowed(wb, &l.path)).map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
             let flag = audit.flags.iter().find(|f| f.evidence.contains(&e.id)).map(|f| flag_text(wb, &f.flag));
             let time = format!("+{:.1}s", e.at_ms.saturating_sub(t0) as f64 / 1000.0);
             rows.push((format!("{text}  {time}"), Some(e.status), provenance_label(e), loc, flag, th.fg));
@@ -1254,6 +1280,7 @@ impl ChatView {
         let sid = sid.to_string();
         if self.session_seen.as_deref() != Some(&sid) {
             self.session_seen = Some(sid.clone());
+            self.link_ok.clear();
             self.cache.clear();
             self.scroll = 0.0;
             self.stick_bottom = true;
@@ -1484,7 +1511,7 @@ impl ChatView {
                                 let l = fit(cx, &t, m.ui_small, th.warning_icon, cw - m.px(8.0));
                                 let loc = f.evidence.first().and_then(|e| rt.activity().get(*e)).and_then(|e| e.location.clone());
                                 let rr = Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0));
-                                if let Some(lc) = loc {
+                                if let Some(lc) = loc.filter(|l| self.link_allowed(wb, &l.path)) {
                                     let k = self.push(rr, Act::Open(lc.path.clone(), lc.lines.map_or(1, |r| r.start + 1)));
                                     if self.is_hot(k) || self.is_focus(k) {
                                         scene.fill_rect(rr, th.list_hover_bg);
@@ -1573,6 +1600,7 @@ impl ChatView {
         let lw = loc_text.as_ref().map(|t| shape(cx, t, m.ui_small, th.desc_fg).width().min(avail * 0.45)).unwrap_or(0.0);
         let tl = fit(cx, &title, m.ui_small + 1.0, th.fg, avail - lw - m.px(8.0));
         scene.draw_text_line(&tl, Point::new(row.x + m.px(22.0), row.y), row.h);
+        let loc = loc.filter(|l| self.link_allowed(wb, &l.path));
         if let (Some(t), Some(l)) = (loc_text, loc) {
             let link_c = th.get("textLink.foreground", if th.dark { Color::rgb(0x3794ff) } else { Color::rgb(0x006ab1) });
             let ll = fit(cx, &t, m.ui_small, link_c, lw);
