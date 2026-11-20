@@ -1073,6 +1073,7 @@ impl Workbench {
             "wakes": self.wakes,
         });
         out["benchType"] = self.bench_type.clone().unwrap_or(Value::Null);
+        out["terminalDefault"] = crate::terminal::default_shell_json(self);
         out["toasts"] = Value::Array(toasts);
         out["dialog"] = self.dialogs.dump();
         out["timers"] = json!(self.timers.list.iter().map(|t| t.1).collect::<Vec<_>>());

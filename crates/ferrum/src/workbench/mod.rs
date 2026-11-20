@@ -325,6 +325,9 @@ pub struct Workbench {
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
+    /// The next local folder open skips the "reopen in WSL?" check ("Reopen Folder in
+    /// Windows" was chosen).
+    pub skip_wsl_prompt: bool,
     /// Scripted `bench-type`: the last run's keypress-to-frame statistics.
     pub bench_type: Option<serde_json::Value>,
     pub window_focused: bool,
@@ -463,6 +466,7 @@ impl Workbench {
             headless: start.headless,
             quit_requested: false,
             keep_journals_at_exit: false,
+            skip_wsl_prompt: false,
             bench_type: None,
             window_focused: true,
             started: Instant::now(),

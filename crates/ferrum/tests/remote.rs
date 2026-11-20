@@ -1230,3 +1230,38 @@ fn idle_remote_window_with_documents_and_a_language_server_does_not_wake() {
     assert_eq!((sent, recv), (0, 0), "bytes moved on an idle link");
     assert_eq!(r.state["lsp"]["docs"].as_array().unwrap().len(), 1, "main.rs is open on the language server");
 }
+
+/// Every way to open a terminal in a connected WSL window yields a terminal INSIDE the
+/// distro (toggle, New Terminal, Ctrl+Shift+`, Run Selected Text, the restored panel's
+/// placeholder); only "Create New Local Terminal" gives a local shell, named `(local)`.
+/// Windows shell settings never choose the distro's shell.
+#[test]
+fn every_terminal_entry_point_in_a_wsl_window_is_remote() {
+    let e = env();
+    record_remote_trust(&e, false);
+    std::fs::write(
+        e.cfg.join("settings.json"),
+        r#"{ "terminal.integrated.shell.windows": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "terminal.integrated.defaultProfile.windows": "PowerShell" }"#,
+    )
+    .unwrap();
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "assert-state /terminalDefault/remote true\n\
+         cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         cmd workbench.action.terminal.new\nwait-for 20000 /panelViews/1/state/tabs/1/pid > 0\n\
+         key ctrl+shift+`\nwait-for 20000 /panelViews/1/state/tabs/2/pid > 0\n\
+         {}key ctrl+a\ncmd workbench.action.terminal.runSelectedText\nwait-for 20000 /panelViews/1/state/tabs/2/pid > 0\n\
+         cmd workbench.action.terminal.newLocal\nwait-for 20000 /panelViews/1/state/tabs/3/pid > 0",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["panelViews"][1]["state"]);
+    let tabs = r.state["panelViews"][1]["state"]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 4, "{tabs:?}");
+    for t in &tabs[..3] {
+        assert_eq!(t["remote"], true, "{t}");
+        assert!(!t["title"].as_str().unwrap_or("").contains("local"), "{t}");
+    }
+    assert_eq!(tabs[3]["remote"], false);
+    assert!(tabs[3]["title"].as_str().unwrap().ends_with("(local)"));
+}

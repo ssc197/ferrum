@@ -163,10 +163,6 @@ impl Workbench {
     }
 
     pub fn request_open_folder(&mut self, cx: &mut Cx, root: &Path, restore: bool) {
-        // `\\wsl$\<distro>\...`: offer (or, by the user's choice, do) a reopen in WSL.
-        if crate::host::ui::check_unc_open(self, cx, root) {
-            return;
-        }
         if self.host.is_remote() {
             // A local folder in a remote window: back to the local host.
             self.switch_host(cx, crate::host::ui::HostTarget::Local(Some(root.to_path_buf())));
@@ -187,6 +183,13 @@ impl Workbench {
 
     /// Replace the workspace. Only called once nothing unsaved would be lost.
     fn open_folder_now(&mut self, cx: &mut Cx, root: &Path, restore: bool) {
+        // A folder inside a WSL distribution (`\\wsl$\<distro>\...`, `\\wsl.localhost\...`, a
+        // drive mapped to one): offer (or, by the user's choice, do) a reopen in WSL — from
+        // EVERY way a folder opens (command line, session restore, Open Folder / Recent,
+        // drops). Not right after "Reopen Folder in Windows" (the user just asked for this).
+        if !std::mem::take(&mut self.skip_wsl_prompt) && crate::host::ui::check_unc_open(self, cx, root) {
+            return;
+        }
         let root = crate::docs::normalize_path(root);
         if !root.is_dir() {
             self.notify(Level::Error, &format!("'{}' is not a folder", root.display()));

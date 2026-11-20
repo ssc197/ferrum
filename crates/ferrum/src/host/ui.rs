@@ -43,7 +43,14 @@ pub enum HostTarget {
 pub fn decorate_status(wb: &mut Workbench) {
     let bg = wb.theme.get("statusBarItem.remoteBackground", Color::rgb(0x16825d));
     let fg = wb.theme.get("statusBarItem.remoteForeground", Color::rgb(0xffffff));
+    let in_wsl = local_folder_in_wsl(wb);
     let (text, tooltip) = match &wb.host {
+        // A Windows window on a folder that is inside a distro: an inviting state (VS Code's
+        // remote corner): click -> "Reopen Folder in WSL".
+        Host::Local if in_wsl.is_some() => {
+            let d = in_wsl.as_ref().map(|x| x.0.clone()).unwrap_or_default();
+            ("Open in WSL".to_string(), format!("This folder is in the WSL distribution '{d}': click to reopen it in WSL"))
+        }
         Host::Local => (String::new(), "Open a Remote Window".to_string()),
         Host::Remote(r) => match &r.phase {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
@@ -149,15 +156,23 @@ pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -
             true
         }
         UncAction::Ask { distro, linux } => {
-            let args = json!({ "distro": distro, "path": linux.display() });
+            let key = ferrum_remote::path::remote_key(&distro, &linux);
+            if wb.store.state.wsl_unc_never_folders.iter().any(|k| *k == key) {
+                return false;
+            }
+            let args = json!({ "distro": distro, "path": linux.display(), "key": key });
+            // Sticky: stays until answered (a WSL project opened as a Windows folder is
+            // exactly the case where the user would otherwise never learn about WSL mode).
             wb.toasts.push_keyed(
                 TOAST_UNC,
                 Level::Info,
-                &format!("This folder is in the WSL distribution '{distro}'. Reopen it in WSL to use the distribution's tools, Git and terminal, with fast file access?"),
+                &format!(
+                    "This folder is in the WSL distribution '{distro}'. Reopen it in WSL to use the distribution's tools, language servers, Git and terminal, with fast file access."
+                ),
                 vec![
-                    ToastAction::new("Reopen Folder in WSL", "ferrum.remote.uncReopen", args.clone()),
-                    ToastAction::new("Always", "ferrum.remote.uncAlways", args),
-                    ToastAction::new("Don't Ask Again", "ferrum.remote.uncNever", Value::Null),
+                    ToastAction::new("Reopen in WSL", "ferrum.remote.uncReopen", args.clone()),
+                    ToastAction::new("Not Now", "ferrum.remote.uncNotNow", Value::Null),
+                    ToastAction::new("Don't Ask Again for This Folder", "ferrum.remote.uncNeverFolder", args),
                 ],
                 true,
             );
@@ -166,16 +181,13 @@ pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -
     }
 }
 
-/// The open local folder, if it lives on a WSL share: (distro, Linux path).
-fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
+/// The open local folder, if it lives in a WSL distribution: (distro, Linux path).
+pub fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
     if wb.host.is_remote() {
         return None;
     }
     let root = wb.workspace.as_ref()?.local_root()?;
-    match super::launch::unc_action(&root.to_string_lossy(), UncPref::Ask) {
-        UncAction::Ask { distro, linux } => Some((distro, linux)),
-        _ => None,
-    }
+    super::launch::wsl_location(&root.to_string_lossy())
 }
 
 /// The remote menu (click on the indicator), VS Code's order.
@@ -299,7 +311,10 @@ pub fn register(wb: &mut Workbench) {
                 ferrum_remote::path::wsl_to_windows(f, &r.distro, &auto)
             });
             match target {
-                Some(w) if cfg!(windows) => wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w)))),
+                Some(w) if cfg!(windows) => {
+                    wb.skip_wsl_prompt = true;
+                    wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w))));
+                }
                 _ => wb.notify(Level::Info, "Reopening a WSL folder in Windows needs the Windows build."),
             }
         })
@@ -350,6 +365,19 @@ pub fn register(wb: &mut Workbench) {
         }
     };
     r.register(Command::new("ferrum.remote.uncReopen", "Reopen Folder in WSL", reopen).hidden());
+    r.register(Command::new("ferrum.remote.uncNotNow", "Not Now", |wb, _cx, _| wb.toasts.dismiss_key(TOAST_UNC)).hidden());
+    r.register(
+        Command::new("ferrum.remote.uncNeverFolder", "Don't Ask Again for This Folder", |wb, _cx, a| {
+            if let Some(k) = a.get("key").and_then(Value::as_str)
+                && !wb.store.state.wsl_unc_never_folders.iter().any(|x| x == k)
+            {
+                wb.store.state.wsl_unc_never_folders.push(k.to_string());
+                wb.store.save_in_background();
+            }
+            wb.toasts.dismiss_key(TOAST_UNC);
+        })
+        .hidden(),
+    );
     r.register(
         Command::new("ferrum.remote.uncAlways", "Always Reopen WSL Folders in WSL", move |wb, cx, a| {
             wb.store.state.wsl_unc_choice = Some("always".into());

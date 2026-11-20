@@ -257,7 +257,7 @@ fn strip_wsl_unc<'a>(p: &'a str, distro: &str) -> Option<&'a str> {
 pub fn wsl_unc_distro(win: &str) -> Option<String> {
     let p = win.replace('/', "\\");
     let lower = p.to_ascii_lowercase();
-    for host in ["\\\\wsl$\\", "\\\\wsl.localhost\\"] {
+    for host in ["\\\\wsl$\\", "\\\\wsl.localhost\\", "\\\\?\\unc\\wsl$\\", "\\\\?\\unc\\wsl.localhost\\"] {
         if lower.starts_with(host) {
             let rest = &p[host.len()..];
             let d = rest.split('\\').next().unwrap_or("");

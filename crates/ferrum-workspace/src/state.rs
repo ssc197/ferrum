@@ -59,6 +59,9 @@ pub struct AppState {
     pub dont_show: Vec<String>,
     /// Answer to "this folder is in WSL: reopen it there?" (`always` / `never`; absent: ask).
     pub wsl_unc_choice: Option<String>,
+    /// Folders (`wsl+<distro>:<linux path>` keys) for which the user chose "Don't Ask Again
+    /// for This Folder".
+    pub wsl_unc_never_folders: Vec<String>,
 }
 
 impl AppState {
