@@ -1931,7 +1931,8 @@ struct DirInfo {
 /// raw hash) -> journal folders. Rebuilt by every scan (one entry per leftover folder: the
 /// headers were read anyway), consulted by the loader of every opened file that has no
 /// journal of its own: work stays reachable when paths change.
-static MOVED: Mutex<Option<HashMap<(u64, u128), Vec<PathBuf>>>> = Mutex::new(None);
+type MovedIndex = HashMap<(u64, u128), Vec<PathBuf>>;
+static MOVED: Mutex<Option<MovedIndex>> = Mutex::new(None);
 
 /// The journal folder of a leftover whose file moved to `path` (its bytes are the ones the
 /// journal started from, and exactly one such leftover exists), taken out of the index.

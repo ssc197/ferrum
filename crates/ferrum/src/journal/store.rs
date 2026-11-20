@@ -45,6 +45,7 @@ pub enum Choice {
 /// registered for one document (`Journal::dont_save_pressed`). A timer, the end of a script,
 /// a settings change or a closed window has no such press and cannot make one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::manual_non_exhaustive)] // the private field is the point: only `pressed` makes one
 pub struct UserProof {
     pub choice: Choice,
     _p: (),

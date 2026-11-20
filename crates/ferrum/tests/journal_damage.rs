@@ -9,6 +9,7 @@
 //! * say "damaged" (a Partial restore, a damaged copy, the salvaged records, or a journal
 //!   kept as damaged) — except for a zeroed block reaching the end of the file, which is
 //!   exactly what a crash leaves (a zero-filled tail) and recovers the intact prefix.
+//!
 //! `DAMAGE_CASES` (default 360) cases; deterministic seeds. No binary, no sleeps.
 
 use ferrum::journal::restore::{CopyWhy, KeptWhy, Restored, recover_dir};
