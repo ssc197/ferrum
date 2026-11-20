@@ -93,7 +93,60 @@ pub struct Attachment {
 /// Laid-out Markdown blocks (and whether each is a code block).
 type Parts = Arc<Vec<(Laid, bool)>>;
 /// (text length, width, layout, when it was laid out).
-type Cached = (usize, u32, Parts, std::time::Instant);
+/// A laid-out text: (text length, width, the layout, when, the frozen prefix).
+type Cached = (usize, u32, Parts, std::time::Instant, Frozen);
+
+/// The prefix of a long streaming text that is laid out once: (its text, how many layout
+/// parts it gave). Appending to the text lays out only what follows it.
+type Frozen = Option<(Arc<str>, usize)>;
+
+/// A text longer than this keeps all but its last part frozen (laid out once): streaming
+/// into a long message costs a bounded layout per frame, not one of the whole message.
+const MD_FREEZE_AT: usize = 4 << 10;
+
+/// Longest paragraph laid out as one block: a longer one (a streaming message without line
+/// breaks) is laid out in pieces of about this size, so that appending to it lays out only
+/// its last piece again (the earlier pieces' layouts are reused).
+const MD_PIECE: usize = 2048;
+
+/// Split paragraphs longer than [`MD_PIECE`] at whitespace into pieces.
+fn split_long_paras(blocks: Vec<markdown::Block>) -> Vec<markdown::Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        match b {
+            markdown::Block::Para(spans) if spans.iter().map(|s| s.text.len()).sum::<usize>() > MD_PIECE => {
+                let mut cur: Vec<markdown::Span> = Vec::new();
+                let mut n = 0;
+                for sp in spans {
+                    let mut rest = sp.text.as_str();
+                    while n + rest.len() > MD_PIECE {
+                        let room = MD_PIECE.saturating_sub(n).max(1);
+                        let mut cut = rest.char_indices().map(|(i, _)| i).take_while(|i| *i <= room).last().unwrap_or(0);
+                        if let Some(ws) = rest[..cut].rfind(char::is_whitespace) {
+                            cut = ws + 1;
+                        }
+                        if cut == 0 {
+                            cut = rest.char_indices().nth(1).map_or(rest.len(), |(i, _)| i);
+                        }
+                        cur.push(markdown::Span { text: rest[..cut].to_string(), ..sp.clone() });
+                        out.push(markdown::Block::Para(std::mem::take(&mut cur)));
+                        n = 0;
+                        rest = &rest[cut..];
+                    }
+                    if !rest.is_empty() {
+                        n += rest.len();
+                        cur.push(markdown::Span { text: rest.to_string(), ..sp.clone() });
+                    }
+                }
+                if !cur.is_empty() {
+                    out.push(markdown::Block::Para(cur));
+                }
+            }
+            b => out.push(b),
+        }
+    }
+    out
+}
 /// An activity row: text, status, provenance, location, flag, color.
 type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
 
@@ -500,7 +553,7 @@ impl ChatView {
 
     #[allow(clippy::too_many_arguments)]
     fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> Arc<Vec<(Laid, bool)>> {
-        if let Some((len, ww, l, at)) = self.cache.get(&key)
+        if let Some((len, ww, l, at, _)) = self.cache.get(&key)
             && *ww == w as u32
             && (*len == text.len() || at.elapsed() < std::time::Duration::from_millis(super::REPAINT_MS))
         {
@@ -510,17 +563,43 @@ impl ChatView {
         }
         // Agent text (and everything else laid out here) never shows hidden characters.
         let raw_len = text.len();
-        let text = &ferrum_agent::policy::reveal_text(text);
-        let blocks = if plain { markdown::plain(text) } else { markdown::parse(text) };
+        let w32 = w as u32;
         let st = markdown::Style { th: &wb.theme, m: &wb.m, fg, default_lang: None };
-        let mut out = Vec::new();
-        for b in blocks {
-            let code = matches!(b, markdown::Block::Code { .. });
-            let inner = if code { w - wb.m.px(16.0) } else { w };
-            out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
+        let lay = |cx: &mut Cx, src: &str, out: &mut Vec<(Laid, bool)>| {
+            let t = ferrum_agent::policy::reveal_text(src);
+            for b in split_long_paras(if plain { markdown::plain(&t) } else { markdown::parse(&t) }) {
+                let code = matches!(b, markdown::Block::Code { .. });
+                let inner = if code { w - wb.m.px(16.0) } else { w };
+                out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
+            }
+        };
+        // the frozen prefix of the previous layout, when the text still starts with it
+        let (mut prefix, mut out): (usize, Vec<(Laid, bool)>) = match self.cache.get(&key) {
+            Some((_, ww, l, _, Some((pre, n)))) if *ww == w32 && text.starts_with(&**pre) => (pre.len(), l[..(*n).min(l.len())].to_vec()),
+            _ => (0, Vec::new()),
+        };
+        let mut frozen = None;
+        if text.len() - prefix > MD_FREEZE_AT {
+            // freeze up to a paragraph break (else a space) about MD_FREEZE_AT / 2 before the end
+            let target = text.len() - MD_FREEZE_AT / 2;
+            let mut cut = target;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let window = &text[prefix..cut];
+            let at = window.rfind("\n\n").map(|i| i + 2).or_else(|| window.rfind(char::is_whitespace).map(|i| i + 1));
+            if let Some(i) = at.filter(|i| *i > 0) {
+                let cut = prefix + i;
+                lay(cx, &text[prefix..cut], &mut out);
+                prefix = cut;
+            }
         }
+        if prefix > 0 {
+            frozen = Some((Arc::<str>::from(&text[..prefix]), out.len()));
+        }
+        lay(cx, &text[prefix..], &mut out);
         let l = Arc::new(out);
-        self.cache.insert(key, (raw_len, w as u32, l.clone(), std::time::Instant::now()));
+        self.cache.insert(key, (raw_len, w32, l.clone(), std::time::Instant::now(), frozen));
         l
     }
 

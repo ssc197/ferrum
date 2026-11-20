@@ -286,6 +286,8 @@ impl Runner {
                 // the UI thread's own CPU time per key: what the key costs, whatever else
                 // runs on the machine (wall-clock includes waiting for a CPU)
                 let mut cpu = Vec::with_capacity(n);
+                // the part of it spent in the wake (agent messages) before the key
+                let mut wake_cpu = Vec::with_capacity(n);
                 let mut wakes = 0u64;
                 self.wb.agent.wake_events_max = 0;
                 for i in 0..n {
@@ -302,14 +304,17 @@ impl Runner {
                         let cx = self.h.cx();
                         self.wb.on_wake(cx);
                     }
+                    let c1 = ferrum_platform::process::thread_cpu_ns();
                     self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
                     lat.push(t0.elapsed().as_secs_f64() * 1000.0);
-                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                    if let (Some(a), Some(m), Some(b)) = (c0, c1, ferrum_platform::process::thread_cpu_ns()) {
                         cpu.push(b.saturating_sub(a) as f64 / 1e6);
+                        wake_cpu.push(m.saturating_sub(a) as f64 / 1e6);
                     }
                 }
                 lat.sort_by(|a, b| a.total_cmp(b));
                 cpu.sort_by(|a, b| a.total_cmp(b));
+                wake_cpu.sort_by(|a, b| a.total_cmp(b));
                 let q = |v: &Vec<f64>, f: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * f).round() as usize] };
                 println!(
                     "bench-type-busy {n} keys ({wakes} wakes): wall median {:.3} ms, p95 {:.3} ms, max {:.3} ms; UI-thread CPU median {:.3} ms, p95 {:.3} ms",
@@ -320,7 +325,7 @@ impl Runner {
                     q(&cpu, 0.95)
                 );
                 self.wb.bench_type = Some(json!({"keys": n, "wakes": wakes, "median_ms": q(&lat, 0.5), "p95_ms": q(&lat, 0.95), "max_ms": q(&lat, 1.0),
-                    "cpu_median_ms": q(&cpu, 0.5), "cpu_p95_ms": q(&cpu, 0.95), "max_events_per_wake": self.wb.agent.wake_events_max}));
+                    "cpu_median_ms": q(&cpu, 0.5), "cpu_p95_ms": q(&cpu, 0.95), "wake_cpu_p95_ms": q(&wake_cpu, 0.95), "max_events_per_wake": self.wb.agent.wake_events_max}));
             }
             "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
                 let v = nums(2)?;
