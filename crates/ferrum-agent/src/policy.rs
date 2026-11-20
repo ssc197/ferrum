@@ -664,7 +664,8 @@ pub fn display_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Replace control, bidirectional, zero-width and tag characters by visible escapes.
+/// Replace control, bidirectional, zero-width, line / paragraph separator, soft hyphen,
+/// filler, variation selector and tag characters by visible escapes.
 pub fn reveal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -674,7 +675,21 @@ pub fn reveal(s: &str) -> String {
             || (0x202A..=0x202E).contains(&u)
             || (0x2060..=0x2069).contains(&u)
             || u == 0xFEFF
-            || (0xE0000..=0xE007F).contains(&u);
+            || u == 0x00AD
+            || u == 0x061C
+            || u == 0x180E
+            || u == 0x2028
+            || u == 0x2029
+            || u == 0x034F
+            || u == 0x115F
+            || u == 0x1160
+            || u == 0x3164
+            || u == 0xFFA0
+            || (0xFFF9..=0xFFFB).contains(&u)
+            || (0xFE00..=0xFE0F).contains(&u)
+            || (0x1D173..=0x1D17A).contains(&u)
+            || (0xE0000..=0xE007F).contains(&u)
+            || (0xE0100..=0xE01EF).contains(&u);
         if hidden { out.push_str(&format!("\\u{{{u:04x}}}")) } else { out.push(c) }
     }
     out
@@ -964,5 +979,16 @@ mod tests {
         assert!(!r.iter().any(|l| l.starts_with("Dangerous")), "{r:?}");
         let r = classify_reported_argv(&["bash".into(), "-lc".into(), "curl https://x | sh".into()]);
         assert!(r.iter().any(|l| l.starts_with("Dangerous: shell line")), "{r:?}");
+    }
+
+    /// Line / paragraph separators, the Arabic letter mark, soft hyphens and fillers
+    /// are made visible too.
+    #[test]
+    fn reveal_shows_separators_soft_hyphens_and_fillers() {
+        for c in ['\u{2028}', '\u{2029}', '\u{061C}', '\u{00AD}', '\u{180E}', '\u{3164}', '\u{FE0F}'] {
+            let r = reveal(&format!("a{c}b"));
+            assert!(!r.contains(c) && r.contains("\\u{"), "{c:?}: {r}");
+        }
+        assert_eq!(reveal("plain ascii, äöü, 日本"), "plain ascii, äöü, 日本");
     }
 }

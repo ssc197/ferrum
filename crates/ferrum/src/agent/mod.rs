@@ -829,7 +829,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: m == "plan",
             can_edit: m != "plan",
-            summary: format!("Claude Code in mode \u{201c}{m}\u{201d} may act without asking: Ferrum can only observe its writes on disk and stop the turn."),
+            summary: format!("Claude Code in mode \u{201c}{}\u{201d} may act without asking: Ferrum can only observe its writes on disk and stop the turn.", ferrum_agent::policy::reveal(m)),
         },
         ("codex", Some("read-only")) | ("codex", None) => Caps {
             reads_observed: false,
@@ -843,7 +843,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: m.starts_with("permission-profile"),
             can_edit: true,
-            summary: format!("Codex in mode \u{201c}{m}\u{201d} edits and runs commands without asking Ferrum: its writes are observed on disk and attributed to the turn; only Stop can interrupt it."),
+            summary: format!("Codex in mode \u{201c}{}\u{201d} edits and runs commands without asking Ferrum: its writes are observed on disk and attributed to the turn; only Stop can interrupt it.", ferrum_agent::policy::reveal(m)),
         },
         _ => Caps {
             reads_observed: false,

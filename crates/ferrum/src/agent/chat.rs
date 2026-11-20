@@ -691,12 +691,12 @@ impl SidebarView for ChatView {
         });
         if let Some(s) = &sess {
             if let Some(mode) = &s.mode {
-                let mname = s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone());
+                let mname = ferrum_agent::policy::reveal(&s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone()));
                 picker(self, scene, cx, &mut tx, mname, Act::PickMode);
             }
             if let Some(o) = &s.model {
                 let cur = o.current.clone().unwrap_or_default();
-                let n = o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur);
+                let n = ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur));
                 picker(self, scene, cx, &mut tx, n, Act::PickModel);
             }
         }
@@ -2109,8 +2109,8 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
         .mode_names
         .iter()
         .map(|(id, n)| QuickItem {
-            label: n.clone(),
-            description: if unattended.contains(id) { format!("{id} \u{2014} acts WITHOUT asking you") } else { id.clone() },
+            label: ferrum_agent::policy::reveal(n),
+            description: if unattended.contains(id) { format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)) } else { ferrum_agent::policy::reveal(id) },
             detail: if Some(id) == s.mode.as_ref() { "current".into() } else { String::new() },
             id: id.clone(),
             ..Default::default()
@@ -2133,7 +2133,7 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
 pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
     let Some((_, rt, sid)) = wb.agent.current() else { return };
     let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned()) else { return };
-    let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: n.clone(), description: v.clone(), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
+    let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
     let oid = o.id.clone();
     crate::quick_input::open_pick(wb, "Select a model", items, move |wb, _cx, it| {
@@ -2212,4 +2212,17 @@ pub fn diff_lines(old: &str, new: &str, max: usize) -> Vec<(String, char)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// The folder is stripped only where a path starts, never inside another path.
+    #[test]
+    fn shorten_paths_is_a_prefix_strip() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = format!("{sep}home{sep}u{sep}ws");
+        let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
+        let s = super::shorten_paths(&t, &root);
+        assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
+    }
 }
