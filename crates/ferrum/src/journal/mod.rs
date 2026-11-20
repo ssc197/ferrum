@@ -55,8 +55,9 @@ pub enum ReloadWhy {
     /// "Reload" in the "changed on disk" prompt: the press registered by
     /// [`Journal::reload_pressed`] (consumed here) lets the discarded changes go.
     ReloadPressed,
-    /// "Revert File" of this document (the user's command for exactly it).
-    Revert,
+    /// "Revert File" of this document (the user's command for exactly it), pressed when the
+    /// document had version `at` (the press counts only for that version).
+    Revert { at: u64 },
 }
 
 /// Files up to this size get a full copy (snapshot) at the start of their journal, so the
@@ -508,6 +509,10 @@ pub struct Journal {
     /// once by the action it authorises, and expired by the caller right after that action
     /// ([`Journal::expire_presses`]) — a press never outlives its dialog.
     pressed: HashMap<DocId, Press>,
+    /// "Revert File" presses (document -> its version at the press), kept apart from the
+    /// close-prompt presses so a pending revert never authorises a close; consumed by the
+    /// revert that lands for that version, expired when it fails or goes stale.
+    revert_press: HashMap<DocId, u64>,
     /// Segment sizes the invariant check saw last (a protected segment never shrinks).
     inv_seen: Mutex<HashMap<PathBuf, u64>>,
     /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
@@ -624,6 +629,7 @@ impl Journal {
             private_state: true,
             forced_off: false,
             pressed: HashMap::new(),
+            revert_press: HashMap::new(),
             inv_seen: Mutex::new(HashMap::new()),
             retry_scopes: HashMap::new(),
         };
@@ -798,6 +804,18 @@ impl Journal {
         if let Some(d) = docs.get(id) {
             self.pressed.insert(id, Press { choice: Choice::Discard, version: d.buffer.version() });
         }
+    }
+
+    /// "Revert File" pressed for `id` (at its current version).
+    pub fn revert_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.revert_press.insert(id, d.buffer.version());
+        }
+    }
+
+    /// The revert of `id` failed or went stale: its press is over.
+    pub fn expire_revert(&mut self, id: DocId) {
+        self.revert_press.remove(&id);
     }
 
     /// "Discard" of a restored untitled document (its notification): closing it deletes its
@@ -1518,7 +1536,8 @@ impl Journal {
         let reason = match why {
             ReloadWhy::External => docs.get(id).and_then(Nothing::clean_document).map(Reason::Nothing),
             ReloadWhy::ReloadPressed => (self.pressed.get(&id).map(|p| p.choice) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
-            ReloadWhy::Revert => Some(Reason::User(UserProof::pressed(Choice::Revert))),
+            // Only the press for exactly the version the revert read was taken at.
+            ReloadWhy::Revert { at } => (self.revert_press.remove(&id) == Some(at)).then(|| Reason::User(UserProof::pressed(Choice::Revert))),
         };
         // Whatever press there was is used up by this reload (never by a later close).
         self.pressed.remove(&id);

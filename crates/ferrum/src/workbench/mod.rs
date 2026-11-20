@@ -388,6 +388,8 @@ pub struct Workbench {
     pub pending_close_all: Option<AfterCloseAll>,
     /// Saves waiting for their `will_save` hooks (format on save).
     pub save_requests: std::collections::HashMap<DocId, files::SaveRequest>,
+    /// Writes waiting for a re-read / revert of their document to land
+    pub queued_writes: std::collections::HashMap<DocId, files::SaveRequest>,
     /// Kind of each save being written (failure handling: autosave never prompts).
     pub save_kinds: std::collections::HashMap<DocId, SaveKind>,
     /// System file dialogs (Open Folder / Open File / Save As), see `dialogs`.
@@ -513,6 +515,7 @@ impl Workbench {
             trust: Default::default(),
             pending_close_all: None,
             save_requests: Default::default(),
+            queued_writes: Default::default(),
             save_kinds: Default::default(),
             dialogs,
             journal,
@@ -1205,6 +1208,10 @@ impl Workbench {
             redraw = true;
             self.handle_doc_event(ev, cx);
         }
+        // Saves that waited for a revert / re-read of their document.
+        if !self.queued_writes.is_empty() {
+            self.run_queued_writes(cx);
+        }
         // Read-only views of remote files (until documents load through the server).
         redraw |= crate::host::preview::on_wake(self, cx);
         // Syntax parses: only a finished parse of a document on screen changes pixels.
@@ -1346,12 +1353,22 @@ impl Workbench {
                     &format!("'{title}' is not valid UTF-8; undecodable bytes were replaced (saving will ask first)."),
                 );
             }
-            StoreEvent::Reloaded { doc, new, ident, revert } => {
+            StoreEvent::Reloaded { doc, new, ident, revert, at } => {
                 log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
+                // Applied only while the document is still what the request captured
+                // (checked again here: an earlier event of this poll may have edited it).
+                if !self.docs.get(doc).is_some_and(|d| at.matches(d)) {
+                    if revert {
+                        self.revert_stale(doc);
+                    } else if let Some(p) = self.docs.get(doc).and_then(|d| d.host_path()) {
+                        self.docs.check_external_host(&p);
+                    }
+                    return;
+                }
                 if let Some(d) = self.docs.get_mut(doc) {
                     d.disk_ident = ident;
                 }
-                let why = if revert { crate::journal::ReloadWhy::Revert } else { crate::journal::ReloadWhy::External };
+                let why = if revert { crate::journal::ReloadWhy::Revert { at: at.version } } else { crate::journal::ReloadWhy::External };
                 // A file an agent wrote itself during its turn: the reload is the agent's
                 // edit (its author and turn group), through the same edit path.
                 match crate::agent::reload_context(self, doc, &new) {
@@ -1363,7 +1380,13 @@ impl Workbench {
                     None => self.apply_disk_text(doc, &new, why),
                 }
             }
-            StoreEvent::RevertFailed(id, why) => self.revert_failed(id, &why),
+            StoreEvent::RevertFailed(id, why) => {
+                self.journal.expire_revert(id);
+                self.revert_failed(id, &why);
+            }
+            StoreEvent::RevertStale(id) => self.revert_stale(id),
+            StoreEvent::SavedElsewhere { doc, saved_to } => self.saved_elsewhere(cx, doc, saved_to),
+            StoreEvent::DeferredMove { doc, old } => self.finish_deferred_move(doc, old),
             StoreEvent::Duplicate { doc, existing } => {
                 // The same file under another spelling (symlink): show the open document.
                 let groups: Vec<usize> = (0..self.groups.len()).filter(|&g| self.groups[g].index_of_doc(doc).is_some()).collect();
@@ -1451,6 +1474,23 @@ impl Workbench {
     pub(crate) fn revert_failed(&mut self, doc: DocId, why: &str) {
         let t = self.docs.get(doc).map(|d| d.title()).unwrap_or_default();
         self.notify(Level::Warning, &format!("'{t}' could not be reverted: {why}. Your unsaved changes are kept."));
+    }
+
+    /// "Revert File" was not applied because the document was edited while the file was
+    /// being read: nothing replaced, nothing marked clean, its recovery data stays. Told
+    /// once (VS Code style), with "Revert Again".
+    pub(crate) fn revert_stale(&mut self, doc: DocId) {
+        self.journal.expire_revert(doc);
+        let t = self.docs.get(doc).map(|d| d.title()).unwrap_or_default();
+        let msg = revert_stale_message(&t);
+        log::info!("{msg}");
+        self.toasts.push_keyed(
+            &format!("revert.stale.{doc}"),
+            Level::Warning,
+            &msg,
+            vec![crate::notify::ToastAction::new("Revert Again", "workbench.action.files.revert", serde_json::json!({"doc": doc}))],
+            true,
+        );
     }
 
     // ------------------------------------------------------------------ status bar
@@ -1564,6 +1604,23 @@ impl Workbench {
 }
 
 /// `~/.config/ferrum/keybindings.json`.
+/// What the user is told when a Revert was not applied because the document was edited
+/// while the file was being read (exact text: tests and docs quote it).
+pub fn revert_stale_message(title: &str) -> String {
+    format!("'{title}' was edited while it was being reverted; your changes are kept.")
+}
+
+/// What the user is told when a save completed for a path the document no longer has
+/// (exact texts: tests and docs quote them). `moved_to`: the document was renamed / moved
+/// to that name while it was being saved.
+pub fn saved_elsewhere_message(saved_to: &str, now: &str, moved: bool) -> String {
+    if moved {
+        format!("'{saved_to}' was renamed to '{now}' while it was being saved; the saved text is in '{saved_to}'. '{now}' keeps your changes, not saved yet: save it again to write them there.")
+    } else {
+        format!("'{now}' was saved to '{saved_to}', which is no longer its file; your changes are kept, not saved yet.")
+    }
+}
+
 pub fn keybindings_path() -> PathBuf {
     ferrum_workspace::settings::config_dir().join("keybindings.json")
 }

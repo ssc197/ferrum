@@ -37,9 +37,11 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     docs.rebind(id, &b);
     let t0 = std::time::Instant::now();
     let mut saved_event = false;
+    let mut elsewhere = false;
     loop {
         let ev = docs.poll();
         saved_event |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::Saved(_)));
+        elsewhere |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::SavedElsewhere { .. }));
         if docs.get(id).is_some_and(|d| d.saving.is_none()) {
             break;
         }
@@ -55,6 +57,7 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     assert_eq!(on_b, b"base\n", "its file holds the old bytes");
     assert!(a.exists(), "the saved text went to the old name, recreated (left as it is)");
     assert!(!saved_event, "no Saved event for the new path");
+    assert!(elsewhere, "the save is reported as written elsewhere");
 }
 
 fn journal_cfg() -> ferrum::journal::Config {
