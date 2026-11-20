@@ -35,13 +35,13 @@ fn spec_for(id: &str, env: &str, root: &Path) -> Option<SpawnSpec> {
     let mut spec = match std::env::var(env) {
         Ok(p) if p.ends_with(".js") => {
             let node = std::env::var("FERRUM_REAL_NODE").map(PathBuf::from).or_else(|_| resolve("node", &roots)).ok()?;
-            let mut s = registry::spawn_spec(&e, node, root, &roots, &resolve);
+            let mut s = registry::spawn_spec(&e, node, root, &roots, &resolve).ok()?;
             s.args = vec![p.into()];
             s
         }
-        Ok(p) => registry::spawn_spec(&e, PathBuf::from(p), root, &roots, &resolve),
+        Ok(p) => registry::spawn_spec(&e, PathBuf::from(p), root, &roots, &resolve).ok()?,
         Err(_) => match registry::detect(&e, &roots, &resolve, &registry::StdRunner).installed {
-            registry::Installed::Yes { program } => registry::spawn_spec(&e, program, root, &roots, &resolve),
+            registry::Installed::Yes { program } => registry::spawn_spec(&e, program, root, &roots, &resolve).ok()?,
             _ => return None,
         },
     };
@@ -67,7 +67,7 @@ fn start(id: &str, env: &str, files: Vec<(&'static str, String)>) -> Option<Harn
             Some(s) => s,
             None => {
                 found.set(false);
-                SpawnSpec { program: "/bin/false".into(), args: vec![], env: Default::default(), cwd: root.to_path_buf(), target: ferrum_agent::transport::SpawnTarget::Local }
+                SpawnSpec { program: "/bin/false".into(), args: vec![], env: Default::default(), cwd: root.to_path_buf(), target: ferrum_agent::transport::SpawnTarget::Local, reaper: None }
             }
         },
     );

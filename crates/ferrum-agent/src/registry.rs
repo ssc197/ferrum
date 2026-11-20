@@ -58,6 +58,9 @@ pub struct Quirks {
     pub preferred_mode: Option<String>,
     /// Modes that act without asking (shown with a warning if the user picks one).
     pub unattended_modes: Vec<String>,
+    /// Modes for inline-edit sessions, most restrictive first (see
+    /// `RuntimeConfig::restrictive_modes`). Empty: the preferred mode.
+    pub restrictive_modes: Vec<String>,
     /// Calls `fs/read_text_file` / `fs/write_text_file` (the editor is in the path of file
     /// access). False for Claude Code and Codex today: they read and write files with
     /// their own tools and report diffs.
@@ -118,6 +121,7 @@ pub fn builtin() -> Vec<AgentEntry> {
             quirks: Quirks {
                 preferred_mode: Some("default".into()),
                 unattended_modes: vec!["acceptEdits".into(), "auto".into(), "bypassPermissions".into()],
+                restrictive_modes: vec!["plan".into(), "default".into()],
                 uses_client_fs: false,
                 uses_client_terminal: false,
                 asks_before_tools: true,
@@ -146,6 +150,7 @@ pub fn builtin() -> Vec<AgentEntry> {
             quirks: Quirks {
                 preferred_mode: Some("read-only".into()),
                 unattended_modes: vec!["agent".into(), "agent-full-access".into(), "workspace-write".into()],
+                restrictive_modes: vec!["read-only".into()],
                 uses_client_fs: false,
                 uses_client_terminal: false,
                 asks_before_tools: true,
@@ -271,7 +276,12 @@ impl ProbeRunner for StdRunner {
         use std::io::Read;
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // A neutral working directory (the user's home, else the temp folder): agent CLIs read
+        // project configuration from their cwd, and a probe must never be the repository's.
+        cmd.args(args).current_dir(neutral_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(p) = crate::transport::sanitized_path() {
+            cmd.env("PATH", p);
+        }
         let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd).ok()?;
         let mut out = child.stdout.take()?;
         let mut err = child.stderr.take()?;
@@ -305,6 +315,48 @@ impl ProbeRunner for StdRunner {
     }
 }
 
+/// The working directory of probes: home, else the temp folder (never a workspace).
+pub fn neutral_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|h| h.is_absolute() && h.is_dir());
+    home.unwrap_or_else(std::env::temp_dir)
+}
+
+/// A script started by an interpreter through `#!/usr/bin/env <name>` (npm installs the
+/// adapters and `claude` / `codex` that way): the interpreter is resolved with Ferrum's own
+/// program policy (absolute PATH entries only, never inside a workspace) and run explicitly
+/// as `<interpreter> [args] <script>`, instead of letting `env` search `PATH`. Returns
+/// `Ok(None)` for anything else (a binary, an absolute interpreter the kernel runs).
+pub fn resolve_interpreter(script: &Path, workspace_roots: &[PathBuf], resolve: &ResolveFn) -> Result<Option<(PathBuf, Vec<String>)>, String> {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(script) else { return Ok(None) };
+    let mut head = [0u8; 256];
+    let n = f.read(&mut head).unwrap_or(0);
+    let Some(line) = head[..n].strip_prefix(b"#!") else { return Ok(None) };
+    let line = String::from_utf8_lossy(line.split(|b| *b == b'\n').next().unwrap_or(&[])).trim().to_string();
+    let mut words = line.split_whitespace();
+    let Some(interp) = words.next() else { return Ok(None) };
+    if Path::new(interp).file_name().and_then(|n| n.to_str()) != Some("env") {
+        return Ok(None);
+    }
+    let mut rest: Vec<String> = Vec::new();
+    let mut name = None;
+    for w in words {
+        if name.is_none() && w.starts_with('-') {
+            continue; // `env -S`, `env -i` ...
+        }
+        if name.is_none() && w.contains('=') {
+            continue; // `env VAR=x node`
+        }
+        match name {
+            None => name = Some(w.to_string()),
+            Some(_) => rest.push(w.to_string()),
+        }
+    }
+    let Some(name) = name else { return Ok(None) };
+    let real = resolve(&name, workspace_roots).map_err(|e| format!("the interpreter `{name}` of {}: {e}", script.display()))?;
+    Ok(Some((real, rest)))
+}
+
 /// Detect an agent: installed (and where), signed in. Never reads credential files and
 /// never keeps the status command's output.
 pub fn detect(
@@ -333,12 +385,22 @@ pub fn detect(
     let signed_in = match (&installed, &entry.sign_in) {
         (Installed::Yes { .. }, Some(probe)) => match resolve(&probe.program, workspace_roots) {
             Err(_) => SignedIn::No { hint: format!("`{}` was not found. {}", probe.program, entry.sign_in_hint) },
-            Ok(prog) => match runner.run(&prog, &probe.args, Duration::from_secs(15)) {
+            Ok(prog) => match resolve_interpreter(&prog, workspace_roots, resolve).map(|i| match i {
+                Some((interp, mut pre)) => {
+                    pre.push(prog.to_string_lossy().into_owned());
+                    pre.extend(probe.args.iter().cloned());
+                    (interp, pre)
+                }
+                None => (prog.clone(), probe.args.clone()),
+            }) {
+                Err(why) => SignedIn::Unknown { why },
+                Ok((prog, args)) => match runner.run(&prog, &args, Duration::from_secs(15)) {
                 None => SignedIn::Unknown { why: format!("`{}` did not answer", probe.program) },
                 Some((code, out)) => match parse_status(&probe.parse, code, &out) {
                     Some(true) => SignedIn::Yes,
                     Some(false) => SignedIn::No { hint: entry.sign_in_hint.clone() },
                     None => SignedIn::Unknown { why: "the sign-in status could not be read".into() },
+                },
                 },
             },
         },
@@ -378,7 +440,7 @@ pub fn spawn_spec(
     cwd: &Path,
     workspace_roots: &[PathBuf],
     resolve: &ResolveFn,
-) -> SpawnSpec {
+) -> Result<SpawnSpec, String> {
     let mut set: Vec<(OsString, OsString)> = Vec::new();
     for ep in &entry.env_programs {
         if let Ok(p) = resolve(&ep.program, workspace_roots) {
@@ -388,13 +450,19 @@ pub fn spawn_spec(
     for (k, v) in &entry.env {
         set.push((k.into(), v.into()));
     }
-    SpawnSpec {
-        program,
-        args: entry.args.iter().map(OsString::from).collect(),
-        env: EnvSpec { inherit: true, set, remove: vec![] },
-        cwd: cwd.to_path_buf(),
-        target: SpawnTarget::Local,
-    }
+    let mut args: Vec<OsString> = entry.args.iter().map(OsString::from).collect();
+    // `#!/usr/bin/env node` scripts: run the interpreter Ferrum resolved, explicitly.
+    let program = match resolve_interpreter(&program, workspace_roots, resolve)? {
+        Some((interp, pre)) => {
+            let mut a: Vec<OsString> = pre.into_iter().map(OsString::from).collect();
+            a.push(program.into_os_string());
+            a.extend(args);
+            args = a;
+            interp
+        }
+        None => program,
+    };
+    Ok(SpawnSpec { program, args, env: EnvSpec { inherit: true, set, remove: vec![] }, cwd: cwd.to_path_buf(), target: SpawnTarget::Local, reaper: None })
 }
 
 /// Check the adapter version the agent reported (self-reported: compatibility only,
@@ -450,7 +518,7 @@ mod tests {
     fn spawn_spec_points_the_adapter_at_the_users_cli() {
         let reg = builtin();
         let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
-        let s = spawn_spec(claude, "/opt/bin/claude-agent-acp".into(), Path::new("/w"), &[], &resolver(&["claude"]));
+        let s = spawn_spec(claude, "/opt/bin/claude-agent-acp".into(), Path::new("/w"), &[], &resolver(&["claude"])).unwrap();
         assert!(s.env.inherit);
         assert_eq!(s.env.set, vec![(OsString::from("CLAUDE_CODE_EXECUTABLE"), OsString::from("/opt/bin/claude"))]);
         assert!(s.args.is_empty());
@@ -468,6 +536,33 @@ mod tests {
         assert_eq!(r.iter().find(|e| e.id == "codex").unwrap().programs, vec!["/opt/codex-acp".to_string()]);
         let mine = r.iter().find(|e| e.id == "my").unwrap();
         assert!(!mine.builtin && mine.quirks.uses_client_fs);
+    }
+
+    #[test]
+    fn env_interpreters_are_resolved_by_ferrums_policy_and_path_is_sanitized() {
+        let dir = std::env::temp_dir().join(format!("ferrum-interp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        std::fs::write(&script, "#!/usr/bin/env -S node --no-warnings\nconsole.log(1)\n").unwrap();
+        let r = resolve_interpreter(&script, &[], &resolver(&["node"])).unwrap();
+        assert_eq!(r, Some((PathBuf::from("/opt/bin/node"), vec!["--no-warnings".to_string()])));
+        // the policy refuses the interpreter: the script is not run at all
+        assert!(resolve_interpreter(&script, &[], &resolver(&[])).is_err());
+        std::fs::write(&script, "#!/bin/sh\necho\n").unwrap();
+        assert_eq!(resolve_interpreter(&script, &[], &resolver(&[])).unwrap(), None, "absolute interpreters are the kernel's");
+        let spec = spawn_spec(&builtin()[0], script.clone(), Path::new("/w"), &[], &resolver(&["claude"])).unwrap();
+        assert_eq!(spec.program, script);
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        let spec = spawn_spec(&builtin()[0], script.clone(), Path::new("/w"), &[], &resolver(&["claude", "node"])).unwrap();
+        assert_eq!(spec.program, PathBuf::from("/opt/bin/node"));
+        assert_eq!(spec.args, vec![OsString::from(&script)]);
+        assert!(spawn_spec(&builtin()[0], script.clone(), Path::new("/w"), &[], &resolver(&["claude"])).is_err(), "no interpreter: refused");
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        assert_eq!(
+            crate::transport::sanitize_path_list(std::ffi::OsStr::new("node_modules/.bin::/usr/bin:.:/bin:rel")),
+            Some(OsString::from("/usr/bin:/bin"))
+        );
     }
 
     #[test]

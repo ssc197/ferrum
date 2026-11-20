@@ -15,6 +15,20 @@
 //!   pid and group id cannot be recycled then), THEN reaped; nothing signals a pid or a
 //!   group after the reap; leftover descendants are killed only identity-checked (pid AND
 //!   start time).
+//!
+//! Containment beyond the group (Linux): an agent is started through a small reaper (the
+//! editor's own binary in [`REAPER_ARG`] mode, [`reaper_main`]) that makes itself a child
+//! subreaper (`PR_SET_CHILD_SUBREAPER`) and starts the agent as its child: every process the
+//! agent ever starts (also ones that left its group or session, like Node's `detached`)
+//! stays a descendant of the reaper, so the descendants are tracked continuously by the
+//! kernel, not by sampling. When the agent exits the reaper kills what is left of its tree
+//! and exits with the agent's status; the reaper gets `PR_SET_PDEATHSIG(SIGTERM)` (the
+//! editor died, even by a crash: it kills the whole tree) and the agent
+//! `PR_SET_PDEATHSIG(SIGKILL)` (the reaper died). Without a reaper (tests, other
+//! platforms) the agent itself gets `PR_SET_PDEATHSIG(SIGKILL)`. Windows: the agent is
+//! assigned to a Job Object with kill-on-close (`ferrum_platform::process`), which kills
+//! the tree when the editor exits or crashes (written by code, not verified on Windows).
+//! Every child gets a `PATH` without relative or empty entries ([`sanitized_path`]).
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -100,6 +114,26 @@ pub struct SpawnSpec {
     /// Working directory of the process (the session's `cwd` is sent separately).
     pub cwd: PathBuf,
     pub target: SpawnTarget,
+    /// Linux: start the agent through this reaper program (`<reaper> --ferrum-agent-reaper
+    /// <program> <args>...`, see [`reaper_main`]). `None`: the agent is the direct child.
+    pub reaper: Option<PathBuf>,
+}
+
+/// The argument that runs the editor binary as an agent reaper ([`reaper_main`]).
+pub const REAPER_ARG: &str = "--ferrum-agent-reaper";
+
+/// The `PATH` every child of Ferrum gets: the current one without relative and empty
+/// entries (a relative entry such as `node_modules/.bin` or `.` would resolve against the
+/// child's working directory, i.e. possibly a repository).
+pub fn sanitized_path() -> Option<OsString> {
+    let p = std::env::var_os("PATH")?;
+    sanitize_path_list(&p)
+}
+
+/// [`sanitized_path`] of a given list.
+pub fn sanitize_path_list(p: &std::ffi::OsStr) -> Option<OsString> {
+    let keep: Vec<PathBuf> = std::env::split_paths(p).filter(|e| !e.as_os_str().is_empty() && e.is_absolute()).collect();
+    std::env::join_paths(keep).ok()
 }
 
 /// Start a local agent process.
@@ -113,9 +147,36 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
     if !spec.cwd.is_dir() {
         return Err(anyhow!("agent working directory is not a directory: {}", spec.cwd.display()));
     }
-    let mut cmd = Command::new(&spec.program);
+    let reaper = if cfg!(target_os = "linux") { spec.reaper.clone() } else { None };
+    let mut cmd = match &reaper {
+        Some(r) => {
+            let mut c = Command::new(r);
+            c.arg(REAPER_ARG).arg(&spec.program);
+            c
+        }
+        None => Command::new(&spec.program),
+    };
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(target_os = "linux")]
+    {
+        // Dies with the editor (thread that spawns: the UI thread, which lives as long as
+        // the process); refuses to start when the editor is already gone.
+        let parent = std::process::id() as libc::pid_t;
+        let sig = if reaper.is_some() { libc::SIGTERM } else { libc::SIGKILL };
+        // SAFETY: prctl / getppid are async-signal-safe; nothing is allocated.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, sig as libc::c_ulong, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other("the editor exited"));
+                }
+                Ok(())
+            });
+        }
+    }
     if !spec.env.inherit {
         cmd.env_clear();
     }
@@ -124,6 +185,11 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
     }
     for (k, v) in &spec.env.set {
         cmd.env(k, v);
+    }
+    // No relative PATH entry reaches the agent (or anything it starts).
+    let path = spec.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spec.env.inherit { std::env::var_os("PATH") } else { None });
+    if let Some(p) = path.and_then(|p| sanitize_path_list(&p)) {
+        cmd.env("PATH", p);
     }
     cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd)
@@ -393,4 +459,141 @@ pub fn memory_pair() -> std::io::Result<(Transport, AgentSide)> {
 /// Is `p` an absolute, normal path (no `.` / `..` components)?
 pub fn is_clean_absolute(p: &Path) -> bool {
     p.is_absolute() && p.components().all(|c| !matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir))
+}
+
+/// The agent reaper (Linux; see the module docs): `<editor> --ferrum-agent-reaper <program>
+/// <args>...`. Becomes a child subreaper, starts the agent with the inherited stdio, waits;
+/// when the agent exits it kills every remaining descendant and exits with the agent's
+/// status; when the editor dies (SIGTERM via the parent-death signal) it kills the whole
+/// tree first. Never returns.
+#[cfg(target_os = "linux")]
+pub fn reaper_main(args: &[OsString]) -> ! {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_term(_: libc::c_int) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    let Some((program, rest)) = args.split_first() else { std::process::exit(2) };
+    // SAFETY: plain syscalls; the handler only stores an atomic. No SA_RESTART: a blocked
+    // waitpid returns EINTR on SIGTERM.
+    extern "C" fn on_chld(_: libc::c_int) {}
+    // SAFETY: all-zero sigset_t is valid before sigemptyset fills it.
+    let mut open: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: plain signal-mask / handler syscalls; the handlers only touch an atomic.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong, 0, 0, 0);
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGCHLD] {
+            libc::sigaddset(&mut block, s);
+        }
+        libc::sigprocmask(libc::SIG_BLOCK, &block, &mut open);
+        for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGCHLD] {
+            libc::sigdelset(&mut open, s);
+        }
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+        let mut sc: libc::sigaction = std::mem::zeroed();
+        sc.sa_sigaction = on_chld as *const () as usize;
+        libc::sigemptyset(&mut sc.sa_mask);
+        libc::sigaction(libc::SIGCHLD, &sc, std::ptr::null_mut());
+        if libc::getppid() == 1 {
+            std::process::exit(1);
+        }
+    }
+    let me = std::process::id() as libc::pid_t;
+    let mut cmd = Command::new(program);
+    cmd.args(rest);
+    // SAFETY: async-signal-safe prctl / getppid only.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
+            if libc::getppid() != me {
+                return Err(std::io::Error::other("the reaper exited"));
+            }
+            Ok(())
+        });
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ferrum agent reaper: cannot start {}: {e}", Path::new(program).display());
+            std::process::exit(127);
+        }
+    };
+    let agent = child.id() as libc::pid_t;
+    std::mem::forget(child); // reaped below with waitpid
+    let kill_all = || {
+        // Everything left below us: kill until nothing is left (descendants may fork while
+        // we kill), then reap.
+        for _ in 0..16 {
+            let members = ferrum_platform::process::sample_tree(me as u32).map(|s| s.members).unwrap_or_default();
+            let others: Vec<ProcId> = members.into_iter().filter(|m| m.pid != me as u32).collect();
+            if others.is_empty() {
+                break;
+            }
+            ferrum_platform::process::kill_members(&others);
+            // reap what died (non-blocking)
+            loop {
+                let mut st = 0;
+                // SAFETY: plain waitpid on our own children.
+                let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                if r <= 0 {
+                    break;
+                }
+            }
+        }
+    };
+    let mut status: Option<i32> = None;
+    'wait: loop {
+        loop {
+            let mut st = 0;
+            // SAFETY: plain waitpid on our children (the agent and adopted orphans).
+            let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+            if r == agent {
+                status = Some(st);
+                break 'wait;
+            }
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                break 'wait;
+            }
+            if r <= 0 {
+                break;
+            }
+        }
+        if STOP.load(Ordering::SeqCst) {
+            kill_all();
+            std::process::exit(143);
+        }
+        // SAFETY: atomically unblock and wait for SIGCHLD / SIGTERM / SIGHUP (no lost wakeup).
+        unsafe {
+            libc::sigsuspend(&open);
+        }
+    }
+    kill_all();
+    match status {
+        Some(st) if libc::WIFSIGNALED(st) => {
+            let sig = libc::WTERMSIG(st);
+            // SAFETY: re-raise the agent's signal with the default action (same status).
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+            std::process::exit(128 + sig)
+        }
+        Some(st) if libc::WIFEXITED(st) => std::process::exit(libc::WEXITSTATUS(st)),
+        _ => std::process::exit(1),
+    }
+}
+
+/// Not Linux: no reaper (the agent is started directly).
+#[cfg(not(target_os = "linux"))]
+pub fn reaper_main(_args: &[OsString]) -> ! {
+    std::process::exit(2)
 }

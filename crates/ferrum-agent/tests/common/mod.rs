@@ -266,6 +266,7 @@ impl Harness {
             env: EnvSpec { inherit: true, set: vec![], remove: vec![] },
             cwd: root.to_path_buf(),
             target: SpawnTarget::Local,
+            reaper: None,
         })
     }
 
