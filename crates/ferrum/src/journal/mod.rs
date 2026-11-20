@@ -800,13 +800,13 @@ impl Journal {
         }
         // The caps hold for LIVE growth too (a rotation that keeps failing must not grow a
         // journal without bound): past them nothing more is appended, the user is told once.
-        // (4 x the rotation threshold: a rotation in flight normally completes long before;
-        // one that never answers does not lift the cap. A new segment the user asked for —
-        // Retry, Delete Recovery Data — or one awaited is let through.)
-        // During a rotation the writer appends to whichever segment is live: the new one,
-        // once it started (its own, small size counts).
-        let cur = j.seg.as_ref().map(|s| j.rotating.as_ref().map_or(s.bytes, |r| r.bytes.min(s.bytes)));
+        // (4 x the rotation threshold. Not while a rotation is in flight: its answer decides
+        // — the writer answers every rotation; a failure ends it and the cap then holds. A
+        // new segment the user asked for — Retry, Delete Recovery Data — or one awaited is
+        // let through.)
+        let cur = j.seg.as_ref().map(|s| s.bytes);
         if let Some(cur) = cur
+            && j.rotating.is_none()
             && !matches!(j.want, Some(Want::Retry | Want::Fresh))
             && j.awaiting.is_none()
             && (cur > live_cap(cfg, d.buffer.len_bytes() as u64) || live_total > cfg.max_total_bytes)
