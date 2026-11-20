@@ -33,6 +33,8 @@ pub enum Choice {
     DontSave,
     /// Developer: Delete Recovery Data (confirmed), or Retry on its result notice.
     DeleteRecoveryData,
+    /// "Revert File" of this document (its unsaved changes are replaced by the file).
+    Revert,
     /// "Keep" on the notification of a restore from damaged recovery data, or an explicit
     /// save of that document: the damaged original journal it was rebuilt from goes.
     Keep,
@@ -76,19 +78,24 @@ impl OwnRunProof {
 }
 
 /// (b) Evidence that the document's text is on disk durably: the save worker reported
-/// success (temp file fsynced + renamed + folder fsynced, or written in place + fsynced),
-/// and the document is clean at that state.
+/// success (temp file fsynced + renamed + folder fsynced, or written in place + fsynced)
+/// for the bytes `written` (length, hash), those are exactly the bytes of the saved record
+/// the journal made durable before the rename, and the document is clean at that state.
 #[derive(Clone, Copy, Debug)]
 pub struct SavedProof {
+    /// (length, hash) of the bytes the save wrote.
+    pub written: (u64, u128),
     _p: (),
 }
 
 impl SavedProof {
-    /// Only after `StoreEvent::Saved` (a completed, synced save) left the document clean;
-    /// or after the document was made identical to the file on disk by the user (Reload /
-    /// Discard: then the reason is a user choice instead, see [`Reason::User`]).
-    pub(crate) fn after_durable_save() -> SavedProof {
-        SavedProof { _p: () }
+    /// Only for a document that is clean, not saving, whose last completed save wrote
+    /// `d.disk_ident` — and only when those are the bytes the journal's durable saved record
+    /// names (`recorded`, set when the writer acknowledged the record). Anything else
+    /// (no record, a different identity, typed since): no proof.
+    pub(in crate::journal) fn of_save(d: &crate::docs::Document, recorded: Option<(u64, u128)>) -> Option<SavedProof> {
+        let written = d.disk_ident.map(|i| (i.len, i.hash))?;
+        (!d.is_dirty() && d.saving.is_none() && d.disk_text.is_some() && recorded == Some(written)).then_some(SavedProof { written, _p: () })
     }
 }
 
@@ -105,32 +112,85 @@ impl CoverProof {
     /// The writer fsynced `by` (file and directory entry) and `by` starts from a snapshot
     /// of the covered journal's whole text (rotation / rebind), or its first batch — the
     /// re-journaled recovered work — is durable (adoption).
-    pub(crate) fn durable_successor(by: &Path) -> CoverProof {
-        CoverProof { by: by.to_path_buf(), _p: () }
+    /// `durable_through`: the last batch of `by` that is fsynced; `needed`: the batch that
+    /// holds the covered work (0 for a rotation / rebind: its base snapshot, fsynced by its
+    /// start). None until it is durable.
+    pub(in crate::journal) fn durable_successor(by: &Path, durable_through: u64, needed: u64) -> Option<CoverProof> {
+        (durable_through >= needed).then(|| CoverProof { by: by.to_path_buf(), _p: () })
     }
     /// Recovery read `by` from disk: the covered journal's close record names it as its
     /// successor (written only after `by` was durable), its salt matches and its base text
-    pub(crate) fn verified_successor(by: &Path) -> CoverProof {
-        CoverProof { by: by.to_path_buf(), _p: () }
+    /// was read in full — only `restore::successor_state` makes a [`super::restore::VerifiedSuccessor`].
+    pub(in crate::journal) fn verified_successor(by: &super::restore::VerifiedSuccessor) -> CoverProof {
+        CoverProof { by: by.path().to_path_buf(), _p: () }
     }
 }
 
-/// Evidence that a file holds no unsaved work.
+/// What a [`Nothing`] proof rests on (its label).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Nothing {
-    /// The document was clean (its text equals the file) when its journal was closed.
+pub enum NothingKind {
+    /// The document was clean — its text has the identity a completed load / save confirmed
+    /// to be the file's — when its journal was closed (or an untitled document is empty).
     CleanDocument,
     /// Recovery: closed Clean / Discarded, no op after its base, or the recovered text
-    /// equals the file on disk now.
+    /// equals the file on disk now — each from a complete read with no loss but a torn tail.
     NothingToRecover,
-    /// Not a journal at all (no valid header: an empty file from a create-new that never got
-    /// its header, garbage) — it cannot hold recoverable work.
+    /// Not a journal at all: empty, or zeros only, read completely.
     NotAJournal,
-    /// An empty journal directory.
-    EmptyDirectory,
-    /// A segment that never finished starting (`*.fjl.part`: its header / base were never
-    /// acknowledged; the work is in the journal it was to continue, or in the editor).
+    /// A segment that never finished starting (`*.fjl.part`) holding no intact record at
+    /// all besides (at most) its header: no text.
     UnfinishedStart,
+}
+
+/// Evidence that a file holds no unsaved work. Only the constructors make one, each from
+/// its evidence (an empty journal DIRECTORY needs none: the OS refuses to remove one that
+/// is not empty, see [`remove_dir_if_empty`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nothing {
+    kind: NothingKind,
+}
+
+impl Nothing {
+    pub fn kind(&self) -> NothingKind {
+        self.kind
+    }
+
+    /// The document holds no unsaved work NOW: not dirty, not saving, and its current text
+    /// has exactly the identity (length + 128-bit hash) that a completed load / save /
+    /// reload confirmed to be the file's ([`crate::docs::Document::disk_text`]); an
+    /// untitled document only when it is empty. O(n) (hashes the text): at close only.
+    pub(in crate::journal) fn clean_document(d: &crate::docs::Document) -> Option<Nothing> {
+        if d.is_virtual() || !d.is_ready() || d.is_dirty() || d.saving.is_some() {
+            return None;
+        }
+        let clean = if d.is_file() { d.disk_text == Some(crate::docs::TextIdent::of(d.buffer.rope())) } else { d.buffer.is_empty() };
+        clean.then_some(Nothing { kind: NothingKind::CleanDocument })
+    }
+
+    /// A recovery that was read completely without loss (a torn tail at most) and holds no
+    /// work: closed Clean / Discarded, its text equals the file, or no text and no op after
+    /// its base.
+    pub(in crate::journal) fn from_recovery(r: &ferrum_text::oplog::Recovery) -> Option<Nothing> {
+        use ferrum_text::oplog::RecoveryStatus;
+        let empty = r.status == RecoveryStatus::NothingToRecover || (r.text.is_none() && r.ops_after_base == 0);
+        (super::restore::is_lossless(r) && empty).then_some(Nothing { kind: NothingKind::NothingToRecover })
+    }
+
+    /// A file that is empty or zeros only, read completely without error.
+    pub(in crate::journal) fn blank_file(f: &mut File, max_bytes: u64) -> Option<Nothing> {
+        super::restore::is_blank(f, max_bytes).then_some(Nothing { kind: NothingKind::NotAJournal })
+    }
+
+    /// A `.fjl.part` holding no text: blank, or a readable header and NO other intact record
+    /// (no snapshot, no op) in the whole file. A part with anything more is recovery data.
+    pub(in crate::journal) fn part_without_text(f: &mut File, max_bytes: u64) -> Option<Nothing> {
+        if super::restore::is_blank(f, max_bytes) {
+            return Some(Nothing { kind: NothingKind::UnfinishedStart });
+        }
+        let header = super::restore::read_header(f).is_some();
+        let sv = super::restore::read_salvage_from(f, max_bytes, 0);
+        (header && !sv.incomplete && sv.records == 0 && sv.snapshot.is_none()).then_some(Nothing { kind: NothingKind::UnfinishedStart })
+    }
 }
 
 /// Why recovery data may go (see the module docs).
@@ -165,7 +225,7 @@ impl Reason {
             Reason::OwnRun(_) => "own-run".into(),
             Reason::Saved(_) => "saved".into(),
             Reason::Covered(p) => format!("covered:{}", p.by.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-            Reason::Nothing(n) => format!("nothing:{n:?}"),
+            Reason::Nothing(n) => format!("nothing:{:?}", n.kind),
         }
     }
 }
@@ -261,8 +321,8 @@ pub fn remove(targets: Vec<Target>, reason: &Reason, stats: &Stats) -> Vec<(Path
     out
 }
 
-/// Remove an empty journal directory (it holds nothing: [`Nothing::EmptyDirectory`]); a
-/// directory that still has entries stays. Its parent's entry is fsynced.
+/// Remove an empty journal directory (it holds nothing; the OS refuses a directory that still
+/// has entries, which stays). Its parent's entry is fsynced.
 pub fn remove_dir_if_empty(d: &Path) {
     sync_dir(d);
     match std::fs::remove_dir(d) {
@@ -479,5 +539,44 @@ mod tests {
         let f = t.path().join("file");
         std::fs::write(&f, "x").unwrap();
         assert!(make_dirs(&f.join("j"), &f).is_err(), "a file in the way is an error");
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::docs::{DocStore, TextIdent};
+
+    /// "clean" is a fact about buffer versus disk: a `Nothing::clean_document` proof
+    /// (and `DocStore::mark_clean`) needs the current text's identity to be the one a
+    /// completed load / save confirmed; asserting it ahead of an operation is impossible.
+    #[test]
+    fn clean_document_needs_the_confirmed_disk_text() {
+        let mut docs = DocStore::new(std::sync::Arc::new(|| {}));
+        let id = docs.new_untitled();
+        assert!(Nothing::clean_document(docs.get(id).unwrap()).is_some(), "an empty untitled document holds nothing");
+        let d = docs.get_mut(id).unwrap();
+        d.untitled = None;
+        d.buffer.set_path(Some(std::path::PathBuf::from("/x/a.txt")));
+        d.buffer.edit(&[(0..0, "unsaved text")]);
+        assert!(!docs.mark_clean(id), "no confirmed disk text: never marked clean");
+        assert!(docs.get(id).unwrap().is_dirty());
+        assert!(Nothing::clean_document(docs.get(id).unwrap()).is_none());
+        // The disk text confirmed as "base": the buffer holds something else -> not clean.
+        docs.get_mut(id).unwrap().disk_text = Some(TextIdent::of(&ferrum_text::Rope::from("base")));
+        assert!(!docs.mark_clean(id));
+        // The document's text IS the confirmed disk text: clean, and provably so.
+        let d = docs.get_mut(id).unwrap();
+        d.disk_text = Some(TextIdent::of(d.buffer.rope()));
+        assert!(docs.mark_clean(id));
+        assert!(!docs.get(id).unwrap().is_dirty());
+        assert!(Nothing::clean_document(docs.get(id).unwrap()).is_some_and(|n| n.kind() == NothingKind::CleanDocument));
+        // A saved proof needs the journal's durable record of exactly the bytes written.
+        let d = docs.get_mut(id).unwrap();
+        d.disk_ident = Some(ferrum_text::oplog::DiskIdentity::of_bytes(b"unsaved text"));
+        let w = d.disk_ident.map(|i| (i.len, i.hash));
+        assert!(SavedProof::of_save(docs.get(id).unwrap(), None).is_none(), "no durable saved record");
+        assert!(SavedProof::of_save(docs.get(id).unwrap(), Some((1, 2))).is_none(), "another identity");
+        assert!(SavedProof::of_save(docs.get(id).unwrap(), w).is_some());
     }
 }

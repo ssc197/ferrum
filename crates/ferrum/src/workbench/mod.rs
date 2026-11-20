@@ -1342,22 +1342,24 @@ impl Workbench {
                     &format!("'{title}' is not valid UTF-8; undecodable bytes were replaced (saving will ask first)."),
                 );
             }
-            StoreEvent::Reloaded { doc, new, ident } => {
+            StoreEvent::Reloaded { doc, new, ident, revert } => {
                 log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
                 if let Some(d) = self.docs.get_mut(doc) {
                     d.disk_ident = ident;
                 }
+                let why = if revert { crate::journal::ReloadWhy::Revert } else { crate::journal::ReloadWhy::External };
                 // A file an agent wrote itself during its turn: the reload is the agent's
                 // edit (its author and turn group), through the same edit path.
                 match crate::agent::reload_context(self, doc, &new) {
                     Some(token) => {
                         let ctx = token.ctx;
-                        self.with_edit_context(ctx, |wb| wb.apply_disk_text(doc, &new));
+                        self.with_edit_context(ctx, |wb| wb.apply_disk_text(doc, &new, why));
                         crate::agent::attribution::after_reload(self, doc, token);
                     }
-                    None => self.apply_disk_text(doc, &new),
+                    None => self.apply_disk_text(doc, &new, why),
                 }
             }
+            StoreEvent::RevertFailed(id, why) => self.revert_failed(id, &why),
             StoreEvent::Duplicate { doc, existing } => {
                 // The same file under another spelling (symlink): show the open document.
                 let groups: Vec<usize> = (0..self.groups.len()).filter(|&g| self.groups[g].index_of_doc(doc).is_some()).collect();
@@ -1396,7 +1398,7 @@ impl Workbench {
                         {
                             // The press that lets the discarded changes' recovery data go.
                             wb.journal.reload_pressed(id);
-                            wb.apply_disk_text(id, &new);
+                            wb.apply_disk_text(id, &new, crate::journal::ReloadWhy::ReloadPressed);
                         }
                     },
                 )
@@ -1407,12 +1409,16 @@ impl Workbench {
     }
 
     /// Replace a document's text with what is on disk (through the edit path) and mark it
-    /// clean (external change of a clean buffer, or "Reload" in a conflict).
-    pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer) {
-        // A conflict being resolved by "Reload": the user discarded unsaved changes.
-        let user_choice = self.docs.get(doc).is_some_and(|d| d.conflict);
+    /// clean — only once its text IS the disk text (external change of a clean buffer,
+    /// "Reload" in a conflict, "Revert File": `why`). If the replacement fails the document
+    /// keeps its text and stays dirty; a revert says so.
+    pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer, why: crate::journal::ReloadWhy) {
+        let disk_text = crate::docs::TextIdent::of(new.rope());
         if let Err(e) = self.replace_text(doc, new.rope(), EditOrigin::Reload) {
             log::warn!("reload failed: {e}");
+            if why != crate::journal::ReloadWhy::External {
+                self.revert_failed(doc, &e.to_string());
+            }
             return;
         }
         if let Some(d) = self.docs.get_mut(doc) {
@@ -1421,9 +1427,25 @@ impl Workbench {
             // what is now on disk back the same way.
             d.buffer.set_encoding(new.encoding());
             d.conflict = false;
+            // The reload landed: this is the file's text now.
+            d.disk_text = Some(disk_text);
         }
-        self.docs.mark_clean(doc);
-        self.journal.reloaded(&mut self.docs, doc, user_choice);
+        if !self.docs.mark_clean(doc) {
+            // (The edit path changed the text on the way: never "clean" then.)
+            log::warn!("reload: the document's text is not the file's text; it stays unsaved");
+            if why != crate::journal::ReloadWhy::External {
+                self.revert_failed(doc, "the text could not be replaced exactly");
+            }
+            return;
+        }
+        self.journal.reloaded(&mut self.docs, doc, why);
+    }
+
+    /// "Revert File" (or "Reload") did not happen: the document keeps its unsaved changes and
+    /// stays dirty; the user is told.
+    pub(crate) fn revert_failed(&mut self, doc: DocId, why: &str) {
+        let t = self.docs.get(doc).map(|d| d.title()).unwrap_or_default();
+        self.notify(Level::Warning, &format!("'{t}' could not be reverted: {why}. Your unsaved changes are kept."));
     }
 
     // ------------------------------------------------------------------ status bar

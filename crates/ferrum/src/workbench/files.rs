@@ -504,9 +504,8 @@ impl Workbench {
         {
             w.unwatch_file(p);
         }
-        // Closed = the user decided (saved, or "Don't Save"): the journal goes.
-        let dirty = self.docs.get(doc_id).is_some_and(|d| d.is_dirty());
-        self.journal.closed(doc_id, dirty);
+        // Closed: the journal goes only with a proof (clean as a fact, or "Don't Save").
+        self.journal.closed(&self.docs, doc_id);
         self.docs.close(doc_id);
         self.save_requests.remove(&doc_id);
         self.after_save.retain(|(d, _)| *d != doc_id);
@@ -990,6 +989,8 @@ impl Workbench {
         if let Some(d) = self.docs.get_mut(doc_id) {
             d.conflict = false;
             d.disk = None;
+            // Nothing is confirmed on disk at the new path until this save completes.
+            d.disk_text = None;
         }
         let _ = self.docs.resolve_conflict(doc_id, false);
         if let Some(d) = self.docs.get(doc_id) {
@@ -1029,6 +1030,7 @@ impl Workbench {
             d.disk = None;
             d.disk_readonly = false;
             d.save_uncertain = None;
+            d.disk_text = None;
         }
         let _ = self.docs.resolve_conflict(doc_id, false);
         if let Some(d) = self.docs.get(doc_id) {

@@ -15,7 +15,7 @@
 //! is restored in place, every other one with recoverable text becomes a recovered copy.
 //! Nothing is deleted here: the caller removes files only under `store::Reason`.
 
-use super::store::Target;
+use super::store::{Nothing, Target};
 use ferrum_text::oplog::{
     BaseSource, CloseReason, EditContext, GroupId, JournalHeader, JournalReader, LinkKind, LossKind, OpKind, RecoverOptions, Recovery, RecoveryBase,
     RecoveryStatus, recover_with,
@@ -214,8 +214,8 @@ pub struct Restored {
     /// equals the file, not a journal): removable under `Reason::Nothing`.
     pub empty: Vec<(Target, super::store::Nothing)>,
     /// Files whose work a verified successor elsewhere holds: removable under
-    /// `Reason::Covered` (the successor's path).
-    pub covered: Vec<(Target, PathBuf)>,
+    /// `Reason::Covered` (the successor, verified by [`successor_state`]).
+    pub covered: Vec<(Target, VerifiedSuccessor)>,
     /// Journals of this file held by another live Ferrum session.
     pub live_elsewhere: usize,
     /// The file could not be reached (folder not mounted, permission denied): nothing was
@@ -275,6 +275,19 @@ impl Restored {
     }
 }
 
+/// A journal in another directory that recovery READ and verified to hold the whole text of a
+/// superseded journal (it links back to it, its base snapshot read in full, its own
+/// successors a simple chain): the evidence behind `store::CoverProof::verified_successor`.
+/// Only [`successor_state`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSuccessor(PathBuf);
+
+impl VerifiedSuccessor {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// One chain's outcome.
 struct ChainResult {
     files: Vec<usize>,
@@ -284,7 +297,7 @@ struct ChainResult {
     rebound_to: Option<PathBuf>,
     /// Its newest journal was superseded by a successor elsewhere (a rebind) that exists
     /// and is intact: that successor holds the same work.
-    covered_by: Option<PathBuf>,
+    covered_by: Option<VerifiedSuccessor>,
     /// The journal `rec` was read from (index into the segments).
     read_idx: usize,
     /// That successor elsewhere is held by a live window: the chain is live (nothing is
@@ -415,24 +428,27 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
         let copy = |why: CopyWhy, text: String| Disposition::Copy { text, why, damaged: is_damaged(&r.rec), when: r.when_ms, tail: r.tail_salt, untitled: r.rec.header.as_ref().map_or(0, |h| h.untitled) };
         // No op at all in the journal, read completely and without damage: no unsaved work.
         let no_work = r.rec.ops_after_base == 0 && lossless;
+        let nothing = Nothing::from_recovery(&r.rec);
         let d = match (&r.rebound_to, r.rec.status) {
-            (_, RecoveryStatus::NothingToRecover) if lossless => Disposition::Empty(super::store::Nothing::NothingToRecover),
-            (_, RecoveryStatus::NothingToRecover) => Disposition::Kept(KeptWhy::Damaged),
-            (Some(to), _) => match r.rec.text.clone() {
-                Some(text) => copy(CopyWhy::Moved(to.clone()), text),
-                None if no_work => Disposition::Empty(super::store::Nothing::NothingToRecover),
-                None if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
-                None => Disposition::Kept(KeptWhy::BaseGone { missing: true }),
+            (_, RecoveryStatus::NothingToRecover) => match nothing {
+                Some(n) => Disposition::Empty(n),
+                None => Disposition::Kept(KeptWhy::Damaged),
+            },
+            (Some(to), _) => match (r.rec.text.clone(), nothing) {
+                (Some(text), _) => copy(CopyWhy::Moved(to.clone()), text),
+                (None, Some(n)) if no_work => Disposition::Empty(n),
+                (None, _) if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
+                (None, _) => Disposition::Kept(KeptWhy::BaseGone { missing: true }),
             },
             (None, RecoveryStatus::Exact | RecoveryStatus::Partial) => {
                 in_place.push(r);
                 continue;
             }
-            (None, RecoveryStatus::StaleOrForeign) => match r.rec.text.clone() {
-                Some(text) => copy(if disk.is_none() { CopyWhy::Missing } else { CopyWhy::Changed }, text),
-                None if no_work => Disposition::Empty(super::store::Nothing::NothingToRecover),
-                None if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
-                None => Disposition::Kept(KeptWhy::BaseGone { missing: disk.is_none() }),
+            (None, RecoveryStatus::StaleOrForeign) => match (r.rec.text.clone(), nothing) {
+                (Some(text), _) => copy(if disk.is_none() { CopyWhy::Missing } else { CopyWhy::Changed }, text),
+                (None, Some(n)) if no_work => Disposition::Empty(n),
+                (None, _) if is_damaged(&r.rec) => Disposition::Kept(KeptWhy::Damaged),
+                (None, _) => Disposition::Kept(KeptWhy::BaseGone { missing: disk.is_none() }),
             },
             (None, RecoveryStatus::Unreadable) => {
                 let future = matches!(r.rec.lost.as_ref().map(|l| &l.kind), Some(LossKind::UnknownFutureVersion { .. }));
@@ -459,8 +475,8 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     // all (empty, or zeros only, read completely); otherwise damaged recovery data: what its
     // intact records show is offered as a copy, or it is kept.
     for &i in &drop_idx {
-        let d = if is_blank(&mut segs[i].file, max_bytes) {
-            Disposition::Empty(super::store::Nothing::NotAJournal)
+        let d = if let Some(n) = Nothing::blank_file(&mut segs[i].file, max_bytes) {
+            Disposition::Empty(n)
         } else {
             let sv = read_salvage(&mut segs[i].file, max_bytes, 0);
             match sv.text() {
@@ -545,8 +561,8 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
 enum Disposition {
     Copy { text: String, why: CopyWhy, damaged: bool, when: u64, tail: u64, untitled: u32 },
     Kept(KeptWhy),
-    Empty(super::store::Nothing),
-    Covered(PathBuf),
+    Empty(Nothing),
+    Covered(VerifiedSuccessor),
     /// Live elsewhere / held: nothing offered, nothing removed.
     Untouched,
 }
@@ -557,7 +573,7 @@ fn is_damaged(r: &Recovery) -> bool {
 
 /// Read completely with no loss but a torn tail after the last complete batch, and no
 /// intact record after a loss: only then can "nothing to recover" be concluded.
-fn is_lossless(r: &Recovery) -> bool {
+pub(super) fn is_lossless(r: &Recovery) -> bool {
     !is_damaged(r) && r.report.lost_records == 0
 }
 
@@ -574,7 +590,7 @@ pub fn header_path(h: &JournalHeader) -> PathBuf {
 }
 
 /// A file that holds nothing at all: empty or zeros only, read completely without error.
-fn is_blank(f: &mut File, max_bytes: u64) -> bool {
+pub(super) fn is_blank(f: &mut File, max_bytes: u64) -> bool {
     use std::io::Read;
     if f.seek(SeekFrom::Start(0)).is_err() {
         return false;
@@ -598,6 +614,16 @@ fn is_blank(f: &mut File, max_bytes: u64) -> bool {
             Err(_) => return false, // never "empty" on a read error
         }
     }
+}
+
+/// The header of a journal file (read from its start), if it is readable.
+pub(super) fn read_header(f: &mut File) -> Option<JournalHeader> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    JournalReader::new(std::io::BufReader::new(journal_read(f)), 1 << 20).header().cloned()
+}
+
+pub(super) fn read_salvage_from(f: &mut File, max_bytes: u64, after: u64) -> ferrum_text::oplog::Salvage {
+    read_salvage(f, max_bytes, after)
 }
 
 fn read_salvage(f: &mut File, max_bytes: u64, after: u64) -> ferrum_text::oplog::Salvage {
@@ -771,7 +797,7 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
 enum SuccessorState {
     /// It links back to the superseded journal, holds its whole text, and its own
     /// successors (if any) form a simple chain: it covers the superseded one.
-    Intact(PathBuf),
+    Intact(VerifiedSuccessor),
     /// A live window holds it (locked): the chain is live — nothing is offered or removed.
     Live,
     /// Missing, damaged, not linking back, part of a cycle: it covers nothing.
@@ -848,7 +874,7 @@ fn successor_state(root: &Path, first: &ferrum_text::oplog::Successor, pred: u64
             return SuccessorState::Broken;
         }
     }
-    covering.map_or(SuccessorState::Broken, SuccessorState::Intact)
+    covering.map_or(SuccessorState::Broken, |p| SuccessorState::Intact(VerifiedSuccessor(p)))
 }
 
 fn read(f: &mut File, disk: Option<&[u8]>, max_bytes: u64) -> Option<Recovery> {

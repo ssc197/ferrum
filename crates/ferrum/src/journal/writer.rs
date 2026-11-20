@@ -239,8 +239,11 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                                 faults::hit("journal.rotateBeforeRemove");
                                 let Open { file, path, .. } = o;
                                 let file = file.into_inner().ok();
-                                let r = store::remove(vec![Target { path, handle: file }], &Reason::Covered(CoverProof::durable_successor(&new.path)), &stats);
-                                let res = r.first().map_or(store::Removal::Missing, |x| x.1);
+                                // (Its start fsynced the header and the base snapshot: batch 0.)
+                                let res = match CoverProof::durable_successor(&new.path, new.durable_batch, 0) {
+                                    Some(p) => store::remove(vec![Target { path, handle: file }], &Reason::Covered(p), &stats).first().map_or(store::Removal::Missing, |x| x.1),
+                                    None => store::Removal::Failed,
+                                };
                                 let gone = matches!(res, store::Removal::Gone | store::Removal::Missing);
                                 events(Event::Superseded { key, salt, gone, detail: if gone { String::new() } else { format!("the old recovery file could not be deleted ({res:?})") } });
                             }
@@ -369,9 +372,10 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
         }
         // Adopted leftovers go once the journal holding their work is durable.
         adopt.retain_mut(|(k, through, files)| {
-            let ready = open.get(k).is_some_and(|o| !o.failed && o.durable_batch >= *through);
-            if ready && let Some(o) = open.get(k) {
-                store::remove(std::mem::take(files), &Reason::Covered(CoverProof::durable_successor(&o.path)), &stats);
+            let proof = open.get(k).filter(|o| !o.failed).and_then(|o| CoverProof::durable_successor(&o.path, o.durable_batch, *through));
+            let ready = proof.is_some();
+            if let Some(p) = proof {
+                store::remove(std::mem::take(files), &Reason::Covered(p), &stats);
             }
             !ready
         });
@@ -436,7 +440,7 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     // used at all (Windows: an unlocked journal could be recovered or deleted by another
     // window while this one writes it).
     if let Err(e) = file.try_lock().map_err(std::io::Error::from) {
-        store::remove(vec![Target { path: part, handle: Some(file) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+        remove_part_without_text(&part, Some(file), stats);
         return Err((Cause::Lock, e));
     }
     // Locked: is it still the file at that name (nobody removed / replaced it meanwhile)?
@@ -476,11 +480,22 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
             Ok((Open { file, path, dir, w, salt: header.salt, unsynced: false, checkpoints: 0, last_batch: 0, durable_batch: 0, failed: false }, rep))
         }
         Err(e) => {
-            // Never acknowledged and it holds no op: it is not a journal of any work.
-            store::remove(vec![Target::path(&part)], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+            // Never acknowledged. Removed only when it holds no text (a part with a complete
+            // snapshot is recovery data: offered after a crash, like a journal).
+            remove_part_without_text(&part, None, stats);
             Err((Cause::Start, e))
         }
     }
+}
+
+/// Remove a `.fjl.part` only with the evidence that it holds no text
+/// ([`Nothing::part_without_text`]); otherwise it stays (recovery data).
+pub(super) fn remove_part_without_text(part: &Path, handle: Option<File>, stats: &Stats) -> bool {
+    let Ok(mut f) = ferrum_platform::private::open_private_read(part) else { return false };
+    let Some(n) = Nothing::part_without_text(&mut f, super::READ_CAP) else { return false };
+    drop(f);
+    store::remove(vec![Target { path: part.to_path_buf(), handle }], &Reason::Nothing(n), stats);
+    true
 }
 
 /// `<name>.fjl` -> `<name>.fjl.part` (a segment being started).

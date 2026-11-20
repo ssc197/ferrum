@@ -46,6 +46,19 @@ use writer::{BatchEnd, Cause, Msg, SegStart, Stats};
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Why a document's text was replaced by the file's ([`Journal::reloaded`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadWhy {
+    /// An external change of a document without unsaved changes: its journal goes only with
+    /// the evidence that it is clean ([`Nothing::clean_document`]).
+    External,
+    /// "Reload" in the "changed on disk" prompt: the press registered by
+    /// [`Journal::reload_pressed`] (consumed here) lets the discarded changes go.
+    ReloadPressed,
+    /// "Revert File" of this document (the user's command for exactly it).
+    Revert,
+}
+
 /// Files up to this size get a full copy (snapshot) at the start of their journal, so the
 /// journal is self-contained: a "file changed on disk / deleted / unreachable" recovery
 /// can still offer the unsaved text as a copy. Larger files journal against the file on
@@ -229,6 +242,8 @@ struct DocJ {
     fresh: Option<u64>,
     /// Writing the live segment failed (the writer writes nothing more to it).
     seg_failed: bool,
+    /// The saved record of the save in flight, once durable ([`SaveHook::recorded`]).
+    saved: Arc<Mutex<Option<(u64, u128)>>>,
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -378,6 +393,9 @@ pub struct SaveHook {
     key: u64,
     frontier: Frontier,
     path: String,
+    /// Set to the (length, hash) of the saved record once the writer acknowledged it durable:
+    /// what a `SavedProof` is checked against.
+    recorded: Arc<Mutex<Option<(u64, u128)>>>,
 }
 
 impl SaveHook {
@@ -391,7 +409,9 @@ impl SaveHook {
         let record = SavedRecord { frontier: self.frontier.clone(), disk, text_chars: snap.rope.len_chars() as u64, text_hash: hash_rope(&snap.rope), path: self.path.clone() };
         let snapshot = w.in_place.then(|| snap.rope.clone());
         let (ack, rx) = crossbeam_channel::bounded(1);
-        if self.tx.send(Msg::Saved { key: self.key, record: Box::new(record), snapshot, ack }).is_ok() && rx.recv_timeout(SAVE_WAIT) != Ok(true) {
+        if self.tx.send(Msg::Saved { key: self.key, record: Box::new(record), snapshot, ack }).is_ok() && rx.recv_timeout(SAVE_WAIT) == Ok(true) {
+            *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some((w.len, w.hash));
+        } else {
             log::warn!("journal: the saved record of {} was not confirmed", self.path);
         }
         faults::hit("save.afterSavedRecord");
@@ -1347,26 +1367,29 @@ impl Journal {
             Some(r) => docs.remote_key(r).unwrap_or_default(),
             None => d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         };
-        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path })
+        *j.saved.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path, recorded: j.saved.clone() })
     }
 
     /// A save completed and left the document clean: its journal is closed and removed (the
-    /// work is on disk, durably: `Reason::Saved`); the next edit starts a new one.
+    /// work is on disk, durably: `Reason::Saved`, proven by [`SavedProof::of_save`] — the
+    /// bytes written are the ones the journal's durable saved record names); without that
+    /// proof it is released (kept on disk: the next start finds it equal to the file). The
+    /// next edit starts a new one.
     pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId) {
-        self.retire_clean(docs, id, Some(Reason::Saved(SavedProof::after_durable_save())));
+        let recorded = self.docs.get(&id).and_then(|j| *j.saved.lock().unwrap_or_else(|e| e.into_inner()));
+        let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded)).map(Reason::Saved);
+        self.retire_clean(docs, id, reason);
     }
 
-    /// The document was made identical to the file on disk by a reload: `user` = it had
-    /// unsaved changes, discarded by a Reload (only the "Reload" press registered by
-    /// [`Journal::reload_pressed`] deletes them; without it the journal is kept as a
-    /// leftover); otherwise it had none.
-    pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, user: bool) {
-        let reason = if !user {
-            Some(Reason::Nothing(Nothing::CleanDocument))
-        } else if self.pressed.remove(&id) == Some(Choice::Discard) {
-            Some(Reason::User(UserProof::pressed(Choice::Discard)))
-        } else {
-            None
+    /// The document was made identical to the file on disk by a reload that LANDED (its text
+    /// replaced, clean as a fact): see [`ReloadWhy`] for which proof lets its journal go
+    /// (none: the journal is kept as a leftover).
+    pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, why: ReloadWhy) {
+        let reason = match why {
+            ReloadWhy::External => docs.get(id).and_then(Nothing::clean_document).map(Reason::Nothing),
+            ReloadWhy::ReloadPressed => (self.pressed.remove(&id) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
+            ReloadWhy::Revert => Some(Reason::User(UserProof::pressed(Choice::Revert))),
         };
         self.retire_clean(docs, id, reason);
     }
@@ -1418,10 +1441,14 @@ impl Journal {
         }
     }
 
-    /// A document was closed. Clean: its journal goes (`Nothing`). Dirty: only when the user
+    /// A document is being closed (still in `docs`). Clean AS A FACT ([`Nothing::clean_document`]:
+    /// its text is the confirmed disk text): its journal goes. Dirty: only when the user
     /// pressed "Don't Save" / "Replace" for it ([`Journal::dont_save_pressed`]); a dirty
-    /// document closed without that press keeps its journal (released: a leftover).
-    pub fn closed(&mut self, id: DocId, was_dirty: bool) {
+    /// document closed without that press — or a "clean" one without the evidence — keeps
+    /// its journal (released: a leftover).
+    pub fn closed(&mut self, docs: &DocStore, id: DocId) {
+        let was_dirty = docs.get(id).is_none_or(Document::is_dirty);
+        let clean = if was_dirty { None } else { docs.get(id).and_then(Nothing::clean_document) };
         self.pending.retain(|x| *x != id);
         self.undecided.remove(&id);
         let pressed = self.pressed.remove(&id);
@@ -1438,7 +1465,10 @@ impl Journal {
                 && let Some(tx) = &self.tx
             {
                 let msg = if !was_dirty {
-                    Msg::Close { key: j.key, reason: Reason::Nothing(Nothing::CleanDocument) }
+                    match clean {
+                        Some(n) => Msg::Close { key: j.key, reason: Reason::Nothing(n) },
+                        None => Msg::Release { key: j.key },
+                    }
                 } else if let Some(c) = pressed {
                     Msg::Close { key: j.key, reason: Reason::User(UserProof::pressed(c)) }
                 } else {
@@ -1463,8 +1493,7 @@ impl Journal {
         self.pending.clear();
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         for id in ids {
-            let dirty = docs.get(id).is_some_and(Document::is_dirty);
-            self.closed(id, dirty);
+            self.closed(docs, id);
         }
         self.pressed.clear();
         self.stop(QUIT_WAIT);
@@ -1815,6 +1844,7 @@ impl Journal {
             "protectionOff": off,
             "undecided": undecided,
             "leftovers": self.leftovers.len(),
+            "leftoverTitles": self.leftovers.iter().map(|l| l.title.clone()).collect::<Vec<_>>(),
             "scanDone": self.scan_done,
             "fsyncs": s.fsyncs.load(Ordering::Relaxed),
             "batches": s.batches.load(Ordering::Relaxed),
@@ -2027,7 +2057,8 @@ fn clean_stale_part(p: &Path, stats: &Stats) {
     let Ok(f) = ferrum_platform::private::open_private_read(p) else { return };
     let old = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= STALE_PART);
     if old && f.try_lock().is_ok() {
-        store::remove(vec![Target { path: p.to_path_buf(), handle: Some(f) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+        // Only with the evidence that it holds no text (else: recovery data, offered).
+        writer::remove_part_without_text(p, Some(f), stats);
     }
 }
 

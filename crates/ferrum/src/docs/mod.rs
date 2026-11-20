@@ -100,7 +100,26 @@ pub struct Document {
     /// A remote save whose outcome is unknown (the commit was sent, then the link timed out
     /// or broke): the state id and the identity of the bytes the server would have written.
     /// The next stat / reload that finds exactly these bytes on disk completes the save.
-    pub save_uncertain: Option<(u64, ferrum_text::WrittenBytes)>,
+    pub save_uncertain: Option<(u64, ferrum_text::WrittenBytes, Option<TextIdent>)>,
+    /// The identity of the TEXT that a completed load / save / reload confirmed to be the
+    /// file's contents (None: nothing confirmed — untitled, missing, rebound by Save As and
+    /// not saved yet). "Clean" is a fact only while the buffer's text has this identity
+    /// ([`DocStore::mark_clean`], `journal::store::Nothing::clean_document`).
+    pub disk_text: Option<TextIdent>,
+}
+
+/// Length (UTF-8 bytes) and 128-bit hash of a document's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextIdent {
+    pub len: u64,
+    pub hash: u128,
+}
+
+impl TextIdent {
+    /// O(n): hashes the whole text (never on the per-keystroke path).
+    pub fn of(r: &ferrum_text::Rope) -> TextIdent {
+        TextIdent { len: r.len_bytes() as u64, hash: ferrum_text::hash::hash_rope(r) }
+    }
 }
 
 impl Document {
@@ -261,6 +280,8 @@ struct Loaded {
     readonly: bool,
     /// The file has recovery data but cannot be reached (why): not opened, data untouched.
     unreachable: Option<String>,
+    /// The identity of the file's decoded text (computed on the loader thread).
+    text: Option<TextIdent>,
 }
 
 enum LoadMsg {
@@ -279,6 +300,8 @@ pub struct SaveDone {
     pub allowed_lossy: bool,
     /// Identity of the bytes written.
     pub written: Option<ferrum_text::oplog::DiskIdentity>,
+    /// Identity of the text saved (computed on the saving thread).
+    pub text: Option<TextIdent>,
 }
 
 /// Why a save failed (the first two can be retried with an override).
@@ -314,12 +337,18 @@ pub enum StoreEvent {
     LoadFailed(DocId, String),
     Saved(DocId),
     SaveFailed(DocId, SaveFailure),
-    /// The workbench applies it through the edit path and marks the document clean.
+    /// Changed on disk while the buffer had no unsaved changes, or the reload "Revert File"
+    /// asked for (`revert`); `new` is the disk text. The workbench applies it through the
+    /// edit path and marks the document clean once its text is the disk text.
     Reloaded {
         doc: DocId,
         new: Box<Buffer>,
         ident: Option<ferrum_text::oplog::DiskIdentity>,
+        revert: bool,
     },
+    /// "Revert File" could not read the file (why): nothing changed, the document keeps
+    /// its unsaved changes (and stays dirty).
+    RevertFailed(DocId, String),
     ExternalConflict(DocId),
     /// Loaded, but invalid bytes were replaced with U+FFFD.
     LoadedLossy(DocId),
@@ -342,7 +371,7 @@ enum RemoteOp {
     Load { doc: DocId, reload: bool },
     /// An LSP resource operation (result kept for `take_remote_resource_result`).
     Resource,
-    Save { doc: DocId, state_id: u64, allowed_lossy: bool, written: Arc<Mutex<Option<ferrum_text::WrittenBytes>>>, encoding: ferrum_text::Encoding, line_ending: ferrum_text::LineEnding },
+    Save { doc: DocId, state_id: u64, allowed_lossy: bool, written: Arc<Mutex<Option<(ferrum_text::WrittenBytes, TextIdent)>>>, encoding: ferrum_text::Encoding, line_ending: ferrum_text::LineEnding },
     Stat { doc: DocId, why: StatWhy },
 }
 
@@ -424,6 +453,10 @@ pub struct DocStore {
     first_load: HashSet<DocId>,
     /// Finished remote resource operations (by request id).
     resource_results: HashMap<u64, Result<ferrum_remote::ResourceApplied, String>>,
+    /// "Revert File" reads in flight, and the ones that failed without a load answer (a
+    /// dropped connection): reported by the next `poll`.
+    revert: HashSet<DocId>,
+    revert_failed: Vec<(DocId, String)>,
 }
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
@@ -507,7 +540,7 @@ fn load_journal_only(jdir: &Path, path: Option<&Path>) -> Loaded {
     let restored = crate::journal::restore::recover_dir(jdir, None, crate::journal::READ_CAP, || base);
     let mut buffer = Buffer::new();
     buffer.set_path(path.map(Path::to_path_buf));
-    Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), canonical: None, readonly: false, unreachable: None }
+    Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), canonical: None, readonly: false, unreachable: None, text: None }
 }
 
 /// Background loader: kind / size checked before reading (`safe_read`: regular files only,
@@ -528,7 +561,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
                 let restored = crate::journal::restore::recover_dir(d, None, crate::journal::READ_CAP, || base);
                 let mut buffer = Buffer::new();
                 buffer.set_path(Some(path.to_path_buf()));
-                return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), unreachable: None, canonical: None, readonly: false });
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), unreachable: None, canonical: None, readonly: false, text: None });
             }
             crate::journal::Reach::Unreachable(why) => {
                 // Folder not mounted, permission denied...: the journals are left exactly as
@@ -536,7 +569,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
                 let mut buffer = Buffer::new();
                 buffer.set_path(Some(path.to_path_buf()));
                 let r = crate::journal::restore::Restored::unreachable(path, why.clone());
-                return Ok(Loaded { buffer, stamp: None, ident: None, restored: Some(Box::new(r)), unreachable: Some(why), canonical: None, readonly: false });
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: Some(Box::new(r)), unreachable: Some(why), canonical: None, readonly: false, text: None });
             }
         }
     }
@@ -557,7 +590,8 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
         None => None,
     };
     let (buffer, ident, restored) = load_bytes(bytes, Some(path), jdir, None)?;
-    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored, canonical: None, readonly: false, unreachable: None })
+    let text = Some(TextIdent::of(buffer.rope()));
+    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored, canonical: None, readonly: false, unreachable: None, text })
 }
 
 fn stamp_from_remote(s: ferrum_remote::DiskStamp) -> DiskStamp {
@@ -610,6 +644,8 @@ impl DocStore {
             retry_load: HashSet::new(),
             first_load: HashSet::new(),
             resource_results: HashMap::new(),
+            revert: HashSet::new(),
+            revert_failed: Vec::new(),
         }
     }
 
@@ -674,6 +710,7 @@ impl DocStore {
                 remote: None,
                 disk_readonly: false,
                 save_uncertain: None,
+                disk_text: None,
             },
         );
         id
@@ -767,13 +804,49 @@ impl DocStore {
         old
     }
 
-    /// Mark the document as clean at its current state (after a reload / merge).
-    pub fn mark_clean(&mut self, id: DocId) {
-        if let Some(d) = self.docs.get_mut(&id)
-            && let Ok(snap) = d.buffer.content_snapshot_with(&SaveOptions::new().with_allow_lossy(true), "")
-        {
+    /// Mark the document clean at its current state — ONLY when that is a fact: its text has
+    /// the identity a completed load / save / reload confirmed to be the file's
+    /// ([`Document::disk_text`]). Virtual documents (not files) always. Returns whether it
+    /// is clean now; when not, it stays dirty (the caller tells the user).
+    pub fn mark_clean(&mut self, id: DocId) -> bool {
+        let Some(d) = self.docs.get_mut(&id) else { return false };
+        if !d.is_virtual() && d.disk_text != Some(TextIdent::of(d.buffer.rope())) {
+            return false;
+        }
+        if let Ok(snap) = d.buffer.content_snapshot_with(&SaveOptions::new().with_allow_lossy(true), "") {
             d.buffer.mark_saved(snap.state_id);
         }
+        true
+    }
+
+    /// "Revert File": re-read the file; the document is replaced by it (and clean) only when
+    /// that read lands (`StoreEvent::Reloaded { revert: true }`); a read that fails, a lost
+    /// connection or a refusal leaves it as it is (`StoreEvent::RevertFailed` / Err).
+    pub fn revert(&mut self, id: DocId) -> Result<(), String> {
+        let label = self.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
+        let connected = self.remote.as_ref().is_some_and(|b| b.docs.dead().is_none());
+        let d = self.docs.get_mut(&id).ok_or_else(|| "it is not open".to_string())?;
+        if !d.is_ready() {
+            return Err("it is not loaded".into());
+        }
+        if d.saving.is_some() {
+            return Err("it is being saved".into());
+        }
+        match d.host_path() {
+            Some(HostPath::Local(p)) => {
+                d.disk = None;
+                self.revert.insert(id);
+                self.spawn_load(id, normalize_path(&p), true);
+            }
+            Some(HostPath::Remote(_)) if !connected => return Err(format!("not connected to {label}")),
+            Some(HostPath::Remote(_)) => {
+                d.disk = None;
+                self.revert.insert(id);
+                self.spawn_remote_load(id, true);
+            }
+            None => return Err("it has no file".into()),
+        }
+        Ok(())
     }
 
     fn spawn_load(&mut self, id: DocId, path: PathBuf, reload: bool) {
@@ -914,12 +987,14 @@ impl DocStore {
                 crate::journal::faults::hit("save.afterRename");
             }
             let written = written.get().map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, snap.encoding, snap.line_ending, false, false));
+            let text = result.is_ok().then(|| TextIdent::of(&snap.rope));
             let _ = tx.send(SaveDone {
                 doc: id,
                 state_id: snap.state_id,
                 result,
                 allowed_lossy,
                 written,
+                text,
             });
             waker();
         });
@@ -937,6 +1012,9 @@ impl DocStore {
     pub fn poll(&mut self) -> Vec<StoreEvent> {
         let mut out = Vec::new();
         self.poll_remote(&mut out);
+        for (id, why) in std::mem::take(&mut self.revert_failed) {
+            out.push(StoreEvent::RevertFailed(id, why));
+        }
         while let Ok(msg) = self.load_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             match msg {
@@ -949,6 +1027,7 @@ impl DocStore {
                         if let Some(info) = l.restored {
                             out.push(StoreEvent::Recovered { doc: id, info });
                         }
+                        d.disk_text = None;
                         out.push(StoreEvent::LoadFailed(id, e));
                     }
                 }
@@ -968,6 +1047,8 @@ impl DocStore {
                         d.buffer = b;
                         d.disk = l.stamp;
                         d.disk_ident = l.ident;
+                        // The file's text as loaded (a restored buffer differs from it: dirty).
+                        d.disk_text = l.text;
                         d.disk_readonly = l.readonly;
                         d.load = LoadState::Ready;
                         // One path <=> one document: a remote document takes its canonical
@@ -1005,15 +1086,27 @@ impl DocStore {
                 LoadMsg::Reload(id, Ok(l)) => {
                     let Some(d) = self.docs.get_mut(&id) else { continue };
                     d.disk_readonly = l.readonly;
+                    // "Revert File": the file as it is now replaces the document (whatever its
+                    // unsaved changes; the user asked for exactly that).
+                    if self.revert.remove(&id) {
+                        d.disk = l.stamp;
+                        d.deleted_on_disk = false;
+                        d.save_uncertain = None;
+                        self.pending_reload.remove(&id);
+                        self.pending_ident.remove(&id);
+                        out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: true });
+                        continue;
+                    }
                     // A remote save whose outcome was unknown: these are exactly the bytes it
                     // wrote, so it completed (the document is clean if nothing was typed since).
-                    if let (Some((state, w)), Some(ident)) = (d.save_uncertain, l.ident)
+                    if let (Some((state, w, text)), Some(ident)) = (d.save_uncertain, l.ident)
                         && ident.len == w.len
                         && ident.hash == w.hash
                     {
                         d.save_uncertain = None;
                         d.disk = l.stamp;
                         d.disk_ident = Some(ident);
+                        d.disk_text = text.or(l.text);
                         d.buffer.mark_saved(state);
                         d.conflict = false;
                         d.deleted_on_disk = false;
@@ -1037,9 +1130,14 @@ impl DocStore {
                     }
                     d.disk = l.stamp;
                     d.deleted_on_disk = false;
-                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident });
+                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false });
                 }
-                LoadMsg::Reload(_, Err(e)) => log::debug!("reload failed: {e}"),
+                LoadMsg::Reload(id, Err(e)) => {
+                    log::debug!("reload failed: {e}");
+                    if self.revert.remove(&id) {
+                        out.push(StoreEvent::RevertFailed(id, e));
+                    }
+                }
                 LoadMsg::NewRemote(id) => {
                     self.in_flight += 1; // (not counted when sent)
                     self.in_flight = self.in_flight.saturating_sub(1);
@@ -1058,6 +1156,8 @@ impl DocStore {
             match s.result {
                 Ok(stamp) => {
                     d.disk_ident = s.written.or(d.disk_ident);
+                    // The saved text is the file's now (None: unknown, never "clean" proof).
+                    d.disk_text = s.text;
                     d.buffer.mark_saved(s.state_id);
                     if s.allowed_lossy {
                         d.buffer.clear_lossy();
@@ -1139,6 +1239,7 @@ impl DocStore {
         self.by_virtual.retain(|_, v| *v != id);
         self.pending_reload.remove(&id);
         self.pending_ident.remove(&id);
+        self.revert.remove(&id);
     }
 
     /// Remote paths of every open remote document.
@@ -1202,7 +1303,12 @@ impl DocStore {
             self.in_flight = self.in_flight.saturating_sub(1);
             match op {
                 RemoteOp::Load { doc, reload: false } => self.remote_load_failed(doc, ferrum_remote::code::DISCONNECTED, why),
-                RemoteOp::Load { .. } | RemoteOp::Stat { .. } => {}
+                RemoteOp::Load { doc, reload: true } => {
+                    if self.revert.remove(&doc) {
+                        self.revert_failed.push((doc, format!("the connection was lost ({why})")));
+                    }
+                }
+                RemoteOp::Stat { .. } => {}
                 RemoteOp::Resource => {
                     // (its id is no longer known here: the edit job sees a dead backend)
                 }
@@ -1213,6 +1319,7 @@ impl DocStore {
                         result: Err(SaveFailure::RemoteIncomplete { why: why.to_string(), maybe_written: false }),
                         allowed_lossy,
                         written: None,
+                        text: None,
                     });
                     self.in_flight += 1; // drained (and decremented) by `poll`
                 }
@@ -1386,7 +1493,7 @@ impl DocStore {
         // The saved record is durable in the journal BEFORE the server renames (the gate runs
         // on the save thread, between the server's prepare and our commit).
         let gate: ferrum_remote::SaveGate = Box::new(move |w| {
-            *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some(*w);
+            *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some((*w, TextIdent::of(&snap.rope)));
             if let Some(j) = &journal {
                 j.record(w, &snap);
             }
@@ -1420,6 +1527,7 @@ impl DocStore {
                     // Decode (and recover) on a loader thread, exactly like a local load.
                     let r = std::thread::Builder::new().name("ferrum-load".into()).spawn(move || {
                         let res = load_bytes(bytes, None, jdir, ident).map(|(buffer, ident, restored)| Loaded {
+                            text: Some(TextIdent::of(buffer.rope())),
                             buffer,
                             stamp: Some(stamp_from_remote(stamp)),
                             ident: Some(ident),
@@ -1437,6 +1545,9 @@ impl DocStore {
                 }
                 (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadFailed { code, message, .. }) => {
                     if reload {
+                        if self.revert.remove(&doc) {
+                            out.push(StoreEvent::RevertFailed(doc, message.clone()));
+                        }
                         if remote_missing(code) {
                             self.mark_remote_deleted(doc, out);
                         } else {
@@ -1447,7 +1558,8 @@ impl DocStore {
                     }
                 }
                 (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending }, ev) => {
-                    let w = *written.lock().unwrap_or_else(|e| e.into_inner());
+                    let wt = *written.lock().unwrap_or_else(|e| e.into_inner());
+                    let (w, text) = (wt.map(|x| x.0), wt.map(|x| x.1));
                     let ident = w.map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, encoding, line_ending, false, false));
                     let result = match ev {
                         ferrum_remote::DocEvent::Saved { stamp, .. } => {
@@ -1458,7 +1570,7 @@ impl DocStore {
                             if committed
                                 && let (Some(p), Some(d)) = (prepared, self.docs.get_mut(&doc))
                             {
-                                d.save_uncertain = Some((state_id, p));
+                                d.save_uncertain = Some((state_id, p, text));
                             }
                             Err(match failure {
                                 ferrum_remote::SaveFailure::ReadOnly => SaveFailure::ReadOnly,
@@ -1470,7 +1582,8 @@ impl DocStore {
                         }
                         _ => Err(SaveFailure::Other("unexpected answer".into())),
                     };
-                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident });
+                    let text = if result.is_ok() { text } else { None };
+                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text });
                     self.in_flight += 1;
                 }
                 (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {

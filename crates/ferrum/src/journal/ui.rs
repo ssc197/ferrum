@@ -224,10 +224,21 @@ fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<f
     let Some(disk) = disk else { return };
     if let Err(e) = wb.replace_text(doc, &disk, EditOrigin::Reload) {
         log::warn!("discard restored changes: {e}");
+        let t = d_title(wb, doc);
+        wb.notify(Level::Warning, &format!("The restored changes of '{t}' could not be discarded ({e}); they are kept."));
         return;
     }
-    wb.docs.mark_clean(doc);
+    // Clean only when the text now IS the file's as loaded (a fact, never an assertion).
+    if !wb.docs.mark_clean(doc) {
+        let t = d_title(wb, doc);
+        wb.notify(Level::Warning, &format!("'{t}' was put back to the text it was opened with, which is not the file's text on disk any more: it stays unsaved, and its recovery data is kept."));
+        return;
+    }
     wb.journal.discarded(&mut wb.docs, doc);
+}
+
+fn d_title(wb: &Workbench, doc: DocId) -> String {
+    wb.docs.get(doc).map(|d| d.title()).unwrap_or_default()
 }
 
 fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<super::store::Target>, tail_salt: u64, title: &str, untitled: u32) {
