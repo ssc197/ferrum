@@ -63,7 +63,8 @@ fn card_ten_thousand_paths() {
 #[test]
 #[ignore]
 fn card_thousand_diffs() {
-    let content: Vec<Value> = (0..1000).map(|i| json!({"type": "diff", "path": format!("$ROOT/d/f{i}.txt"), "oldText": "x\n", "newText": format!("y{i}\nz\n")})).collect();
+    // (more than 512 content items are refused: 500 is the largest card)
+    let content: Vec<Value> = (0..500).map(|i| json!({"type": "diff", "path": format!("$ROOT/d/f{i}.txt"), "oldText": "x\n", "newText": format!("y{i}\nz\n")})).collect();
     let steps = json!([
         {"tool": {"id": "t1", "kind": "edit", "title": "Edit files", "status": "pending", "content": content}},
         {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "edit", "title": "Edit files"}}},
@@ -71,7 +72,7 @@ fn card_thousand_diffs() {
     ]);
     measure("1000 diffs", steps, |e| {
         std::fs::create_dir_all(e.ws.join("d")).unwrap();
-        for i in 0..1000 {
+        for i in 0..500 {
             std::fs::write(e.ws.join(format!("d/f{i}.txt")), "x\n").unwrap();
         }
     });
@@ -152,4 +153,38 @@ fn an_overlong_path_refuses_the_request() {
     let st = state(&e, "c.json");
     assert!(st["agent"]["cards"].as_array().is_none_or(|c| c.iter().all(|c| !c["answer"].is_null())), "no live card: {}", st["agent"]["cards"]);
     assert!(st["agent"]["conns"][0]["transcript"].to_string().contains("reject"));
+}
+
+/// A card with 500 diffs shows a bounded number of facts (the rest counted, dangerous
+/// ones first) and typing in the editor while it is on screen costs what typing costs.
+#[test]
+fn a_card_with_500_diffs_is_bounded_and_typing_stays_fast() {
+    let content: Vec<Value> = (0..500).map(|i| json!({"type": "diff", "path": format!("$ROOT/d/f{i}.txt"), "oldText": "x\n", "newText": format!("y{i}\nz\n")})).collect();
+    let steps = json!([
+        {"tool": {"id": "t1", "kind": "edit", "title": "Edit files", "status": "pending", "content": content}},
+        {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "edit", "title": "Edit files"}}},
+        {"sleep_ms": 20000}
+    ]);
+    let e = env(true, "claude", json!([steps]));
+    std::fs::create_dir_all(e.ws.join("d")).unwrap();
+    for i in 0..500 {
+        std::fs::write(e.ws.join(format!("d/f{i}.txt")), "x\n").unwrap();
+    }
+    std::fs::write(e.ws.join("a.txt"), "x\n").unwrap();
+    let s = format!(
+        "{OPEN}{SUBMIT}wait-for 30000 /agent/cards >= 1\nwait 500\ncmd workbench.action.focusActiveEditorGroup\nbench-type-busy 60 8\n{}cmd agent.test.expandCard {{\"id\": 1}}\nwait 200\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws), &p(&e.ws.join("a.txt"))]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let card = &a["agent"]["cards"][0];
+    let not_shown = card["notShown"].as_str().unwrap_or("").to_string();
+    let b = &a["benchType"];
+    println!("notShown: {not_shown}; typing CPU p95 {} ms (median {})", b["cpu_p95_ms"], b["cpu_median_ms"]);
+    assert!(not_shown.contains("more fact"), "the per-file facts beyond the bound are counted: {not_shown}");
+    assert!(b["cpu_p95_ms"].as_f64().unwrap_or(99.0) <= 2.0, "typing with the card on screen: {b}");
+    let ex = &state(&e, "b.json")["agent"]["cards"][0];
+    assert_eq!(ex["expanded"], true);
 }

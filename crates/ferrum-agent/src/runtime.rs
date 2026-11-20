@@ -1501,8 +1501,10 @@ impl AgentRuntime {
                 _ => None,
             })
             .collect();
+        // set-based (no O(paths x diffs))
+        let mut seen: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
         for (p, _, _) in &diffs {
-            if !paths.contains(p) {
+            if seen.insert(p.clone()) {
                 paths.push(p.clone());
             }
         }

@@ -1756,7 +1756,8 @@ impl ChatView {
             return;
         }
         let name = wb.agent.display_name(&c.conn);
-        for item in card_items(wb, c, &name) {
+        let items = card_items(wb, c, &name);
+        for item in items.iter() {
             match item {
                 CardItem::Text(text, kind) => {
                     let (col, bold) = match kind {
@@ -1765,14 +1766,7 @@ impl ChatView {
                         TextKind::Claim => (th.desc_fg, false),
                         TextKind::Note => (th.desc_fg, false),
                     };
-                    let st = markdown::Style { th, m: &m, fg: col, default_lang: None };
-                    let mut blocks = markdown::plain(&text);
-                    if bold && let Some(markdown::Block::Para(sp)) = blocks.first_mut() {
-                        for s in sp.iter_mut() {
-                            s.bold = true;
-                        }
-                    }
-                    let l = markdown::layout(cx, &blocks, &st, inner);
+                    let l = card_text_laid(cx, wb, text, col, bold, inner);
                     markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
                     y += l.height + m.px(2.0);
                 }
@@ -1801,11 +1795,11 @@ impl ChatView {
                     y += dh + m.px(6.0);
                 }
                 CardItem::More(text, expanded) => {
-                    let st = markdown::Style { th, m: &m, fg: if expanded { th.fg } else { th.error_fg }, default_lang: None };
+                    let st = markdown::Style { th, m: &m, fg: if *expanded { th.fg } else { th.error_fg }, default_lang: None };
                     let l = markdown::layout(cx, &markdown::plain(&text), &st, inner);
                     markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
                     y += l.height + m.px(2.0);
-                    let label = if expanded { "Show Less" } else { "Show All" };
+                    let label = if *expanded { "Show Less" } else { "Show All" };
                     let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
                     let cid = super::card_id(wb, &c.conn, c.prompt.id);
                     self.button(scene, cx, wb, Rect::new(x, y, w.min(inner), m.px(24.0)), label, Act::ExpandCard(cid), false, true);
@@ -1840,6 +1834,7 @@ impl ChatView {
 }
 
 /// What a card shows, in order (also its height).
+#[derive(Clone)]
 enum CardItem {
     Text(String, TextKind),
     Diff(Vec<(String, char)>),
@@ -1900,7 +1895,60 @@ enum TextKind {
 /// The card's content: "Ferrum checked" (computed by Ferrum from ground truth, with the
 /// diff Ferrum recomputed when it could), "The agent reports" (its title, command text and
 /// diff, unchecked), and why it asks. The diff is the card's OWN tool call's, or none.
-fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
+/// [`card_items_uncached`], cached by what decides it (the card's identity and content
+/// signature, expanded or not, the folder, the agent's name): a paint and the height pass
+/// do not rebuild it.
+fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> std::rc::Rc<Vec<CardItem>> {
+    type Key = (u64, u64, bool, u64);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(Key, std::rc::Rc<Vec<CardItem>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| r.display().to_string()).unwrap_or_default();
+    let key: Key = (c.prompt.id.0, c.prompt.sig, c.expanded, ferrum_agent::util::fnv64(&[root.as_bytes(), name.as_bytes()]));
+    if let Some(v) = CACHE.with(|ch| ch.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return v;
+    }
+    let v = std::rc::Rc::new(card_items_uncached(wb, c, name));
+    CACHE.with(|ch| {
+        let mut ch = ch.borrow_mut();
+        if ch.len() >= 16 {
+            ch.remove(0);
+        }
+        ch.push((key, v.clone()));
+    });
+    v
+}
+
+/// A card text laid out (cached by text, width and style: facts do not change while a card
+/// is on screen).
+fn card_text_laid(cx: &mut Cx, wb: &Workbench, text: &str, fg: Color, bold: bool, w: f32) -> std::rc::Rc<markdown::Laid> {
+    type Key = (u64, u32, u32, bool);
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<(u64, u32, u32, bool), std::rc::Rc<markdown::Laid>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key: Key = (ferrum_agent::util::fnv64(&[text.as_bytes()]), w.to_bits(), fg.r.to_bits() ^ fg.g.to_bits().rotate_left(8) ^ fg.b.to_bits().rotate_left(16) ^ fg.a.to_bits().rotate_left(24), bold);
+    if let Some(l) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let st = markdown::Style { th: &wb.theme, m: &wb.m, fg, default_lang: None };
+    let mut blocks = markdown::plain(text);
+    if bold && let Some(markdown::Block::Para(sp)) = blocks.first_mut() {
+        for s in sp.iter_mut() {
+            s.bold = true;
+        }
+    }
+    let l = std::rc::Rc::new(markdown::layout(cx, &blocks, &st, w));
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(key, l.clone());
+    });
+    l
+}
+
+fn card_items_uncached(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     use ferrum_agent::runtime::DiffSource;
     let p = &c.prompt;
     // Paths inside the folder are shown relative to it (as VS Code does); the check was made
@@ -1925,7 +1973,20 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     for f in paths.iter().take(shown_paths) {
         out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(f), ex, &mut hid_chars)), TextKind::Fact));
     }
-    for f in p.facts.iter().filter(|f| !is_path(f)) {
+    // the other facts (per-file diff facts, policy verdicts, the command's class):
+    // dangerous ones first, at most CARD_PATHS unless expanded; the rest counted
+    let mut others: Vec<&String> = p.facts.iter().filter(|f| !is_path(f)).collect();
+    others.sort_by_key(|f| !(f.contains("Dangerous") || f.contains("OUTSIDE") || f.contains("Unknown")));
+    let shown_others = if ex { others.len() } else { others.len().min(CARD_PATHS) };
+    let mut hid_facts = 0usize;
+    let mut hid_dangerous = 0usize;
+    for f in &others[shown_others..] {
+        hid_facts += 1;
+        if f.contains("Dangerous") || f.contains("OUTSIDE") || f.contains("Unknown") {
+            hid_dangerous += 1;
+        }
+    }
+    for f in others.iter().take(shown_others) {
         out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(f), ex, &mut hid_chars)), TextKind::Fact));
     }
     let diff_shown = |d: &[(String, char)], hid_lines: &mut usize, hid_files: &mut usize| -> Vec<(String, char)> {
@@ -1970,6 +2031,9 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     if hid_paths > 0 {
         parts.push(format!("{hid_paths} more path{}{}", if hid_paths == 1 { "" } else { "s" }, if hid_outside > 0 { format!(" ({hid_outside} OUTSIDE the workspace)") } else { String::new() }));
     }
+    if hid_facts > 0 {
+        parts.push(format!("{hid_facts} more fact{}{}", if hid_facts == 1 { "" } else { "s" }, if hid_dangerous > 0 { format!(" ({hid_dangerous} dangerous)") } else { String::new() }));
+    }
     if hid_lines > 0 || hid_files > 0 {
         parts.push(format!("{hid_lines} more diff line{}{}", if hid_lines == 1 { "" } else { "s" }, if hid_files > 0 { format!(" in {hid_files} more file{}", if hid_files == 1 { "" } else { "s" }) } else { String::new() }));
     }
@@ -2008,11 +2072,12 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     let ui_h = (m.ui * 1.5).round();
     let st = markdown::Style { th: &wb.theme, m: &m, fg: wb.theme.fg, default_lang: None };
     let name = wb.agent.display_name(&c.conn);
-    for item in card_items(wb, c, &name) {
+    let _ = &st;
+    for item in card_items(wb, c, &name).iter() {
         match item {
-            CardItem::Text(t, _) => h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0),
+            CardItem::Text(t, _) => h += card_text_laid(cx, wb, t, wb.theme.fg, false, inner).height.max(ui_h) + m.px(2.0),
             CardItem::Diff(lines) => h += lines.len() as f32 * m.px(17.0) + m.px(14.0),
-            CardItem::More(t, _) => h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0) + m.px(28.0),
+            CardItem::More(t, _) => h += card_text_laid(cx, wb, t, wb.theme.fg, false, inner).height.max(ui_h) + m.px(2.0) + m.px(28.0),
         }
     }
     // the option rows, wrapped like the paint does
