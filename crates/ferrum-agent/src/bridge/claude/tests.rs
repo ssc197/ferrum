@@ -799,3 +799,40 @@ fn random_input_never_panics_and_never_allows_unasked() {
     }
     assert!(b.session_ids().len() <= MAX_SESSIONS);
 }
+
+/// A hand-written, redacted copy of what the installed CLI (2.1.329) sent in the live
+/// conformance check (ids, paths and account fields replaced): a Write asked, denied.
+#[test]
+fn replay_of_the_live_write_deny_turn() {
+    let mut t = ready();
+    let (pid, _) = t.prompt("Create a file named a.txt containing hi");
+    let fixture = include_str!("fixtures/cli-2.1.329-write-deny.jsonl").replace("$SID", &t.sid);
+    let mut all = Vec::new();
+    for line in fixture.lines() {
+        let out = t.b.on_child_line(t.child, line);
+        if let Some(p) = values(&out).into_iter().find(|v| v["method"] == "session/request_permission") {
+            assert_eq!(p["params"]["toolCall"]["toolCallId"], "toolu_W1");
+            assert_eq!(p["params"]["toolCall"]["content"][0], json!({"type":"diff","path":"/w/a.txt","newText":"hi\n"}));
+            let names: Vec<&str> = p["params"]["options"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["Allow once", "Always allow edits without asking (Auto-edit) for this session", "Deny"]);
+            let l = answer(&mut t, &p, selected("reject"));
+            assert_eq!(l[0].1["response"]["request_id"], "11111111-aaaa-4bbb-8ccc-000000000001");
+            assert_eq!(l[0].1["response"]["response"]["behavior"], "deny");
+        }
+        all.extend(out);
+    }
+    let u = updates(&all);
+    let calls: Vec<&Value> = u.iter().filter(|u| u["sessionUpdate"] == "tool_call").collect();
+    assert_eq!(calls.len(), 1, "one tool call row");
+    assert_eq!(calls[0]["kind"], "edit");
+    assert_eq!(calls[0]["title"], "Write /w/a.txt");
+    let done: Vec<&Value> = u.iter().filter(|u| u["sessionUpdate"] == "tool_call_update").collect();
+    assert_eq!(done[0]["status"], "failed");
+    assert_eq!(done[0]["content"][0]["content"]["text"], "The user denied this in the editor.");
+    let text: String = u.iter().filter(|u| u["sessionUpdate"] == "agent_message_chunk").map(|u| u["content"]["text"].as_str().unwrap()).collect();
+    assert_eq!(text, "The write to `a.txt` was declined, so the file was not created.", "streamed once, the complete message suppressed");
+    let usage = u.iter().find(|u| u["sessionUpdate"] == "usage_update").unwrap();
+    assert_eq!(usage["size"], 1_000_000);
+    assert_eq!(response(&all, pid)["result"]["stopReason"], "end_turn");
+    assert_eq!(t.b.counters.unknown_messages, 0, "every message type of the live run is known");
+}

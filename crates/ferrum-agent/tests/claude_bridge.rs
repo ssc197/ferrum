@@ -63,6 +63,10 @@ fn start(script: Value, tweak: impl FnOnce(&mut ClaudeConfig)) -> H {
         reaper: None,
     };
     let (transport, stats) = seam::transport(template, cfg, false, seam::MAX_CHILD_LINE).unwrap();
+    connect(dir, root, transport, stats, log)
+}
+
+fn connect(dir: tempfile::TempDir, root: PathBuf, transport: ferrum_agent::transport::Transport, stats: Arc<SeamStats>, log: PathBuf) -> H {
     let wakes = Arc::new(AtomicU64::new(0));
     let w = wakes.clone();
     let waker: Waker = Arc::new(move || {
@@ -411,5 +415,151 @@ fn idle_session_costs_no_wakes() {
     assert_eq!(h.wakes.load(Ordering::SeqCst), w, "no UI wakes while idle");
     assert_eq!(h.stats.busy_calls.load(Ordering::SeqCst), busy);
     assert_eq!(h.stats.child_lines.load(Ordering::SeqCst), lines);
+}
+
+// ---------------------------------------------------------------------- live check
+
+fn proc_field(path: &str, key: &str) -> Option<u64> {
+    let s = std::fs::read_to_string(path).ok()?;
+    s.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// (pid, RSS KiB, threads, voluntary context switches) of this process's `claude` children.
+fn claude_children() -> Vec<(u32, u64, u64, u64)> {
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(close) = stat.rfind(')') else { continue };
+        let comm = &stat[stat.find('(').unwrap_or(0) + 1..close];
+        let ppid: u32 = stat[close + 2..].split_whitespace().nth(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+        if ppid == me && comm.contains("claude") {
+            let st = format!("/proc/{pid}/status");
+            out.push((pid, proc_field(&st, "VmRSS:").unwrap_or(0), proc_field(&st, "Threads:").unwrap_or(0), proc_field(&st, "voluntary_ctxt_switches:").unwrap_or(0)));
+        }
+    }
+    out
+}
+
+impl H {
+    /// Answer every permission question of the running turn with `option` until it ends.
+    fn run_turn_answering(&mut self, option: &str, d: Duration) -> (Option<StopReason>, Option<String>, usize) {
+        let end = Instant::now() + d;
+        let mut asked = 0;
+        loop {
+            if let Some(i) = self.events.iter().position(|e| matches!(e, RuntimeEvent::TurnEnded { .. })) {
+                let RuntimeEvent::TurnEnded { stop, error, .. } = self.events.remove(i) else { unreachable!() };
+                return (stop, error, asked);
+            }
+            if let Some(i) = self.events.iter().position(|e| matches!(e, RuntimeEvent::PermissionNeeded(_))) {
+                let RuntimeEvent::PermissionNeeded(p) = self.events.remove(i) else { unreachable!() };
+                asked += 1;
+                println!("permission: {} | facts {:?} | options {:?}", p.title, p.facts, p.options.iter().map(|o| &o.label).collect::<Vec<_>>());
+                self.answer(&p, option);
+                continue;
+            }
+            assert!(Instant::now() < end, "turn did not end; events {:#?}", self.events);
+            let evs = self.rt.poll_blocking(&mut self.host, Duration::from_millis(200));
+            self.events.extend(evs);
+        }
+    }
+}
+
+/// ONE small live conformance check against the installed `claude` (it uses the running user's
+/// subscription: three short turns). A fresh temp folder with a tiny git repository, mode
+/// Ask, project settings off. Run manually:
+/// `CLAUDE_LIVE_CAPTURE=<scratch file> cargo test -p ferrum-agent --test claude_bridge live_ -- --ignored --nocapture`
+/// (the capture can contain account details: never commit it; delete it after reading).
+#[test]
+#[ignore]
+fn live_conformance_with_the_installed_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("README.md"), "A tiny test repository.\n").unwrap();
+    let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+    assert!(git.is_ok_and(|s| s.success()));
+    let program = ferrum_agent::registry::resolve_program("claude", std::slice::from_ref(&root)).expect("claude is installed");
+    let template = SpawnSpec {
+        program: program.clone(),
+        args: vec![],
+        env: EnvSpec { inherit: true, set: vec![], remove: vec![] },
+        cwd: root.clone(),
+        target: SpawnTarget::Local,
+        reaper: None,
+    };
+    let cfg = ClaudeConfig::new(program, CliFeatures::default(), seam::seed());
+    let capture = std::env::var_os("CLAUDE_LIVE_CAPTURE").map(|p| std::fs::File::create(p).unwrap());
+    let threads_none = proc_field("/proc/self/status", "Threads:").unwrap_or(0);
+    let rss_none = proc_field("/proc/self/status", "VmRSS:").unwrap_or(0);
+    let (transport, stats) = seam::transport_with_capture(template, cfg, true, seam::MAX_CHILD_LINE, capture).unwrap();
+    let mut h = connect(dir, root.clone(), transport, stats, PathBuf::new());
+    h.until("ready", Duration::from_secs(30), |e| matches!(e, RuntimeEvent::Ready(_)));
+    let t0 = Instant::now();
+    h.rt.new_session(&root, Purpose::Chat).unwrap();
+    let sid = match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        RuntimeEvent::SessionReady { session } => session,
+        other => panic!("{other:?}"),
+    };
+    let ready = t0.elapsed();
+    let notices: Vec<String> = h.events.iter().filter_map(|e| if let RuntimeEvent::Notice(n) = e { Some(n.clone()) } else { None }).collect();
+    println!("spawn-to-ready (session/new -> SessionReady): {ready:?}; notices: {notices:?}");
+    println!("mode {:?}; modes {:?}", h.rt.session(&sid).unwrap().mode, h.rt.session(&sid).unwrap().mode_names);
+
+    // idle: nothing arrives, nothing wakes (a blocking wait, not a sleep); first take what
+    // followed the session answer (notices, commands)
+    let evs = h.rt.poll_blocking(&mut h.host, Duration::from_millis(500));
+    h.events.extend(evs);
+    let kids = claude_children();
+    let (w0, l0) = (h.wakes.load(Ordering::SeqCst), h.stats.child_lines.load(Ordering::SeqCst));
+    let evs = h.rt.poll_blocking(&mut h.host, Duration::from_secs(3));
+    let kids_after = claude_children();
+    println!(
+        "idle 3 s: events {}, UI wakes {}, claude lines {}; Ferrum threads {} -> {} (+{}), Ferrum RSS {} KiB -> {} KiB; claude children (pid, RSS KiB, threads, voluntary switches) {:?} -> {:?}",
+        evs.len(),
+        h.wakes.load(Ordering::SeqCst) - w0,
+        h.stats.child_lines.load(Ordering::SeqCst) - l0,
+        threads_none,
+        proc_field("/proc/self/status", "Threads:").unwrap_or(0),
+        proc_field("/proc/self/status", "Threads:").unwrap_or(0).saturating_sub(threads_none),
+        rss_none,
+        proc_field("/proc/self/status", "VmRSS:").unwrap_or(0),
+        kids,
+        kids_after
+    );
+    assert!(evs.is_empty(), "{evs:?}");
+    assert_eq!(h.wakes.load(Ordering::SeqCst), w0, "no UI wakes while idle");
+
+    // turn 1
+    let t = Instant::now();
+    h.rt.prompt(&sid, "Reply with the single word OK").unwrap();
+    let (stop, err, asked) = h.run_turn_answering("reject", Duration::from_secs(180));
+    println!("turn 1: {stop:?} {err:?} in {:?}; text {:?}; usage {:?}", t.elapsed(), h.agent_text(&sid), h.rt.session(&sid).unwrap().usage);
+    assert_eq!(stop, Some(StopReason::EndTurn), "{err:?}");
+    assert_eq!(asked, 0);
+    assert!(h.agent_text(&sid).contains("OK"));
+
+    // turn 2: asked, denied, nothing written
+    h.rt.prompt(&sid, "Create a file named a.txt containing hi").unwrap();
+    let (stop, err, asked) = h.run_turn_answering("reject", Duration::from_secs(180));
+    println!("turn 2 (deny): {stop:?} {err:?}, asked {asked}");
+    assert!(asked >= 1, "the write asked first");
+    assert!(!root.join("a.txt").exists(), "denied: not written");
+
+    // turn 3: asked, allowed, written
+    h.rt.prompt(&sid, "Create a file named a.txt containing hi").unwrap();
+    let (stop, err, asked) = h.run_turn_answering("allow", Duration::from_secs(180));
+    println!("turn 3 (allow): {stop:?} {err:?}, asked {asked}");
+    assert!(asked >= 1);
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap_or_default().trim(), "hi");
+    let tools: Vec<String> = h.rt.session(&sid).unwrap().tool_calls.values().map(|t| format!("{:?} {:?} {:?}", t.kind, t.title, t.status)).collect();
+    println!("tool calls: {tools:?}");
+
+    // idle after the turns
+    let w1 = h.wakes.load(Ordering::SeqCst);
+    let evs = h.rt.poll_blocking(&mut h.host, Duration::from_secs(3));
+    println!("idle after turns: events {}, UI wakes {}", evs.len(), h.wakes.load(Ordering::SeqCst) - w1);
+    println!("counters: {:?}", h.stats);
 }
 

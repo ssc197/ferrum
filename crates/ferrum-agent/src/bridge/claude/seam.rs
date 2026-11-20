@@ -7,8 +7,12 @@
 //!   group / Job Object, killed with their tree when the connection ends.
 //! * Threads: per live child one reader (`claude-read`: stdout lines into the bridge,
 //!   then the exit) and one stderr drain (`claude-err`, discarded at debug level: it can
-//!   contain account details); one short-lived `claude-probe` at start (`claude --help`
-//!   for feature detection). All block in the OS when idle: no wakeups.
+//!   contain account details). All block in the OS when idle: no wakeups.
+//! * Children are started ONLY from the connection's writer thread (`acp-write`, which
+//!   lives as long as the connection): on Linux `PR_SET_PDEATHSIG` fires when the
+//!   SPAWNING THREAD exits, so a child started from a short-lived thread would be killed
+//!   with it. For the same reason the `claude --help` feature probe runs on that thread,
+//!   before the first client message is handled (never on the UI thread).
 //! * The bridge is driven under one mutex; native lines are written after it is
 //!   released, under the children's I/O lock taken before (lock order bridge → io), so
 //!   lines reach each child in the bridge's order. Bridge calls that produce nothing send
@@ -71,6 +75,11 @@ struct Inner {
     life: Mutex<Life>,
     life_cv: Condvar,
     stats: Arc<SeamStats>,
+    /// Conformance checks only: every native line in both directions (can contain
+    /// account details: never enabled by the app).
+    capture: Option<Mutex<std::fs::File>>,
+    /// The feature probe still to run (program, its leading args).
+    probe: Mutex<Option<(std::path::PathBuf, Vec<String>)>>,
 }
 
 impl Inner {
@@ -108,6 +117,7 @@ impl Inner {
         for op in ops {
             match op {
                 IoOp::Write(c, mut l) => {
+                    self.record(c, "in", &l);
                     if let Some(w) = io.get_mut(&c).and_then(|k| k.stdin.as_mut()) {
                         l.retain(|ch| ch != '\n' && ch != '\r');
                         l.push('\n');
@@ -167,6 +177,7 @@ impl Inner {
                     Ok(Some(Line::Message(bytes))) => {
                         me.stats.child_lines.fetch_add(1, Ordering::Relaxed);
                         let line = String::from_utf8_lossy(&bytes);
+                        me.record(child, "out", &line);
                         me.drive(|b| b.on_child_line(child, &line));
                     }
                     Ok(Some(Line::TooLong(n))) => {
@@ -202,6 +213,12 @@ impl Inner {
             return Err(e.to_string());
         }
         Ok(())
+    }
+
+    fn record(&self, child: ChildId, dir: &str, line: &str) {
+        if let Some(f) = &self.capture {
+            let _ = writeln!(lock(f), "{}", serde_json::json!({ "child": child, dir: line }));
+        }
     }
 
     /// The client is gone: close every child's stdin (Claude Code exits on EOF).
@@ -241,6 +258,11 @@ impl Write for ClientWriter {
             let line = &line[..line.len() - 1];
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
+            }
+            let probe = lock(&self.inner.probe).take();
+            if let Some((program, pre)) = probe {
+                let f = probe_features(&program, &pre, &StdRunner);
+                self.inner.drive(|b| b.set_features(f));
             }
             match serde_json::from_slice::<Value>(line) {
                 Ok(v) => {
@@ -330,9 +352,22 @@ pub fn probe_features(program: &std::path::Path, pre: &[String], runner: &dyn Pr
 
 /// Start a Claude connection: the ACP client talks to the returned transport; a `claude`
 /// child is started from `template` (the registry's spawn spec for the user's `claude`)
-/// per session. `probe`: detect the CLI's features with `claude --help` first (on a
-/// short-lived thread); otherwise `cfg.features` is used as given.
+/// per session. `probe`: detect the CLI's features with `claude --help` first (on the
+/// connection's writer thread, before the first message); otherwise `cfg.features` is
+/// used as given.
 pub fn transport(template: SpawnSpec, cfg: ClaudeConfig, probe: bool, max_line: usize) -> std::io::Result<(Transport, Arc<SeamStats>)> {
+    transport_with_capture(template, cfg, probe, max_line, None)
+}
+
+/// [`transport`] that also writes every native line to `capture` (live conformance
+/// checks; the file can contain account details).
+pub fn transport_with_capture(
+    template: SpawnSpec,
+    cfg: ClaudeConfig,
+    probe: bool,
+    max_line: usize,
+    capture: Option<std::fs::File>,
+) -> std::io::Result<(Transport, Arc<SeamStats>)> {
     let program = cfg.program.clone();
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
@@ -347,14 +382,9 @@ pub fn transport(template: SpawnSpec, cfg: ClaudeConfig, probe: bool, max_line: 
         life: Mutex::new(Life::default()),
         life_cv: Condvar::new(),
         stats: stats.clone(),
+        capture: capture.map(Mutex::new),
+        probe: Mutex::new(probe.then_some((program, pre))),
     });
-    if probe {
-        let i = inner.clone();
-        std::thread::Builder::new().name("claude-probe".into()).spawn(move || {
-            let f = probe_features(&program, &pre, &StdRunner);
-            i.drive(|b| b.set_features(f));
-        })?;
-    }
     let sup: Arc<dyn Supervisor> = Arc::new(ChildrenSupervisor { inner: inner.clone() });
     Ok((
         Transport {
