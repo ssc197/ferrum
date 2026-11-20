@@ -352,7 +352,7 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     // before the kill to be durable -> durable work lost (not flagged by the original oracle).
     let flush_ms: u64 = if matches!(scenario, "typing" | "save" | "recovery_crash" | "double_recovery_crash") { 1000 } else { 100 };
     let strict_lost = !scenario.starts_with("power") && scenario != "discard_crash" && scenario != "keep_type_crash" && idx < typed_n
-        && st.get(idx + 1).and_then(|s| s.1).is_some_and(|t1| killed.duration_since(t1).map_or(false, |d| d.as_millis() as u64 > flush_ms + 1200));
+        && st.get(idx + 1).and_then(|s| s.1).is_some_and(|t1| killed.duration_since(t1).is_ok_and(|d| d.as_millis() as u64 > flush_ms + 1200));
     if strict_lost {
         out.note = format!("{} STRICT idx={idx} typed_n={typed_n}", out.note);
     }

@@ -147,7 +147,7 @@ fn remote_leftovers_open_as_a_copy_without_connecting() {
     let (_, _, d) = run(&e, &format!("settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait-for 5000 /journal/leftovers >= 1\nsettle\ncmd workbench.test.leftover {{\"index\": 0, \"action\": \"copy\"}}\nsettle\nwait 800\nsettle\n{FLUSH}\nsettle\nDUMP\ncrash\n"), &[]);
     let copies = |d: &Value| d["docs"].as_array().into_iter().flatten().filter(|x| x["text"].as_str().unwrap_or("").contains("REMOTE_ONLY_COPY")).count();
     assert_eq!(copies(&d), 1, "one copy open: {}", d["docs"]);
-    let s = format!("wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 1500\nsettle\nDUMP\ncrash\n");
+    let s = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 1500\nsettle\nDUMP\ncrash\n".to_string();
     let (sp, dump) = script_path(&e, &s);
     let mut c = cmd(&e, &sp, &["--remote", "test+direct:Ubuntu", &e.ws.to_string_lossy()]);
     c.env("FERRUM_TEST_SERVER", &srv).env("SHELL", "/bin/sh");
