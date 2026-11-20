@@ -138,8 +138,11 @@ carries no Claude or Anthropic branding in its name or UI chrome. By default the
 
 Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
-gate (a fresh bounded scan, SHA-256 keyed, before every start of an agent process) and the
-per-turn folder snapshots; `ferrum_agent::command_class` classifies commands,
+gate (a fresh bounded scan, SHA-256 keyed, before every start of an agent process; the
+same `project_config::SpawnGate` goes to the bridges as `BridgeOptions::gate`, and the
+Claude seam checks it right before EVERY `claude` it starts: second chat, inline session,
+LRU re-open, restart after an exit; the Claude ACP adapter's `session/new` waits for it in
+`guard::new_session`) and the per-turn folder snapshots; `ferrum_agent::command_class` classifies commands,
 `ferrum_agent::contain` keeps the agent tree contained beyond the reaper (cgroup v2 where
 delegated, else the sampled tree). Lifecycle hooks (keep them): `agent::stop_all` on
 folder switch / host switch (`workbench/files.rs`), `agent::trust_changed` in
@@ -170,7 +173,15 @@ stats}`, `cards`, `extras`, `attribution`, `follow`, `review`, `inline`, `catchu
 `conns[].turns[].{scanned,unannounced}` (the folder comparison of the turn); `review.
 {unannounced,created}`. Test-only command
 `agent.test.answer {"id", "option"}`. Script step `bench-type-busy N gap_ms` (typing latency
-with pending wakes handled first). Tests: `tests/agent_{chat,follow,review,inline,energy,security}.rs`
+with pending wakes handled first; per key the UI thread's CPU per phase: wake, key event,
+paint, of it the editor, the chat and the chat's layout work, and with rendering on the
+software renderer and the tiles it repainted; `agent::perf`). Typing while an agent streams:
+a key's frame never lays out chat text (the chat view shows its last layout); streamed text
+is laid out in the chat's own frames (`agent::chat_frame_due`: at most every 50 ms, after
+150 ms without a key, at least once a second, 4 ms thread-CPU budget each; a new permission
+card at once) by `agent::chat_layout::MdLayout` (prefix-stable units, equal to a one-shot
+layout for any delta chunking). Dump-state `/agent/{chatBehind,chatCatchUpMs,rssKb,gate}`.
+Measurements: `tests/agent_typing.rs` (software renderer, one raster thread). Tests: `tests/agent_{chat,follow,review,inline,energy,security}.rs`
 with `ferrum-fake-acp-agent` (the `ferrum-agent` fake, built here too) as a user-settings
 custom agent; screenshots `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_shots -- --ignored`.
 
