@@ -373,6 +373,9 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     }
     if strict_lost && out.category != "declined" {
         out.category = format!("LOST-strict:{}", out.category);
+        if let Ok(keep) = std::env::var("R5_KEEP") {
+            let _ = Command::new("cp").arg("-a").arg(&e.root).arg(format!("{keep}/{scenario}-strict-{iter}")).status();
+        }
     }
     out
 }
@@ -652,7 +655,10 @@ mod r5 {
             o.note = t.chars().take(60).collect();
             return;
         }
-        let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t);
+        // (A planned state no dump shows — typed, maybe saved, right before the kill — counts
+        // as at least the newest dumped state whose typed text it continues.)
+        let continues = |t: &str, s: &str| extra.iter().any(|x| x == t) && s.ends_with(base) && t.ends_with(base) && t.len() >= s.len() && t.starts_with(&s[..s.len() - base.len()]);
+        let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t).or_else(|| (0..rec.len()).rev().find(|&i| continues(t, &rec[i].0)));
         let best = offered.iter().filter_map(|t| pos_of(t)).chain(names.iter().filter_map(|n| std::fs::read_to_string(e.ws.join(n)).ok()).filter_map(|t| pos_of(&t))).max();
         let durable = rec.iter().rposition(|r| killed.duration_since(r.2).unwrap_or_default() > DURABLE_AFTER);
         o.cat = match durable {

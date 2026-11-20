@@ -538,6 +538,8 @@ pub struct DocStore {
     queued_revert: HashMap<DocId, u64>,
     /// Rebinds (explorer / LSP moves) of documents being saved: applied when the save lands.
     deferred_rebind: HashMap<DocId, HostPath>,
+    /// Re-reads asked for while a save of the document was being written: run when it lands.
+    reread_after_save: HashSet<DocId>,
     next_token: u64,
     /// Remote keys as this window spells them -> the key an existing journal was written
     /// under (another case of the distribution name): journals are found by lookup.
@@ -741,6 +743,7 @@ impl DocStore {
             revert_failed: Vec::new(),
             queued_revert: HashMap::new(),
             deferred_rebind: HashMap::new(),
+            reread_after_save: HashSet::new(),
             next_token: 0,
             remote_key_alias: HashMap::new(),
         }
@@ -957,6 +960,12 @@ impl DocStore {
     fn start_reload(&mut self, id: DocId, revert: bool) {
         let Some(d) = self.docs.get(&id) else { return };
         if !d.is_ready() {
+            return;
+        }
+        // A re-read while our own save is being written could read the new bytes before the
+        // save landed (and take them for someone else's): it runs once the save landed.
+        if !revert && d.saving.is_some() {
+            self.reread_after_save.insert(id);
             return;
         }
         if let Some(p) = self.reloads.get_mut(&id)
@@ -1290,6 +1299,11 @@ impl DocStore {
                         }
                         continue;
                     }
+                    if d.saving.is_some() {
+                        // Our own save is being written: this read may be of its bytes.
+                        self.reread_after_save.insert(id);
+                        continue;
+                    }
                     if d.path_gen != p.stamp.path_gen || d.save_epoch != p.stamp.epoch {
                         // Read from the path the document had / before our own save landed.
                         again.push(id);
@@ -1425,6 +1439,9 @@ impl DocStore {
         }
         // Reverts that waited for a save (pressed at `v`): typed since -> not run.
         for id in landed {
+            if self.reread_after_save.remove(&id) {
+                self.start_reload(id, false);
+            }
             let Some(v) = self.queued_revert.remove(&id) else { continue };
             if self.docs.get(&id).is_some_and(|d| d.buffer.version() == v) {
                 self.start_reload(id, true);
@@ -1484,6 +1501,7 @@ impl DocStore {
         self.reloads.remove(&id);
         self.queued_revert.remove(&id);
         self.deferred_rebind.remove(&id);
+        self.reread_after_save.remove(&id);
     }
 
     /// Remote paths of every open remote document.
