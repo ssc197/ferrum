@@ -318,6 +318,11 @@ record! {
     /// The temp file of a two-phase save is written and synced: `len` / `hash` (`h1`, `h2` of
     /// `hash128`) identify exactly the bytes a commit makes the file.
     pub struct DocSavePrepared { id: u64, len: u64, hash: (u64, u64) }
+    ext {
+        /// The file will be rewritten in place (hard links, ...), not renamed over: the new
+        /// bytes become visible while they are written (the journal keeps a full snapshot).
+        in_place: bool = false,
+    }
 }
 record! { pub struct DocSaveFinish { id: u64, commit: bool } }
 record! {

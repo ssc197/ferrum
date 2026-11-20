@@ -820,3 +820,130 @@ fn typing_costs_few_bytes_per_keystroke() {
     assert_eq!(rec_text(&recover(&s.file[..], Some(&s.disk))), s.b.text());
     let _ = T_CHECKPOINT;
 }
+
+// ------------------------------------------------------------------ chains, snapshots, rollback
+
+/// A journal closed as superseded is complete up to its close: it recovers (its successor,
+/// when intact, holds the same work — choosing is the caller's chain walk), and its close
+/// record names the successor.
+#[test]
+fn superseded_journal_is_recoverable_and_names_its_successor() {
+    let mut s = Sess::on_disk(b"base\n");
+    s.edit(0, 0, "WORK ");
+    s.flush();
+    s.w.write_close_superseded(&Successor { salt: 77, name: "k/next.fjl".into() }, &mut s.file).unwrap();
+    let r = recover(&s.file[..], Some(b"base\n"));
+    assert_eq!(r.status, RecoveryStatus::Exact, "superseded is not 'nothing to recover'");
+    assert_eq!(rec_text(&r), "WORK base\n");
+    assert_eq!(r.closed(), Some(CloseReason::Superseded));
+    assert_eq!(r.successor(), Some(&Successor { salt: 77, name: "k/next.fjl".into() }));
+    // A legacy close(superseded) without a successor: the same.
+    let mut s = Sess::on_disk(b"base\n");
+    s.edit(0, 0, "WORK ");
+    s.flush();
+    s.w.write_close(CloseReason::Superseded, &mut s.file).unwrap();
+    assert_eq!(recover(&s.file[..], Some(b"base\n")).status, RecoveryStatus::Exact);
+    // Clean / Discarded still restore nothing.
+    for c in [CloseReason::Clean, CloseReason::Discarded] {
+        let mut s = Sess::on_disk(b"base\n");
+        s.edit(0, 0, "WORK ");
+        s.flush();
+        s.w.write_close(c, &mut s.file).unwrap();
+        assert_eq!(recover(&s.file[..], Some(b"base\n")).status, RecoveryStatus::NothingToRecover, "{c:?}");
+    }
+}
+
+/// The appended header fields (predecessor, link, raw path) round-trip.
+#[test]
+fn header_chain_fields_and_raw_path_round_trip() {
+    let b = Buffer::from_str("x");
+    let mut h = JournalHeader::new(b.document_id(), b.replica(), b.rope(), BaseSource::Disk);
+    h.disk = Some(DiskIdentity::of_bytes(b"x"));
+    h.path = "/w/caf\u{fffd}.txt".into();
+    h.predecessor = 0xDEAD_BEEF;
+    h.link = LinkKind::Rebind;
+    h.path_raw = Some(RawPath { kind: 1, bytes: b"/w/caf\xe9.txt".to_vec() });
+    let mut f = Vec::new();
+    JournalWriter::create(&h, &mut f).unwrap();
+    let got = read_journal(&f).header.unwrap();
+    assert_eq!(got, h);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(got.path_raw.unwrap().to_path().as_os_str().as_bytes(), b"/w/caf\xe9.txt", "non-UTF-8 bytes survive");
+    }
+}
+
+/// A PATH record (Save As / rename while the journal continues) is the journal's path from
+/// then on; recovery says the document was rebound.
+#[test]
+fn path_record_marks_the_journal_as_rebound() {
+    let mut s = Sess::on_disk(b"base\n");
+    s.edit(0, 0, "A");
+    s.flush();
+    s.w.write_path(&PathRecord { path: "/w/new.txt".into(), raw: None }, &mut s.file).unwrap();
+    s.edit(0, 0, "B");
+    s.flush();
+    let r = recover(&s.file[..], Some(b"base\n"));
+    assert!(r.rebound);
+    assert_eq!(r.path, "/w/new.txt");
+    assert_eq!(rec_text(&r), "BAbase\n", "the text itself is still recovered");
+}
+
+/// The base of a disk-based journal (a large file) is destroyed by an in-place save that
+/// was cut off: the snapshot written before the in-place write is a self-contained base,
+/// so the work is still offered as a copy (never applied: the disk is not a known base).
+#[test]
+fn later_snapshot_is_a_copy_base_when_the_disk_base_is_gone() {
+    let mut s = Sess::on_disk(b"base\n");
+    s.edit(0, 0, "ONE ");
+    s.flush();
+    // Before the in-place save: the saved text as a snapshot, then the saved record.
+    let fr = s.b.committed_frontier();
+    let rope = s.b.rope().clone();
+    s.w.write_snapshot(&fr, &rope, &mut s.file).unwrap();
+    let _ = s.saved();
+    // The in-place write was cut off: the disk holds neither version.
+    let torn = b"ON";
+    let r = recover(&s.file[..], Some(torn));
+    assert_eq!(r.status, RecoveryStatus::StaleOrForeign);
+    assert_eq!(r.text.as_deref(), Some("ONE base\n"));
+    assert!(matches!(r.base, Some(RecoveryBase::LaterSnapshot { .. })));
+    // Typing after the snapshot is replayed on top.
+    s.edit(0, 0, "TWO ");
+    s.flush();
+    let r = recover(&s.file[..], Some(torn));
+    assert_eq!(r.text.as_deref(), Some("TWO ONE base\n"));
+    // Without the snapshot: no copy (and the caller keeps the journal).
+    let mut s2 = Sess::on_disk(b"base\n");
+    s2.edit(0, 0, "ONE ");
+    s2.flush();
+    let r = recover(&s2.file[..], Some(torn));
+    assert_eq!((r.status, r.text), (RecoveryStatus::StaleOrForeign, None));
+}
+
+/// A CRC-valid op that does not apply, in the middle of a batch: recovery rolls back to
+/// the last checkpoint, never a state between the ops of one batch.
+#[test]
+fn replay_mismatch_rolls_back_to_the_last_checkpoint() {
+    let mut s = Sess::on_disk(b"abc\n");
+    s.edit(0, 0, "1");
+    s.flush();
+    s.edit(0, 0, "2");
+    s.edit(0, 0, "3");
+    let ops: Vec<Op> = s.b.take_committed().map(|o| o.unwrap().to_op()).collect();
+    assert_eq!(ops.len(), 2);
+    s.w.write_op(&ops[0].as_ref(), &mut s.file).unwrap();
+    let mut bad = ops[1].clone();
+    if let OpKind::Insert { pos, .. } = &mut bad.kind {
+        *pos = 9999; // beyond the text: cannot apply
+    }
+    s.w.write_op(&bad.as_ref(), &mut s.file).unwrap();
+    let t = s.b.text();
+    s.w.write_checkpoint(&s.b.committed_frontier(), t.chars().count() as u64, Some(text_hash(&t)), &mut s.file).unwrap();
+    let r = recover(&s.file[..], Some(b"abc\n"));
+    assert_eq!(r.status, RecoveryStatus::Partial);
+    assert_eq!(rec_text(&r), "1abc\n", "not '21abc' (half of a batch)");
+    assert!(matches!(r.lost.map(|l| l.kind), Some(LossKind::ReplayMismatch { .. })));
+    assert_eq!(r.ops.len(), 1);
+}

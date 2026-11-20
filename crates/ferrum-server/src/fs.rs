@@ -245,7 +245,7 @@ fn save(link: Link, chan: u32, id: u64, s: PendingSave, decision: Option<crossbe
     let result = match &decision {
         // Two-phase: report the prepared bytes, then wait for the client's decision.
         Some(rx) => snap.write_with_gate(&opts, &|w: &ferrum_text::WrittenBytes| {
-            if !link.send(chan, &Msg::DocSavePrepared(msg::DocSavePrepared { id, len: w.len, hash: hash_pair(w.hash) })) {
+            if !link.send(chan, &Msg::DocSavePrepared(msg::DocSavePrepared { id, len: w.len, hash: hash_pair(w.hash), in_place: w.in_place })) {
                 return false;
             }
             matches!(rx.recv_timeout(FINISH_WAIT), Ok(true))

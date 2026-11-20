@@ -605,7 +605,7 @@ fn remote_documents_survive_a_disconnect_and_are_revalidated_on_reconnect() {
          cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\n\
          type CCC\nassert-state /active/dirty true\nkey ctrl+s\n\
          wait-for 5000 /toasts contains \"Not connected to WSL: Ubuntu\"\nassert-state /modal null\n\
-         cmd workbench.test.journalFlush\n\
+         cmd workbench.test.journalFlush\nwait-for 5000 /journal/segments/1 != null\n\
          write-file {} changed while away\\n\n\
          dump-state {}\n\
          cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\n\

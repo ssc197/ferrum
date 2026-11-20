@@ -299,64 +299,98 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   fsync or document-sized hashing on the UI thread. Nothing dirty: no timer, no wakeup; the
   writer blocks on its channel.
 - **Lifecycle**: a document's journal starts at its first unsaved edit (header + a snapshot of
-  the base text for files up to 2 MiB, so a "changed on disk since" recovery can still offer a
-  copy); a save drains the ops, the save worker writes + fsyncs the `saved` record from the
-  `SaveSnapshot::write_with_hook` hook (after the temp file is synced, BEFORE the rename), then
-  renames; once the document is clean the journal gets `close` and is deleted (`disk_synced`;
-  also after a reload / Discard). Closing a document (saved, or "Don't Save") and a quit after
-  the user decided write `close` and delete. Rotation: past `ferrum.journal.maxSizeMB` (default
-  64; and past 2× the document size) or 200k ops a new segment starts from a snapshot, the old
-  one is deleted once the new is durable. Total budget 16 × maxSizeMB: beyond it no new
-  journal starts (logged). A crash or kill (`faults::crash`) leaves the journals.
+  the base text for files up to 16 MiB, so the journal is self-contained: a changed / deleted /
+  unreachable file can still be offered as a copy; larger files get a snapshot when their base
+  is at risk — `Journal::base_at_risk` on an external change or delete while dirty — and before
+  an in-place save). A save drains the ops, the save worker writes + fsyncs the `saved` record
+  (preceded by a snapshot for an in-place write) from the `SaveSnapshot::write_with_hook` hook
+  (after the temp file is synced, BEFORE the rename), then renames; once the document is clean
+  the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`; `reloaded`; Discard:
+  the user's choice). Closing a document (saved, or "Don't Save") and a quit after the user
+  decided write `close` and remove. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
+  and past 2× the document size) or 200k ops, on a rebind (`Journal::rebound`: Save As,
+  explorer / LSP rename — into the new path's directory, the old one gets a PATH record first),
+  on Delete Recovery Data and on Retry: a new segment from a snapshot, chained to the old one,
+  made durable BEFORE the old one is closed as superseded and removed; a failed start keeps the
+  old one live (retried once the journal doubled). Total budget 16 × maxSizeMB: beyond it no
+  new journal starts (told). A crash or kill (`faults::crash`) leaves the journals.
+- **Removal**: `journal::store::remove(targets, &Reason)` is the only code that unlinks
+  recovery data (`Reason::User / Saved / Covered / Nothing`, each built only from its
+  evidence); directories Ferrum creates get 0700 explicitly and their parent is fsynced.
+- **Failures are told** (`writer::Event` back to the UI with a wake): start / lock / write /
+  fsync failures, the size cap and a writer panic give ONE warning per cause per session
+  ("Crash recovery is not available for '<file>': <reason>.", **Retry**) and the status item
+  **Recovery off** while some dirty document is unprotected; a failed lock means not journaled
+  at all. dump-state lists only segments the writer confirmed.
 - **Save-protocol crash points** (`workbench.test.crashAt {"point"}`): `save.beforeSavedRecord`
   → disk unchanged, header base matches: everything restored; `save.afterSavedRecord` → disk
   unchanged (rename never happened), the saved record does not match the disk, the header does:
   everything restored; `save.afterRename` → disk = the saved text, the saved record matches,
-  nothing after it: nothing to restore, the journal is deleted. Also `journal.midBatch`,
-  `journal.beforeFsync`.
-- **Recovery** (never on the UI thread): opening a file stats `<journals>/<key>`; leftovers
-  are recovered on the loader thread against the bytes just read (`journal::restore`), the
-  rebuilt buffer replays every op with its recorded author and group (attribution and undo
-  steps survive). At startup a scan thread (a single directory read when there is nothing)
-  reopens files that have leftovers and rebuilds untitled documents. The recovered document
-  gets a new journal; the old files are deleted once that is durable. What the user sees
-  (non-modal toasts, `ui.rs`):
+  nothing after it: nothing to restore, the journal is removed. Also `journal.midBatch`,
+  `journal.beforeFsync`, `journal.startBeforeFsync`, `journal.rotateBeforeRemove`; faults
+  `journal.startError`, `journal.writeError`.
+- **Recovery** (never on the UI thread): opening a file stats `<journals>/<key>`; the loader
+  classifies the file (present / missing / unreachable: `journal::Reach`), recovers every chain
+  of leftovers against the bytes just read (`journal::restore`; the one matching the disk is
+  rebuilt in place, replaying every op with its recorded author and group; the others become
+  copy offers), and locks what it recovered. At startup a scan thread (a single directory
+  read when there is nothing) reopens at most 20 documents of the last session (the process
+  that wrote the newest journal) and lists the rest ("N files have unsaved changes from a
+  previous session." → **Review…** quick pick; **File: Check for Recoverable Files** rescans).
+  The recovered document gets a new journal chained to the old one (adoption); the old files
+  are removed once its first batch is durable. A restored document is *undecided* until Keep,
+  the user's own typing (exact restores only) or an explicit save: auto-save of every mode
+  skips it (status hint), Save All asks ("Also save N documents restored from a previous
+  session?"), the quit / close prompts label it. What the user sees (non-modal toasts, `ui.rs`):
 
 | Outcome | Notification | Buttons |
 |---|---|---|
-| exact base match | "Restored unsaved changes to '<file>' from a previous session." (info; document dirty) | **Keep** (default), Discard (back to the disk text), Compare with Saved |
+| exact base match | "Restored unsaved changes to '<file>' from a previous session." (info; document dirty) | **Keep**, Discard (back to the disk text), Compare with Saved |
 | damaged journal | "Restored unsaved changes to '<file>' from a previous session. The recovery data was damaged: the last N change records could not be restored." (warning) | same |
-| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file changed on disk since." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
-| changed, no copy in the journal | "Unsaved changes to '<file>' from a previous session could not be restored: the file changed on disk since and the recovery data holds no copy of the text." | none (deleted) |
-| untitled | "Restored unsaved 'Untitled-N' from a previous session." | **Keep**, Discard (closes it) |
-| written by a newer Ferrum | "Recovery data for '<file>' was written by a newer version of Ferrum and was left untouched." | none (kept) |
+| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file changed on disk since. You can open them as a copy." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
+| file deleted / renamed | "'<file>' no longer exists. Its unsaved changes from a previous session can be opened as a copy." | **Open Recovered Copy**, Discard |
+| another session too | "Another Ferrum session also had unsaved changes to '<file>'. They were not applied to the file; you can open them as a copy." | **Open Recovered Copy**, Discard |
+| moved (Save As / rename) | "Unsaved changes from a previous session belong to '<new>' (it was renamed or saved under that name). You can open them as a copy." | **Open Recovered Copy**, Discard |
+| no copy, file missing | "Unsaved changes for '<file>' exist but cannot be applied because the original file is missing; they will be restored if the file reappears." | Discard (kept until then) |
+| no copy, file changed | "Unsaved changes for '<file>' exist but cannot be applied because the file changed on disk since and the recovery data holds no copy of the text; they are kept and will be restored if the file returns to that version." | Discard |
+| unreachable | "Unsaved changes for '<file>' from a previous session were kept untouched: the file cannot be reached (<why>). They will be offered when it can be reached again (reopen it, or run 'Check for Recoverable Files')." | Check for Recoverable Files |
+| other window live | "'<file>': This file has unsaved changes in another Ferrum window. This window shows the version on disk." | none |
+| untitled | "Restored unsaved 'Untitled-N' from a previous session." (keeps its number when free) | **Keep**, Discard (closes it) |
+| written by a newer Ferrum | "Recovery data for '<file>' was written by a newer version of Ferrum and was left untouched." | Discard |
 
 - **Safety**: journals are hostile input (link-free open, regular files only, streaming,
   2 GiB read cap, CRC + salt + sequence checks, a journal is used only from the directory its
-  header names); recovery restores text only — it runs nothing and applies no setting.
-  `ferrum.journal.*` (`enabled`, `flushIntervalMs`, `maxSizeMB`) are in
-  `trust::is_restricted_key`: user layer only in untrusted workspaces (a workspace can neither
-  disable nor redirect recovery). **Privacy**: a journal holds everything typed, INCLUDING text
-  that was later deleted or undone (a pasted password stays in the journal until the document
-  is saved or closed and the journal deleted). Command **Developer: Delete Recovery Data**
-  (`ferrum.journal.deleteRecoveryData`) deletes every journal no live session holds and
-  restarts this session's from a fresh copy.
+  header names — one planted elsewhere is left untouched); recovery restores text only — it
+  runs nothing and applies no setting. `ferrum.journal.*` (`enabled`, `flushIntervalMs`,
+  `maxSizeMB`) are in `trust::is_restricted_key`: user layer only in untrusted workspaces (a
+  workspace can neither disable nor redirect recovery). **Privacy**: a journal holds
+  everything typed, INCLUDING text that was later deleted or undone (a pasted password stays
+  in the journal until the document is saved or closed and the journal deleted; deleting
+  does not erase disk blocks). Command **Developer: Delete Recovery Data**
+  (`ferrum.journal.deleteRecoveryData`, confirmed) removes every journal no live session
+  holds — always through the lock check, journaling on or off — reports how many were kept
+  because other windows use them, and rotates this window's own (history dropped, protection
+  kept).
 - **Remote documents** (WSL): the journal stays client-side, directory
   `hash128("wsl+<distro>:<canonical remote path>")` (`journal::dir_key_for_remote`), header
   `path` = that key; base identity = the server's raw length + `hash128`; the saved record is
   written in the two-phase save's gate (before the server renames). The startup scan keeps
   remote leftovers in `wb.pending_remote_recovery` until that host is connected, then opens
-  the documents (recovered by the loader against the server's bytes). Quit while
+  the documents (recovered by the loader against the server's bytes); they are not in the
+  "Review…" list (nothing about them can be checked without the host). Quit while
   disconnected with dirty remote documents: "Quit and Keep Changes" (`quit_keep_journals`).
   Crash point `save.beforeCommit` (saved record durable, server has not renamed).
 - **Scripted tests**: the normal end of a script is a decided quit (journals are closed and
   deleted, so runs stay independent); step `crash` (hard exit, code 99, no cleanup) leaves them; test-only commands
-  `workbench.test.journalFlush` (flush and wait until durable) and `workbench.test.crashAt`;
-  dump-state `/journal` (`enabled, dir, intervalMs, timerArmed, pending, segments, fsyncs,
-  batches, durable, bytes, writerWakes, errors, started, deleted, peakBatch, uiNanos, uiEdits,
-  restored, pendingActions, scans`). Tests: `tests/journal_app.rs` (end to end),
+  `workbench.test.journalFlush` (flush and wait until durable), `workbench.test.crashAt`,
+  `workbench.test.leftover`; dump-state `/journal` (`enabled, dir, intervalMs, timerArmed,
+  pending, segments, protectionOff, undecided, leftovers, scanDone, fsyncs, batches, durable,
+  bytes, writerWakes, errors, started, deleted, rotations, rotationFailures, peakBatch,
+  uiNanos, uiEdits, restored, pendingActions, scans`). Tests: `tests/journal_app.rs`,
+  `tests/journal_sessions_e2e.rs` (end to end), `tests/journal_recover_chains.rs` (chains),
   `tests/journal_service.rs` (in-process: randomized kills, 80 MB paste, budgets),
-  `ferrum-text` `tests/journal.rs` / `journal_alloc.rs` (format).
+  `tests/journal_kill.rs` (`--ignored` SIGKILL matrix), `ferrum-text` `tests/journal.rs` /
+  `journal_alloc.rs` (format).
 
 ### File dialogs (`dialogs/`)
 Open Folder (ctrl+k ctrl+o, the welcome page, the Explorer's empty-state **Open Folder** button),

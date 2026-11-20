@@ -1311,16 +1311,20 @@ impl Workbench {
                 }
             }
             StoreEvent::Rebound { doc, old } => {
+                self.journal.rebound(&mut self.docs, doc);
                 if let Some(new) = self.docs.get(doc).and_then(|d| d.host_path()) {
                     self.publish(DocEvent::Renamed { doc, old: crate::host::HostPath::Remote(old), new });
                 }
             }
             StoreEvent::RemoteDeleted(id) => {
+                self.journal.base_at_risk(&mut self.docs, id);
                 if let Some(p) = self.docs.get(id).and_then(|d| d.host_path()) {
                     self.publish(DocEvent::Deleted { doc: id, path: p });
                 }
             }
             StoreEvent::ExternalConflict(id) => {
+                // The file the journal applies to changed under unsaved changes.
+                self.journal.base_at_risk(&mut self.docs, id);
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 self.show_modal(Modal::new(
                     &format!("'{title}' has changed on disk."),
@@ -1346,6 +1350,8 @@ impl Workbench {
     /// Replace a document's text with what is on disk (through the edit path) and mark it
     /// clean (external change of a clean buffer, or "Reload" in a conflict).
     pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer) {
+        // A conflict being resolved by "Reload": the user discarded unsaved changes.
+        let user_choice = self.docs.get(doc).is_some_and(|d| d.conflict);
         if let Err(e) = self.replace_text(doc, new.rope(), EditOrigin::Reload) {
             log::warn!("reload failed: {e}");
             return;
@@ -1358,7 +1364,7 @@ impl Workbench {
             d.conflict = false;
         }
         self.docs.mark_clean(doc);
-        self.journal.disk_synced(&mut self.docs, doc);
+        self.journal.reloaded(&mut self.docs, doc, user_choice);
     }
 
     // ------------------------------------------------------------------ status bar

@@ -297,7 +297,7 @@ impl Sink for DocsSink {
             }
             Msg::DocSavePrepared(p) => {
                 wake = false;
-                let w = WrittenBytes { len: p.len, hash: hash_in(p.hash) };
+                let w = WrittenBytes { len: p.len, hash: hash_in(p.hash), in_place: p.in_place };
                 if let Some(t) = s.saves.get_mut(&p.id) {
                     t.seen = Some(w);
                     // The commit phase has its own deadline.

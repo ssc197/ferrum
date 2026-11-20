@@ -62,7 +62,10 @@ const T_CHECKPOINT: u8 = 4;
 const T_SAVED: u8 = 5;
 const T_CLOSE: u8 = 6;
 const T_SNAPSHOT: u8 = 7;
+const T_PATH: u8 = 8;
 const F_MORE: u8 = 0x10;
+/// Largest raw path (bytes) in a header / PATH record.
+const MAX_RAW_PATH: usize = 32 << 10;
 
 /// [`hash128`] of a text's UTF-8 bytes: what every `text_hash` / `base_hash` of the
 /// journal covers (the buffer's decoded, LF-only text, never the disk bytes).
@@ -152,6 +155,136 @@ pub struct JournalHeader {
     pub path: String,
     /// Untitled-N number (0 = a file document).
     pub untitled: u32,
+    /// Salt of the journal this one continues (0: none). With [`JournalHeader::link`] it
+    /// chains segments: the predecessor's close record names this journal as successor.
+    pub predecessor: u64,
+    /// How this journal continues its predecessor.
+    pub link: LinkKind,
+    /// The path as raw OS bytes (names that are not UTF-8 survive; `path` is for display).
+    pub path_raw: Option<RawPath>,
+}
+
+/// How a journal continues the journal its header names as predecessor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LinkKind {
+    /// No predecessor.
+    #[default]
+    None,
+    /// Rotation: this journal's base SNAPSHOT is the predecessor's whole text; it was made
+    /// durable before the predecessor was closed as superseded.
+    Rotation,
+    /// The document was rebound to another path (Save As, rename): as `Rotation`, in the
+    /// new path's directory.
+    Rebind,
+    /// A recovered document: the first complete batch of this journal re-journals the
+    /// predecessor's recovered work (it covers the predecessor once that batch is durable).
+    Adoption,
+}
+
+impl LinkKind {
+    fn tag(self) -> u8 {
+        match self {
+            LinkKind::None => 0,
+            LinkKind::Rotation => 1,
+            LinkKind::Rebind => 2,
+            LinkKind::Adoption => 3,
+        }
+    }
+    fn from_tag(t: u8) -> LinkKind {
+        match t {
+            1 => LinkKind::Rotation,
+            2 => LinkKind::Rebind,
+            3 => LinkKind::Adoption,
+            _ => LinkKind::None,
+        }
+    }
+}
+
+/// A path as the operating system spells it: Unix bytes (kind 1) or Windows UTF-16LE code
+/// units (kind 2). Stored so a name that is not valid UTF-8 / UTF-16 round-trips exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPath {
+    pub kind: u8,
+    pub bytes: Vec<u8>,
+}
+
+impl RawPath {
+    pub fn of(p: &std::path::Path) -> RawPath {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            RawPath { kind: 1, bytes: p.as_os_str().as_bytes().to_vec() }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            RawPath { kind: 2, bytes: p.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect() }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            RawPath { kind: 1, bytes: p.to_string_lossy().as_bytes().to_vec() }
+        }
+    }
+
+    /// The path on this platform (a path written on the other platform kind is decoded
+    /// lossily: it is then only shown, never matched).
+    pub fn to_path(&self) -> std::path::PathBuf {
+        let wide = || -> Vec<u16> { self.bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect() };
+        match self.kind {
+            #[cfg(unix)]
+            1 => {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(&self.bytes).into()
+            }
+            #[cfg(windows)]
+            2 => {
+                use std::os::windows::ffi::OsStringExt;
+                std::ffi::OsString::from_wide(&wide()).into()
+            }
+            #[cfg(not(windows))]
+            2 => String::from_utf16_lossy(&wide()).into(),
+            _ => String::from_utf8_lossy(&self.bytes).into_owned().into(),
+        }
+    }
+}
+
+fn put_raw_path(p: &mut Vec<u8>, r: Option<&RawPath>) {
+    match r.filter(|r| r.bytes.len() <= MAX_RAW_PATH) {
+        None => p.push(0),
+        Some(r) => {
+            p.push(r.kind.max(1));
+            put_varint(p, r.bytes.len() as u64);
+            p.extend_from_slice(&r.bytes);
+        }
+    }
+}
+
+fn get_raw_path(r: &mut Reader<'_>) -> Result<Option<RawPath>, DecodeError> {
+    let kind = r.u8()?;
+    if kind == 0 {
+        return Ok(None);
+    }
+    let n = r.varint()?;
+    if n as usize > MAX_RAW_PATH {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(Some(RawPath { kind, bytes: r.bytes(n as usize)?.to_vec() }))
+}
+
+/// The journal a superseded journal continues in (its close record names it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Successor {
+    /// The successor's header salt.
+    pub salt: u64,
+    /// `<directory key>/<file name>` below the journals root (a rebind moves directories).
+    pub name: String,
+}
+
+/// The document was rebound to another path (Save As, rename): later records belong to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathRecord {
+    pub path: String,
+    pub raw: Option<RawPath>,
 }
 
 impl JournalHeader {
@@ -173,6 +306,9 @@ impl JournalHeader {
             disk: None,
             path: String::new(),
             untitled: 0,
+            predecessor: 0,
+            link: LinkKind::None,
+            path_raw: None,
         }
     }
 }
@@ -226,6 +362,7 @@ pub enum JournalItem {
     Saved(SavedRecord),
     Snapshot(SnapshotRecord),
     Close(CloseReason),
+    Path(PathRecord),
 }
 
 /// Why writing an op was refused.
@@ -439,6 +576,10 @@ fn encode_header(h: &JournalHeader) -> Vec<u8> {
     }
     put_str(&mut p, &h.path);
     put_varint(&mut p, h.untitled as u64);
+    // Appended fields (a reader of the first v3 layout ignores them as trailing bytes).
+    put_u64(&mut p, h.predecessor);
+    p.push(h.link.tag());
+    put_raw_path(&mut p, h.path_raw.as_ref());
     p
 }
 
@@ -469,6 +610,9 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
         disk: None,
         path: String::new(),
         untitled: 0,
+        predecessor: 0,
+        link: LinkKind::None,
+        path_raw: None,
     };
     if min_reader > JOURNAL_FORMAT {
         return Ok(h); // the caller refuses it; nothing else can be trusted to parse
@@ -486,6 +630,11 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
     h.disk = if get_bool(&mut r)? { Some(get_disk(&mut r)?) } else { None };
     h.path = get_str(&mut r)?;
     h.untitled = r.varint()?.min(u32::MAX as u64) as u32;
+    if r.remaining() > 0 {
+        h.predecessor = get_u64(&mut r)?;
+        h.link = LinkKind::from_tag(r.u8()?);
+        h.path_raw = get_raw_path(&mut r)?;
+    }
     if h.base_source == BaseSource::Disk && h.disk.is_none() {
         return Err(DecodeError::Invalid("disk base without a disk identity"));
     }
@@ -846,6 +995,25 @@ impl JournalWriter {
         self.closed = true;
         Ok(())
     }
+
+    /// Close as superseded by `next`, which must already be durable: a reader continues in
+    /// it, and recovers from this journal itself when `next` is missing or damaged.
+    pub fn write_close_superseded(&mut self, next: &Successor, out: &mut dyn Write) -> io::Result<()> {
+        let mut p = vec![2u8];
+        put_u64(&mut p, next.salt);
+        put_str(&mut p, &next.name);
+        self.small(out, T_CLOSE, &p)?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// The document now has another path (Save As / rename while this journal continues).
+    pub fn write_path(&mut self, rec: &PathRecord, out: &mut dyn Write) -> io::Result<()> {
+        let mut p = Vec::with_capacity(32 + rec.path.len());
+        put_str(&mut p, &rec.path);
+        put_raw_path(&mut p, rec.raw.as_ref());
+        self.small(out, T_PATH, &p)
+    }
 }
 
 // ---------------------------------------------------------------- reader
@@ -915,6 +1083,8 @@ pub struct ScanReport {
     pub lost_records: u64,
     /// The journal ended with a close record.
     pub clean_close: Option<CloseReason>,
+    /// A superseded journal's successor (named by its close record).
+    pub successor: Option<Successor>,
     /// Frames of unknown types skipped.
     pub skipped_unknown: u64,
 }
@@ -1352,8 +1522,20 @@ impl<R: Read> JournalReader<R> {
                     Some(2) => CloseReason::Superseded,
                     _ => return Err(LossKind::Invalid("bad close reason".into())),
                 };
+                if reason == CloseReason::Superseded && p.len() > 1 {
+                    let mut r = Reader { buf: &p[1..], at: 0 };
+                    let salt = get_u64(&mut r).map_err(bad)?;
+                    let name = get_str(&mut r).map_err(bad)?;
+                    self.report.successor = Some(Successor { salt, name });
+                }
                 self.report.clean_close = Some(reason);
                 Ok(Some(JournalItem::Close(reason)))
+            }
+            T_PATH => {
+                let mut r = Reader { buf: p, at: 0 };
+                let path = get_str(&mut r).map_err(bad)?;
+                let raw = get_raw_path(&mut r).map_err(bad)?;
+                Ok(Some(JournalItem::Path(PathRecord { path, raw })))
             }
             _ => {
                 self.report.skipped_unknown += 1;
@@ -1433,6 +1615,9 @@ pub enum RecoveryBase {
     Saved { record: u32 },
     /// The header's snapshot (no disk file needed / used).
     Snapshot,
+    /// A SNAPSHOT record written later in the journal (record sequence number): a copy's
+    /// self-contained base when no disk base matches.
+    LaterSnapshot { record: u32 },
     /// The empty text (untitled).
     Empty,
 }
@@ -1455,8 +1640,29 @@ pub struct Recovery {
     /// Ops read from the journal but not applied (after the first loss).
     pub ops_not_applied: u64,
     pub report: ScanReport,
-    /// The path recorded last (header, or the latest saved record: Save As).
+    /// The path recorded last (header, the latest saved record: Save As, or PATH record).
     pub path: String,
+    /// Raw OS bytes of `path`, when recorded.
+    pub path_raw: Option<RawPath>,
+    /// A PATH record was read: the document was rebound to `path` while this journal ran.
+    pub rebound: bool,
+    /// Op records after the base in the journal (applied or not): 0 = the journal holds no
+    /// edit at all past its base.
+    pub ops_after_base: u64,
+    /// Checkpoint records read (complete batches).
+    pub checkpoints: u64,
+}
+
+impl Recovery {
+    /// How the journal ended (None: it did not end with a close record).
+    pub fn closed(&self) -> Option<CloseReason> {
+        self.report.clean_close
+    }
+
+    /// The journal this one continues in (a superseded journal).
+    pub fn successor(&self) -> Option<&Successor> {
+        self.report.successor.as_ref()
+    }
 }
 
 /// Bounds for [`recover_with`].
@@ -1481,6 +1687,8 @@ struct Candidate {
     base: RecoveryBase,
     frontier: Frontier,
     text: String,
+    /// Index of the first op after the base (when known without searching).
+    start: Option<usize>,
 }
 
 /// Decide what a leftover journal restores, given the bytes of the document's file on disk
@@ -1491,10 +1699,14 @@ struct Candidate {
 /// 2. every checkpoint after the base is verified against the replay (char count always,
 ///    hash where recorded, the last one and up to 64 spread over the journal);
 /// 3. the first damage (read loss, replay failure, checkpoint mismatch) ends the replay at
-///    the last verified point before it: the result is always a prefix of the history;
-/// 4. no matching base: [`RecoveryStatus::StaleOrForeign`], never applied (the text is a
-///    copy rebuilt from a header snapshot when there is one); untitled journals use their
-///    own base (empty / snapshot).
+///    the last verified checkpoint before it: the result is always a state the session had
+///    at the end of one of its batches;
+/// 4. no matching base: [`RecoveryStatus::StaleOrForeign`], never applied; its text is a
+///    copy rebuilt from the latest SNAPSHOT of the journal (header or later) when there is
+///    one; untitled journals and files never written use their own base (empty / snapshot);
+/// 5. a journal closed `Clean` / `Discarded` restores nothing; one closed `Superseded` is
+///    complete up to its close and recovers like any other (its successor, when present
+///    and intact, holds the same work: choosing between them is the caller's chain walk).
 pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOptions) -> Recovery {
     let mut rd = JournalReader::new(journal, opts.max_bytes);
     let mut out = Recovery {
@@ -1509,6 +1721,10 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
         ops_not_applied: 0,
         report: ScanReport::default(),
         path: String::new(),
+        path_raw: None,
+        rebound: false,
+        ops_after_base: 0,
+        checkpoints: 0,
     };
     let Some(h) = rd.header.clone().filter(|h| h.min_reader <= JOURNAL_FORMAT) else {
         out.report = rd.report.clone();
@@ -1516,12 +1732,14 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
         return out;
     };
     out.path = h.path.clone();
-    // Collect (records are positioned by op index: checkpoints and saved records refer to
-    // the ops before them in file order).
+    out.path_raw = h.path_raw.clone();
+    // Collect (records are positioned by op index: checkpoints, saved records and later
+    // snapshots refer to the ops before them in file order).
     let mut ops: Vec<Op> = Vec::new();
     let mut cps: Vec<(usize, u32, CheckpointRecord)> = Vec::new();
     let mut saved: Vec<(u32, SavedRecord)> = Vec::new();
     let mut snapshot: Option<SnapshotRecord> = None;
+    let mut later: Vec<(usize, u32, SnapshotRecord)> = Vec::new();
     let mut first = true;
     loop {
         let rec = rd.next_seq;
@@ -1536,8 +1754,27 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
             JournalItem::Snapshot(s) => {
                 if first && h.base_source == BaseSource::Snapshot && s.frontier == h.base_frontier {
                     snapshot = Some(s);
+                } else {
+                    // A later snapshot: the text at its frontier (a self-contained base). The
+                    // ops after that point (written before the snapshot record by a batch
+                    // that raced it) are replayed on top of it.
+                    let at = if s.frontier == h.base_frontier {
+                        Some(0)
+                    } else {
+                        match s.frontier.as_slice() {
+                            [id] => ops.iter().rposition(|o| o.last_id() == *id).map(|i| i + 1),
+                            _ => None,
+                        }
+                    };
+                    if let Some(at) = at {
+                        later.push((at, rec, s));
+                    }
                 }
-                // A later snapshot is reserved (a cheaper base than a long op chain).
+            }
+            JournalItem::Path(p) => {
+                out.path = p.path;
+                out.path_raw = p.raw;
+                out.rebound = true;
             }
             JournalItem::Close(_) => {}
         }
@@ -1545,8 +1782,10 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
     }
     out.report = rd.report.clone();
     out.lost = out.report.first_loss.clone();
+    out.ops_after_base = ops.len() as u64;
+    out.checkpoints = cps.len() as u64;
     let snapshot_text = snapshot.map(|s| s.text).filter(|t| text_hash(t) == h.base_hash);
-    if out.report.clean_close.is_some() && out.lost.is_none() {
+    if matches!(out.report.clean_close, Some(CloseReason::Clean | CloseReason::Discarded)) && out.lost.is_none() {
         out.status = RecoveryStatus::NothingToRecover;
         return out;
     }
@@ -1560,7 +1799,7 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
             if s.disk.matches(dlen, dhash) && s.disk.loader_version == LOADER_VERSION {
                 let t = decoded_text();
                 if text_hash(&t) == s.text_hash {
-                    cands.push(Candidate { base: RecoveryBase::Saved { record: *rec }, frontier: s.frontier.clone(), text: t });
+                    cands.push(Candidate { base: RecoveryBase::Saved { record: *rec }, frontier: s.frontier.clone(), text: t, start: None });
                 }
             }
         }
@@ -1568,39 +1807,44 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
             && d.matches(dlen, dhash)
         {
             match (h.base_source, &snapshot_text) {
-                (BaseSource::Snapshot, Some(t)) => cands.push(Candidate { base: RecoveryBase::Header, frontier: h.base_frontier.clone(), text: t.clone() }),
+                (BaseSource::Snapshot, Some(t)) => cands.push(Candidate { base: RecoveryBase::Header, frontier: h.base_frontier.clone(), text: t.clone(), start: Some(0) }),
                 (BaseSource::Disk, _) if d.loader_version == LOADER_VERSION => {
                     let t = decoded_text();
                     if text_hash(&t) == h.base_hash {
-                        cands.push(Candidate { base: RecoveryBase::Header, frontier: h.base_frontier.clone(), text: t });
+                        cands.push(Candidate { base: RecoveryBase::Header, frontier: h.base_frontier.clone(), text: t, start: Some(0) });
                     }
                 }
                 _ => {}
             }
         }
     }
-    let untitled_base = || match (h.base_source, &snapshot_text) {
-        (BaseSource::Empty, _) => Some(Candidate { base: RecoveryBase::Empty, frontier: h.base_frontier.clone(), text: String::new() }),
-        (BaseSource::Snapshot, Some(t)) => Some(Candidate { base: RecoveryBase::Snapshot, frontier: h.base_frontier.clone(), text: t.clone() }),
+    let own_base = || match (h.base_source, &snapshot_text) {
+        (BaseSource::Empty, _) => Some(Candidate { base: RecoveryBase::Empty, frontier: h.base_frontier.clone(), text: String::new(), start: Some(0) }),
+        (BaseSource::Snapshot, Some(t)) => Some(Candidate { base: RecoveryBase::Snapshot, frontier: h.base_frontier.clone(), text: t.clone(), start: Some(0) }),
         _ => None,
+    };
+    // A copy: the latest self-contained base (a later snapshot, else the header's own).
+    let copy_base = |later: &mut Vec<(usize, u32, SnapshotRecord)>| match later.pop() {
+        Some((at, rec, s)) => Some(Candidate { base: RecoveryBase::LaterSnapshot { record: rec }, frontier: s.frontier, text: s.text, start: Some(at) }),
+        None => own_base(),
     };
     let (cand, copy_only) = match cands.into_iter().next() {
         Some(c) => (Some(c), false),
-        None if h.untitled != 0 || (h.disk.is_none() && h.base_source != BaseSource::Disk && disk.is_none()) => (untitled_base(), false),
-        None => (untitled_base(), true),
+        None if h.untitled != 0 || (h.disk.is_none() && h.base_source != BaseSource::Disk && disk.is_none()) => (own_base(), false),
+        None => (copy_base(&mut later), true),
     };
     let Some(cand) = cand else {
         out.status = RecoveryStatus::StaleOrForeign;
         return out;
     };
     // Where the ops after the base start.
-    let start = if cand.frontier == h.base_frontier {
-        Some(0)
-    } else {
-        match cand.frontier.as_slice() {
+    let start = match cand.start {
+        Some(s) => Some(s),
+        None if cand.frontier == h.base_frontier => Some(0),
+        None => match cand.frontier.as_slice() {
             [id] => ops.iter().position(|o| o.last_id() == *id).map(|i| i + 1),
             _ => None,
-        }
+        },
     };
     let Some(start) = start else {
         // A saved record whose frontier is not in the readable ops: cannot be used.
@@ -1624,7 +1868,7 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
     // Nothing to restore = the result equals what the document is without the journal
     // (the file on disk, or an empty untitled document).
     let reference = if disk.is_some() && h.untitled == 0 { decoded_text() } else { String::new() };
-    let same = text == reference;
+    let same = text == reference && !copy_only;
     out.base_text = Some(cand.text);
     out.text = Some(text);
     out.lost = lost.clone();
@@ -1642,24 +1886,34 @@ pub fn recover_with(journal: impl Read, disk: Option<&[u8]>, opts: RecoverOption
 
 /// Replay `ops` (the first must start at `base_frontier`) over `base`, verifying the
 /// checkpoints that come after them. Returns the text, how many ops were applied and the
-/// replay / checkpoint loss that stopped it.
+/// replay / checkpoint loss that stopped it. After a loss the result is rolled back to a
+/// checkpoint: the last hash-verified one for a checkpoint mismatch, the last one that
+/// verified for a replay mismatch (so it is never a state between the ops of one batch).
 fn replay_verified(base: &str, base_frontier: &Frontier, ops: &[Op], cps: &[(usize, u32, CheckpointRecord)], start: usize) -> (String, usize, Option<Loss>) {
     let later: Vec<&(usize, u32, CheckpointRecord)> = cps.iter().filter(|c| c.0 > start).collect();
     let stride = (later.len() / 64).max(1);
     let mut rope = Rope::from_str(base);
     let mut applied = 0usize;
-    let mut good = 0usize; // ops applied at the last verified point
+    let mut good = 0usize; // ops applied at the last hash-verified point
+    let mut at_cp = 0usize; // ops applied at the last checkpoint that verified
     let mut ci = 0usize;
-    let mut loss = None;
     let mut last_id: Option<OpId> = None;
+    let rebuild = |n: usize| {
+        let mut r2 = Rope::from_str(base);
+        for (k, o) in ops[..n].iter().enumerate() {
+            let _ = apply_op(&mut r2, o, k);
+        }
+        r2.to_string()
+    };
     for (i, op) in ops.iter().enumerate() {
         let parents_ok = match last_id {
             None => op.parents == *base_frontier,
             Some(l) => op.parents.as_slice() == [l],
         };
         if !parents_ok || apply_op(&mut rope, op, i).is_err() {
-            loss = Some(Loss { offset: 0, record: 0, kind: LossKind::ReplayMismatch { index: start + i } });
-            break;
+            let loss = Some(Loss { offset: 0, record: 0, kind: LossKind::ReplayMismatch { index: start + i } });
+            // Back to the last checkpoint that verified (the rope may hold part of a batch).
+            return (rebuild(at_cp), at_cp, loss);
         }
         applied = i + 1;
         last_id = Some(op.last_id());
@@ -1672,14 +1926,11 @@ fn replay_verified(base: &str, base_frontier: &Frontier, ops: &[Op], cps: &[(usi
                 let check_hash = ci + 1 == later.len() || ci.is_multiple_of(stride);
                 let hash_ok = !check_hash || cp.text_hash.is_none_or(|hh| hh == hash_rope(&rope));
                 if !(at_point && chars_ok && hash_ok) {
-                    loss = Some(Loss { offset: 0, record: *rec, kind: LossKind::CheckpointMismatch { record: *rec } });
+                    let loss = Some(Loss { offset: 0, record: *rec, kind: LossKind::CheckpointMismatch { record: *rec } });
                     // Back to the last verified point.
-                    let mut r2 = Rope::from_str(base);
-                    for (k, o) in ops[..good].iter().enumerate() {
-                        let _ = apply_op(&mut r2, o, k);
-                    }
-                    return (r2.to_string(), good, loss);
+                    return (rebuild(good), good, loss);
                 }
+                at_cp = applied;
                 if check_hash && cp.text_hash.is_some() {
                     good = applied;
                 }
@@ -1687,7 +1938,7 @@ fn replay_verified(base: &str, base_frontier: &Frontier, ops: &[Op], cps: &[(usi
             ci += 1;
         }
     }
-    (rope.to_string(), applied, loss)
+    (rope.to_string(), applied, None)
 }
 
 #[cfg(test)]

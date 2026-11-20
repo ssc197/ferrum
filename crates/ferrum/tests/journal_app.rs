@@ -176,7 +176,7 @@ fn stale_message_is_shown() {
     assert_eq!(code, CRASH);
     e.file("a.txt", "changed\n");
     let (_, _, d) = run(&e, &format!("settle\n{RESTORED}\nsettle"), &[&a]);
-    assert!(toasts(&d).contains(&"Unsaved changes to 'a.txt' from a previous session were not restored because the file changed on disk since.".to_string()), "{:?}", toasts(&d));
+    assert!(toasts(&d).contains(&"Unsaved changes to 'a.txt' from a previous session were not restored because the file changed on disk since. You can open them as a copy.".to_string()), "{:?}", toasts(&d));
     assert_eq!(d["active"]["text"], "changed\n");
 }
 
@@ -284,7 +284,47 @@ fn corrupted_and_foreign_journals_are_refused_safely() {
     assert_eq!(d["active"]["text"], "hello\n");
     assert_eq!(d["active"]["dirty"], false);
     assert!(toasts(&d).iter().all(|t| !t.contains("Restored")), "{:?}", toasts(&d));
-    assert!(std::fs::read_dir(&a_dir).map_or(true, |r| r.count() == 0), "foreign / unreadable journals removed");
+    // Garbage (no valid header) holds no work and is removed; a foreign journal (valid, but
+    // its header names another file) is never used here and never deleted either: it is
+    // someone's unsaved work.
+    let left: Vec<String> = std::fs::read_dir(&a_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, vec!["0000000000000001-0000.fjl".to_string()], "garbage removed, foreign journal kept untouched");
+}
+
+/// Plant the journal of a crashed session of ANOTHER process (snapshot base + one op), its
+/// files dated `age_s` seconds back: `path` None = an untitled document. Returns the file.
+fn plant_leftover(e: &Env, path: Option<&Path>, base: &str, typed: &str, age_s: u64) -> PathBuf {
+    use ferrum_text::oplog::*;
+    let mut b = ferrum_text::Buffer::from_str(base);
+    let mut h = JournalHeader::new(b.document_id(), b.replica(), b.rope(), BaseSource::Snapshot);
+    match path {
+        Some(p) => {
+            h.disk = Some(DiskIdentity::of_bytes(base.as_bytes()));
+            h.path = p.to_string_lossy().into_owned();
+        }
+        None => h.untitled = 7,
+    }
+    let mut f = Vec::new();
+    let mut w = JournalWriter::create(&h, &mut f).unwrap();
+    w.write_snapshot(&h.base_frontier, b.rope(), &mut f).unwrap();
+    let _ = b.take_committed().count();
+    b.edit(&[(0..0, typed)]);
+    for op in b.take_committed() {
+        w.write_op(&op.unwrap(), &mut f).unwrap();
+    }
+    let t = b.text();
+    w.write_checkpoint(&b.committed_frontier(), t.chars().count() as u64, Some(text_hash(&t)), &mut f).unwrap();
+    let key = match path {
+        Some(p) => ferrum::journal::dir_key_for_path(p),
+        None => ferrum::journal::dir_key_untitled(h.document),
+    };
+    let dir = e.journals().join(key);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{:016x}-0000.fjl", b.replica().0));
+    std::fs::write(&file, &f).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    file
 }
 
 #[test]
@@ -293,13 +333,27 @@ fn developer_delete_recovery_data() {
     let a = e.file("a.txt", "hello\n");
     let (code, _, _) = run(&e, &format!("settle\ntype X\n{FLUSH}\ncrash"), &[&a]);
     assert_eq!(code, CRASH);
-    assert_eq!(e.journal_files().len(), 1);
-    // (The startup scan restored a.txt, with a new journal: that one goes too; the end of
-    // the run must not write a new one, hence the crash right after.)
-    let (code, _, d) = run(&e, "cmd ferrum.journal.deleteRecoveryData\nDUMP\ncrash", &[]);
-    assert_eq!(code, CRASH);
+    let old = e.journal_files();
+    assert_eq!(old.len(), 1);
+    // A leftover of an older session of another process: listed, not opened.
+    let c = e.file("c.txt", "cee\n");
+    let planted = plant_leftover(&e, Some(Path::new(&c)), "cee\n", "OLD ", 3600);
+    // The startup scan restores the last session's a.txt. Delete asks first (Cancel is the
+    // default), then removes every journal no live session holds; this window's own
+    // (a.txt, restored, dirty) is rewritten, never left unprotected.
+    let (code, err, d) = run(
+        &e,
+        &format!("settle\nwait-for 10000 /journal/restored >= 1\nwait-for 10000 /journal/leftovers >= 1\nsettle\nwait-for 5000 /journal/segments >= 1\ncmd ferrum.journal.deleteRecoveryData\nadvance 500\nassert-state /modal/selected \"Cancel\"\nkey left\nkey enter\nsettle\nwait 300\nsettle\n{FLUSH}\nDUMP\ncrash"),
+        &[],
+    );
+    assert_eq!(code, CRASH, "{err}");
     assert!(toasts(&d).iter().any(|t| t.starts_with("Deleted ")), "{:?}", toasts(&d));
-    assert!(e.journal_files().is_empty(), "{:?}", e.journal_files());
+    let now = e.journal_files();
+    assert!(!now.contains(&old[0]) && !now.contains(&planted), "the leftovers are gone: {now:?}");
+    assert_eq!(now.len(), 1, "this window's dirty document keeps its (rewritten) journal: {now:?}");
+    // ... so a crash right after still restores it.
+    let (_, _, d) = run(&e, &format!("settle\n{RESTORED}\nsettle"), &[&a]);
+    assert_eq!(d["active"]["text"], "Xhello\n");
 }
 
 /// A workspace cannot turn recovery off (user layer only while untrusted).

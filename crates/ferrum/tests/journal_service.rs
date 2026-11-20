@@ -230,7 +230,7 @@ fn live_journals_are_locked() {
     j.note_edit(id);
     j.flush(&mut docs, true);
     let d = journal_dir(&root).unwrap();
-    assert!(restore::segments(&d).is_empty(), "a live journal is not a leftover");
+    assert!(restore::segments(&d).0.is_empty(), "a live journal is not a leftover");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -243,7 +243,7 @@ fn live_journals_are_locked() {
     j.shutdown(&mut docs);
     // After the process "ends" (writer stopped) it is a leftover.
     drop(j);
-    assert_eq!(restore::segments(&d).len(), 1);
+    assert_eq!(restore::segments(&d).0.len(), 1);
 }
 
 /// 80 MB pasted at once: chunked records, recovered whole; prints the costs.
