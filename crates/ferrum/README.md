@@ -297,22 +297,27 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   (preceded by a snapshot for an in-place write) from the `SaveSnapshot::write_with_hook` hook
   (after the temp file is synced, BEFORE the rename), then renames; once the document is clean
   the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`; `reloaded`; Discard:
-  the user's choice). Closing a document (saved, or "Don't Save") and a quit after the user
+  the user's press). Closing a document (clean, or "Don't Save" PRESSED for it: a dirty one closed
+  without that press keeps its journal) and a quit after the user
   decided write `close` and remove. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
   and past 2× the document size) or 200k ops, on a rebind (`Journal::rebound`: Save As,
   explorer / LSP rename — into the new path's directory, the old one gets a PATH record first),
   on Delete Recovery Data and on Retry: a new segment from a snapshot, chained to the old one,
   made durable BEFORE the old one is closed as superseded and removed; a failed start keeps the
-  old one live (retried once the journal doubled). Total budget 16 × maxSizeMB: beyond it no
+  old one live but shows Recovery off (retried once the journal doubled; capped at 4 × the
+  rotation size). Total budget 16 × maxSizeMB, live growth included: beyond it nothing more is
+  appended and no
   new journal starts (told). A crash or kill (`faults::crash`) leaves the journals.
 - **Removal**: `journal::store::remove(targets, &Reason)` is the only code that unlinks
-  recovery data (`Reason::User / Saved / Covered / Nothing`, each built only from its
+  recovery data (`Reason::User / Saved / Covered / Nothing / OwnRun`, each built only from its
   evidence); directories Ferrum creates get 0700 explicitly and their parent is fsynced.
 - **Failures are told** (`writer::Event` back to the UI with a wake): start / lock / write /
   fsync failures, the size cap and a writer panic give ONE warning per cause per session
   ("Crash recovery is not available for '<file>': <reason>.", **Retry**) and the status item
   **Recovery off** while some dirty document is unprotected; a failed lock means not journaled
-  at all. dump-state lists only segments the writer confirmed.
+  at all. Protection = `Journal::protected` (the writer confirmed the current segment, no
+  failure since; Retry stays "off" until confirmed); dump-state lists only those segments and
+  `journal.invariant` (protected ⇒ a present, locked, never-shrinking segment).
 - **Save-protocol crash points** (`workbench.test.crashAt {"point"}`): `save.beforeSavedRecord`
   → disk unchanged, header base matches: everything restored; `save.afterSavedRecord` → disk
   unchanged (rename never happened), the saved record does not match the disk, the header does:
