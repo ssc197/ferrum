@@ -399,7 +399,8 @@ mod tests {
         );
         assert_eq!(kinds(&audit(&log, t, &AuditInput::default())), vec!["truncated", "ignored"]);
         // user overlaps come from the op log
-        let input = AuditInput { user_overlaps: vec![("/w/a".into(), vec![300..301])], ..Default::default() };
+        let overlap: Vec<Range<u32>> = std::iter::once(300..301).collect();
+        let input = AuditInput { user_overlaps: vec![("/w/a".into(), overlap)], ..Default::default() };
         assert!(kinds(&audit(&log, t, &input)).contains(&"user"));
     }
 }

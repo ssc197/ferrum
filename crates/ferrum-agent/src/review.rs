@@ -249,7 +249,7 @@ pub fn dependencies(rel: &str, text: &str) -> Option<HashSet<String>> {
                 }
                 if in_array {
                     for part in t.split(',') {
-                        let s = part.trim().trim_start_matches("dependencies").trim_start_matches(|c| c == '=' || c == ' ' || c == '[').trim();
+                        let s = part.trim().trim_start_matches("dependencies").trim_start_matches(['=', ' ', '[']).trim();
                         let s = s.trim_matches(|c| c == '"' || c == '\'' || c == ']');
                         let n: String = s.chars().take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.').collect();
                         if !n.is_empty() {
@@ -368,7 +368,7 @@ pub fn review(input: &ReviewInput) -> TurnReview {
         }
     }
     for f in files.iter_mut() {
-        f.facts.sort_by(|a, b| b.weight.cmp(&a.weight));
+        f.facts.sort_by_key(|x| std::cmp::Reverse(x.weight));
         let unclassified = f.hunks.iter().filter(|h| h.class == Class::Unclassified).count() as u32;
         // the strongest fact dominates; the others add up at half weight
         let max = f.facts.iter().map(|x| x.weight).max().unwrap_or(0);

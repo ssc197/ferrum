@@ -376,9 +376,12 @@ fn poll_for_exit(c: &LocalChild) {
     }
 }
 
+/// The agent's end of an in-memory pair: (what it reads, where it writes).
+pub type AgentSide = (Box<dyn Read + Send>, Box<dyn Write + Send>);
+
 /// An in-memory transport pair for tests and in-process agents: returns the client side
 /// and the agent side (agent reads what the client writes and vice versa).
-pub fn memory_pair() -> std::io::Result<(Transport, (Box<dyn Read + Send>, Box<dyn Write + Send>))> {
+pub fn memory_pair() -> std::io::Result<(Transport, AgentSide)> {
     let (client_read, agent_write) = std::io::pipe()?;
     let (agent_read, client_write) = std::io::pipe()?;
     Ok((

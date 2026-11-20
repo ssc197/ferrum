@@ -59,13 +59,11 @@ fn add(c: &mut Catchup, sets: &mut [BTreeSet<PathBuf>; 4], turns: &mut BTreeSet<
                 ToolKind::Read => sets[0].extend(locations.iter().map(|l| l.path.clone())),
                 ToolKind::Edit | ToolKind::Move => sets[1].extend(locations.iter().map(|l| l.path.clone())),
                 ToolKind::Delete => sets[3].extend(locations.iter().map(|l| l.path.clone())),
-                ToolKind::Execute => {
-                    if e.confirmed_by.is_empty() {
-                        c.commands_run += 1;
-                        c.claimed_only += 1;
-                        if e.status == Status::Failed {
-                            c.commands_failed += 1;
-                        }
+                ToolKind::Execute if e.confirmed_by.is_empty() => {
+                    c.commands_run += 1;
+                    c.claimed_only += 1;
+                    if e.status == Status::Failed {
+                        c.commands_failed += 1;
                     }
                 }
                 _ => {}

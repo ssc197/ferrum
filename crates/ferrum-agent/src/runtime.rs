@@ -31,6 +31,9 @@ use crate::transport::ExitInfo;
 /// Clock for activity timestamps (wall-clock ms; injectable for tests).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Resolves a bare program name to an absolute path.
+pub type ProgramResolver = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
+
 /// What a session is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -55,7 +58,7 @@ pub struct RuntimeConfig {
     pub uses_client_fs: bool,
     pub clock: Clock,
     /// Resolve a bare program name for `terminal/create` (PATH search).
-    pub resolve_program: Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>,
+    pub resolve_program: ProgramResolver,
     /// Transcript text kept per session (older text is dropped from the front).
     pub max_transcript_bytes: usize,
 }

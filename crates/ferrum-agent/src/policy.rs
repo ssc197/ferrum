@@ -531,6 +531,7 @@ impl Policy {
 
     /// Classify and check a `terminal/create` request. `resolve_program` maps a bare name
     /// to an absolute path (PATH search; the app passes the platform policy).
+    #[allow(clippy::too_many_arguments)]
     pub fn check_command(
         &self,
         fs: &dyn FsProbe,

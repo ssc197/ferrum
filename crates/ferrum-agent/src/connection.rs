@@ -608,7 +608,7 @@ impl Shared {
             let expired: Vec<(i64, String)> = {
                 let mut p = lock(&self.pending);
                 let ids: Vec<i64> = p.iter().filter(|(_, v)| v.deadline.is_some_and(|d| d <= now)).map(|(k, _)| *k).collect();
-                for (_, v) in p.iter() {
+                for v in p.values() {
                     if let Some(d) = v.deadline.filter(|&d| d > now) {
                         next = Some(next.map_or(d, |n| n.min(d)));
                     }

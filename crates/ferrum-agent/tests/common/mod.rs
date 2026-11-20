@@ -241,11 +241,14 @@ pub fn fake_agent() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake-acp-agent"))
 }
 
+pub type PolicyHook = Box<dyn FnOnce(&mut PolicyConfig)>;
+pub type RuntimeHook = Box<dyn FnOnce(&mut RuntimeConfig)>;
+
 pub struct Opts {
     pub trusted: bool,
     pub conn: ConnectionConfig,
-    pub configure: Option<Box<dyn FnOnce(&mut PolicyConfig)>>,
-    pub runtime: Option<Box<dyn FnOnce(&mut RuntimeConfig)>>,
+    pub configure: Option<PolicyHook>,
+    pub runtime: Option<RuntimeHook>,
     pub files: Vec<(&'static str, String)>,
 }
 

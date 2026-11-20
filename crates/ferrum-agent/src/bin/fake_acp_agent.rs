@@ -106,10 +106,10 @@ fn main() {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if tx.send(v).is_err() {
-                    break;
-                }
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
             }
         }
     });
@@ -282,7 +282,7 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         let r = a.request("terminal/create", p);
         a.last = r.clone();
         report(a, "terminal");
-        let Some(tid) = r.pointer("/result/terminalId").and_then(Value::as_str).map(str::to_string) else { return None };
+        let tid = r.pointer("/result/terminalId").and_then(Value::as_str).map(str::to_string)?;
         if step.get("wait").and_then(Value::as_bool).unwrap_or(true) {
             let w = a.request("terminal/wait_for_exit", json!({"sessionId": sid, "terminalId": tid}));
             a.last = w;

@@ -138,7 +138,9 @@ mod tests {
         assert!(extract_replacement("no block").is_none());
         assert!(extract_replacement("```\nunterminated").is_none());
         assert_eq!(extract_replacement("~~~~\na\n~~~~").unwrap(), "a");
-        assert!(build_prompt(&InlineRequest { path: "x", language: "", text, selection: 3..1, instruction: "" }).is_err());
+        #[allow(clippy::reversed_empty_ranges)]
+        let bad = 3..1;
+        assert!(build_prompt(&InlineRequest { path: "x", language: "", text, selection: bad, instruction: "" }).is_err());
     }
 
     #[test]

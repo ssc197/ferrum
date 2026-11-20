@@ -209,6 +209,9 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
     entries
 }
 
+/// A program resolver: (command, workspace roots) -> absolute path.
+pub type ResolveFn = dyn Fn(&str, &[PathBuf]) -> Result<PathBuf, String>;
+
 /// Resolve a program to an absolute path OUTSIDE every workspace folder, with the
 /// platform program-resolution policy (`ferrum_platform::program`): absolute PATH entries
 /// only, never the current directory, no script hosts / implicit batch files on Windows.
@@ -307,7 +310,7 @@ impl ProbeRunner for StdRunner {
 pub fn detect(
     entry: &AgentEntry,
     workspace_roots: &[PathBuf],
-    resolve: &dyn Fn(&str, &[PathBuf]) -> Result<PathBuf, String>,
+    resolve: &ResolveFn,
     runner: &dyn ProbeRunner,
 ) -> Detection {
     let mut refused = None;
@@ -374,7 +377,7 @@ pub fn spawn_spec(
     program: PathBuf,
     cwd: &Path,
     workspace_roots: &[PathBuf],
-    resolve: &dyn Fn(&str, &[PathBuf]) -> Result<PathBuf, String>,
+    resolve: &ResolveFn,
 ) -> SpawnSpec {
     let mut set: Vec<(OsString, OsString)> = Vec::new();
     for ep in &entry.env_programs {
