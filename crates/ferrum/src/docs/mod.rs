@@ -372,6 +372,8 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
         return Err("The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.".into());
     }
     let (len, hash) = (bytes.len() as u64, ferrum_text::hash::hash128(&bytes));
+    // No journal at this path: one whose file moved here (same bytes) is restored here.
+    let jdir = jdir.or_else(|| crate::journal::moved_match(journal, path, len, hash));
     let raw = jdir.as_ref().map(|_| bytes.clone());
     let (loaded, report) = decode_bytes_with_report(bytes);
     let ident = ferrum_text::oplog::DiskIdentity::from_parts(len, hash, loaded.encoding, loaded.line_ending, loaded.lossy, report.mixed_line_endings);

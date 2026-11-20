@@ -248,6 +248,60 @@ fn file_size_limit_is_a_write_error_not_a_kill() {
 
 // ----------------------------------------------------------------
 
+///  The project
+/// folder is renamed after a crash: the file opened at its NEW path gets the work restored in
+/// place (matched by the bytes the journal started from), and says where it was made.
+#[test]
+fn renamed_parent_work_is_restored_at_the_new_path() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    crash_with_work(&e, &f, "WORK_BEFORE_RENAME");
+    let ws2 = e.root.join("ws-renamed");
+    std::fs::rename(&e.ws, &ws2).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &ws2, false).unwrap();
+    let f2 = ws2.join("a.txt");
+    let fs2 = f2.to_string_lossy().into_owned();
+    let (_, err, d) = run(&e, "settle\nwait-for 10000 /journal/scanDone == true\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs2]);
+    let t = doc(&d, "ws-renamed/a.txt").and_then(|x| x["text"].as_str()).unwrap_or("").to_string();
+    assert_eq!(t, "WORK_BEFORE_RENAMEbase\n", "restored at the new place: {:?} {err}", toasts(&d));
+    assert!(toasts(&d).iter().any(|m| m.starts_with("Restored unsaved changes to 'a.txt' from a previous session. They were made to '")), "{:?}", toasts(&d));
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "base\n", "nothing written");
+    // The same when the file is opened after the scan (the loader matches it).
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("b.txt");
+    std::fs::write(&f, "other base\n").unwrap();
+    crash_with_work(&e, &f, "MORE_WORK");
+    let ws2 = e.root.join("moved");
+    std::fs::rename(&e.ws, &ws2).unwrap();
+    let f2 = ws2.join("b.txt");
+    let (_, err, d) = run(&e, &format!("settle\nwait-for 10000 /journal/scanDone == true\nsettle\ncmd workbench.action.files.openFile\nadvance 2000\ndialog pick {}\nsettle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", f2.display()), &[]);
+    assert_eq!(doc(&d, "moved/b.txt").and_then(|x| x["text"].as_str()), Some("MORE_WORKother base\n"), "{:?} {err}", toasts(&d));
+}
+
+/// "Check for Recoverable Files" lists a leftover whose old path is open in a tab, and an
+/// unreachable one offers "Open Recovered Copy" (its journal holds the text).
+#[test]
+fn unreachable_leftovers_are_listed_and_can_be_opened_as_a_copy() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    crash_with_work(&e, &f, "UNREACHABLE_WORK");
+    let away = e.root.join("away");
+    std::fs::rename(&e.ws, &away).unwrap();
+    let (_, err, d) = run(
+        &e,
+        "settle\nwait-for 10000 /journal/restored >= 1\nsettle\ncmd ferrum.journal.checkRecoverable\nsettle\nwait-for 10000 /journal/scanDone == true\nwait-for 10000 /journal/leftovers >= 1\nDUMP\ncmd workbench.test.leftover {\"index\": 0, \"action\": \"copy\"}\nsettle\nwait 1000\nsettle\nDUMP\ncrash\n",
+        &[],
+    );
+    assert!(toasts(&d).iter().any(|t| t.contains("cannot be reached")), "{:?} {err}", toasts(&d));
+    assert!(d["docs"].as_array().unwrap().iter().any(|x| x["text"].as_str().is_some_and(|t| t.contains("UNREACHABLE_WORK"))), "the copy holds the work: {}", d["docs"]);
+    let s = ferrum::journal::LeftoverStatus::Unreachable("x".into());
+    assert!(s.can_copy(), "Open Recovered Copy is offered for an unreachable file");
+}
+
+// ----------------------------------------------------------------
+
 fn status_has_recovery_off(d: &Value) -> bool {
     d["status"].as_array().is_some_and(|s| s.contains(&json!("Recovery off")))
 }

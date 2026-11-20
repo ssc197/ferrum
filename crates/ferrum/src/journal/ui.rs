@@ -135,6 +135,7 @@ pub fn register(c: &mut CommandRegistry) {
             Action::Restored { doc, disk } => discard_restored(wb, cx, doc, disk),
             Action::Copy { files, .. } => wb.journal.remove(files, Reason::User(UserProof::pressed(Choice::Discard))),
             Action::Kept { files } => wb.journal.remove_unlocked(files, Reason::User(UserProof::pressed(Choice::Discard))),
+            Action::Leftover(_) => {} // (the unreachable notice offers no Discard)
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.compare", "Compare Restored Changes with Saved", |wb, cx, args| {
@@ -143,8 +144,12 @@ pub fn register(c: &mut CommandRegistry) {
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.openCopy", "Open Recovered Copy", |wb, cx, args| {
-        let Some(Action::Copy { text, files, title, untitled }) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
-        open_copy(wb, cx, text, files, 0, &title, untitled);
+        match token_arg(args).and_then(|t| wb.journal.take_action(t)) {
+            Some(Action::Copy { text, files, title, untitled }) => open_copy(wb, cx, text, files, 0, &title, untitled),
+            // An unreachable file's leftover: read from its journal (snapshot) on a worker.
+            Some(Action::Leftover(l)) => wb.journal.recover_leftover(&l, true),
+            _ => {}
+        }
     }).hidden());
     c.register(Command::new("ferrum.journal.review", "Review Recoverable Files", |wb, _cx, _args| review(wb)).category("File"));
     c.register(Command::new("ferrum.journal.checkRecoverable", "Check for Recoverable Files", |wb, _cx, _args| {
@@ -268,21 +273,21 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             }
             ScanEvent::Untitled(r) => restore_untitled(wb, cx, *r),
             ScanEvent::Listed(v) => {
-                for l in v {
-                    // Open in this window already (session restore, the user): its load handles it.
-                    if l.path.as_ref().is_some_and(|p| wb.docs.by_path(p).is_some()) {
-                        continue;
-                    }
-                    wb.journal.leftovers.push(l);
-                }
+                // Listed whether or not a tab for the old path is open (an open document
+                // whose load restores the work holds its journals: they are not listed).
+                wb.journal.leftovers.extend(v);
                 listed = true;
             }
             ScanEvent::Copy { r, title } => copy_from_list(wb, cx, *r, &title),
+            ScanEvent::Moved { doc, r } => moved_restore(wb, cx, doc, *r),
             ScanEvent::Done { more } => {
                 wb.journal.scan_done = true;
                 if more {
                     log::info!("journal: more leftover folders than one scan looks at; run 'Check for Recoverable Files' again later");
                 }
+                // A file opened before the scan finished may be where a leftover's file
+                // moved to.
+                wb.journal.check_moved(&wb.docs);
                 listed = true;
             }
         }
@@ -536,6 +541,31 @@ fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
     }
 }
 
+/// Appended to the restore notification of a file that moved: where the work was made.
+pub fn moved_note(old: &std::path::Path) -> String {
+    format!(" They were made to '{}', which is not there any more; this file is the one they were made to.", old.display())
+}
+
+/// A leftover whose file moved to where the open, unedited document `doc` is: its text is
+/// put in place (one edit) and the document is then a restored one like any other.
+fn moved_restore(wb: &mut Workbench, cx: &mut Cx, doc: DocId, mut r: Restored) {
+    let unedited = wb.docs.get(doc).is_some_and(|d| !d.is_dirty()) && !wb.journal.docs.get(&doc).is_some_and(|j| j.seg.is_some() || j.adopted);
+    if let Some(b) = r.buffer.take() {
+        let text = b.rope().clone();
+        if unedited && wb.replace_text(doc, &text, EditOrigin::Command).is_ok() {
+            recovered(wb, cx, doc, r);
+            return;
+        }
+        // Edited meanwhile: offered as a copy instead (never mixed into the user's edits).
+        let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
+        let files: Vec<super::store::Target> = std::mem::take(&mut r.old_files).into_iter().chain(std::mem::take(&mut r.held_original)).collect();
+        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::Changed, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
+        r.status = RecoveryStatus::StaleOrForeign;
+        r.recovery = None;
+    }
+    recovered(wb, cx, doc, r);
+}
+
 /// A file whose leftover journals were recovered by the loader (`StoreEvent::Recovered`).
 pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) {
     let title = wb.docs.get(doc).map(|d| d.title()).unwrap_or_else(|| r.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -546,14 +576,31 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
     if let Some(why) = r.unreachable.take() {
         let msg = unreachable_message(&title, &why);
         record(wb, &title, &r, &msg);
-        wb.toasts.push_keyed(&key, Level::Warning, &msg, vec![ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({}))], true);
+        let mut actions = vec![ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({}))];
+        // The work stays reachable: its journal (snapshot) can be opened as a copy now.
+        if let Some(p) = r.path.clone() {
+            let dir = wb.journal.root().join(super::dir_key_for_path(&p));
+            let l = Leftover { dir, title: title.clone(), path: Some(p), untitled: 0, when_ms: super::now_ms(), status: super::LeftoverStatus::Unreachable(why.clone()), files: Vec::new() };
+            let token = wb.journal.hold_leftover(l);
+            actions.insert(0, ToastAction::new("Open Recovered Copy", "ferrum.journal.openCopy", json!({"token": token})));
+        }
+        wb.toasts.push_keyed(&key, Level::Warning, &msg, actions, true);
         log::warn!("{msg}");
         return;
     }
     drop_empty(wb, &mut r);
+    // Restored from the journals of a file that moved here: they leave the leftover list.
+    let dirs: Vec<std::path::PathBuf> = r.old_files.iter().chain(r.held_original.iter()).filter_map(|t| t.path.parent().map(|p| p.to_path_buf())).collect();
+    wb.journal.leftovers.retain(|l| !dirs.contains(&l.dir));
     if matches!(r.status, RecoveryStatus::Exact | RecoveryStatus::Partial) && r.recovery.is_some() {
         let partial = r.status == RecoveryStatus::Partial;
-        let msg = restored_message(&title, r.lost_records, partial);
+        let mut msg = restored_message(&title, r.lost_records, partial);
+        let made_to = r.header.as_ref().filter(|h| h.untitled == 0 && !h.path.is_empty()).map(super::restore::header_path);
+        if let (Some(old), Some(now)) = (made_to, wb.docs.get(doc).and_then(|d| d.path().map(|p| p.to_path_buf())))
+            && old != now
+        {
+            msg.push_str(&moved_note(&old));
+        }
         record(wb, &title, &r, &msg);
         wb.journal.hold_damaged(doc, r.damaged_origin, std::mem::take(&mut r.held_original));
         let token = wb.journal.adopt(&mut wb.docs, doc, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);

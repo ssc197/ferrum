@@ -345,11 +345,13 @@ fn developer_delete_recovery_data() {
     // (a.txt, restored, dirty) is rewritten, never left unprotected.
     let (code, err, d) = run(
         &e,
-        &format!("settle\nwait-for 10000 /journal/restored >= 1\nwait-for 10000 /journal/leftovers >= 1\nsettle\nwait-for 5000 /journal/segments >= 1\ncmd ferrum.journal.deleteRecoveryData\nadvance 500\nassert-state /modal/selected \"Cancel\"\nkey left\nkey enter\nsettle\nwait 300\nsettle\n{FLUSH}\nDUMP\ncrash"),
+        &format!("settle\nwait-for 10000 /journal/restored >= 1\nwait-for 10000 /journal/leftovers >= 1\nsettle\nwait-for 5000 /journal/segments >= 1\ncmd ferrum.journal.deleteRecoveryData\nadvance 500\nassert-state /modal/selected \"Cancel\"\nkey left\nkey enter\nsettle\nwait-for 10000 /notifications contains \"Deleted\"\nsettle\n{FLUSH}\nDUMP\ncrash"),
         &[],
     );
     assert_eq!(code, CRASH, "{err}");
-    assert!(toasts(&d).iter().any(|t| t.starts_with("Deleted ")), "{:?}", toasts(&d));
+    // Counted truthfully: a.txt's old history (dropped by its fresh segment) and the planted
+    // leftover; this window's own adopted leftover is never "in use by another window".
+    assert!(toasts(&d).iter().any(|t| t.starts_with("Deleted ") && !t.contains("in use by another Ferrum window")), "{:?}", toasts(&d));
     let now = e.journal_files();
     assert!(!now.contains(&old[0]) && !now.contains(&planted), "the leftovers are gone: {now:?}");
     assert_eq!(now.len(), 1, "this window's dirty document keeps its (rewritten) journal: {now:?}");

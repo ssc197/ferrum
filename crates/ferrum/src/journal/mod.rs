@@ -229,6 +229,7 @@ enum Pending {
     Restored { doc: DocId, disk: Option<Rope> },
     Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
     Kept { files: Vec<PathBuf> },
+    Leftover(Box<Leftover>),
 }
 
 /// A leftover of an earlier session waiting in the "Review…" list (no text in memory).
@@ -316,6 +317,8 @@ pub enum ScanEvent {
     Listed(Vec<Leftover>),
     /// "Open Recovered Copy" from the list: the recovery, and the title to show.
     Copy { r: Box<restore::Restored>, title: String },
+    /// A leftover whose file moved to where `doc` (open, unedited) is now: its recovery.
+    Moved { doc: DocId, r: Box<restore::Restored> },
     /// The scan ended (`more`: folders were left for a later check).
     Done { more: bool },
 }
@@ -1568,6 +1571,49 @@ impl Journal {
         t
     }
 
+    /// A leftover whose file cannot be reached now: "Open Recovered Copy" reads its journal
+    /// (its snapshot) without the file. Nothing is held or changed.
+    pub fn hold_leftover(&mut self, l: Leftover) -> u64 {
+        let t = self.next_token;
+        self.next_token += 1;
+        self.actions.insert(t, Pending::Leftover(Box::new(l)));
+        t
+    }
+
+    /// After a scan: documents open in this window, unedited and without a journal of their
+    /// own, whose file is the one a leftover's journal started from (the leftover's file is
+    /// not at its path any more: the file was moved / its folder renamed): recovered on a
+    /// worker against the file's bytes; the result comes back as [`ScanEvent::Moved`].
+    pub fn check_moved(&mut self, docs: &DocStore) {
+        let Some(root) = self.loader_root() else { return };
+        for d in docs.iter() {
+            let (Some(p), Some(ident)) = (d.path(), d.disk_ident) else { continue };
+            if d.is_dirty() || d.is_virtual() || !d.is_ready() || self.docs.get(&d.id).is_some_and(|j| j.seg.is_some() || j.adopted) {
+                continue;
+            }
+            let Some(dir) = moved_match(Some(&root), p, ident.len, ident.hash) else { continue };
+            let (tx, waker, doc, path) = (self.scan_tx.clone(), self.waker.clone(), d.id, p.to_path_buf());
+            let _ = std::thread::Builder::new().name("ferrum-journal-moved".into()).spawn(move || {
+                let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: crate::docs::MAX_FILE_BYTES, symlinks: ferrum_workspace::safe_read::Symlinks::Follow };
+                let Ok(bytes) = ferrum_workspace::safe_read::read_file(&path, &policy) else { return };
+                if !ident.matches(bytes.len() as u64, hash128(&bytes)) {
+                    return; // changed meanwhile
+                }
+                let (loaded, report) = ferrum_text::decode_bytes_with_report(bytes.clone());
+                let base = move || {
+                    let mut b = Buffer::from_loaded_with_report(loaded, report);
+                    b.set_path(Some(path));
+                    b
+                };
+                let Some(r) = restore::recover_dir(&dir, Some(&bytes), READ_CAP, base) else { return };
+                let _ = tx.send(ScanEvent::Moved { doc, r: Box::new(r) });
+                if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    w();
+                }
+            });
+        }
+    }
+
     /// Journals left untouched (no copy, base gone): only an explicit Discard removes them.
     pub fn hold_kept(&mut self, files: Vec<PathBuf>) -> u64 {
         let t = self.next_token;
@@ -1696,6 +1742,7 @@ impl Journal {
             Pending::Restored { doc, disk } => Some(Action::Restored { doc, disk }),
             Pending::Copy { text, files, title, untitled } => Some(Action::Copy { text, files, title, untitled }),
             Pending::Kept { files } => Some(Action::Kept { files }),
+            Pending::Leftover(l) => Some(Action::Leftover(l)),
         }
     }
 
@@ -1757,6 +1804,8 @@ pub enum Action {
     Restored { doc: DocId, disk: Option<Rope> },
     Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
     Kept { files: Vec<PathBuf> },
+    /// "Open Recovered Copy" of a leftover (read on a worker).
+    Leftover(Box<Leftover>),
 }
 
 /// The header (and snapshot) of a document's next journal.
@@ -1877,6 +1926,41 @@ struct DirInfo {
     disk: Option<(u64, u128)>,
 }
 
+/// Leftovers whose file is not at its path any more (missing, or its folder unreachable:
+/// renamed, moved), by the identity of the file their journal started from — (raw length,
+/// raw hash) -> journal folders. Rebuilt by every scan (one entry per leftover folder: the
+/// headers were read anyway), consulted by the loader of every opened file that has no
+/// journal of its own: work stays reachable when paths change.
+static MOVED: Mutex<Option<HashMap<(u64, u128), Vec<PathBuf>>>> = Mutex::new(None);
+
+/// The journal folder of a leftover whose file moved to `path` (its bytes are the ones the
+/// journal started from, and exactly one such leftover exists), taken out of the index.
+pub fn moved_match(root: Option<&Path>, path: &Path, len: u64, hash: u128) -> Option<PathBuf> {
+    let root = root?;
+    if len == 0 {
+        return None; // an empty file matches anything
+    }
+    let own = dir_key_for_path(path);
+    let mut g = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    let dirs = g.as_mut()?.get_mut(&(len, hash))?;
+    let c: Vec<usize> = (0..dirs.len()).filter(|&k| dirs[k].starts_with(root) && dirs[k].file_name().is_none_or(|n| n.to_string_lossy() != own)).collect();
+    (c.len() == 1).then(|| dirs.remove(c[0]))
+}
+
+/// Build the index from one scan's folders.
+fn index_moved(infos: &[DirInfo]) {
+    let mut idx: HashMap<(u64, u128), Vec<PathBuf>> = HashMap::new();
+    for i in infos {
+        if let (Some(p), Some(k)) = (&i.path, i.disk)
+            && k.0 > 0
+            && restore_reach(p) != Reach::Present
+        {
+            idx.entry(k).or_default().push(i.dir.clone());
+        }
+    }
+    *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+}
+
 /// A segment that never finished starting (`*.fjl.part`, left by a crash during its start):
 /// removed once nobody holds it and it is older than [`STALE_PART`] (a window creating one
 /// locks it right away and renames it within milliseconds).
@@ -1972,6 +2056,8 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
         wake();
         return;
     }
+    // Leftovers whose file is not where it was, by base identity (opened elsewhere: restored).
+    index_moved(&infos);
     // The last session: the process that wrote the most recent journal. Its documents (the
     // most recent first, at most AUTO_RESTORE_MAX) are restored in place; the rest listed.
     infos.sort_by_key(|i| std::cmp::Reverse(i.mtime));
