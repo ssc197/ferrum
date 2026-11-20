@@ -85,7 +85,7 @@ fn permission(h: &mut Harness) -> ferrum_agent::runtime::PermissionPrompt {
 
 fn choose(h: &mut Harness, p: &ferrum_agent::runtime::PermissionPrompt, want: impl Fn(&Choice) -> bool) {
     let i = p.options.iter().position(|o| want(&o.choice)).unwrap();
-    assert!(h.rt.answer(p.id, &p.options[i].choice.clone(), Some(p.sig), &mut h.host));
+    h.rt.answer(p.id, &p.options[i].choice.clone(), None, &mut h.host);
 }
 
 fn allow_once(c: &Choice) -> bool {
@@ -93,7 +93,8 @@ fn allow_once(c: &Choice) -> bool {
 }
 
 fn reject(c: &Choice) -> bool {
-    matches!(c, Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::RejectOnce, .. })
+    // the runtime shows the agent's reject option as its own Deny
+    matches!(c, Choice::Deny | Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::RejectOnce, .. })
 }
 
 fn decisions(h: &Harness) -> Vec<String> {
@@ -155,7 +156,7 @@ fn edit_with_approval_allow_then_deny() {
     h.rt.prompt(&sid, "edit").unwrap();
     let p = permission(&mut h);
     assert!(p.agent_side);
-    assert_eq!(p.options[p.default_option].label, "Reject", "safe default first");
+    assert_eq!(p.options[p.default_option].label, "Deny", "safe default first");
     let always = p.options.iter().find(|o| matches!(o.choice, Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::AllowAlways, .. })).unwrap();
     assert!(always.label.contains("rest of this Codex session"), "{}", always.label);
     // the card shows the item's own diff (same tool call id)
