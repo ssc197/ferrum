@@ -1,5 +1,7 @@
 mod common;
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use common::*;
 use ferrum_lsp::client::{decode_result, is_not_found, range_change};
 use ferrum_lsp::lsp_types::request::{Completion, HoverRequest};

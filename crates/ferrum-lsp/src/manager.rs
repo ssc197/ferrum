@@ -720,7 +720,9 @@ impl LspManager {
                 if limits.os_cap && let Some(h) = limits.hard_rss {
                     client.set_os_memory_limit(h.saturating_mul(OS_CAP_FACTOR));
                 }
-                slot.sup_id = Some(self.sup.register_with(client.probe(), limits));
+                let sup_id = self.sup.register_with(client.probe(), limits);
+                client.set_activity_hook(self.sup.toucher(sup_id));
+                slot.sup_id = Some(sup_id);
                 slot.client = Some(client);
                 slot.status = ServerStatus::Running;
                 let documents = if restart { slot.docs.values().map(|(u, _)| u.clone()).collect() } else { vec![] };

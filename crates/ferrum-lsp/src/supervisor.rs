@@ -6,6 +6,14 @@
 //!   Each server has its own interval: [`SamplerConfig::min_interval`] while it is busy
 //!   (messages moved, CPU time advanced, memory jumped, memory close to a limit) and
 //!   doubling per quiet sample up to [`SamplerConfig::max_interval`].
+//! * **Parked when quiet**: after [`PARK_AFTER`] consecutive quiet samples (no message
+//!   moved, CPU idle, memory steady and not near a limit, no child processes such as build
+//!   tools) a server is not sampled at all
+//!   until it shows activity again: every message it sends or receives calls
+//!   [`Supervisor::touch`] (the client's activity hook), which puts it back on the
+//!   `min_interval` schedule. An idle editor with an idle server therefore has no periodic
+//!   wakeup. Residual: a server that starts spinning or growing WITHOUT exchanging any
+//!   message is noticed only at its next message.
 //! * The UI [`Waker`] is called only after a pass that produced a [`Decision`] (a threshold
 //!   was crossed, the idle deadline elapsed): never per sample.
 //!
@@ -229,7 +237,13 @@ struct Entry {
     last_rss: u64,
     idle_deadline: Option<Duration>,
     idle_fired: bool,
+    /// Consecutive quiet samples, and whether sampling is parked (see the module docs).
+    quiet: u32,
+    parked: bool,
 }
+
+/// Quiet samples after which a server is parked.
+pub const PARK_AFTER: u32 = 3;
 
 struct State {
     entries: HashMap<u64, Entry>,
@@ -302,10 +316,27 @@ impl Supervisor {
                 last_rss: 0,
                 idle_deadline: None,
                 idle_fired: false,
+                quiet: 0,
+                parked: false,
             },
         );
         self.shared.cv.notify_all();
         id
+    }
+
+    /// The server showed activity (a message moved): a parked server is sampled again.
+    pub fn touch(&self, id: u64) {
+        touch(&self.shared, id);
+    }
+
+    /// A `Fn` calling [`Supervisor::touch`] for `id` (the client's activity hook).
+    pub fn toucher(&self, id: u64) -> Arc<dyn Fn() + Send + Sync> {
+        let sh = Arc::downgrade(&self.shared);
+        Arc::new(move || {
+            if let Some(sh) = sh.upgrade() {
+                touch(&sh, id);
+            }
+        })
     }
 
     pub fn unregister(&self, id: u64) {
@@ -380,6 +411,19 @@ impl Drop for Supervisor {
     }
 }
 
+fn touch(sh: &Shared, id: u64) {
+    let mut st = lock(&sh.state);
+    if let Some(e) = st.entries.get_mut(&id)
+        && e.parked
+    {
+        e.parked = false;
+        e.quiet = 0;
+        e.interval = sh.cfg.min_interval;
+        e.next_due = sh.clock.now() + sh.cfg.min_interval;
+        sh.cv.notify_all();
+    }
+}
+
 fn run(sh: Arc<Shared>) {
     let mut st = lock(&sh.state);
     loop {
@@ -391,7 +435,7 @@ fn run(sh: Arc<Shared>) {
         let mut made = Vec::new();
         let mut due: Vec<(u64, ProbeFn, ProbeRequest)> = Vec::new();
         for (&id, e) in st.entries.iter_mut() {
-            if e.next_due <= now {
+            if !e.parked && e.next_due <= now {
                 due.push((id, e.probe.clone(), ProbeRequest { pss_if_server_rss_at_least: pss_threshold(&e.limits) }));
             }
             if let Some(d) = e.idle_deadline
@@ -441,7 +485,7 @@ fn run(sh: Arc<Shared>) {
         let next = st
             .entries
             .values()
-            .flat_map(|e| [Some(e.next_due), e.idle_deadline.filter(|_| !e.idle_fired)])
+            .flat_map(|e| [Some(e.next_due).filter(|_| !e.parked), e.idle_deadline.filter(|_| !e.idle_fired)])
             .flatten()
             .min();
         st = match next {
@@ -484,6 +528,10 @@ fn apply_sample(
         || activity.active_progress > 0;
     e.last_messages = Some(activity.messages);
     e.last_rss = total;
+    e.quiet = if busy { 0 } else { e.quiet + 1 };
+    // Never parked while the server has child processes (build tools such as cargo / rustc
+    // may be working without any message to the client).
+    e.parked = e.quiet >= PARK_AFTER && usage.processes <= 1 && usage.tools_bytes == 0;
     e.interval = if busy { cfg.min_interval } else { (e.interval * 2).min(cfg.max_interval) };
     // duty-cycle cap: a probe that took `cost` (PSS of a multi-GiB tree: ~5 ms per GiB
     // resident) is repeated no more often than 1% of a core allows
@@ -546,16 +594,20 @@ mod tests {
             clock.advance(Duration::from_secs(1));
         }
         let st = s.stats();
-        // 1 first sample + 1,2,4,8,16,32 s of back-off, then 60 s steps: ~60 per hour
-        assert!(st.samples <= 70, "{st:?}");
-        assert!(st.samples >= 55, "{st:?}");
+        // 1 first sample + PARK_AFTER quiet ones, then parked: nothing for the rest of the hour
+        assert!(st.samples <= 1 + PARK_AFTER as u64, "{st:?}");
+        assert!(st.samples >= PARK_AFTER as u64, "{st:?}");
         assert_eq!(st.wakes, 0);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         assert!(s.usage(id).is_some());
         assert!(s.drain().is_empty());
-        // a single jump of a day costs one sample, not a backlog
+        // parked: a day costs nothing
         let before = s.stats().samples;
         clock.advance(Duration::from_secs(86_400));
+        assert_eq!(s.stats().samples, before);
+        // activity (a message) unparks it: sampled again on the short interval
+        s.touch(id);
+        clock.advance(Duration::from_secs(1));
         assert_eq!(s.stats().samples, before + 1);
     }
 
@@ -570,9 +622,11 @@ mod tests {
             clock.advance(Duration::from_secs(1));
         }
         let quiet = s.stats().samples;
-        // busy for 60 s: a sample per second
+        // busy for 60 s: a sample per second (every message touches the supervisor, as the
+        // client's activity hook does)
         for _ in 0..70 {
             msgs.fetch_add(1, Ordering::Relaxed);
+            s.touch(1);
             clock.advance(Duration::from_secs(1));
         }
         let busy = s.stats().samples - quiet;

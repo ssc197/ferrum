@@ -99,6 +99,8 @@ struct Inner {
     trace: Mutex<Vec<&'static str>>,
     /// Messages sent plus received (monotonic): the supervisor's "is it busy" signal.
     activity: AtomicU64,
+    /// Called on every message sent or received (the supervisor's `touch`).
+    activity_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Open `$/progress` tokens.
     progress: Mutex<HashSet<String>>,
     /// Process tree seen by the last measurement; used to find leftovers after the kill.
@@ -353,6 +355,7 @@ impl LspClient {
             start_time: ferrum_platform::process::process_start_time(pid),
             trace: Mutex::new(Vec::new()),
             activity: AtomicU64::new(0),
+            activity_hook: Mutex::new(None),
             progress: Mutex::new(HashSet::new()),
             members: Mutex::new(Vec::new()),
         });
@@ -666,6 +669,12 @@ impl LspClient {
     }
 
     /// Messages sent plus received so far.
+    /// Called on every message sent or received (resource supervision wakes up a parked
+    /// server on activity).
+    pub fn set_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.activity_hook) = Some(hook);
+    }
+
     pub fn message_count(&self) -> u64 {
         self.inner.activity.load(Ordering::Relaxed)
     }
@@ -899,8 +908,16 @@ impl Inner {
         self.write_bytes(encode_message(msg))
     }
 
-    fn write_bytes(&self, bytes: Vec<u8>) -> bool {
+    fn note_activity(&self) {
         self.activity.fetch_add(1, Ordering::Relaxed);
+        let hook = lock(&self.activity_hook).clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    fn write_bytes(&self, bytes: Vec<u8>) -> bool {
+        self.note_activity();
         match lock(&self.tx).as_ref() {
             Some(tx) => tx.send(bytes).is_ok(),
             None => false,
@@ -982,7 +999,7 @@ impl Inner {
     }
 
     fn handle_incoming(self: &Arc<Self>, msg: Value) {
-        self.activity.fetch_add(1, Ordering::Relaxed);
+        self.note_activity();
         let has_method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
         let id = msg.get("id").cloned().filter(|v| !v.is_null());
         match (has_method, id) {

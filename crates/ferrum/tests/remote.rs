@@ -1200,3 +1200,33 @@ fn kill_harness_server_kills_around_remote_saves() {
     assert!(save_temps(&e.ws).is_empty(), "temps: {:?}", save_temps(&e.ws));
     eprintln!("{kills} server kills; final file {} bytes", text.len());
 }
+
+/// Energy: an idle WSL window with remote documents open (one dirty, journaled) and a
+/// language server attached: zero app wakes and redraws, zero server context switches and
+/// zero bytes on the link over 4 s (once the language server's supervision parked: a few
+/// quiet samples after its last message).
+#[test]
+fn idle_remote_window_with_documents_and_a_language_server_does_not_wake() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let (cfg, _docs, _log) = with_fake_lsp(&e, serde_json::json!({}), serde_json::json!({}));
+    let probe = e.root.join("probe.json");
+    let script = format!(
+        "{}{}{LSP_READY}\nkey ctrl+end\ntype unsaved\ncmd workbench.test.journalFlush\nwait 10000\nsettle\ndump-state {}\nwait 4000",
+        open_cmd(&e.ws.join("notes.txt")),
+        open_cmd(&e.ws.join("src/main.rs")),
+        probe.display()
+    );
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&probe).unwrap()).unwrap();
+    let d = |k: &str| r.state[k].as_u64().unwrap() - before[k].as_u64().unwrap();
+    let ctxt = r.state["remote"]["serverCtxt"].as_u64().unwrap() - before["remote"]["serverCtxt"].as_u64().unwrap();
+    let sent = r.state["remote"]["linkBytes"]["sent"].as_u64().unwrap() - before["remote"]["linkBytes"]["sent"].as_u64().unwrap();
+    let recv = r.state["remote"]["linkBytes"]["received"].as_u64().unwrap() - before["remote"]["linkBytes"]["received"].as_u64().unwrap();
+    eprintln!("idle 4 s with documents + language server: app wakes {}, redraws {}, server context switches {ctxt}, link bytes {sent} sent / {recv} received", d("wakes"), d("redraws"));
+    assert_eq!((d("wakes"), d("redraws")), (0, 0), "the idle app woke up");
+    assert_eq!(ctxt, 0, "the idle server switched context {ctxt} times");
+    assert_eq!((sent, recv), (0, 0), "bytes moved on an idle link");
+    assert_eq!(r.state["lsp"]["docs"].as_array().unwrap().len(), 1, "main.rs is open on the language server");
+}

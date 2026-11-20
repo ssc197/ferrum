@@ -435,6 +435,11 @@ pub fn dump(wb: &Workbench) -> Value {
     {
         v["serverCtxt"] = json!(ctxt_switches(pid));
     }
+    // Bytes on the link (sent, received): an idle window moves none.
+    if let Some(c) = wb.host.conn() {
+        let (tx, rx) = c.traffic();
+        v["linkBytes"] = json!({"sent": tx, "received": rx});
+    }
     v["settings"] = json!({
         "tabSize": wb.settings.tab_size(),
         "shell": wb.settings.terminal_shell(),
