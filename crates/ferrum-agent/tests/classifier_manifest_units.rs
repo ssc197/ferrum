@@ -150,10 +150,38 @@ fn manifest_cost_on_100k_files() {
             std::fs::write(dir.join(format!("f{j}")), "x").unwrap();
         }
     }
+    // the earlier walk (files and links only, (len, mtime, ino)), for comparison in
+    // the same run
+    fn old_walk(root: &Path) -> usize {
+        let mut n = 0;
+        let mut stack = vec![root.to_path_buf()];
+        let mut keep = std::collections::HashMap::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                let p = e.path();
+                if ft.is_dir() {
+                    stack.push(p);
+                } else if let Ok(md) = std::fs::symlink_metadata(&p) {
+                    use std::os::unix::fs::MetadataExt;
+                    keep.insert(p, (md.len(), md.mtime(), md.ino()));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
     for round in 0..5 {
         let t = std::time::Instant::now();
+        let n = old_walk(root);
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
         let m = manifest::snapshot(root, manifest::MAX_ENTRIES);
-        eprintln!("round {round}: {} entries in {:?} (truncated {})", m.entries.len(), t.elapsed(), m.truncated);
+        eprintln!("round {round}: old walk {n} entries in {old:?}; snapshot {} entries in {:?} (truncated {})", m.entries.len(), t.elapsed(), m.truncated);
+        let t = std::time::Instant::now();
+        let c = project_config::scan(root);
+        eprintln!("round {round}: project-configuration scan (gate) over {} entries in {:?}", c.walked, t.elapsed());
     }
 }
 
