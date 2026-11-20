@@ -73,6 +73,18 @@ pub fn owned_by_me(m: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Ignore SIGXFSZ for the whole process (call once at startup): a write past the file-size
+/// limit (`ulimit -f`) then fails with EFBIG — an ordinary write error the journal reports
+/// ("Recovery off") — instead of the signal's default action killing the editor. A no-op
+/// on Windows (no such signal).
+pub fn ignore_sigxfsz() {
+    #[cfg(unix)]
+    // SAFETY: setting a signal's disposition to SIG_IGN has no preconditions; no handler runs.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+}
+
 /// Set the process umask, returning the previous one (tests of umask-independent modes).
 #[cfg(unix)]
 pub fn set_umask(mask: u32) -> u32 {

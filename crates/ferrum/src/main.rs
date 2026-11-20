@@ -23,6 +23,9 @@ fn usage() -> ! {
 
 fn main() {
     let started = std::time::Instant::now();
+    // A file-size limit (`ulimit -f`) must surface as EFBIG (a journal write error the user
+    // is told about), never as SIGXFSZ killing the editor.
+    ferrum_platform::private::ignore_sigxfsz();
     #[cfg(windows)]
     ferrum_platform::console::attach_parent_console();
     let mut screenshot: Option<PathBuf> = None;
