@@ -48,6 +48,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
         },
         cwd: root.clone(),
         target: SpawnTarget::Local,
+        reaper: None,
     };
     let transport = bridge::spawn_native(BridgeKind::Codex, &spec, &BridgeOptions::default(), conn_cfg.max_message_bytes).unwrap();
     let wakes = Arc::new(AtomicU64::new(0));
@@ -83,8 +84,8 @@ fn permission(h: &mut Harness) -> ferrum_agent::runtime::PermissionPrompt {
 }
 
 fn choose(h: &mut Harness, p: &ferrum_agent::runtime::PermissionPrompt, want: impl Fn(&Choice) -> bool) {
-    let i = p.options.iter().position(|o| want(&o.choice)).unwrap();
-    h.rt.answer(p.id, i, &mut h.host);
+    let c = p.options.iter().find(|o| want(&o.choice)).unwrap().choice.clone();
+    assert!(h.rt.answer(p.id, &c, None, &mut h.host));
 }
 
 fn allow_once(c: &Choice) -> bool {
@@ -92,7 +93,7 @@ fn allow_once(c: &Choice) -> bool {
 }
 
 fn reject(c: &Choice) -> bool {
-    matches!(c, Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::RejectOnce, .. })
+    *c == Choice::Deny
 }
 
 fn decisions(h: &Harness) -> Vec<String> {
@@ -154,7 +155,7 @@ fn edit_with_approval_allow_then_deny() {
     h.rt.prompt(&sid, "edit").unwrap();
     let p = permission(&mut h);
     assert!(p.agent_side);
-    assert_eq!(p.options[p.default_option].label, "Reject", "safe default first");
+    assert_eq!(p.options[p.default_option].choice, Choice::Deny, "safe default first");
     let always = p.options.iter().find(|o| matches!(o.choice, Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::AllowAlways, .. })).unwrap();
     assert!(always.label.contains("rest of this Codex session"), "{}", always.label);
     // the card shows the item's own diff (same tool call id)
@@ -392,6 +393,7 @@ fn launch_args_are_the_bridges() {
         env: EnvSpec::default(),
         cwd: "/w".into(),
         target: SpawnTarget::Local,
+        reaper: None,
     };
     let s = bridge::native_spawn_spec(BridgeKind::Codex, spec);
     assert_eq!(s.args, vec![std::ffi::OsString::from("app-server")]);

@@ -392,7 +392,7 @@ fn provenance_label(e: &Entry) -> &'static str {
 }
 
 /// What Ferrum does and does not do with an agent (first-run panel, README).
-pub const PLAIN_STATEMENT: &str = "With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in this folder, and relays its questions to you. The agent reads files, writes files and runs commands itself, with your user's permissions, anywhere your account can reach; Ferrum cannot confine it to this folder (Codex's own sandbox does limit it in Read-only and Workspace modes). A permission card is the agent asking: allowing lets it act, denying relies on the agent honouring the answer. The agent also follows the project's own configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools: open agents only in repositories whose configuration you have read. Ferrum observes the files the agent changes in this folder and lets you review and revert them in the editor; it cannot see changes outside the folder, cannot undo commands, and reverting changes the editor buffers until you save. Ferrum stores no key. What you type and attach, plus whatever the agent reads, goes to the agent's provider.";
+pub const PLAIN_STATEMENT: &str = "With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in this folder, and relays its questions to you. The agent reads files, writes files and runs commands itself, with your user's permissions, anywhere your account can reach; Ferrum cannot confine it to this folder (Codex's own sandbox does limit it in its Read-only, Ask and Auto-edit modes). A permission card is the agent asking: allowing lets it act, denying relies on the agent honouring the answer. The agent also follows the project's own configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools: open agents only in repositories whose configuration you have read. Ferrum observes the files the agent changes in this folder and lets you review and revert them in the editor; it cannot see changes outside the folder, cannot undo commands, and reverting changes the editor buffers until you save. Ferrum stores no key. What you type and attach, plus whatever the agent reads, goes to the agent's provider.";
 
 /// Copyable commands in a hint (`backtick` spans).
 fn commands_in(hint: &str) -> Vec<String> {
@@ -1162,7 +1162,9 @@ impl ChatView {
                     y += m.px(30.0);
                 }
             }
-            if e.id == "codex" && ok {
+            if e.id == "codex" && ok && matches!(e.kind, ferrum_agent::registry::AgentKind::Native { .. }) {
+                para(cx, scene, &mut y, "Codex starts in mode Ask: it asks before every edit and every command it does not know to be read-only. Read-only and Auto-edit (edits this folder without asking) are in the mode picker; Ferrum never offers full access.", th.desc_fg);
+            } else if e.id == "codex" && ok {
                 para(cx, scene, &mut y, "Codex starts in mode Read-only (it reads and runs read-only commands without asking; its sandbox keeps it from editing). Choose Workspace in the mode picker to let it edit: it then edits and runs sandboxed commands without asking.", th.desc_fg);
             }
             y += m.px(6.0);

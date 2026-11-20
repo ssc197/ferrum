@@ -3,7 +3,8 @@
 //! as JSONL over stdio WITHOUT the `"jsonrpc"` field; unknown methods are answered like
 //! the real server (`-32600 "Invalid request: unknown variant ..."`).
 //!
-//! Usage: `fake-codex app-server` with the script in `FAKE_CODEX_SCRIPT` (path):
+//! Usage: `fake-codex app-server` (or `fake-codex login status`) with the script in
+//! `FAKE_CODEX_SCRIPT` (path; default `<argv0>.json`):
 //! ```json
 //! { "version": "0.145.0",            // in initialize's userAgent
 //!   "logged_in": true,               // account/read
@@ -110,10 +111,22 @@ impl Fake {
     }
 }
 
-fn main() {
-    let script_path = std::env::var("FAKE_CODEX_SCRIPT").unwrap_or_default();
+pub fn main() {
+    // the script: `FAKE_CODEX_SCRIPT`, else `<argv0>.json` (a `codex` link in a test's PATH)
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let script_path = std::env::var("FAKE_CODEX_SCRIPT").unwrap_or_else(|_| format!("{argv0}.json"));
     let script: Value = std::fs::read_to_string(&script_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    if std::env::args().nth(1).as_deref() != Some("app-server") {
+    let arg1 = std::env::args().nth(1);
+    if arg1.as_deref() == Some("login") {
+        // `codex login status` (detection)
+        if script.get("logged_in").and_then(Value::as_bool).unwrap_or(true) {
+            println!("Logged in using ChatGPT");
+            return;
+        }
+        println!("Not logged in");
+        std::process::exit(1);
+    }
+    if arg1.as_deref() != Some("app-server") {
         eprintln!("usage: fake-codex app-server");
         std::process::exit(2);
     }
@@ -252,7 +265,7 @@ fn main() {
                         let old = std::fs::read_to_string(&path).ok();
                         let new = e["new"].as_str().unwrap_or("").to_string();
                         let (kind, diff) = match &old {
-                            Some(o) => (json!({ "type": "update", "move_path": null }), similar::TextDiff::from_lines(o.as_str(), new.as_str()).unified_diff().to_string()),
+                            Some(o) => (json!({ "type": "update", "move_path": null }), whole_file_diff(o, &new)),
                             None => (json!({ "type": "add" }), new.clone()),
                         };
                         let changes = json!([{ "path": path, "kind": kind, "diff": diff }]);
@@ -323,4 +336,17 @@ fn main() {
             _ => f.send(&json!({ "error": { "code": -32600, "message": format!("Invalid request: unknown variant `{method}`") }, "id": id })),
         }
     }
+}
+
+/// A unified diff of one hunk replacing every line (valid, minimal effort; no dependency).
+fn whole_file_diff(old: &str, new: &str) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let mut d = format!("@@ -1,{} +1,{} @@\n", o.len(), n.len());
+    for l in o {
+        d.push_str(&format!("-{l}\n"));
+    }
+    for l in n {
+        d.push_str(&format!("+{l}\n"));
+    }
+    d
 }

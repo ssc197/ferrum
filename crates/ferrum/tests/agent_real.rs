@@ -29,6 +29,8 @@ fn real(id: &str, var: &str, mode: Option<&str>) -> Option<Env> {
         "ferrum.agent.defaultAgent": id,
         "ferrum.agent.customAgents": [custom],
         "ferrum.agent.agents": agents,
+        // these run the ACP adapters (the built-in Codex bridge is tested in ferrum-agent)
+        "ferrum.agent.codex.transport": "acp-adapter",
     }));
     std::fs::write(e.ws.join("a.txt"), "hello\n").unwrap();
     Some(e)

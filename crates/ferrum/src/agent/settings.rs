@@ -20,6 +20,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.allowShellCommandLines",
     "ferrum.agent.follow",
     "ferrum.agent.inlineChat.agent",
+    "ferrum.agent.codex.transport",
 ];
 
 /// How following starts in a new window (the chat header toggle changes it per window).
@@ -39,11 +40,14 @@ pub struct AgentSettings {
     pub raw: Value,
     pub follow: FollowDefault,
     pub inline_agent: Option<String>,
+    /// Hidden fallback (`ferrum.agent.codex.transport`): `"acp-adapter"` runs Codex through
+    /// the Node ACP adapter instead of the built-in bridge (`"native"`, the default).
+    pub codex_transport: Option<String>,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None }
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None }
     }
 }
 
@@ -65,6 +69,7 @@ impl AgentSettings {
             _ => FollowDefault::Off,
         };
         out.inline_agent = get("ferrum.agent.inlineChat.agent").and_then(|v| v.as_str().map(str::to_string));
+        out.codex_transport = get("ferrum.agent.codex.transport").and_then(|v| v.as_str().map(str::to_string));
         out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
         out
     }

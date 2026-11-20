@@ -113,8 +113,8 @@ What Ferrum does and does not do with an agent (also in the chat's first-run pan
 With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in
 this folder, and relays its questions to you. The agent reads files, writes files and runs
 commands itself, with your user's permissions, anywhere your account can reach; Ferrum
-cannot confine it to this folder (Codex's own sandbox does limit it in Read-only and
-Workspace modes). A permission card is the agent asking: allowing lets it act, denying
+cannot confine it to this folder (Codex's own sandbox does limit it in its Read-only, Ask
+and Auto-edit modes). A permission card is the agent asking: allowing lets it act, denying
 relies on the agent honouring the answer. The agent also follows the project's own
 configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve
 actions, run hooks and start tools: open agents only in repositories whose configuration
@@ -140,7 +140,11 @@ disk write becomes the agent's edit in its turn group), `attribution::external_c
 `follow::group_press` / `user_interacted` (pause following), `follow::paint_group_chrome`
 (tab badges, follow bar), `agent::context_keys` (`inlineChatVisible`,
 `inlineChatHasProposal`, `inlineChatHasProvider`, `chatIsRunning`; the chat view adds
-`chatFocus`, `chatInputFocus`). Settings `ferrum.agent.*` are user-layer only. Dump-state
+`chatFocus`, `chatInputFocus`). Settings `ferrum.agent.*` are user-layer only. Codex runs as
+`codex app-server` through the built-in bridge (`ferrum_agent::bridge`, no Node.js; detection
+finds `codex` / `codex.exe` by the program policy); the hidden user setting
+`ferrum.agent.codex.transport: "acp-adapter"` (default `"native"`) falls back to the Node
+adapter `codex-acp`. Dump-state
 `/agent` (`avail`, `availKind`, `conns[].{transcript,turns,mode,configOptions,usage,plan,
 stats}`, `cards`, `extras`, `attribution`, `follow`, `review`, `inline`, `catchup`,
 `chatFrames`, `agentThreads`, `view`), `/auxVisible`, `/auxWidth`; cards carry `checked` /

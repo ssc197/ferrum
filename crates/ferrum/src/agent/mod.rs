@@ -268,7 +268,7 @@ pub fn install(wb: &mut Workbench) {
 /// User settings changed (or first read): registry, selection.
 pub fn reload_settings(wb: &mut Workbench) {
     let s = AgentSettings::from_user(&wb.settings);
-    let entries = registry::with_user_agents(registry::builtin(), &s.nested());
+    let entries = registry::with_user_agents(registry::with_codex_transport(registry::builtin(), s.codex_transport.as_deref()), &s.nested());
     if wb.agent.selected.is_empty() || !entries.iter().any(|e| e.id == wb.agent.selected) {
         wb.agent.selected = if entries.iter().any(|e| e.id == s.default_agent) { s.default_agent.clone() } else { entries.first().map(|e| e.id.clone()).unwrap_or_default() };
     }
@@ -387,7 +387,16 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     // Linux: through the reaper (this binary), so every descendant dies with the agent and
     // the agent with Ferrum, also after a crash (`ferrum_agent::transport`).
     spec.reaper = std::env::current_exe().ok().filter(|_| cfg!(target_os = "linux"));
-    let transport = ferrum_agent::transport::spawn_local(&spec).map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
+    let transport = match &entry.kind {
+        // Codex (and later Claude Code) through a bridge built into Ferrum: the user's own CLI
+        // speaks its native protocol, the bridge presents it as an ACP agent.
+        registry::AgentKind::Native { bridge, .. } => {
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into() };
+            ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
+        }
+        registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
+    }
+    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
     let conn = AgentConnection::start(transport, ConnectionConfig::default(), wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
@@ -725,6 +734,9 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             summary: format!("{name} reads and writes through Ferrum: edits land in your editor as unsaved changes; every action can be paused."),
         };
     }
+    if id == "codex" && e.is_some_and(|e| matches!(e.kind, registry::AgentKind::Native { .. })) {
+        return codex_bridge_caps(mode.as_deref());
+    }
     match (id, mode.as_deref()) {
         ("claude-code", Some("default")) | ("claude-code", None) => Caps {
             reads_observed: false,
@@ -760,6 +772,33 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             gated: e.is_some_and(|e| e.quirks.asks_before_tools),
             can_edit: true,
             summary: format!("{name} works on the files itself: its writes are observed on disk."),
+        },
+    }
+}
+
+/// Codex through the built-in bridge (`ferrum_agent::bridge::codex::Mode`).
+fn codex_bridge_caps(mode: Option<&str>) -> Caps {
+    match mode {
+        Some("read-only") => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: true,
+            can_edit: false,
+            summary: "Codex is in mode Read-only: it reads files and runs read-only commands without asking; its sandbox keeps it from editing, and every edit or escalation asks you first (Ferrum shows each request and can hold it).".into(),
+        },
+        Some("auto-edit") => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: false,
+            can_edit: true,
+            summary: "Codex is in mode Auto-edit: it edits files in this folder and runs sandboxed commands WITHOUT asking (no network); it asks only to leave its sandbox. Ferrum observes the writes in this folder, attributes them to the turn and lets you review or revert them; Stop interrupts it.".into(),
+        },
+        _ => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: true,
+            can_edit: true,
+            summary: "Codex is in mode Ask: it asks before every edit and every command it does not know to be read-only (each request shows its diff or command; Ferrum can hold it). Approved commands run in its workspace sandbox without network. Ferrum never offers full access.".into(),
         },
     }
 }
