@@ -731,7 +731,7 @@ pub fn classify_command_line(line: &str) -> Vec<String> {
     if line.replace("||", "").contains('|') {
         why.push("a pipe");
     }
-    let first = line.trim_start().split_whitespace().next().unwrap_or("");
+    let first = line.split_whitespace().next().unwrap_or("");
     if first.contains('=') && first.split('=').next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
         why.push("a leading variable assignment");
     }
