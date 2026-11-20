@@ -50,6 +50,8 @@ pub const TIMER_WORK: u64 = TIMER_USER_BASE + 0xA6E1;
 pub const REPAINT_MS: u64 = 50;
 /// Shortest interval between two changes of the status item's step count.
 pub const STATUS_MS: u64 = 1000;
+/// Agent messages handled per wake (the rest on the next wake, after pending input).
+pub const POLL_BATCH: usize = 150;
 
 /// What is known about an agent's availability.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -692,7 +694,11 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
     for id in ids {
-        let events = with_rt(wb, &id, |rt, wb| rt.poll(&mut host::AppHost { wb })).unwrap_or_default();
+        // Bounded work per frame: a flood is drained in batches, input is handled between them.
+        let (events, more) = with_rt(wb, &id, |rt, wb| rt.poll_max(&mut host::AppHost { wb }, POLL_BATCH)).unwrap_or_default();
+        if more {
+            (wb.waker)();
+        }
         if !events.is_empty() {
             handle_events(wb, &id, events);
         }
@@ -714,8 +720,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     if wb.agent.decor_dirty {
         wb.agent.decor_dirty = false;
-        follow::refresh_decor(wb);
-        visible = true;
+        visible |= follow::refresh_decor(wb);
     }
     status::update(wb, cx);
     if wb.agent.chat_dirty {
@@ -1186,6 +1191,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "lastError": a.last_error,
         "turnsStarted": a.turns_started,
         "threadsAlive": a.conns.len(),
+        // Threads of this process that belong to agents (Linux; read only when dumped).
+        "agentThreads": std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("acp-") || c.starts_with("ferrum-agent"))).count()).unwrap_or(0),
         "view": chat::dump_view(wb),
     })
 }

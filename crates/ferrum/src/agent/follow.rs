@@ -349,14 +349,32 @@ fn show_in_side_group(wb: &mut Workbench, _cx: &mut Cx, t: &FollowTarget) {
     }
 }
 
-pub fn refresh_decor(wb: &mut Workbench) {
+/// Recompute the presence snapshot (at most every 150 ms). Returns whether something on
+/// screen changed (a file shown in a tab, or the Explorer while it is visible).
+pub fn refresh_decor(wb: &mut Workbench) -> bool {
     let now = ferrum_agent::util::now_ms();
     if now.saturating_sub(wb.agent.follow.last_decor_ms) < 150 {
         wb.agent.decor_dirty = true;
         wb.agent.want_work_timer = true;
-        return;
+        return false;
     }
     wb.agent.follow.last_decor_ms = now;
+    let before = wb.agent.decor.borrow().clone();
+    refresh_decor_now(wb);
+    let after = wb.agent.decor.borrow();
+    if before.active != after.active || before.loc != after.loc || before.unread != after.unread || before.inline_range != after.inline_range {
+        return true;
+    }
+    let shown: Vec<PathBuf> = wb.groups.iter().flat_map(|g| g.tabs.iter()).filter_map(|t| wb.docs.get(t.view.doc).and_then(|d| d.path().map(|p| p.to_path_buf()))).collect();
+    let changed = |p: &PathBuf| before.files.get(p) != after.files.get(p);
+    if shown.iter().any(changed) {
+        return true;
+    }
+    // The Explorer shows badges for listed files.
+    wb.sidebar.visible && after.files.keys().chain(before.files.keys()).any(|p| changed(p) && wb.workspace.as_ref().is_some_and(|w| w.tree.row_index(&crate::host::HostPath::Local(p.clone())).is_some()))
+}
+
+fn refresh_decor_now(wb: &mut Workbench) {
     let Some((id, turn, running)) = current_turn(wb) else { return };
     let Some(rt) = wb.agent.rt(&id) else { return };
     let pres = ferrum_agent::presence::presence(rt.activity(), turn);

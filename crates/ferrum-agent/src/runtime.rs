@@ -624,6 +624,17 @@ impl AgentRuntime {
         std::mem::take(&mut self.out)
     }
 
+    /// [`poll`](Self::poll) with bounded work: at most `max` connection events. Returns
+    /// the UI events and whether more connection events wait (poll again soon).
+    pub fn poll_max(&mut self, host: &mut dyn Host, max: usize) -> (Vec<RuntimeEvent>, bool) {
+        let (evs, more) = self.conn.poll_max(max);
+        for ev in evs {
+            self.handle(ev, host);
+        }
+        self.check_waits(host);
+        (std::mem::take(&mut self.out), more)
+    }
+
     /// Blocking variant for tests and tools: waits up to `d` for at least one connection
     /// event. Never on the UI thread.
     pub fn poll_blocking(&mut self, host: &mut dyn Host, d: Duration) -> Vec<RuntimeEvent> {

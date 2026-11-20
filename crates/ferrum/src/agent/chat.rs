@@ -101,7 +101,7 @@ pub struct ChatView {
     expanded_thoughts: HashSet<usize>,
     activity_open: bool,
     activity_scroll: f32,
-    cache: HashMap<(String, usize), (usize, u32, Arc<Vec<(Laid, bool)>>)>,
+    cache: HashMap<(String, usize), (usize, u32, Arc<Vec<(Laid, bool)>>, std::time::Instant)>,
     history: Vec<String>,
     hist_pos: Option<usize>,
     pub attachments: Vec<Attachment>,
@@ -438,10 +438,12 @@ impl ChatView {
     }
 
     fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> Arc<Vec<(Laid, bool)>> {
-        if let Some((len, ww, l)) = self.cache.get(&key)
-            && *len == text.len()
+        if let Some((len, ww, l, at)) = self.cache.get(&key)
             && *ww == w as u32
+            && (*len == text.len() || at.elapsed() < std::time::Duration::from_millis(super::REPAINT_MS))
         {
+            // A streaming message is laid out again at most every REPAINT_MS (frames for
+            // other reasons, e.g. typing in the editor, reuse the last layout).
             return l.clone();
         }
         let blocks = if plain { markdown::plain(text) } else { markdown::parse(text) };
@@ -453,7 +455,7 @@ impl ChatView {
             out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
         }
         let l = Arc::new(out);
-        self.cache.insert(key, (text.len(), w as u32, l.clone()));
+        self.cache.insert(key, (text.len(), w as u32, l.clone(), std::time::Instant::now()));
         l
     }
 
@@ -609,13 +611,24 @@ impl SidebarView for ChatView {
             *tx = r.right() + m.px(2.0);
         };
         picker(self, scene, cx, &mut tx, name.clone(), Act::PickAgent);
-        let sess = wb.agent.current().and_then(|(_, rt, s)| rt.session(s).cloned());
+        struct Bar {
+            mode: Option<String>,
+            mode_names: Vec<(String, String)>,
+            model: Option<ferrum_agent::protocol::ConfigOption>,
+            usage: Option<(u64, u64)>,
+        }
+        let sess = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).map(|s| Bar {
+            mode: s.mode.clone(),
+            mode_names: s.mode_names.clone(),
+            model: s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned(),
+            usage: s.usage,
+        });
         if let Some(s) = &sess {
             if let Some(mode) = &s.mode {
                 let mname = s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone());
                 picker(self, scene, cx, &mut tx, mname, Act::PickMode);
             }
-            if let Some(o) = s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")) {
+            if let Some(o) = &s.model {
                 let cur = o.current.clone().unwrap_or_default();
                 let n = o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur);
                 picker(self, scene, cx, &mut tx, n, Act::PickModel);
@@ -1082,7 +1095,9 @@ impl ChatView {
         let m = wb.m;
         let sel = wb.agent.selected.clone();
         let Some(rt) = wb.agent.rt(&sel) else { return bottom };
-        let entries: Vec<&Entry> = rt.activity().turn_entries(turn).filter(|e| entry_text(wb, e).is_some() && !matches!(e.kind, Kind::Plan { .. })).collect();
+        // References only (no text is built for rows that are not on screen: a flood of
+        // thousands of entries costs a pointer scan per frame).
+        let entries: Vec<&Entry> = rt.activity().turn_entries(turn).filter(|e| !matches!(e.kind, Kind::Plan { .. } | Kind::Message { .. } | Kind::TurnStart { .. } | Kind::TurnEnd { .. })).collect();
         let externals: Vec<String> = wb.agent.attribution.external_for(&sel, turn).map(|r| match &r.verdict {
             super::attribution::Verdict::External { why } => format!("External change during agent turn: {} ({why})", rel(wb, &r.path)),
             _ => format!("Conflict: {} changed on disk under your unsaved changes", rel(wb, &r.path)),
@@ -1119,20 +1134,23 @@ impl ChatView {
         self.activity_scroll = scroll;
         scene.push_clip(body);
         let t0 = rt.turn(turn).map(|t| t.started_ms).unwrap_or(0);
-        let mut y = body.y - scroll;
+        // Only the rows on screen get their text built (the list is pinned to its end).
+        let first = (scroll / row_h).floor() as usize;
+        let mut y = body.y - scroll + first as f32 * row_h;
         let mut rows: Vec<(String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color)> = Vec::new();
-        for e in &entries {
+        let visible_rows = (body_h / row_h).ceil() as usize + 1;
+        for e in entries.iter().skip(first).take(visible_rows) {
             let text = entry_text(wb, e).unwrap_or_default();
             let loc = e.location.as_ref().map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
             let flag = audit.flags.iter().find(|f| f.evidence.contains(&e.id)).map(|f| flag_text(wb, &f.flag));
             let time = format!("+{:.1}s", e.at_ms.saturating_sub(t0) as f64 / 1000.0);
             rows.push((format!("{text}  {time}"), Some(e.status), provenance_label(e), loc, flag, th.fg));
         }
-        for x in &externals {
+        let skip_extra = first.saturating_sub(entries.len());
+        let room = visible_rows.saturating_sub(rows.len());
+        let notes: Vec<String> = audit.notes.iter().map(|x| format!("\u{2691} {x}")).collect();
+        for x in externals.iter().chain(notes.iter()).skip(skip_extra).take(room) {
             rows.push((x.clone(), None, "observed", None, None, th.warning_icon));
-        }
-        for x in &audit.notes {
-            rows.push((format!("\u{2691} {x}"), None, "observed", None, None, th.warning_icon));
         }
         for (text, status, prov, loc, flag, color) in rows {
             if y + row_h >= body.y && y <= body.bottom() {
@@ -1195,7 +1213,7 @@ impl ChatView {
             self.scroll = 0.0;
             self.stick_bottom = true;
         }
-        let Some(sess) = rt.session(&sid).cloned() else { return };
+        let Some(sess) = rt.session(&sid) else { return };
         let extras = wb.agent.extras.get(&sid).cloned().unwrap_or_default();
         let running = rt.running_turn().is_some_and(|t| t.session == sid);
         let caps = super::caps(wb, &sel);

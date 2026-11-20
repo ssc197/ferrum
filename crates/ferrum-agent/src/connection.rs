@@ -297,6 +297,27 @@ impl AgentConnection {
         out
     }
 
+    /// Drain at most `max` events (bounded work per UI frame). Returns whether more are
+    /// queued: the caller then polls again soon (no further wake comes for them: the
+    /// wake is still pending).
+    pub fn poll_max(&self, max: usize) -> (Vec<AgentEvent>, bool) {
+        let mut q = lock(&self.shared.queue);
+        let n = max.max(1).min(q.events.len());
+        let out: Vec<AgentEvent> = q.events.drain(..n).collect();
+        let more = !q.events.is_empty();
+        if more {
+            for e in &out {
+                q.bytes = q.bytes.saturating_sub(e.cost());
+            }
+        } else {
+            q.bytes = 0;
+            q.wake_pending = false;
+        }
+        drop(q);
+        self.shared.queue_cv.notify_all();
+        (out, more)
+    }
+
     /// Block until at least one event is queued (or `d` passes), then drain. Tests and
     /// tools only: never on the UI thread.
     pub fn recv_timeout(&self, d: Duration) -> Vec<AgentEvent> {
