@@ -1044,7 +1044,8 @@ impl ClaudeBridge {
     }
 
     /// Deny a permission request without asking (it cannot be shown truthfully), say why.
-    fn bridge_deny(&mut self, sid: &str, child: ChildId, rid: &str, tool_use_id: &str, tool: &str, why: &str, out: &mut Vec<ClaudeOut>) {
+    fn bridge_deny(&mut self, sid: &str, rid: &str, tool_use_id: &str, tool: &str, why: &str, out: &mut Vec<ClaudeOut>) {
+        let Some(child) = self.sessions.get(sid).and_then(|s| s.child) else { return };
         self.counters.denied_by_bridge += 1;
         out.push(ClaudeOut::ToChild { child, line: control_answer(rid, deny(&format!("Ferrum denied this without asking the user: {why}."), false, tool_use_id)) });
         out.push(notice(sid, &format!("Ferrum denied Claude Code's {} request without asking: {why}.", one_line(tool, 80))));
@@ -1077,25 +1078,24 @@ impl ClaudeBridge {
             return;
         }
         if let Some(m) = s.unattended.clone() {
-            return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, &format!("Claude Code is in the unattended mode `{m}`, which Ferrum did not choose"), out);
+            return self.bridge_deny(sid, &rid, &tool_use_id, &tool_name, &format!("Claude Code is in the unattended mode `{m}`, which Ferrum did not choose"), out);
         }
         // What is allowed is exactly what was shown: the input travels back byte for byte,
         // and only an input the client can show in full is ever asked about.
         let input_raw = match raw::raw_member(line, &["request", "input"]).filter(|r| r.starts_with('{')) {
             Some(r) => r.to_string(),
             None => {
-                return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, "its input is missing, not an object, or repeats a key (it cannot be shown unambiguously)", out);
+                return self.bridge_deny(sid, &rid, &tool_use_id, &tool_name, "its input is missing, not an object, or repeats a key (it cannot be shown unambiguously)", out);
             }
         };
         if let Some(why) = tools::input_too_large(&tool_name, &input) {
-            return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, &why, out);
+            return self.bridge_deny(sid, &rid, &tool_use_id, &tool_name, &why, out);
         }
         if req.get("requires_user_interaction").and_then(Value::as_bool) == Some(true) {
             // the approval card IS the interaction (e.g. a question to answer): Ferrum
             // cannot present it, and never answers it by itself
             return self.bridge_deny(
                 sid,
-                child,
                 &rid,
                 &tool_use_id,
                 &tool_name,
