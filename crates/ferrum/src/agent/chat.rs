@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::{Avail, CardId, Extra, VIEW_ID};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
-use crate::lsp::markdown::{self, Laid};
+use crate::lsp::markdown;
 use crate::quick_input::QuickItem;
 use crate::view_kit::{self, TextArea};
 use crate::workbench::views::SidebarView;
@@ -90,63 +90,12 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
-/// Laid-out Markdown blocks (and whether each is a code block).
-type Parts = Arc<Vec<(Laid, bool)>>;
-/// (text length, width, layout, when it was laid out).
-/// A laid-out text: (text length, width, the layout, when, the frozen prefix).
-type Cached = (usize, u32, Parts, std::time::Instant, Frozen);
+use super::chat_layout::MdLayout;
 
-/// The prefix of a long streaming text that is laid out once: (its text, how many layout
-/// parts it gave). Appending to the text lays out only what follows it.
-type Frozen = Option<(Arc<str>, usize)>;
+/// Thread CPU one chat frame may spend laying out new text (more follows in the next chat
+/// frames; the chat shows what is laid out so far).
+const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
 
-/// A text longer than this keeps all but its last part frozen (laid out once): streaming
-/// into a long message costs a bounded layout per frame, not one of the whole message.
-const MD_FREEZE_AT: usize = 4 << 10;
-
-/// Longest paragraph laid out as one block: a longer one (a streaming message without line
-/// breaks) is laid out in pieces of about this size, so that appending to it lays out only
-/// its last piece again (the earlier pieces' layouts are reused).
-const MD_PIECE: usize = 2048;
-
-/// Split paragraphs longer than [`MD_PIECE`] at whitespace into pieces.
-fn split_long_paras(blocks: Vec<markdown::Block>) -> Vec<markdown::Block> {
-    let mut out = Vec::with_capacity(blocks.len());
-    for b in blocks {
-        match b {
-            markdown::Block::Para(spans) if spans.iter().map(|s| s.text.len()).sum::<usize>() > MD_PIECE => {
-                let mut cur: Vec<markdown::Span> = Vec::new();
-                let mut n = 0;
-                for sp in spans {
-                    let mut rest = sp.text.as_str();
-                    while n + rest.len() > MD_PIECE {
-                        let room = MD_PIECE.saturating_sub(n).max(1);
-                        let mut cut = rest.char_indices().map(|(i, _)| i).take_while(|i| *i <= room).last().unwrap_or(0);
-                        if let Some(ws) = rest[..cut].rfind(char::is_whitespace) {
-                            cut = ws + 1;
-                        }
-                        if cut == 0 {
-                            cut = rest.char_indices().nth(1).map_or(rest.len(), |(i, _)| i);
-                        }
-                        cur.push(markdown::Span { text: rest[..cut].to_string(), ..sp.clone() });
-                        out.push(markdown::Block::Para(std::mem::take(&mut cur)));
-                        n = 0;
-                        rest = &rest[cut..];
-                    }
-                    if !rest.is_empty() {
-                        n += rest.len();
-                        cur.push(markdown::Span { text: rest.to_string(), ..sp.clone() });
-                    }
-                }
-                if !cur.is_empty() {
-                    out.push(markdown::Block::Para(cur));
-                }
-            }
-            b => out.push(b),
-        }
-    }
-    out
-}
 /// An activity row: text, status, provenance, location, flag, color.
 type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
 
@@ -169,7 +118,20 @@ pub struct ChatView {
     expanded_thoughts: HashSet<usize>,
     activity_open: bool,
     activity_scroll: f32,
-    cache: HashMap<(String, usize), Cached>,
+    cache: HashMap<(String, usize), MdLayout>,
+    /// This paint may lay out new chat text (a chat frame; never a key's frame), and the
+    /// thread-CPU time after which it starts no further unit.
+    layout_now: bool,
+    deadline: Option<u64>,
+    /// The transcript items the last chat frame laid out, per session: frames in between
+    /// show exactly those (new items appear with the next chat frame; cards at once).
+    shown_items: Option<(String, usize)>,
+    /// A chat frame is due (set from `Agent::chat_layout_due` when the chat paints).
+    layout_due: bool,
+    /// This frame wanted to lay out but a key came first (the chat frame follows later).
+    skipped_for_key: bool,
+    key_seen_ms: u64,
+    force_layout: bool,
     history: Vec<String>,
     hist_pos: Option<usize>,
     pub attachments: Vec<Attachment>,
@@ -209,6 +171,13 @@ impl ChatView {
             activity_open: true,
             activity_scroll: 0.0,
             cache: HashMap::new(),
+            layout_now: true,
+            deadline: None,
+            shown_items: None,
+            layout_due: true,
+            skipped_for_key: false,
+            key_seen_ms: 0,
+            force_layout: false,
             history: Vec::new(),
             hist_pos: None,
             attachments: Vec::new(),
@@ -552,65 +521,41 @@ impl ChatView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> Arc<Vec<(Laid, bool)>> {
-        if let Some((len, ww, l, at, _)) = self.cache.get(&key)
-            && *ww == w as u32
-            && (*len == text.len() || at.elapsed() < std::time::Duration::from_millis(super::REPAINT_MS))
+    /// The layout of `text` for `key`. In a frame that is not a chat frame (a key's frame,
+    /// a scroll, a hover) the last layout is shown as it is, whatever arrived since: no
+    /// keystroke pays for laying out streamed text. In a chat frame new text is laid out
+    /// incrementally (`chat_layout`: only what follows the last final unit), within the
+    /// frame's budget. Text never laid out before (a new notice, an expanded thought) is
+    /// laid out at once.
+    fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> MdLayout {
+        if !self.layout_now
+            && let Some(l) = self.cache.get(&key)
+            && l.width() == w as u32
         {
-            // A streaming message is laid out again at most every REPAINT_MS (frames for
-            // other reasons, e.g. typing in the editor, reuse the last layout).
             return l.clone();
         }
-        // Agent text (and everything else laid out here) never shows hidden characters.
-        let raw_len = text.len();
-        let w32 = w as u32;
         let st = markdown::Style { th: &wb.theme, m: &wb.m, fg, default_lang: None };
-        let lay = |cx: &mut Cx, src: &str, out: &mut Vec<(Laid, bool)>| {
-            let t = ferrum_agent::policy::reveal_text(src);
-            for b in split_long_paras(if plain { markdown::plain(&t) } else { markdown::parse(&t) }) {
-                let code = matches!(b, markdown::Block::Code { .. });
-                let inner = if code { w - wb.m.px(16.0) } else { w };
-                out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
-            }
-        };
-        // the frozen prefix of the previous layout, when the text still starts with it
-        let (mut prefix, mut out): (usize, Vec<(Laid, bool)>) = match self.cache.get(&key) {
-            Some((_, ww, l, _, Some((pre, n)))) if *ww == w32 && text.starts_with(&**pre) => (pre.len(), l[..(*n).min(l.len())].to_vec()),
-            _ => (0, Vec::new()),
-        };
-        let mut frozen = None;
-        if text.len() - prefix > MD_FREEZE_AT {
-            // freeze up to a paragraph break (else a space) about MD_FREEZE_AT / 2 before the end
-            let target = text.len() - MD_FREEZE_AT / 2;
-            let mut cut = target;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let window = &text[prefix..cut];
-            let at = window.rfind("\n\n").map(|i| i + 2).or_else(|| window.rfind(char::is_whitespace).map(|i| i + 1));
-            if let Some(i) = at.filter(|i| *i > 0) {
-                let cut = prefix + i;
-                lay(cx, &text[prefix..cut], &mut out);
-                prefix = cut;
-            }
+        let c0 = ferrum_platform::process::thread_cpu_ns();
+        let prev = self.cache.remove(&key);
+        let (l, laid) = MdLayout::update(prev, cx, &st, w, plain, text, self.deadline);
+        if laid > 0
+            && let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns())
+        {
+            super::perf::note_chat_layout(b.saturating_sub(a), laid);
         }
-        if prefix > 0 {
-            frozen = Some((Arc::<str>::from(&text[..prefix]), out.len()));
-        }
-        lay(cx, &text[prefix..], &mut out);
-        let l = Arc::new(out);
-        self.cache.insert(key, (raw_len, w32, l.clone(), std::time::Instant::now(), frozen));
+        self.cache.insert(key, l.clone());
         l
     }
 
-    fn md_height(parts: &[(Laid, bool)], gap: f32, pad: f32) -> f32 {
-        parts.iter().map(|(l, c)| l.height + if *c { pad * 2.0 } else { 0.0 }).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32
+    fn md_height(parts: &MdLayout, gap: f32, pad: f32) -> f32 {
+        let n = parts.blocks().count();
+        parts.blocks().map(|(l, c)| l.height + if *c { pad * 2.0 } else { 0.0 }).sum::<f32>() + gap * n.saturating_sub(1) as f32
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &[(Laid, bool)], x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
+    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &MdLayout, x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
         let th = &wb.theme;
-        for (l, code) in parts {
+        for (l, code) in parts.blocks() {
             if *code {
                 let r = Rect::new(x, y, w, l.height + pad * 2.0);
                 if r.bottom() >= clip.y && r.y <= clip.bottom() {
@@ -656,6 +601,9 @@ impl SidebarView for ChatView {
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
         self.focused = focused;
+        if std::mem::take(&mut wb.agent.chat_layout_due) {
+            self.layout_due = true;
+        }
         if wb.agent.focus_input {
             wb.agent.focus_input = false;
             self.focus = None;
@@ -884,6 +832,14 @@ impl SidebarView for ChatView {
             self.paint_first_run(wb, scene, cx, tr, blocked);
         } else {
             self.paint_transcript(wb, scene, cx, tr, now);
+            wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
+            if self.skipped_for_key {
+                // the key won this frame: the chat frame follows once typing pauses
+                super::arm_chat_frame(wb, cx, super::TYPING_QUIET_MS);
+            } else if self.layout_now && wb.agent.chat_behind > 0 {
+                // the frame's budget ran out: the rest in the next chat frame
+                super::arm_chat_frame(wb, cx, super::REPAINT_MS);
+            }
         }
         scene.pop_clip();
 
@@ -1399,20 +1355,44 @@ impl ChatView {
             Plan,
             Working,
         }
+        // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
+        // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
+        // after typing pauses: `super::chat_frame_due`). A permission card that is not on
+        // screen yet is never held back: its frame lays out what precedes it.
+        let key_frame = wb.key_probe.is_some();
+        let now_ms = ferrum_agent::util::now_ms();
+        if key_frame {
+            self.key_seen_ms = now_ms;
+        }
+        let new_card = wb.agent.cards.values().any(|c| c.conn == sel && c.session == sid && c.answer.is_none() && c.shown_at.is_none());
+        let first = self.shown_items.as_ref().is_none_or(|(s, _)| *s != sid);
+        let due = self.layout_due;
+        self.layout_now = std::mem::take(&mut self.force_layout) || new_card || first || (due && !key_frame);
+        self.skipped_for_key = due && key_frame && !self.layout_now;
+        if self.layout_now {
+            self.layout_due = false;
+            self.shown_items = Some((sid.clone(), sess.transcript.len()));
+        }
+        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + CHAT_LAYOUT_BUDGET_NS);
+        let n_items = self.shown_items.as_ref().map_or(sess.transcript.len(), |(_, n)| (*n).min(sess.transcript.len()));
         let mut rows: Vec<Row> = Vec::new();
         if wb.agent.catchup.is_some() {
             rows.push(Row::Banner);
         }
         rows.push(Row::Caps);
         let mut ei = 0usize;
-        for i in 0..=sess.transcript.len() {
+        for i in 0..=n_items {
             while ei < extras.len() && extras[ei].0 <= i {
                 rows.push(Row::Extra(extras[ei].1.clone()));
                 ei += 1;
             }
-            if i < sess.transcript.len() {
+            if i < n_items {
                 rows.push(Row::Item(i));
             }
+        }
+        // extras after items not shown yet (cards, stop rows, notices): shown at once
+        for e in &extras[ei..] {
+            rows.push(Row::Extra(e.1.clone()));
         }
         if !sess.plan.is_empty() {
             rows.push(Row::Plan);
@@ -1422,7 +1402,7 @@ impl ChatView {
         }
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
-        let mut laid: HashMap<usize, Arc<Vec<(Laid, bool)>>> = HashMap::new();
+        let mut laid: HashMap<usize, MdLayout> = HashMap::new();
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
@@ -1485,6 +1465,18 @@ impl ChatView {
         }
         let total: f32 = heights.iter().sum::<f32>() + m.px(12.0);
         self.content_h = total;
+        // How much of the session's text is not laid out yet (measurements, dump-state).
+        let behind: usize = sess
+            .transcript
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t {
+                TranscriptItem::Agent { text, .. } if i < n_items => text.len().saturating_sub(self.cache.get(&(sid.clone(), i)).map_or(0, |c| c.covered)),
+                TranscriptItem::Agent { text, .. } => text.len(),
+                _ => 0,
+            })
+            .sum();
+
         let max = (total - tr.h).max(0.0);
         // A pending request already on screen holds the scroll: new output below it never
         // moves it (a move would re-arm its guard, see below).
@@ -1667,6 +1659,12 @@ impl ChatView {
                 }
             }
             y += h;
+        }
+        wb.agent.chat_behind = behind;
+        if behind == 0
+            && let Some(t) = wb.agent.turn_ended_ms.take()
+        {
+            wb.agent.chat_catch_up_ms = Some(ferrum_agent::util::now_ms().saturating_sub(t));
         }
         for pid in newly_shown.into_iter().chain(rearm.iter().copied()) {
             if let Some(c) = wb.agent.cards.get_mut(&pid) {
@@ -2091,6 +2089,8 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
     if text.trim().is_empty() {
         return;
     }
+    // the user's own message shows in the frame of the Enter that sent it
+    v.force_layout = true;
     let embedded = wb.agent.rt(&wb.agent.selected.clone()).and_then(|rt| rt.init()).is_some_and(|i| i.prompt_embedded_context);
     let mut blocks = Vec::new();
     for a in &v.attachments {

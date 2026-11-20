@@ -10,7 +10,9 @@
 
 pub mod attribution;
 pub mod chat;
+pub mod chat_layout;
 pub mod follow;
+pub mod perf;
 pub mod guard;
 pub mod host;
 pub mod inline;
@@ -49,6 +51,10 @@ pub const TIMER_REPAINT: u64 = TIMER_USER_BASE + 0xA6E0;
 pub const TIMER_WORK: u64 = TIMER_USER_BASE + 0xA6E1;
 /// Shortest interval between two chat frames while a turn streams.
 pub const REPAINT_MS: u64 = 50;
+/// Streamed chat text is laid out only after the keyboard was quiet this long (input wins)...
+pub const TYPING_QUIET_MS: u64 = 150;
+/// ...or, while typing goes on, at least this often (in a frame of its own, budgeted).
+pub const CHAT_MAX_STALE_MS: u64 = 1000;
 /// Shortest interval between two changes of the status item's step count.
 pub const STATUS_MS: u64 = 1000;
 /// Agent messages handled per wake (the rest on the next wake, after pending input).
@@ -182,6 +188,16 @@ pub struct AgentService {
     pub chat_dirty: bool,
     last_chat_frame_ms: u64,
     repaint_armed: bool,
+    /// The next paint may lay out new chat text (its throttled frame is due and no key was
+    /// typed: see [`chat_frame_due`]). Every other paint shows the chat's last layout.
+    pub chat_layout_due: bool,
+    /// When the last key was painted (ms): the chat's streaming layout waits for a pause.
+    pub last_key_ms: u64,
+    /// Bytes of chat text not laid out yet (the visible session), and the catch-up time
+    /// after the last turn ended (ms; measurements).
+    pub chat_behind: usize,
+    pub turn_ended_ms: Option<u64>,
+    pub chat_catch_up_ms: Option<u64>,
     pub want_work_timer: bool,
     /// Catch-up: when the user stopped looking (window unfocused / chat hidden) while an
     /// agent worked; the banner shows what happened since.
@@ -249,6 +265,11 @@ impl Default for AgentService {
             chat_dirty: false,
             last_chat_frame_ms: 0,
             repaint_armed: false,
+            chat_layout_due: false,
+            last_key_ms: 0,
+            chat_behind: 0,
+            turn_ended_ms: None,
+            chat_catch_up_ms: None,
             want_work_timer: false,
             away_since: None,
             catchup: None,
@@ -1032,15 +1053,15 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     status::update(wb, cx);
     if wb.agent.chat_dirty {
         if chat_visible(wb) {
-            let since = now.saturating_sub(wb.agent.last_chat_frame_ms);
-            if since >= REPAINT_MS {
-                wb.agent.chat_dirty = false;
-                wb.agent.last_chat_frame_ms = now;
-                wb.agent.chat_frames += 1;
-                visible = true;
-            } else if !wb.agent.repaint_armed {
-                wb.agent.repaint_armed = true;
-                wb.timers.request(cx, Duration::from_millis(REPAINT_MS - since), TIMER_REPAINT);
+            match chat_frame_due(wb, now) {
+                0 => {
+                    wb.agent.chat_dirty = false;
+                    wb.agent.last_chat_frame_ms = now;
+                    wb.agent.chat_frames += 1;
+                    wb.agent.chat_layout_due = true;
+                    visible = true;
+                }
+                wait => arm_chat_frame(wb, cx, wait),
             }
         } else {
             // Hidden: nothing to paint (the status item shows the activity).
@@ -1058,6 +1079,26 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         wb.timers.request(cx, Duration::from_millis(ms), TIMER_WORK);
     }
     visible
+}
+
+/// When the chat's next frame (the one that lays out streamed text) may come: 0 = now;
+/// else in that many ms. At most every [`REPAINT_MS`], and while keys are being typed only
+/// after [`TYPING_QUIET_MS`] without a key (at least every [`CHAT_MAX_STALE_MS`]): a key's
+/// frame never lays out chat text (the chat view shows its last layout in it).
+pub fn chat_frame_due(wb: &Workbench, now: u64) -> u64 {
+    let since = now.saturating_sub(wb.agent.last_chat_frame_ms);
+    let rate = REPAINT_MS.saturating_sub(since);
+    let typing = (wb.agent.last_key_ms + TYPING_QUIET_MS).saturating_sub(now);
+    if since >= CHAT_MAX_STALE_MS { 0 } else { rate.max(typing) }
+}
+
+/// Ask for a chat frame in `ms` (one timer; its firing runs the wake, which decides again).
+pub(crate) fn arm_chat_frame(wb: &mut Workbench, cx: &mut Cx, ms: u64) {
+    wb.agent.chat_dirty = true;
+    if !wb.agent.repaint_armed || !wb.timers.list.iter().any(|t| t.1 == TIMER_REPAINT) {
+        wb.agent.repaint_armed = true;
+        wb.timers.request(cx, Duration::from_millis(ms.max(1)), TIMER_REPAINT);
+    }
 }
 
 /// Documents preloaded for agent-announced writes (all agents together): at most this many...
@@ -1303,6 +1344,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 if error.as_deref().is_some_and(|e| e.contains(ferrum_agent::project_config::GATE_CHANGED)) {
                     guard::regate(wb, id, None);
                 }
+                wb.agent.turn_ended_ms = Some(ferrum_agent::util::now_ms());
+                wb.agent.chat_catch_up_ms = None;
                 wb.agent.extras.entry(extras_key(id, &session)).or_default().push((at, Extra::Stop { turn, reason, ok }));
                 for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none() && c.prompt.turn == Some(turn)) {
                     c.answer = Some("Withdrawn (the turn ended)".into());
@@ -1731,6 +1774,9 @@ pub fn dump(wb: &Workbench) -> Value {
         "review": review::dump(wb),
         "inline": inline::dump(wb),
         "chatFrames": a.chat_frames,
+        "chatBehind": a.chat_behind,
+        "chatCatchUpMs": a.chat_catch_up_ms,
+        "rssKb": std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())),
         "chatSkipped": a.chat_skipped,
         "chatVisible": chat_visible(wb),
         "awaySince": a.away_since,

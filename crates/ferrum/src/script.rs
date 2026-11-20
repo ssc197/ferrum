@@ -279,21 +279,37 @@ impl Runner {
                 // Typing latency while background work streams in: before each key the
                 // pending wake (agent messages, ...) is handled first, as the window's event
                 // loop would; the key's latency includes that wake. `bench-type-busy N gap_ms`.
+                // Per key, the UI thread's CPU per phase: the wake (agent model update), the
+                // key event (editor edit), the paint (of it: the editor groups, the
+                // Secondary Side Bar = chat, the chat's layout work) and, when rendering, the
+                // software renderer (flatten + tile diff + raster) with the tiles it
+                // repainted. Wall-clock numbers depend on the machine's load: printed; the
+                // CPU numbers are what the key costs whatever else runs.
                 let mut it = rest.split_whitespace();
                 let n: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(100);
                 let gap: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(16);
+                let cpu_now = ferrum_platform::process::thread_cpu_ns;
+                let ms = |a: Option<u64>, b: Option<u64>| b.zip(a).map(|(b, a)| b.saturating_sub(a) as f64 / 1e6).unwrap_or(0.0);
                 let mut lat = Vec::with_capacity(n);
-                // the UI thread's own CPU time per key: what the key costs, whatever else
-                // runs on the machine (wall-clock includes waiting for a CPU)
                 let mut cpu = Vec::with_capacity(n);
-                // the part of it spent in the wake (agent messages) before the key
                 let mut wake_cpu = Vec::with_capacity(n);
+                let mut ev_cpu = Vec::with_capacity(n);
+                let mut paint_cpu = Vec::with_capacity(n);
+                let mut editor_cpu = Vec::with_capacity(n);
+                let mut aux_cpu = Vec::with_capacity(n);
+                let mut layout_cpu = Vec::with_capacity(n);
+                let mut render_cpu = Vec::with_capacity(n);
+                let mut tiles = Vec::with_capacity(n);
+                let mut layout_bytes = 0u64;
+                let mut keys_with_layout = 0u64;
                 let mut wakes = 0u64;
+                let redraws0 = self.wb.redraws;
                 self.wb.agent.wake_events_max = 0;
+                let _ = crate::agent::perf::take_chat_layout();
                 for i in 0..n {
                     std::thread::sleep(Duration::from_millis(gap));
                     let ch = (b'a' + (i % 26) as u8) as char;
-                    let c0 = ferrum_platform::process::thread_cpu_ns();
+                    let c0 = cpu_now();
                     let t0 = Instant::now();
                     let woke = {
                         let mut g = self.signal.flag.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,28 +320,55 @@ impl Runner {
                         let cx = self.h.cx();
                         self.wb.on_wake(cx);
                     }
-                    let c1 = ferrum_platform::process::thread_cpu_ns();
-                    self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
+                    let c1 = cpu_now();
+                    {
+                        let cx = self.h.cx();
+                        self.wb.handle_event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false }, cx);
+                    }
+                    self.count_redraw();
+                    let c2 = cpu_now();
+                    if self.render {
+                        let (size, scale) = (self.size, self.scale);
+                        self.wb.size = size;
+                        let wb = &mut self.wb;
+                        let _ = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                    } else {
+                        self.layout_pass();
+                    }
+                    let c3 = cpu_now();
                     lat.push(t0.elapsed().as_secs_f64() * 1000.0);
-                    if let (Some(a), Some(m), Some(b)) = (c0, c1, ferrum_platform::process::thread_cpu_ns()) {
-                        cpu.push(b.saturating_sub(a) as f64 / 1e6);
-                        wake_cpu.push(m.saturating_sub(a) as f64 / 1e6);
+                    let pc = crate::agent::perf::PAINT_CPU.get();
+                    let lay = crate::agent::perf::take_chat_layout();
+                    cpu.push(ms(c0, c3));
+                    wake_cpu.push(ms(c0, c1));
+                    ev_cpu.push(ms(c1, c2));
+                    paint_cpu.push(pc.total_ns as f64 / 1e6);
+                    editor_cpu.push(pc.editor_ns as f64 / 1e6);
+                    aux_cpu.push(pc.aux_ns as f64 / 1e6);
+                    layout_cpu.push(lay.ns as f64 / 1e6);
+                    layout_bytes += lay.bytes;
+                    keys_with_layout += u64::from(lay.calls > 0);
+                    if self.render {
+                        render_cpu.push((ms(c2, c3) - pc.total_ns as f64 / 1e6).max(0.0));
+                        tiles.push(self.h.software_stats().map(|s| s.tiles_repainted as f64).unwrap_or(0.0));
                     }
                 }
-                lat.sort_by(|a, b| a.total_cmp(b));
-                cpu.sort_by(|a, b| a.total_cmp(b));
-                wake_cpu.sort_by(|a, b| a.total_cmp(b));
-                let q = |v: &Vec<f64>, f: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * f).round() as usize] };
-                println!(
-                    "bench-type-busy {n} keys ({wakes} wakes): wall median {:.3} ms, p95 {:.3} ms, max {:.3} ms; UI-thread CPU median {:.3} ms, p95 {:.3} ms",
-                    q(&lat, 0.5),
-                    q(&lat, 0.95),
-                    q(&lat, 1.0),
-                    q(&cpu, 0.5),
-                    q(&cpu, 0.95)
-                );
-                self.wb.bench_type = Some(json!({"keys": n, "wakes": wakes, "median_ms": q(&lat, 0.5), "p95_ms": q(&lat, 0.95), "max_ms": q(&lat, 1.0),
-                    "cpu_median_ms": q(&cpu, 0.5), "cpu_p95_ms": q(&cpu, 0.95), "wake_cpu_p95_ms": q(&wake_cpu, 0.95), "max_events_per_wake": self.wb.agent.wake_events_max}));
+                let q = |v: &mut Vec<f64>, f: f64| {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * f).round() as usize] }
+                };
+                let frames = self.wb.redraws - redraws0;
+                let out = json!({"keys": n, "wakes": wakes, "frames": frames,
+                    "median_ms": q(&mut lat, 0.5), "p95_ms": q(&mut lat, 0.95), "max_ms": q(&mut lat, 1.0),
+                    "cpu_median_ms": q(&mut cpu, 0.5), "cpu_p95_ms": q(&mut cpu, 0.95), "cpu_max_ms": q(&mut cpu, 1.0),
+                    "wake_cpu_p95_ms": q(&mut wake_cpu, 0.95), "event_cpu_p95_ms": q(&mut ev_cpu, 0.95),
+                    "paint_cpu_p95_ms": q(&mut paint_cpu, 0.95), "editor_cpu_p95_ms": q(&mut editor_cpu, 0.95), "chat_cpu_p95_ms": q(&mut aux_cpu, 0.95),
+                    "chat_layout_cpu_p95_ms": q(&mut layout_cpu, 0.95), "chat_layout_cpu_max_ms": q(&mut layout_cpu, 1.0),
+                    "chat_layout_bytes": layout_bytes, "keys_with_chat_layout": keys_with_layout,
+                    "render_cpu_p95_ms": q(&mut render_cpu, 0.95), "tiles_p95": q(&mut tiles, 0.95), "tiles_max": q(&mut tiles, 1.0),
+                    "max_events_per_wake": self.wb.agent.wake_events_max});
+                println!("bench-type-busy {out}");
+                self.wb.bench_type = Some(out);
             }
             "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
                 let v = nums(2)?;

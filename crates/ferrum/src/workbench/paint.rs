@@ -35,6 +35,7 @@ pub const WELCOME: &[(&str, &str)] = &[
     ("Open Settings", "workbench.action.openSettingsJson"),
 ];
 
+
 impl Workbench {
     pub fn compute_layout(&mut self) {
         let m = self.m;
@@ -109,6 +110,9 @@ impl Workbench {
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx) {
         let t0 = std::time::Instant::now();
+        // thread CPU of the paint and of its regions (measurements: bench-type-busy)
+        let cpu = ferrum_platform::process::thread_cpu_ns;
+        let c0 = cpu();
         self.frame_count += 1;
         self.update_builtin_status();
         self.compute_layout();
@@ -226,6 +230,7 @@ impl Workbench {
         }
 
         // ---- editor groups
+        let ce0 = cpu();
         let exts = std::mem::take(&mut self.extensions);
         for gi in 0..self.groups.len() {
             let focused_group = gi == self.active_group;
@@ -273,6 +278,7 @@ impl Workbench {
             }
         }
         self.extensions = exts;
+        let ce1 = cpu();
         self.paint_overlays(scene, cx);
 
         // ---- panel
@@ -281,6 +287,7 @@ impl Workbench {
         }
 
         // ---- secondary side bar (Chat)
+        let ca0 = cpu();
         if l.aux.w > 0.0 {
             scene.fill_rect(l.aux, th.sidebar_bg);
             scene.fill_rect(Rect::new(l.aux.x, l.aux.y, 1.0, l.aux.h), th.sidebar_border);
@@ -294,6 +301,7 @@ impl Workbench {
             });
             scene.pop_clip();
         }
+        let ca1 = cpu();
 
         // ---- status bar
         let bg = if self.workspace.is_some() { th.status_bg } else { th.status_nofolder_bg };
@@ -364,6 +372,8 @@ impl Workbench {
             }
         }
         log::trace!("paint {:?}", t0.elapsed());
+        let d = |a: Option<u64>, b: Option<u64>| b.zip(a).map(|(b, a)| b.saturating_sub(a)).unwrap_or(0);
+        crate::agent::perf::PAINT_CPU.set(crate::agent::perf::PaintCpu { total_ns: d(c0, cpu()), editor_ns: d(ce0, ce1), aux_ns: d(ca0, ca1) });
     }
 
     fn window_title(&self) -> String {
