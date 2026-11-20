@@ -392,7 +392,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
         registry::AgentKind::Native { bridge, .. } => {
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id) };
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), ..Default::default() };
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
         }
         registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),

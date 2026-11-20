@@ -14,7 +14,10 @@
 //! Steps: `{"text": s}` (streamed in 3 deltas), `{"thought": s}`, `{"plan": [[step, status]]}`,
 //! `{"command": c, "output": o, "exit": n, "approve": bool}`, `{"edit": {"path", "new", "approve"}}`
 //! (the file is written on accept), `{"flood": n}` (n message deltas), `{"output_flood": n}`,
-//! `{"wait_cancel": true}`, `{"raw": line}`, `{"request": method}` (an unknown server
+//! `{"wait_cancel": true}`, `{"raw": line}`, lifecycle probes `{"pid": true}`,
+//! `{"spawn_child": true}`, `{"spawn_detached": true}` (texts `agentpid:N`, `child:N`,
+//! `detached:N`), `{"write": {"path", "content"}}` (no item), `{"hang": true}`,
+//! `{"request": method}` (an unknown server
 //! request; the answer is logged), `{"crash": code}`, `{"fail": message}`, `{"usage": [u, s]}`.
 //! Everything received is appended to `FAKE_CODEX_LOG` (if set), one line each.
 
@@ -313,6 +316,36 @@ pub fn main() {
                         let _ = f.out.flush();
                     } else if let Some(m) = s.get("request").and_then(Value::as_str) {
                         let _ = f.request(m, f.ids());
+                    } else if s.get("pid").is_some() || s.get("spawn_child").is_some() || s.get("spawn_detached").is_some() || s.get("write").is_some() {
+                        // lifecycle probes: report the pid / start a `sleep` child (its own
+                        // process group with spawn_detached) / write a file without any item
+                        let text = if let Some(w) = s.get("write") {
+                            let _ = std::fs::write(cwd.join(w["path"].as_str().unwrap_or("out.txt")), w["content"].as_str().unwrap_or(""));
+                            "wrote".to_string()
+                        } else if s.get("pid").is_some() {
+                            format!("agentpid:{}", std::process::id())
+                        } else {
+                            let mut c = std::process::Command::new("/bin/sleep");
+                            c.arg("1000");
+                            #[cfg(unix)]
+                            if s.get("spawn_detached").is_some() {
+                                std::os::unix::process::CommandExt::process_group(&mut c, 0);
+                            }
+                            match c.spawn() {
+                                Ok(c) => {
+                                    let t = format!("{}:{}", if s.get("spawn_detached").is_some() { "detached" } else { "child" }, c.id());
+                                    std::mem::forget(c);
+                                    t
+                                }
+                                Err(_) => "spawn failed".into(),
+                            }
+                        };
+                        let item = f.next_item("msg");
+                        f.notify("item/completed", f.with_ids(json!({ "item": { "type": "agentMessage", "id": item, "text": format!("{text} ") } })));
+                    } else if s.get("hang").is_some() {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(3600));
+                        }
                     } else if let Some(c) = s.get("crash").and_then(Value::as_i64) {
                         std::process::exit(c as i32);
                     } else if let Some(msg) = s.get("fail").and_then(Value::as_str) {

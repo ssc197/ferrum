@@ -295,7 +295,7 @@ fn fuzz_never_panics_never_allows() {
             let outs = b.on_agent_line(&line);
             for a in agent(&outs) {
                 if let Some(dec) = a.get("result").and_then(|r| r.get("decision")) {
-                    assert!(matches!(dec.as_str(), Some("decline" | "cancel" | "denied" | "abort")), "round {round} step {step}: allowed without the user: {a} after {line}");
+                    assert!(matches!(dec.as_str(), Some("decline" | "cancel" | "abort")) || dec["denied"]["rejection"].is_string(), "round {round} step {step}: allowed without the user: {a} after {line}");
                 }
                 if let Some(p) = a.get("result").and_then(|r| r.get("permissions")) {
                     assert_eq!(p, &json!({}));
@@ -316,8 +316,8 @@ fn fuzz_never_panics_never_allows() {
                     _ => json!({"id": id, "error": {"code": 1}}),
                 };
                 for a in agent(&b.on_client(ans)) {
-                    let dec = a["result"]["decision"].as_str().unwrap_or("");
-                    assert!(matches!(dec, "decline" | "denied"), "{a}");
+                    let dec = &a["result"]["decision"];
+                    assert!(dec == "decline" || dec["denied"]["rejection"].is_string(), "{a}");
                 }
             }
             if rng.below(40) == 0 {
@@ -334,4 +334,90 @@ fn fuzz_never_panics_never_allows() {
         let outs = b.on_agent_line(&String::from_utf8_lossy(&bytes));
         assert!(agent(&outs).iter().all(|a| a.get("result").and_then(|r| r.get("decision")).is_none()));
     }
+}
+
+/// L5: an argv command keeps its argument boundaries (shell-quoted for display, argv in
+/// rawInput).
+#[test]
+fn argv_commands_keep_their_boundaries() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    let o = b.on_agent_line(r#"{"id":"x1","method":"execCommandApproval","params":{"conversationId":"thr-1","callId":"c1","command":["rm","-rf","my dir","it's"],"cwd":"/w","parsedCmd":[]}}"#);
+    let req = client(&o).into_iter().find(|v| v["method"] == "session/request_permission").unwrap();
+    assert_eq!(req["params"]["toolCall"]["title"], "Run rm -rf 'my dir' 'it'\\''s'");
+    assert_eq!(req["params"]["toolCall"]["rawInput"]["command"], json!(["rm", "-rf", "my dir", "it's"]));
+    assert_eq!(quote_argv(&["".into(), "a b".into(), "x=1".into()]), "'' 'a b' x=1");
+}
+
+/// L4: safety-relevant notifications Ferrum does not act on are shown once.
+#[test]
+fn safety_notifications_are_shown_once() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    let w = r#"{"method":"windows/worldWritableWarning","params":{"extraCount":2,"failedScan":false,"samplePaths":["C:\\Users\\Public"]}}"#;
+    let o = b.on_agent_line(w);
+    assert!(client(&o)[0]["params"]["update"]["title"].as_str().unwrap().contains("writable by everyone"), "{o:?}");
+    assert!(b.on_agent_line(w).is_empty(), "once");
+    let r = r#"{"method":"item/autoApprovalReview/started","params":{"threadId":"thr-1","turnId":"t","reviewId":"r","startedAtMs":1,"action":{},"review":{}}}"#;
+    assert!(client(&b.on_agent_line(r))[0]["params"]["update"]["title"].as_str().unwrap().contains("auto-review"));
+    assert!(b.on_agent_line(r).is_empty());
+    // the families Ferrum does not use: ignored and counted
+    let before = b.counters.ignored_notifications;
+    b.on_agent_line(r#"{"method":"thread/realtime/started","params":{}}"#);
+    b.on_agent_line(r#"{"method":"fuzzyFileSearch/sessionUpdated","params":{}}"#);
+    b.on_agent_line(r#"{"method":"externalAgentConfig/import/progress","params":{}}"#);
+    assert_eq!(b.counters.ignored_notifications, before + 3);
+}
+
+/// The diffs of one turn read at most the turn's budget; beyond it the patch is shown
+/// as sent, labelled.
+#[test]
+fn file_reads_have_a_turn_budget() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("big.txt"), "x\n".repeat(2 << 20)).unwrap(); // 4 MiB
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    let (mut read, mut refused) = (0, 0);
+    for i in 0..10 {
+        let l = json!({"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-1","item":{"type":"fileChange","id":format!("f{i}"),"status":"inProgress",
+            "changes":[{"path":"big.txt","kind":{"type":"delete"},"diff":""}]}}});
+        let s = client(&b.on_agent_line(&l.to_string()))[0].to_string();
+        if s.contains("file not read") {
+            refused += 1;
+            assert!(s.contains("budget"), "{}", &s[..s.len().min(400)]);
+        } else {
+            read += 1;
+        }
+    }
+    assert_eq!((read, refused), (8, 2), "32 MiB per turn");
+}
+
+/// At completion without a pre-read (first seen completed) the diff is only un-applied
+/// from the changed file, never applied to it again.
+#[test]
+fn completed_changes_are_only_unapplied() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.txt"), "a\na\n").unwrap(); // already changed
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    let l = json!({"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","item":{"type":"fileChange","id":"f1","status":"completed",
+        "changes":[{"path":"a.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1,2 @@\n a\n+a\n"}]}}});
+    let u = client(&b.on_agent_line(&l.to_string()))[0]["params"]["update"].clone();
+    assert_eq!(u["content"][0]["oldText"], "a\n");
+    assert_eq!(u["content"][0]["newText"], "a\na\n");
+    assert!(u.to_string().contains("reconstructed by Ferrum"));
+}
+
+/// A mode chosen while a turn runs applies from the next turn/start.
+#[test]
+fn mode_change_mid_turn_applies_to_the_next_turn_start() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "x");
+    b.on_client(json!({"jsonrpc":"2.0","id":9,"method":"session/set_mode","params":{"sessionId":"thr-1","modeId":"read-only"}}));
+    b.on_agent_line(r#"{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"completed"}}}"#);
+    let ts = prompt(&mut b, 6, "y");
+    assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(ts["params"]["approvalPolicy"], "on-request");
 }

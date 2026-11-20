@@ -5,15 +5,20 @@
 //! ACP agent. No Node.js, no downloaded adapter.
 //!
 //! Seam ([`bridge_transport`]): the native child is spawned and supervised exactly like an
-//! ACP agent ([`crate::transport::spawn_local`]: process group / job object, kill-on-drop,
-//! stderr capture). Its stdio is then wrapped into a new [`Transport`] whose
+//! ACP agent ([`crate::transport::spawn_local`]: process group / job object, kill-on-drop).
+//! Its stdio is then wrapped into a new [`Transport`] whose
 //! * writer (driven by the connection's existing `acp-write` thread) hands every ACP line
-//!   from the client to [`Bridge::on_client`] and writes the native lines it returns to
-//!   the child's stdin;
+//!   from the client to [`Bridge::on_client`] and QUEUES the native lines it returns for
+//!   the child (bounded, never a blocking write: [`ChildWriter`]);
 //! * reader (read by the connection's existing `acp-read` thread) yields the ACP lines the
-//!   bridge produced, from a bounded channel fed by ONE added thread (`bridge-read`) that
-//!   reads the child's stdout line by line (bounded, [`LineReader`]) into
-//!   [`Bridge::on_agent_line`].
+//!   bridge produced, from a bounded channel fed by `bridge-read`, which reads the child's
+//!   stdout line by line (bounded, [`LineReader`]) into [`Bridge::on_agent_line`];
+//! * the child's stdin is written by its own thread (`bridge-write`) from that queue: no
+//!   lock is ever held across a read from or a write to the child, so a child that stops
+//!   reading blocks neither the client, nor the other direction, nor a kill. A full queue
+//!   = the child stopped responding: the bridge gives up visibly and the tree is killed;
+//! * stderr is drained by the seam (`bridge-err`): a byte count at debug level; the text
+//!   only at trace level with `FERRUM_AGENT_STDERR=1` (it can carry account details).
 //!
 //! Energy / backpressure: every thread blocks in the OS or on a channel when idle (zero
 //! wakeups). The channel to the client is bounded: when the UI stops draining, the
@@ -40,6 +45,7 @@ use crate::util::lock;
 
 pub mod claude;
 pub mod codex;
+pub mod paths;
 
 /// What a bridge wants done.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +80,11 @@ pub trait Bridge: Send {
     fn on_agent_line(&mut self, line: &str) -> Vec<BridgeOut>;
     /// The native agent exited.
     fn on_agent_exit(&mut self, code: Option<i32>) -> Vec<BridgeOut>;
+    /// The native agent stopped reading its input (its queue is full): the seam kills its
+    /// tree next; the bridge can say so in its last words.
+    fn on_agent_stalled(&mut self) -> Vec<BridgeOut> {
+        Vec::new()
+    }
 }
 
 /// The built-in bridges (registry: `AgentKind::Native { bridge, program }`).
@@ -88,12 +99,22 @@ pub enum BridgeKind {
 }
 
 /// Options a bridge is created with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct BridgeOptions {
     /// Ferrum's version (sent as `clientInfo.version`).
     pub client_version: String,
     /// Launch options of the Claude bridge (limits, mode, model).
     pub claude: claude::ClaudeOptions,
+    /// How the bridges read files to show old text. `None`: [`paths::RootsFileView`]
+    /// (the session's workspace roots, regular files, size-bounded). The app plugs
+    /// Ferrum's policy in here.
+    pub file_view: Option<Arc<dyn paths::FileView>>,
+}
+
+impl std::fmt::Debug for BridgeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeOptions").field("client_version", &self.client_version).field("claude", &self.claude).field("file_view", &self.file_view.is_some()).finish()
+    }
 }
 
 impl BridgeKind {
@@ -183,6 +204,90 @@ pub fn session_update(session_id: &str, update: Value) -> Value {
 
 // ---------------------------------------------------------------- the seam
 
+/// Lines queued for one native child's stdin.
+pub const NATIVE_QUEUE: usize = 1024;
+
+/// What happened to a line pushed to a [`ChildWriter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Push {
+    Queued,
+    /// The queue is full: the child stopped reading.
+    Full,
+    /// The writer is gone (the child's stdin is closed).
+    Gone,
+}
+
+/// A bounded queue in front of a child's stdin, written by its own thread. Pushing never
+/// blocks; dropping it lets the thread write what is queued and then close the stdin
+/// (EOF). The thread blocks on the queue or in the OS: no wakeups when idle.
+pub struct ChildWriter {
+    tx: Sender<String>,
+}
+
+impl ChildWriter {
+    pub fn push(&self, mut line: String) -> Push {
+        // a native line never contains a raw newline (JSON escapes them)
+        line.retain(|c| c != '\n' && c != '\r');
+        line.push('\n');
+        match self.tx.try_send(line) {
+            Ok(()) => Push::Queued,
+            Err(crossbeam_channel::TrySendError::Full(_)) => Push::Full,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => Push::Gone,
+        }
+    }
+}
+
+/// Start the writer thread of a child's stdin (`name`), with a queue of `cap` lines.
+pub fn child_writer(name: &str, mut w: Box<dyn Write + Send>, cap: usize) -> std::io::Result<ChildWriter> {
+    let (tx, rx) = crossbeam_channel::bounded::<String>(cap.max(1));
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        while let Ok(l) = rx.recv() {
+            if w.write_all(l.as_bytes()).and_then(|_| w.flush()).is_err() {
+                log::debug!("bridge: a native agent's stdin closed");
+                break;
+            }
+        }
+        // the queue closed (or the pipe broke): dropping `w` closes the child's stdin
+    })?;
+    Ok(ChildWriter { tx })
+}
+
+/// Remove account fields from a native message (captures of live conformance checks):
+/// every member named like an account, e-mail or organization, at any depth.
+pub fn redact_account(v: &mut Value) {
+    const KEYS: [&str; 10] = ["account", "email", "emailAddress", "organization", "organizationName", "organizationUuid", "organization_uuid", "accountUuid", "account_uuid", "planType"];
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, _| !KEYS.iter().any(|x| k.eq_ignore_ascii_case(x)));
+            for x in m.values_mut() {
+                redact_account(x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(redact_account),
+        _ => {}
+    }
+}
+
+/// Drain a native agent's stderr on its own thread: a byte count at debug level; the text
+/// only at trace level and only with `FERRUM_AGENT_STDERR=1` (it can carry account details).
+pub fn drain_stderr(thread: &str, what: &'static str, err: Box<dyn Read + Send>) {
+    let text = std::env::var_os("FERRUM_AGENT_STDERR").is_some_and(|v| v == "1");
+    let _ = std::thread::Builder::new().name(thread.into()).spawn(move || {
+        let mut r = LineReader::new(err, 8 * 1024);
+        while let Ok(Some(l)) = r.next_line() {
+            match l {
+                Line::Message(b) => {
+                    log::debug!("{what} stderr: {} bytes", b.len());
+                    if text {
+                        log::trace!("{what} stderr: {}", String::from_utf8_lossy(&b));
+                    }
+                }
+                Line::TooLong(n) => log::debug!("{what} stderr: a line of {n} bytes"),
+            }
+        }
+    });
+}
+
 /// Counters of one bridged connection (tests, diagnostics).
 #[derive(Debug, Default)]
 pub struct BridgeStats {
@@ -198,7 +303,8 @@ const TO_CLIENT_CAP: usize = 256;
 
 struct Seam {
     bridge: Mutex<Box<dyn Bridge>>,
-    stdin: Mutex<Option<Box<dyn Write + Send>>>,
+    /// The child's stdin queue (locked only for a non-blocking push).
+    stdin: Mutex<Option<ChildWriter>>,
     to_client: Mutex<Option<Sender<Vec<u8>>>>,
     supervisor: Option<Arc<dyn Supervisor>>,
     fatal: AtomicBool,
@@ -209,14 +315,12 @@ struct Seam {
 }
 
 impl Seam {
-    /// Drive the bridge once and carry out what it returned, in order. ACP lines are queued
-    /// while the bridge lock is held (their order is the bridge's order); native lines are
-    /// written after it is released, under the stdin lock taken before (lock order
-    /// bridge -> stdin; the order of native lines is the bridge's order too).
+    /// Drive the bridge once and carry out what it returned, in order: ACP lines go to the
+    /// client's channel, native lines to the child's queue (both in the bridge's order).
+    /// Nothing here blocks on the child.
     fn drive(&self, f: impl FnOnce(&mut dyn Bridge) -> Vec<BridgeOut>) {
         let mut b = lock(&self.bridge);
         let outs = f(&mut **b);
-        let mut agent: Vec<String> = Vec::new();
         let mut fatal: Option<String> = None;
         for o in outs {
             match o {
@@ -233,28 +337,23 @@ impl Seam {
                         self.stats.to_client.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                BridgeOut::ToAgent(s) => agent.push(s),
+                BridgeOut::ToAgent(l) => {
+                    let pushed = lock(&self.stdin).as_ref().map(|w| w.push(l));
+                    match pushed {
+                        Some(Push::Queued) => {
+                            self.stats.to_agent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some(Push::Full) if fatal.is_none() => {
+                            fatal = Some("the agent stopped reading its input".into());
+                            let _ = b.on_agent_stalled();
+                        }
+                        _ => {}
+                    }
+                }
                 BridgeOut::Fatal(m) => fatal = Some(m),
             }
         }
-        if !agent.is_empty() {
-            let mut stdin = lock(&self.stdin);
-            drop(b);
-            if let Some(w) = stdin.as_mut() {
-                for mut l in agent {
-                    // a native line never contains a raw newline (JSON escapes them)
-                    l.retain(|c| c != '\n' && c != '\r');
-                    l.push('\n');
-                    if w.write_all(l.as_bytes()).and_then(|_| w.flush()).is_err() {
-                        log::debug!("bridge: native agent stdin closed");
-                        break;
-                    }
-                    self.stats.to_agent.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        } else {
-            drop(b);
-        }
+        drop(b);
         if let Some(m) = fatal {
             self.fail(&m);
         }
@@ -397,9 +496,21 @@ pub fn bridge_transport_with_stats(
     let Transport { reader, writer, stderr, supervisor } = native;
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
     let stats = Arc::new(BridgeStats::default());
+    let stdin = match child_writer("bridge-write", writer, NATIVE_QUEUE) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(sup) = &supervisor {
+                sup.kill();
+            }
+            return Err(e);
+        }
+    };
+    if let Some(err) = stderr {
+        drain_stderr("bridge-err", "native agent", err);
+    }
     let seam = Arc::new(Seam {
         bridge: Mutex::new(bridge),
-        stdin: Mutex::new(Some(writer)),
+        stdin: Mutex::new(Some(stdin)),
         to_client: Mutex::new(Some(tx)),
         supervisor: supervisor.clone(),
         fatal: AtomicBool::new(false),
@@ -453,7 +564,7 @@ pub fn bridge_transport_with_stats(
         Transport {
             reader: Box::new(SeamReader { rx, cur: Vec::new(), pos: 0 }),
             writer: Box::new(SeamWriter { seam, buf: Vec::new() }),
-            stderr,
+            stderr: None,
             supervisor: sup,
         },
         stats,
@@ -464,7 +575,7 @@ pub fn bridge_transport_with_stats(
 /// [`crate::registry::spawn_spec`]; the bridge's launch args are applied here).
 pub fn spawn_native(kind: BridgeKind, spec: &SpawnSpec, opts: &BridgeOptions, max_line: usize) -> anyhow::Result<Transport> {
     if kind == BridgeKind::Claude {
-        return claude::spawn(spec, &opts.claude, max_line);
+        return claude::spawn(spec, &opts.claude, opts.file_view.clone(), max_line);
     }
     let spec = native_spawn_spec(kind, spec.clone());
     let t = crate::transport::spawn_local(&spec)?;
