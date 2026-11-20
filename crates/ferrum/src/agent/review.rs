@@ -595,7 +595,13 @@ impl SidebarView for ReviewView {
             y += m.px(24.0);
             // reasons
             for fact in f.facts.iter().filter(|x| x.weight > 0 && !matches!(x.risk, rv::Risk::NoneDetected { .. })).take(3) {
-                let l = text(cx, &format!("\u{2691} {}", fact.reason), th.warning_icon, m.ui_small);
+                let mut t = format!("\u{2691} {}", fact.reason);
+                let mut l = text(cx, &t, th.warning_icon, m.ui_small);
+                while l.width() > w - m.px(20.0) && t.chars().count() > 8 {
+                    let n = t.chars().count() * 9 / 10;
+                    t = t.chars().take(n).collect::<String>() + "\u{2026}";
+                    l = text(cx, &t, th.warning_icon, m.ui_small);
+                }
                 scene.draw_text_line(&l, Point::new(x + m.px(20.0), y), m.px(18.0));
                 y += m.px(18.0);
             }

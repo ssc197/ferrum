@@ -543,17 +543,11 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             }
             let c = if writing { write_color(th.dark) } else { read_color(th.dark) };
             let c = if d.active { c } else { c.fade(0.55) };
-            let s = m.px(12.0);
-            let g = Rect::new(r.right() - m.px(30.0) - s - m.px(6.0), r.y + (r.h - s) * 0.5, s, s);
-            if writing {
-                draw_pencil(scene, g, c);
-            } else {
-                draw_eye(scene, g, c);
-            }
-            if n > 1 {
-                let l = cx.text().shape(&n.to_string(), FontId::UI, m.ui_small - 2.0, c);
-                scene.draw_text_line(&l, Point::new(g.right(), g.y - m.px(2.0)), s);
-            }
+            // A colored bar along the tab's bottom edge (VS Code decorates tabs by color),
+            // a short one per read / write up to five.
+            let segs = n.clamp(1, 5) as f32;
+            let w = (r.w - m.px(8.0)) * (segs / 5.0);
+            scene.fill_rect(Rect::new(r.x + m.px(4.0), r.bottom() - m.px(3.0), w, m.px(2.0)), c);
         }
     }
     drop(d);

@@ -1,4 +1,4 @@
-//! Inline chat (Ctrl+I), VS Code style: a widget anchored at the selection (above it)
+//! Inline chat (Ctrl+I), VS Code style: a widget anchored at the selection (below it)
 //! with an input; Enter sends; the agent answers in a warm, tool-less inline session
 //! (`Purpose::InlineEdit`: every tool request refused) with the headless prompt / reply
 //! helpers; the proposal is shown as an inline diff with Accept (Ctrl+Enter, or Enter on a
@@ -139,7 +139,10 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx) {
     input.set_focused(true);
     let name = wb.agent.display_name(&inline_agent(wb));
     input.placeholder = format!("Ask {name} to edit the selected code (Enter to send, Escape to close)");
-    let ui = Rc::new(RefCell::new(Ui { doc, anchor: sel.start, input, phase: Phase::Input, status: String::new(), diff: Vec::new(), focus: Btn::Input, focus_moved: false, closed: false, rects: Vec::new(), lang }));
+    // Below the selection's last line (no view zones: a widget above would cover the
+    // code before it, and the title bar near the top of a file).
+    let anchor = b.line_start(b.row_of(sel.end.saturating_sub(1).max(sel.start)));
+    let ui = Rc::new(RefCell::new(Ui { doc, anchor, input, phase: Phase::Input, status: String::new(), diff: Vec::new(), focus: Btn::Input, focus_moved: false, closed: false, rects: Vec::new(), lang }));
     let path = d.path().map(|p| p.to_path_buf());
     wb.agent.inline = InlineState { visible: true, ui: Some(ui.clone()), doc: Some(doc), selection: sel.clone(), version, accepted: wb.agent.inline.accepted, ..Default::default() };
     if let Some(p) = path {
@@ -469,7 +472,7 @@ impl EditorOverlay for InlineOverlay {
         self.ui.borrow().anchor
     }
     fn prefer_above(&self) -> bool {
-        true
+        false
     }
     fn is_closed(&self) -> bool {
         self.ui.borrow().closed
