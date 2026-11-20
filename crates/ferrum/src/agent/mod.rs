@@ -29,7 +29,7 @@ use ferrum_agent::audit::AuditFlag;
 use ferrum_agent::connection::{AgentConnection, ConnectionConfig};
 use ferrum_agent::policy::{Policy, PolicyConfig, StdFs};
 use ferrum_agent::registry::{self, AgentEntry, Detection, Installed, SignedIn};
-use ferrum_agent::runtime::{AgentRuntime, PermissionPrompt, PromptId, Purpose, RuntimeConfig, RuntimeEvent};
+use ferrum_agent::runtime::{AgentRuntime, Choice, PermissionPrompt, PromptId, Purpose, RuntimeConfig, RuntimeEvent};
 use ferrum_gfx::Cx;
 use ferrum_text::oplog::AgentId;
 use serde_json::{Value, json};
@@ -564,19 +564,21 @@ pub fn cancel(wb: &mut Workbench) -> bool {
     true
 }
 
-/// Answer a permission card with option `index` (the view enforced the input rules).
-pub fn answer(wb: &mut Workbench, id: PromptId, index: usize) {
+/// Answer permission card `id` with `choice` (an identity; the view enforced the input
+/// rules). The answer carries the signature of the content the card showed: the runtime
+/// refuses it for any other content. Deny is always accepted.
+pub fn answer(wb: &mut Workbench, id: PromptId, choice: &Choice) {
     let Some(card) = wb.agent.cards.get(&id).cloned() else { return };
     if card.answer.is_some() {
         return;
     }
     let name = wb.agent.display_name(&card.conn);
-    let label = chat::card_options(&card.prompt, &name)
-        .into_iter()
-        .find(|o| o.1 == index)
-        .map(|o| o.0)
-        .unwrap_or_else(|| card.prompt.options.get(index).map(|o| o.label.clone()).unwrap_or_default());
-    with_rt(wb, &card.conn, |rt, wb| rt.answer(id, index, &mut host::AppHost { wb }));
+    let Some(label) = chat::card_options(&card.prompt, &name).into_iter().find(|o| o.1 == *choice).map(|o| o.0) else { return };
+    let sig = card.prompt.sig;
+    let ok = with_rt(wb, &card.conn, |rt, wb| rt.answer(id, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false);
+    if !ok {
+        return;
+    }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
     }
@@ -957,6 +959,16 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 wb.agent.chat_dirty = true;
             }
+            RuntimeEvent::PermissionSuperseded { old, new, why } => {
+                // The old card is inert: its content is no longer what the agent asks.
+                if let Some(c) = wb.agent.cards.get_mut(&old)
+                    && c.answer.is_none()
+                {
+                    c.answer = Some(format!("Superseded: {why}{}", if new.is_some() { " (see the new request below)" } else { "" }));
+                }
+                wb.toasts.dismiss_key(&format!("agent.permission.{}", old.0));
+                wb.agent.chat_dirty = true;
+            }
             RuntimeEvent::PermissionResolved { id: pid } => {
                 if let Some(c) = wb.agent.cards.get_mut(&pid)
                     && c.answer.is_none()
@@ -1111,11 +1123,10 @@ fn register_commands(wb: &mut Workbench) {
     );
     c.register(
         Command::new("agent.denyPermission", "Deny Permission Request", |wb, _cx, a| {
+            // Deny always answers Deny (the agent's reject-once option, else `cancelled`),
+            // never an option chosen by position.
             let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
-            let deny = wb.agent.cards.get(&id).map(|c| c.prompt.default_option);
-            if let Some(i) = deny {
-                answer(wb, id, i);
-            }
+            answer(wb, id, &Choice::Deny);
         })
         .hidden(),
     );
@@ -1132,7 +1143,9 @@ fn register_commands(wb: &mut Workbench) {
             // Scripted tests only: bypasses the card's input guard on purpose to test the runtime path.
             let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
             let idx = a.get("option").and_then(Value::as_u64).unwrap_or(0) as usize;
-            answer(wb, id, idx);
+            if let Some(ch) = wb.agent.cards.get(&id).and_then(|c| c.prompt.options.get(idx)).map(|o| o.choice.clone()) {
+                answer(wb, id, &ch);
+            }
         })
         .test_only(),
     );
@@ -1205,6 +1218,10 @@ pub fn dump(wb: &Workbench) -> Value {
         "cards": a.cards.values().map(|c| json!({
             "id": c.prompt.id.0, "title": c.prompt.title, "facts": c.prompt.facts, "claims": c.prompt.claims,
             "options": c.prompt.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
+            "kinds": c.prompt.options.iter().map(|o| o.choice.key()).collect::<Vec<_>>(),
+            "checked": c.prompt.facts, "reported": c.prompt.claims,
+            "toolCall": c.prompt.tool_call, "diff": chat::card_diff(c).iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
+            "diffSource": match c.prompt.diff_source { ferrum_agent::runtime::DiffSource::Ferrum => "ferrum", ferrum_agent::runtime::DiffSource::Agent => "agent", ferrum_agent::runtime::DiffSource::None => "none" },
             "default": c.prompt.default_option, "dangerous": c.prompt.dangerous, "agentSide": c.prompt.agent_side,
             "answer": c.answer, "shown": c.shown_at.is_some(),
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),

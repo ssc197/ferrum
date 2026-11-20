@@ -45,6 +45,7 @@ enum Act {
     History,
     Follow,
     Review,
+    ReviewTab,
     Input,
     Send,
     Stop,
@@ -59,7 +60,8 @@ enum Act {
     ToggleTool(String),
     ToggleThought(usize),
     Open(PathBuf, u32),
-    Card(PromptId, usize),
+    /// A card button: the prompt and the option's identity (never a position).
+    Card(PromptId, Choice),
     Copy(String),
     Refresh,
     ToggleActivity,
@@ -101,7 +103,11 @@ pub struct ChatView {
     transcript_rect: Rect,
     acts: Vec<(Rect, Act)>,
     hover: Option<usize>,
-    focus: Option<usize>,
+    /// The focused action, as an IDENTITY (`None` = the input). Re-resolved against the
+    /// actions of every paint: when that action is gone the focus returns to the input.
+    focus: Option<Act>,
+    /// Where the focus was last placed (only to tell equal actions apart).
+    focus_slot: usize,
     focused: bool,
     pressed: Option<(usize, Duration)>,
     expanded_tools: HashSet<String>,
@@ -112,7 +118,12 @@ pub struct ChatView {
     history: Vec<String>,
     hist_pos: Option<usize>,
     pub attachments: Vec<Attachment>,
-    card_moved: HashMap<PromptId, bool>,
+    /// The card button a deliberate focus move landed on after that card's input guard
+    /// (an allow option takes Enter only then). Cleared whenever the card is re-armed.
+    card_moved: Option<(PromptId, Choice)>,
+    /// What each card looked like when last painted (content signature, place on screen):
+    /// any change re-arms its input guard.
+    card_layout: HashMap<PromptId, (u64, [i32; 4])>,
     catchup_open: bool,
     last_width: f32,
     session_seen: Option<String>,
@@ -133,6 +144,7 @@ impl ChatView {
             acts: Vec::new(),
             hover: None,
             focus: None,
+            focus_slot: 0,
             focused: false,
             pressed: None,
             expanded_tools: HashSet::new(),
@@ -143,7 +155,8 @@ impl ChatView {
             history: Vec::new(),
             hist_pos: None,
             attachments: Vec::new(),
-            card_moved: HashMap::new(),
+            card_moved: None,
+            card_layout: HashMap::new(),
             catchup_open: false,
             last_width: 0.0,
             session_seen: None,
@@ -380,27 +393,29 @@ fn commands_in(hint: &str) -> Vec<String> {
     hint.split('`').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// Displayed permission options: (label, original index). "Always" is never offered for a
-/// dangerous action; deny / reject options come first.
-pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, usize, bool)> {
+/// Displayed permission options: (label, choice, needs a deliberate action), in the
+/// prompt's order, which option KINDS decide (Deny first; never the agent's order or
+/// labels). "Always Allow" is never offered for a dangerous action.
+pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, Choice, bool)> {
     let mut out = Vec::new();
-    for (i, o) in p.options.iter().enumerate() {
-        let (label, allows, always) = match &o.choice {
-            Choice::Deny => ("Deny".to_string(), false, false),
-            Choice::AllowOnce => ("Allow Once".to_string(), true, false),
-            Choice::AllowSession => ("Allow for This Chat Session (this exact target)".to_string(), true, true),
-            Choice::Agent { kind, option_id: _ } => match kind {
-                PermissionKind::AllowOnce => ("Allow Once".to_string(), true, false),
-                PermissionKind::AllowAlways => (format!("Always Allow (kept by {agent})"), true, true),
-                PermissionKind::RejectOnce => ("Deny".to_string(), false, false),
-                PermissionKind::RejectAlways => ("Always Deny".to_string(), false, true),
-                PermissionKind::Other(_) => (o.label.clone(), false, false),
+    for o in &p.options {
+        let label = match &o.choice {
+            Choice::Deny => "Deny".to_string(),
+            Choice::AllowOnce => "Allow Once".to_string(),
+            Choice::AllowSession => "Allow for This Chat Session (this exact target)".to_string(),
+            Choice::Agent { kind, .. } => match kind {
+                PermissionKind::AllowOnce => "Allow Once".to_string(),
+                PermissionKind::AllowAlways => format!("Always Allow (kept by {agent})"),
+                PermissionKind::RejectOnce => "Deny".to_string(),
+                PermissionKind::RejectAlways => format!("Always Deny (kept by {agent})"),
+                PermissionKind::Other(_) => o.label.clone(),
             },
         };
-        if always && allows && p.dangerous {
+        let always_allow = matches!(&o.choice, Choice::AllowSession | Choice::Agent { kind: PermissionKind::AllowAlways, .. });
+        if always_allow && p.dangerous {
             continue;
         }
-        out.push((label, i, allows));
+        out.push((label, o.choice.clone(), o.choice.needs_deliberate()));
     }
     out
 }
@@ -414,7 +429,24 @@ impl ChatView {
     }
 
     fn is_hot(&self, i: usize) -> bool {
-        self.hover == Some(i) || (self.focused && self.focus == Some(i))
+        self.hover == Some(i) || self.is_focus(i)
+    }
+
+    /// Is action `i` (of this paint) the focused one?
+    fn is_focus(&self, i: usize) -> bool {
+        self.focused && self.focus.is_some() && self.acts.get(i).map(|a| &a.1) == self.focus.as_ref()
+    }
+
+    /// The index of the focused action in this paint's actions (of equal actions, the one
+    /// nearest to where the focus was last placed).
+    fn focus_index(&self) -> Option<usize> {
+        let f = self.focus.as_ref()?;
+        self.acts.iter().enumerate().filter(|(_, (_, a))| a == f).map(|(i, _)| i).min_by_key(|i| i.abs_diff(self.focus_slot))
+    }
+
+    fn focus_at(&mut self, i: Option<usize>) {
+        self.focus = i.and_then(|i| self.acts.get(i)).map(|a| a.1.clone());
+        self.focus_slot = i.unwrap_or(0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,7 +457,7 @@ impl ChatView {
         let hot = self.is_hot(i) && enabled;
         let (bg, fg) = if primary { (if hot { th.button_hover_bg } else { th.button_bg }, th.button_fg) } else { (if hot { th.list_hover_bg.lerp(th.fg, 0.1) } else { th.button_secondary_bg }, th.button_secondary_fg) };
         scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.45) });
-        if self.focused && self.focus == Some(i) {
+        if self.is_focus(i) {
             scene.border(r.inset(-1.0), 1.0, 3.0, th.focus_border);
         }
         let l = shape(cx, label, m.ui, if enabled { fg } else { fg.fade(0.5) });
@@ -438,7 +470,7 @@ impl ChatView {
         if self.is_hot(i) || active {
             scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, if active { 0.16 } else { 0.08 }));
         }
-        if self.focused && self.focus == Some(i) {
+        if self.is_focus(i) {
             scene.border(r, 1.0, 3.0, th.focus_border);
         }
         draw(scene, r.inset(r.w * 0.22), if active { th.fg } else { th.icon_fg });
@@ -555,7 +587,7 @@ impl SidebarView for ChatView {
         // ---- title row
         let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
         let (_, review_tab) = super::review::paint_container_tabs(wb, scene, cx, title, false);
-        self.push(review_tab, Act::Review);
+        self.push(review_tab, Act::ReviewTab);
         let b = m.px(22.0);
         let mut x = title.right() - m.px(8.0) - b;
         let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
@@ -613,7 +645,7 @@ impl SidebarView for ChatView {
             if s.is_hot(i) {
                 scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, 0.08));
             }
-            if s.focused && s.focus == Some(i) {
+            if s.is_focus(i) {
                 scene.border(r, 1.0, 3.0, th.focus_border);
             }
             scene.draw_text_line(&l, Point::new(r.x + m.px(5.0), r.y), r.h);
@@ -752,22 +784,22 @@ impl SidebarView for ChatView {
         scene.pop_clip();
 
         // focus requested from outside (toast "Show Request")
-        if let Some(pid) = wb.agent.focus_card.take() {
-            let default = wb.agent.cards.get(&pid).map(|c| c.prompt.default_option).unwrap_or(0);
-            if let Some(i) = self.acts.iter().position(|(_, a)| *a == Act::Card(pid, default)) {
-                self.focus = Some(i);
-                self.input.set_focused(false);
-            }
-        }
-        if let Some(f) = self.focus
-            && f >= self.acts.len()
+        if let Some(pid) = wb.agent.focus_card.take()
+            && self.acts.iter().any(|(_, a)| *a == Act::Card(pid, Choice::Deny))
         {
+            // the request's Deny (the safe default); not a deliberate move
+            self.focus = Some(Act::Card(pid, Choice::Deny));
+            self.input.set_focused(false);
+        }
+        if self.focus.is_some() && self.focus_index().is_none() {
+            // the focused action is gone (answered card, scrolled away): back to the input
             self.focus = None;
+            self.input.set_focused(focused);
         }
         // mirror for dump-state
         wb.agent.view_state = json!({
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
-            "focus": self.focus.and_then(|i| self.acts.get(i)).map(|(_, a)| a.label()),
+            "focus": self.focus.as_ref().map(Act::label),
             "input": self.input.text(),
             "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
             "scroll": self.scroll,
@@ -799,7 +831,7 @@ impl SidebarView for ChatView {
                     }
                     Some(i) => {
                         self.pressed = Some((i, now));
-                        self.focus = Some(i);
+                        self.focus_at(Some(i));
                         self.input.set_focused(false);
                     }
                     None => {}
@@ -843,13 +875,14 @@ impl SidebarView for ChatView {
                     }
                     Key::Tab => {
                         let order: Vec<usize> = (0..n).filter(|&i| self.acts[i].1.focusable()).collect();
-                        let pos = self.focus.and_then(|f| order.iter().position(|&o| o == f));
-                        self.focus = match (pos, mods.shift) {
+                        let pos = self.focus_index().and_then(|f| order.iter().position(|&o| o == f));
+                        let to = match (pos, mods.shift) {
                             (None, false) => order.first().copied(),
                             (None, true) => order.last().copied(),
                             (Some(p), false) => order.get(p + 1).copied(),
                             (Some(p), true) => if p == 0 { None } else { order.get(p - 1).copied() },
                         };
+                        self.focus_at(to);
                         self.note_focus_move(wb, now);
                         self.input.set_focused(self.focus.is_none());
                         cx.request_redraw();
@@ -857,20 +890,22 @@ impl SidebarView for ChatView {
                     }
                     _ => {}
                 }
-                if let Some(f) = self.focus {
+                if let Some(f) = self.focus_index() {
                     match key {
                         Key::Up | Key::Left => {
-                            self.focus = (0..f).rev().find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            let to = (0..f).rev().find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            self.focus_at(to);
                             self.note_focus_move(wb, now);
                         }
                         Key::Down | Key::Right => {
-                            self.focus = (f + 1..n).find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            let to = (f + 1..n).find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            self.focus_at(to);
                             self.note_focus_move(wb, now);
                         }
                         Key::Enter | Key::Char(' ') => {
                             if let Some((_, act)) = self.acts.get(f).cloned() {
-                                if let Act::Card(pid, idx) = &act
-                                    && !card_key_ok(wb, *pid, *idx, self.card_moved.get(pid).copied().unwrap_or(false), now)
+                                if let Act::Card(pid, choice) = &act
+                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&(*pid, choice.clone())), now)
                                 {
                                     return true;
                                 }
@@ -957,7 +992,7 @@ impl SidebarView for ChatView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "input": self.input.text(), "focus": self.focus.and_then(|i| self.acts.get(i)).map(|(_, a)| a.label()) })
+        json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label) })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -971,23 +1006,24 @@ fn card_press_ok(wb: &Workbench, pid: PromptId, pressed_at: Duration) -> bool {
     c.answer.is_none() && c.shown_at.is_some_and(|s| pressed_at >= s + crate::modal::INPUT_GUARD)
 }
 
-/// Enter on a card option: after the guard; an allow option only after a focus move made
-/// after the guard.
-fn card_key_ok(wb: &Workbench, pid: PromptId, idx: usize, moved_after_guard: bool, now: Duration) -> bool {
+/// Enter on a card option: after the guard; an option that may allow only when a
+/// deliberate focus move made after the guard landed on exactly this option.
+fn card_key_ok(wb: &Workbench, pid: PromptId, choice: &Choice, moved_here_after_guard: bool, now: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
     if c.answer.is_some() || c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD) {
         return false;
     }
-    let allows = c.prompt.options.get(idx).is_some_and(|o| o.choice.allows());
-    !allows || moved_after_guard
+    !choice.needs_deliberate() || moved_here_after_guard
 }
 
 impl ChatView {
+    /// A focus move by the user (Tab / arrows): deliberate when made after the card's guard.
     fn note_focus_move(&mut self, wb: &Workbench, now: Duration) {
-        if let Some(Act::Card(pid, _)) = self.focus.and_then(|f| self.acts.get(f)).map(|a| a.1.clone()) {
+        self.card_moved = None;
+        if let Some(Act::Card(pid, choice)) = self.focus.clone() {
             let after = wb.agent.cards.get(&pid).and_then(|c| c.shown_at).is_some_and(|s| now >= s + crate::modal::INPUT_GUARD);
             if after {
-                self.card_moved.insert(pid, true);
+                self.card_moved = Some((pid, choice));
             }
         }
     }
@@ -997,7 +1033,7 @@ impl ChatView {
             Act::NewChat => super::new_chat(wb, cx),
             Act::History => show_history(wb, cx),
             Act::Follow => super::follow::toggle(wb, cx),
-            Act::Review => super::review::open_last(wb, cx),
+            Act::Review | Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
             Act::Send => submit_from_view_inner(self, wb, cx, None),
             Act::Stop => {
@@ -1032,7 +1068,7 @@ impl ChatView {
                     wb.focus = crate::workbench::Focus::Aux;
                 }
             }
-            Act::Card(pid, idx) => super::answer(wb, pid, idx),
+            Act::Card(pid, choice) => super::answer(wb, pid, &choice),
             Act::Copy(t) => cx.clipboard_set(t),
             Act::Refresh => super::ensure_detect(wb, true),
             Act::ToggleActivity => self.activity_open = !self.activity_open,
@@ -1124,7 +1160,7 @@ impl ChatView {
         if self.is_hot(k) {
             scene.fill_rect(head, th.list_hover_bg);
         }
-        if self.focused && self.focus == Some(k) {
+        if self.is_focus(k) {
             scene.border(head, 1.0, 0.0, th.focus_border);
         }
         icons::draw(scene, if self.activity_open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(head.x + m.px(4.0), head.y + m.px(4.0), m.px(16.0), m.px(16.0)), th.icon_fg);
@@ -1171,7 +1207,7 @@ impl ChatView {
                 if k != usize::MAX && self.is_hot(k) {
                     scene.fill_rect(rr, th.list_hover_bg);
                 }
-                if k != usize::MAX && self.focused && self.focus == Some(k) {
+                if k != usize::MAX && self.is_focus(k) {
                     scene.border(rr, 1.0, 0.0, th.focus_border);
                 }
                 if let Some(s) = status {
@@ -1322,7 +1358,10 @@ impl ChatView {
         let total: f32 = heights.iter().sum::<f32>() + m.px(12.0);
         self.content_h = total;
         let max = (total - tr.h).max(0.0);
-        if self.stick_bottom {
+        // A pending request already on screen holds the scroll: new output below it never
+        // moves it (a move would re-arm its guard, see below).
+        let hold = wb.agent.cards.values().any(|c| c.session == sid && c.answer.is_none() && c.shown_at.is_some());
+        if self.stick_bottom && !hold {
             self.scroll = max;
         }
         self.scroll = self.scroll.clamp(0.0, max);
@@ -1330,6 +1369,7 @@ impl ChatView {
         let x = tr.x + pad;
         self.shown_cards.clear();
         let mut newly_shown: Vec<PromptId> = Vec::new();
+        let mut rearm: Vec<PromptId> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
             let h = heights[ri];
             let visible = y + h >= tr.y && y <= tr.bottom();
@@ -1341,7 +1381,7 @@ impl ChatView {
                             let br = Rect::new(x, y + m.px(2.0), cw, m.px(26.0));
                             let k = self.push(br, Act::CatchupToggle);
                             scene.fill_rounded(br, 3.0, th.get("editorInfo.background", th.info_icon.fade(0.15)));
-                            if self.is_hot(k) || (self.focused && self.focus == Some(k)) {
+                            if self.is_hot(k) || self.is_focus(k) {
                                 scene.border(br, 1.0, 3.0, th.focus_border);
                             }
                             let l = fit(cx, &catchup_text(&c), m.ui_small + 1.0, th.fg, cw - m.px(34.0));
@@ -1393,7 +1433,7 @@ impl ChatView {
                             if self.is_hot(k) {
                                 scene.fill_rounded(rr, 3.0, th.list_hover_bg);
                             }
-                            if self.focused && self.focus == Some(k) {
+                            if self.is_focus(k) {
                                 scene.border(rr, 1.0, 3.0, th.focus_border);
                             }
                             let open = self.expanded_thoughts.contains(i);
@@ -1417,8 +1457,17 @@ impl ChatView {
                                 // The guard starts when the card is first on screen.
                                 newly_shown.push(*pid);
                             }
+                            // Any change of what the card shows or where it is re-arms its
+                            // guard and forgets a deliberate focus move made on it.
+                            let key = (c.prompt.sig, [x.round() as i32, y.round() as i32, cw.round() as i32, h.round() as i32]);
+                            if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
+                                rearm.push(*pid);
+                            }
                             let mut c = c;
                             c.shown_at = c.shown_at.or(Some(now));
+                            if rearm.contains(pid) {
+                                c.shown_at = Some(now);
+                            }
                             self.paint_card(wb, scene, cx, Rect::new(x, y, cw, h), &c, now);
                         }
                     }
@@ -1437,7 +1486,7 @@ impl ChatView {
                                 let rr = Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0));
                                 if let Some(lc) = loc {
                                     let k = self.push(rr, Act::Open(lc.path.clone(), lc.lines.map_or(1, |r| r.start + 1)));
-                                    if self.is_hot(k) || (self.focused && self.focus == Some(k)) {
+                                    if self.is_hot(k) || self.is_focus(k) {
                                         scene.fill_rect(rr, th.list_hover_bg);
                                     }
                                 }
@@ -1491,10 +1540,15 @@ impl ChatView {
             }
             y += h;
         }
-        for pid in newly_shown {
+        for pid in newly_shown.into_iter().chain(rearm.iter().copied()) {
             if let Some(c) = wb.agent.cards.get_mut(&pid) {
                 c.shown_at = Some(now);
             }
+        }
+        if let Some((pid, _)) = &self.card_moved
+            && rearm.contains(pid)
+        {
+            self.card_moved = None;
         }
     }
 
@@ -1506,7 +1560,7 @@ impl ChatView {
         if self.is_hot(k) {
             scene.fill_rounded(row, 3.0, th.list_hover_bg);
         }
-        if self.focused && self.focus == Some(k) {
+        if self.is_focus(k) {
             scene.border(row, 1.0, 3.0, th.focus_border);
         }
         let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
@@ -1524,7 +1578,7 @@ impl ChatView {
             let ll = fit(cx, &t, m.ui_small, link_c, lw);
             let lr = Rect::new(row.x + m.px(26.0) + tl.width(), row.y, ll.width(), row.h);
             let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));
-            if self.is_hot(kk) || (self.focused && self.focus == Some(kk)) {
+            if self.is_hot(kk) || self.is_focus(kk) {
                 scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(5.0), lr.w, 1.0), link_c);
             }
             scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
@@ -1569,121 +1623,137 @@ impl ChatView {
         scene.draw_text_line(&t, Point::new(x, y), m.px(22.0));
         y += m.px(26.0);
         if let Some(a) = &c.answer {
-            let l = shape(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg);
+            let l = fit(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg, inner);
             scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
             self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
             return;
         }
         let name = wb.agent.display_name(&c.conn);
-        let mut lines: Vec<(String, Color, bool)> = Vec::new();
-        lines.push(("Ferrum checked:".into(), th.desc_fg, true));
-        for f in &c.prompt.facts {
-            lines.push((format!("\u{2022} {f}"), if f.starts_with("Dangerous") { th.error_fg } else { th.fg }, false));
-        }
-        if c.prompt.agent_side {
-            lines.push((format!("Why you are asked: {name} asks before this kind of action in its current mode; it performs the action itself if you allow it (Ferrum relays the answer)."), th.desc_fg, false));
-        } else {
-            lines.push(("Why you are asked: Ferrum's policy for this action (see the facts above).".into(), th.desc_fg, false));
-        }
-        if !c.prompt.claims.is_empty() {
-            lines.push((format!("{name} says (its own words):"), th.desc_fg, true));
-            for cl in &c.prompt.claims {
-                lines.push((format!("\u{201c}{}\u{201d}", cl.trim_start_matches("Agent says: ")), th.desc_fg, false));
-            }
-        }
-        let st_fg = th.fg;
-        for (text, col, bold) in lines {
-            let st = markdown::Style { th, m: &m, fg: col, default_lang: None };
-            let mut blocks = markdown::plain(&text);
-            if bold && let Some(markdown::Block::Para(sp)) = blocks.first_mut() {
-                for s in sp.iter_mut() {
-                    s.bold = true;
+        for item in card_items(wb, c, &name) {
+            match item {
+                CardItem::Text(text, kind) => {
+                    let (col, bold) = match kind {
+                        TextKind::Head => (th.fg, true),
+                        TextKind::Fact => (if text.contains("Dangerous") || text.contains("OUTSIDE") { th.error_fg } else { th.fg }, false),
+                        TextKind::Claim => (th.desc_fg, false),
+                        TextKind::Note => (th.desc_fg, false),
+                    };
+                    let st = markdown::Style { th, m: &m, fg: col, default_lang: None };
+                    let mut blocks = markdown::plain(&text);
+                    if bold && let Some(markdown::Block::Para(sp)) = blocks.first_mut() {
+                        for s in sp.iter_mut() {
+                            s.bold = true;
+                        }
+                    }
+                    let l = markdown::layout(cx, &blocks, &st, inner);
+                    markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
+                    y += l.height + m.px(2.0);
+                }
+                CardItem::Diff(lines) => {
+                    let code = (m.editor_font - 1.5).max(8.0);
+                    let dh = lines.len().min(12) as f32 * m.px(17.0) + m.px(6.0);
+                    let dr = Rect::new(x, y + m.px(2.0), inner, dh);
+                    scene.fill_rounded(dr, 3.0, th.editor_bg);
+                    let mut yy = dr.y + m.px(3.0);
+                    scene.push_clip(dr);
+                    for (t, k) in lines.iter().take(12) {
+                        let bg = match k {
+                            '+' => th.git_added.fade(0.2),
+                            '-' => th.git_deleted.fade(0.2),
+                            _ => Color::TRANSPARENT,
+                        };
+                        if bg.a > 0.0 {
+                            scene.fill_rect(Rect::new(dr.x, yy, dr.w, m.px(17.0)), bg);
+                        }
+                        let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
+                        scene.draw_text_line(&l, Point::new(dr.x + m.px(6.0), yy), m.px(17.0));
+                        yy += m.px(17.0);
+                    }
+                    scene.pop_clip();
+                    y += dh + m.px(6.0);
                 }
             }
-            let l = markdown::layout(cx, &blocks, &st, inner);
-            markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
-            y += l.height + m.px(2.0);
-        }
-        let _ = st_fg;
-        // the diff the agent attached
-        let diff = card_diff(wb, c);
-        if !diff.is_empty() {
-            let code = (m.editor_font - 1.5).max(8.0);
-            let dh = diff.len().min(12) as f32 * m.px(17.0) + m.px(6.0);
-            let dr = Rect::new(x, y + m.px(2.0), inner, dh);
-            scene.fill_rounded(dr, 3.0, th.editor_bg);
-            let mut yy = dr.y + m.px(3.0);
-            scene.push_clip(dr);
-            for (t, k) in diff.iter().take(12) {
-                let bg = match k {
-                    '+' => th.git_added.fade(0.2),
-                    '-' => th.git_deleted.fade(0.2),
-                    _ => Color::TRANSPARENT,
-                };
-                if bg.a > 0.0 {
-                    scene.fill_rect(Rect::new(dr.x, yy, dr.w, m.px(17.0)), bg);
-                }
-                let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
-                scene.draw_text_line(&l, Point::new(dr.x + m.px(6.0), yy), m.px(17.0));
-                yy += m.px(17.0);
-            }
-            scene.pop_clip();
-            y += dh + m.px(6.0);
         }
         y += m.px(4.0);
-        match &c.answer {
-            Some(a) => {
-                let l = shape(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg);
-                scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
-                self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
+        let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
+        let opts = card_options(&c.prompt, &name);
+        let mut bx = x;
+        let bh = m.px(26.0);
+        let mut by = y;
+        let labels: Vec<String> = opts.iter().map(|o| o.0.clone()).collect();
+        for (label, choice, _) in opts {
+            let w = shape(cx, &label, m.ui, th.fg).width() + m.px(18.0);
+            if bx + w > x + inner && bx > x {
+                bx = x;
+                by += bh + m.px(4.0);
             }
-            None => {
-                let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
-                let opts = card_options(&c.prompt, &name);
-                let mut bx = x;
-                let bh = m.px(26.0);
-                let mut by = y;
-                let labels: Vec<String> = opts.iter().map(|o| o.0.clone()).collect();
-                for (label, idx, allows) in opts {
-                    let w = shape(cx, &label, m.ui, th.fg).width() + m.px(18.0);
-                    if bx + w > x + inner && bx > x {
-                        bx = x;
-                        by += bh + m.px(4.0);
-                    }
-                    let br = Rect::new(bx, by, w.min(inner), bh);
-                    let primary = !allows && idx == c.prompt.default_option;
-                    self.button(scene, cx, wb, br, &label, Act::Card(c.prompt.id, idx), primary, !guarded);
-                    bx += w + m.px(6.0);
-                }
-                if labels.iter().any(|l| l.starts_with("Always Allow")) {
-                    let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself (it says: {}).", c.prompt.options.iter().find(|o| matches!(o.choice, Choice::Agent { kind: PermissionKind::AllowAlways, .. })).map(|o| o.label.split('\u{201c}').nth(1).unwrap_or("").trim_end_matches(['\u{201d}', ')']).to_string()).unwrap_or_default()), m.ui_small, th.desc_fg, inner);
-                    scene.draw_text_line(&l, Point::new(x, by + bh + m.px(4.0)), m.px(18.0));
-                }
-                self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
-            }
+            let br = Rect::new(bx, by, w.min(inner), bh);
+            let primary = choice == Choice::Deny;
+            self.button(scene, cx, wb, br, &label, Act::Card(c.prompt.id, choice), primary, !guarded);
+            bx += w + m.px(6.0);
         }
+        if labels.iter().any(|l| l.starts_with("Always")) {
+            let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.ui_small, th.desc_fg, inner);
+            scene.draw_text_line(&l, Point::new(x, by + bh + m.px(4.0)), m.px(18.0));
+        }
+        self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
     }
 }
 
-fn card_diff(wb: &Workbench, c: &super::Card) -> Vec<(String, char)> {
-    let Some(rt) = wb.agent.rt(&c.conn) else { return vec![] };
-    let Some(s) = rt.session(&c.session) else { return vec![] };
-    // the newest tool call of the card's turn with diff content that is not finished
-    let mut out = Vec::new();
-    for t in s.tool_calls.values() {
-        if t.status.as_ref().is_some_and(|x| x.is_final()) {
-            continue;
+/// What a card shows, in order (also its height).
+enum CardItem {
+    Text(String, TextKind),
+    Diff(Vec<(String, char)>),
+}
+
+#[derive(Clone, Copy)]
+enum TextKind {
+    Head,
+    Fact,
+    Claim,
+    Note,
+}
+
+/// The card's content: "Ferrum checked" (computed by Ferrum from ground truth, with the
+/// diff Ferrum recomputed when it could), "The agent reports" (its title, command text and
+/// diff, unchecked), and why it asks. The diff is the card's OWN tool call's, or none.
+fn card_items(_wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
+    use ferrum_agent::runtime::DiffSource;
+    let p = &c.prompt;
+    let mut out = vec![CardItem::Text("Ferrum checked".into(), TextKind::Head)];
+    for f in &p.facts {
+        out.push(CardItem::Text(format!("\u{2022} {f}"), TextKind::Fact));
+    }
+    if p.diff_source == DiffSource::Ferrum && !p.diff.is_empty() {
+        out.push(CardItem::Diff(p.diff.clone()));
+    }
+    if p.agent_side {
+        out.push(CardItem::Text(format!("{name} reports (not checked by Ferrum)"), TextKind::Head));
+        if p.claims.is_empty() {
+            out.push(CardItem::Text("\u{2022} nothing beyond the tool kind".into(), TextKind::Claim));
         }
-        for cont in t.content.iter().flatten() {
-            if let ToolContent::Diff { old_text, new_text, .. } = cont {
-                out.extend(diff_lines(old_text.as_deref().unwrap_or(""), new_text, 4));
-            }
+        for cl in &p.claims {
+            out.push(CardItem::Text(format!("\u{2022} {cl}"), TextKind::Claim));
         }
-        if !out.is_empty() {
-            break;
+        if p.diff_source == DiffSource::Agent && !p.diff.is_empty() {
+            out.push(CardItem::Diff(p.diff.clone()));
         }
+        out.push(CardItem::Text(
+            format!("Why you are asked: {name} asks before this kind of action in its current mode. If you allow it, {name} performs the action itself; if you deny it, Ferrum relies on {name} honouring the answer."),
+            TextKind::Note,
+        ));
+    } else {
+        for cl in &p.claims {
+            out.push(CardItem::Text(format!("\u{2022} {cl}"), TextKind::Claim));
+        }
+        out.push(CardItem::Text("Why you are asked: Ferrum's policy for this action (see the checks above). Ferrum performs it only if you allow it.".into(), TextKind::Note));
     }
     out
+}
+
+/// The diff a card shows: its own tool call's (captured when the request arrived), or none.
+pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
+    c.prompt.diff.clone()
 }
 
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
@@ -1694,23 +1764,27 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     let inner = cw - m.px(20.0);
     let mut h = m.px(8.0) + m.px(26.0);
     let ui_h = (m.ui * 1.5).round();
-    let mut texts: Vec<String> = vec!["Ferrum checked:".into()];
-    texts.extend(c.prompt.facts.iter().map(|f| format!("\u{2022} {f}")));
-    texts.push("Why you are asked: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".into());
-    if !c.prompt.claims.is_empty() {
-        texts.push("says".into());
-        texts.extend(c.prompt.claims.iter().cloned());
-    }
     let st = markdown::Style { th: &wb.theme, m: &m, fg: wb.theme.fg, default_lang: None };
-    for t in texts {
-        h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0);
+    let name = wb.agent.display_name(&c.conn);
+    for item in card_items(wb, c, &name) {
+        match item {
+            CardItem::Text(t, _) => h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0),
+            CardItem::Diff(lines) => h += lines.len().min(12) as f32 * m.px(17.0) + m.px(14.0),
+        }
     }
-    let d = card_diff(wb, c).len().min(12);
-    if d > 0 {
-        h += d as f32 * m.px(17.0) + m.px(14.0);
+    // the option rows, wrapped like the paint does
+    let mut rows = 1.0;
+    let mut bx = 0.0;
+    for (label, _, _) in card_options(&c.prompt, &name) {
+        let w = cx.text().shape(&label, FontId::UI, m.ui, wb.theme.fg).width() + m.px(18.0);
+        if bx + w > inner && bx > 0.0 {
+            rows += 1.0;
+            bx = 0.0;
+        }
+        bx += w + m.px(6.0);
     }
-    let rows = if c.answer.is_some() { 1.0 } else { (card_options(&c.prompt, "").len() as f32 / 2.0).ceil().max(1.0) };
-    h + m.px(4.0) + rows * m.px(30.0) + m.px(16.0) + if c.prompt.dangerous { 0.0 } else { m.px(20.0) }
+    let always = card_options(&c.prompt, &name).iter().any(|o| o.0.starts_with("Always"));
+    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 }
 }
 
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
