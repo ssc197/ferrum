@@ -93,6 +93,8 @@ pub struct Tracker {
     pub ticks: u64,
     pub max_batch: usize,
     pub events_seen: u64,
+    /// Files whose change landed before their document had loaded (not revertable here).
+    pub late: std::collections::BTreeSet<PathBuf>,
 }
 
 /// A reload being applied for the agent: what the edit path needs, and what to record.
@@ -108,7 +110,7 @@ pub struct ReloadToken {
 
 impl Tracker {
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.expect.is_empty()
     }
     pub fn pending_len(&self) -> usize {
         self.pending.len()
@@ -131,6 +133,7 @@ impl Tracker {
         json!({
             "pending": self.pending.len(),
             "expect": self.expect.len(),
+            "late": self.late.len(),
             "processed": self.processed,
             "ticks": self.ticks,
             "maxBatch": self.max_batch,
@@ -214,6 +217,7 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
                     super::flag_turn(wb, &conn, turn, format!("changed {} on disk while it had your unsaved changes: your changes were kept (resolve the conflict to see the agent's version)", display(&e.path)));
                 } else {
                     wb.agent.attribution.expect.insert(id, obs);
+                    arm = true;
                 }
             }
             _ => {
@@ -322,6 +326,16 @@ pub fn process(wb: &mut Workbench) -> bool {
     let now = ferrum_agent::util::now_ms();
     let t = &mut wb.agent.attribution;
     t.ticks += 1;
+    // An open document whose reload never came: the store loaded the file AFTER the agent
+    // wrote it (a document Ferrum opened when the agent announced the edit, but the write
+    // was faster). Its earlier text is unknown: observed and listed, not revertable here.
+    let stale: Vec<DocId> = t.expect.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 1500).map(|(d, _)| *d).collect();
+    for d in stale {
+        if let Some(o) = t.expect.remove(&d) {
+            t.late.insert(o.path.clone());
+            t.pending.insert(o.path.clone(), Observation { at_ms: 0, ..o });
+        }
+    }
     // Give the agent's tool-call report a moment to arrive (it may come right after the write).
     let ready: Vec<PathBuf> = t.pending.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 80).map(|(p, _)| p.clone()).take(BATCH).collect();
     t.max_batch = t.max_batch.max(ready.len());
@@ -380,6 +394,14 @@ pub fn process(wb: &mut Workbench) -> bool {
         }
         if let Some(rt) = wb.agent.conns.get_mut(&obs.conn).and_then(|c| c.rt.as_mut()) {
             rt.record_disk_event(obs.turn, kind, tool.as_deref());
+        }
+        if wb.agent.attribution.late.remove(&obs.path) {
+            super::flag_turn(
+                wb,
+                &obs.conn,
+                obs.turn,
+                "some files changed on disk before Ferrum had loaded their previous text: they are in the activity but cannot be reviewed or reverted here".into(),
+            );
         }
         wb.agent.attribution.record(&obs, kind_s, Verdict::Agent { tool, by_content });
         wb.agent.chat_dirty = true;

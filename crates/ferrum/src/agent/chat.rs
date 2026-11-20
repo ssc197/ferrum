@@ -65,7 +65,6 @@ enum Act {
     ToggleActivity,
     CatchupToggle,
     CatchupDismiss,
-    ResumeFollow,
 }
 
 impl Act {
@@ -368,7 +367,7 @@ fn commands_in(hint: &str) -> Vec<String> {
 
 /// Displayed permission options: (label, original index). "Always" is never offered for a
 /// dangerous action; deny / reject options come first.
-fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, usize, bool)> {
+pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, usize, bool)> {
     let mut out = Vec::new();
     for (i, o) in p.options.iter().enumerate() {
         let (label, allows, always) = match &o.choice {
@@ -536,8 +535,8 @@ impl SidebarView for ChatView {
 
         // ---- title row
         let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
-        let tl = shape(cx, "CHAT", m.ui_small, th.sidebar_title_fg);
-        scene.draw_text_line(&tl, Point::new(title.x + m.px(20.0), title.y), title.h);
+        let (_, review_tab) = super::review::paint_container_tabs(wb, scene, cx, title, false);
+        self.push(review_tab, Act::Review);
         let b = m.px(22.0);
         let mut x = title.right() - m.px(8.0) - b;
         let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
@@ -1009,7 +1008,6 @@ impl ChatView {
             Act::ToggleActivity => self.activity_open = !self.activity_open,
             Act::CatchupToggle => self.catchup_open = !self.catchup_open,
             Act::CatchupDismiss => wb.agent.catchup = None,
-            Act::ResumeFollow => super::follow::resume(wb, cx),
         }
         wb.agent.chat_dirty = true;
         cx.request_redraw();

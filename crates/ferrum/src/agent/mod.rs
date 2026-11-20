@@ -143,7 +143,6 @@ pub struct AgentService {
     last_chat_frame_ms: u64,
     repaint_armed: bool,
     pub want_work_timer: bool,
-    work_armed: bool,
     /// Catch-up: when the user stopped looking (window unfocused / chat hidden) while an
     /// agent worked; the banner shows what happened since.
     pub away_since: Option<u64>,
@@ -188,7 +187,6 @@ impl Default for AgentService {
             last_chat_frame_ms: 0,
             repaint_armed: false,
             want_work_timer: false,
-            work_armed: false,
             away_since: None,
             catchup: None,
             status_shown: (String::new(), 0),
@@ -244,6 +242,8 @@ pub fn install(wb: &mut Workbench) {
     wb.agent.installed = true;
     reload_settings(wb);
     wb.register_aux_view(Box::new(chat::ChatView::new()));
+    wb.register_aux_view(Box::new(review::ReviewView::new()));
+    wb.file_decorations.insert(0, Box::new(follow::AgentFileDecorations::new(wb.agent.decor.clone())));
     wb.add_extension(Box::new(follow::AgentDecorations::new(wb.agent.decor.clone())));
     register_commands(wb);
 }
@@ -569,7 +569,12 @@ pub fn answer(wb: &mut Workbench, id: PromptId, index: usize) {
     if card.answer.is_some() {
         return;
     }
-    let label = card.prompt.options.get(index).map(|o| o.label.clone()).unwrap_or_default();
+    let name = wb.agent.display_name(&card.conn);
+    let label = chat::card_options(&card.prompt, &name)
+        .into_iter()
+        .find(|o| o.1 == index)
+        .map(|o| o.0)
+        .unwrap_or_else(|| card.prompt.options.get(index).map(|o| o.label.clone()).unwrap_or_default());
     with_rt(wb, &card.conn, |rt, wb| rt.answer(id, index, &mut host::AppHost { wb }));
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
@@ -987,6 +992,19 @@ pub fn reload_context(wb: &mut Workbench, doc: crate::docs::DocId, new: &ferrum_
 
 fn register_commands(wb: &mut Workbench) {
     let c = &mut wb.commands;
+    c.register(
+        Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
+            wb.aux.visible = !wb.aux.visible;
+            if wb.aux.visible {
+                wb.focus_aux(cx);
+                ensure_detect(wb, false);
+            } else if wb.focus == crate::workbench::Focus::Aux {
+                wb.focus_editor(cx);
+            }
+        })
+        .category("View"),
+    );
+    c.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
     c.register(Command::new("workbench.action.chat.open", "Open Chat", |wb, cx, _| open_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
@@ -1146,6 +1164,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "options": c.prompt.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
             "default": c.prompt.default_option, "dangerous": c.prompt.dangerous, "agentSide": c.prompt.agent_side,
             "answer": c.answer, "shown": c.shown_at.is_some(),
+            "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
         "attribution": a.attribution.dump(),

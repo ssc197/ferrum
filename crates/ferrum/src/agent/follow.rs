@@ -126,6 +126,8 @@ pub struct Decor {
     pub active: bool,
     /// Where the agent is (smoothed follow target).
     pub loc: Option<(PathBuf, Range<u32>, Doing)>,
+    /// Rows of hunks nobody marked reviewed yet (current coordinates).
+    pub unread: HashMap<PathBuf, Vec<Range<u32>>>,
 }
 
 /// The selected agent's current (running or last) chat turn.
@@ -405,6 +407,13 @@ impl EditorExtension for AgentDecorations {
     fn gutter(&self, doc: &Document, rows: Range<u32>, out: &mut Vec<GutterDecoration>) {
         let d = self.decor.borrow();
         let Some(p) = doc.path() else { return };
+        if let Some(u) = d.unread.get(p) {
+            for r in u {
+                for row in r.start.max(rows.start)..r.end.min(rows.end) {
+                    out.push(GutterDecoration { row, lane: GutterLane::Change, mark: GutterMark::Dot(Color::rgb(0x3794ff)) });
+                }
+            }
+        }
         let Some(f) = d.files.get(p) else { return };
         let fade = if d.active { 0.9 } else { 0.45 };
         for r in &f.read_lines {

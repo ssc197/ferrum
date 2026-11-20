@@ -1,30 +1,783 @@
-//! The Review surface. See the module docs once implemented.
+//! The Review surface (the agent-change review layer;
+//! layer"; deterministic, no model calls): a second view of the Secondary Side Bar
+//! container ("REVIEW", next to "CHAT"), because in VS Code the changes of a chat editing
+//! session are reviewed in the chat's own container (changed-files list with Keep / Undo,
+//! hunks in the editor), not in Source Control, which shows the repository's state.
+//!
+//! For a turn (the last one by default, any earlier one of the session from the turn
+//! picker): the files it changed ORDERED BY RISK with the reasons; provable
+//! formatting-only / rename-only / moved-code changes collapsed into one line each; per
+//! hunk an inline diff with Mark Reviewed (explicit; a later edit of a hunk changes its
+//! content key, so it is unread again), the evidence block worded as facts and non-facts
+//! as `ferrum_agent::review` provides them, the agent's own summary shown as a CLAIM;
+//! Keep, Revert This Turn (the op log's cross-file group revert; refused with the
+//! conflicting later edits listed when it cannot be undone alone; the side effects a revert
+//! does not undo are always listed), revert one file (its group alone) or one hunk (a
+//! version-checked replacement of the hunk), and Replay (scrub through the turn's steps;
+//! each step's document state from `Buffer::version_at`, "not available" when evicted).
+//! Unread state lives for the window's session (`ReviewState` keys are stable FNV
+//! content keys); nothing of it survives a restart.
 
-use ferrum_gfx::Cx;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ferrum_agent::activity::TurnId;
+use ferrum_agent::review::{self as rv, Class, FileChange, HunkKey, Revertable, TurnReview};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
+use ferrum_text::oplog::{Author, EditContext, GroupId};
 use serde_json::{Value, json};
 
-use crate::workbench::Workbench;
+use crate::docs::bus::EditOrigin;
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::notify::{Level, ToastAction};
+use crate::workbench::views::SidebarView;
+use crate::workbench::{UndoGroup, Workbench};
+
+pub const REVIEW_ID: &str = "workbench.view.agentReview";
+
+/// Review data of one turn, recomputed when a document of the turn changed.
+#[derive(Clone)]
+pub struct Computed {
+    pub conn: String,
+    pub turn: TurnId,
+    pub group: GroupId,
+    pub review: Arc<TurnReview>,
+    pub evidence: Vec<rv::Evidence>,
+    pub side_effects: Vec<String>,
+    pub revert: Vec<(PathBuf, Revertable)>,
+    pub missing: Vec<(PathBuf, String)>,
+    pub claim: Option<String>,
+    sig: u64,
+}
 
 #[derive(Default)]
 pub struct ReviewState {
-    pub selected_turn: Option<ferrum_agent::activity::TurnId>,
+    pub selected_turn: Option<TurnId>,
     generation: u64,
+    pub state: rv::ReviewState,
+    pub cache: Option<Computed>,
+    pub last_action: Option<String>,
+    pub replay_step: Option<usize>,
 }
 
 impl ReviewState {
     pub fn invalidate(&mut self) {
         self.generation += 1;
+        self.cache = None;
     }
 }
 
-pub fn open_last(wb: &mut Workbench, cx: &mut Cx) {
-    super::open_chat(wb, cx);
+struct Lookup<'a>(&'a crate::docs::DocStore);
+impl ferrum_agent::replay::DocLookup for Lookup<'_> {
+    fn buffer(&self, path: &Path) -> Option<&ferrum_text::Buffer> {
+        self.0.by_path(path).and_then(|i| self.0.get(i)).map(|d| &d.buffer)
+    }
 }
 
-pub fn revert_turn_cmd(_wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {}
-pub fn keep_turn_cmd(_wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {}
-pub fn replay_cmd(_wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {}
+/// The turn under review: (conn, turn).
+fn target(wb: &Workbench) -> Option<(String, TurnId)> {
+    let id = wb.agent.selected.clone();
+    let rt = wb.agent.rt(&id)?;
+    let sid = wb.agent.conns.get(&id)?.session.clone();
+    let turns: Vec<_> = rt.turns().iter().filter(|t| super::is_chat_turn(rt, t.id) && sid.as_ref().is_none_or(|s| *s == t.session)).collect();
+    let t = match wb.agent.review.selected_turn {
+        Some(t) => turns.iter().find(|x| x.id == t).copied(),
+        None => turns.iter().rev().find(|t| !t.files.is_empty()).copied().or(turns.last().copied()),
+    }?;
+    Some((id, t.id))
+}
+
+fn rel_of(root: Option<&Path>, p: &Path) -> String {
+    match root.and_then(|r| p.strip_prefix(r).ok()) {
+        Some(r) => r.to_string_lossy().replace('\\', "/"),
+        None => p.display().to_string(),
+    }
+}
+
+/// Compute (or reuse) the review of the target turn.
+pub fn compute(wb: &mut Workbench) -> Option<Computed> {
+    let (conn, turn) = target(wb)?;
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let (files, group) = {
+        let rt = wb.agent.rt(&conn)?;
+        let t = rt.turn(turn)?;
+        (t.files.clone(), t.group)
+    };
+    let mut sig: u64 = turn.0 ^ (wb.agent.review.generation << 32);
+    for p in files.keys() {
+        if let Some(d) = wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+            sig = sig.wrapping_mul(31).wrapping_add(d.buffer.version());
+        }
+    }
+    if let Some(c) = &wb.agent.review.cache
+        && c.sig == sig
+        && c.turn == turn
+        && c.conn == conn
+    {
+        return Some(c.clone());
+    }
+    let mut changes = Vec::new();
+    let mut missing = Vec::new();
+    for (p, tf) in &files {
+        let rel = rel_of(root.as_deref(), p);
+        match wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+            Some(d) => match FileChange::from_buffer(p.clone(), rel, &d.buffer, tf, group) {
+                Some(mut fc) => {
+                    fc.outside_workspace = root.as_ref().is_some_and(|r| !p.starts_with(r));
+                    if d.deleted_on_disk {
+                        fc.after = None;
+                    }
+                    changes.push(fc);
+                }
+                None => missing.push((p.clone(), "the text before this turn is no longer in memory (undo history evicted)".to_string())),
+            },
+            None => missing.push((p.clone(), "the document was closed; its history is gone".to_string())),
+        }
+    }
+    let (audit, side_effects, evidence, claim) = {
+        let rt = wb.agent.rt(&conn)?;
+        let audit = wb.agent.audits.get(&(conn.clone(), turn)).map(|a| a.flags.clone()).unwrap_or_default();
+        let se = rv::side_effects(rt.activity(), turn);
+        let ev = rv::evidence(rt.activity(), turn);
+        // The agent's own summary: its last message of the turn (a claim).
+        let claim = rt.turn(turn).and_then(|t| rt.session(&t.session)).and_then(|s| {
+            let mut user_seen = 0usize;
+            let n_user = rt.turns().iter().filter(|x| x.session == s.id && x.id <= turn).count();
+            let mut last = None;
+            for it in &s.transcript {
+                match it {
+                    ferrum_agent::runtime::TranscriptItem::User(_) => user_seen += 1,
+                    ferrum_agent::runtime::TranscriptItem::Agent { text, .. } if user_seen == n_user => last = Some(text.clone()),
+                    _ => {}
+                }
+            }
+            last
+        });
+        (audit, se, ev, claim)
+    };
+    let input = rv::ReviewInput { files: changes, sensitive: wb.agent.settings.sensitive(), audit, side_effects: side_effects.clone() };
+    let review = rv::review(&input);
+    let mut revert = Vec::new();
+    for p in files.keys() {
+        if let Some(id) = wb.docs.by_path(p)
+            && let Some(d) = wb.docs.get_mut(id)
+        {
+            revert.push((p.clone(), rv::can_revert(&mut d.buffer, group)));
+        }
+    }
+    let c = Computed { conn, turn, group, review: Arc::new(review), evidence, side_effects, revert, missing, claim, sig };
+    wb.agent.review.cache = Some(c.clone());
+    // unread markers for the editor gutter
+    {
+        let mut d = wb.agent.decor.borrow_mut();
+        d.unread.clear();
+        for f in &c.review.files {
+            let rows: Vec<std::ops::Range<u32>> = f.hunks.iter().filter(|h| !h.class.collapsible() && !wb.agent.review.state.is_reviewed(h)).map(|h| h.new_lines.start as u32..(h.new_lines.end.max(h.new_lines.start + 1)) as u32).collect();
+            if !rows.is_empty() {
+                d.unread.insert(f.path.clone(), rows);
+            }
+        }
+    }
+    Some(c)
+}
+
+pub fn open_last(wb: &mut Workbench, cx: &mut Cx) {
+    wb.agent.review.selected_turn = None;
+    show(wb, cx);
+}
+
+pub fn show(wb: &mut Workbench, cx: &mut Cx) {
+    if let Some(i) = wb.aux.index_of(REVIEW_ID) {
+        wb.aux.active = i;
+    }
+    wb.aux.visible = true;
+    wb.focus_aux(cx);
+    wb.agent.review.invalidate();
+    cx.request_redraw();
+}
+
+fn arg_turn(wb: &mut Workbench, a: &Value) {
+    if let Some(t) = a.get("turn").and_then(Value::as_u64) {
+        wb.agent.review.selected_turn = Some(TurnId(t));
+    }
+}
+
+/// Keep: accept the turn's changes (marks every hunk reviewed).
+pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    arg_turn(wb, a);
+    let Some(c) = compute(wb) else { return };
+    for f in &c.review.files {
+        for h in &f.hunks {
+            wb.agent.review.state.mark_reviewed(h.key);
+        }
+    }
+    wb.agent.review.last_action = Some(format!("Kept the changes of turn {} ({} files).", c.turn.0, c.review.files.len()));
+    wb.agent.review.invalidate();
+    wb.agent.decor_dirty = true;
+}
+
+/// Revert This Turn: all files or nothing (the op log's cross-file group revert).
+pub fn revert_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    arg_turn(wb, a);
+    let Some(c) = compute(wb) else { return };
+    let not_undone = if c.side_effects.is_empty() { String::new() } else { format!(" Not undone: {}.", c.side_effects.join("; ")) };
+    match wb.revert_group_everywhere(c.group) {
+        Ok(docs) => {
+            let msg = format!(
+                "Reverted turn {} in {} file{}. The files on disk keep the agent's version until you save.{not_undone}",
+                c.turn.0,
+                docs.len(),
+                if docs.len() == 1 { "" } else { "s" }
+            );
+            wb.toasts.push_keyed("agent.revert", Level::Info, &msg, vec![ToastAction::new("Save All", "workbench.action.files.saveAll", Value::Null)], false);
+            wb.agent.review.last_action = Some(msg);
+        }
+        Err(conflicts) => {
+            let list: Vec<String> = conflicts.iter().take(8).map(|(t, r, who)| format!("{t} bytes {}..{} ({who})", r.start, r.end)).collect();
+            let msg = format!("Turn {} cannot be reverted alone: later edits depend on it: {}. Nothing was changed.{not_undone}", c.turn.0, list.join(", "));
+            wb.notify(Level::Warning, &msg);
+            wb.agent.review.last_action = Some(msg);
+        }
+    }
+    wb.agent.review.invalidate();
+    wb.agent.decor_dirty = true;
+}
+
+/// Revert one file: the turn's group in that document only.
+pub fn revert_file(wb: &mut Workbench, path: &Path) {
+    let Some(c) = compute(wb) else { return };
+    let Some(id) = wb.docs.by_path(path) else { return };
+    let r = {
+        let Some(d) = wb.docs.get_mut(id) else { return };
+        match d.buffer.check_revert_group(c.group) {
+            Ok(()) => {
+                d.buffer.break_undo_group();
+                let r = d.buffer.with_context(EditContext::new(Author::Human, GroupId::fresh()), |b| b.revert_group(c.group));
+                d.buffer.break_undo_group();
+                r.map_err(|e| e.to_string())
+            }
+            Err(e) => Err(format!("{e}")),
+        }
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match r {
+        Ok(edits) => {
+            wb.notify_edit(id, None, &edits, EditOrigin::Command);
+            wb.agent.review.last_action = Some(format!("Reverted the turn's changes to {name} (the disk keeps them until you save)."));
+        }
+        Err(e) => wb.agent.review.last_action = Some(format!("{name} cannot be reverted alone: {e}. Nothing was changed.")),
+    }
+    wb.agent.review.invalidate();
+}
+
+/// Revert one hunk: replace its new lines with its old text
+pub fn revert_hunk(wb: &mut Workbench, path: &Path, key: HunkKey) {
+    let Some(c) = compute(wb) else { return };
+    let Some(f) = c.review.files.iter().find(|f| f.path == path) else { return };
+    let Some(h) = f.hunks.iter().find(|h| h.key == key) else { return };
+    let Some(id) = wb.docs.by_path(path) else { return };
+    let Some(d) = wb.docs.get(id) else { return };
+    let b = &d.buffer;
+    let max = b.max_row() as usize + 1;
+    let start = if h.new_lines.start >= max { b.len_bytes() } else { b.line_start(h.new_lines.start as u32) };
+    let end = if h.new_lines.end >= max { b.len_bytes() } else { b.line_start(h.new_lines.end as u32) };
+    let version = b.version();
+    let r = wb.apply_edits(id, &[(start..end, h.old_text.clone())], EditOrigin::Command, Some(version), UndoGroup::Separate);
+    wb.agent.review.last_action = Some(match r {
+        Ok(_) => "Reverted one hunk (the disk keeps it until you save).".into(),
+        Err(e) => format!("The hunk could not be reverted: {e:?}"),
+    });
+    wb.agent.review.invalidate();
+}
+
+/// Replay: `{"step": k}` (or `{"delta": ±1}`), opens the document state at that step.
+pub fn replay_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    arg_turn(wb, a);
+    let Some(c) = compute(wb) else { return };
+    let (n, step_text, doc_text, path, k) = {
+        let Some(rt) = wb.agent.rt(&c.conn) else { return };
+        let Some(t) = rt.turn(c.turn) else { return };
+        let rp = ferrum_agent::replay::Replay::new(rt.activity(), c.turn, &t.files);
+        let n = rp.len();
+        if n == 0 {
+            return;
+        }
+        let cur = wb.agent.review.replay_step.unwrap_or(n - 1);
+        let k = match (a.get("step").and_then(Value::as_u64), a.get("delta").and_then(Value::as_i64)) {
+            (Some(s), _) => (s as usize).min(n - 1),
+            (_, Some(d)) => (cur as i64 + d).clamp(0, n as i64 - 1) as usize,
+            _ => cur,
+        };
+        let e = rp.entry(k);
+        let step_text = e.and_then(|e| super::chat::entry_text(wb, e)).unwrap_or_else(|| "(turn boundary)".into());
+        let path = e.and_then(|e| e.kind.path().cloned()).filter(|p| t.files.contains_key(p)).or_else(|| t.files.keys().next().cloned());
+        let doc_text = path.as_ref().map(|p| rp.text_at(k, p, &Lookup(&wb.docs)));
+        (n, step_text, doc_text, path, k)
+    };
+    let (n, step_text, doc_text, path, k) = (n, step_text, doc_text, path, k);
+    wb.agent.review.replay_step = Some(k);
+    let (Some(path), Some(at)) = (path, doc_text) else {
+        wb.agent.review.last_action = Some(format!("Step {}/{n}: {step_text}", k + 1));
+        return;
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match at {
+        ferrum_agent::replay::DocAt::Text(t) => {
+            let key = format!("agent-replay:{}", path.display());
+            let id = wb.docs.open_virtual(&key, &format!("{name} (Turn {} \u{2014} step {}/{n})", c.turn.0, k + 1), "Replay of an agent turn");
+            if let Some(d) = wb.docs.get_mut(id) {
+                d.virtual_name = Some(format!("{name} (Turn {} \u{2014} step {}/{n})", c.turn.0, k + 1));
+            }
+            let lang = wb.docs.registry.detect(Some(&path), None);
+            let _ = wb.replace_text(id, &ferrum_text::Rope::from(t.as_str()), EditOrigin::Virtual);
+            wb.docs.mark_clean(id);
+            if wb.docs.get(id).is_some_and(|d| d.language.id != lang.id) {
+                wb.docs.set_language(id, lang);
+            }
+            let focus = wb.focus;
+            wb.open_doc(cx, id, crate::workbench::OpenOptions { preview: true, focus: false, ..Default::default() });
+            wb.focus = focus;
+            wb.agent.review.last_action = Some(format!("Step {}/{n}: {step_text}", k + 1));
+        }
+        ferrum_agent::replay::DocAt::NotAvailable(why) => {
+            wb.agent.review.last_action = Some(format!("Step {}/{n}: {step_text} \u{2014} {name} at this step is not available: {why}", k + 1));
+        }
+    }
+}
+
+pub fn mark(wb: &mut Workbench, key: HunkKey, reviewed: bool) {
+    if reviewed {
+        wb.agent.review.state.mark_reviewed(key);
+    } else {
+        wb.agent.review.state.unmark(key);
+    }
+    wb.agent.review.invalidate();
+    wb.agent.decor_dirty = true;
+}
 
 pub fn dump(wb: &Workbench) -> Value {
-    json!({ "generation": wb.agent.review.generation })
+    let r = &wb.agent.review;
+    let c = r.cache.as_ref();
+    json!({
+        "generation": r.generation,
+        "turn": c.map(|c| c.turn.0),
+        "files": c.map(|c| c.review.order.iter().filter_map(|&i| c.review.files.get(i)).map(|f| json!({
+            "rel": f.rel, "score": f.score, "class": format!("{:?}", f.file_class).split([' ', '{']).next().unwrap_or("").to_string(),
+            "reasons": f.facts.iter().map(|x| x.reason.clone()).collect::<Vec<_>>(),
+            "hunks": f.hunks.len(),
+            "unread": f.hunks.iter().filter(|h| !h.class.collapsible() && !r.state.is_reviewed(h)).count(),
+            "collapsed": f.hunks.iter().filter(|h| h.class.collapsible()).count(),
+            "keys": f.hunks.iter().map(|h| h.key.0.to_string()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>()),
+        "unread": c.map(|c| r.state.unread(&c.review)),
+        "evidence": c.map(|c| c.evidence.iter().map(|e| json!({"text": e.text, "passed": e.passed, "claimed": e.claimed})).collect::<Vec<_>>()),
+        "sideEffects": c.map(|c| c.side_effects.clone()),
+        "revertable": c.map(|c| c.revert.iter().map(|(p, v)| json!([p.display().to_string(), format!("{v:?}").split(['(', ' ']).next().unwrap_or("").to_string()])).collect::<Vec<_>>()),
+        "missing": c.map(|c| c.missing.iter().map(|m| m.1.clone()).collect::<Vec<_>>()),
+        "claim": c.and_then(|c| c.claim.clone()),
+        "lastAction": r.last_action,
+        "replayStep": r.replay_step,
+    })
+}
+
+// ---------------------------------------------------------------- the view
+
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    TabChat,
+    PickTurn,
+    Keep,
+    Revert,
+    ReplayPrev,
+    ReplayNext,
+    ToggleFile(PathBuf),
+    OpenFile(PathBuf, u32),
+    RevertFile(PathBuf),
+    Mark(HunkKey, bool),
+    RevertHunk(PathBuf, HunkKey),
+    ExpandCollapsed(PathBuf),
+}
+
+#[derive(Default)]
+pub struct ReviewView {
+    acts: Vec<(Rect, Act)>,
+    hover: Option<usize>,
+    focus: Option<usize>,
+    focused: bool,
+    scroll: f32,
+    content_h: f32,
+    expanded: BTreeMap<PathBuf, bool>,
+    show_collapsed: BTreeMap<PathBuf, bool>,
+    rect: Rect,
+}
+
+impl ReviewView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn push(&mut self, r: Rect, a: Act) -> usize {
+        self.acts.push((r, a));
+        self.acts.len() - 1
+    }
+    fn hot(&self, i: usize) -> bool {
+        self.hover == Some(i) || (self.focused && self.focus == Some(i))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, x: f32, y: f32, label: &str, a: Act, primary: bool) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let l = cx.text().shape(label, FontId::UI, m.ui, if primary { th.button_fg } else { th.button_secondary_fg });
+        let r = Rect::new(x, y, l.width() + m.px(16.0), m.px(24.0));
+        let i = self.push(r, a);
+        let bg = if primary { if self.hot(i) { th.button_hover_bg } else { th.button_bg } } else if self.hot(i) { th.list_hover_bg.lerp(th.fg, 0.1) } else { th.button_secondary_bg };
+        scene.fill_rounded(r, 2.0, bg);
+        if self.focused && self.focus == Some(i) {
+            scene.border(r.inset(-1.0), 1.0, 3.0, th.focus_border);
+        }
+        scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y), r.h);
+        r.right() + m.px(6.0)
+    }
+}
+
+/// The CHAT / REVIEW tabs of the container title row; returns nothing (registers acts).
+pub fn paint_container_tabs(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, title: Rect, active_review: bool) -> (Rect, Rect) {
+    let th = &wb.theme;
+    let m = wb.m;
+    let mut x = title.x + m.px(12.0);
+    let mut rects = [Rect::ZERO; 2];
+    for (i, (label, on)) in [("CHAT", !active_review), ("REVIEW", active_review)].iter().enumerate() {
+        let l = cx.text().shape(label, FontId::UI, m.ui_small, if *on { th.panel_title_active_fg } else { th.panel_title_inactive_fg });
+        let r = Rect::new(x, title.y, l.width() + m.px(16.0), title.h);
+        scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y), r.h);
+        if *on {
+            scene.fill_rect(Rect::new(r.x + m.px(8.0), r.bottom() - m.px(6.0), l.width(), 1.0), th.panel_title_active_border);
+        }
+        rects[i] = r;
+        x = r.right();
+    }
+    (rects[0], rects[1])
+}
+
+impl SidebarView for ReviewView {
+    fn id(&self) -> &'static str {
+        REVIEW_ID
+    }
+    fn title(&self) -> String {
+        "Review".into()
+    }
+    fn icon(&self) -> Icon {
+        Icon::SourceControl
+    }
+    fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+    }
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        keys.set("agentReviewFocus", focused);
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        self.acts.clear();
+        self.rect = rect;
+        let th = wb.theme.clone();
+        let m = wb.m;
+        let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
+        let (chat_tab, _) = paint_container_tabs(wb, scene, cx, title, true);
+        self.push(chat_tab, Act::TabChat);
+        let pad = m.px(12.0);
+        let w = rect.w - pad * 2.0;
+        scene.push_clip(rect);
+        let mut y = rect.y + m.px(8.0) - self.scroll;
+        let x = rect.x + pad;
+        let text = |cx: &mut Cx, t: &str, c: Color, size: f32| cx.text().shape(t, FontId::UI, size, c);
+        let Some(c) = compute(wb) else {
+            let l = text(cx, "No agent turn to review yet. Changes an agent makes appear here after its turn.", th.desc_fg, m.ui);
+            scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
+            scene.pop_clip();
+            return;
+        };
+        let name = wb.agent.display_name(&c.conn);
+        // header: turn picker
+        let hl = text(cx, &format!("Turn {} \u{25be}", c.turn.0), th.fg, m.ui + 1.0);
+        let hr = Rect::new(x, y, hl.width() + m.px(8.0), m.px(24.0));
+        let k = self.push(hr, Act::PickTurn);
+        if self.hot(k) {
+            scene.fill_rounded(hr, 3.0, th.list_hover_bg);
+        }
+        scene.draw_text_line(&hl, Point::new(hr.x + m.px(4.0), hr.y), hr.h);
+        let unread = wb.agent.review.state.unread(&c.review);
+        let sum = text(cx, &format!("{} file{} changed \u{00b7} {unread} unread", c.review.files.len(), if c.review.files.len() == 1 { "" } else { "s" }), th.desc_fg, m.ui_small + 1.0);
+        scene.draw_text_line(&sum, Point::new(hr.right() + m.px(8.0), y), m.px(24.0));
+        y += m.px(30.0);
+        // actions
+        let mut bx = x;
+        bx = self.button(scene, cx, wb, bx, y, "Keep", Act::Keep, true);
+        bx = self.button(scene, cx, wb, bx, y, "Revert This Turn", Act::Revert, false);
+        bx = self.button(scene, cx, wb, bx, y, "\u{25c0}", Act::ReplayPrev, false);
+        let _ = self.button(scene, cx, wb, bx, y, "Replay \u{25b6}", Act::ReplayNext, false);
+        y += m.px(32.0);
+        if let Some(a) = wb.agent.review.last_action.clone() {
+            let st = crate::lsp::markdown::Style { th: &th, m: &m, fg: th.fg, default_lang: None };
+            let l = crate::lsp::markdown::layout(cx, &crate::lsp::markdown::plain(&a), &st, w);
+            crate::lsp::markdown::paint(scene, &l, Point::new(x, y), 0.0, rect);
+            y += l.height + m.px(8.0);
+        }
+        // Facts and claims
+        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, t: &str, fg: Color, bold: bool| {
+            let st = crate::lsp::markdown::Style { th: &th, m: &m, fg, default_lang: None };
+            let mut b = crate::lsp::markdown::plain(t);
+            if bold && let Some(crate::lsp::markdown::Block::Para(sp)) = b.first_mut() {
+                for s in sp.iter_mut() {
+                    s.bold = true;
+                }
+            }
+            let l = crate::lsp::markdown::layout(cx, &b, &st, w);
+            crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
+            *y += l.height + m.px(3.0);
+        };
+        para(cx, scene, &mut y, "Evidence (computed by Ferrum)", th.fg, true);
+        if c.evidence.is_empty() {
+            para(cx, scene, &mut y, "\u{2022} No test, build or check command was run in this turn.", th.warning_icon, false);
+        }
+        for e in &c.evidence {
+            let res = match e.passed {
+                Some(true) => "passed",
+                Some(false) => "FAILED",
+                None => "result unknown",
+            };
+            para(cx, scene, &mut y, &format!("\u{2022} `{}` {res}{}", e.text, if e.claimed { " (as the agent reports it)" } else { "" }), th.fg, false);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &c.review.files {
+            for fact in &f.facts {
+                if matches!(fact.risk, rv::Risk::NoneDetected { .. } | rv::Risk::TestsChanged | rv::Risk::NewDependency { .. } | rv::Risk::CallSite { .. }) && seen.insert(fact.reason.clone()) {
+                    para(cx, scene, &mut y, &format!("\u{2022} {}", fact.reason), th.fg, false);
+                }
+            }
+        }
+        if !c.side_effects.is_empty() {
+            para(cx, scene, &mut y, "Not undone by a revert:", th.fg, true);
+            for s in &c.side_effects {
+                para(cx, scene, &mut y, &format!("\u{2022} {s}"), th.desc_fg, false);
+            }
+        }
+        for (p, why) in &c.missing {
+            para(cx, scene, &mut y, &format!("\u{2022} {}: {why}", p.display()), th.warning_icon, false);
+        }
+        if let Some(cl) = &c.claim {
+            para(cx, scene, &mut y, &format!("{name} says (a claim, not checked):"), th.desc_fg, true);
+            let short: String = cl.chars().take(600).collect();
+            para(cx, scene, &mut y, &format!("\u{201c}{}\u{201d}", short.trim()), th.desc_fg, false);
+        }
+        y += m.px(6.0);
+        // Files by risk
+        let code = (m.editor_font - 1.5).max(8.0);
+        let lh = m.px(17.0);
+        for &fi in &c.review.order {
+            let Some(f) = c.review.files.get(fi) else { continue };
+            let open = *self.expanded.get(&f.path).unwrap_or(&(fi == c.review.order[0]));
+            let row = Rect::new(x - m.px(4.0), y, w + m.px(8.0), m.px(24.0));
+            let k = self.push(row, Act::ToggleFile(f.path.clone()));
+            if self.hot(k) {
+                scene.fill_rect(row, th.list_hover_bg);
+            }
+            if self.focused && self.focus == Some(k) {
+                scene.border(row, 1.0, 0.0, th.focus_border);
+            }
+            icons::draw(scene, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(row.x + m.px(2.0), row.y + m.px(4.0), m.px(16.0), m.px(16.0)), th.icon_fg);
+            let unread_f = f.hunks.iter().filter(|h| !h.class.collapsible() && !wb.agent.review.state.is_reviewed(h)).count();
+            let label = format!("{}  {}", f.rel, if unread_f > 0 { format!("{unread_f} unread") } else { "reviewed".into() });
+            let l = text(cx, &label, th.fg, m.ui);
+            scene.draw_text_line(&l, Point::new(row.x + m.px(20.0), row.y), row.h);
+            if f.score > 0 {
+                crate::view_kit::paint_badge(scene, cx, &th, &m, row.right() - m.px(4.0), row.y + row.h * 0.5, f.score as usize);
+            }
+            y += m.px(24.0);
+            // reasons
+            for fact in f.facts.iter().take(3) {
+                let l = text(cx, &format!("\u{2691} {}", fact.reason), th.warning_icon, m.ui_small);
+                scene.draw_text_line(&l, Point::new(x + m.px(20.0), y), m.px(18.0));
+                y += m.px(18.0);
+            }
+            if f.file_class.collapsible() {
+                let l = text(cx, &format!("Provably {} \u{2014} collapsed", class_name(&f.file_class)), th.desc_fg, m.ui_small);
+                scene.draw_text_line(&l, Point::new(x + m.px(20.0), y), m.px(18.0));
+                y += m.px(18.0);
+            }
+            if !open {
+                continue;
+            }
+            let mut bx = x + m.px(20.0);
+            bx = self.button(scene, cx, wb, bx, y, "Open", Act::OpenFile(f.path.clone(), f.hunks.first().map_or(1, |h| h.new_lines.start as u32 + 1)), false);
+            let _ = self.button(scene, cx, wb, bx, y, "Revert File", Act::RevertFile(f.path.clone()), false);
+            y += m.px(30.0);
+            let collapsed: Vec<&rv::Hunk> = f.hunks.iter().filter(|h| h.class.collapsible()).collect();
+            if !collapsed.is_empty() {
+                let show = *self.show_collapsed.get(&f.path).unwrap_or(&false);
+                let rr = Rect::new(x + m.px(20.0), y, w - m.px(20.0), m.px(20.0));
+                let k = self.push(rr, Act::ExpandCollapsed(f.path.clone()));
+                if self.hot(k) {
+                    scene.fill_rect(rr, th.list_hover_bg);
+                }
+                let kinds: Vec<&str> = collapsed.iter().map(|h| class_name(&h.class)).collect();
+                let l = text(cx, &format!("{} {} hunk(s): {} (click to {})", if show { "\u{25be}" } else { "\u{25b8}" }, collapsed.len(), kinds.join(", "), if show { "hide" } else { "show" }), th.desc_fg, m.ui_small);
+                scene.draw_text_line(&l, Point::new(rr.x, rr.y), rr.h);
+                y += m.px(22.0);
+            }
+            let show_c = *self.show_collapsed.get(&f.path).unwrap_or(&false);
+            for h in f.hunks.iter().filter(|h| !h.class.collapsible() || show_c) {
+                let reviewed = wb.agent.review.state.is_reviewed(h);
+                let head = text(cx, &format!("Lines {}-{}{}", h.new_lines.start + 1, h.new_lines.end.max(h.new_lines.start + 1), if reviewed { "  \u{2713} reviewed" } else { "  \u{25cf} unread" }), if reviewed { th.desc_fg } else { th.fg }, m.ui_small);
+                scene.draw_text_line(&head, Point::new(x + m.px(20.0), y), m.px(20.0));
+                let mut bx = x + m.px(24.0) + head.width();
+                bx = self.button(scene, cx, wb, bx, y - m.px(2.0), if reviewed { "Mark Unread" } else { "Mark Reviewed" }, Act::Mark(h.key, !reviewed), !reviewed);
+                let _ = self.button(scene, cx, wb, bx, y - m.px(2.0), "Revert", Act::RevertHunk(f.path.clone(), h.key), false);
+                y += m.px(26.0);
+                let lines: Vec<(String, char)> = h.old_text.lines().map(|l| (format!("- {l}"), '-')).chain(h.new_text.lines().map(|l| (format!("+ {l}"), '+'))).take(30).collect();
+                let box_r = Rect::new(x + m.px(20.0), y, w - m.px(20.0), lines.len() as f32 * lh + m.px(4.0));
+                scene.fill_rounded(box_r, 3.0, th.editor_bg);
+                let mut yy = y + m.px(2.0);
+                for (t, k) in lines {
+                    let bg = if k == '+' { th.git_added.fade(0.2) } else { th.git_deleted.fade(0.2) };
+                    scene.fill_rect(Rect::new(box_r.x, yy, box_r.w, lh), bg);
+                    let sl = cx.text().shape_line(&t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
+                    scene.push_clip(box_r);
+                    scene.draw_text_line(&sl, Point::new(box_r.x + m.px(6.0), yy), lh);
+                    scene.pop_clip();
+                    yy += lh;
+                }
+                y = box_r.bottom() + m.px(8.0);
+            }
+        }
+        self.content_h = y + self.scroll - rect.y;
+        scene.pop_clip();
+        if let Some(f) = self.focus
+            && f >= self.acts.len()
+        {
+            self.focus = None;
+        }
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
+        match ev {
+            Event::MouseMove { pos, .. } => {
+                let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                if h != self.hover {
+                    self.hover = h;
+                    cx.request_redraw();
+                }
+                false
+            }
+            Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                if let Some(i) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)) {
+                    self.focus = Some(i);
+                    let a = self.acts[i].1.clone();
+                    self.activate(wb, cx, a);
+                }
+                true
+            }
+            Event::Scroll { delta, .. } => {
+                self.scroll = (self.scroll + delta.y).clamp(0.0, (self.content_h - self.rect.h).max(0.0));
+                cx.request_redraw();
+                true
+            }
+            Event::KeyDown { key, mods, .. } => {
+                let n = self.acts.len();
+                match key {
+                    Key::Tab | Key::Down | Key::Up => {
+                        let back = mods.shift || *key == Key::Up;
+                        self.focus = match (self.focus, back) {
+                            (None, false) => (n > 0).then_some(0),
+                            (None, true) => n.checked_sub(1),
+                            (Some(f), false) => Some((f + 1).min(n.saturating_sub(1))),
+                            (Some(f), true) => Some(f.saturating_sub(1)),
+                        };
+                    }
+                    Key::Enter | Key::Char(' ') => {
+                        if let Some(a) = self.focus.and_then(|f| self.acts.get(f)).map(|a| a.1.clone()) {
+                            self.activate(wb, cx, a);
+                        }
+                    }
+                    Key::Escape => wb.focus_editor(cx),
+                    _ => return false,
+                }
+                cx.request_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn dump_state(&self) -> Value {
+        json!({ "acts": self.acts.iter().map(|(_, a)| format!("{a:?}")).collect::<Vec<_>>() })
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn class_name(c: &Class) -> &'static str {
+    match c {
+        Class::FormattingOnly => "formatting only",
+        Class::RenameOnly { .. } => "rename only",
+        Class::MovedCode { .. } => "moved code",
+        Class::Unclassified => "changed",
+    }
+}
+
+impl ReviewView {
+    fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, a: Act) {
+        match a {
+            Act::TabChat => {
+                if let Some(i) = wb.aux.index_of(super::VIEW_ID) {
+                    wb.aux.active = i;
+                }
+            }
+            Act::PickTurn => pick_turn(wb),
+            Act::Keep => keep_turn_cmd(wb, cx, &Value::Null),
+            Act::Revert => revert_turn_cmd(wb, cx, &Value::Null),
+            Act::ReplayPrev => replay_cmd(wb, cx, &json!({"delta": -1})),
+            Act::ReplayNext => replay_cmd(wb, cx, &json!({"delta": 1})),
+            Act::ToggleFile(p) => {
+                let cur = self.expanded.get(&p).copied();
+                let first = wb.agent.review.cache.as_ref().and_then(|c| c.review.order.first().and_then(|&i| c.review.files.get(i)).map(|f| f.path == p)).unwrap_or(false);
+                self.expanded.insert(p, !cur.unwrap_or(first));
+            }
+            Act::OpenFile(p, line) => {
+                wb.open_file(cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
+            }
+            Act::RevertFile(p) => revert_file(wb, &p),
+            Act::Mark(k, on) => mark(wb, k, on),
+            Act::RevertHunk(p, k) => revert_hunk(wb, &p, k),
+            Act::ExpandCollapsed(p) => {
+                let v = self.show_collapsed.get(&p).copied().unwrap_or(false);
+                self.show_collapsed.insert(p, !v);
+            }
+        }
+        cx.request_redraw();
+    }
+}
+
+fn pick_turn(wb: &mut Workbench) {
+    let id = wb.agent.selected.clone();
+    let Some(rt) = wb.agent.rt(&id) else { return };
+    let items: Vec<crate::quick_input::QuickItem> = rt
+        .turns()
+        .iter()
+        .filter(|t| super::is_chat_turn(rt, t.id))
+        .rev()
+        .map(|t| crate::quick_input::QuickItem {
+            label: format!("Turn {}", t.id.0),
+            description: format!("{} file(s) changed", t.files.len()),
+            id: t.id.0.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    crate::quick_input::open_pick(wb, "Review which turn?", items, |wb, _cx, it| {
+        wb.agent.review.selected_turn = it.id.parse().ok().map(TurnId);
+        wb.agent.review.invalidate();
+    });
 }
