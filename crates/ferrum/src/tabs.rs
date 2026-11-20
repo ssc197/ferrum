@@ -156,6 +156,11 @@ impl EditorGroup {
         Some(TabHit::Strip)
     }
 
+    /// The rect of tab `i` as last painted (decorations drawn over the strip).
+    pub fn tab_rect(&self, i: usize) -> Option<Rect> {
+        self.tab_rects.get(i).copied()
+    }
+
     /// Index a dragged tab should move to for pointer x.
     pub fn drop_index(&self, x: f32) -> usize {
         for (i, r) in self.tab_rects.iter().enumerate() {

@@ -1021,7 +1021,7 @@ impl Workbench {
             "tabs": tabs,
             "activeGroup": self.active_group,
             "groups": self.groups.len(),
-            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel" },
+            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux" },
             "quickInput": quick,
             "modal": self.modal.as_ref().map(|m| json!({
                 "message": m.message,
@@ -1081,6 +1081,9 @@ impl Workbench {
         out["statusRects"] = Value::Object(status_rects);
         out["remote"] = crate::host::ui::dump(self);
         out["title"] = Value::from(self.window_title.clone());
+        out["agent"] = crate::agent::dump(self);
+        out["auxVisible"] = Value::from(self.aux.visible);
+        out["auxWidth"] = Value::from(self.layout.aux.w);
         out
     }
 }

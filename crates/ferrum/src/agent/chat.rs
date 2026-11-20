@@ -1,0 +1,1925 @@
+//! The Chat view in the Secondary Side Bar (VS Code's Copilot Chat layout): title row
+//! "CHAT" with New Chat / History / Follow / Review actions, the transcript (streamed
+//! Markdown with highlighted code blocks, collapsible thoughts, tool-call rows with
+//! expandable diff / output, plan, stop reasons and errors, permission cards), the
+//! ACTIVITY section, the run-control row, Peek, and the input (multi-line; Enter sends,
+//! Shift+Enter newline, Up recalls history, `@` attaches a file) with the agent / mode /
+//! model pickers and Send / Stop.
+//!
+//! Everything is keyboard-reachable: Tab / Shift+Tab walk every button and row, Enter /
+//! Space activate, Escape stops the turn (or returns to the input). The transcript is
+//! virtualised (heights cached, only visible rows painted); the service coalesces repaints.
+//!
+//! Permission cards follow the app's dialog rules (`modal.rs`): Deny is the default; for
+//! 400 ms after the card first appears on screen every key and click on it is ignored;
+//! an allow option is taken by Enter only after a focus move made after that guard, or by
+//! a click whose press came after it. "Always" options are never offered for dangerous
+//! actions. What Ferrum computed (real paths, the exact command, the diff, why it asks) is
+//! shown apart from what the agent says.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrum_agent::activity::{Entry, Kind, Provenance, Status, TurnId};
+use ferrum_agent::audit::Flag;
+use ferrum_agent::protocol::{PermissionKind, ToolContent, ToolKind, ToolStatus};
+use ferrum_agent::runtime::{Choice, PromptId, TranscriptItem};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, ShapedLine, TextStyle};
+use serde_json::{Value, json};
+
+use super::{Avail, Extra, VIEW_ID};
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::lsp::markdown::{self, Laid};
+use crate::quick_input::QuickItem;
+use crate::view_kit::{self, TextArea};
+use crate::workbench::views::SidebarView;
+use crate::workbench::{OpenOptions, Workbench};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    NewChat,
+    History,
+    Follow,
+    Review,
+    Input,
+    Send,
+    Stop,
+    Pause,
+    Step,
+    Resume,
+    PickAgent,
+    PickMode,
+    PickModel,
+    Attach,
+    RemoveAttachment(usize),
+    ToggleTool(String),
+    ToggleThought(usize),
+    Open(PathBuf, u32),
+    Card(PromptId, usize),
+    Copy(String),
+    Refresh,
+    ToggleActivity,
+    CatchupToggle,
+    CatchupDismiss,
+    ResumeFollow,
+}
+
+impl Act {
+    fn focusable(&self) -> bool {
+        !matches!(self, Act::Input)
+    }
+    fn label(&self) -> String {
+        format!("{self:?}").chars().take(60).collect()
+    }
+}
+
+/// Context attached to the next prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub label: String,
+    pub path: PathBuf,
+    /// 0-based line range of a selection.
+    pub lines: Option<Range<u32>>,
+    pub text: Option<String>,
+}
+
+pub struct ChatView {
+    input: TextArea,
+    scroll: f32,
+    stick_bottom: bool,
+    content_h: f32,
+    transcript_rect: Rect,
+    acts: Vec<(Rect, Act)>,
+    hover: Option<usize>,
+    focus: Option<usize>,
+    focused: bool,
+    pressed: Option<(usize, Duration)>,
+    expanded_tools: HashSet<String>,
+    expanded_thoughts: HashSet<usize>,
+    activity_open: bool,
+    activity_scroll: f32,
+    cache: HashMap<(String, usize), (usize, u32, Arc<Vec<(Laid, bool)>>)>,
+    history: Vec<String>,
+    hist_pos: Option<usize>,
+    pub attachments: Vec<Attachment>,
+    card_moved: HashMap<PromptId, bool>,
+    catchup_open: bool,
+    last_width: f32,
+    session_seen: Option<String>,
+    /// Card option labels as shown (dump-state).
+    shown_cards: Vec<Value>,
+}
+
+impl ChatView {
+    pub fn new() -> ChatView {
+        let mut input = TextArea::new();
+        input.max_lines = 10;
+        ChatView {
+            input,
+            scroll: 0.0,
+            stick_bottom: true,
+            content_h: 0.0,
+            transcript_rect: Rect::ZERO,
+            acts: Vec::new(),
+            hover: None,
+            focus: None,
+            focused: false,
+            pressed: None,
+            expanded_tools: HashSet::new(),
+            expanded_thoughts: HashSet::new(),
+            activity_open: true,
+            activity_scroll: 0.0,
+            cache: HashMap::new(),
+            history: Vec::new(),
+            hist_pos: None,
+            attachments: Vec::new(),
+            card_moved: HashMap::new(),
+            catchup_open: false,
+            last_width: 0.0,
+            session_seen: None,
+            shown_cards: Vec::new(),
+        }
+    }
+}
+
+impl Default for ChatView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------- small paint helpers
+
+fn shape(cx: &mut Cx, t: &str, size: f32, c: Color) -> Arc<ShapedLine> {
+    cx.text().shape(t, FontId::UI, size, c)
+}
+
+fn shape_bold(cx: &mut Cx, t: &str, size: f32, c: Color) -> Arc<ShapedLine> {
+    cx.text().shape_line(t, FontId::UI, size, &[(0..t.len(), TextStyle::color(c).bold())])
+}
+
+/// Truncate `t` with an ellipsis to fit `w`.
+fn fit(cx: &mut Cx, t: &str, size: f32, c: Color, w: f32) -> Arc<ShapedLine> {
+    let l = shape(cx, t, size, c);
+    if l.width() <= w || t.is_empty() {
+        return l;
+    }
+    let mut n = t.chars().count();
+    while n > 1 {
+        n = n * 9 / 10;
+        let s: String = t.chars().take(n).collect::<String>() + "\u{2026}";
+        let l = shape(cx, &s, size, c);
+        if l.width() <= w {
+            return l;
+        }
+    }
+    shape(cx, "\u{2026}", size, c)
+}
+
+fn rel(wb: &Workbench, p: &std::path::Path) -> String {
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let s = match root.as_ref().and_then(|r| p.strip_prefix(r).ok()) {
+        Some(r) => r.to_string_lossy().into_owned(),
+        None => p.display().to_string(),
+    };
+    crate::pathfmt::escape(&s)
+}
+
+fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiTheme) {
+    let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
+    let p = |x: f32, y: f32| Point::new(cx + x * z, cy + y * z);
+    let lw = (z / 10.0).max(1.2);
+    match s {
+        Status::Done => {
+            let c = th.get("testing.iconPassed", Color::rgb(0x73c991));
+            scene.line(p(-0.3, 0.02), p(-0.08, 0.24), lw, c);
+            scene.line(p(-0.08, 0.24), p(0.32, -0.22), lw, c);
+        }
+        Status::Failed | Status::Denied => {
+            let c = th.error_icon;
+            scene.line(p(-0.25, -0.25), p(0.25, 0.25), lw, c);
+            scene.line(p(0.25, -0.25), p(-0.25, 0.25), lw, c);
+        }
+        Status::Cancelled => {
+            let c = th.desc_fg;
+            scene.line(p(-0.25, 0.0), p(0.25, 0.0), lw, c);
+        }
+        Status::Pending | Status::Running => {
+            // A static "in progress" ring (no animation: no timer while waiting).
+            let c = th.progress;
+            let rr = 0.28 * z;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c.fade(0.35));
+            scene.line(p(0.0, -0.28), p(0.2, -0.2), lw, c);
+            scene.line(p(0.2, -0.2), p(0.28, 0.0), lw, c);
+        }
+    }
+}
+
+fn kind_glyph(scene: &mut Scene, r: Rect, k: Option<&ToolKind>, c: Color) {
+    let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
+    let p = |x: f32, y: f32| Point::new(cx + x * z, cy + y * z);
+    let lw = (z / 11.0).max(1.0);
+    match k {
+        Some(ToolKind::Read) => super::follow::draw_eye(scene, r, c),
+        Some(ToolKind::Edit) | Some(ToolKind::Move) => super::follow::draw_pencil(scene, r, c),
+        Some(ToolKind::Search) => {
+            let rr = 0.2 * z;
+            scene.border(Rect::new(cx - rr - 0.05 * z, cy - rr - 0.05 * z, rr * 2.0, rr * 2.0), lw, rr, c);
+            scene.line(p(0.12, 0.12), p(0.34, 0.34), lw * 1.3, c);
+        }
+        Some(ToolKind::Execute) => {
+            scene.line(p(-0.32, -0.2), p(-0.1, 0.0), lw, c);
+            scene.line(p(-0.1, 0.0), p(-0.32, 0.2), lw, c);
+            scene.line(p(0.0, 0.24), p(0.32, 0.24), lw, c);
+        }
+        Some(ToolKind::Delete) => {
+            scene.border(Rect::new(cx - 0.22 * z, cy - 0.18 * z, 0.44 * z, 0.5 * z), lw, 1.0, c);
+            scene.line(p(-0.32, -0.24), p(0.32, -0.24), lw, c);
+        }
+        Some(ToolKind::Fetch) => {
+            let rr = 0.3 * z;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
+        }
+        _ => {
+            let rr = 0.1 * z;
+            scene.fill_rounded(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), rr, c);
+        }
+    }
+}
+
+/// The catch-up line (also used by dump-state).
+pub fn catchup_text(c: &ferrum_agent::catchup::Catchup) -> String {
+    let mut parts = Vec::new();
+    if c.files_read > 0 {
+        parts.push(format!("read {} file{}", c.files_read, if c.files_read == 1 { "" } else { "s" }));
+    }
+    if c.files_edited > 0 {
+        parts.push(format!("edited {}", c.files_edited));
+    }
+    if c.files_created > 0 {
+        parts.push(format!("created {}", c.files_created));
+    }
+    if c.files_deleted > 0 {
+        parts.push(format!("deleted {}", c.files_deleted));
+    }
+    if c.commands_run > 0 {
+        let failed = if c.commands_failed > 0 { format!(" ({} failed)", c.commands_failed) } else { String::new() };
+        parts.push(format!("ran {} command{}{failed}", c.commands_run, if c.commands_run == 1 { "" } else { "s" }));
+    }
+    if c.permissions_asked > 0 {
+        parts.push(format!("asked {} time{}", c.permissions_asked, if c.permissions_asked == 1 { "" } else { "s" }));
+    }
+    if c.flags > 0 {
+        parts.push(format!("{} flag{}", c.flags, if c.flags == 1 { "" } else { "s" }));
+    }
+    if parts.is_empty() {
+        parts.push("no file or command activity".into());
+    }
+    let mut s = format!("While you were away: {}", parts.join(", "));
+    if c.claimed_only > 0 {
+        s.push_str(&format!(" ({} only as the agent reports it)", c.claimed_only));
+    }
+    s
+}
+
+/// Short user-facing text of an audit flag.
+pub fn flag_text(wb: &Workbench, f: &Flag) -> String {
+    match f {
+        Flag::EditedWithoutRead { path } => format!("edited {} without reading it", rel(wb, path)),
+        Flag::EditOutsideReadRanges { path, .. } => format!("edited lines of {} it had not read", rel(wb, path)),
+        Flag::StaleRead { path, refused, .. } => {
+            format!("worked from a stale read of {}{}", rel(wb, path), if *refused { " (its write was refused)" } else { "" })
+        }
+        Flag::PartialReadThenEditBelow { path, read_up_to, edit_line, .. } => {
+            format!("read {} only up to line {read_up_to}, then edited line {}", rel(wb, path), edit_line + 1)
+        }
+        Flag::CommandOutputTruncated { argv } => format!("output of `{}` was cut off", argv.join(" ")),
+        Flag::CommandOutputIgnored { argv } => format!("never looked at the output of `{}`", argv.join(" ")),
+        Flag::NoVerification { files } => format!("changed {files} file(s) and ran no test, build or check afterwards"),
+        Flag::UserEditedSameLines { path, .. } => format!("you edited the same lines of {} during the turn", rel(wb, path)),
+        Flag::ClaimedReadNotObserved { path, .. } => format!("said it read {} but Ferrum saw no such read", rel(wb, path)),
+    }
+}
+
+/// One activity row's text.
+pub fn entry_text(wb: &Workbench, e: &Entry) -> Option<String> {
+    Some(match &e.kind {
+        Kind::Read { path, lines, total_lines, source, .. } => {
+            let l = match lines {
+                Some(r) => format!(" (lines {}-{} of {total_lines})", r.start + 1, r.end),
+                None => String::new(),
+            };
+            let src = match source {
+                Some(ferrum_agent::host::ReadSource::Buffer { dirty: true }) => " \u{2014} your unsaved buffer",
+                _ => "",
+            };
+            format!("Read {}{l}{src}", rel(wb, path))
+        }
+        Kind::Search { query, results } => format!("Search{}{}", query.as_ref().map(|q| format!(" \u{201c}{q}\u{201d}")).unwrap_or_default(), results.map(|n| format!(" ({n} results)")).unwrap_or_default()),
+        Kind::Edit { path, lines_added, lines_removed, created, .. } => {
+            format!("{} {} +{lines_added} \u{2212}{lines_removed}", if *created { "Create" } else { "Edit" }, rel(wb, path))
+        }
+        Kind::Create { path } => format!("Create {}", rel(wb, path)),
+        Kind::Delete { path } => format!("Delete {}", rel(wb, path)),
+        Kind::Rename { from, to } => format!("Rename {} \u{2192} {}", rel(wb, from), rel(wb, to)),
+        Kind::DiskChange { path } => format!("Changed {} on disk", rel(wb, path)),
+        Kind::Command { argv, exit, .. } => format!("Run `{}`{}", ferrum_agent::policy::display_argv(argv), exit.map(|x| format!(" \u{2192} exit {}", x.code.map_or("?".into(), |c| c.to_string()))).unwrap_or_default()),
+        Kind::Tool { tool_kind, title, command, locations, .. } => {
+            let verb = match tool_kind {
+                ToolKind::Read => "Read",
+                ToolKind::Edit => "Edit",
+                ToolKind::Delete => "Delete",
+                ToolKind::Move => "Move",
+                ToolKind::Search => "Search",
+                ToolKind::Execute => "Command",
+                ToolKind::Fetch => "Fetch",
+                ToolKind::Think => "Think",
+                _ => "Tool",
+            };
+            let what = command.clone().map(|c| format!("`{c}`")).or_else(|| locations.first().map(|l| rel(wb, &l.path))).unwrap_or_else(|| ferrum_agent::policy::reveal(title));
+            format!("{verb} {what}")
+        }
+        Kind::Permission { what, answer, .. } => format!("{}{}", ferrum_agent::policy::reveal(what), answer.as_ref().map(|a| format!(" \u{2014} {a}")).unwrap_or_default()),
+        Kind::Plan { entries, completed } => format!("Plan: {completed}/{entries} done"),
+        Kind::Coalesced { what, count, paths, .. } => format!("{count} more {what} reports ({paths} files), folded"),
+        Kind::Overflow { dropped } => format!("{dropped} older entries dropped"),
+        Kind::Message { .. } | Kind::TurnStart { .. } | Kind::TurnEnd { .. } => return None,
+    })
+}
+
+fn provenance_label(e: &Entry) -> &'static str {
+    match e.provenance {
+        Provenance::Observed => "observed",
+        Provenance::ObservedDisk => "observed on disk",
+        Provenance::Claimed if !e.confirmed_by.is_empty() => "claimed, confirmed",
+        Provenance::Claimed => "claimed",
+    }
+}
+
+/// Copyable commands in a hint (`backtick` spans).
+fn commands_in(hint: &str) -> Vec<String> {
+    hint.split('`').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Displayed permission options: (label, original index). "Always" is never offered for a
+/// dangerous action; deny / reject options come first.
+fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, usize, bool)> {
+    let mut out = Vec::new();
+    for (i, o) in p.options.iter().enumerate() {
+        let (label, allows, always) = match &o.choice {
+            Choice::Deny => ("Deny".to_string(), false, false),
+            Choice::AllowOnce => ("Allow Once".to_string(), true, false),
+            Choice::AllowSession => ("Allow for This Chat Session (this exact target)".to_string(), true, true),
+            Choice::Agent { kind, option_id: _ } => match kind {
+                PermissionKind::AllowOnce => ("Allow Once".to_string(), true, false),
+                PermissionKind::AllowAlways => (format!("Always Allow ({agent} remembers it: {})", o.label.split('\u{201c}').nth(1).map(|s| format!("\u{201c}{}", s)).unwrap_or_default()), true, true),
+                PermissionKind::RejectOnce => ("Deny".to_string(), false, false),
+                PermissionKind::RejectAlways => ("Always Deny".to_string(), false, true),
+                PermissionKind::Other(_) => (o.label.clone(), false, false),
+            },
+        };
+        if always && allows && p.dangerous {
+            continue;
+        }
+        out.push((label, i, allows));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the view
+
+impl ChatView {
+    fn push(&mut self, r: Rect, a: Act) -> usize {
+        self.acts.push((r, a));
+        self.acts.len() - 1
+    }
+
+    fn is_hot(&self, i: usize) -> bool {
+        self.hover == Some(i) || (self.focused && self.focus == Some(i))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, act: Act, primary: bool, enabled: bool) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let i = self.push(r, act);
+        let hot = self.is_hot(i) && enabled;
+        let (bg, fg) = if primary { (if hot { th.button_hover_bg } else { th.button_bg }, th.button_fg) } else { (if hot { th.list_hover_bg.lerp(th.fg, 0.1) } else { th.button_secondary_bg }, th.button_secondary_fg) };
+        scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.45) });
+        if self.focused && self.focus == Some(i) {
+            scene.border(r.inset(-1.0), 1.0, 3.0, th.focus_border);
+        }
+        let l = shape(cx, label, m.ui, if enabled { fg } else { fg.fade(0.5) });
+        scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+    }
+
+    fn icon_act(&mut self, scene: &mut Scene, wb: &Workbench, r: Rect, act: Act, active: bool, draw: impl FnOnce(&mut Scene, Rect, Color)) {
+        let i = self.push(r, act);
+        let th = &wb.theme;
+        if self.is_hot(i) || active {
+            scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, if active { 0.16 } else { 0.08 }));
+        }
+        if self.focused && self.focus == Some(i) {
+            scene.border(r, 1.0, 3.0, th.focus_border);
+        }
+        draw(scene, r.inset(r.w * 0.22), if active { th.fg } else { th.icon_fg });
+    }
+
+    fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> Arc<Vec<(Laid, bool)>> {
+        if let Some((len, ww, l)) = self.cache.get(&key)
+            && *len == text.len()
+            && *ww == w as u32
+        {
+            return l.clone();
+        }
+        let blocks = if plain { markdown::plain(text) } else { markdown::parse(text) };
+        let st = markdown::Style { th: &wb.theme, m: &wb.m, fg, default_lang: None };
+        let mut out = Vec::new();
+        for b in blocks {
+            let code = matches!(b, markdown::Block::Code { .. });
+            let inner = if code { w - wb.m.px(16.0) } else { w };
+            out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
+        }
+        let l = Arc::new(out);
+        self.cache.insert(key, (text.len(), w as u32, l.clone()));
+        l
+    }
+
+    fn md_height(parts: &[(Laid, bool)], gap: f32, pad: f32) -> f32 {
+        parts.iter().map(|(l, c)| l.height + if *c { pad * 2.0 } else { 0.0 }).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32
+    }
+
+    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &[(Laid, bool)], x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
+        let th = &wb.theme;
+        for (l, code) in parts {
+            if *code {
+                let r = Rect::new(x, y, w, l.height + pad * 2.0);
+                if r.bottom() >= clip.y && r.y <= clip.bottom() {
+                    scene.fill_rounded(r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+                    scene.border(r, 1.0, 3.0, th.widget_border.fade(0.6));
+                    markdown::paint(scene, l, Point::new(x + pad, y + pad), 0.0, clip.intersect(&r));
+                }
+                y += l.height + pad * 2.0 + gap;
+            } else {
+                if y + l.height >= clip.y && y <= clip.bottom() {
+                    markdown::paint(scene, l, Point::new(x, y), 0.0, clip);
+                }
+                y += l.height + gap;
+            }
+        }
+    }
+}
+
+impl SidebarView for ChatView {
+    fn id(&self) -> &'static str {
+        VIEW_ID
+    }
+    fn title(&self) -> String {
+        "Chat".into()
+    }
+    fn icon(&self) -> Icon {
+        Icon::Info
+    }
+
+    fn on_focus(&mut self, wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+        if focused && wb.agent.focus_input {
+            self.focus = None;
+        }
+        self.input.set_focused(focused && self.focus.is_none());
+    }
+
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        keys.set("chatFocus", focused);
+        keys.set("chatInputFocus", focused && self.focus.is_none());
+        keys.set("inChat", focused);
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        if wb.agent.focus_input {
+            wb.agent.focus_input = false;
+            self.focus = None;
+        }
+        self.input.set_focused(focused && self.focus.is_none());
+        let th = wb.theme.clone();
+        let m = wb.m;
+        let pad = m.px(12.0);
+        let now = wb.clock.now();
+        self.acts.clear();
+        let w = rect.w;
+        if (w - self.last_width).abs() > 0.5 {
+            self.cache.clear();
+            self.last_width = w;
+        }
+        super::ensure_detect(wb, false);
+        // Catch-up: the user is looking again.
+        if let Some(since) = wb.agent.away_since
+            && wb.window_focused
+        {
+            wb.agent.away_since = None;
+            let sel = wb.agent.selected.clone();
+            if let Some(rt) = wb.agent.rt(&sel) {
+                let flags: Vec<_> = wb.agent.audits.iter().filter(|((c, _), _)| *c == sel).flat_map(|(_, a)| a.flags.clone()).collect();
+                let c = ferrum_agent::catchup::since(rt.activity(), since, &flags);
+                if c.files_read + c.files_edited + c.commands_run + c.permissions_asked + c.files_created + c.files_deleted > 0 {
+                    wb.agent.catchup = Some((since, c));
+                    self.catchup_open = false;
+                }
+            }
+        }
+
+        // ---- title row
+        let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
+        let tl = shape(cx, "CHAT", m.ui_small, th.sidebar_title_fg);
+        scene.draw_text_line(&tl, Point::new(title.x + m.px(20.0), title.y), title.h);
+        let b = m.px(22.0);
+        let mut x = title.right() - m.px(8.0) - b;
+        let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
+        let y0 = title.y + (title.h - b) * 0.5;
+        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Review, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Check, r, c));
+        x -= b + m.px(2.0);
+        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Follow, follow_on, super::follow::draw_eye);
+        x -= b + m.px(2.0);
+        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::History, false, |s, r, c| icons::draw(s, Icon::Refresh, r, c));
+        x -= b + m.px(2.0);
+        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+
+        // ---- bottom: input
+        let sel = wb.agent.selected.clone();
+        let running = wb.agent.current().is_some_and(|(_, rt, s)| rt.running_turn().is_some_and(|t| t.session == s));
+        let lh = (m.ui * 1.45).round();
+        let att_h = if self.attachments.is_empty() { 0.0 } else { m.px(26.0) };
+        let ta_h = self.input.height(lh, 0.0) + m.px(10.0);
+        let tool_h = m.px(28.0);
+        let box_h = att_h + ta_h + tool_h + m.px(4.0);
+        let input_box = Rect::new(rect.x + pad * 0.66, rect.bottom() - box_h - pad * 0.66, rect.w - pad * 1.33, box_h);
+        scene.fill_rounded(input_box, 4.0, th.input_bg);
+        scene.border(input_box, 1.0, 4.0, if focused && self.focus.is_none() { th.focus_border } else { th.input_border });
+        let mut iy = input_box.y + m.px(4.0);
+        if !self.attachments.is_empty() {
+            let mut ax = input_box.x + m.px(6.0);
+            for (i, a) in self.attachments.clone().iter().enumerate() {
+                let l = shape(cx, &a.label, m.ui_small, th.fg);
+                let r = Rect::new(ax, iy, l.width() + m.px(26.0), m.px(20.0));
+                let k = self.push(r, Act::RemoveAttachment(i));
+                scene.fill_rounded(r, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.5 } else { 0.3 }));
+                scene.draw_text_line(&l, Point::new(r.x + m.px(6.0), r.y), r.h);
+                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + m.px(4.0), m.px(12.0), m.px(12.0)), th.icon_fg);
+                ax = r.right() + m.px(4.0);
+            }
+            iy += att_h;
+        }
+        let ta = Rect::new(input_box.x + m.px(2.0), iy, input_box.w - m.px(4.0), ta_h - m.px(4.0));
+        self.push(ta, Act::Input);
+        let name = wb.agent.display_name(&sel);
+        self.input.placeholder = format!("Ask {name} (@ attaches a file, Shift+Enter for a new line)");
+        let mut style = view_kit::input_style(&th, &m);
+        style.background = Color::TRANSPARENT;
+        style.border = Color::TRANSPARENT;
+        style.focus_border = Color::TRANSPARENT;
+        self.input.style = style;
+        self.input.paint(scene, cx, ta, lh);
+        // toolbar: agent / mode / model pickers, usage, attach, send/stop
+        let ty = input_box.bottom() - tool_h;
+        let mut tx = input_box.x + m.px(4.0);
+        let picker = |s: &mut Self, scene: &mut Scene, cx: &mut Cx, tx: &mut f32, label: String, act: Act| {
+            let l = fit(cx, &format!("{label} \u{25be}"), m.ui_small, th.desc_fg, m.px(130.0));
+            let r = Rect::new(*tx, ty + m.px(4.0), l.width() + m.px(10.0), tool_h - m.px(8.0));
+            let i = s.push(r, act);
+            if s.is_hot(i) {
+                scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, 0.08));
+            }
+            if s.focused && s.focus == Some(i) {
+                scene.border(r, 1.0, 3.0, th.focus_border);
+            }
+            scene.draw_text_line(&l, Point::new(r.x + m.px(5.0), r.y), r.h);
+            *tx = r.right() + m.px(2.0);
+        };
+        picker(self, scene, cx, &mut tx, name.clone(), Act::PickAgent);
+        let sess = wb.agent.current().and_then(|(_, rt, s)| rt.session(s).cloned());
+        if let Some(s) = &sess {
+            if let Some(mode) = &s.mode {
+                let mname = s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone());
+                picker(self, scene, cx, &mut tx, mname, Act::PickMode);
+            }
+            if let Some(o) = s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")) {
+                let cur = o.current.clone().unwrap_or_default();
+                let n = o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur);
+                picker(self, scene, cx, &mut tx, n, Act::PickModel);
+            }
+        }
+        let sb = m.px(24.0);
+        let send = Rect::new(input_box.right() - sb - m.px(4.0), ty + (tool_h - sb) * 0.5, sb, sb);
+        if running {
+            self.icon_act(scene, wb, send, Act::Stop, false, |s, r, c| s.fill_rect(r.inset(r.w * 0.15), c));
+        } else {
+            self.icon_act(scene, wb, send, Act::Send, false, |s, r, c| {
+                let (cx2, cy2) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+                s.line(Point::new(r.x, r.y), Point::new(r.right(), cy2), 1.5, c);
+                s.line(Point::new(r.x, r.bottom()), Point::new(r.right(), cy2), 1.5, c);
+                s.line(Point::new(r.x, r.y), Point::new(cx2 - r.w * 0.2, cy2), 1.5, c);
+                s.line(Point::new(r.x, r.bottom()), Point::new(cx2 - r.w * 0.2, cy2), 1.5, c);
+            });
+        }
+        let at = Rect::new(send.x - sb - m.px(2.0), send.y, sb, sb);
+        self.icon_act(scene, wb, at, Act::Attach, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::OpenFile, r, c));
+        if let Some((used, size)) = sess.as_ref().and_then(|s| s.usage)
+            && size > 0
+        {
+            let l = shape(cx, &format!("{}% context", used * 100 / size), m.ui_small, th.desc_fg);
+            if at.x - l.width() - m.px(6.0) > tx {
+                scene.draw_text_line(&l, Point::new(at.x - l.width() - m.px(6.0), ty), tool_h);
+            }
+        }
+        let mut bottom = input_box.y - m.px(6.0);
+
+        // ---- run control (while a turn runs)
+        if running {
+            let caps = super::caps(wb, &sel);
+            let h = m.px(24.0);
+            let row = Rect::new(rect.x + pad * 0.66, bottom - h, rect.w - pad * 1.33, h);
+            let mut bx = row.x;
+            let paused = wb.agent.rt(&sel).is_some_and(|rt| rt.run_state() != ferrum_agent::runtime::RunState::Running);
+            let bw = |cx: &mut Cx, t: &str| shape(cx, t, m.ui, th.fg).width() + m.px(16.0);
+            let w1 = bw(cx, "Stop");
+            self.button(scene, cx, wb, Rect::new(bx, row.y, w1, h), "Stop", Act::Stop, false, true);
+            bx += w1 + m.px(4.0);
+            if caps.gated {
+                if paused {
+                    let w2 = bw(cx, "Resume");
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Resume", Act::Resume, false, true);
+                    bx += w2 + m.px(4.0);
+                    let w3 = bw(cx, "Step");
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w3, h), "Step", Act::Step, false, true);
+                } else {
+                    let w2 = bw(cx, "Pause");
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Pause", Act::Pause, false, true);
+                }
+            } else {
+                let l = fit(cx, &format!("{name} does not ask before each action in this mode: only Stop can interrupt it"), m.ui_small, th.desc_fg, row.right() - bx - m.px(4.0));
+                scene.draw_text_line(&l, Point::new(bx + m.px(4.0), row.y), h);
+            }
+            bottom = row.y - m.px(4.0);
+        }
+
+        // ---- Peek
+        if wb.agent.follow.mode == super::follow::Mode::Peek
+            && let Some(p) = wb.agent.follow.peek.clone()
+        {
+            let code = (m.editor_font - 1.0).max(8.0);
+            let clh = (code * 1.45).round();
+            let rows = p.lines.len().max(1) as f32;
+            let h = m.px(22.0) + rows * clh + m.px(8.0);
+            let r = Rect::new(rect.x + pad * 0.66, bottom - h, rect.w - pad * 1.33, h);
+            markdown::frame(scene, r, &th);
+            let head = fit(cx, &format!("{} \u{2014} {}", rel(wb, &p.path), format!("{:?}", p.doing).to_lowercase()), m.ui_small, th.desc_fg, r.w - m.px(12.0));
+            scene.draw_text_line(&head, Point::new(r.x + m.px(6.0), r.y + m.px(2.0)), m.px(20.0));
+            let lang = wb.docs.registry.detect(Some(&p.path), None);
+            let text = p.lines.join("\n");
+            let runs = markdown::highlight(&text, Some(lang), &th, th.editor_fg);
+            scene.push_clip(r);
+            for (k, (line, run)) in p.lines.iter().zip(runs).enumerate() {
+                let row = p.first_line + k as u32;
+                let yy = r.y + m.px(22.0) + k as f32 * clh;
+                if p.target.contains(&row) {
+                    scene.fill_rect(Rect::new(r.x + 1.0, yy, r.w - 2.0, clh), th.line_highlight.lerp(th.progress, 0.18));
+                }
+                let run = if run.last().map(|x| x.0.end).unwrap_or(0) == line.len() { run } else { vec![(0..line.len(), TextStyle::color(th.editor_fg))] };
+                let sl = cx.text().shape_line(line, FontId::MONO, code, &run);
+                scene.draw_text_line(&sl, Point::new(r.x + m.px(8.0), yy), clh);
+            }
+            if let Some(n) = &p.note {
+                let l = shape(cx, n, m.ui_small, th.desc_fg);
+                scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(22.0)), clh);
+            }
+            scene.pop_clip();
+            bottom = r.y - m.px(4.0);
+        }
+
+        // ---- ACTIVITY section
+        let turn = wb.agent.current().and_then(|(_, rt, s)| rt.turns().iter().rev().find(|t| t.session == s).map(|t| t.id));
+        if let Some(turn) = turn {
+            bottom = self.paint_activity(wb, scene, cx, rect, bottom, turn, now);
+        }
+
+        // ---- transcript
+        let tr = Rect::new(rect.x, rect.y, rect.w, (bottom - rect.y).max(0.0));
+        self.transcript_rect = tr;
+        scene.push_clip(tr);
+        let blocked = super::unavailable_reason(wb);
+        let has_session = wb.agent.current().is_some();
+        let ready_avail = matches!(wb.agent.avail.get(&sel), Some(Avail::Ready { .. }));
+        if blocked.is_some() || (!has_session && !ready_avail && !wb.agent.conns.contains_key(&sel)) {
+            self.paint_first_run(wb, scene, cx, tr, blocked);
+        } else {
+            self.paint_transcript(wb, scene, cx, tr, now);
+        }
+        scene.pop_clip();
+
+        // focus requested from outside (toast "Show Request")
+        if let Some(pid) = wb.agent.focus_card.take() {
+            let default = wb.agent.cards.get(&pid).map(|c| c.prompt.default_option).unwrap_or(0);
+            if let Some(i) = self.acts.iter().position(|(_, a)| *a == Act::Card(pid, default)) {
+                self.focus = Some(i);
+                self.input.set_focused(false);
+            }
+        }
+        if let Some(f) = self.focus
+            && f >= self.acts.len()
+        {
+            self.focus = None;
+        }
+        // mirror for dump-state
+        wb.agent.view_state = json!({
+            "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
+            "focus": self.focus.and_then(|i| self.acts.get(i)).map(|(_, a)| a.label()),
+            "input": self.input.text(),
+            "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
+            "scroll": self.scroll,
+            "contentHeight": self.content_h,
+            "activityOpen": self.activity_open,
+            "cards": self.shown_cards,
+            "history": self.history.len(),
+        });
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
+        let now = wb.clock.now();
+        match ev {
+            Event::MouseMove { pos, .. } => {
+                let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                if h != self.hover {
+                    self.hover = h;
+                    cx.request_redraw();
+                }
+                false
+            }
+            Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                match hit {
+                    Some(i) if self.acts[i].1 == Act::Input => {
+                        self.focus = None;
+                        self.input.set_focused(true);
+                        self.input.event(ev, cx);
+                    }
+                    Some(i) => {
+                        self.pressed = Some((i, now));
+                        self.focus = Some(i);
+                        self.input.set_focused(false);
+                    }
+                    None => {}
+                }
+                cx.request_redraw();
+                true
+            }
+            Event::MouseUp { button: MouseButton::Left, pos, .. } => {
+                if let Some((i, at)) = self.pressed.take()
+                    && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
+                {
+                    let act = self.acts[i].1.clone();
+                    if let Act::Card(pid, _) = &act
+                        && !card_press_ok(wb, *pid, at)
+                    {
+                        return true;
+                    }
+                    self.activate(wb, cx, act, true);
+                }
+                true
+            }
+            Event::Scroll { delta, pos, .. } => {
+                if self.transcript_rect.contains(*pos) {
+                    let max = (self.content_h - self.transcript_rect.h).max(0.0);
+                    self.scroll = (self.scroll + delta.y).clamp(0.0, max);
+                    self.stick_bottom = self.scroll >= max - 1.0;
+                    cx.request_redraw();
+                }
+                true
+            }
+            Event::KeyDown { key, mods, .. } => {
+                let n = self.acts.len();
+                match key {
+                    Key::Escape => {
+                        if !super::cancel(wb) {
+                            self.focus = None;
+                            self.input.set_focused(true);
+                        }
+                        cx.request_redraw();
+                        return true;
+                    }
+                    Key::Tab => {
+                        let order: Vec<usize> = (0..n).filter(|&i| self.acts[i].1.focusable()).collect();
+                        let pos = self.focus.and_then(|f| order.iter().position(|&o| o == f));
+                        self.focus = match (pos, mods.shift) {
+                            (None, false) => order.first().copied(),
+                            (None, true) => order.last().copied(),
+                            (Some(p), false) => order.get(p + 1).copied(),
+                            (Some(p), true) => if p == 0 { None } else { order.get(p - 1).copied() },
+                        };
+                        self.note_focus_move(wb, now);
+                        self.input.set_focused(self.focus.is_none());
+                        cx.request_redraw();
+                        return true;
+                    }
+                    _ => {}
+                }
+                if let Some(f) = self.focus {
+                    match key {
+                        Key::Up | Key::Left => {
+                            self.focus = (0..f).rev().find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            self.note_focus_move(wb, now);
+                        }
+                        Key::Down | Key::Right => {
+                            self.focus = (f + 1..n).find(|&i| self.acts[i].1.focusable()).or(Some(f));
+                            self.note_focus_move(wb, now);
+                        }
+                        Key::Enter | Key::Char(' ') => {
+                            if let Some((_, act)) = self.acts.get(f).cloned() {
+                                if let Act::Card(pid, idx) = &act
+                                    && !card_key_ok(wb, *pid, *idx, self.card_moved.get(pid).copied().unwrap_or(false), now)
+                                {
+                                    return true;
+                                }
+                                self.activate(wb, cx, act, false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                // the input
+                match key {
+                    Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
+                        submit_from_view_inner(self, wb, cx, None);
+                        cx.request_redraw();
+                        true
+                    }
+                    Key::Enter if mods.shift => {
+                        let r = self.input.event(&Event::TextInput("\n".into()), cx);
+                        let _ = r;
+                        true
+                    }
+                    Key::Up if !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
+                        let i = match self.hist_pos {
+                            None => self.history.len() - 1,
+                            Some(0) => 0,
+                            Some(p) => p - 1,
+                        };
+                        self.hist_pos = Some(i);
+                        let t = self.history[i].clone();
+                        self.input.set_text(&t);
+                        cx.request_redraw();
+                        true
+                    }
+                    Key::Down if self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
+                        let p = self.hist_pos.unwrap_or(0) + 1;
+                        if p >= self.history.len() {
+                            self.hist_pos = None;
+                            self.input.set_text("");
+                        } else {
+                            self.hist_pos = Some(p);
+                            let t = self.history[p].clone();
+                            self.input.set_text(&t);
+                        }
+                        cx.request_redraw();
+                        true
+                    }
+                    _ => {
+                        self.input.set_focused(true);
+                        self.input.event(ev, cx);
+                        true
+                    }
+                }
+            }
+            Event::TextInput(t) => {
+                if self.focus.is_some() {
+                    return true;
+                }
+                self.input.set_focused(true);
+                let before = self.input.text()[..self.input.cursor()].to_string();
+                self.input.event(ev, cx);
+                if t == "@" && (before.is_empty() || before.ends_with(char::is_whitespace)) {
+                    // `@` opens the file picker; the chosen file becomes an attachment.
+                    let mut s = self.input.text().to_string();
+                    let c = self.input.cursor();
+                    if c > 0 && s.get(c - 1..c) == Some("@") {
+                        s.replace_range(c - 1..c, "");
+                        self.input.set_text(&s);
+                    }
+                    wb.agent.open_attach = true;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        if std::mem::take(&mut wb.agent.open_attach) {
+            attach_file(wb, cx);
+        }
+        false
+    }
+
+    fn dump_state(&self) -> Value {
+        json!({ "input": self.input.text(), "focus": self.focus.and_then(|i| self.acts.get(i)).map(|(_, a)| a.label()) })
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// A click on a card option counts only when its press came after the guard.
+fn card_press_ok(wb: &Workbench, pid: PromptId, pressed_at: Duration) -> bool {
+    let Some(c) = wb.agent.cards.get(&pid) else { return false };
+    c.answer.is_none() && c.shown_at.is_some_and(|s| pressed_at >= s + crate::modal::INPUT_GUARD)
+}
+
+/// Enter on a card option: after the guard; an allow option only after a focus move made
+/// after the guard.
+fn card_key_ok(wb: &Workbench, pid: PromptId, idx: usize, moved_after_guard: bool, now: Duration) -> bool {
+    let Some(c) = wb.agent.cards.get(&pid) else { return false };
+    if c.answer.is_some() || c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD) {
+        return false;
+    }
+    let allows = c.prompt.options.get(idx).is_some_and(|o| o.choice.allows());
+    !allows || moved_after_guard
+}
+
+impl ChatView {
+    fn note_focus_move(&mut self, wb: &Workbench, now: Duration) {
+        if let Some(Act::Card(pid, _)) = self.focus.and_then(|f| self.acts.get(f)).map(|a| a.1.clone()) {
+            let after = wb.agent.cards.get(&pid).and_then(|c| c.shown_at).is_some_and(|s| now >= s + crate::modal::INPUT_GUARD);
+            if after {
+                self.card_moved.insert(pid, true);
+            }
+        }
+    }
+
+    fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
+        match act {
+            Act::NewChat => super::new_chat(wb, cx),
+            Act::History => show_history(wb, cx),
+            Act::Follow => super::follow::toggle(wb, cx),
+            Act::Review => super::review::open_last(wb, cx),
+            Act::Input => {}
+            Act::Send => submit_from_view_inner(self, wb, cx, None),
+            Act::Stop => {
+                super::cancel(wb);
+            }
+            Act::Pause => super::run_control(wb, "pause"),
+            Act::Step => super::run_control(wb, "step"),
+            Act::Resume => super::run_control(wb, "resume"),
+            Act::PickAgent => pick_agent(wb, cx),
+            Act::PickMode => pick_mode(wb, cx),
+            Act::PickModel => pick_model(wb, cx),
+            Act::Attach => attach_file(wb, cx),
+            Act::RemoveAttachment(i) => {
+                if i < self.attachments.len() {
+                    self.attachments.remove(i);
+                }
+            }
+            Act::ToggleTool(id) => {
+                if !self.expanded_tools.remove(&id) {
+                    self.expanded_tools.insert(id);
+                }
+            }
+            Act::ToggleThought(i) => {
+                if !self.expanded_thoughts.remove(&i) {
+                    self.expanded_thoughts.insert(i);
+                }
+            }
+            Act::Open(p, line) => {
+                // A click moves focus to the file; Enter from the chat keeps typing focus here.
+                wb.open_file(cx, &p, OpenOptions { preview: true, goto: Some((line.max(1), 1)), focus: clicked, ..Default::default() });
+                if !clicked {
+                    wb.focus = crate::workbench::Focus::Aux;
+                }
+            }
+            Act::Card(pid, idx) => super::answer(wb, pid, idx),
+            Act::Copy(t) => cx.clipboard_set(t),
+            Act::Refresh => super::ensure_detect(wb, true),
+            Act::ToggleActivity => self.activity_open = !self.activity_open,
+            Act::CatchupToggle => self.catchup_open = !self.catchup_open,
+            Act::CatchupDismiss => wb.agent.catchup = None,
+            Act::ResumeFollow => super::follow::resume(wb, cx),
+        }
+        wb.agent.chat_dirty = true;
+        cx.request_redraw();
+    }
+
+    fn paint_first_run(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, blocked: Option<String>) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let pad = m.px(16.0);
+        let w = r.w - pad * 2.0;
+        let mut y = r.y + m.px(18.0);
+        let st = markdown::Style { th, m: &m, fg: th.fg, default_lang: None };
+        let head = shape_bold(cx, "Chat with a coding agent", m.ui + 2.0, th.fg);
+        scene.draw_text_line(&head, Point::new(r.x + pad, y), m.px(24.0));
+        y += m.px(30.0);
+        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str, fg: Color| {
+            let st = markdown::Style { fg, ..markdown::Style { th, m: &m, fg, default_lang: None } };
+            let l = markdown::layout(cx, &markdown::parse(text), &st, w);
+            markdown::paint(scene, &l, Point::new(r.x + pad, *y), 0.0, r);
+            *y += l.height + m.px(10.0);
+        };
+        let _ = st;
+        if let Some(why) = blocked {
+            para(cx, scene, &mut y, &why, th.fg);
+            return;
+        }
+        para(cx, scene, &mut y, "Ferrum runs the agents you already use, with their own sign-in: it stores no key and never sees your credentials.", th.desc_fg);
+        for e in wb.agent.entries.clone() {
+            let state = wb.agent.avail.get(&e.id).cloned().unwrap_or(Avail::Unknown);
+            let (status, hint, ok) = match &state {
+                Avail::Unknown | Avail::Detecting => ("checking\u{2026}".to_string(), String::new(), false),
+                Avail::Ready { note, .. } => ("ready".to_string(), note.clone().map(|n| format!("Installed ({n}).")).unwrap_or_else(|| "Installed and signed in.".into()), true),
+                Avail::NotInstalled { hint } => ("not found".to_string(), hint.clone(), false),
+                Avail::NotSignedIn { hint } => ("not signed in".to_string(), hint.clone(), false),
+                Avail::Refused { reason } => ("refused".to_string(), reason.clone(), false),
+            };
+            let line = shape_bold(cx, &format!("{} \u{2014} {status}", e.display_name), m.ui, if ok { th.fg } else { th.warning_icon });
+            scene.draw_text_line(&line, Point::new(r.x + pad, y), m.px(22.0));
+            y += m.px(24.0);
+            if !hint.is_empty() {
+                para(cx, scene, &mut y, &hint, th.desc_fg);
+                for c in commands_in(&hint).into_iter().filter(|c| c.contains(' ') || c.starts_with("npm") || c == "claude" || c == "codex").take(3) {
+                    let l = fit(cx, &c, m.ui_small + 1.0, th.fg, w - m.px(70.0));
+                    let box_r = Rect::new(r.x + pad, y, w, m.px(24.0));
+                    scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.05)));
+                    scene.draw_text_line(&l, Point::new(box_r.x + m.px(6.0), box_r.y), box_r.h);
+                    let br = Rect::new(box_r.right() - m.px(52.0), box_r.y + m.px(2.0), m.px(48.0), box_r.h - m.px(4.0));
+                    self.button(scene, cx, wb, br, "Copy", Act::Copy(c.clone()), false, true);
+                    y += m.px(30.0);
+                }
+            }
+            if e.id == "codex" && ok {
+                para(cx, scene, &mut y, "Codex starts in mode Read-only (it answers but does not edit). Choose Workspace in the mode picker to let it edit: it then edits and runs sandboxed commands without asking.", th.desc_fg);
+            }
+            y += m.px(6.0);
+        }
+        let br = Rect::new(r.x + pad, y, m.px(110.0), m.px(26.0));
+        self.button(scene, cx, wb, br, "Check Again", Act::Refresh, true, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_activity(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32, turn: TurnId, _now: Duration) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let sel = wb.agent.selected.clone();
+        let Some(rt) = wb.agent.rt(&sel) else { return bottom };
+        let entries: Vec<&Entry> = rt.activity().turn_entries(turn).filter(|e| entry_text(wb, e).is_some() && !matches!(e.kind, Kind::Plan { .. })).collect();
+        let externals: Vec<String> = wb.agent.attribution.external_for(&sel, turn).map(|r| match &r.verdict {
+            super::attribution::Verdict::External { why } => format!("External change during agent turn: {} ({why})", rel(wb, &r.path)),
+            _ => format!("Conflict: {} changed on disk under your unsaved changes", rel(wb, &r.path)),
+        }).collect();
+        let audit = wb.agent.audits.get(&(sel.clone(), turn)).cloned().unwrap_or_default();
+        let row_h = m.px(22.0);
+        let head_h = m.px(24.0);
+        let n = entries.len() + externals.len() + audit.notes.len();
+        let max_h = (rect.h * 0.3).max(row_h * 3.0);
+        let body_h = if self.activity_open { (n as f32 * row_h).min(max_h) } else { 0.0 };
+        let top = bottom - head_h - body_h;
+        let head = Rect::new(rect.x, top, rect.w, head_h);
+        scene.fill_rect(Rect::new(rect.x, top, rect.w, 1.0), th.sidebar_border.lerp(th.widget_border, 0.5));
+        let k = self.push(head, Act::ToggleActivity);
+        if self.is_hot(k) {
+            scene.fill_rect(head, th.list_hover_bg);
+        }
+        if self.focused && self.focus == Some(k) {
+            scene.border(head, 1.0, 0.0, th.focus_border);
+        }
+        icons::draw(scene, if self.activity_open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(head.x + m.px(4.0), head.y + m.px(4.0), m.px(16.0), m.px(16.0)), th.icon_fg);
+        let observed = entries.iter().filter(|e| e.provenance != Provenance::Claimed).count();
+        let flags = audit.flags.len() + audit.notes.len();
+        let label = format!("ACTIVITY  {} steps \u{00b7} {observed} observed{}", entries.len(), if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
+        let l = fit(cx, &label, m.ui_small, th.sidebar_title_fg, head.w - m.px(30.0));
+        scene.draw_text_line(&l, Point::new(head.x + m.px(22.0), head.y), head.h);
+        if !self.activity_open {
+            return top - m.px(2.0);
+        }
+        let body = Rect::new(rect.x, top + head_h, rect.w, body_h);
+        let total = n as f32 * row_h;
+        // newest visible: stick to the end
+        let scroll = (total - body_h).max(0.0);
+        self.activity_scroll = scroll;
+        scene.push_clip(body);
+        let t0 = rt.turn(turn).map(|t| t.started_ms).unwrap_or(0);
+        let mut y = body.y - scroll;
+        let mut rows: Vec<(String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color)> = Vec::new();
+        for e in &entries {
+            let text = entry_text(wb, e).unwrap_or_default();
+            let loc = e.location.as_ref().map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
+            let flag = audit.flags.iter().find(|f| f.evidence.contains(&e.id)).map(|f| flag_text(wb, &f.flag));
+            let time = format!("+{:.1}s", e.at_ms.saturating_sub(t0) as f64 / 1000.0);
+            rows.push((format!("{text}  {time}"), Some(e.status), provenance_label(e), loc, flag, th.fg));
+        }
+        for x in &externals {
+            rows.push((x.clone(), None, "observed", None, None, th.warning_icon));
+        }
+        for x in &audit.notes {
+            rows.push((format!("\u{2691} {x}"), None, "observed", None, None, th.warning_icon));
+        }
+        for (text, status, prov, loc, flag, color) in rows {
+            if y + row_h >= body.y && y <= body.bottom() {
+                let rr = Rect::new(body.x, y, body.w, row_h);
+                let k = match &loc {
+                    Some((p, l)) => self.push(rr, Act::Open(p.clone(), *l)),
+                    None => usize::MAX,
+                };
+                if k != usize::MAX && self.is_hot(k) {
+                    scene.fill_rect(rr, th.list_hover_bg);
+                }
+                if k != usize::MAX && self.focused && self.focus == Some(k) {
+                    scene.border(rr, 1.0, 0.0, th.focus_border);
+                }
+                if let Some(s) = status {
+                    status_glyph(scene, Rect::new(rr.x + m.px(8.0), rr.y + m.px(4.0), m.px(14.0), m.px(14.0)), s, th);
+                }
+                let pl = shape(cx, prov, m.ui_small - 1.0, if prov.starts_with("claimed") { th.desc_fg.fade(0.8) } else { th.get("testing.iconPassed", Color::rgb(0x73c991)).fade(0.9) });
+                let px = rr.right() - pl.width() - m.px(8.0);
+                let tail = flag.map(|f| format!("  \u{2691} {f}")).unwrap_or_default();
+                let tl = fit(cx, &format!("{text}{tail}"), m.ui_small, if tail.is_empty() { color } else { th.warning_icon }, px - rr.x - m.px(30.0));
+                scene.draw_text_line(&tl, Point::new(rr.x + m.px(28.0), rr.y), rr.h);
+                scene.draw_text_line(&pl, Point::new(px, rr.y), rr.h);
+            }
+            y += row_h;
+        }
+        scene.pop_clip();
+        top - m.px(2.0)
+    }
+
+    fn paint_transcript(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, tr: Rect, now: Duration) {
+        let th = wb.theme.clone();
+        let m = wb.m;
+        let pad = m.px(14.0);
+        let gap = m.px(6.0);
+        let cw = tr.w - pad * 2.0;
+        let sel = wb.agent.selected.clone();
+        let name = wb.agent.display_name(&sel);
+        let Some((_, rt, sid)) = wb.agent.current() else {
+            // agent starting / not started: a hint row
+            let l = shape(cx, &format!("Ask {name} anything about this folder. It starts when you send the first message."), m.ui, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(tr.x + pad, tr.y + m.px(16.0)), m.px(22.0));
+            let extras = wb.agent.extras.get(&format!("~{sel}")).cloned().unwrap_or_default();
+            let mut y = tr.y + m.px(44.0);
+            for (_, e) in extras {
+                if let Extra::Error(t) | Extra::Notice(t) = e {
+                    let st = markdown::Style { th: &th, m: &m, fg: th.error_fg, default_lang: None };
+                    let lay = markdown::layout(cx, &markdown::plain(&t), &st, cw);
+                    markdown::paint(scene, &lay, Point::new(tr.x + pad, y), 0.0, tr);
+                    y += lay.height + gap;
+                }
+            }
+            self.content_h = 0.0;
+            return;
+        };
+        let sid = sid.to_string();
+        if self.session_seen.as_deref() != Some(&sid) {
+            self.session_seen = Some(sid.clone());
+            self.cache.clear();
+            self.scroll = 0.0;
+            self.stick_bottom = true;
+        }
+        let Some(sess) = rt.session(&sid).cloned() else { return };
+        let extras = wb.agent.extras.get(&sid).cloned().unwrap_or_default();
+        let running = rt.running_turn().is_some_and(|t| t.session == sid);
+        let caps = super::caps(wb, &sel);
+        // Rows: (kind, height) computed first (heights cached), then painted when visible.
+        enum Row {
+            Banner,
+            Caps,
+            Item(usize),
+            Extra(Extra),
+            Plan,
+            Working,
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        if wb.agent.catchup.is_some() {
+            rows.push(Row::Banner);
+        }
+        rows.push(Row::Caps);
+        let mut ei = 0usize;
+        for i in 0..=sess.transcript.len() {
+            while ei < extras.len() && extras[ei].0 <= i {
+                rows.push(Row::Extra(extras[ei].1.clone()));
+                ei += 1;
+            }
+            if i < sess.transcript.len() {
+                rows.push(Row::Item(i));
+            }
+        }
+        if !sess.plan.is_empty() {
+            rows.push(Row::Plan);
+        }
+        if running {
+            rows.push(Row::Working);
+        }
+        // Heights
+        let mut heights = Vec::with_capacity(rows.len());
+        let mut laid: HashMap<usize, Arc<Vec<(Laid, bool)>>> = HashMap::new();
+        let code_pad = m.px(8.0);
+        let mut prev_agent = false;
+        let mut header_for: HashSet<usize> = HashSet::new();
+        for (ri, r) in rows.iter().enumerate() {
+            let h = match r {
+                Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
+                Row::Caps => {
+                    let l = self.md(cx, wb, (format!("caps:{sel}"), 0), &caps.summary, cw, th.desc_fg, true);
+                    laid.insert(ri, l.clone());
+                    Self::md_height(&l, gap, code_pad) + m.px(12.0)
+                }
+                Row::Item(i) => match &sess.transcript[*i] {
+                    TranscriptItem::User(t) => {
+                        prev_agent = false;
+                        let l = self.md(cx, wb, (sid.clone(), *i), t, cw - m.px(16.0), th.fg, true);
+                        laid.insert(ri, l.clone());
+                        Self::md_height(&l, gap, code_pad) + m.px(46.0)
+                    }
+                    TranscriptItem::Agent { text, .. } => {
+                        let l = self.md(cx, wb, (sid.clone(), *i), text, cw, th.fg, false);
+                        laid.insert(ri, l.clone());
+                        let head = if prev_agent { 0.0 } else { header_for.insert(ri); m.px(26.0) };
+                        prev_agent = true;
+                        Self::md_height(&l, gap, code_pad) + head + gap
+                    }
+                    TranscriptItem::Thought { text, .. } => {
+                        if self.expanded_thoughts.contains(i) {
+                            let l = self.md(cx, wb, (sid.clone(), *i), text, cw - m.px(12.0), th.desc_fg, true);
+                            laid.insert(ri, l.clone());
+                            m.px(24.0) + Self::md_height(&l, gap, code_pad) + gap
+                        } else {
+                            m.px(24.0)
+                        }
+                    }
+                    TranscriptItem::Tool(id) => {
+                        let mut h = m.px(24.0);
+                        if self.expanded_tools.contains(id) {
+                            h += tool_detail_lines(sess.tool_calls.get(id)).len().min(24) as f32 * m.px(17.0) + m.px(8.0);
+                        }
+                        h
+                    }
+                },
+                Row::Extra(Extra::Card(pid)) => match wb.agent.cards.get(pid) {
+                    Some(c) => card_height(cx, wb, c, cw),
+                    None => 0.0,
+                },
+                Row::Extra(Extra::Stop { turn, .. }) => {
+                    let flags = wb.agent.audits.get(&(sel.clone(), *turn)).map(|a| a.flags.len() + a.notes.len()).unwrap_or(0);
+                    m.px(26.0) + flags.min(6) as f32 * m.px(19.0)
+                }
+                Row::Extra(Extra::Error(t)) | Row::Extra(Extra::Notice(t)) => {
+                    let l = self.md(cx, wb, (format!("x:{t}"), 0), t, cw - m.px(24.0), th.fg, true);
+                    laid.insert(ri, l.clone());
+                    Self::md_height(&l, gap, code_pad) + m.px(14.0)
+                }
+                Row::Plan => m.px(26.0) + sess.plan.len() as f32 * m.px(20.0) + m.px(6.0),
+                Row::Working => m.px(26.0),
+            };
+            heights.push(h);
+        }
+        let total: f32 = heights.iter().sum::<f32>() + m.px(12.0);
+        self.content_h = total;
+        let max = (total - tr.h).max(0.0);
+        if self.stick_bottom {
+            self.scroll = max;
+        }
+        self.scroll = self.scroll.clamp(0.0, max);
+        let mut y = tr.y + m.px(4.0) - self.scroll;
+        let x = tr.x + pad;
+        self.shown_cards.clear();
+        let mut newly_shown: Vec<PromptId> = Vec::new();
+        for (ri, r) in rows.iter().enumerate() {
+            let h = heights[ri];
+            let visible = y + h >= tr.y && y <= tr.bottom();
+            // cards register their buttons even when off screen? no: only visible ones are focusable.
+            if visible {
+                match r {
+                    Row::Banner => {
+                        if let Some((_, c)) = wb.agent.catchup.clone() {
+                            let br = Rect::new(x, y + m.px(2.0), cw, m.px(26.0));
+                            let k = self.push(br, Act::CatchupToggle);
+                            scene.fill_rounded(br, 3.0, th.get("editorInfo.background", th.info_icon.fade(0.15)));
+                            if self.is_hot(k) || (self.focused && self.focus == Some(k)) {
+                                scene.border(br, 1.0, 3.0, th.focus_border);
+                            }
+                            let l = fit(cx, &catchup_text(&c), m.ui_small + 1.0, th.fg, cw - m.px(34.0));
+                            scene.draw_text_line(&l, Point::new(br.x + m.px(8.0), br.y), br.h);
+                            let xr = Rect::new(br.right() - m.px(22.0), br.y + m.px(4.0), m.px(18.0), m.px(18.0));
+                            self.icon_act(scene, wb, xr, Act::CatchupDismiss, false, |s, r, c| icons::draw(s, Icon::Close, r, c));
+                            if self.catchup_open {
+                                let since = wb.agent.catchup.as_ref().map(|c| c.0).unwrap_or(0);
+                                let mut yy = br.bottom() + m.px(2.0);
+                                for e in rt.activity().entries().iter().filter(|e| e.at_ms >= since).filter(|e| entry_text(wb, e).is_some()).rev().take(6) {
+                                    let t = fit(cx, &format!("{} \u{2014} {}", entry_text(wb, e).unwrap_or_default(), provenance_label(e)), m.ui_small, th.desc_fg, cw - m.px(20.0));
+                                    scene.draw_text_line(&t, Point::new(x + m.px(12.0), yy), m.px(22.0));
+                                    yy += m.px(22.0);
+                                }
+                            }
+                        }
+                    }
+                    Row::Caps => {
+                        if let Some(l) = laid.get(&ri) {
+                            Self::paint_md(scene, wb, l, x, y + m.px(6.0), cw, gap, code_pad, tr);
+                        }
+                    }
+                    Row::Item(i) => match &sess.transcript[*i] {
+                        TranscriptItem::User(_) => {
+                            let hl = shape_bold(cx, "You", m.ui, th.fg);
+                            scene.draw_text_line(&hl, Point::new(x, y + m.px(8.0)), m.px(22.0));
+                            let bubble = Rect::new(x, y + m.px(32.0), cw, h - m.px(38.0));
+                            scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.3));
+                            if let Some(l) = laid.get(&ri) {
+                                Self::paint_md(scene, wb, l, x + m.px(8.0), bubble.y + m.px(6.0), cw - m.px(16.0), gap, code_pad, tr);
+                            }
+                        }
+                        TranscriptItem::Agent { text, .. } => {
+                            let mut yy = y;
+                            if header_for.contains(&ri) {
+                                let hl = shape_bold(cx, &name, m.ui, th.fg);
+                                scene.draw_text_line(&hl, Point::new(x, yy + m.px(2.0)), m.px(22.0));
+                                let cr = Rect::new(tr.right() - pad - m.px(20.0), yy + m.px(3.0), m.px(18.0), m.px(18.0));
+                                self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::OpenFile, r, c));
+                                yy += m.px(26.0);
+                            }
+                            if let Some(l) = laid.get(&ri) {
+                                Self::paint_md(scene, wb, l, x, yy, cw, gap, code_pad, tr);
+                            }
+                        }
+                        TranscriptItem::Thought { text, .. } => {
+                            let rr = Rect::new(x, y, cw, m.px(22.0));
+                            let k = self.push(rr, Act::ToggleThought(*i));
+                            if self.is_hot(k) {
+                                scene.fill_rounded(rr, 3.0, th.list_hover_bg);
+                            }
+                            if self.focused && self.focus == Some(k) {
+                                scene.border(rr, 1.0, 3.0, th.focus_border);
+                            }
+                            let open = self.expanded_thoughts.contains(i);
+                            icons::draw(scene, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(rr.x, rr.y + m.px(3.0), m.px(16.0), m.px(16.0)), th.desc_fg);
+                            let label = format!("Thinking ({} words)", text.split_whitespace().count());
+                            let l = shape(cx, &label, m.ui_small + 1.0, th.desc_fg);
+                            scene.draw_text_line(&l, Point::new(rr.x + m.px(18.0), rr.y), rr.h);
+                            if open && let Some(l) = laid.get(&ri) {
+                                scene.fill_rect(Rect::new(x + m.px(4.0), y + m.px(24.0), 2.0, h - m.px(28.0)), th.widget_border);
+                                Self::paint_md(scene, wb, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr);
+                            }
+                        }
+                        TranscriptItem::Tool(id) => {
+                            let tc = sess.tool_calls.get(id).cloned().unwrap_or_default();
+                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, &tc);
+                        }
+                    },
+                    Row::Extra(Extra::Card(pid)) => {
+                        if let Some(c) = wb.agent.cards.get(pid).cloned() {
+                            if c.shown_at.is_none() && c.answer.is_none() {
+                                // The guard starts when the card is first on screen.
+                                newly_shown.push(*pid);
+                            }
+                            let mut c = c;
+                            c.shown_at = c.shown_at.or(Some(now));
+                            self.paint_card(wb, scene, cx, Rect::new(x, y, cw, h), &c, now);
+                        }
+                    }
+                    Row::Extra(Extra::Stop { turn, reason, ok }) => {
+                        let col = if *ok { th.desc_fg } else { th.warning_icon };
+                        let files = rt.turn(*turn).map(|t| t.files.len()).unwrap_or(0);
+                        let extra = if files > 0 { format!(" \u{00b7} {files} file{} changed", if files == 1 { "" } else { "s" }) } else { String::new() };
+                        let l = fit(cx, &format!("{reason}{extra}"), m.ui_small + 1.0, col, cw);
+                        scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(22.0));
+                        let mut yy = y + m.px(24.0);
+                        if let Some(a) = wb.agent.audits.get(&(sel.clone(), *turn)).cloned() {
+                            for f in a.flags.iter().take(6) {
+                                let t = format!("\u{2691} {}{}", flag_text(wb, &f.flag), if f.claimed { " (from the agent's reports)" } else { "" });
+                                let l = fit(cx, &t, m.ui_small, th.warning_icon, cw - m.px(8.0));
+                                let loc = f.evidence.first().and_then(|e| rt.activity().get(*e)).and_then(|e| e.location.clone());
+                                let rr = Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0));
+                                if let Some(lc) = loc {
+                                    let k = self.push(rr, Act::Open(lc.path.clone(), lc.lines.map_or(1, |r| r.start + 1)));
+                                    if self.is_hot(k) || (self.focused && self.focus == Some(k)) {
+                                        scene.fill_rect(rr, th.list_hover_bg);
+                                    }
+                                }
+                                scene.draw_text_line(&l, Point::new(rr.x, rr.y), rr.h);
+                                yy += m.px(19.0);
+                            }
+                            for n in a.notes.iter().take(6usize.saturating_sub(a.flags.len())) {
+                                let l = fit(cx, &format!("\u{2691} {n}"), m.ui_small, th.warning_icon, cw - m.px(8.0));
+                                scene.draw_text_line(&l, Point::new(x + m.px(4.0), yy), m.px(19.0));
+                                yy += m.px(19.0);
+                            }
+                        }
+                    }
+                    Row::Extra(Extra::Error(_)) | Row::Extra(Extra::Notice(_)) => {
+                        let err = matches!(r, Row::Extra(Extra::Error(_)));
+                        let c = if err { th.error_icon } else { th.info_icon };
+                        let rr = Rect::new(x, y + m.px(2.0), cw, h - m.px(6.0));
+                        scene.fill_rounded(rr, 3.0, c.fade(0.12));
+                        scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
+                        if let Some(l) = laid.get(&ri) {
+                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                        }
+                    }
+                    Row::Plan => {
+                        let hl = shape_bold(cx, "Plan", m.ui_small + 1.0, th.fg);
+                        scene.draw_text_line(&hl, Point::new(x, y + m.px(2.0)), m.px(22.0));
+                        let mut yy = y + m.px(26.0);
+                        for p in &sess.plan {
+                            let s = match p.status.as_str() {
+                                "completed" => Status::Done,
+                                "in_progress" => Status::Running,
+                                _ => Status::Pending,
+                            };
+                            let br = Rect::new(x + m.px(2.0), yy + m.px(3.0), m.px(14.0), m.px(14.0));
+                            scene.border(br, 1.0, 2.0, th.desc_fg);
+                            if s != Status::Pending {
+                                status_glyph(scene, br, s, &th);
+                            }
+                            let l = fit(cx, &ferrum_agent::policy::reveal(&p.content), m.ui_small + 1.0, if s == Status::Done { th.desc_fg } else { th.fg }, cw - m.px(24.0));
+                            scene.draw_text_line(&l, Point::new(x + m.px(22.0), yy), m.px(20.0));
+                            yy += m.px(20.0);
+                        }
+                    }
+                    Row::Working => {
+                        let paused = rt.run_state() != ferrum_agent::runtime::RunState::Running;
+                        status_glyph(scene, Rect::new(x, y + m.px(5.0), m.px(14.0), m.px(14.0)), Status::Running, &th);
+                        let l = shape(cx, if paused { "Paused before the next action" } else { "Working\u{2026}" }, m.ui_small + 1.0, th.desc_fg);
+                        scene.draw_text_line(&l, Point::new(x + m.px(20.0), y + m.px(2.0)), m.px(22.0));
+                    }
+                }
+            }
+            y += h;
+        }
+        for pid in newly_shown {
+            if let Some(c) = wb.agent.cards.get_mut(&pid) {
+                c.shown_at = Some(now);
+            }
+        }
+    }
+
+    fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: &ferrum_agent::protocol::ToolCallFields) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let row = Rect::new(r.x, r.y, r.w, m.px(22.0));
+        let k = self.push(row, Act::ToggleTool(id.to_string()));
+        if self.is_hot(k) {
+            scene.fill_rounded(row, 3.0, th.list_hover_bg);
+        }
+        if self.focused && self.focus == Some(k) {
+            scene.border(row, 1.0, 3.0, th.focus_border);
+        }
+        let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
+        kind_glyph(scene, Rect::new(row.x + m.px(2.0), row.y + m.px(4.0), m.px(14.0), m.px(14.0)), tc.kind.as_ref(), th.icon_fg);
+        let title = ferrum_agent::policy::reveal(tc.title.as_deref().unwrap_or("Tool"));
+        let loc = tc.locations.as_ref().and_then(|l| l.first()).cloned();
+        let loc_text = loc.as_ref().map(|l| format!("{}{}", rel(wb, &l.path), l.line.map(|n| format!(":{n}")).unwrap_or_default()));
+        let status_w = m.px(18.0);
+        let avail = row.w - m.px(22.0) - status_w;
+        let lw = loc_text.as_ref().map(|t| shape(cx, t, m.ui_small, th.desc_fg).width().min(avail * 0.45)).unwrap_or(0.0);
+        let tl = fit(cx, &title, m.ui_small + 1.0, th.fg, avail - lw - m.px(8.0));
+        scene.draw_text_line(&tl, Point::new(row.x + m.px(22.0), row.y), row.h);
+        if let (Some(t), Some(l)) = (loc_text, loc) {
+            let link_c = th.get("textLink.foreground", if th.dark { Color::rgb(0x3794ff) } else { Color::rgb(0x006ab1) });
+            let ll = fit(cx, &t, m.ui_small, link_c, lw);
+            let lr = Rect::new(row.x + m.px(26.0) + tl.width(), row.y, ll.width(), row.h);
+            let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));
+            if self.is_hot(kk) || (self.focused && self.focus == Some(kk)) {
+                scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(5.0), lr.w, 1.0), link_c);
+            }
+            scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+        }
+        status_glyph(scene, Rect::new(row.right() - status_w, row.y + m.px(4.0), m.px(14.0), m.px(14.0)), s, th);
+        if self.expanded_tools.contains(id) {
+            let lines = tool_detail_lines(Some(tc));
+            let code = (m.editor_font - 1.5).max(8.0);
+            let mut y = row.bottom() + m.px(4.0);
+            let box_r = Rect::new(r.x + m.px(20.0), row.bottom() + m.px(2.0), r.w - m.px(20.0), r.h - row.h - m.px(4.0));
+            scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+            for (t, kind) in lines.iter().take(24) {
+                let (bg, fg) = match kind {
+                    '+' => (th.git_added.fade(0.18), th.editor_fg),
+                    '-' => (th.git_deleted.fade(0.18), th.editor_fg),
+                    'h' => (Color::TRANSPARENT, th.desc_fg),
+                    _ => (Color::TRANSPARENT, th.editor_fg),
+                };
+                if bg.a > 0.0 {
+                    scene.fill_rect(Rect::new(box_r.x, y, box_r.w, m.px(17.0)), bg);
+                }
+                let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(fg))]);
+                scene.push_clip(box_r);
+                scene.draw_text_line(&l, Point::new(box_r.x + m.px(6.0), y), m.px(17.0));
+                scene.pop_clip();
+                y += m.px(17.0);
+            }
+        }
+    }
+
+    fn paint_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &super::Card, now: Duration) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
+        let accent = if c.prompt.dangerous { th.error_icon } else { th.warning_icon };
+        scene.fill_rounded(card, 4.0, th.widget_bg);
+        scene.border(card, 1.0, 4.0, if c.answer.is_none() { accent } else { th.widget_border });
+        let inner = card.w - m.px(20.0);
+        let mut y = card.y + m.px(8.0);
+        let x = card.x + m.px(10.0);
+        let t = shape_bold(cx, &ferrum_agent::policy::reveal(&c.prompt.title), m.ui, th.fg);
+        scene.draw_text_line(&t, Point::new(x, y), m.px(22.0));
+        y += m.px(26.0);
+        let name = wb.agent.display_name(&c.conn);
+        let mut lines: Vec<(String, Color, bool)> = Vec::new();
+        lines.push(("Ferrum checked:".into(), th.desc_fg, true));
+        for f in &c.prompt.facts {
+            lines.push((format!("\u{2022} {f}"), if f.starts_with("Dangerous") { th.error_fg } else { th.fg }, false));
+        }
+        if c.prompt.agent_side {
+            lines.push((format!("Why you are asked: {name} asks before this kind of action in its current mode; it performs the action itself if you allow it (Ferrum relays the answer)."), th.desc_fg, false));
+        } else {
+            lines.push(("Why you are asked: Ferrum's policy for this action (see the facts above).".into(), th.desc_fg, false));
+        }
+        if !c.prompt.claims.is_empty() {
+            lines.push((format!("{name} says (its own words):"), th.desc_fg, true));
+            for cl in &c.prompt.claims {
+                lines.push((format!("\u{201c}{}\u{201d}", cl.trim_start_matches("Agent says: ")), th.desc_fg, false));
+            }
+        }
+        let st_fg = th.fg;
+        for (text, col, bold) in lines {
+            let st = markdown::Style { th, m: &m, fg: col, default_lang: None };
+            let mut blocks = markdown::plain(&text);
+            if bold && let Some(markdown::Block::Para(sp)) = blocks.first_mut() {
+                for s in sp.iter_mut() {
+                    s.bold = true;
+                }
+            }
+            let l = markdown::layout(cx, &blocks, &st, inner);
+            markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
+            y += l.height + m.px(2.0);
+        }
+        let _ = st_fg;
+        // the diff the agent attached
+        let diff = card_diff(wb, c);
+        if !diff.is_empty() {
+            let code = (m.editor_font - 1.5).max(8.0);
+            let dh = diff.len().min(12) as f32 * m.px(17.0) + m.px(6.0);
+            let dr = Rect::new(x, y + m.px(2.0), inner, dh);
+            scene.fill_rounded(dr, 3.0, th.editor_bg);
+            let mut yy = dr.y + m.px(3.0);
+            scene.push_clip(dr);
+            for (t, k) in diff.iter().take(12) {
+                let bg = match k {
+                    '+' => th.git_added.fade(0.2),
+                    '-' => th.git_deleted.fade(0.2),
+                    _ => Color::TRANSPARENT,
+                };
+                if bg.a > 0.0 {
+                    scene.fill_rect(Rect::new(dr.x, yy, dr.w, m.px(17.0)), bg);
+                }
+                let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
+                scene.draw_text_line(&l, Point::new(dr.x + m.px(6.0), yy), m.px(17.0));
+                yy += m.px(17.0);
+            }
+            scene.pop_clip();
+            y += dh + m.px(6.0);
+        }
+        y += m.px(4.0);
+        match &c.answer {
+            Some(a) => {
+                let l = shape(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg);
+                scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
+                self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
+            }
+            None => {
+                let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
+                let opts = card_options(&c.prompt, &name);
+                let mut bx = x;
+                let bh = m.px(26.0);
+                let mut by = y;
+                let labels: Vec<String> = opts.iter().map(|o| o.0.clone()).collect();
+                for (label, idx, allows) in opts {
+                    let w = shape(cx, &label, m.ui, th.fg).width() + m.px(18.0);
+                    if bx + w > x + inner && bx > x {
+                        bx = x;
+                        by += bh + m.px(4.0);
+                    }
+                    let br = Rect::new(bx, by, w.min(inner), bh);
+                    let primary = !allows && idx == c.prompt.default_option;
+                    self.button(scene, cx, wb, br, &label, Act::Card(c.prompt.id, idx), primary, !guarded);
+                    bx += w + m.px(6.0);
+                }
+                self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
+            }
+        }
+    }
+}
+
+fn card_diff(wb: &Workbench, c: &super::Card) -> Vec<(String, char)> {
+    let Some(rt) = wb.agent.rt(&c.conn) else { return vec![] };
+    let Some(s) = rt.session(&c.session) else { return vec![] };
+    // the newest tool call of the card's turn with diff content that is not finished
+    let mut out = Vec::new();
+    for t in s.tool_calls.values() {
+        if t.status.as_ref().is_some_and(|x| x.is_final()) {
+            continue;
+        }
+        for cont in t.content.iter().flatten() {
+            if let ToolContent::Diff { old_text, new_text, .. } = cont {
+                out.extend(diff_lines(old_text.as_deref().unwrap_or(""), new_text, 4));
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
+    let m = wb.m;
+    let inner = cw - m.px(20.0);
+    let mut h = m.px(8.0) + m.px(26.0);
+    let ui_h = (m.ui * 1.5).round();
+    let mut texts: Vec<String> = vec!["Ferrum checked:".into()];
+    texts.extend(c.prompt.facts.iter().map(|f| format!("\u{2022} {f}")));
+    texts.push("Why you are asked: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".into());
+    if !c.prompt.claims.is_empty() {
+        texts.push("says".into());
+        texts.extend(c.prompt.claims.iter().cloned());
+    }
+    let st = markdown::Style { th: &wb.theme, m: &m, fg: wb.theme.fg, default_lang: None };
+    for t in texts {
+        h += markdown::layout(cx, &markdown::plain(&t), &st, inner).height.max(ui_h) + m.px(2.0);
+    }
+    let d = card_diff(wb, c).len().min(12);
+    if d > 0 {
+        h += d as f32 * m.px(17.0) + m.px(14.0);
+    }
+    let rows = if c.answer.is_some() { 1.0 } else { (card_options(&c.prompt, "").len() as f32 / 2.0).ceil().max(1.0) };
+    h + m.px(4.0) + rows * m.px(30.0) + m.px(16.0)
+}
+
+/// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
+fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec<(String, char)> {
+    let Some(tc) = tc else { return vec![] };
+    let mut out = Vec::new();
+    if let Some(cmd) = tc.raw_input.as_ref().and_then(|r| r.get("command")) {
+        let c = match cmd {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "),
+            _ => String::new(),
+        };
+        if !c.is_empty() {
+            out.push((format!("$ {}", ferrum_agent::policy::reveal(&c)), 'h'));
+        }
+    }
+    for c in tc.content.iter().flatten() {
+        match c {
+            ToolContent::Diff { path, old_text, new_text, .. } => {
+                out.push((format!("{} (the agent's diff)", path.display()), 'h'));
+                out.extend(diff_lines(old_text.as_deref().unwrap_or(""), new_text, 6));
+            }
+            ToolContent::Content(b) => {
+                let t = b.text();
+                let lines: Vec<&str> = t.lines().collect();
+                let tail = lines.len().saturating_sub(12);
+                if tail > 0 {
+                    out.push((format!("\u{2026} {tail} earlier lines"), 'h'));
+                }
+                for l in &lines[tail..] {
+                    out.push((ferrum_agent::policy::reveal(l).chars().take(200).collect(), ' '));
+                }
+            }
+            ToolContent::Terminal { terminal_id } => out.push((format!("terminal {terminal_id} (output in the activity)"), 'h')),
+            ToolContent::Other(_) => {}
+        }
+    }
+    if let Some(o) = tc.raw_output.as_ref() {
+        let s = match o {
+            Value::String(s) => s.clone(),
+            v => v.get("output").and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
+        };
+        let lines: Vec<&str> = s.lines().collect();
+        for l in &lines[lines.len().saturating_sub(10)..] {
+            out.push((ferrum_agent::policy::reveal(l).chars().take(200).collect(), ' '));
+        }
+    }
+    if out.is_empty() {
+        out.push((format!("{} (no details reported)", tc.kind.as_ref().map_or("tool", ToolKind::as_str)), 'h'));
+    }
+    let _ = ToolStatus::Completed;
+    out
+}
+
+// ---------------------------------------------------------------- actions used by commands
+
+fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    let text = text.unwrap_or_else(|| v.input.text().to_string());
+    if text.trim().is_empty() {
+        return;
+    }
+    let embedded = wb.agent.rt(&wb.agent.selected.clone()).and_then(|rt| rt.init()).is_some_and(|i| i.prompt_embedded_context);
+    let mut blocks = Vec::new();
+    for a in &v.attachments {
+        let uri = format!("file://{}", a.path.display());
+        let uri = match &a.lines {
+            Some(l) => format!("{uri}#L{}-L{}", l.start + 1, l.end),
+            None => uri,
+        };
+        let text = a.text.clone().or_else(|| {
+            wb.docs.by_path(&a.path).and_then(|i| wb.docs.get(i)).filter(|d| d.is_ready() && d.buffer.len_bytes() <= 256 * 1024).map(|d| d.buffer.text())
+        });
+        match (embedded, text) {
+            (true, Some(t)) => blocks.push(json!({"type": "resource", "resource": {"uri": uri, "mimeType": "text/plain", "text": t}})),
+            _ => blocks.push(json!({"type": "resource_link", "uri": uri, "name": a.label})),
+        }
+    }
+    match super::submit(wb, &text, blocks) {
+        Ok(()) => {
+            v.history.retain(|h| *h != text);
+            v.history.push(text);
+            v.hist_pos = None;
+            v.input.set_text("");
+            v.attachments.clear();
+            v.stick_bottom = true;
+        }
+        Err(e) => {
+            let sel = wb.agent.selected.clone();
+            super::push_extra(wb, &sel, Extra::Error(e));
+        }
+    }
+    cx.request_redraw();
+}
+
+pub fn submit_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text));
+}
+
+pub fn show_history(wb: &mut Workbench, _cx: &mut Cx) {
+    let sel = wb.agent.selected.clone();
+    let Some(c) = wb.agent.conns.get(&sel) else {
+        wb.notify(crate::notify::Level::Info, "No chats in this window yet.");
+        return;
+    };
+    let mut items = Vec::new();
+    let rt = c.rt.as_ref();
+    for s in c.history.iter().rev().chain(c.session.iter()) {
+        let first = rt.and_then(|rt| rt.session(s)).and_then(|ss| {
+            ss.title.clone().or_else(|| ss.transcript.iter().find_map(|t| if let TranscriptItem::User(u) = t { Some(u.chars().take(80).collect()) } else { None }))
+        });
+        items.push(QuickItem { label: first.unwrap_or_else(|| "(empty chat)".into()), description: if Some(s) == c.session.as_ref() { "current".into() } else { String::new() }, id: s.clone(), ..Default::default() });
+    }
+    crate::quick_input::open_pick(wb, "Select a chat of this window (the agent keeps its own history)", items, move |wb, _cx, it| {
+        let id = wb.agent.selected.clone();
+        if let Some(c) = wb.agent.conns.get_mut(&id)
+            && c.session.as_deref() != Some(&it.id)
+        {
+            if let Some(old) = c.session.replace(it.id.clone())
+                && !c.history.contains(&old)
+            {
+                c.history.push(old);
+            }
+            c.history.retain(|h| *h != it.id);
+        }
+        wb.agent.chat_dirty = true;
+    });
+}
+
+pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
+    super::ensure_detect(wb, false);
+    let items: Vec<QuickItem> = wb
+        .agent
+        .entries
+        .iter()
+        .map(|e| {
+            let st = match wb.agent.avail.get(&e.id) {
+                Some(Avail::Ready { .. }) => "ready",
+                Some(Avail::NotInstalled { .. }) => "not installed",
+                Some(Avail::NotSignedIn { .. }) => "not signed in",
+                Some(Avail::Refused { .. }) => "refused",
+                _ => "checking",
+            };
+            QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
+        })
+        .collect();
+    crate::quick_input::open_pick(wb, "Select an agent", items, |wb, _cx, it| {
+        wb.agent.selected = it.id.clone();
+        wb.agent.chat_dirty = true;
+    });
+}
+
+pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
+    let sel = wb.agent.selected.clone();
+    let Some((_, rt, sid)) = wb.agent.current() else { return };
+    let Some(s) = rt.session(sid) else { return };
+    let unattended = wb.agent.entry(&sel).map(|e| e.quirks.unattended_modes.clone()).unwrap_or_default();
+    let items: Vec<QuickItem> = s
+        .mode_names
+        .iter()
+        .map(|(id, n)| QuickItem {
+            label: n.clone(),
+            description: if unattended.contains(id) { format!("{id} \u{2014} acts WITHOUT asking you") } else { id.clone() },
+            detail: if Some(id) == s.mode.as_ref() { "current".into() } else { String::new() },
+            id: id.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let sid = sid.to_string();
+    crate::quick_input::open_pick(wb, "Select the agent's mode (the agent's own modes)", items, move |wb, _cx, it| {
+        let id = wb.agent.selected.clone();
+        let m = it.id.clone();
+        super::with_rt(wb, &id, |rt, _| rt.set_mode(&sid, &m));
+    });
+}
+
+pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
+    let Some((_, rt, sid)) = wb.agent.current() else { return };
+    let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned()) else { return };
+    let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: n.clone(), description: v.clone(), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
+    let sid = sid.to_string();
+    let oid = o.id.clone();
+    crate::quick_input::open_pick(wb, "Select a model", items, move |wb, _cx, it| {
+        let id = wb.agent.selected.clone();
+        let v = it.id.clone();
+        super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &oid, &v));
+    });
+}
+
+/// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
+/// listed files) with the quick-open matcher.
+pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(|d| d.path().map(|p| p.to_path_buf())).collect();
+    paths.extend(wb.recent_files.iter().cloned());
+    if let Some(ws) = wb.workspace.as_ref() {
+        for m in ws.finder.results(400) {
+            if let Some(p) = m.path.as_local() {
+                paths.push(p.to_path_buf());
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    paths.retain(|p| root.as_ref().is_none_or(|r| p.starts_with(r)) && seen.insert(p.clone()));
+    let items: Vec<QuickItem> = paths
+        .iter()
+        .map(|p| QuickItem {
+            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            description: rel(wb, p.parent().unwrap_or(p)),
+            id: p.display().to_string(),
+            ..Default::default()
+        })
+        .collect();
+    crate::quick_input::open_pick(wb, "Attach a file to the chat", items, |wb, cx, it| {
+        let p = PathBuf::from(&it.id);
+        let label = it.label.clone();
+        crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
+            if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
+                v.attachments.push(Attachment { label, path: p, lines: None, text: None });
+            }
+        });
+        super::open_chat(wb, cx);
+    });
+}
+
+/// Attach the active editor's selection (`#selection`).
+pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
+    let Some((d, v)) = wb.active_doc_view() else { return };
+    let Some(path) = d.path().map(|p| p.to_path_buf()) else { return };
+    let s = v.sels.primary();
+    let r = s.range();
+    let b = &d.buffer;
+    let (a, z) = (b.row_of(r.start), b.row_of(r.end.max(r.start)));
+    let text = if r.is_empty() { None } else { Some(b.slice(r.clone()).into_owned()) };
+    let label = format!("{}:{}-{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), a + 1, z + 1);
+    let att = Attachment { label, path, lines: Some(a..z + 1), text };
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
+    super::open_chat(wb, cx);
+}
+
+pub fn dump_view(wb: &Workbench) -> Value {
+    wb.agent.view_state.clone()
+}
+
+/// Removed / added lines of the first `max` hunks of `old` -> `new`.
+pub fn diff_lines(old: &str, new: &str, max: usize) -> Vec<(String, char)> {
+    let o: Vec<&str> = old.split('\n').collect();
+    let n: Vec<&str> = new.split('\n').collect();
+    let mut out = Vec::new();
+    for h in ferrum_agent::diff::line_hunks(old, new).into_iter().take(max) {
+        for l in o.get(h.old.clone()).unwrap_or(&[]) {
+            out.push((format!("- {l}"), '-'));
+        }
+        for l in n.get(h.new.clone()).unwrap_or(&[]) {
+            out.push((format!("+ {l}"), '+'));
+        }
+    }
+    out
+}

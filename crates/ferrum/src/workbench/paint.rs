@@ -12,6 +12,10 @@ pub struct Layout {
     pub sidebar: Rect,
     pub sidebar_content: Rect,
     pub sidebar_sash: Rect,
+    /// The Secondary Side Bar (right), its content below the title row, its sash.
+    pub aux: Rect,
+    pub aux_content: Rect,
+    pub aux_sash: Rect,
     pub editor_area: Rect,
     pub panel: Rect,
     pub panel_content: Rect,
@@ -51,6 +55,16 @@ impl Workbench {
             l.sidebar = sb;
             l.sidebar_content = Rect::new(sb.x, sb.y + m.px(35.0), sb.w, (sb.h - m.px(35.0)).max(0.0));
             l.sidebar_sash = Rect::new(sb.right() - sash * 0.5, sb.y, sash, sb.h);
+            r
+        } else {
+            rest
+        };
+        let rest = if self.aux.visible && !self.aux.views.is_empty() {
+            let w = self.aux.size.clamp(220.0, (rest.w - 200.0).max(220.0)).min(rest.w * 0.75).round();
+            let (r, ab) = rest.split_right(w);
+            l.aux = ab;
+            l.aux_content = Rect::new(ab.x, ab.y + m.px(35.0), ab.w, (ab.h - m.px(35.0)).max(0.0));
+            l.aux_sash = Rect::new(ab.x - sash * 0.5, ab.y, sash, ab.h);
             r
         } else {
             rest
@@ -224,6 +238,7 @@ impl Workbench {
                 let g = &mut self.groups[gi];
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
+            crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
             let body = self.groups[gi].body;
             let editor_focused = focused_group
                 && self.focus == Focus::Editor
@@ -265,6 +280,21 @@ impl Workbench {
             self.paint_panel(scene, cx, &l);
         }
 
+        // ---- secondary side bar (Chat)
+        if l.aux.w > 0.0 {
+            scene.fill_rect(l.aux, th.sidebar_bg);
+            scene.fill_rect(Rect::new(l.aux.x, l.aux.y, 1.0, l.aux.h), th.sidebar_border);
+            let focused = self.focus == Focus::Aux && self.quick.is_none();
+            let ai = self.aux.active;
+            let (outer, content) = (l.aux, l.aux_content);
+            scene.push_clip(outer);
+            super::views::with_aux(self, ai, |v, wb| {
+                // The view paints its own title row (title + actions) above `content`.
+                v.paint(wb, scene, cx, content, focused)
+            });
+            scene.pop_clip();
+        }
+
         // ---- status bar
         let bg = if self.workspace.is_some() { th.status_bg } else { th.status_nofolder_bg };
         self.status.paint(scene, cx, l.status, &th, &m, bg);
@@ -272,11 +302,12 @@ impl Workbench {
         // ---- sash highlight
         let sash_hit = match self.drag {
             Some(WbDrag::Sash { hit, .. }) => Some(hit),
-            _ => self.hover.filter(|h| matches!(h, Hit::SidebarSash | Hit::PanelSash | Hit::GroupSash(_))),
+            _ => self.hover.filter(|h| matches!(h, Hit::SidebarSash | Hit::AuxSash | Hit::PanelSash | Hit::GroupSash(_))),
         };
         if let Some(h) = sash_hit {
             let r = match h {
                 Hit::SidebarSash => l.sidebar_sash,
+                Hit::AuxSash => l.aux_sash,
                 Hit::PanelSash => l.panel_sash,
                 Hit::GroupSash(i) => l.group_sashes.get(i).copied().unwrap_or(Rect::ZERO),
                 _ => Rect::ZERO,
@@ -290,6 +321,9 @@ impl Workbench {
         }
         if l.panel.h > 0.0 {
             self.hits.push(l.panel_sash, Hit::PanelSash);
+        }
+        if l.aux.w > 0.0 {
+            self.hits.push(l.aux_sash, Hit::AuxSash);
         }
         for (i, r) in l.group_sashes.iter().enumerate() {
             self.hits.push(*r, Hit::GroupSash(i + 1));

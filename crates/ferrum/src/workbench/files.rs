@@ -463,7 +463,7 @@ impl Workbench {
     }
 
     /// A view was removed from its group: drop the document if nobody shows it.
-    fn release_view(&mut self, view: EditorView) {
+    pub(crate) fn release_view(&mut self, view: EditorView) {
         let doc_id = view.doc;
         // Only file documents can be reopened (virtual documents have no path).
         if let Some(d) = self.docs.get(doc_id)
@@ -1792,6 +1792,8 @@ impl Workbench {
             "panelHeight": self.panel.size,
             "panelVisible": self.panel.visible,
             "activePanel": self.panel.active_id(),
+            "auxiliaryBarWidth": self.aux.size,
+            "auxiliaryBarVisible": self.aux.visible,
         });
         if let Some(obj) = v.as_object_mut() {
             obj.insert("recentCommands".into(), json!(self.recent_commands));
@@ -1858,6 +1860,12 @@ impl Workbench {
         }
         if let Some(b) = l.get("panelVisible").and_then(Value::as_bool) {
             self.panel.visible = b;
+        }
+        if let Some(w) = l.get("auxiliaryBarWidth").and_then(Value::as_f64) {
+            self.aux.size = (w as f32).clamp(220.0, 1600.0);
+        }
+        if let Some(b) = l.get("auxiliaryBarVisible").and_then(Value::as_bool) {
+            self.aux.visible = b;
         }
         if let Some(id) = l.get("activePanel").and_then(Value::as_str)
             && let Some(i) = self.panel.index_of(id)

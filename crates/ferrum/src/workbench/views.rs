@@ -122,6 +122,23 @@ pub fn with_sidebar<R>(
     Some(r)
 }
 
+/// Run `f` with Secondary Side Bar view `i` taken out of the workbench.
+pub fn with_aux<R>(wb: &mut Workbench, i: usize, f: impl FnOnce(&mut dyn SidebarView, &mut Workbench) -> R) -> Option<R> {
+    let mut v = wb.aux.take(i)?;
+    let r = f(v.as_mut(), wb);
+    wb.aux.put(i, v);
+    Some(r)
+}
+
+/// Run `f` on the Secondary Side Bar view of concrete type `T`.
+pub fn with_aux_of<T: 'static, R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut T, &mut Workbench) -> R) -> Option<R> {
+    let i = wb.aux.index_of(id)?;
+    let mut v = wb.aux.take(i)?;
+    let r = v.as_any_mut().downcast_mut::<T>().map(|t| f(t, wb));
+    wb.aux.put(i, v);
+    r
+}
+
 /// Run `f` with panel view `i` taken out of the workbench.
 pub fn with_panel<R>(
     wb: &mut Workbench,
