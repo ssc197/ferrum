@@ -158,6 +158,8 @@ pub struct RemoteMgr {
     per_language: Vec<(String, Option<ResourceLimits>)>,
 }
 
+// One per window: boxing the common (local) variant would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 pub enum Mgr {
     Local(LspManager),
     Remote(Box<RemoteMgr>),

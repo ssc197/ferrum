@@ -485,7 +485,7 @@ fn run(sh: Arc<Shared>) {
         let next = st
             .entries
             .values()
-            .flat_map(|e| [Some(e.next_due).filter(|_| !e.parked), e.idle_deadline.filter(|_| !e.idle_fired)])
+            .flat_map(|e| [(!e.parked).then_some(e.next_due), e.idle_deadline.filter(|_| !e.idle_fired)])
             .flatten()
             .min();
         st = match next {

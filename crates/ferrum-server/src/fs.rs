@@ -8,10 +8,11 @@
 //! `DocEnd` the raw length and `hash128` of every byte sent (a journal's base identity).
 //!
 //! Save: the client sends the LF-normalized UTF-8 text plus encoding and line ending; the
-//! server rebuilds a `SaveSnapshot` and calls the existing atomic save
+//! server rebuilds a `SaveSnapshot` and calls the existing atomic save (temp file, fsync,
+//! rename, read-only refusal, in-place write for hard links, owner / mode preserved).
 //! **Two-phase** (`two_phase`): once the temp file is written and synced the server sends
 //! `DocSavePrepared { len, hash }` and blocks the save thread until `DocSaveFinish`:
-//! `commit` renames (+ directory fsync) and answers `DocSaved`; abort, `Cancel`, channel
+//! `commit` renames (and fsyncs the directory) and answers `DocSaved`; abort, `Cancel`, channel
 //! close, server shutdown (also when the client's pipe closes) or no answer within
 //! [`FINISH_WAIT`] remove the temp file and leave the target untouched. A temp file left by
 //! a server that was KILLED between the two steps is removed by the next save of the same

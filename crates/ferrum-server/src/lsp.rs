@@ -297,7 +297,7 @@ impl Service for LspSvc {
                 if !self.root_trusted(&root) {
                     // Refused before anything starts (the spawn check refuses too).
                     if let Some(key) = self.m.key_for(&o.language_id, &root) {
-                        let command = self.m.configs_for(&root).iter().find(|c| c.language_ids.iter().any(|l| *l == o.language_id)).map(|c| c.command.clone()).unwrap_or_default();
+                        let command = self.m.configs_for(&root).iter().find(|c| c.language_ids.contains(&o.language_id)).map(|c| c.command.clone()).unwrap_or_default();
                         let refused = msg::LspManagerMsg {
                             kind: 4,
                             server: server_key(&key),

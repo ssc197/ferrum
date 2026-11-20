@@ -157,7 +157,7 @@ pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -
         }
         UncAction::Ask { distro, linux } => {
             let key = ferrum_remote::path::remote_key(&distro, &linux);
-            if wb.store.state.wsl_unc_never_folders.iter().any(|k| *k == key) {
+            if wb.store.state.wsl_unc_never_folders.contains(&key) {
                 return false;
             }
             let args = json!({ "distro": distro, "path": linux.display(), "key": key });

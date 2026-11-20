@@ -11,7 +11,7 @@
 /// `OpenGit.server_events` (capability [`CAP_FS_SUBSCRIPTIONS`]). Both additive.
 /// 3 = editable remote documents (all additive, each behind a capability): `DocHead.canonical`,
 /// `DocEnd.len` / `hash` ([`CAP_DOC_IDENTITY`]); the two-phase save `DocSaveBegin.two_phase`
-/// + `DocSavePrepared` / `DocSaveFinish` ([`CAP_SAVE_TWO_PHASE`]); `ResourceOpReq` /
+/// with `DocSavePrepared` / `DocSaveFinish` ([`CAP_SAVE_TWO_PHASE`]); `ResourceOpReq` /
 /// `ResourceOpDone` ([`CAP_RESOURCE_OPS`]); `GitOpKind::Init` ([`CAP_GIT_INIT`]);
 /// `LspSetLimits` ([`CAP_LSP_LIMITS`]); the server refuses `LspDidOpen` for a root the
 /// client has not sent as trusted ([`CAP_LSP_TRUST_ROOTS`]). A client needs

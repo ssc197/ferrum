@@ -118,28 +118,6 @@ pub fn io_refusal(p: &Path) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unix_semantics_are_plain_std() {
-        let d = tempfile::tempdir().unwrap();
-        let c = canonicalize(d.path()).unwrap();
-        if cfg!(unix) {
-            assert_eq!(c, std::fs::canonicalize(d.path()).unwrap());
-        } else {
-            assert!(!c.to_string_lossy().starts_with(r"\\?\"), "verbatim prefix dropped: {c:?}");
-        }
-        assert!(starts_with(&c.join("a"), &c));
-        assert!(eq(&c, &c));
-        if cfg!(unix) {
-            assert!(!eq(Path::new("/A"), Path::new("/a")), "case-sensitive on Unix");
-            assert_eq!(io_refusal(Path::new("/tmp/nul")), None);
-        }
-    }
-}
-
 /// The network path a mapped drive letter stands for: `Z:\proj` with `Z:` mapped to
 /// `\\wsl.localhost\Ubuntu` -> `\\wsl.localhost\Ubuntu\proj` (`WNetGetConnectionW`).
 /// `None` for anything that is not a path on a mapped drive (and always off Windows).
@@ -171,4 +149,26 @@ fn mapped_drive_target(drive: char) -> Option<String> {
 #[cfg(not(windows))]
 fn mapped_drive_target(_drive: char) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_semantics_are_plain_std() {
+        let d = tempfile::tempdir().unwrap();
+        let c = canonicalize(d.path()).unwrap();
+        if cfg!(unix) {
+            assert_eq!(c, std::fs::canonicalize(d.path()).unwrap());
+        } else {
+            assert!(!c.to_string_lossy().starts_with(r"\\?\"), "verbatim prefix dropped: {c:?}");
+        }
+        assert!(starts_with(&c.join("a"), &c));
+        assert!(eq(&c, &c));
+        if cfg!(unix) {
+            assert!(!eq(Path::new("/A"), Path::new("/a")), "case-sensitive on Unix");
+            assert_eq!(io_refusal(Path::new("/tmp/nul")), None);
+        }
+    }
 }
