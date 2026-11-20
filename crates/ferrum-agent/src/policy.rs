@@ -676,6 +676,23 @@ pub fn reveal(s: &str) -> String {
     out
 }
 
+/// [`reveal`] for multi-line text (transcript prose, Markdown): newlines and tabs stay,
+/// every other control, bidirectional, zero-width and tag character is made visible.
+pub fn reveal_text(s: &str) -> String {
+    if !s.chars().any(|c| c != '\n' && c != '\t' && reveal(c.encode_utf8(&mut [0; 4])).len() != c.len_utf8()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if c == '\n' || c == '\t' {
+            out.push(c);
+        } else {
+            out.push_str(&reveal(c.encode_utf8(&mut [0; 4])));
+        }
+    }
+    out
+}
+
 fn dangerous_env(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
     matches!(
@@ -1023,6 +1040,13 @@ mod tests {
         c.from_user_settings(&serde_json::json!({"agent.terminal.autoApprove": ["cargo check", 5], "agent": {"sensitivePaths": ["secrets/**"]}}));
         assert_eq!(c.allowlist, vec![AllowRule { program: "cargo".into(), args_prefix: vec!["check".into()] }]);
         assert_eq!(c.sensitive, vec!["secrets/**".to_string()]);
+    }
+
+    #[test]
+    fn prose_keeps_lines_and_reveals_hidden_characters() {
+        assert_eq!(reveal_text("a\n\tb"), "a\n\tb");
+        let t = reveal_text("evil\u{202e}txt.exe and \u{200b}x\r\n");
+        assert!(t.contains("\\u{202e}") && t.contains("\\u{200b}") && t.contains("\\u{000d}") && t.ends_with('\n'), "{t}");
     }
 
     #[test]

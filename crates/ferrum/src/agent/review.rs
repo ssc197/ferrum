@@ -568,7 +568,7 @@ impl SidebarView for ReviewView {
         }
         if let Some(cl) = &c.claim {
             para(cx, scene, &mut y, &format!("{name} says (a claim, not checked):"), th.desc_fg, true);
-            let short: String = cl.chars().take(600).collect();
+            let short: String = ferrum_agent::policy::reveal_text(&cl.chars().take(600).collect::<String>());
             para(cx, scene, &mut y, &format!("\u{201c}{}\u{201d}", short.trim()), th.desc_fg, false);
         }
         y += m.px(6.0);

@@ -371,7 +371,7 @@ pub fn entry_text(wb: &Workbench, e: &Entry) -> Option<String> {
                 ToolKind::Think => "Think",
                 _ => "Tool",
             };
-            let what = command.clone().map(|c| format!("`{c}`")).or_else(|| locations.first().map(|l| rel(wb, &l.path))).unwrap_or_else(|| ferrum_agent::policy::reveal(title));
+            let what = command.as_deref().map(|c| format!("`{}`", ferrum_agent::policy::reveal(c))).or_else(|| locations.first().map(|l| rel(wb, &l.path))).unwrap_or_else(|| ferrum_agent::policy::reveal(title));
             format!("{verb} {what}")
         }
         Kind::Permission { what, answer, .. } => format!("{}{}", ferrum_agent::policy::reveal(what), answer.as_ref().map(|a| format!(" \u{2014} {a}")).unwrap_or_default()),
@@ -503,6 +503,9 @@ impl ChatView {
             // other reasons, e.g. typing in the editor, reuse the last layout).
             return l.clone();
         }
+        // Agent text (and everything else laid out here) never shows hidden characters.
+        let raw_len = text.len();
+        let text = &ferrum_agent::policy::reveal_text(text);
         let blocks = if plain { markdown::plain(text) } else { markdown::parse(text) };
         let st = markdown::Style { th: &wb.theme, m: &wb.m, fg, default_lang: None };
         let mut out = Vec::new();
@@ -512,7 +515,7 @@ impl ChatView {
             out.push((markdown::layout(cx, &[b], &st, inner.max(40.0)), code));
         }
         let l = Arc::new(out);
-        self.cache.insert(key, (text.len(), w as u32, l.clone(), std::time::Instant::now()));
+        self.cache.insert(key, (raw_len, w as u32, l.clone(), std::time::Instant::now()));
         l
     }
 
