@@ -132,6 +132,8 @@ pub struct ChatView {
     skipped_for_key: bool,
     key_seen_ms: u64,
     force_layout: bool,
+    /// `Workbench::frame_count` of the last paint of this view.
+    last_frame: u64,
     history: Vec<String>,
     hist_pos: Option<usize>,
     pub attachments: Vec<Attachment>,
@@ -178,6 +180,7 @@ impl ChatView {
             skipped_for_key: false,
             key_seen_ms: 0,
             force_layout: false,
+            last_frame: 0,
             history: Vec::new(),
             hist_pos: None,
             attachments: Vec::new(),
@@ -604,6 +607,12 @@ impl SidebarView for ChatView {
         if std::mem::take(&mut wb.agent.chat_layout_due) {
             self.layout_due = true;
         }
+        // shown again after frames without it (hidden, another view): what arrived meanwhile
+        // is laid out now
+        if wb.frame_count != self.last_frame + 1 {
+            self.layout_due = true;
+        }
+        self.last_frame = wb.frame_count;
         if wb.agent.focus_input {
             wb.agent.focus_input = false;
             self.focus = None;
