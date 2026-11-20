@@ -86,6 +86,13 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
+/// Laid-out Markdown blocks (and whether each is a code block).
+type Parts = Arc<Vec<(Laid, bool)>>;
+/// (text length, width, layout, when it was laid out).
+type Cached = (usize, u32, Parts, std::time::Instant);
+/// An activity row: text, status, provenance, location, flag, color.
+type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
+
 pub struct ChatView {
     input: TextArea,
     scroll: f32,
@@ -101,7 +108,7 @@ pub struct ChatView {
     expanded_thoughts: HashSet<usize>,
     activity_open: bool,
     activity_scroll: f32,
-    cache: HashMap<(String, usize), (usize, u32, Arc<Vec<(Laid, bool)>>, std::time::Instant)>,
+    cache: HashMap<(String, usize), Cached>,
     history: Vec<String>,
     hist_pos: Option<usize>,
     pub attachments: Vec<Attachment>,
@@ -437,6 +444,7 @@ impl ChatView {
         draw(scene, r.inset(r.w * 0.22), if active { th.fg } else { th.icon_fg });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn md(&mut self, cx: &mut Cx, wb: &Workbench, key: (String, usize), text: &str, w: f32, fg: Color, plain: bool) -> Arc<Vec<(Laid, bool)>> {
         if let Some((len, ww, l, at)) = self.cache.get(&key)
             && *ww == w as u32
@@ -463,6 +471,7 @@ impl ChatView {
         parts.iter().map(|(l, c)| l.height + if *c { pad * 2.0 } else { 0.0 }).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &[(Laid, bool)], x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
         let th = &wb.theme;
         for (l, code) in parts {
@@ -1137,7 +1146,7 @@ impl ChatView {
         // Only the rows on screen get their text built (the list is pinned to its end).
         let first = (scroll / row_h).floor() as usize;
         let mut y = body.y - scroll + first as f32 * row_h;
-        let mut rows: Vec<(String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color)> = Vec::new();
+        let mut rows: Vec<ActRow> = Vec::new();
         let visible_rows = (body_h / row_h).ceil() as usize + 1;
         for e in entries.iter().skip(first).take(visible_rows) {
             let text = entry_text(wb, e).unwrap_or_default();

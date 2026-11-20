@@ -145,8 +145,13 @@ impl Tracker {
 
 /// The agent tool calls of `turn` that claim to write `path`: (tool id, diffs for the path
 /// as (old, new)).
-pub fn claims_for(rt: &AgentRuntime, turn: TurnId, path: &Path) -> Vec<(String, Vec<(Option<String>, String)>, ToolKind)> {
-    let mut out: Vec<(String, Vec<(Option<String>, String)>, ToolKind)> = Vec::new();
+/// An announced diff for a path: (old text, new text).
+pub type Diff = (Option<String>, String);
+/// A tool call claiming to write a path: (tool call id, its diffs for the path, kind).
+pub type Claim = (String, Vec<Diff>, ToolKind);
+
+pub fn claims_for(rt: &AgentRuntime, turn: TurnId, path: &Path) -> Vec<Claim> {
+    let mut out: Vec<Claim> = Vec::new();
     let tool_calls = rt.turn(turn).and_then(|t| rt.session(&t.session)).map(|s| &s.tool_calls);
     for e in rt.activity().turn_entries(turn) {
         if e.provenance != Provenance::Claimed {
@@ -245,7 +250,7 @@ pub fn reload_context(wb: &mut Workbench, doc: DocId, new: &str) -> Option<Reloa
         if claims.is_empty() {
             Verdict::External { why: "no tool call of the agent named this file".into() }
         } else {
-            let with_diff: Vec<&(String, Vec<(Option<String>, String)>, ToolKind)> = claims.iter().filter(|c| !c.1.is_empty()).collect();
+            let with_diff: Vec<&Claim> = claims.iter().filter(|c| !c.1.is_empty()).collect();
             if with_diff.is_empty() {
                 Verdict::Agent { tool: claims.last().map(|c| c.0.clone()), by_content: false }
             } else {

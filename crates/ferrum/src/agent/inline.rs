@@ -269,10 +269,11 @@ pub fn poll(wb: &mut Workbench, _cx: &mut Cx) {
     }
     // Detection finished after Ctrl+I: start the agent and its inline session now.
     let id = inline_agent(wb);
-    if !wb.agent.conns.contains_key(&id) && matches!(wb.agent.avail.get(&id), Some(super::Avail::Ready { .. })) {
-        if let Err(e) = super::start(wb, &id) {
-            set_phase(wb, Phase::Error(e.clone()), &e);
-        }
+    if !wb.agent.conns.contains_key(&id)
+        && matches!(wb.agent.avail.get(&id), Some(super::Avail::Ready { .. }))
+        && let Err(e) = super::start(wb, &id)
+    {
+        set_phase(wb, Phase::Error(e.clone()), &e);
     }
     if wb.agent.conns.get(&id).is_some_and(|c| c.ready && c.inline_session.is_none() && !c.creating_inline) {
         ensure_session(wb, &id);

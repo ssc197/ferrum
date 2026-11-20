@@ -427,12 +427,12 @@ pub fn keep_doc(wb: &mut Workbench, id: crate::docs::DocId, path: &Path) {
     // No tab, no view count: a document with views == 0 stays open until a tab of it is
     // closed (then the normal close prompt applies and its review history is gone, which
     // the review says).
-    if wb.agent.kept.insert(id) {
-        if let Some(w) = &wb.watcher {
-            w.watch_file(path);
-            if let Some(p) = path.parent() {
-                w.watch_dir(p);
-            }
+    if wb.agent.kept.insert(id)
+        && let Some(w) = &wb.watcher
+    {
+        w.watch_file(path);
+        if let Some(p) = path.parent() {
+            w.watch_dir(p);
         }
     }
 }
@@ -491,10 +491,9 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
     let id = wb.agent.selected.clone();
     if let Some(c) = wb.agent.conns.get_mut(&id)
         && let Some(s) = c.session.take()
+        && !c.history.contains(&s)
     {
-        if !c.history.contains(&s) {
-            c.history.push(s);
-        }
+        c.history.push(s);
     }
     wb.agent.catchup = None;
     wb.agent.review.selected_turn = None;
@@ -1050,9 +1049,9 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("agent.toggleFollow", "Toggle Follow Agent", |wb, cx, _| follow::toggle(wb, cx)).category("Agent"));
     c.register(Command::new("agent.resumeFollowing", "Resume Following", |wb, cx, _| follow::resume(wb, cx)).category("Agent"));
     c.register(Command::new("agent.reviewLastTurn", "Review Last Turn", |wb, cx, _| review::open_last(wb, cx)).category("Agent"));
-    c.register(Command::new("agent.revertTurn", "Revert This Turn", |wb, cx, a| review::revert_turn_cmd(wb, cx, a)).category("Agent"));
-    c.register(Command::new("agent.keepTurn", "Keep Changes of This Turn", |wb, cx, a| review::keep_turn_cmd(wb, cx, a)).category("Agent"));
-    c.register(Command::new("agent.replayTurn", "Replay Turn", |wb, cx, a| review::replay_cmd(wb, cx, a)).category("Agent"));
+    c.register(Command::new("agent.revertTurn", "Revert This Turn", review::revert_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.keepTurn", "Keep Changes of This Turn", review::keep_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.replayTurn", "Replay Turn", review::replay_cmd).category("Agent"));
     c.register(Command::new("agent.refreshAgents", "Check Installed Agents", |wb, _cx, _| {
         ensure_detect(wb, true);
         wb.agent.chat_dirty = true;

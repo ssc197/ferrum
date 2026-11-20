@@ -952,11 +952,7 @@ impl AgentRuntime {
                     s.config_options = parsed;
                 }
             }
-            SessionUpdate::SessionInfo { title } => {
-                if let Some(t) = title {
-                    s.title = Some(reveal(&t));
-                }
-            }
+            SessionUpdate::SessionInfo { title: Some(t) } => s.title = Some(reveal(&t)),
             SessionUpdate::AvailableCommands(c) => s.commands = c.into_iter().take(200).collect(),
             SessionUpdate::Notice { title, .. } => self.out.push(RuntimeEvent::Notice(reveal(&title))),
             _ => {}
