@@ -31,3 +31,7 @@ tempfile = "3"
 [[bin]]
 name = "fake-acp-agent"
 path = "src/bin/fake_acp_agent.rs"
+
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake_codex.rs"
