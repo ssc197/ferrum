@@ -3,11 +3,14 @@
 //! that removes recovery data, [`remove`], which takes a typed [`Reason`].
 //!
 //! **The invariant**: recovery data for
-//! durable unsaved work is removed or declared void ONLY when (a) the user chose so
-//! ([`Reason::User`]), (b) the work was saved and that save is durable ([`Reason::Saved`]),
-//! (c) another durable journal provably holds the same work ([`Reason::Covered`]), or the
-//! file holds no unsaved work at all ([`Reason::Nothing`]: closed clean, nothing after its
-//! base, the recovered text equals the file, not a journal). Each proof type can only be
+//! durable unsaved work is removed or declared void ONLY when (a) the user pressed the
+//! button for exactly that work ([`Reason::User`], [`UserProof`]), (b) the work was saved
+//! and that save is durable ([`Reason::Saved`]), (c) another durable journal provably holds
+//! the same work ([`Reason::Covered`]), the file holds no unsaved work at all
+//! ([`Reason::Nothing`]: closed clean, nothing after its base, the recovered text equals
+//! the file — each concluded only from a complete read with no loss but a torn tail — or
+//! an empty / all-zero file), or (d) an automated run created it in its own private state
+//! folder and never adopted anything into it ([`Reason::OwnRun`]). Each proof type can only be
 //! made from its evidence (see the constructors); nothing else in the journal code calls
 //! `std::fs::remove_file` / `remove_dir` on recovery data.
 
@@ -17,21 +20,58 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-/// What the user explicitly chose.
+/// What the user explicitly chose (the label of a [`UserProof`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    /// "Discard" on a restore notification or in the leftover list.
+    /// "Discard" on a restore notification or in the leftover list (confirmed there when it
+    /// is the entry's only action).
     Discard,
     /// "Discard All" in the leftover list (confirmed).
     DiscardAll,
-    /// "Don't Save" (close / quit prompt), or closing / quitting after deciding.
+    /// "Don't Save" in the close / close-all / quit prompt, for the documents it listed;
+    /// "Replace" over a document open with unsaved changes (Save As).
     DontSave,
-    /// Developer: Delete Recovery Data (confirmed).
+    /// Developer: Delete Recovery Data (confirmed), or Retry on its result notice.
     DeleteRecoveryData,
-    /// `ferrum.journal.enabled` turned off.
-    DisabledJournal,
-    /// The normal end of a scripted run (a decided quit).
-    ScriptEnd,
+    /// "Keep" on the notification of a restore from damaged recovery data, or an explicit
+    /// save of that document: the damaged original journal it was rebuilt from goes.
+    Keep,
+}
+
+/// (a) Evidence that the user pressed a button about exactly these documents / files: the
+/// only proof behind [`Reason::User`]. It can only be made inside `journal` (the private
+/// field), by the code that received the press: the notification / list / dialog handlers
+/// of `journal::ui`, or [`super::Journal`] from a press the workbench's close / quit prompt
+/// registered for one document (`Journal::dont_save_pressed`). A timer, the end of a script,
+/// a settings change or a closed window has no such press and cannot make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserProof {
+    pub choice: Choice,
+    _p: (),
+}
+
+impl UserProof {
+    /// The user pressed the button `choice` names (see [`Choice`] for which buttons).
+    pub(in crate::journal) fn pressed(choice: Choice) -> UserProof {
+        UserProof { choice, _p: () }
+    }
+}
+
+/// Evidence that a journal belongs to an automated run and to nobody's work: the run is
+/// not an interactive window (`--script`, `--no-render`, `--screenshot`, a windowed
+/// script, `FERRUM_EXIT_AFTER`), it uses a PRIVATE state folder (`FERRUM_STATE_DIR` /
+/// `FERRUM_CONFIG_DIR` set), and the journal was created by this run and never adopted
+/// recovered work. Only [`OwnRunProof::of_run`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnRunProof {
+    _p: (),
+}
+
+impl OwnRunProof {
+    /// Some only for a non-interactive run with a private state folder.
+    pub(in crate::journal) fn of_run(unattended: bool, private_state: bool) -> Option<OwnRunProof> {
+        (unattended && private_state).then_some(OwnRunProof { _p: () })
+    }
 }
 
 /// (b) Evidence that the document's text is on disk durably: the save worker reported
@@ -93,13 +133,15 @@ pub enum Nothing {
 #[derive(Clone, Debug)]
 pub enum Reason {
     /// (a)
-    User(Choice),
+    User(UserProof),
     /// (b)
     Saved(SavedProof),
     /// (c)
     Covered(CoverProof),
     /// No unsaved work in it.
     Nothing(Nothing),
+    /// (d) A journal of an automated run in its private state folder ([`OwnRunProof`]).
+    OwnRun(OwnRunProof),
 }
 
 impl Reason {
@@ -107,7 +149,7 @@ impl Reason {
     pub fn close_reason(&self) -> ferrum_text::oplog::CloseReason {
         use ferrum_text::oplog::CloseReason;
         match self {
-            Reason::User(_) => CloseReason::Discarded,
+            Reason::User(_) | Reason::OwnRun(_) => CloseReason::Discarded,
             Reason::Saved(_) | Reason::Nothing(_) => CloseReason::Clean,
             Reason::Covered(_) => CloseReason::Superseded,
         }
@@ -115,7 +157,8 @@ impl Reason {
 
     pub fn label(&self) -> String {
         match self {
-            Reason::User(c) => format!("user:{c:?}"),
+            Reason::User(c) => format!("user:{:?}", c.choice),
+            Reason::OwnRun(_) => "own-run".into(),
             Reason::Saved(_) => "saved".into(),
             Reason::Covered(p) => format!("covered:{}", p.by.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
             Reason::Nothing(n) => format!("nothing:{n:?}"),
@@ -160,8 +203,13 @@ pub fn classify_removal(kind: io::ErrorKind, raw: Option<i32>, windows: bool) ->
     if kind == io::ErrorKind::NotFound {
         return Removal::Missing;
     }
-    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY | ERROR_ACCESS_DENIED)) {
+    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY)) {
         return Removal::Pending;
+    }
+    // ACCESS_DENIED (a read-only attribute, an ACL...) never goes by itself: a failure, and
+    // reported as one (never "pending").
+    if windows && raw == Some(ERROR_ACCESS_DENIED) {
+        return Removal::Failed;
     }
     if kind == io::ErrorKind::DirectoryNotEmpty {
         return Removal::Pending;
@@ -375,6 +423,8 @@ mod tests {
         assert_eq!(classify_removal(K::Other, Some(32), true), Removal::Pending, "sharing violation");
         assert_eq!(classify_removal(K::Other, Some(145), true), Removal::Pending, "folder not empty");
         assert_eq!(classify_removal(K::PermissionDenied, Some(13), false), Removal::Failed);
+        assert_eq!(classify_removal(K::PermissionDenied, Some(5), true), Removal::Failed, "ACCESS_DENIED is a reported failure, never 'pending'");
+        assert_eq!(classify_removal(K::Other, Some(33), true), Removal::Pending, "lock violation");
         assert_eq!(classify_removal(K::DirectoryNotEmpty, Some(39), false), Removal::Pending);
     }
 

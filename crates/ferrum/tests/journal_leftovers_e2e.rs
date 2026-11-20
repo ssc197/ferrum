@@ -1,0 +1,247 @@
+//! End-to-end scenarios (the real `ferrum` binary in scripted
+//! headless mode, private state folders unless a test says otherwise): each `defect_*`
+//! scenario asserts the correct behaviour.
+
+#![cfg(unix)]
+
+mod common;
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CRASH: i32 = ferrum::journal::faults::CRASH_EXIT;
+const FLUSH: &str = "cmd workbench.test.journalFlush";
+
+struct Env {
+    _t: tempfile::TempDir,
+    root: PathBuf,
+    ws: PathBuf,
+    cfg: PathBuf,
+}
+
+fn env(settings: Value) -> Env {
+    let t = tempfile::tempdir().unwrap();
+    let root = ferrum_platform::paths::canonicalize(t.path()).unwrap();
+    let ws = root.join("ws");
+    let cfg = root.join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("settings.json"), settings.to_string()).unwrap();
+    ferrum::trust::record_to(&cfg.join("workspace-trust.json"), &ws, false).unwrap();
+    Env { _t: t, root, ws, cfg }
+}
+
+impl Env {
+    fn journals(&self) -> PathBuf {
+        self.cfg.join("state").join("journals")
+    }
+    fn journal_files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(self.journals()) {
+            for d in rd.flatten() {
+                if let Ok(fs) = std::fs::read_dir(d.path()) {
+                    out.extend(fs.flatten().map(|f| f.path()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    fn journals_contain(&self, needle: &str) -> bool {
+        self.journal_files().iter().any(|p| std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())))
+    }
+}
+
+static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run the binary (`script`: a `--script` file, DUMP replaced by a dump-state step).
+/// `private`: FERRUM_CONFIG_DIR = the env's config (else the caller's `extra` decide).
+fn run_full(e: &Env, script: Option<&str>, args: &[&str], private: bool, extra: &[(&str, &str)]) -> (i32, String, Value) {
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dump = e.root.join(format!("dump-{n}.json"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    c.arg("--no-render");
+    if let Some(s) = script {
+        let sp = e.root.join(format!("script-{n}.txt"));
+        std::fs::write(&sp, s.replace("DUMP", &format!("dump-state {}", dump.display()))).unwrap();
+        c.arg("--script").arg(&sp);
+    }
+    c.args(args).env_remove("FERRUM_STATE_DIR").env_remove("FERRUM_CONFIG_DIR").env("FERRUM_LOG", "warn");
+    if private {
+        c.env("FERRUM_CONFIG_DIR", &e.cfg);
+    }
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    let out = common::output(&mut c);
+    let d = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap_or_default()).unwrap_or(Value::Null);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned(), d)
+}
+
+fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
+    run_full(e, Some(script), args, true, &[])
+}
+
+fn toasts(d: &Value) -> Vec<String> {
+    d["toasts"].as_array().map(|a| a.iter().filter_map(|t| t["message"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn doc<'a>(d: &'a Value, suffix: &str) -> Option<&'a Value> {
+    d["docs"].as_array()?.iter().find(|x| x["path"].as_str().is_some_and(|p| p.ends_with(suffix)))
+}
+
+fn doc_text(d: &Value, suffix: &str) -> Option<String> {
+    doc(d, suffix)?["text"].as_str().map(str::to_string)
+}
+
+fn crash_with_work(e: &Env, file: &Path, work: &str) {
+    let fs = file.to_string_lossy().into_owned();
+    let (code, err, _) = run(e, &format!("settle\ntype {work}\n{FLUSH}\nsettle\ncrash\n"), &[&fs]);
+    assert_eq!(code, CRASH, "{err}");
+    assert!(e.journals_contain(work), "the work is journaled");
+}
+
+/// Is `work` offered (restored in place) when `file` is opened in a private run?
+fn offered(e: &Env, file: &Path, work: &str) -> (bool, Vec<String>) {
+    let fs = file.to_string_lossy().into_owned();
+    let (_, _, d) = run(e, "settle\nwait-for 10000 /journal/scanDone == true\nwait 1500\nsettle\nDUMP\ncrash\n", &[&fs]);
+    let t = doc_text(&d, file.file_name().unwrap().to_str().unwrap()).unwrap_or_default();
+    (t.contains(work), toasts(&d))
+}
+
+// ----------------------------------------------------------------
+
+///  After a
+/// crash, `ferrum --no-render FILE` / `--screenshot out.png FILE` with a PRIVATE state
+/// folder: it may restore (adopt) the leftover, but its end never deletes adopted work.
+#[test]
+fn headless_run_never_deletes_adopted_recovery_data() {
+    for mode in ["no-render", "screenshot"] {
+        let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+        let f = e.ws.join("a.txt");
+        std::fs::write(&f, "base\n").unwrap();
+        crash_with_work(&e, &f, "PRECIOUS_UNSAVED_WORK");
+        let fs = f.to_string_lossy().into_owned();
+        let shot = e.root.join("s.png");
+        let shot_s = shot.to_string_lossy().into_owned();
+        let args: Vec<&str> = if mode == "screenshot" { vec!["--screenshot", &shot_s, &fs] } else { vec![&fs] };
+        let (_, err, _) = run_full(&e, None, &args, true, &[]);
+        assert!(e.journals_contain("PRECIOUS_UNSAVED_WORK"), "{mode}: the recovery data survives a headless run: {err}");
+        let (again, t) = offered(&e, &f, "PRECIOUS_UNSAVED_WORK");
+        assert!(again, "{mode}: offered on the next start: {t:?}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n");
+    }
+}
+
+/// The REAL state folder (no FERRUM_STATE_DIR / FERRUM_CONFIG_DIR: XDG dirs of a fake home):
+/// a non-interactive run never scans, adopts, restores or deletes: its journal is off for the
+/// whole run and it says so on stderr; the leftover is offered by the next interactive-like
+/// (private) run on that folder.
+#[test]
+fn unattended_runs_with_the_real_state_dir_leave_recovery_data_alone() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let home = e.root.join("home");
+    let state_home = home.join(".local").join("state");
+    let real_state = state_home.join("ferrum");
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let rs = real_state.to_string_lossy().into_owned();
+    // Make a leftover in what will be the real state folder (a private run naming it).
+    let (code, err, _) = run_full(&e, Some(&format!("settle\ntype REAL_STATE_WORK\n{FLUSH}\nsettle\ncrash\n")), &[&fs], true, &[("FERRUM_STATE_DIR", &rs)]);
+    assert_eq!(code, CRASH, "{err}");
+    let files = |d: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut v = Vec::new();
+        for x in std::fs::read_dir(d.join("journals")).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(x.path()).into_iter().flatten().flatten() {
+                v.push((f.path(), std::fs::read(f.path()).unwrap_or_default()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let before = files(&real_state);
+    assert_eq!(before.len(), 1);
+    let config_home = home.join(".config");
+    let fake = [("HOME", home.to_str().unwrap()), ("XDG_STATE_HOME", state_home.to_str().unwrap()), ("XDG_CONFIG_HOME", config_home.to_str().unwrap())];
+    let shot = e.root.join("s.png");
+    let shot_s = shot.to_string_lossy().into_owned();
+    let script = format!("settle\nwait 1500\nsettle\ntype MORE\n{FLUSH}\nsettle\nDUMP\n");
+    for (what, script, args) in [
+        ("--no-render FILE", None, vec![fs.as_str()]),
+        ("--screenshot", None, vec!["--screenshot", shot_s.as_str(), fs.as_str()]),
+        ("--script", Some(script.as_str()), vec![fs.as_str()]),
+    ] {
+        let (_, err, d) = run_full(&e, script, &args, false, &fake);
+        assert!(err.contains(ferrum::journal::UNATTENDED_OFF_MESSAGE), "{what}: said on stderr: {err}");
+        assert_eq!(files(&real_state), before, "{what}: the real state folder is untouched");
+        if script.is_some() {
+            assert_eq!(d["journal"]["enabled"], json!(false), "{what}: {}", d["journal"]);
+            assert_eq!(doc_text(&d, "a.txt").as_deref(), Some("MOREbase\n"), "{what}: nothing restored");
+            assert_eq!(d["journal"]["restored"], json!([]));
+        }
+    }
+    let (code, _, d) = run_full(&e, Some("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n"), &[&fs], true, &[("FERRUM_STATE_DIR", &rs)]);
+    assert_eq!(code, CRASH);
+    assert_eq!(doc_text(&d, "a.txt").as_deref(), Some("REAL_STATE_WORKbase\n"), "still offered: {:?}", toasts(&d));
+}
+
+/// A setting turning the journal off (here: the settings file changes while running) stops
+/// writing and deletes NOTHING: the journal written so far stays and is offered after a crash.
+#[test]
+fn disabling_the_journal_by_a_setting_deletes_nothing() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let off = json!({"ferrum.journal.flushIntervalMs": 100, "ferrum.journal.enabled": false}).to_string();
+    let sp = e.cfg.join("settings.json");
+    let s = format!(
+        "settle\ntype BEFORE_OFF_\n{FLUSH}\nsettle\nwrite-file {} {off}\nwait-for 10000 /journal/protectionOff != []\nsettle\ntype AFTER_OFF_\n{FLUSH}\nsettle\nDUMP\ncrash\n",
+        sp.display()
+    );
+    let (code, err, d) = run(&e, &s, &[&fs]);
+    assert_eq!(code, CRASH, "{err}");
+    assert_eq!(d["status"].as_array().map(|s| s.contains(&json!("Recovery off"))), Some(false), "the user's own setting: no warning");
+    assert!(e.journals_contain("BEFORE_OFF_"), "the journal written before the setting changed stays");
+    assert!(!e.journals_contain("AFTER_OFF_"), "nothing is written after it");
+    std::fs::write(&sp, json!({"ferrum.journal.flushIntervalMs": 100}).to_string()).unwrap();
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
+    assert_eq!(doc_text(&d, "a.txt").as_deref(), Some("BEFORE_OFF_base\n"), "{:?}", toasts(&d));
+}
+
+/// "Don't Save" pressed in the close prompt is the proof that lets a dirty document's journal
+/// go (the focus moved to it, then Enter).
+#[test]
+fn dont_save_press_deletes_the_journal() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let (_, err, d) = run(&e, &format!("settle\ntype DISCARD_ME\n{FLUSH}\nsettle\nkey ctrl+w\nsettle\nDUMP\nadvance 500\nkey right\nkey enter\nsettle\nwait 500\nsettle\ncrash\n"), &[&fs]);
+    assert!(d["modal"]["buttons"].to_string().contains("Don't Save"), "{} {err}", d["modal"]);
+    assert!(!e.journals_contain("DISCARD_ME"), "Don't Save deletes it: {:?}", e.journal_files());
+}
+
+// ----------------------------------------------------------------
+
+/// Under `ulimit -f` the journal's write fails with EFBIG (told), it never kills the editor.
+#[test]
+fn file_size_limit_is_a_write_error_not_a_kill() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    // Larger than the limit: the journal's base snapshot alone exceeds it.
+    std::fs::write(&f, "x".repeat(400 << 10)).unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let sp = e.root.join("ulimit-script.txt");
+    std::fs::write(&sp, format!("settle\ntype abc\n{FLUSH}\nsettle\nwait 300\nsettle\ncrash\n")).unwrap();
+    let mut c = Command::new("sh");
+    c.arg("-c").arg("ulimit -f 256; exec \"$0\" \"$@\"").arg(env!("CARGO_BIN_EXE_ferrum")).arg("--no-render").arg("--script").arg(&sp).arg(&fs);
+    c.env_remove("FERRUM_STATE_DIR").env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_LOG", "warn");
+    let out = common::output(&mut c);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(CRASH), "the editor survived the file-size limit (no SIGXFSZ, exit 153): {err}");
+    assert!(err.contains("Crash recovery is not available for 'a.txt'"), "told: {err}");
+}

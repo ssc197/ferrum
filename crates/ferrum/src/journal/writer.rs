@@ -75,6 +75,12 @@ pub enum Cause {
     Limit,
     /// The writer thread stopped unexpectedly.
     Writer,
+    /// A new segment (rotation, Retry, Delete Recovery Data) could not be started.
+    Rotate,
+    /// Its journal file was removed / replaced by someone else while it was live.
+    Unlinked,
+    /// `ferrum.journal.enabled` is off (the user's setting: never told, never shown).
+    Disabled,
 }
 
 pub enum Msg {
@@ -93,6 +99,10 @@ pub enum Msg {
     Saved { key: u64, record: Box<SavedRecord>, snapshot: Option<Rope>, ack: Sender<bool> },
     /// Close `key`'s journal (close record) and remove it for `reason`.
     Close { key: u64, reason: Reason },
+    /// Stop writing `key`'s journal and close its file WITHOUT removing it (no proof that it
+    /// may go: a dirty document closed without "Don't Save", a reload nobody chose): synced,
+    /// unlocked, left on disk as a leftover. Leftovers it had adopted stay too.
+    Release { key: u64 },
     /// Leftover journal files a restored document's journal now holds: removed once `key`'s
     /// batch `through` is durable (`Reason::Covered`); with the close reason if `key` is
     /// closed first; never if `key`'s journal fails.
@@ -292,6 +302,15 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                             true
                         }
                     });
+                }
+                Msg::Release { key } => {
+                    if let Some(mut o) = open.remove(&key) {
+                        if o.unsynced && !o.failed && sync(&mut o, &stats).is_err() {
+                            stats.errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(o); // unlocked and closed; the file stays
+                    }
+                    adopt.retain(|(k, _, _)| *k != key); // their handles close; the files stay
                 }
                 Msg::Adopt { key, through, files } => adopt.push((key, through, files)),
                 Msg::Remove { files, reason } => {
@@ -517,7 +536,7 @@ pub fn delete_unlocked(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, 
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
         let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl") && !mine.contains(p)).collect();
         let empty = ps.is_empty();
-        let (r, u) = remove_unlocked(ps, &Reason::User(store::Choice::DeleteRecoveryData), stats);
+        let (r, u) = remove_unlocked(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
         removed += r;
         in_use += u;
         if empty {

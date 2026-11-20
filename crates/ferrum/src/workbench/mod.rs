@@ -268,6 +268,9 @@ pub struct StartOptions {
     pub test_mode: bool,
     /// `--remote wsl+<distro> <path>` / `--folder-uri vscode-remote://...`.
     pub remote: Option<crate::host::launch::RemoteArg>,
+    /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
+    /// script, `FERRUM_EXIT_AFTER` (crash recovery: see `journal::Journal::for_run`).
+    pub unattended: bool,
 }
 
 pub struct Workbench {
@@ -403,7 +406,7 @@ impl Workbench {
             .unwrap_or(Size::new(1280.0, 800.0));
         // Headless / scripted runs never open a real dialog: a fake answers the script.
         let dialogs = crate::dialogs::Dialogs::new(&waker, start.headless || start.test_mode);
-        let journal = crate::journal::Journal::new(crate::journal::Config::from_settings(&settings));
+        let journal = crate::journal::Journal::for_run(crate::journal::Config::from_settings(&settings), start.unattended || start.headless);
         let mut wb = Workbench {
             size,
             theme,
@@ -1305,6 +1308,8 @@ impl Workbench {
                         if choice == 0
                             && let Some(new) = wb.docs.resolve_conflict(id, true)
                         {
+                            // The press that lets the discarded changes' recovery data go.
+                            wb.journal.reload_pressed(id);
                             wb.apply_disk_text(id, &new);
                         }
                     },

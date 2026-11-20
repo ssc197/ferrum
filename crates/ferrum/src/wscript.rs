@@ -80,7 +80,7 @@ impl WinScript {
     fn finish(&mut self, wb: &mut Workbench, cx: &mut Cx) {
         self.done = true;
         wb.save_session();
-        wb.quit_now(cx);
+        wb.quit_unattended(cx); // the script's end decides nothing about unsaved work
     }
 
     /// Paint into a scratch scene so hit regions / line layouts are current (like the headless

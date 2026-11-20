@@ -49,7 +49,7 @@ impl AppHandler for FerrumApp {
         }
         if ev == Event::Timer(TIMER_EXIT) {
             report_latency(wb);
-            wb.quit_now(cx);
+            wb.quit_unattended(cx); // a timer is nobody's decision about unsaved work
             return;
         }
         if let Event::Resize(s) = ev {

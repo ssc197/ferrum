@@ -344,7 +344,7 @@ fn autosave_and_restored_documents() {
         assert_eq!(code, CRASH, "{mode}: {err}");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n", "autoSave={mode}: the restored text was written without a decision");
         assert_eq!(doc(&d, "a.txt").map(|x| x["dirty"].clone()), Some(json!(true)));
-        assert!(d["modal"]["detail"].as_str().is_some_and(|t| t.contains("a.txt (restored from a previous session)")), "{mode}: quit prompt: {}", d["modal"]);
+        assert!(d["modal"]["detail"].as_str().is_some_and(|t| t.contains("Restored from a previous session — not yet reviewed: a.txt. Saving writes the restored text over the file.")), "{mode}: quit prompt: {}", d["modal"]);
         // Typing keeps an exact restore: from then on it is an ordinary dirty document.
         if mode == "afterDelay" {
             let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\ntype Z\nwait-for 5000 /journal/undecided == []\nwait 1500\nsettle\nDUMP\ncrash\n", &[&fs]);

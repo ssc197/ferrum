@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{Choice, Nothing, Reason, SavedProof, Target};
+use store::{Choice, Nothing, Reason, SavedProof, Target, UserProof};
 use writer::{BatchEnd, Cause, Msg, SegStart, Stats};
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -185,6 +185,8 @@ struct DocJ {
     want: Option<Want>,
     /// The next journal continues this one (adoption of a recovered chain).
     link: Option<(u64, LinkKind)>,
+    /// Recovered work was adopted into this document's journal (never this run's own).
+    adopted: bool,
 }
 
 /// What the user decides about a recovery (toast buttons, by token).
@@ -341,16 +343,53 @@ pub struct Journal {
     edits_since_drain: u64,
     pub scans: u64,
     pub scan_done: bool,
+    /// This run is not an interactive window (a script, a headless run, a timed exit).
+    unattended: bool,
+    /// The state folder was named explicitly (`FERRUM_STATE_DIR` / `FERRUM_CONFIG_DIR`, or a
+    /// root given to [`Journal::with_root`]).
+    private_state: bool,
+    /// Journaling can never be turned on in this run (unattended, real state folder).
+    forced_off: bool,
+    /// "Don't Save" / "Replace" presses of the workbench's prompts, per document: the only
+    /// way a dirty document's journal goes when it is closed ([`store::UserProof`]).
+    pressed: HashMap<DocId, Choice>,
 }
 
+pub fn private_state_dir() -> bool {
+    std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some()
+}
+
+/// What a run that is not an interactive window prints when it leaves recovery data alone.
+pub const UNATTENDED_OFF_MESSAGE: &str = "ferrum: crash recovery is off for this run (not an interactive window and no private FERRUM_STATE_DIR / FERRUM_CONFIG_DIR): recovery data in the state folder is left untouched.";
+
 impl Journal {
+    /// The journal of this run. `unattended`: not an interactive window (`--script`,
+    /// `--no-render`, `--screenshot`, a windowed script, `FERRUM_EXIT_AFTER`). Such a run with
+    /// the REAL state folder never scans, adopts, restores or deletes recovery data: its
+    /// journal is off for the whole run (said on stderr). With a private state folder it
+    /// works normally and, at its end, removes only the journals it created itself.
+    pub fn for_run(cfg: Config, unattended: bool) -> Journal {
+        if unattended && !private_state_dir() {
+            eprintln!("{UNATTENDED_OFF_MESSAGE}");
+            let mut j = Journal::with_root(Config { enabled: false, ..cfg }, journals_root());
+            j.unattended = true;
+            j.private_state = false;
+            j.forced_off = true;
+            return j;
+        }
+        let mut j = Journal::new(cfg);
+        j.unattended = unattended;
+        j
+    }
+
     pub fn new(cfg: Config) -> Journal {
         let j = Journal::with_root(cfg, journals_root());
         // An overridden state directory outside the user profile (Windows): its ACL may not be
         // owner-only. Told once.
-        let overridden = std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some();
+        let overridden = private_state_dir();
         let profile: Vec<String> = ["USERPROFILE", "LOCALAPPDATA", "APPDATA"].iter().filter_map(|v| std::env::var(v).ok()).collect();
         let mut j = j;
+        j.private_state = overridden;
         if store::exposure_warning(&state_dir().to_string_lossy(), overridden, &profile, cfg!(windows)) {
             j.exposed_told = true;
             j.notices.push(Notice {
@@ -399,6 +438,10 @@ impl Journal {
             edits_since_drain: 0,
             scans: 0,
             scan_done: false,
+            unattended: false,
+            private_state: true,
+            forced_off: false,
+            pressed: HashMap::new(),
         };
         if cfg.enabled {
             j.start_thread();
@@ -448,7 +491,7 @@ impl Journal {
 
     /// The root the loader checks for leftovers of a file being opened (None: disabled).
     pub fn loader_root(&self) -> Option<PathBuf> {
-        self.enabled().then(|| self.root.clone())
+        (self.enabled() && self.cfg.enabled).then(|| self.root.clone())
     }
 
     /// The waker the writer and scan threads use to report back.
@@ -472,7 +515,7 @@ impl Journal {
     }
 
     fn scan(&mut self, startup: bool) {
-        if !self.enabled() {
+        if !self.enabled() || !self.cfg.enabled {
             return;
         }
         self.scans += 1;
@@ -518,30 +561,53 @@ impl Journal {
         });
     }
 
-    /// Settings changed (live): disabling closes and deletes this session's journals (the
-    /// user's choice); enabling starts the thread.
+    /// Settings changed (live). Disabling STOPS WRITING and deletes nothing (a settings
+    /// change — a workspace settings file changing with a `git checkout` — is no user's
+    /// decision about recovery data): every live journal stays as it is and is still retired
+    /// for a real reason (a save, a "Don't Save"); otherwise it is a leftover offered as
+    /// usual. Only "Delete Recovery Data" deletes. Enabling starts journaling again (from each
+    /// document's current text).
     pub fn configure(&mut self, cfg: Config, docs: &mut DocStore) {
         let was = self.cfg.enabled;
-        self.cfg = cfg;
+        self.cfg = if self.forced_off { Config { enabled: false, ..cfg } } else { cfg };
+        let cfg = self.cfg;
         if was && !cfg.enabled {
-            let reason = Reason::User(Choice::DisabledJournal);
-            for (_, j) in self.docs.drain() {
-                if j.seg.is_some()
-                    && let Some(tx) = &self.tx
-                {
-                    let _ = tx.send(Msg::Close { key: j.key, reason: reason.clone() });
+            for j in self.docs.values_mut() {
+                // What is journaled stays; nothing more is appended; the next journal starts
+                // from the text it has then (the base is unknown from now on).
+                j.base = None;
+                j.want = None;
+                if j.seg.is_some() && j.off.is_none() {
+                    j.off = Some((Cause::Disabled, String::new()));
                 }
             }
-            self.keys.clear();
             self.pending.clear();
-            self.undecided.clear();
-            self.stop(QUIT_WAIT);
         } else if !was && cfg.enabled {
-            self.start_thread();
+            if self.tx.is_none() {
+                self.start_thread();
+            }
+            // Journals paused by the setting continue in a fresh segment (as a Retry does).
+            self.retry(docs);
             for id in docs.ids() {
                 self.note_edit(id);
             }
         }
+    }
+
+    /// The user pressed "Don't Save" in a close / close-all / quit prompt that listed these
+    /// documents (or "Replace" over a document open with unsaved changes): when each is
+    /// closed its journal goes (`Reason::User`). Without this press a dirty document's
+    /// journal is never deleted by closing.
+    pub fn dont_save_pressed(&mut self, ids: &[DocId]) {
+        for id in ids {
+            self.pressed.insert(*id, Choice::DontSave);
+        }
+    }
+
+    /// The user pressed "Reload" in the "changed on disk" prompt of this document: its
+    /// unsaved changes are discarded (see [`Journal::reloaded`]).
+    pub fn reload_pressed(&mut self, id: DocId) {
+        self.pressed.insert(id, Choice::Discard);
     }
 
     // ---------------------------------------------------------------- edits
@@ -634,6 +700,11 @@ impl Journal {
             return true;
         };
         if d.is_virtual() {
+            return true;
+        }
+        if !cfg.enabled {
+            // Journaling turned off by the setting: nothing is appended or started.
+            let _ = d.buffer.take_committed().count();
             return true;
         }
         if !d.is_ready() {
@@ -798,6 +869,9 @@ impl Journal {
             Cause::Write => format!("writing its recovery data failed ({detail})"),
             Cause::Limit => format!("the recovery data limit ({detail}) is reached"),
             Cause::Writer => "the recovery writer stopped unexpectedly".to_string(),
+            Cause::Rotate => format!("a new recovery data file could not be started ({detail})"),
+            Cause::Unlinked => format!("its recovery data file was removed or replaced by another program ({detail})"),
+            Cause::Disabled => return,
         };
         self.tell(cause, &title, &why);
     }
@@ -895,6 +969,9 @@ impl Journal {
 
     /// Documents whose protection is off (status item).
     pub fn unprotected(&self, docs: &DocStore) -> Vec<String> {
+        if !self.cfg.enabled {
+            return Vec::new(); // the user turned it off: nothing to warn about
+        }
         let mut v: Vec<String> = self.docs.iter().filter(|(_, j)| j.off.is_some()).filter_map(|(id, _)| docs.get(*id).filter(|d| d.is_dirty()).map(|d| d.title())).collect();
         v.sort();
         v
@@ -983,16 +1060,27 @@ impl Journal {
     /// A save completed and left the document clean: its journal is closed and removed (the
     /// work is on disk, durably: `Reason::Saved`); the next edit starts a new one.
     pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId) {
-        self.retire_clean(docs, id, Reason::Saved(SavedProof::after_durable_save()));
+        self.retire_clean(docs, id, Some(Reason::Saved(SavedProof::after_durable_save())));
     }
 
-    /// The document was made identical to the file on disk by a reload: `user` = the user
-    /// chose Reload over their unsaved changes; otherwise it had none.
+    /// The document was made identical to the file on disk by a reload: `user` = it had
+    /// unsaved changes, discarded by a Reload (only the "Reload" press registered by
+    /// [`Journal::reload_pressed`] deletes them; without it the journal is kept as a
+    /// leftover); otherwise it had none.
     pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, user: bool) {
-        self.retire_clean(docs, id, if user { Reason::User(Choice::Discard) } else { Reason::Nothing(Nothing::CleanDocument) });
+        let reason = if !user {
+            Some(Reason::Nothing(Nothing::CleanDocument))
+        } else if self.pressed.remove(&id) == Some(Choice::Discard) {
+            Some(Reason::User(UserProof::pressed(Choice::Discard)))
+        } else {
+            None
+        };
+        self.retire_clean(docs, id, reason);
     }
 
-    fn retire_clean(&mut self, docs: &mut DocStore, id: DocId, reason: Reason) {
+    /// `reason` None: no proof that the journal may go: it is released (closed, kept on disk
+    /// as a leftover) instead.
+    fn retire_clean(&mut self, docs: &mut DocStore, id: DocId, reason: Option<Reason>) {
         let Some(d) = docs.get_mut(id) else { return };
         if d.is_dirty() || d.saving.is_some() {
             return; // typed meanwhile: the journal (with its saved record) stays
@@ -1003,7 +1091,10 @@ impl Journal {
         if j.seg.take().is_some()
             && let Some(tx) = tx
         {
-            let _ = tx.send(Msg::Close { key: j.key, reason });
+            let _ = tx.send(match reason {
+                Some(reason) => Msg::Close { key: j.key, reason },
+                None => Msg::Release { key: j.key },
+            });
         }
         j.off = None;
         j.want = None;
@@ -1018,17 +1109,26 @@ impl Journal {
         self.pending.retain(|x| *x != id);
     }
 
-    /// A document was closed (the user saved it or chose "Don't Save"): its journal goes.
+    /// A document was closed. Clean: its journal goes (`Nothing`). Dirty: only when the user
+    /// pressed "Don't Save" / "Replace" for it ([`Journal::dont_save_pressed`]); a dirty
+    /// document closed without that press keeps its journal (released: a leftover).
     pub fn closed(&mut self, id: DocId, was_dirty: bool) {
         self.pending.retain(|x| *x != id);
         self.undecided.remove(&id);
+        let pressed = self.pressed.remove(&id);
         if let Some(j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
             if (j.seg.is_some() || j.rotating.is_some())
                 && let Some(tx) = &self.tx
             {
-                let reason = if was_dirty { Reason::User(Choice::DontSave) } else { Reason::Nothing(Nothing::CleanDocument) };
-                let _ = tx.send(Msg::Close { key: j.key, reason });
+                let msg = if !was_dirty {
+                    Msg::Close { key: j.key, reason: Reason::Nothing(Nothing::CleanDocument) }
+                } else if let Some(c) = pressed {
+                    Msg::Close { key: j.key, reason: Reason::User(UserProof::pressed(c)) }
+                } else {
+                    Msg::Release { key: j.key }
+                };
+                let _ = tx.send(msg);
             }
         }
     }
@@ -1047,6 +1147,7 @@ impl Journal {
             let dirty = docs.get(id).is_some_and(Document::is_dirty);
             self.closed(id, dirty);
         }
+        self.pressed.clear();
         self.stop(QUIT_WAIT);
     }
 
@@ -1059,17 +1160,25 @@ impl Journal {
         self.stop(QUIT_WAIT);
     }
 
-    /// After [`Journal::shutdown`]: delete this session's journal files (the scripted test
-    /// runner's normal end — a decided quit; a crash test uses the `crash` step instead).
+    /// After [`Journal::shutdown`], at the end of a run nobody attends (a script's end, a
+    /// windowed script, `FERRUM_EXIT_AFTER`): remove the journals THIS run created and never
+    /// adopted recovered work into — only in a private state folder ([`store::OwnRunProof`]),
+    /// so runs stay independent. Anything adopted, held or found stays; a crash test uses the
+    /// `crash` step instead.
     pub fn remove_session_files(&mut self) {
         self.stop(QUIT_WAIT);
+        let docs = std::mem::take(&mut self.docs);
+        let Some(proof) = store::OwnRunProof::of_run(self.unattended, self.private_state) else { return };
         let mut files = Vec::new();
-        for (_, j) in self.docs.drain() {
+        for (_, j) in docs {
+            if j.adopted {
+                continue; // it holds recovered work of an earlier session
+            }
             for s in j.seg.into_iter().chain(j.rotating) {
                 files.push(Target::path(&s.path));
             }
         }
-        store::remove(files, &Reason::User(Choice::ScriptEnd), &self.stats);
+        store::remove(files, &Reason::OwnRun(proof), &self.stats);
     }
 
     fn stop(&mut self, bound: Duration) {
@@ -1103,6 +1212,7 @@ impl Journal {
         let j = self.entry(id);
         j.base = base;
         j.link = (tail_salt != 0).then_some((tail_salt, LinkKind::Adoption));
+        j.adopted = true;
         let key = j.key;
         self.note_edit(id);
         self.pending.retain(|x| *x != id);
@@ -1128,6 +1238,12 @@ impl Journal {
         !self.undecided.is_empty() && self.undecided.contains_key(&doc)
     }
 
+    /// Is `doc` an undecided restore from DAMAGED recovery data (some of the last changes
+    /// are missing)? Prompts never make a button that writes it their default.
+    pub fn is_undecided_damaged(&self, doc: DocId) -> bool {
+        self.undecided.get(&doc) == Some(&true)
+    }
+
     /// The user decided about a restored document (Keep, an explicit save).
     pub fn decide(&mut self, doc: DocId) {
         self.undecided.remove(&doc);
@@ -1136,7 +1252,7 @@ impl Journal {
     /// "Discard" of a restored document whose text was put back to the file's: its journal
     /// (and the leftovers it adopted) go — the user's choice.
     pub fn discarded(&mut self, docs: &mut DocStore, id: DocId) {
-        self.retire_clean(docs, id, Reason::User(Choice::Discard));
+        self.retire_clean(docs, id, Some(Reason::User(UserProof::pressed(Choice::Discard))));
     }
 
     /// A copy that may not be applied: kept (and its files locked) until the user opens or
@@ -1211,7 +1327,7 @@ impl Journal {
         for l in self.leftovers.drain(..) {
             paths.extend(l.files);
         }
-        self.remove(held, Reason::User(Choice::DeleteRecoveryData));
+        self.remove(held, Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)));
         let live: Vec<DocId> = self.docs.iter().filter(|(_, j)| j.seg.is_some()).map(|(id, _)| *id).collect();
         for id in live {
             if let Some(j) = self.docs.get_mut(&id) {
@@ -1227,7 +1343,7 @@ impl Journal {
         match &self.tx {
             Some(tx) => {
                 if !paths.is_empty() {
-                    let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason: Reason::User(Choice::DeleteRecoveryData), tag: 0 });
+                    let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason: Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)), tag: 0 });
                 }
                 let _ = tx.send(Msg::DeleteUnlocked { root, tag });
             }
@@ -1235,7 +1351,7 @@ impl Journal {
                 let stats = self.stats.clone();
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
-                    let (r0, u0) = writer::remove_unlocked(paths, &Reason::User(Choice::DeleteRecoveryData), &stats);
+                    let (r0, u0) = writer::remove_unlocked(paths, &Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)), &stats);
                     let (r, u) = writer::delete_unlocked(&root, &[], &stats);
                     sink(writer::Event::Removed { tag, removed: r + r0, in_use: u + u0 });
                 });

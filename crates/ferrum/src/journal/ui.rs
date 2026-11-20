@@ -4,7 +4,7 @@
 //! or applies settings from a journal.
 
 use super::restore::{CopyWhy, KeptWhy, Restored};
-use super::store::{Choice, Reason};
+use super::store::{Choice, Reason, UserProof};
 use super::{Action, Leftover, ScanEvent};
 use crate::commands::{Command, CommandRegistry};
 use crate::docs::bus::EditOrigin;
@@ -102,8 +102,8 @@ pub fn register(c: &mut CommandRegistry) {
         let Some(a) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
         match a {
             Action::Restored { doc, disk } => discard_restored(wb, cx, doc, disk),
-            Action::Copy { files, .. } => wb.journal.remove(files, Reason::User(Choice::Discard)),
-            Action::Kept { files } => wb.journal.remove_unlocked(files, Reason::User(Choice::Discard)),
+            Action::Copy { files, .. } => wb.journal.remove(files, Reason::User(UserProof::pressed(Choice::Discard))),
+            Action::Kept { files } => wb.journal.remove_unlocked(files, Reason::User(UserProof::pressed(Choice::Discard))),
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.compare", "Compare Restored Changes with Saved", |wb, cx, args| {
@@ -167,8 +167,10 @@ pub fn register_test(c: &mut CommandRegistry) {
 fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<ferrum_text::Rope>) {
     let Some(d) = wb.docs.get(doc) else { return };
     if d.path().is_none() {
-        // A restored untitled document: discarding it closes it (and deletes its journal).
+        // A restored untitled document: discarding it closes it (and deletes its journal:
+        // this "Discard" press is the proof).
         wb.journal.decide(doc);
+        wb.journal.pressed.insert(doc, Choice::Discard);
         wb.close_doc_views(doc);
         return;
     }
@@ -307,6 +309,11 @@ fn review(wb: &mut Workbench) {
         }
         let Ok(i) = item.id.parse::<usize>() else { return };
         let Some(l) = wb.journal.leftovers.get(i) else { return };
+        if !l.status.can_restore() && !l.status.can_copy() {
+            // Discard is the only action: never one Enter away (Cancel is the default).
+            confirm_discard_one(wb, i);
+            return;
+        }
         let mut acts = Vec::new();
         if l.status.can_restore() {
             acts.push(QuickItem { label: "Restore".into(), id: "restore".into(), ..Default::default() });
@@ -318,6 +325,34 @@ fn review(wb: &mut Workbench) {
         let title = l.title.clone();
         crate::quick_input::open_pick(wb, &title, acts, move |wb, cx, a| leftover_action(wb, cx, i, &a.id));
     });
+}
+
+/// The confirmation of a leftover whose only action is Discard (Cancel is the default).
+fn confirm_discard_one(wb: &mut Workbench, i: usize) {
+    let Some(l) = wb.journal.leftovers.get(i) else { return };
+    let dir = l.dir.clone();
+    wb.show_modal(
+        Modal::new(
+            &format!("Discard the unsaved changes of '{}' from a previous session?", l.title),
+            &format!("{}. Their recovery data is deleted. This cannot be undone.", capitalize(&l.status.label())),
+            &["Discard", "Cancel"],
+            1,
+            move |wb, cx, c| {
+                // The list may have changed meanwhile: act on the same entry.
+                if c == 0
+                    && let Some(i) = wb.journal.leftovers.iter().position(|l| l.dir == dir)
+                {
+                    leftover_action(wb, cx, i, "discard");
+                }
+            },
+        )
+        .irreversible(0),
+    );
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn confirm_discard_all(wb: &mut Workbench) {
@@ -340,7 +375,7 @@ fn confirm_discard_all(wb: &mut Workbench) {
 
 fn discard_all(wb: &mut Workbench) {
     let files: Vec<std::path::PathBuf> = wb.journal.leftovers.drain(..).flat_map(|l| l.files).collect();
-    wb.journal.remove_unlocked(files, Reason::User(Choice::DiscardAll));
+    wb.journal.remove_unlocked(files, Reason::User(UserProof::pressed(Choice::DiscardAll)));
     leftovers_toast(wb);
 }
 
@@ -357,7 +392,7 @@ fn leftover_action(wb: &mut Workbench, cx: &mut Cx, i: usize, action: &str) {
             None => wb.journal.recover_leftover(&l, false),
         },
         "copy" if l.status.can_copy() => wb.journal.recover_leftover(&l, true),
-        "discard" => wb.journal.remove_unlocked(l.files.clone(), Reason::User(Choice::Discard)),
+        "discard" => wb.journal.remove_unlocked(l.files.clone(), Reason::User(UserProof::pressed(Choice::Discard))),
         _ => wb.journal.leftovers.insert(i, l),
     }
     leftovers_toast(wb);

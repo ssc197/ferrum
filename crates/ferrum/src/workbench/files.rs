@@ -115,6 +115,13 @@ pub fn parse_path_arg(s: &str) -> (PathBuf, Option<(u32, u32)>) {
 /// Longest the UI waits for shells and language servers to stop at exit.
 pub const QUIT_BOUND: Duration = Duration::from_millis(500);
 
+/// The close prompt's detail for a document restored from a previous session that the user
+/// has not reviewed (exact text: tests and docs quote it).
+pub fn restored_close_detail(title: &str, damaged: bool) -> String {
+    let d = if damaged { " The recovery data was damaged: some of the last changes are missing." } else { "" };
+    format!("'{title}' was restored from a previous session and is not yet reviewed.{d} Save writes the restored text over the file; Don't Save discards it.")
+}
+
 impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
@@ -514,9 +521,13 @@ impl Workbench {
             None => (false, true, String::new()),
         };
         if dirty && last && !force {
-            self.show_modal(Modal::new(
+            // A restored document the user has not reviewed: the prompt says so, and no button
+            // that writes it is the default (Enter cancels; Save is an explicit choice).
+            let restored = self.journal.is_undecided(doc_id);
+            let detail = if restored { restored_close_detail(&title, self.journal.is_undecided_damaged(doc_id)) } else { "Your changes will be lost if you don't save them.".to_string() };
+            let m = Modal::new(
                 &format!("Do you want to save the changes you made to {title}?"),
-                "Your changes will be lost if you don't save them.",
+                &detail,
                 &["Save", "Don't Save", "Cancel"],
                 2,
                 move |wb, cx, choice| match choice {
@@ -526,13 +537,16 @@ impl Workbench {
                             wb.after_save.retain(|(d, _)| *d != doc_id);
                         }
                     }
-                    1 => wb.close_view(cx, vid, true),
+                    1 => {
+                        // The press that lets this document's recovery data go.
+                        wb.journal.dont_save_pressed(&[doc_id]);
+                        wb.close_view(cx, vid, true)
+                    }
                     _ => {}
                 },
-            )
-            .safe_default(0)
-            .irreversible(1)
-            .for_doc(doc_id));
+            );
+            let m = if restored { m } else { m.safe_default(0) };
+            self.show_modal(m.irreversible(1).for_doc(doc_id));
             cx.request_redraw();
             return;
         }
@@ -566,16 +580,17 @@ impl Workbench {
 
     /// Close every editor through the unsaved-changes prompt, then run `then`.
     pub fn close_all_then(&mut self, cx: &mut Cx, then: AfterCloseAll) {
-        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| self.dirty_label(d)).collect();
-        if dirty.is_empty() {
+        let ids: Vec<DocId> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.id).collect();
+        if ids.is_empty() {
             self.force_close_all(cx);
             self.run_after_close_all(cx, then);
             return;
         }
-        let n = dirty.len();
-        self.show_modal(Modal::new(
+        let n = ids.len();
+        let (detail, restored) = self.dirty_prompt_detail(&ids);
+        let m = Modal::new(
             &format!("Do you want to save the changes to {n} file{}?", if n == 1 { "" } else { "s" }),
-            &format!("{}. Your changes will be lost if you don't save them.", crate::pathfmt::path_list(&dirty, 10)),
+            &detail,
             &["Save All", "Don't Save", "Cancel"],
             2,
             move |wb, cx, choice| match choice {
@@ -584,15 +599,48 @@ impl Workbench {
                     wb.continue_batch(cx);
                 }
                 1 => {
+                    // The press that lets the listed documents' recovery data go.
+                    wb.journal.dont_save_pressed(&ids);
                     wb.force_close_all(cx);
                     wb.run_after_close_all(cx, then);
                 }
                 _ => {}
             },
-        )
-        .safe_default(0)
-        .irreversible(1));
+        );
+        // Restored documents not yet reviewed: no default that writes them.
+        let m = if restored { m } else { m.safe_default(0) };
+        self.show_modal(m.irreversible(1));
         cx.request_redraw();
+    }
+
+    /// The detail of a close-all / quit prompt: the unsaved documents, then — listed
+    /// separately — those restored from a previous session that the user has not reviewed
+    /// (damaged ones marked). Returns whether any restored one is listed.
+    fn dirty_prompt_detail(&self, ids: &[DocId]) -> (String, bool) {
+        let (mut plain, mut restored) = (Vec::new(), Vec::new());
+        for d in ids.iter().filter_map(|id| self.docs.get(*id)) {
+            if self.journal.is_undecided(d.id) {
+                restored.push(self.dirty_label(d));
+            } else {
+                plain.push(d.title());
+            }
+        }
+        let mut s = String::new();
+        if !plain.is_empty() {
+            s.push_str(&format!("{}. Your changes will be lost if you don't save them.", crate::pathfmt::path_list(&plain, 10)));
+        }
+        if !restored.is_empty() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            let n = restored.len();
+            s.push_str(&format!(
+                "Restored from a previous session — not yet reviewed: {}. Saving writes the restored text over the file{}.",
+                crate::pathfmt::path_list(&restored, 10),
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        (s, !restored.is_empty())
     }
 
     fn run_after_close_all(&mut self, cx: &mut Cx, then: AfterCloseAll) {
@@ -940,6 +988,7 @@ impl Workbench {
                         return;
                     }
                     if let Some(o) = wb.docs.by_path(&target).filter(|o| *o != doc_id) {
+                        wb.journal.dont_save_pressed(&[o]); // "Replace" discards its changes
                         wb.close_doc_views(o);
                     }
                     wb.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target) });
@@ -1205,37 +1254,63 @@ impl Workbench {
 
     // ------------------------------------------------------------------ quit
 
-    /// A dirty document's name in the save prompts (a restored, undecided one says so).
+    /// A dirty document's name in the save prompts' list of restored documents (a restore
+    /// from damaged recovery data is marked).
     fn dirty_label(&self, d: &crate::docs::Document) -> String {
-        if self.journal.is_undecided(d.id) { format!("{} (restored from a previous session)", d.title()) } else { d.title() }
+        if self.journal.is_undecided_damaged(d.id) {
+            format!("{} (recovery data damaged)", d.title())
+        } else {
+            d.title()
+        }
     }
 
     pub fn request_quit(&mut self, cx: &mut Cx) {
         // A system file dialog open: close it first (its purpose is cancelled, a Save As
         // stops), then the usual flow.
         crate::dialogs::cancel_open(self);
-        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| self.dirty_label(d)).collect();
-        if dirty.is_empty() {
+        let ids: Vec<DocId> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.id).collect();
+        if ids.is_empty() {
             self.quit_now(cx);
             return;
         }
-        self.show_modal(Modal::new(
-            &format!("Do you want to save the changes to {} file(s)?", dirty.len()),
-            &crate::pathfmt::path_list(&dirty, 10),
+        let (detail, restored) = self.dirty_prompt_detail(&ids);
+        let m = Modal::new(
+            &format!("Do you want to save the changes to {} file(s)?", ids.len()),
+            &detail,
             &["Save All", "Don't Save", "Cancel"],
             2,
-            |wb, cx, c| match c {
+            move |wb, cx, c| match c {
                 0 => {
                     wb.pending_quit = true;
                     wb.continue_batch(cx);
                 }
-                1 => wb.quit_now(cx),
+                1 => {
+                    // The press that lets the listed documents' recovery data go.
+                    wb.journal.dont_save_pressed(&ids);
+                    wb.quit_now(cx)
+                }
                 _ => wb.pending_quit = false,
             },
-        )
-        .safe_default(0)
-        .irreversible(1));
+        );
+        // Restored documents not yet reviewed: no default that writes them.
+        let m = if restored { m } else { m.safe_default(0) };
+        self.show_modal(m.irreversible(1));
         cx.request_redraw();
+    }
+
+    /// The end of a run nobody attends (`FERRUM_EXIT_AFTER`, the end of a windowed script):
+    /// no prompt was answered, so nothing is decided about unsaved work — like the end of a
+    /// headless script, journals of unsaved documents stay, except the ones this run created
+    /// itself in its own private state folder (`Journal::remove_session_files`).
+    pub fn quit_unattended(&mut self, cx: &mut Cx) {
+        self.save_session();
+        if let Err(e) = self.store.save() {
+            log::warn!("saving state: {e:#}");
+        }
+        self.shutdown_services();
+        self.journal.remove_session_files();
+        self.quit_requested = true;
+        cx.quit();
     }
 
     pub fn quit_now(&mut self, cx: &mut Cx) {
