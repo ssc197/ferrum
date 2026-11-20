@@ -11,6 +11,7 @@
 //! * [`transport`], [`connection`]: process / byte-stream transport, supervision, the
 //!   bounded coalescing event queue.
 //! * [`registry`]: declarative agent entries (Claude Code, Codex, user-defined), detection.
+//! * [`bridge`]: built-in translators that present a native agent CLI as an ACP agent.
 //! * [`policy`], [`host`]: the safety layer between agent requests and the editor.
 //! * [`runtime`]: sessions, prompt turns (one `GroupId` per turn), tool calls,
 //!   permissions, run control; ties connection + policy + host together.
@@ -23,6 +24,7 @@
 
 pub mod activity;
 pub mod audit;
+pub mod bridge;
 pub mod catchup;
 pub mod connection;
 pub mod diff;

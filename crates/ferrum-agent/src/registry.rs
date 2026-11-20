@@ -91,6 +91,19 @@ pub struct AgentEntry {
     pub sign_in_hint: String,
     pub quirks: Quirks,
     pub builtin: bool,
+    /// How Ferrum talks to it.
+    pub kind: AgentKind,
+}
+
+/// How an agent is reached.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AgentKind {
+    /// It speaks ACP over stdio itself (`programs` / `args`).
+    #[default]
+    Acp,
+    /// Its native interface through a bridge built into Ferrum (`crate::bridge`): `program`
+    /// (a bare name searched like `programs`, or an absolute path) is the user's own CLI.
+    Native { bridge: crate::bridge::BridgeKind, program: String },
 }
 
 /// The built-in entries.
@@ -127,6 +140,7 @@ pub fn builtin() -> Vec<AgentEntry> {
                 ],
             },
             builtin: true,
+            kind: AgentKind::Acp,
         },
         AgentEntry {
             id: "codex".into(),
@@ -155,6 +169,7 @@ pub fn builtin() -> Vec<AgentEntry> {
                 ],
             },
             builtin: true,
+            kind: AgentKind::Acp,
         },
     ]
 }
@@ -204,6 +219,7 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
                 ..Default::default()
             },
             builtin: false,
+            kind: AgentKind::Acp,
         });
     }
     entries
@@ -315,7 +331,11 @@ pub fn detect(
 ) -> Detection {
     let mut refused = None;
     let mut program = None;
-    for p in &entry.programs {
+    let candidates = match &entry.kind {
+        AgentKind::Native { program, .. } => std::slice::from_ref(program),
+        AgentKind::Acp => &entry.programs[..],
+    };
+    for p in candidates {
         match resolve(p, workspace_roots) {
             Ok(path) => {
                 program = Some(path);
