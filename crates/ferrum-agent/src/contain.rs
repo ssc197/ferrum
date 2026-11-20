@@ -124,11 +124,7 @@ pub struct Cgroup {
 /// Why no cgroup is used (None: cgroups are used), detected once.
 pub fn cgroup_status() -> Option<String> {
     static S: OnceLock<Option<String>> = OnceLock::new();
-    S.get_or_init(|| match cgroup_base() {
-        Ok(_) => None,
-        Err(e) => Some(e),
-    })
-    .clone()
+    S.get_or_init(|| cgroup_base().err()).clone()
 }
 
 fn cgroup_base() -> Result<PathBuf, String> {

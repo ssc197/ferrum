@@ -186,7 +186,7 @@ pub fn git_hooks_path(text: &str) -> Option<String> {
         }
         if l.starts_with('[') {
             let end = l.find(']').unwrap_or(l.len());
-            section = l[1..end].trim().split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            section = l[1..end].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
             let rest = l[end.saturating_add(1).min(l.len())..].trim();
             if rest.is_empty() {
                 continue;

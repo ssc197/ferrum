@@ -121,10 +121,10 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         // Another folder: nothing of the old one is carried over.
         wb.agent.project = ProjectGate { root: Some(root.clone()), ..Default::default() };
     }
-    if let Some((a, key)) = wb.agent.project.pass_once.take() {
-        if a == id {
-            return Ok(key);
-        }
+    if wb.agent.project.pass_once.as_ref().is_some_and(|(a, _)| a == id)
+        && let Some((_, key)) = wb.agent.project.pass_once.take()
+    {
+        return Ok(key);
     }
     let (_, profile) = family_and_profile(wb, id);
     let g = &mut wb.agent.project;
@@ -310,14 +310,14 @@ pub fn poll_gate(wb: &mut Workbench) {
     // continue what waited: the queued chat message, a connection whose bridge asked again
     // (the inline request retries itself on this wake, see `inline::poll`)
     let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
-    if wb.agent.project.queued.is_some() || (live && !wb.agent.inline.pending) {
-        if let Ok(key) = project_gate(wb, &id) {
-            allow_next(wb, &id, key);
-            if let Some((text, blocks)) = wb.agent.project.queued.take()
-                && let Err(e) = super::submit(wb, &text, blocks)
-            {
-                super::push_extra(wb, &id, super::Extra::Error(e));
-            }
+    if (wb.agent.project.queued.is_some() || (live && !wb.agent.inline.pending))
+        && let Ok(key) = project_gate(wb, &id)
+    {
+        allow_next(wb, &id, key);
+        if let Some((text, blocks)) = wb.agent.project.queued.take()
+            && let Err(e) = super::submit(wb, &text, blocks)
+        {
+            super::push_extra(wb, &id, super::Extra::Error(e));
         }
     }
     wb.agent.chat_dirty = true;
