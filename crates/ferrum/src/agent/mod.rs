@@ -1287,6 +1287,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("agent.reviewLastTurn", "Review Last Turn", |wb, cx, _| review::open_last(wb, cx)).category("Agent"));
     c.register(Command::new("agent.revertTurn", "Revert This Turn", review::revert_turn_cmd).category("Agent"));
     c.register(Command::new("agent.keepTurn", "Keep Changes of This Turn", review::keep_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.deleteCreatedFiles", "Delete Files the Agent Created", review::delete_created_cmd).category("Agent"));
     c.register(Command::new("agent.replayTurn", "Replay Turn", review::replay_cmd).category("Agent"));
     c.register(Command::new("agent.refreshAgents", "Check Installed Agents", |wb, _cx, _| {
         ensure_detect(wb, true);

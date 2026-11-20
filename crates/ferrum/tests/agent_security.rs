@@ -744,7 +744,7 @@ fn a12_trust_prompt_mentions_agent_configuration() {
 #[test]
 fn a18_revert_shows_tabless_documents_and_offers_deleting_created_files() {
     let turns = json!([[
-        {"write_disk": {"path": "$ROOT/b.txt", "content": "agent b\n"}},
+        {"write_disk": {"path": "$ROOT/b.txt", "content": "agent b\n", "delay_ms": 400}},
         {"write_disk": {"path": "$ROOT/n.txt", "content": "brand new\n"}},
         {"sleep_ms": 800},
         {"text": "done"}
