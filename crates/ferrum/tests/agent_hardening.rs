@@ -511,3 +511,48 @@ fn claude_refused_mode_switch_changes_nothing() {
     assert_eq!(a["agent"]["conns"][0]["mode"], mode0);
     assert!(a["agent"]["conns"][0]["transcript"].to_string().contains("two"));
 }
+
+/// "Delete Files the Agent Created" moves them to the trash (the explorer's delete);
+/// the dialog says so.
+#[test]
+fn created_files_go_to_the_trash() {
+    let turns = json!([[{"write_disk": {"path": "$ROOT/n.txt", "content": "brand new\n"}}, {"sleep_ms": 800}, {"text": "done"}]]);
+    let e = env(true, "claude", turns);
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let s = format!(
+        "{OPEN}{SUBMIT}{}wait-for 15000 /agent/attribution/records >= 1\nwait 500\ncmd agent.revertTurn\nwait 300\ncmd agent.deleteCreatedFiles\nwait-for 5000 /modal != null\n{}advance 500\nkey tab\nkey enter\nwait 1500\n",
+        turn_done(0),
+        dump(&e, "m.json")
+    );
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, &s).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn")
+        .env("HOME", &home).env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PATH", "/usr/bin:/bin")
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let m = state(&e, "m.json");
+    eprintln!("{}", m["modal"]);
+    assert!(m["modal"]["detail"].to_string().contains("trash"), "{}", m["modal"]);
+    assert!(!e.ws.join("n.txt").exists(), "deleted from the folder");
+    let trashed = walk_names(&home).into_iter().any(|n| n == "n.txt");
+    assert!(trashed, "in the trash");
+}
+
+fn walk_names(d: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}

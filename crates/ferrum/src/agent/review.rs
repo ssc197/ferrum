@@ -289,11 +289,16 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
         return;
     }
     let names: Vec<String> = files.iter().map(|p| crate::pathfmt::path(p)).collect();
-    let detail = format!("{}\nThe agent created these files during the reverted turn. Deleting removes them from disk (not to the trash).", crate::pathfmt::path_list(&names, 10));
+    // Through the explorer's own delete (a background file operation): to the trash, or
+    // permanently only when the trash is turned off (`files.enableTrash`), and then the
+    // dialog says so.
+    let trash = wb.settings.get_bool("files.enableTrash");
+    let how = if trash { "Deleting moves them to the trash (you can restore them from there)." } else { "Trash is turned off (files.enableTrash): deleting removes them from disk permanently." };
+    let detail = format!("{}\nThe agent created these files during the reverted turn. {how}", crate::pathfmt::path_list(&names, 10));
     let m = crate::modal::Modal::new(
         &format!("Delete {} file{} the agent created?", files.len(), if files.len() == 1 { "" } else { "s" }),
         &detail,
-        &["Delete", "Cancel"],
+        &[if trash { "Move to Trash" } else { "Delete Permanently" }, "Cancel"],
         1,
         move |wb, _cx, choice| {
             if choice != 0 {
@@ -306,8 +311,15 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
                 {
                     wb.drop_doc(id);
                 }
-                if let Err(e) = std::fs::remove_file(p) {
-                    failed.push(format!("{}: {e}", crate::pathfmt::path(p)));
+                let hp = crate::host::path::HostPath::from(p.clone());
+                match wb.workspace.as_mut() {
+                    Some(ws) if trash => {
+                        ws.tree.delete(&hp);
+                    }
+                    Some(ws) => {
+                        ws.tree.delete_permanently(&hp);
+                    }
+                    None => failed.push(format!("{}: no folder is open", crate::pathfmt::path(p))),
                 }
             }
             wb.agent.review.created.clear();
@@ -317,9 +329,9 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
             }
             wb.agent.review.invalidate();
         },
-    )
-    .irreversible(0);
-    wb.show_modal(m);
+    );
+    // Cancel stays the default either way; a permanent delete also needs the deliberate move.
+    wb.show_modal(if trash { m } else { m.irreversible(0) });
 }
 
 /// Revert one file: the turn's group in that document only.
