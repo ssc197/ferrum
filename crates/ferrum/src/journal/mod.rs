@@ -284,6 +284,22 @@ pub struct Leftover {
     pub when_ms: u64,
     pub status: LeftoverStatus,
     pub files: Vec<PathBuf>,
+    /// A REMOTE document's leftover (its key, `wsl+<distro>:<path>`): never read as a local
+    /// path; "Open Recovered Copy" reads the journal's own text and leaves it untouched.
+    pub remote: Option<String>,
+}
+
+/// The distro / host label of a remote key (`wsl+Ubuntu:/a` -> `WSL: Ubuntu`).
+pub fn remote_key_label(key: &str) -> String {
+    let host = key.strip_prefix("wsl+").or_else(|| key.strip_prefix("test+")).and_then(|r| r.split(':').next()).unwrap_or(key);
+    format!("WSL: {host}")
+}
+
+/// Does the remote key `key` belong to the host with key prefix `prefix` (`wsl+Ubuntu`)? The
+/// host part compares case-insensitively (WSL distribution names are: `wsl.exe -d ubuntu`
+/// and `-d Ubuntu` are one distribution), the path exactly.
+pub fn remote_key_matches(key: &str, prefix: &str) -> bool {
+    key.len() > prefix.len() && key.is_char_boundary(prefix.len()) && key[..prefix.len()].eq_ignore_ascii_case(prefix) && key.as_bytes()[prefix.len()] == b':'
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +320,9 @@ pub enum LeftoverStatus {
     Moved(PathBuf),
     /// Written by a newer Ferrum.
     Newer,
+    /// A remote document's journal whose host is not connected (its label, `WSL: Ubuntu`):
+    /// its text can be opened as a copy without connecting; nothing else is done with it.
+    Remote(String),
     /// Damaged recovery data: what its intact records show can be opened as a copy.
     DamagedParts,
     /// Conflicting history links: each journal can be opened as a copy.
@@ -326,6 +345,7 @@ impl LeftoverStatus {
             LeftoverStatus::Unreachable(r) => format!("the file cannot be reached ({r})"),
             LeftoverStatus::Moved(p) => format!("renamed to {}", p.display()),
             LeftoverStatus::Newer => "written by a newer Ferrum".into(),
+            LeftoverStatus::Remote(label) => format!("{label} — not connected"),
         }
     }
     pub fn can_restore(&self) -> bool {
@@ -345,6 +365,7 @@ impl LeftoverStatus {
                 | LeftoverStatus::Unreachable(_)
                 | LeftoverStatus::DamagedParts
                 | LeftoverStatus::Conflicting
+                | LeftoverStatus::Remote(_)
         )
     }
 }
@@ -360,8 +381,9 @@ pub enum ScanEvent {
     OpenRemote(String),
     /// Leftovers for the "Review…" list.
     Listed(Vec<Leftover>),
-    /// "Open Recovered Copy" from the list: the recovery, and the title to show.
-    Copy { r: Box<restore::Restored>, title: String },
+    /// "Open Recovered Copy" from the list: the recovery, and the title to show. `keep`: the
+    /// journal stays exactly as it is (a remote leftover read without its host).
+    Copy { r: Box<restore::Restored>, title: String, keep: bool },
     /// A leftover whose file moved to where `doc` (open, unedited) is now: its recovery.
     Moved { doc: DocId, r: Box<restore::Restored> },
     /// The scan ended (`more`: folders were left for a later check).
@@ -664,12 +686,14 @@ impl Journal {
         let waker = self.waker.clone();
         let l = l.clone();
         let _ = std::thread::Builder::new().name("ferrum-journal-recover".into()).spawn(move || {
-            let disk = l.path.as_ref().and_then(|p| match restore_reach(p) {
+            // A remote leftover: its own text only (never classified against a file).
+            let disk = l.path.as_ref().filter(|_| l.remote.is_none()).and_then(|p| match restore_reach(p) {
                 Reach::Present => ferrum_workspace::safe_read::read_file(p, &ferrum_workspace::safe_read::ReadPolicy { max_bytes: crate::docs::MAX_FILE_BYTES, symlinks: ferrum_workspace::safe_read::Symlinks::Follow }).ok(),
                 _ => None,
             });
             let Some(r) = restore::recover_dir(&l.dir, disk.as_deref(), READ_CAP, Buffer::new) else { return };
-            let ev = if as_copy || l.path.is_some() { ScanEvent::Copy { r: Box::new(r), title: l.title.clone() } } else { ScanEvent::Untitled(Box::new(r)) };
+            let keep = l.remote.is_some();
+            let ev = if as_copy || l.path.is_some() || keep { ScanEvent::Copy { r: Box::new(r), title: l.title.clone(), keep } } else { ScanEvent::Untitled(Box::new(r)) };
             let _ = tx.send(ev);
             if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 w();
@@ -2173,7 +2197,12 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
         // never classified against the local disk, never removed here.
         if let Some(k) = &i.remote {
             let _ = tx.send(ScanEvent::OpenRemote(k.clone()));
-            wake();
+            // Also listed (by name, "WSL: X — not connected"): its text can be opened as a copy
+            // without connecting (the UI drops it from the list for the window's own host).
+            list.push(remote_leftover(&i, k));
+            if list.len() >= LIST_BATCH {
+                flush(&mut list);
+            }
             continue;
         }
         if startup && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
@@ -2203,6 +2232,15 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
     wake();
 }
 
+/// A remote document's leftover for the list: from its key and folder only (nothing read,
+/// classified or removed).
+fn remote_leftover(i: &DirInfo, key: &str) -> Leftover {
+    let path = key.split_once(':').and_then(|(_, p)| crate::host::launch::percent_decoded_path(p));
+    let title = path.as_ref().and_then(|p| p.file_name().map(|n| String::from_utf8_lossy(n).into_owned())).unwrap_or_else(|| key.to_string());
+    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl" || x == writer::PART_EXT)).collect();
+    Leftover { dir: i.dir.clone(), title, path: None, untitled: 0, when_ms: i.mtime, status: LeftoverStatus::Remote(remote_key_label(key)), files, remote: Some(key.to_string()) }
+}
+
 /// What one leftover directory holds, for the list (its text is not kept). Directories that
 /// hold nothing are cleaned here (`Reason::Nothing`).
 fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
@@ -2225,7 +2263,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     };
     let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl")).collect();
     if let Some(s) = status {
-        return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files });
+        return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files, remote: None });
     }
     let _claim = restore::claim(&i.dir, false)?;
     let mut r = restore::recover_dir_claimed(&i.dir, disk.as_deref(), READ_CAP, Buffer::new)?;
@@ -2256,7 +2294,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     };
     drop(r); // (its locks)
     let files: Vec<PathBuf> = files.into_iter().filter(|p| p.exists()).collect();
-    Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status, files })
+    Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status, files, remote: None })
 }
 
 #[cfg(test)]
@@ -2302,5 +2340,18 @@ mod remote_key_tests {
         assert_eq!(dir_key_for_remote(key), format!("{:032x}", hash128(key.as_bytes())));
         h.path = String::new();
         assert_eq!(home_dir_key(&h), dir_key_untitled(DocumentId(7)));
+    }
+
+    /// A distribution name in another case is the same distribution (its journals are
+    /// found, never orphaned); the path compares exactly; not-connected leftovers say so.
+    #[test]
+    fn remote_keys_match_the_host_case_insensitively() {
+        assert!(remote_key_matches("wsl+ubuntu:/home/a.rs", "wsl+Ubuntu"));
+        assert!(remote_key_matches("wsl+Ubuntu:/home/a.rs", "wsl+Ubuntu"));
+        assert!(!remote_key_matches("wsl+Ubuntu-22.04:/home/a.rs", "wsl+Ubuntu"), "another distribution");
+        assert!(!remote_key_matches("wsl+Ubuntu", "wsl+Ubuntu"));
+        assert_eq!(remote_key_label("wsl+Debian:/x"), "WSL: Debian");
+        assert_eq!(LeftoverStatus::Remote("WSL: Debian".into()).label(), "WSL: Debian — not connected");
+        assert!(LeftoverStatus::Remote(String::new()).can_copy() && !LeftoverStatus::Remote(String::new()).can_restore());
     }
 }

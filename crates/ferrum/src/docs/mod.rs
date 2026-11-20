@@ -457,6 +457,9 @@ pub struct DocStore {
     /// dropped connection): reported by the next `poll`.
     revert: HashSet<DocId>,
     revert_failed: Vec<(DocId, String)>,
+    /// Remote keys as this window spells them -> the key an existing journal was written
+    /// under (another case of the distribution name): journals are found by lookup.
+    pub remote_key_alias: HashMap<String, String>,
 }
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
@@ -646,6 +649,7 @@ impl DocStore {
             resource_results: HashMap::new(),
             revert: HashSet::new(),
             revert_failed: Vec::new(),
+            remote_key_alias: HashMap::new(),
         }
     }
 
@@ -1432,7 +1436,7 @@ impl DocStore {
         let first = self.first_load.remove(&id);
         let key = self.docs.get(&id).and_then(|d| d.remote.clone()).and_then(|r| self.remote_key(&r));
         if remote_missing(code) {
-            let jdir = if first { key.as_deref().and_then(|k| journal_dir_remote(self.journal_root.as_deref(), k)) } else { None };
+            let jdir = if first { key.as_deref().and_then(|k| self.journal_dir_for_key(k)) } else { None };
             match jdir {
                 Some(dir) => {
                     // Recovery reads local journal files: on a loader thread.
@@ -1520,7 +1524,7 @@ impl DocStore {
                 (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadedRaw { bytes, stamp, readonly, canonical, ident, .. }) => {
                     let first = self.first_load.remove(&doc);
                     let key = canonical.as_ref().or(self.docs.get(&doc).and_then(|d| d.remote.as_ref())).and_then(|r| self.remote_key(r));
-                    let jdir = if first && !reload { key.as_deref().and_then(|k| journal_dir_remote(self.journal_root.as_deref(), k)) } else { None };
+                    let jdir = if first && !reload { key.as_deref().and_then(|k| self.journal_dir_for_key(k)) } else { None };
                     let tx = self.load_tx.clone();
                     let waker = self.waker.clone();
                     self.in_flight += 1;
@@ -1634,6 +1638,12 @@ impl DocStore {
                 self.spawn_remote_load(id, true);
             }
         }
+    }
+
+    /// The journal folder of a remote key: its own, else the one an alias names (an older
+    /// spelling of the distribution name).
+    fn journal_dir_for_key(&self, k: &str) -> Option<PathBuf> {
+        journal_dir_remote(self.journal_root.as_deref(), k).or_else(|| self.remote_key_alias.get(k).and_then(|a| journal_dir_remote(self.journal_root.as_deref(), a)))
     }
 
     fn mark_remote_deleted(&mut self, id: DocId, out: &mut Vec<StoreEvent>) {

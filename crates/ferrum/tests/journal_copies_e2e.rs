@@ -130,8 +130,11 @@ fn remote_leftovers_open_as_a_copy_without_connecting() {
     assert_eq!(out.status.code(), Some(CRASH), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(e.journals_contain("REMOTE_ONLY_COPY"));
     let before = e.journal_files();
-    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait-for 5000 /journal/leftovers >= 1\nsettle\nDUMP\ncmd workbench.test.leftover {\"index\": 0, \"action\": \"copy\"}\nsettle\nwait 800\nsettle\nDUMP\ncrash\n", &[]);
-    assert!(d["journal"]["leftoverTitles"].as_array().is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.contains("notes.txt")))), "listed by name: {}", d["journal"]);
+    let listed = e.root.join("listed.json");
+    let (_, _, d) = run(&e, &format!("settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait-for 5000 /journal/leftovers >= 1\nsettle\ndump-state {}\ncmd workbench.test.leftover {{\"index\": 0, \"action\": \"copy\"}}\nsettle\nwait 800\nsettle\nDUMP\ncrash\n", listed.display()), &[]);
+    let l: Value = serde_json::from_str(&std::fs::read_to_string(&listed).unwrap()).unwrap();
+    assert!(toasts(&l).iter().any(|t| t.contains("1 file has unsaved changes from a previous session")), "{:?}", toasts(&l));
+    assert!(l["journal"]["leftoverTitles"].as_array().is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.contains("notes.txt")))), "listed by name: {}", l["journal"]);
     let any_doc_has = d["docs"].as_array().into_iter().flatten().any(|x| x["text"].as_str().unwrap_or("").contains("REMOTE_ONLY_COPY"));
     assert!(any_doc_has, "the recovered text opens without connecting: {:?}", toasts(&d));
     assert!(e.journals_contain("REMOTE_ONLY_COPY"), "the remote journal is kept");
