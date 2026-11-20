@@ -856,9 +856,14 @@ impl CodexBridge {
             "failed" => error_response(&t.prompt_id, codes::INTERNAL_ERROR, &format!("Codex: {}", err.unwrap_or_else(|| "the turn failed".into()))),
             _ => response(&t.prompt_id, json!({ "stopReason": "end_turn" })),
         };
+        // approvals of the finished turn are moot: withdraw their prompts first
+        let mut moot: Vec<i64> = self.approvals.iter().filter(|(_, a)| a.session == sid).map(|(k, _)| *k).collect();
+        moot.sort_unstable();
+        for k in moot {
+            self.approvals.remove(&k);
+            out.push(BridgeOut::ToClient(super::notification("$/cancel_request", json!({ "requestId": k }))));
+        }
         out.push(BridgeOut::ToClient(ans));
-        // approvals of the finished turn are moot
-        self.approvals.retain(|_, a| a.session != sid);
         out
     }
 
