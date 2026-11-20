@@ -141,6 +141,22 @@ fn remote_leftovers_open_as_a_copy_without_connecting() {
     for p in &before {
         assert!(p.exists(), "untouched: {}", p.display());
     }
+    // The copy is open (journaled) when the editor crashes; the next start
+    // CONNECTS: the work is offered once — the open copy is recognised, the file is not
+    // restored a second time — and its recovery data stays until the copy is decided.
+    let (_, _, d) = run(&e, &format!("settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait-for 5000 /journal/leftovers >= 1\nsettle\ncmd workbench.test.leftover {{\"index\": 0, \"action\": \"copy\"}}\nsettle\nwait 800\nsettle\n{FLUSH}\nsettle\nDUMP\ncrash\n"), &[]);
+    let copies = |d: &Value| d["docs"].as_array().into_iter().flatten().filter(|x| x["text"].as_str().unwrap_or("").contains("REMOTE_ONLY_COPY")).count();
+    assert_eq!(copies(&d), 1, "one copy open: {}", d["docs"]);
+    let s = format!("wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 1500\nsettle\nDUMP\ncrash\n");
+    let (sp, dump) = script_path(&e, &s);
+    let mut c = cmd(&e, &sp, &["--remote", "test+direct:Ubuntu", &e.ws.to_string_lossy()]);
+    c.env("FERRUM_TEST_SERVER", &srv).env("SHELL", "/bin/sh");
+    let out = common::output(&mut c);
+    assert_eq!(out.status.code(), Some(CRASH), "{}", String::from_utf8_lossy(&out.stderr));
+    let d: Value = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap()).unwrap();
+    assert_eq!(copies(&d), 1, "the work is offered once (the open copy), never restored again: {} {:?}", d["docs"], toasts(&d));
+    assert!(doc(&d, "notes.txt").is_some_and(|x| x["dirty"] == false), "the file opened when its host connected, as it is on disk: {}", d["docs"]);
+    assert!(e.journals_contain("REMOTE_ONLY_COPY"), "kept until the copy is decided");
 }
 
 /// A `.fjl.part` holding a snapshot of the only copy of the work (killed

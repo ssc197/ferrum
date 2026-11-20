@@ -167,6 +167,13 @@ pub struct JournalHeader {
     /// was rebuilt from (kept on disk until the user chooses Keep or Discard). Carried by
     /// every segment of the document until then.
     pub damaged_origin: u64,
+    /// Non-zero: this journal belongs to a recovered COPY the user opened ("Open Recovered
+    /// Copy") of the recovery data identified by this value (the original journal's salt, or
+    /// an id of a header-less file), of kind [`JournalHeader::copy_kind`] (1 the chain's text,
+    /// 2 a salvaged whole version, 3 salvaged fragments): after a restart the same work is
+    /// recognised as already open instead of being offered again.
+    pub copy_of: u64,
+    pub copy_kind: u8,
 }
 
 /// How a journal continues the journal its header names as predecessor.
@@ -315,6 +322,8 @@ impl JournalHeader {
             link: LinkKind::None,
             path_raw: None,
             damaged_origin: 0,
+            copy_of: 0,
+            copy_kind: 0,
         }
     }
 }
@@ -588,6 +597,9 @@ fn encode_header(h: &JournalHeader) -> Vec<u8> {
     put_raw_path(&mut p, h.path_raw.as_ref());
     // Appended later still (absent: 0).
     put_u64(&mut p, h.damaged_origin);
+    // Appended later still (absent: 0).
+    put_u64(&mut p, h.copy_of);
+    p.push(h.copy_kind);
     p
 }
 
@@ -622,6 +634,8 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
         link: LinkKind::None,
         path_raw: None,
         damaged_origin: 0,
+        copy_of: 0,
+        copy_kind: 0,
     };
     if min_reader > JOURNAL_FORMAT {
         return Ok(h); // the caller refuses it; nothing else can be trusted to parse
@@ -645,6 +659,10 @@ fn decode_header(p: &[u8]) -> Result<JournalHeader, DecodeError> {
         h.path_raw = get_raw_path(&mut r)?;
         if r.remaining() >= 8 {
             h.damaged_origin = get_u64(&mut r)?;
+        }
+        if r.remaining() >= 9 {
+            h.copy_of = get_u64(&mut r)?;
+            h.copy_kind = r.u8()?;
         }
     }
     if h.base_source == BaseSource::Disk && h.disk.is_none() {
@@ -2083,6 +2101,21 @@ fn replay_verified(base: &str, base_frontier: &Frontier, ops: &[Op], cps: &[(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copy identity round-trips; a header without it reads as 0.
+    #[test]
+    fn copy_identity_round_trips_and_defaults_to_none() {
+        let b = crate::Buffer::new();
+        let mut h = JournalHeader::new(b.document_id(), b.replica(), b.rope(), BaseSource::Empty);
+        h.copy_of = 0x1234_5678_9abc_def1;
+        h.copy_kind = 3;
+        let back = decode_header(&encode_header(&h)).unwrap();
+        assert_eq!((back.copy_of, back.copy_kind), (h.copy_of, 3));
+        let mut old = encode_header(&JournalHeader { copy_of: 0, copy_kind: 0, ..h.clone() });
+        old.truncate(old.len() - 9); // the layout before the field
+        let back = decode_header(&old).unwrap();
+        assert_eq!((back.copy_of, back.copy_kind, back.damaged_origin), (0, 0, 0));
+    }
 
     struct Rng(u64);
     impl Rng {

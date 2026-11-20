@@ -111,7 +111,9 @@ fn damaged_first_batch_is_kept_shown_damaged_and_its_later_records_offered() {
         let salvaged: Vec<&ferrum::journal::restore::CopyOffer> = r.copies.iter().filter(|c| matches!(c.why, CopyWhy::Salvaged { .. })).collect();
         assert_eq!(salvaged.len(), 1, "{source:?}: the intact later records are offered");
         assert!(salvaged[0].text.contains("SECOND BATCH OF WORK") && salvaged[0].text.contains("THIRD BATCH OF WORK"), "{:?}", salvaged[0].text);
-        assert_eq!(salvaged[0].files.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![p.clone()], "the copy holds the damaged original until the user decides about it");
+        // (every copy derived from it holds it, shared: `origin`.)
+        let held: Vec<std::path::PathBuf> = salvaged[0].origin.map(|i| r.originals[i].iter().map(|t| t.path.clone()).collect()).unwrap_or_default();
+        assert_eq!(held, vec![p.clone()], "the copy holds the damaged original until the user decides about it");
     }
 }
 
@@ -296,7 +298,10 @@ fn damaged_origin_survives_a_second_crash() {
     assert_eq!(r.status, RecoveryStatus::Partial, "still damaged after a second crash");
     assert_eq!(r.buffer.as_ref().map(|b| b.text()).as_deref(), Some("TYPED AFTER RESTORE base\n"));
     assert_eq!(r.damaged_origin, a.h.salt);
-    assert_eq!(r.held_original.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![orig.clone()], "the original is still held");
+    // (held by the restore, or — when it still shows text the restore does not —
+    // by every copy of that text.)
+    let held: Vec<std::path::PathBuf> = r.held_original.iter().chain(r.originals.iter().flatten()).map(|t| t.path.clone()).collect();
+    assert_eq!(held, vec![orig.clone()], "the original is still held");
     assert!(r.lost_records > 0);
     assert!(!removable(&r).contains(&orig));
     assert!(!r.copies.iter().any(|c| c.why == CopyWhy::OtherSession), "the original is not offered as another session");

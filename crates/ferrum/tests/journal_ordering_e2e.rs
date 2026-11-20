@@ -226,6 +226,80 @@ fn probe_ordinary_sessions_count_prompts_and_leftovers() {
     }
 }
 
+/// A file whose only journal is damaged so that a later whole version and fragments after it
+/// are offered as copies (a fixture). Returns the file.
+fn damaged_with_two_copies(e: &Env) -> PathBuf {
+    use ferrum_text::oplog::*;
+    use ferrum_text::*;
+    let f = e.ws.join("a.txt");
+    let disk = b"line on disk\n".to_vec();
+    std::fs::write(&f, &disk).unwrap();
+    let mut b = Buffer::from_loaded(decode_bytes(disk.clone()));
+    let mut h = JournalHeader::new(b.document_id(), b.replica(), b.rope(), BaseSource::Disk);
+    h.disk = Some(DiskIdentity::of_bytes(&disk));
+    h.path = f.to_string_lossy().into_owned();
+    let mut file = Vec::new();
+    let mut w = JournalWriter::create(&h, &mut file).unwrap();
+    let ops = |b: &mut Buffer, w: &mut JournalWriter, file: &mut Vec<u8>, text: &str, at_end: bool| {
+        let at = if at_end { b.len_bytes() } else { 0 };
+        b.edit(&[(at..at, text)]);
+        b.break_undo_group();
+        for op in b.take_committed() {
+            w.write_op(&op.unwrap(), file).unwrap();
+        }
+        let t = b.text();
+        w.write_checkpoint(&b.committed_frontier(), t.chars().count() as u64, Some(text_hash(&t)), file).unwrap();
+    };
+    ops(&mut b, &mut w, &mut file, "FIRST_BATCH_", false);
+    let damage_at = file.len() - 10;
+    ops(&mut b, &mut w, &mut file, "SECOND_BATCH_LONG_PARAGRAPH\n", true);
+    w.write_snapshot(&b.committed_frontier(), b.rope(), &mut file).unwrap();
+    ops(&mut b, &mut w, &mut file, "FRAGMENT_TYPED_LATER_R6", true);
+    file[damage_at] ^= 0x40;
+    let dir = e.journals().join(ferrum::journal::dir_key_for_path(&f));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("000000000000000a-0000.fjl"), &file).unwrap();
+    f
+}
+
+fn copy_token(d: &Value, needle: &str) -> Option<u64> {
+    d["toasts"].as_array()?.iter().find(|t| t["key"].as_str().is_some_and(|k| k.starts_with("journal.copy.")) && t["message"].as_str().is_some_and(|m| m.contains(needle))).and_then(|t| t["key"].as_str()?.trim_start_matches("journal.copy.").parse().ok())
+}
+
+const RECOVER: &str = "settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 800\nsettle\n";
+
+/// Open Recovered Copy of the whole version does not let the original go (the
+/// fragments are undecided); a crash with the copy open: the next start reopens the copy and
+/// does NOT offer the whole version again (copies are identified by original and kind), the
+/// fragments once; a durable save of the copy and a Discard of the fragments decide both:
+/// then, and only then, the original goes.
+#[test]
+fn open_copy_crash_then_save_and_discard_decide_the_original() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = damaged_with_two_copies(&e);
+    let fs = f.to_string_lossy().into_owned();
+    let (_, _, d1) = run(&e, &format!("{RECOVER}DUMP\ncrash\n"), &[&fs]);
+    let whole = copy_token(&d1, "later complete version").expect("whole copy offered");
+    let (_, _, d2) = run(&e, &format!("{RECOVER}cmd ferrum.journal.openCopy {{\"token\": {whole}}}\nsettle\n{FLUSH}\nsettle\nDUMP\ncrash\n"), &[&fs]);
+    assert!(d2["docs"].as_array().unwrap().iter().any(|x| x["text"].as_str().is_some_and(|t| t.contains("SECOND_BATCH"))), "the copy is open: {}", d2["docs"]);
+    assert!(e.journals_contain("FRAGMENT_TYPED_LATER_R6"), "the original stays while the fragments are undecided");
+    // Next start (the copy was open at the crash).
+    let (_, _, d3) = run(&e, &format!("{RECOVER}DUMP\ncrash\n"), &[&fs]);
+    let msgs = toasts(&d3);
+    let copies_of_whole = d3["docs"].as_array().unwrap().iter().filter(|x| x["text"].as_str().is_some_and(|t| t.contains("SECOND_BATCH"))).count();
+    assert_eq!(copies_of_whole, 1, "the copy is back once: {}", d3["docs"]);
+    assert!(!msgs.iter().any(|m| m.contains("later complete version")), "the whole version is not offered again: {msgs:?}");
+    assert_eq!(msgs.iter().filter(|m| m.contains("fragments, not a complete version")).count(), 1, "the fragments are offered once: {msgs:?}");
+    // Save the copy durably, discard the fragments: everything derived is decided.
+    let frag = copy_token(&d3, "fragments").unwrap();
+    let saved = e.ws.join("copy.txt");
+    // (Save All: the untitled copy asks for a path; the restored a.txt is skipped.)
+    let s = format!("{RECOVER}cmd ferrum.journal.discard {{\"token\": {frag}}}\nsettle\ncmd workbench.action.files.saveAll\nadvance 2000\ndialog pick {}\nsettle\nkey escape\nsettle\nwait 500\nsettle\n{FLUSH}\nsettle\nDUMP\ncrash\n", saved.display());
+    let (_, err, d4) = run(&e, &s, &[&fs]);
+    assert!(std::fs::read_to_string(&saved).is_ok_and(|t| t.contains("SECOND_BATCH")), "the copy was saved: {err} {:?}", toasts(&d4));
+    assert!(!e.journals_contain("FRAGMENT_TYPED_LATER_R6"), "every copy decided: the original goes: {:?}", e.journal_files());
+}
+
 /// Every copy derived from a damaged original holds it. "Discard" of the whole-version
 /// copy while the fragments copy is undecided keeps the original; the next start offers the
 /// fragments again (once, not multiplied).

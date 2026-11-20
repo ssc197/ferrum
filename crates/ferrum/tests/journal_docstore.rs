@@ -121,3 +121,48 @@ fn a_failed_start_is_retried_once_by_the_next_edit() {
     assert!(j.protected(id), "the next edit retried by itself and the segment is confirmed");
     j.shutdown(&mut docs);
 }
+
+/// Reference counting of an original by the copies derived from it (journal level):
+/// Discard of one copy keeps it; an opened copy closed without a decision keeps it (and
+/// marks it undecided: it is never removed in this session); the original goes only when
+/// every copy is decided.
+#[test]
+fn an_original_goes_only_when_every_copy_of_it_is_decided() {
+    use ferrum::journal::store::Target;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("journals");
+    let dir = root.join("0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("000000000000000a-0000.fjl");
+    let mut docs = store();
+    let mut j = ferrum::journal::Journal::with_root(journal_cfg(), root.clone());
+    // (a) two copies, both discarded: gone after the second only.
+    std::fs::write(&orig, b"damaged original").unwrap();
+    let g = j.share_original(vec![Target::path(&orig)]);
+    let whole = j.hold_copy("whole".into(), Vec::new(), "a.txt".into(), 0, Some(g), (7, 2));
+    let frag = j.hold_copy("frag".into(), Vec::new(), "a.txt".into(), 0, Some(g), (7, 3));
+    j.copy_discarded(whole, Some(g), Vec::new(), (7, 2));
+    settle(&mut j, &docs);
+    assert!(orig.exists(), "the fragments copy is undecided: the original stays");
+    j.copy_discarded(frag, Some(g), Vec::new(), (7, 3));
+    settle(&mut j, &docs);
+    assert!(!orig.exists(), "every copy decided (Discard): the original goes");
+    // (b) one copy opened and closed without a decision, the other discarded: it stays.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&orig, b"damaged original").unwrap();
+    let g = j.share_original(vec![Target::path(&orig)]);
+    let whole = j.hold_copy("whole".into(), Vec::new(), "a.txt".into(), 0, Some(g), (8, 2));
+    let frag = j.hold_copy("frag".into(), Vec::new(), "a.txt".into(), 0, Some(g), (8, 3));
+    let doc = docs.new_untitled();
+    docs.get_mut(doc).unwrap().buffer.edit(&[(0..0, "whole")]);
+    j.copy_opened(Some(whole), Some(g), doc, (8, 2));
+    assert_eq!(j.open_copy_of((8, 2), &docs), Some(doc), "recognised as the open copy of that work");
+    j.copy_discarded(frag, Some(g), Vec::new(), (8, 3));
+    settle(&mut j, &docs);
+    assert!(orig.exists(), "the opened copy is undecided");
+    j.closed(&docs, doc); // closed without "Don't Save" (a dirty document): undecided
+    docs.close(doc);
+    settle(&mut j, &docs);
+    assert!(orig.exists(), "a copy that went undecided keeps the original");
+    j.shutdown(&mut docs);
+}

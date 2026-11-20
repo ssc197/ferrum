@@ -114,6 +114,11 @@ pub fn deleted_report(removed: usize, in_use: usize, failed: usize, history: &[(
     s
 }
 
+/// The work a file's recovery data holds is already open as a copy (exact text).
+pub fn already_open_message(title: &str, copy: &str) -> String {
+    format!("Unsaved changes to '{title}' from a previous session are already open as a copy ('{copy}'); they were not restored a second time.")
+}
+
 pub fn leftovers_message(n: usize) -> String {
     if n == 1 { "1 file has unsaved changes from a previous session.".into() } else { format!("{n} files have unsaved changes from a previous session.") }
 }
@@ -134,7 +139,8 @@ pub fn register(c: &mut CommandRegistry) {
         let Some(a) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
         match a {
             Action::Restored { doc, disk } => discard_restored(wb, cx, doc, disk),
-            Action::Copy { files, .. } => wb.journal.remove(files, Reason::User(UserProof::pressed(Choice::Discard))),
+            // This copy is decided; a shared original goes only when every copy of it is.
+            Action::Copy { token, files, origin, key, .. } => wb.journal.copy_discarded(token, origin, files, key),
             Action::Kept { files } => wb.journal.remove_unlocked(files, Reason::User(UserProof::pressed(Choice::Discard))),
             Action::Leftover(_) => {} // (the unreachable notice offers no Discard)
         }
@@ -146,7 +152,7 @@ pub fn register(c: &mut CommandRegistry) {
     }).hidden());
     c.register(Command::new("ferrum.journal.openCopy", "Open Recovered Copy", |wb, cx, args| {
         match token_arg(args).and_then(|t| wb.journal.take_action(t)) {
-            Some(Action::Copy { text, files, title, untitled }) => open_copy(wb, cx, text, files, 0, &title, untitled),
+            Some(Action::Copy { token, text, files, title, untitled, origin, key }) => open_copy(wb, cx, text, files, 0, &title, untitled, (Some(token), origin, key)),
             // An unreachable file's leftover: read from its journal (snapshot) on a worker.
             Some(Action::Leftover(l)) => wb.journal.recover_leftover(&l, true),
             _ => {}
@@ -256,9 +262,30 @@ fn d_title(wb: &Workbench, doc: DocId) -> String {
     wb.docs.get(doc).map(|d| d.title()).unwrap_or_default()
 }
 
-fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<super::store::Target>, tail_salt: u64, title: &str, untitled: u32) {
+/// What a copy being opened is: the notification it came from, the shared original it
+/// holds, its identity.
+type CopyRef = (Option<u64>, Option<u64>, (u64, u8));
+
+#[allow(clippy::too_many_arguments)]
+fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<super::store::Target>, tail_salt: u64, title: &str, untitled: u32, copy: CopyRef) {
+    let (token, origin, key) = copy;
+    // The same work is never opened twice: the copy already open is shown.
+    if key.0 != 0
+        && let Some(doc) = wb.journal.open_copy_of(key, &wb.docs)
+    {
+        if let Some(t) = token {
+            let _ = wb.journal.copy_superseded_by(t, doc);
+        }
+        if !files.is_empty() {
+            wb.journal.copy_holds(doc, files);
+        }
+        wb.open_doc(cx, doc, OpenOptions { preview: false, ..Default::default() });
+        return;
+    }
     let id = if untitled > 0 { wb.docs.new_untitled_numbered(untitled) } else { wb.docs.new_untitled() };
     wb.journal.loaded(&mut wb.docs, id);
+    // (Before its journal starts: every segment carries the copy's identity.)
+    wb.journal.copy_opened(token, origin, id, key);
     if let Err(e) = wb.apply_edits(id, &[(0..0, text)], EditOrigin::Command, None, crate::workbench::UndoGroup::Separate) {
         log::warn!("recovered copy of {title}: {e}");
     }
@@ -561,23 +588,40 @@ fn leftover_action(wb: &mut Workbench, cx: &mut Cx, i: usize, action: &str) {
 /// `keep`: the journal stays exactly as it is (a remote leftover: nothing adopted or removed;
 /// its handles close here).
 fn copy_from_list(wb: &mut Workbench, cx: &mut Cx, mut r: Restored, title: &str, keep: bool) {
-    let (text, files, tail) = if let Some(b) = r.buffer.take() {
-        (b.text(), std::mem::take(&mut r.old_files), r.tail_salt)
+    let gids = share_originals(wb, &mut r, keep);
+    let (text, files, tail, origin, key) = if let Some(b) = r.buffer.take() {
+        let key = (if r.tail_salt != 0 { r.tail_salt } else { r.damaged_origin }, super::restore::COPY_TEXT);
+        let mut files = std::mem::take(&mut r.old_files);
+        files.extend(std::mem::take(&mut r.held_original));
+        (b.text(), files, r.tail_salt, None, key)
     } else if !r.copies.is_empty() {
         let c = r.copies.remove(0);
-        (c.text, c.files, c.tail_salt)
+        (c.text, c.files, c.tail_salt, c.origin.and_then(|i| gids.get(i).copied()), c.key)
     } else {
         wb.notify(Level::Warning, &format!("The unsaved changes of '{title}' could not be read any more."));
         return;
     };
     let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
     if keep {
+        // A remote leftover read without its host: nothing is adopted or removed; the copy is
+        // recognised (its identity) when the host connects.
         drop(files);
-        open_copy(wb, cx, text, Vec::new(), 0, title, untitled);
+        open_copy(wb, cx, text, Vec::new(), 0, title, untitled, (None, None, key));
         return;
     }
-    open_copy(wb, cx, text, files, tail, title, untitled);
+    // A shared original: its other copies are offered too (it goes only when all of them
+    // are decided); a whole chain's own files are covered by the copy's durable journal.
+    let files = if origin.is_some() { Vec::new() } else { files };
+    open_copy(wb, cx, text, files, if origin.is_some() { 0 } else { tail }, title, untitled, (None, origin, key));
     drop_empty(wb, &mut r);
+    offer_rest_shared(wb, &mut r, title, &gids);
+}
+
+/// The originals several copies of `r` share become the journal's shared originals
+/// (their ids, by index of `Restored::originals`). `keep`: nothing may be removed (their
+/// handles close; the files stay).
+fn share_originals(wb: &mut Workbench, r: &mut Restored, keep: bool) -> Vec<u64> {
+    std::mem::take(&mut r.originals).into_iter().map(|files| wb.journal.share_original(if keep { Vec::new() } else { files })).collect()
 }
 
 fn drop_empty(wb: &mut Workbench, r: &mut Restored) {
@@ -602,6 +646,17 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     d.load = LoadState::Ready;
     let title = d.title();
     let partial = r.status == RecoveryStatus::Partial;
+    // A recovered copy the user had opened: it is the open copy of that work again (its
+    // new journal keeps the identity); a notification offering the same work gives way.
+    let copy_key = r.header.as_ref().map(|h| (h.copy_of, h.copy_kind)).filter(|k| k.0 != 0);
+    if let Some(key) = copy_key {
+        wb.journal.copy_opened(None, None, id, key);
+        if let Some(t) = wb.journal.offered_copy(key)
+            && wb.journal.copy_superseded_by(t, id)
+        {
+            wb.toasts.dismiss_key(&format!("journal.copy.{t}"));
+        }
+    }
     wb.journal.hold_damaged(id, r.damaged_origin, std::mem::take(&mut r.held_original));
     let token = wb.journal.adopt(&mut wb.docs, id, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);
     wb.open_doc(cx, id, OpenOptions { preview: false, ..Default::default() });
@@ -635,11 +690,27 @@ fn record(wb: &mut Workbench, title: &str, r: &Restored, msg: &str) {
 /// Copies and kept journals of a recovery: one notification each (copies wait for the
 /// user; kept journals stay untouched until Discard).
 fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
+    let gids = share_originals(wb, r, false);
+    offer_rest_shared(wb, r, title, &gids);
+}
+
+/// [`offer_rest`] with the shared originals already made (`gids`, by index). Every copy
+/// of a shared original holds it; a copy whose work is already open as a copy is not offered
+/// again — that copy holds what this one would have.
+fn offer_rest_shared(wb: &mut Workbench, r: &mut Restored, title: &str, gids: &[u64]) {
     for c in std::mem::take(&mut r.copies) {
+        let origin = c.origin.and_then(|i| gids.get(i).copied());
+        if c.key.0 != 0
+            && let Some(doc) = wb.journal.open_copy_of(c.key, &wb.docs)
+        {
+            log::info!("journal: a copy of this recovery data is already open; not offered again");
+            wb.journal.copy_attach(doc, origin, c.files);
+            continue;
+        }
         let ctitle = if c.untitled > 0 && title == "Untitled" { format!("Untitled-{}", c.untitled) } else { title.to_string() };
         let msg = copy_message(&ctitle, &c.why, c.damaged);
         record(wb, &ctitle, r, &msg);
-        let token = wb.journal.hold_copy(c.text, c.files, ctitle, c.untitled);
+        let token = wb.journal.hold_copy(c.text, c.files, ctitle, c.untitled, origin, c.key);
         wb.toasts.push_keyed(
             &format!("journal.copy.{token}"),
             Level::Warning,
@@ -681,7 +752,8 @@ fn moved_restore(wb: &mut Workbench, cx: &mut Cx, doc: DocId, mut r: Restored) {
         // Edited meanwhile: offered as a copy instead (never mixed into the user's edits).
         let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
         let files: Vec<super::store::Target> = std::mem::take(&mut r.old_files).into_iter().chain(std::mem::take(&mut r.held_original)).collect();
-        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::EditedHere, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
+        let key = (if r.tail_salt != 0 { r.tail_salt } else { r.damaged_origin }, super::restore::COPY_TEXT);
+        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::EditedHere, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled, origin: None, key });
         r.status = RecoveryStatus::StaleOrForeign;
         r.recovery = None;
     }
@@ -714,6 +786,29 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
     // Restored from the journals of a file that moved here: they leave the leftover list.
     let dirs: Vec<std::path::PathBuf> = r.old_files.iter().chain(r.held_original.iter()).filter_map(|t| t.path.parent().map(|p| p.to_path_buf())).collect();
     wb.journal.leftovers.retain(|l| !dirs.contains(&l.dir));
+    // The work restored here is already open as a copy (opened from the list before
+    // this file could be reached — a WSL file while not connected): it is not restored a
+    // second time; the open copy holds its recovery data (decided with it).
+    let in_place_key = (if r.tail_salt != 0 { r.tail_salt } else { r.damaged_origin }, super::restore::COPY_TEXT);
+    if matches!(r.status, RecoveryStatus::Exact | RecoveryStatus::Partial)
+        && r.recovery.is_some()
+        && in_place_key.0 != 0
+        && let Some(copy) = wb.journal.open_copy_of(in_place_key, &wb.docs)
+        && let Some(disk) = r.start_rope.clone()
+        && wb.replace_text(doc, &disk, EditOrigin::Reload).is_ok()
+        && wb.docs.mark_clean(doc)
+    {
+        let mut files = std::mem::take(&mut r.old_files);
+        files.extend(std::mem::take(&mut r.held_original));
+        wb.journal.copy_holds(copy, files);
+        let ctitle = wb.docs.get(copy).map(|d| d.title()).unwrap_or_default();
+        let msg = already_open_message(&title, &ctitle);
+        record(wb, &title, &r, &msg);
+        wb.toasts.push_keyed(&key, Level::Info, &msg, Vec::new(), false);
+        log::info!("{msg}");
+        r.recovery = None;
+        r.status = RecoveryStatus::StaleOrForeign;
+    }
     if matches!(r.status, RecoveryStatus::Exact | RecoveryStatus::Partial) && r.recovery.is_some() {
         let partial = r.status == RecoveryStatus::Partial;
         let mut msg = restored_message(&title, r.lost_records, partial);

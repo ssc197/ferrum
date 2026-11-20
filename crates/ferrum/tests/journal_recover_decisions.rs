@@ -54,7 +54,10 @@ fn salvage_offers_the_whole_later_version_and_the_fragments_after_it() {
     assert!(matches!(offered.first(), Some((t, CopyWhy::Salvaged { whole: true, .. })) if *t == whole));
     // The damaged original: held by the copy of the text it alone holds, not by the restore.
     assert!(r.held_original.is_empty(), "a Keep / Discard of the restore alone never deletes it");
-    assert!(!r.copies[0].files.is_empty(), "the whole-version copy holds the original until the user decides about it");
+    // (shared by BOTH copies — the whole version and the fragments.)
+    let o = r.copies[0].origin.expect("the whole-version copy holds the original until the user decides about it");
+    assert!(r.copies.iter().filter(|c| matches!(c.why, CopyWhy::Salvaged { .. })).all(|c| c.origin == Some(o)), "every copy derived from it holds it");
+    assert!(!r.originals[o].is_empty());
 }
 
 fn journal_cfg() -> ferrum::journal::Config {

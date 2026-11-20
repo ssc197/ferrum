@@ -258,6 +258,28 @@ struct DocJ {
     /// none — the manual Retry stays). Both reset when a segment is confirmed.
     auto_retry: bool,
     auto_used: bool,
+    /// This document is a recovered copy the user opened: its identity (original id,
+    /// kind; written into every segment header: `copy_of` / `copy_kind`), and the shared
+    /// original it holds (an id of [`Journal::originals`]) until it is decided.
+    copy_key: (u64, u8),
+    copy_hold: Vec<u64>,
+}
+
+/// Recovery data that several copies are derived from: it goes only when EVERY copy
+/// derived from it is decided (Discard, or a durable save of the opened copy, or Don't Save
+/// of it). A holder that goes undecided (closed / quit keeping its work, a crash) leaves it.
+struct Original {
+    files: Vec<Target>,
+    holders: HashSet<Holder>,
+    /// A holder went away without a decision: the files stay (offered again next time).
+    left_undecided: bool,
+}
+
+/// Who holds an [`Original`]: a copy notification (its token) or an opened copy (document).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Holder {
+    Token(u64),
+    Doc(DocId),
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -287,7 +309,7 @@ fn live_cap(cfg: Config, doc_len: u64) -> u64 {
 /// What the user decides about a recovery (toast buttons, by token).
 enum Pending {
     Restored { doc: DocId, disk: Option<Rope> },
-    Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
+    Copy { text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8) },
     Kept { files: Vec<PathBuf> },
     Leftover(Box<Leftover>),
 }
@@ -518,6 +540,12 @@ pub struct Journal {
     /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
     /// that confirmed operation (consumed by the Retry press, once).
     retry_scopes: HashMap<u64, (Vec<PathBuf>, Vec<DocId>)>,
+    /// Shared originals of copies, by id; the open copies by their identity; the copy
+    /// notifications by the identity of what they offer (the same work is offered once).
+    originals: HashMap<u64, Original>,
+    next_gid: u64,
+    copy_docs: HashMap<(u64, u8), DocId>,
+    offered: HashMap<(u64, u8), u64>,
 }
 
 /// A registered press: what was chosen, for the document at which version.
@@ -632,6 +660,10 @@ impl Journal {
             revert_press: HashMap::new(),
             inv_seen: Mutex::new(HashMap::new()),
             retry_scopes: HashMap::new(),
+            originals: HashMap::new(),
+            next_gid: 1,
+            copy_docs: HashMap::new(),
+            offered: HashMap::new(),
         };
         if cfg.enabled {
             j.start_thread();
@@ -1559,6 +1591,13 @@ impl Journal {
         j.damaged_origin = 0;
         // (An explicit save was the user's Keep: the original goes now that it is durable.)
         let keep = std::mem::take(&mut j.keep_on_save);
+        // An opened copy decided by a durable save / the user's press: its shared
+        // original loses this holder (it goes when no copy of it is undecided).
+        let copy_hold = std::mem::take(&mut j.copy_hold);
+        let copy_reason = reason.clone().filter(|r| matches!(r, Reason::Saved(_) | Reason::User(_)));
+        if j.copy_key.0 != 0 && copy_reason.is_some() {
+            j.copy_key = (0, 0);
+        }
         let held_reason = match &reason {
             Some(r @ Reason::User(_)) => Some(r.clone()),
             Some(Reason::Saved(_)) if keep => Some(Reason::User(UserProof::pressed(Choice::Keep))),
@@ -1596,6 +1635,12 @@ impl Journal {
         if let Some(r) = fresh {
             self.fresh_result(id, r);
         }
+        for g in copy_hold {
+            self.release(g, Holder::Doc(id), copy_reason.clone());
+            if copy_reason.is_some() {
+                self.copy_docs.retain(|_, d| *d != id);
+            }
+        }
     }
 
     /// A document is being closed (still in `docs`). Clean AS A FACT ([`Nothing::clean_document`]:
@@ -1611,8 +1656,16 @@ impl Journal {
         // A press counts only for the document as it was when it was pressed (typed since:
         // stale, ignored); it is consumed here either way.
         let pressed = self.pressed.remove(&id).filter(|p| docs.get(id).is_some_and(|d| d.buffer.version() == p.version)).map(|p| p.choice);
+        self.revert_press.remove(&id);
+        self.copy_docs.retain(|_, d| *d != id);
         if let Some(mut j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
+            // An opened copy closed: decided only by "Don't Save" of it (dirty); closed
+            // otherwise, its shared original stays (offered again).
+            for g in std::mem::take(&mut j.copy_hold) {
+                let r = pressed.filter(|_| was_dirty).map(|c| Reason::User(UserProof::pressed(c)));
+                self.release(g, Holder::Doc(id), r);
+            }
             // The damaged original of an undecided restore: only with the press (otherwise its
             // handles close here and it stays, offered again).
             if let (Some(c), Some(tx)) = (pressed.filter(|_| was_dirty), &self.tx)
@@ -1806,12 +1859,154 @@ impl Journal {
     }
 
     /// A copy that may not be applied: kept (and its files locked) until the user opens or
-    /// discards it.
-    pub fn hold_copy(&mut self, text: String, files: Vec<Target>, title: String, untitled: u32) -> u64 {
+    /// discards it. `origin`: the shared original it holds ([`Journal::share_original`]);
+    /// `key`: what it is (the same work is offered once).
+    pub fn hold_copy(&mut self, text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8)) -> u64 {
         let t = self.next_token;
         self.next_token += 1;
-        self.actions.insert(t, Pending::Copy { text, files, title, untitled });
+        if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+            o.holders.insert(Holder::Token(t));
+        }
+        if key.0 != 0 {
+            self.offered.insert(key, t);
+        }
+        self.actions.insert(t, Pending::Copy { text, files, title, untitled, origin, key });
         t
+    }
+
+    /// Recovery data several copies are derived from; each copy then holds it
+    /// (`hold_copy(.., Some(id), ..)`). Returns its id.
+    pub fn share_original(&mut self, files: Vec<Target>) -> u64 {
+        let g = self.next_gid;
+        self.next_gid += 1;
+        self.originals.insert(g, Original { files, holders: HashSet::new(), left_undecided: false });
+        g
+    }
+
+    /// `holder` of the shared original `g` is decided (`reason`: why the original may
+    /// go as far as this holder is concerned; None: it went undecided). The original's files
+    /// are removed only when no holder is left and none of them went undecided.
+    fn release(&mut self, g: u64, holder: Holder, reason: Option<Reason>) {
+        let Some(o) = self.originals.get_mut(&g) else { return };
+        o.holders.remove(&holder);
+        if reason.is_none() {
+            o.left_undecided = true;
+        }
+        if !o.holders.is_empty() {
+            return;
+        }
+        let Some(o) = self.originals.remove(&g) else { return };
+        match reason.filter(|_| !o.left_undecided) {
+            Some(r) => self.remove(o.files, r),
+            None => drop(o.files), // unlocked; the files stay (offered again next time)
+        }
+    }
+
+    /// The copy notification `token` (of the shared original `origin`) was discarded.
+    pub fn copy_discarded(&mut self, token: u64, origin: Option<u64>, files: Vec<Target>, key: (u64, u8)) {
+        let r = Reason::User(UserProof::pressed(Choice::Discard));
+        self.offered.remove(&key);
+        if !files.is_empty() {
+            self.remove(files, r.clone());
+        }
+        if let Some(g) = origin {
+            self.release(g, Holder::Token(token), Some(r));
+        }
+    }
+
+    /// The copy `token` was opened as document `doc`: the document holds what the
+    /// notification held, carries the copy's identity in its journal, and is the open copy
+    /// of that identity.
+    pub fn copy_opened(&mut self, token: Option<u64>, origin: Option<u64>, doc: DocId, key: (u64, u8)) {
+        if let Some(t) = token {
+            self.offered.remove(&key);
+            if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+                o.holders.remove(&Holder::Token(t));
+            }
+        }
+        if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+            o.holders.insert(Holder::Doc(doc));
+        }
+        let j = self.entry(doc);
+        if key.0 != 0 {
+            j.copy_key = key;
+        }
+        if origin.is_some() {
+            j.copy_hold.extend(origin);
+        }
+        if key.0 != 0 {
+            self.copy_docs.insert(key, doc);
+        }
+    }
+
+    /// The open copy of `key`, if any (the same work is never opened / offered twice).
+    pub fn open_copy_of(&self, key: (u64, u8), docs: &DocStore) -> Option<DocId> {
+        self.copy_docs.get(&key).copied().filter(|d| docs.get(*d).is_some())
+    }
+
+    /// The copy notification offering `key`, if one is waiting.
+    pub fn offered_copy(&self, key: (u64, u8)) -> Option<u64> {
+        self.offered.get(&key).copied()
+    }
+
+    /// What an open copy document is (its journal's `copy_of` / `copy_kind`).
+    pub fn copy_key_of(&self, doc: DocId) -> Option<(u64, u8)> {
+        self.docs.get(&doc).map(|j| j.copy_key).filter(|k| k.0 != 0)
+    }
+
+    /// An open copy document `doc` holds `files` (recovery data whose copy it is, found
+    /// after it was opened — another start, a connect): they stay until it is decided.
+    pub fn copy_holds(&mut self, doc: DocId, files: Vec<Target>) {
+        let existing = self.docs.get(&doc).and_then(|j| j.copy_hold.first().copied());
+        let g = match existing {
+            Some(g) if self.originals.contains_key(&g) => g,
+            _ => {
+                let g = self.share_original(Vec::new());
+                self.entry(doc).copy_hold.push(g);
+                g
+            }
+        };
+        if let Some(o) = self.originals.get_mut(&g) {
+            o.files.extend(files);
+            o.holders.insert(Holder::Doc(doc));
+        }
+    }
+
+    /// The copy notification `token` gives way to the already-open copy `doc`: whatever
+    /// it held, the document holds now. Returns whether there was one.
+    pub fn copy_superseded_by(&mut self, token: u64, doc: DocId) -> bool {
+        let Some(Pending::Copy { files, origin, key, .. }) = self.actions.remove(&token) else { return false };
+        self.offered.remove(&key);
+        if let Some(g) = origin {
+            if let Some(o) = self.originals.get_mut(&g) {
+                o.holders.remove(&Holder::Token(token));
+                o.holders.insert(Holder::Doc(doc));
+            }
+            self.entry(doc).copy_hold.push(g);
+        }
+        if !files.is_empty() {
+            self.copy_holds(doc, files);
+        }
+        true
+    }
+
+    /// A copy offer (shared original `origin` and / or its own `files`) whose work is
+    /// already open as the copy `doc`: the document holds them instead of a notification.
+    pub fn copy_attach(&mut self, doc: DocId, origin: Option<u64>, files: Vec<Target>) {
+        if let Some(g) = origin
+            && let Some(o) = self.originals.get_mut(&g)
+        {
+            o.holders.insert(Holder::Doc(doc));
+            self.entry(doc).copy_hold.push(g);
+        }
+        if !files.is_empty() {
+            self.copy_holds(doc, files);
+        }
+    }
+
+    /// Holders of shared originals (dump / tests).
+    pub fn shared_originals(&self) -> usize {
+        self.originals.len()
     }
 
     /// A leftover whose file cannot be reached now: "Open Recovered Copy" reads its journal
@@ -1914,7 +2109,10 @@ impl Journal {
         let tokens: Vec<u64> = self.actions.iter().filter(|(_, p)| !matches!(p, Pending::Restored { .. })).map(|(t, _)| *t).collect();
         for t in tokens {
             match self.actions.remove(&t) {
-                Some(Pending::Copy { files, .. }) => held.extend(files),
+                Some(Pending::Copy { files, key, .. }) => {
+                    self.offered.remove(&key);
+                    held.extend(files)
+                }
                 Some(Pending::Kept { files }) => paths.extend(files),
                 _ => {}
             }
@@ -1922,6 +2120,10 @@ impl Journal {
         for j in self.docs.values_mut() {
             held.extend(std::mem::take(&mut j.held_original));
             j.damaged_origin = 0;
+            j.copy_hold.clear();
+        }
+        for (_, o) in self.originals.drain() {
+            held.extend(o.files);
         }
         for l in self.leftovers.drain(..) {
             paths.extend(l.files);
@@ -2030,7 +2232,7 @@ impl Journal {
     pub fn take_action(&mut self, token: u64) -> Option<Action> {
         match self.actions.remove(&token)? {
             Pending::Restored { doc, disk } => Some(Action::Restored { doc, disk }),
-            Pending::Copy { text, files, title, untitled } => Some(Action::Copy { text, files, title, untitled }),
+            Pending::Copy { text, files, title, untitled, origin, key } => Some(Action::Copy { token, text, files, title, untitled, origin, key }),
             Pending::Kept { files } => Some(Action::Kept { files }),
             Pending::Leftover(l) => Some(Action::Leftover(l)),
         }
@@ -2059,6 +2261,7 @@ impl Journal {
             "segments": segs,
             "invariant": self.invariant_violations(),
             "heldOriginals": self.docs.values().map(|j| j.held_original.len()).sum::<usize>(),
+            "sharedOriginals": self.originals.values().map(|o| json!({"files": o.files.len(), "holders": o.holders.len()})).collect::<Vec<_>>(),
             "protectionOff": off,
             "undecided": undecided,
             "leftovers": self.leftovers.len(),
@@ -2093,7 +2296,7 @@ impl Drop for Journal {
 /// What a recovery toast button asks for.
 pub enum Action {
     Restored { doc: DocId, disk: Option<Rope> },
-    Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
+    Copy { token: u64, text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8) },
     Kept { files: Vec<PathBuf> },
     /// "Open Recovered Copy" of a leftover (read on a worker).
     Leftover(Box<Leftover>),
@@ -2140,6 +2343,8 @@ fn start_segment(root: &Path, j: &mut DocJ, d: &Document, base: Base, predecesso
         link,
         path_raw: raw,
         damaged_origin: j.damaged_origin,
+        copy_of: j.copy_key.0,
+        copy_kind: j.copy_key.1,
     };
     let enc = OpEncoder::new(&header);
     let dir = root.join(dir_key);
