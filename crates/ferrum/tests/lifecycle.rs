@@ -442,7 +442,7 @@ fn queued_dialog_of_a_closed_document_is_dropped() {
         "settle\ncmd workbench.action.quickOpen\ntype a.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype A\n\
          cmd workbench.action.quickOpen\ntype b.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype B\n\
          write-file {a} XA\\n\nwait-for 5000 /modal/message contains \"a.txt\"\nwrite-file {b} XB\\n\nwait-for 5000 /modalQueue/0 contains \"b.txt\"\n\
-         cmd workbench.action.files.revert\ncmd workbench.action.closeActiveEditor\nsettle\nassert-state /docs/1 null\n\
+         cmd workbench.action.files.revert\nwait-for 5000 /active/dirty == false\ncmd workbench.action.closeActiveEditor\nsettle\nassert-state /docs/1 null\n\
          key escape\nsettle\nassert-state /modal null\nassert-state /modalQueue []",
         a = p(&a),
         b = p(&b)

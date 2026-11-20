@@ -46,6 +46,19 @@ use writer::{BatchEnd, Cause, Msg, SegStart, Stats};
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Why a document's text was replaced by the file's ([`Journal::reloaded`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadWhy {
+    /// An external change of a document without unsaved changes: its journal goes only with
+    /// the evidence that it is clean ([`Nothing::clean_document`]).
+    External,
+    /// "Reload" in the "changed on disk" prompt: the press registered by
+    /// [`Journal::reload_pressed`] (consumed here) lets the discarded changes go.
+    ReloadPressed,
+    /// "Revert File" of this document (the user's command for exactly it).
+    Revert,
+}
+
 /// Files up to this size get a full copy (snapshot) at the start of their journal, so the
 /// journal is self-contained: a "file changed on disk / deleted / unreachable" recovery
 /// can still offer the unsaved text as a copy. Larger files journal against the file on
@@ -73,6 +86,11 @@ pub fn state_dir() -> PathBuf {
     if let Some(c) = std::env::var_os("FERRUM_CONFIG_DIR") {
         return PathBuf::from(c).join("state");
     }
+    default_state_dir()
+}
+
+/// The state directory Ferrum uses when none is named (the user's real one).
+pub fn default_state_dir() -> PathBuf {
     #[cfg(windows)]
     let base = dirs::data_local_dir();
     #[cfg(not(windows))]
@@ -229,6 +247,11 @@ struct DocJ {
     fresh: Option<u64>,
     /// Writing the live segment failed (the writer writes nothing more to it).
     seg_failed: bool,
+    /// The saved record of the save in flight, once durable ([`SaveHook::recorded`]).
+    saved: Arc<Mutex<Option<(u64, u128)>>>,
+    /// The user decided about an undecided restore by saving it explicitly: its held
+    /// original goes once a save is DURABLE (`Reason::Saved` in [`Journal::disk_synced`]).
+    keep_on_save: bool,
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -243,6 +266,10 @@ struct DeleteReport {
     fresh: HashMap<DocId, String>,
     /// Documents whose history could not be removed: (title, why).
     history: Vec<(String, String)>,
+    /// What failed, exactly: the files that could not be removed, the documents whose
+    /// history could not be dropped (the only scope a Retry may act on).
+    failed_paths: Vec<PathBuf>,
+    history_docs: Vec<DocId>,
 }
 
 /// The most one live segment may grow to without a successful rotation (4 x the rotation
@@ -269,6 +296,22 @@ pub struct Leftover {
     pub when_ms: u64,
     pub status: LeftoverStatus,
     pub files: Vec<PathBuf>,
+    /// A REMOTE document's leftover (its key, `wsl+<distro>:<path>`): never read as a local
+    /// path; "Open Recovered Copy" reads the journal's own text and leaves it untouched.
+    pub remote: Option<String>,
+}
+
+/// The distro / host label of a remote key (`wsl+Ubuntu:/a` -> `WSL: Ubuntu`).
+pub fn remote_key_label(key: &str) -> String {
+    let host = key.strip_prefix("wsl+").or_else(|| key.strip_prefix("test+")).and_then(|r| r.split(':').next()).unwrap_or(key);
+    format!("WSL: {host}")
+}
+
+/// Does the remote key `key` belong to the host with key prefix `prefix` (`wsl+Ubuntu`)? The
+/// host part compares case-insensitively (WSL distribution names are: `wsl.exe -d ubuntu`
+/// and `-d Ubuntu` are one distribution), the path exactly.
+pub fn remote_key_matches(key: &str, prefix: &str) -> bool {
+    key.len() > prefix.len() && key.is_char_boundary(prefix.len()) && key[..prefix.len()].eq_ignore_ascii_case(prefix) && key.as_bytes()[prefix.len()] == b':'
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,6 +332,9 @@ pub enum LeftoverStatus {
     Moved(PathBuf),
     /// Written by a newer Ferrum.
     Newer,
+    /// A remote document's journal whose host is not connected (its label, `WSL: Ubuntu`):
+    /// its text can be opened as a copy without connecting; nothing else is done with it.
+    Remote(String),
     /// Damaged recovery data: what its intact records show can be opened as a copy.
     DamagedParts,
     /// Conflicting history links: each journal can be opened as a copy.
@@ -311,6 +357,7 @@ impl LeftoverStatus {
             LeftoverStatus::Unreachable(r) => format!("the file cannot be reached ({r})"),
             LeftoverStatus::Moved(p) => format!("renamed to {}", p.display()),
             LeftoverStatus::Newer => "written by a newer Ferrum".into(),
+            LeftoverStatus::Remote(label) => format!("{label} — not connected"),
         }
     }
     pub fn can_restore(&self) -> bool {
@@ -330,6 +377,7 @@ impl LeftoverStatus {
                 | LeftoverStatus::Unreachable(_)
                 | LeftoverStatus::DamagedParts
                 | LeftoverStatus::Conflicting
+                | LeftoverStatus::Remote(_)
         )
     }
 }
@@ -345,8 +393,9 @@ pub enum ScanEvent {
     OpenRemote(String),
     /// Leftovers for the "Review…" list.
     Listed(Vec<Leftover>),
-    /// "Open Recovered Copy" from the list: the recovery, and the title to show.
-    Copy { r: Box<restore::Restored>, title: String },
+    /// "Open Recovered Copy" from the list: the recovery, and the title to show. `keep`: the
+    /// journal stays exactly as it is (a remote leftover read without its host).
+    Copy { r: Box<restore::Restored>, title: String, keep: bool },
     /// A leftover whose file moved to where `doc` (open, unedited) is now: its recovery.
     Moved { doc: DocId, r: Box<restore::Restored> },
     /// The scan ended (`more`: folders were left for a later check).
@@ -362,8 +411,9 @@ pub struct Notice {
     pub retry: bool,
     /// Offer "Check for Recoverable Files".
     pub check: bool,
-    /// Offer "Retry" of Delete Recovery Data (part of it failed).
-    pub retry_delete: bool,
+    /// Offer "Retry" of Delete Recovery Data (part of it failed): the token of exactly what
+    /// failed in that confirmed operation ([`Journal::retry_delete_recovery_data`]).
+    pub retry_delete: Option<u64>,
 }
 
 /// What a finished removal was for.
@@ -378,6 +428,9 @@ pub struct SaveHook {
     key: u64,
     frontier: Frontier,
     path: String,
+    /// Set to the (length, hash) of the saved record once the writer acknowledged it durable:
+    /// what a `SavedProof` is checked against.
+    recorded: Arc<Mutex<Option<(u64, u128)>>>,
 }
 
 impl SaveHook {
@@ -391,7 +444,9 @@ impl SaveHook {
         let record = SavedRecord { frontier: self.frontier.clone(), disk, text_chars: snap.rope.len_chars() as u64, text_hash: hash_rope(&snap.rope), path: self.path.clone() };
         let snapshot = w.in_place.then(|| snap.rope.clone());
         let (ack, rx) = crossbeam_channel::bounded(1);
-        if self.tx.send(Msg::Saved { key: self.key, record: Box::new(record), snapshot, ack }).is_ok() && rx.recv_timeout(SAVE_WAIT) != Ok(true) {
+        if self.tx.send(Msg::Saved { key: self.key, record: Box::new(record), snapshot, ack }).is_ok() && rx.recv_timeout(SAVE_WAIT) == Ok(true) {
+            *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some((w.len, w.hash));
+        } else {
             log::warn!("journal: the saved record of {} was not confirmed", self.path);
         }
         faults::hit("save.afterSavedRecord");
@@ -442,15 +497,42 @@ pub struct Journal {
     private_state: bool,
     /// Journaling can never be turned on in this run (unattended, real state folder).
     forced_off: bool,
-    /// "Don't Save" / "Replace" presses of the workbench's prompts, per document: the only
-    /// way a dirty document's journal goes when it is closed ([`store::UserProof`]).
-    pressed: HashMap<DocId, Choice>,
+    /// "Don't Save" / "Replace" / "Reload" / "Discard" presses of the workbench's prompts, per
+    /// document: the only way a dirty document's journal goes when it is closed
+    /// ([`store::UserProof`]). Each is tied to the document's version at the press, consumed
+    /// once by the action it authorises, and expired by the caller right after that action
+    /// ([`Journal::expire_presses`]) — a press never outlives its dialog.
+    pressed: HashMap<DocId, Press>,
     /// Segment sizes the invariant check saw last (a protected segment never shrinks).
     inv_seen: Mutex<HashMap<PathBuf, u64>>,
+    /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
+    /// that confirmed operation (consumed by the Retry press, once).
+    retry_scopes: HashMap<u64, (Vec<PathBuf>, Vec<DocId>)>,
 }
 
+/// A registered press: what was chosen, for the document at which version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Press {
+    choice: Choice,
+    version: u64,
+}
+
+/// Was the state folder named explicitly for this process — and is it NOT the real one? A
+/// named folder that resolves to the user's real state folder (same canonical path, or the
+/// same directory identity through a link) is not private.
 pub fn private_state_dir() -> bool {
-    std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some()
+    let named = std::env::var_os("FERRUM_STATE_DIR").is_some() || std::env::var_os("FERRUM_CONFIG_DIR").is_some();
+    named && !same_dir(&state_dir(), &default_state_dir())
+}
+
+/// Do `a` and `b` name the same directory? Canonical paths, then file identity (dev + inode
+/// / volume serial + file id) when both exist; lexically equal paths otherwise.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| ferrum_platform::paths::canonicalize(p).ok();
+    match (canon(a), canon(b)) {
+        (Some(x), Some(y)) => x == y || matches!((ferrum_platform::fsid::path_id(&x), ferrum_platform::fsid::path_id(&y)), (Ok(i), Ok(j)) if i == j),
+        _ => a == b,
+    }
 }
 
 /// What a run that is not an interactive window prints when it leaves recovery data alone.
@@ -491,7 +573,7 @@ impl Journal {
                 text: format!("Recovery data is stored in '{}', outside your user profile: other users may be able to read it.", state_dir().display()),
                 retry: false,
                 check: false,
-                retry_delete: false,
+                retry_delete: None,
             });
         }
         j
@@ -538,6 +620,7 @@ impl Journal {
             forced_off: false,
             pressed: HashMap::new(),
             inv_seen: Mutex::new(HashMap::new()),
+            retry_scopes: HashMap::new(),
         };
         if cfg.enabled {
             j.start_thread();
@@ -644,12 +727,14 @@ impl Journal {
         let waker = self.waker.clone();
         let l = l.clone();
         let _ = std::thread::Builder::new().name("ferrum-journal-recover".into()).spawn(move || {
-            let disk = l.path.as_ref().and_then(|p| match restore_reach(p) {
+            // A remote leftover: its own text only (never classified against a file).
+            let disk = l.path.as_ref().filter(|_| l.remote.is_none()).and_then(|p| match restore_reach(p) {
                 Reach::Present => ferrum_workspace::safe_read::read_file(p, &ferrum_workspace::safe_read::ReadPolicy { max_bytes: crate::docs::MAX_FILE_BYTES, symlinks: ferrum_workspace::safe_read::Symlinks::Follow }).ok(),
                 _ => None,
             });
             let Some(r) = restore::recover_dir(&l.dir, disk.as_deref(), READ_CAP, Buffer::new) else { return };
-            let ev = if as_copy || l.path.is_some() { ScanEvent::Copy { r: Box::new(r), title: l.title.clone() } } else { ScanEvent::Untitled(Box::new(r)) };
+            let keep = l.remote.is_some();
+            let ev = if as_copy || l.path.is_some() || keep { ScanEvent::Copy { r: Box::new(r), title: l.title.clone(), keep } } else { ScanEvent::Untitled(Box::new(r)) };
             let _ = tx.send(ev);
             if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 w();
@@ -694,16 +779,45 @@ impl Journal {
     /// documents (or "Replace" over a document open with unsaved changes): when each is
     /// closed its journal goes (`Reason::User`). Without this press a dirty document's
     /// journal is never deleted by closing.
-    pub fn dont_save_pressed(&mut self, ids: &[DocId]) {
+    pub fn dont_save_pressed(&mut self, docs: &DocStore, ids: &[DocId]) {
         for id in ids {
-            self.pressed.insert(*id, Choice::DontSave);
+            if let Some(d) = docs.get(*id) {
+                self.pressed.insert(*id, Press { choice: Choice::DontSave, version: d.buffer.version() });
+            }
         }
     }
 
     /// The user pressed "Reload" in the "changed on disk" prompt of this document: its
     /// unsaved changes are discarded (see [`Journal::reloaded`]).
-    pub fn reload_pressed(&mut self, id: DocId) {
-        self.pressed.insert(id, Choice::Discard);
+    pub fn reload_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.pressed.insert(id, Press { choice: Choice::Discard, version: d.buffer.version() });
+        }
+    }
+
+    /// "Discard" of a restored untitled document (its notification): closing it deletes its
+    /// journal.
+    pub fn discard_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.pressed.insert(id, Press { choice: Choice::Discard, version: d.buffer.version() });
+        }
+    }
+
+    /// The dialog / action the presses for `ids` were made in is over: whatever was not
+    /// consumed by it (a view that vanished, a close that did not happen, a reload that
+    /// failed) can never authorise a later deletion.
+    pub fn expire_presses(&mut self, ids: &[DocId]) {
+        if self.pressed.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.pressed.remove(id);
+        }
+    }
+
+    /// Is a press registered for `id`? (Tests / dump.)
+    pub fn has_press(&self, id: DocId) -> bool {
+        self.pressed.contains_key(&id)
     }
 
     // ---------------------------------------------------------------- edits
@@ -997,7 +1111,7 @@ impl Journal {
     fn tell(&mut self, cause: Cause, title: &str, why: &str) {
         if self.told.insert(cause) {
             let text = if title.is_empty() { format!("Crash recovery is not available: {why}.") } else { ui::unavailable_message(title, why) };
-            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false, retry_delete: false });
+            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false, retry_delete: None });
             self.wake();
         }
     }
@@ -1030,11 +1144,12 @@ impl Journal {
             match ev {
                 // Protection is a POSITIVE confirmation of the current segment (Started /
                 // Rotated); every failure event turns it off (and tells the user once).
-                E::Started { key, salt } => {
+                E::Started { key, salt, path } => {
                     if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
                         && let Some(s) = j.seg.as_mut().filter(|s| s.salt == salt)
                     {
                         s.confirmed = true;
+                        s.path = path;
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                             j.off = None;
@@ -1066,13 +1181,14 @@ impl Journal {
                     self.set_off(docs, id, Cause::Write, &detail);
                     changed = true;
                 }
-                E::Rotated { key, salt } => {
+                E::Rotated { key, salt, path } => {
                     if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
                         && j.rotating.as_ref().is_some_and(|s| s.salt == salt)
                     {
                         let mut s = j.rotating.take();
                         if let Some(s) = s.as_mut() {
                             s.confirmed = true;
+                            s.path = path;
                         }
                         j.seg = s;
                         // Protected again only by the segment started AFTER the protection
@@ -1112,7 +1228,8 @@ impl Journal {
                         Some(Purpose::DeleteRecoveryData(r)) => {
                             r.removed += removed;
                             r.in_use += in_use;
-                            r.failed += failed;
+                            r.failed += failed.len();
+                            r.failed_paths.extend(failed);
                             r.parts = r.parts.saturating_sub(1);
                             changed |= self.finish_delete(tag);
                         }
@@ -1151,7 +1268,7 @@ impl Journal {
                             text: format!("The recovery data folder '{}' can be read by other users (its permissions were left as they are).", path.display()),
                             retry: false,
                             check: false,
-                            retry_delete: false,
+                            retry_delete: None,
                         });
                         changed = true;
                     }
@@ -1167,8 +1284,9 @@ impl Journal {
                     let tags: Vec<u64> = self.purposes.keys().copied().collect();
                     for tag in tags {
                         if let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.get_mut(&tag) {
-                            let titles: Vec<String> = r.fresh.drain().map(|(_, t)| t).collect();
-                            r.history.extend(titles.into_iter().map(|t| (t, "the recovery writer stopped".to_string())));
+                            let titles: Vec<(DocId, String)> = r.fresh.drain().collect();
+                            r.history_docs.extend(titles.iter().map(|x| x.0));
+                            r.history.extend(titles.into_iter().map(|(_, t)| (t, "the recovery writer stopped".to_string())));
                             r.parts = 0;
                             self.finish_delete(tag);
                         }
@@ -1188,7 +1306,10 @@ impl Journal {
             let title = d.fresh.remove(&id).unwrap_or_default();
             match r {
                 Ok(()) => d.removed += 1,
-                Err(why) => d.history.push((title, why)),
+                Err(why) => {
+                    d.history.push((title, why));
+                    d.history_docs.push(id);
+                }
             }
         }
         self.finish_delete(tag)
@@ -1202,7 +1323,14 @@ impl Journal {
         }
         let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.remove(&tag) else { return false };
         let failed = r.failed > 0 || !r.history.is_empty();
-        self.notices.push(Notice { warning: failed, text: ui::deleted_report(r.removed, r.in_use, r.failed, &r.history), retry: false, check: false, retry_delete: failed });
+        // Retry acts only on what failed here (never on whatever exists at the press).
+        let retry = failed.then(|| {
+            let t = self.next_token;
+            self.next_token += 1;
+            self.retry_scopes.insert(t, (r.failed_paths.clone(), r.history_docs.clone()));
+            t
+        });
+        self.notices.push(Notice { warning: failed, text: ui::deleted_report(r.removed, r.in_use, r.failed, &r.history), retry: false, check: false, retry_delete: retry });
         self.wake();
         true
     }
@@ -1347,27 +1475,32 @@ impl Journal {
             Some(r) => docs.remote_key(r).unwrap_or_default(),
             None => d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         };
-        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path })
+        *j.saved.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path, recorded: j.saved.clone() })
     }
 
     /// A save completed and left the document clean: its journal is closed and removed (the
-    /// work is on disk, durably: `Reason::Saved`); the next edit starts a new one.
+    /// work is on disk, durably: `Reason::Saved`, proven by [`SavedProof::of_save`] — the
+    /// bytes written are the ones the journal's durable saved record names); without that
+    /// proof it is released (kept on disk: the next start finds it equal to the file). The
+    /// next edit starts a new one.
     pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId) {
-        self.retire_clean(docs, id, Some(Reason::Saved(SavedProof::after_durable_save())));
+        let recorded = self.docs.get(&id).and_then(|j| *j.saved.lock().unwrap_or_else(|e| e.into_inner()));
+        let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded)).map(Reason::Saved);
+        self.retire_clean(docs, id, reason);
     }
 
-    /// The document was made identical to the file on disk by a reload: `user` = it had
-    /// unsaved changes, discarded by a Reload (only the "Reload" press registered by
-    /// [`Journal::reload_pressed`] deletes them; without it the journal is kept as a
-    /// leftover); otherwise it had none.
-    pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, user: bool) {
-        let reason = if !user {
-            Some(Reason::Nothing(Nothing::CleanDocument))
-        } else if self.pressed.remove(&id) == Some(Choice::Discard) {
-            Some(Reason::User(UserProof::pressed(Choice::Discard)))
-        } else {
-            None
+    /// The document was made identical to the file on disk by a reload that LANDED (its text
+    /// replaced, clean as a fact): see [`ReloadWhy`] for which proof lets its journal go
+    /// (none: the journal is kept as a leftover).
+    pub fn reloaded(&mut self, docs: &mut DocStore, id: DocId, why: ReloadWhy) {
+        let reason = match why {
+            ReloadWhy::External => docs.get(id).and_then(Nothing::clean_document).map(Reason::Nothing),
+            ReloadWhy::ReloadPressed => (self.pressed.get(&id).map(|p| p.choice) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
+            ReloadWhy::Revert => Some(Reason::User(UserProof::pressed(Choice::Revert))),
         };
+        // Whatever press there was is used up by this reload (never by a later close).
+        self.pressed.remove(&id);
         self.retire_clean(docs, id, reason);
     }
 
@@ -1384,10 +1517,17 @@ impl Journal {
         // The damaged original of an undecided restore goes only with the user's press.
         let held = std::mem::take(&mut j.held_original);
         j.damaged_origin = 0;
-        if let (Some(tx), Some(r @ Reason::User(_))) = (&tx, &reason)
+        // (An explicit save was the user's Keep: the original goes now that it is durable.)
+        let keep = std::mem::take(&mut j.keep_on_save);
+        let held_reason = match &reason {
+            Some(r @ Reason::User(_)) => Some(r.clone()),
+            Some(Reason::Saved(_)) if keep => Some(Reason::User(UserProof::pressed(Choice::Keep))),
+            _ => None,
+        };
+        if let (Some(tx), Some(r)) = (&tx, held_reason)
             && !held.is_empty()
         {
-            let _ = tx.send(Msg::Remove { files: held, reason: r.clone() });
+            let _ = tx.send(Msg::Remove { files: held, reason: r });
         }
         let mut fresh = None;
         if j.seg.take().is_some()
@@ -1418,13 +1558,19 @@ impl Journal {
         }
     }
 
-    /// A document was closed. Clean: its journal goes (`Nothing`). Dirty: only when the user
+    /// A document is being closed (still in `docs`). Clean AS A FACT ([`Nothing::clean_document`]:
+    /// its text is the confirmed disk text): its journal goes. Dirty: only when the user
     /// pressed "Don't Save" / "Replace" for it ([`Journal::dont_save_pressed`]); a dirty
-    /// document closed without that press keeps its journal (released: a leftover).
-    pub fn closed(&mut self, id: DocId, was_dirty: bool) {
+    /// document closed without that press — or a "clean" one without the evidence — keeps
+    /// its journal (released: a leftover).
+    pub fn closed(&mut self, docs: &DocStore, id: DocId) {
+        let was_dirty = docs.get(id).is_none_or(Document::is_dirty);
+        let clean = if was_dirty { None } else { docs.get(id).and_then(Nothing::clean_document) };
         self.pending.retain(|x| *x != id);
         self.undecided.remove(&id);
-        let pressed = self.pressed.remove(&id);
+        // A press counts only for the document as it was when it was pressed (typed since:
+        // stale, ignored); it is consumed here either way.
+        let pressed = self.pressed.remove(&id).filter(|p| docs.get(id).is_some_and(|d| d.buffer.version() == p.version)).map(|p| p.choice);
         if let Some(mut j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
             // The damaged original of an undecided restore: only with the press (otherwise its
@@ -1438,7 +1584,10 @@ impl Journal {
                 && let Some(tx) = &self.tx
             {
                 let msg = if !was_dirty {
-                    Msg::Close { key: j.key, reason: Reason::Nothing(Nothing::CleanDocument) }
+                    match clean {
+                        Some(n) => Msg::Close { key: j.key, reason: Reason::Nothing(n) },
+                        None => Msg::Release { key: j.key },
+                    }
                 } else if let Some(c) = pressed {
                     Msg::Close { key: j.key, reason: Reason::User(UserProof::pressed(c)) }
                 } else {
@@ -1463,8 +1612,7 @@ impl Journal {
         self.pending.clear();
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         for id in ids {
-            let dirty = docs.get(id).is_some_and(Document::is_dirty);
-            self.closed(id, dirty);
+            self.closed(docs, id);
         }
         self.pressed.clear();
         self.stop(QUIT_WAIT);
@@ -1587,6 +1735,18 @@ impl Journal {
         self.note_edit(doc);
     }
 
+    /// An explicit save of a restored document is the user's decision (Keep): it is no longer
+    /// undecided, but a damaged original it holds goes only when a save of it is DURABLE
+    /// (a save that fails leaves it).
+    pub fn decide_by_save(&mut self, doc: DocId) {
+        self.undecided.remove(&doc);
+        if let Some(j) = self.docs.get_mut(&doc)
+            && !j.held_original.is_empty()
+        {
+            j.keep_on_save = true;
+        }
+    }
+
     /// Before [`Journal::adopt`] of a restore from damaged recovery data (`origin` != 0):
     /// every segment of the document names `origin` until the user decides, and `files` —
     /// the damaged original journals — are held (locked) until Keep / Discard / Don't Save.
@@ -1694,7 +1854,7 @@ impl Journal {
                 let stats = self.stats.clone();
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
-                    let (removed, in_use, failed) = writer::remove_unlocked_counted(files, &reason, &stats);
+                    let (removed, in_use, failed) = writer::remove_unlocked_failed(files, &reason, &stats);
                     sink(writer::Event::Removed { tag, removed, in_use, failed });
                 });
             }
@@ -1755,15 +1915,62 @@ impl Journal {
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
                     let h = store::remove(held, &reason(), &stats);
-                    let (r0, f0) = (h.iter().filter(|x| x.1 == store::Removal::Gone).count(), h.iter().filter(|x| x.1 == store::Removal::Failed).count());
-                    let (r1, u1, f1) = writer::remove_unlocked_counted(paths, &reason(), &stats);
-                    let (r2, u2, f2) = writer::delete_unlocked_counted(&root, &[], &stats);
-                    sink(writer::Event::Removed { tag, removed: r0 + r1 + r2, in_use: u1 + u2, failed: f0 + f1 + f2 });
+                    let r0 = h.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let mut failed = writer::failed_of(h);
+                    let (r1, u1, f1) = writer::remove_unlocked_failed(paths, &reason(), &stats);
+                    let (r2, u2, f2) = writer::delete_unlocked_failed(&root, &[], &stats);
+                    failed.extend(f1);
+                    failed.extend(f2);
+                    sink(writer::Event::Removed { tag, removed: r0 + r1 + r2, in_use: u1 + u2, failed });
                 });
             }
         }
         self.purposes.insert(tag, Purpose::DeleteRecoveryData(Box::new(rep)));
         self.flush(docs, false);
+    }
+
+    /// "Retry" on the result of a Delete Recovery Data that partly failed: acts ONLY on the
+    /// files that failed in that confirmed operation (still locked by nobody) and the
+    /// documents whose history could not be dropped — the captured scope of `token`,
+    /// consumed once. Anything that appeared since needs a new confirmation. Its result is
+    /// reported like the first one.
+    pub fn retry_delete_recovery_data(&mut self, docs: &mut DocStore, token: u64) -> bool {
+        let Some((paths, history)) = self.retry_scopes.remove(&token) else { return false };
+        let reason = Reason::User(UserProof::pressed(Choice::DeleteRecoveryData));
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        let mut rep = DeleteReport::default();
+        for id in history {
+            let Some(j) = self.docs.get_mut(&id) else { continue };
+            if j.seg.is_none() {
+                continue; // closed / saved since: its history went with it
+            }
+            j.want = Some(Want::Fresh);
+            rep.fresh.insert(id, docs.get(id).map(|d| d.title()).unwrap_or_default());
+            self.note_edit(id);
+        }
+        rep.parts = 1;
+        self.purposes.insert(tag, Purpose::DeleteRecoveryData(Box::new(rep)));
+        match &self.tx {
+            Some(tx) => {
+                let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason, tag });
+            }
+            None => {
+                let stats = self.stats.clone();
+                let sink = self.sink();
+                let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
+                    let (removed, in_use, failed) = writer::remove_unlocked_failed(paths, &reason, &stats);
+                    sink(writer::Event::Removed { tag, removed, in_use, failed });
+                });
+            }
+        }
+        self.flush(docs, false);
+        true
+    }
+
+    /// The Retry token of the latest Delete Recovery Data result that partly failed.
+    pub fn latest_retry_delete(&self) -> Option<u64> {
+        self.retry_scopes.keys().max().copied()
     }
 
     /// How many of this window's documents have live journals (for the confirmation).
@@ -1815,6 +2022,7 @@ impl Journal {
             "protectionOff": off,
             "undecided": undecided,
             "leftovers": self.leftovers.len(),
+            "leftoverTitles": self.leftovers.iter().map(|l| l.title.clone()).collect::<Vec<_>>(),
             "scanDone": self.scan_done,
             "fsyncs": s.fsyncs.load(Ordering::Relaxed),
             "batches": s.batches.load(Ordering::Relaxed),
@@ -1973,8 +2181,9 @@ struct DirInfo {
     disk: Option<(u64, u128)>,
 }
 
-/// Leftovers whose file is not at its path any more (missing, or its folder unreachable:
-/// renamed, moved), by the identity of the file their journal started from — (raw length,
+/// Leftovers whose file is MISSING (deleted / renamed away, its folder still there — never
+/// merely unreachable: a folder not mounted says nothing about where the file is), by the
+/// identity of the file their journal started from — (raw length,
 /// raw hash) -> journal folders. Rebuilt by every scan (one entry per leftover folder: the
 /// headers were read anyway), consulted by the loader of every opened file that has no
 /// journal of its own: work stays reachable when paths change.
@@ -2012,7 +2221,7 @@ fn index_moved(infos: &[DirInfo]) {
         }
         if let (Some(p), Some(k)) = (&i.path, i.disk)
             && k.0 > 0
-            && restore_reach(p) != Reach::Present
+            && restore_reach(p) == Reach::Missing
         {
             idx.entry(k).or_default().push(i.dir.clone());
         }
@@ -2027,7 +2236,8 @@ fn clean_stale_part(p: &Path, stats: &Stats) {
     let Ok(f) = ferrum_platform::private::open_private_read(p) else { return };
     let old = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= STALE_PART);
     if old && f.try_lock().is_ok() {
-        store::remove(vec![Target { path: p.to_path_buf(), handle: Some(f) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+        // Only with the evidence that it holds no text (else: recovery data, offered).
+        writer::remove_part_without_text(p, Some(f), stats);
     }
 }
 
@@ -2047,16 +2257,24 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     for e in rd.flatten().take(restore::MAX_FILES_PER_DIR) {
         let p = e.path();
         any = true;
-        if p.extension().is_some_and(|x| x == writer::PART_EXT) {
+        let part = p.extension().is_some_and(|x| x == writer::PART_EXT);
+        if !part && p.extension().is_none_or(|x| x != "fjl") {
+            continue;
+        }
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&p) else { continue };
+        if f.try_lock_shared().is_err() {
+            return None; // a live session holds a journal (or a segment it is starting)
+        }
+        // A `.fjl.part` is recovery data until proven otherwise: one holding no text goes
+        // when it is old and unlocked; one with a header and a snapshot is a journal here.
+        if part && Nothing::part_without_text(&mut f, READ_CAP).is_some() {
+            let _ = f.unlock();
+            drop(f);
             clean_stale_part(&p, stats);
             continue;
         }
-        if p.extension().is_none_or(|x| x != "fjl") {
+        if part && std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).is_err() {
             continue;
-        }
-        let Ok(f) = ferrum_platform::private::open_private_read(&p) else { continue };
-        if f.try_lock_shared().is_err() {
-            return None; // a live session holds a journal of this document
         }
         let mtime = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
         let h = ferrum_text::oplog::JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
@@ -2093,7 +2311,11 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     {
         return None; // a renamed / planted directory: not opened
     }
-    Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk: h.disk.map(|d| (d.len, d.hash)) })
+    // The identity of a file AT `path` the journal started from: a rebind successor (Save As /
+    // rename) started from the document's text under its OLD name — that identity was never
+    // the identity of a file at this path, so it never matches a "moved" file.
+    let disk = h.disk.filter(|_| h.link != LinkKind::Rebind).map(|d| (d.len, d.hash));
+    Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk })
 }
 
 /// The scan (its own thread).
@@ -2142,10 +2364,18 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
         // never classified against the local disk, never removed here.
         if let Some(k) = &i.remote {
             let _ = tx.send(ScanEvent::OpenRemote(k.clone()));
-            wake();
+            // Also listed (by name, "WSL: X — not connected"): its text can be opened as a copy
+            // without connecting (the UI drops it from the list for the window's own host).
+            list.push(remote_leftover(&i, k));
+            if list.len() >= LIST_BATCH {
+                flush(&mut list);
+            }
             continue;
         }
-        if startup && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
+        // (Only a document the journal NAMES is reopened: a folder of damaged journals whose
+        // header cannot be read — local, remote or untitled, nothing says — is listed.)
+        let named = i.path.is_some() || i.untitled > 0;
+        if startup && named && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
             auto += 1;
             match &i.path {
                 Some(p) => {
@@ -2172,12 +2402,22 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
     wake();
 }
 
+/// A remote document's leftover for the list: from its key and folder only (nothing read,
+/// classified or removed).
+fn remote_leftover(i: &DirInfo, key: &str) -> Leftover {
+    let path = key.split_once(':').and_then(|(_, p)| crate::host::launch::percent_decoded_path(p));
+    let title = path.as_ref().and_then(|p| p.file_name().map(|n| String::from_utf8_lossy(n).into_owned())).unwrap_or_else(|| key.to_string());
+    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl" || x == writer::PART_EXT)).collect();
+    Leftover { dir: i.dir.clone(), title, path: None, untitled: 0, when_ms: i.mtime, status: LeftoverStatus::Remote(remote_key_label(key)), files, remote: Some(key.to_string()) }
+}
+
 /// What one leftover directory holds, for the list (its text is not kept). Directories that
 /// hold nothing are cleaned here (`Reason::Nothing`).
 fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     let title = match &i.path {
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
-        None if i.untitled == 0 => "(damaged recovery data)".to_string(),
+        // Damaged recovery data whose header cannot be read: whose file it is is unknown.
+        None if i.untitled == 0 => "Unknown file".to_string(),
         None => format!("Untitled-{}", i.untitled),
     };
     let mut status = None;
@@ -2192,9 +2432,9 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
         },
         None => None,
     };
-    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl")).collect();
+    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl" || x == writer::PART_EXT)).collect();
     if let Some(s) = status {
-        return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files });
+        return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files, remote: None });
     }
     let _claim = restore::claim(&i.dir, false)?;
     let mut r = restore::recover_dir_claimed(&i.dir, disk.as_deref(), READ_CAP, Buffer::new)?;
@@ -2209,7 +2449,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
         if r.status == RecoveryStatus::Partial { LeftoverStatus::Damaged } else { LeftoverStatus::Unsaved }
     } else if let Some(c) = r.copies.first() {
         match &c.why {
-            restore::CopyWhy::Changed | restore::CopyWhy::OtherSession => LeftoverStatus::Changed,
+            restore::CopyWhy::Changed | restore::CopyWhy::OtherSession | restore::CopyWhy::EditedHere => LeftoverStatus::Changed,
             restore::CopyWhy::Missing => LeftoverStatus::Missing,
             restore::CopyWhy::Moved(p) => LeftoverStatus::Moved(p.clone()),
             restore::CopyWhy::Salvaged { .. } => LeftoverStatus::DamagedParts,
@@ -2225,7 +2465,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     };
     drop(r); // (its locks)
     let files: Vec<PathBuf> = files.into_iter().filter(|p| p.exists()).collect();
-    Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status, files })
+    Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status, files, remote: None })
 }
 
 #[cfg(test)]
@@ -2241,6 +2481,23 @@ mod tests {
         assert!(matches!(classify_reach(Some(K::PermissionDenied), Ok(true)), Reach::Unreachable(_)));
         assert!(matches!(classify_reach(Some(K::NotFound), Err(K::PermissionDenied)), Reach::Unreachable(_)));
         assert!(matches!(classify_reach(Some(K::Other), Ok(true)), Reach::Unreachable(_)), "an IO error is not 'deleted'");
+    }
+
+    /// OwnRun: a "private" state folder that resolves to the real one is not private.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_state_folder_that_is_the_real_one_is_not_private() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_dir(&real, &link), "through a link");
+        assert!(same_dir(&real, &real.join(".")), "another spelling");
+        let other = t.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!same_dir(&real, &other));
+        assert!(!same_dir(&real, &t.path().join("missing")));
     }
 
     #[cfg(unix)]
@@ -2271,5 +2528,18 @@ mod remote_key_tests {
         assert_eq!(dir_key_for_remote(key), format!("{:032x}", hash128(key.as_bytes())));
         h.path = String::new();
         assert_eq!(home_dir_key(&h), dir_key_untitled(DocumentId(7)));
+    }
+
+    /// A distribution name in another case is the same distribution (its journals are
+    /// found, never orphaned); the path compares exactly; not-connected leftovers say so.
+    #[test]
+    fn remote_keys_match_the_host_case_insensitively() {
+        assert!(remote_key_matches("wsl+ubuntu:/home/a.rs", "wsl+Ubuntu"));
+        assert!(remote_key_matches("wsl+Ubuntu:/home/a.rs", "wsl+Ubuntu"));
+        assert!(!remote_key_matches("wsl+Ubuntu-22.04:/home/a.rs", "wsl+Ubuntu"), "another distribution");
+        assert!(!remote_key_matches("wsl+Ubuntu", "wsl+Ubuntu"));
+        assert_eq!(remote_key_label("wsl+Debian:/x"), "WSL: Debian");
+        assert_eq!(LeftoverStatus::Remote("WSL: Debian".into()).label(), "WSL: Debian — not connected");
+        assert!(LeftoverStatus::Remote(String::new()).can_copy() && !LeftoverStatus::Remote(String::new()).can_restore());
     }
 }

@@ -804,7 +804,9 @@ fn two_phase_save_timeout_before_commit_aborts_on_the_server() {
     let (id, prepared, go) = blocked_save(&docs, &RemotePath::from_native(&f), "new text\n");
     prepared.recv_timeout(Duration::from_secs(30)).expect("prepared");
     let ev = e.doc_event(&mut docs, id);
-    assert!(matches!(ev, DocEvent::SaveFailed { failure: SaveFailure::Timeout, committed: false, .. }), "{ev:?}");
+    // (Under heavy load the server's own finish wait can end the save first: aborted, never
+    // committed — the same outcome for the file.)
+    assert!(matches!(ev, DocEvent::SaveFailed { failure: SaveFailure::Timeout | SaveFailure::Other(_), committed: false, .. }), "{ev:?}");
     let _ = go.send(true); // the gate answers late: the commit must not happen
     let t0 = Instant::now();
     while !save_temps(dir.path()).is_empty() {

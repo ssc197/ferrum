@@ -53,6 +53,10 @@ pub struct RuntimeConfig {
     /// Session mode to select after `session/new` when offered (e.g. Claude Code
     /// "default" = ask before edits; Codex "read-only" = ask before edits / network).
     pub preferred_mode: Option<String>,
+    /// Modes for inline-edit sessions, most restrictive first: the first one the agent
+    /// offers is selected before anything is sent; when none can be set the inline session
+    /// fails (nothing is sent).
+    pub restrictive_modes: Vec<String>,
     /// The agent uses the client file system methods (then the runtime tells it, via the
     /// session system prompt where supported, that writes land in unsaved buffers).
     pub uses_client_fs: bool,
@@ -69,6 +73,7 @@ impl RuntimeConfig {
             agent,
             agent_name: agent_name.into(),
             preferred_mode: None,
+            restrictive_modes: Vec::new(),
             uses_client_fs: true,
             clock: Arc::new(crate::util::now_ms),
             resolve_program: Arc::new(crate::registry::resolve_on_path),
@@ -81,15 +86,20 @@ impl RuntimeConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PromptId(pub u64);
 
-/// One choice of a prompt.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One choice of a prompt. A choice is an IDENTITY (never a position): the UI focuses and
+/// answers a `(PromptId, Choice)` pair.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Choice {
     AllowOnce,
     /// Remember for this session (editor-side: exact target only).
     AllowSession,
+    /// Deny. Always present on every prompt (synthesized when the agent offers no reject
+    /// option). For an agent-side request it answers the agent's `reject_once` option when
+    /// there is one, else `{"outcome": "cancelled"}`: never another option by position.
     Deny,
-    /// An option the agent offered (agent-side permission requests). The agent owns
-    /// "always" decisions; the label shows the agent's wording as a claim.
+    /// An option the agent offered (agent-side permission requests), other than the
+    /// `reject_once` that [`Choice::Deny`] stands for. The agent owns "always" decisions
+    /// the label shows the agent's wording as a claim.
     Agent { option_id: String, kind: PermissionKind },
 }
 
@@ -101,6 +111,44 @@ impl Choice {
             Choice::Agent { kind, .. } => kind.allows(),
         }
     }
+
+    /// Needs a deliberate action (a focus move after the input guard, or a click): every
+    /// allow, and every option of a kind Ferrum does not know (it may allow).
+    pub fn needs_deliberate(&self) -> bool {
+        self.allows() || matches!(self, Choice::Agent { kind: PermissionKind::Other(_), .. })
+    }
+
+    /// Stable short name of the choice (focus identity in dumps, logs).
+    pub fn key(&self) -> String {
+        match self {
+            Choice::AllowOnce => "AllowOnce".into(),
+            Choice::AllowSession => "AllowSession".into(),
+            Choice::Deny => "Deny".into(),
+            Choice::Agent { option_id, kind } => format!("Agent:{}:{}", kind_name(kind), reveal(option_id)),
+        }
+    }
+}
+
+fn kind_name(k: &PermissionKind) -> String {
+    match k {
+        PermissionKind::AllowOnce => "allow_once".into(),
+        PermissionKind::AllowAlways => "allow_always".into(),
+        PermissionKind::RejectOnce => "reject_once".into(),
+        PermissionKind::RejectAlways => "reject_always".into(),
+        PermissionKind::Other(o) => reveal(o),
+    }
+}
+
+/// Where the diff a prompt shows comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum DiffSource {
+    /// No diff was reported for this tool call.
+    #[default]
+    None,
+    /// Recomputed by Ferrum from the current buffer / file and the agent's old / new text.
+    Ferrum,
+    /// The agent's own old / new text (Ferrum could not recompute it): a claim.
+    Agent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +157,10 @@ pub struct PromptOption {
     pub choice: Choice,
 }
 
-/// What the user must decide. `facts` are computed by the editor (real paths, exact
-/// argv); `claims` are the agent's own words, shown as such.
+/// What the user must decide. `facts` are what Ferrum checked itself from ground truth (real
+/// paths after link resolution, inside / outside the workspace, policy verdicts, a diff it
+/// recomputed, the command's risk classification); `claims` are what the agent reports
+/// (its title, its command text, its diff), shown as such.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionPrompt {
     pub id: PromptId,
@@ -119,14 +169,36 @@ pub struct PermissionPrompt {
     pub title: String,
     pub facts: Vec<String>,
     pub claims: Vec<String>,
+    /// In display order, decided by option KIND (Deny first), never by the agent's order.
     pub options: Vec<PromptOption>,
-    /// Index of the safe default (a deny / reject option).
+    /// Index of the safe default: always the Deny option (index 0).
     pub default_option: usize,
     /// The allow choices need deliberate action (no Enter-to-allow).
     pub dangerous: bool,
     /// Agent-side permission (the agent performs the operation itself and is trusted to
     /// honour the answer) vs editor-side (the editor performs it).
     pub agent_side: bool,
+    /// The tool call this request is about (agent-side requests).
+    pub tool_call: Option<String>,
+    /// The diff to show: of THIS prompt's tool call only (`(line, '+' | '-' | ' ')`).
+    pub diff: Vec<(String, char)>,
+    pub diff_source: DiffSource,
+    /// Signature of everything shown (title, facts, claims, options, diff): an answer is
+    /// valid only for the content it was given for.
+    pub sig: u64,
+}
+
+impl PermissionPrompt {
+    fn seal(mut self) -> PermissionPrompt {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.title, &self.facts, &self.claims, &self.diff).hash(&mut h);
+        for o in &self.options {
+            (&o.label, &o.choice).hash(&mut h);
+        }
+        self.sig = h.finish();
+        self
+    }
 }
 
 /// Events for the UI.
@@ -142,7 +214,14 @@ pub enum RuntimeEvent {
     SessionChanged { session: String },
     PermissionNeeded(PermissionPrompt),
     PermissionResolved { id: PromptId },
+    /// The agent changed (or repeated) the request after asking: the old prompt is inert,
+    /// `new` (if any) shows the changed content and needs its own answer.
+    PermissionSuperseded { old: PromptId, new: Option<PromptId>, why: String },
     ModeChanged { session: String, mode: String },
+    /// The agent refused (or failed) the switch of a chat session to the mode that asks
+    /// before changes: the session stays in the mode the agent reports; nothing queued may be
+    /// sent before the user chooses.
+    ModeRefused { session: String, wanted: String, error: String },
     /// A user-facing notice (agent notices, protocol errors).
     Notice(String),
     AgentExited { info: ExitInfo, expected: bool },
@@ -548,12 +627,15 @@ impl AgentRuntime {
         }
     }
 
-    /// Answer a permission prompt with option `index`.
-    pub fn answer(&mut self, id: PromptId, index: usize, host: &mut dyn Host) {
-        let Some(p) = self.parked.remove(&id) else { return };
-        let Some(opt) = p.prompt.options.get(index).cloned() else {
+    /// Answer prompt `id` with `choice` (an identity, never a position). `shown` is the
+    /// signature of the content the user answered (see [`PermissionPrompt::sig`]): an
+    /// answer given for other content is refused (`false`). A Deny is always accepted.
+    pub fn answer(&mut self, id: PromptId, choice: &Choice, shown: Option<u64>, host: &mut dyn Host) -> bool {
+        let Some(p) = self.parked.remove(&id) else { return false };
+        let stale = shown.is_some_and(|s| s != p.prompt.sig) && *choice != Choice::Deny;
+        let Some(opt) = p.prompt.options.iter().find(|o| o.choice == *choice).cloned().filter(|_| !stale) else {
             self.parked.insert(id, p);
-            return;
+            return false;
         };
         self.out.push(RuntimeEvent::PermissionResolved { id });
         let allowed = opt.choice.allows();
@@ -568,18 +650,18 @@ impl AgentRuntime {
             Gated::AgentPermission { id, req } => {
                 let option_id = match &opt.choice {
                     Choice::Agent { option_id, .. } => Some(option_id.clone()),
-                    _ => None,
+                    // Deny: the agent's reject-once option, else `cancelled`.
+                    _ => req.options.iter().find(|o| o.kind == PermissionKind::RejectOnce).map(|o| o.id.clone()),
                 };
                 match option_id {
                     Some(o) => self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "selected", "optionId": o } }))),
                     None => self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
                 }
-                let _ = req;
             }
             g => {
                 if !allowed {
                     self.conn.respond(g.id(), Err(RpcError::new(codes::DENIED_BY_USER, "the user declined")));
-                    return;
+                    return true;
                 }
                 let session_grant = opt.choice == Choice::AllowSession;
                 match g {
@@ -610,6 +692,12 @@ impl AgentRuntime {
                 }
             }
         }
+        true
+    }
+
+    /// Deny prompt `id` (toast "Deny", Escape on a card): always possible, never an allow.
+    pub fn deny_prompt(&mut self, id: PromptId, host: &mut dyn Host) -> bool {
+        self.answer(id, &Choice::Deny, None, host)
     }
 
     // ------------------------------------------------------------------ polling
@@ -701,7 +789,7 @@ impl AgentRuntime {
             }
             AgentEvent::Response { id, result, .. } => self.on_response(id, result),
             AgentEvent::Request { id, method, params } => self.on_request(id, &method, params, host),
-            AgentEvent::Update { session_id, update } => self.on_update(&session_id, update),
+            AgentEvent::Update { session_id, update } => self.on_update(&session_id, update, host),
             AgentEvent::CancelRequest { id } => {
                 let key = self.parked.iter().find(|(_, p)| *p.gated.id() == id).map(|(k, _)| *k);
                 if let Some(k) = key
@@ -764,7 +852,20 @@ impl AgentRuntime {
                         ..Default::default()
                     };
                     let want = match purpose {
-                        Purpose::InlineEdit => None,
+                        Purpose::InlineEdit => {
+                            // The most restrictive mode the agent offers; none = no inline edit.
+                            let pick = self.cfg.restrictive_modes.iter().find(|m| ns.modes.contains(m)).cloned();
+                            if pick.is_none() && (!ns.modes.is_empty() || !self.cfg.uses_client_fs) {
+                                self.out.push(RuntimeEvent::SessionFailed {
+                                    error: format!(
+                                        "{} offers no mode Ferrum can select for an inline edit (one that asks before or refuses every change): nothing was sent.",
+                                        self.cfg.agent_name
+                                    ),
+                                });
+                                return;
+                            }
+                            pick
+                        }
                         Purpose::Chat => self.cfg.preferred_mode.clone(),
                     };
                     let mut waiting = false;
@@ -795,18 +896,27 @@ impl AgentRuntime {
                 }
             },
             Pending::SetMode { session, mode } => {
-                if result.is_ok()
-                    && let Some(s) = self.sessions.get_mut(&session)
-                {
-                    s.mode = Some(mode.clone());
-                    self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
-                } else {
-                    self.out.push(RuntimeEvent::Notice(format!(
-                        "{} did not switch to the mode that asks before changes; it may act without asking",
-                        self.cfg.agent_name
-                    )));
+                let inline = self.sessions.get(&session).and_then(|s| s.purpose) == Some(Purpose::InlineEdit);
+                match result {
+                    Ok(_) => {
+                        if let Some(s) = self.sessions.get_mut(&session) {
+                            s.mode = Some(mode.clone());
+                        }
+                        self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
+                        self.out.push(RuntimeEvent::SessionReady { session });
+                    }
+                    Err(e) if inline => {
+                        // Never an inline prompt in a mode nobody confirmed.
+                        self.sessions.remove(&session);
+                        self.out.push(RuntimeEvent::SessionFailed {
+                            error: format!("{} refused the restrictive mode `{mode}` for inline edits ({e}): nothing was sent.", self.cfg.agent_name),
+                        });
+                    }
+                    Err(e) => {
+                        self.out.push(RuntimeEvent::ModeRefused { session: session.clone(), wanted: mode, error: e.to_string() });
+                        self.out.push(RuntimeEvent::SessionReady { session });
+                    }
                 }
-                self.out.push(RuntimeEvent::SessionReady { session });
             }
             Pending::Config { what } => {
                 if let Err(e) = result {
@@ -898,7 +1008,7 @@ impl AgentRuntime {
         self.out.push(RuntimeEvent::SessionChanged { session: session.into() });
     }
 
-    fn on_update(&mut self, session: &str, update: SessionUpdate) {
+    fn on_update(&mut self, session: &str, update: SessionUpdate, host: &mut dyn Host) {
         let update = match update {
             SessionUpdate::AgentMessageChunk { message_id, content } if matches!(content, ContentBlock::Text { .. }) => {
                 return self.on_chunk(session, false, message_id, content);
@@ -927,6 +1037,15 @@ impl AgentRuntime {
                 self.activity.on_tool_call(activity_turn, now, &f, true);
             }
             SessionUpdate::ToolCallUpdate(f) => {
+                // Did the agent change what a pending request of it is about?
+                let changes = |t: &ToolCallFields| {
+                    (f.content.is_some() && f.content != t.content)
+                        || (f.kind.is_some() && f.kind != t.kind)
+                        || (f.title.is_some() && f.title != t.title)
+                        || (f.locations.is_some() && f.locations != t.locations)
+                        || (f.raw_input.is_some() && f.raw_input != t.raw_input)
+                };
+                let changed = s.tool_calls.get(&f.id).is_some_and(changes);
                 if let Some(t) = s.tool_calls.get_mut(&f.id) {
                     t.merge(f.clone());
                 } else if s.tool_calls.len() < 10_000 {
@@ -934,6 +1053,9 @@ impl AgentRuntime {
                     push_transcript(s, TranscriptItem::Tool(f.id.clone()), max);
                 }
                 self.activity.on_tool_call(activity_turn, now, &f, false);
+                if changed && self.parked.values().any(|p| p.prompt.tool_call.as_deref() == Some(f.id.as_str())) {
+                    self.reprompt_changed(session, &f.id, host);
+                }
             }
             SessionUpdate::Plan(p) => {
                 let done = p.iter().filter(|e| e.status == "completed").count() as u32;
@@ -1100,7 +1222,7 @@ impl AgentRuntime {
                     }
                 }
             }
-            Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline),
+            Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline, host),
         }
     }
 
@@ -1140,15 +1262,19 @@ impl AgentRuntime {
             default_option: 0,
             dangerous,
             agent_side: false,
-        };
+            tool_call: None,
+            diff: Vec::new(),
+            diff_source: DiffSource::None,
+            sig: 0,
+        }
+        .seal();
         self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
         self.parked.insert(id, Parked { prompt, gated, entry });
     }
 
-    fn agent_permission(&mut self, id: Id, req: PermissionRequest, turn: TurnId, inline: bool) {
+    fn agent_permission(&mut self, id: Id, req: PermissionRequest, turn: TurnId, inline: bool, host: &mut dyn Host) {
         let now = self.now();
-        let reject = req.options.iter().find(|o| matches!(o.kind, PermissionKind::RejectOnce)).or_else(|| req.options.iter().find(|o| !o.kind.allows()));
-        let respond_reject = |conn: &AgentConnection| match reject {
+        let respond_reject = |conn: &AgentConnection| match req.options.iter().find(|o| o.kind == PermissionKind::RejectOnce) {
             Some(o) => conn.respond(&id, Ok(json!({ "outcome": { "outcome": "selected", "optionId": o.id } }))),
             None => conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
         };
@@ -1168,11 +1294,11 @@ impl AgentRuntime {
             s.tool_calls.insert(tc.id.clone(), tc.clone());
             self.activity.on_tool_call(turn, now, &tc, true);
         }
-        let (facts, auto_reject) = self.describe_tool(&tc);
+        let d = self.describe_tool(&tc, host);
         let what = format!("{} wants to {}", self.cfg.agent_name, tool_verb(tc.kind.as_ref()));
-        let loc = tc.locations.as_ref().and_then(|l| l.first()).map(|l| Location { path: l.path.clone(), lines: l.line.map(|n| n - 1..n) });
-        if inline || !self.policy.config().trusted || auto_reject.is_some() {
-            let why = if inline { "inline edit sessions run no tools".to_string() } else { auto_reject.unwrap_or_else(|| "the workspace is not trusted".into()) };
+        let loc = tc.locations.as_ref().and_then(|l| l.first()).map(|l| Location { path: l.path.clone(), lines: l.line.map(|n| n.saturating_sub(1)..n) });
+        if inline || !self.policy.config().trusted || d.auto_reject.is_some() {
+            let why = if inline { "inline edit sessions run no tools".to_string() } else { d.auto_reject.clone().unwrap_or_else(|| "the workspace is not trusted".into()) };
             self.activity.push(
                 turn,
                 now,
@@ -1184,112 +1310,220 @@ impl AgentRuntime {
             );
             return respond_reject(&self.conn);
         }
+        // A newer request for the same tool call supersedes a pending one (answered
+        // `cancelled`: the user never saw the new content on the old card).
+        let older: Vec<PromptId> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| p.prompt.tool_call.as_deref() == Some(tc.id.as_str()) && p.prompt.session == req.session_id)
+            .map(|(k, _)| *k)
+            .collect();
+        let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what, answer: None, allowed: None }, loc, Some(tc.id.clone()));
+        let prompt = self.agent_prompt(&req, &tc, turn, d);
+        let pid = prompt.id;
+        for old in older {
+            if let Some(p) = self.parked.remove(&old) {
+                self.reply_cancelled(&p.gated);
+                if let Some(e) = self.activity.get_mut(p.entry) {
+                    e.status = Status::Cancelled;
+                }
+                self.out.push(RuntimeEvent::PermissionSuperseded { old, new: Some(pid), why: "the agent asked again for the same tool call".into() });
+            }
+        }
+        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry });
+    }
+
+    /// Build the prompt of an agent-side request: options placed by KIND (Deny first, always
+    /// present), Ferrum's checks apart from the agent's reports.
+    fn agent_prompt(&mut self, req: &PermissionRequest, tc: &ToolCallFields, turn: TurnId, d: Described) -> PermissionPrompt {
         let mut claims = Vec::new();
         if let Some(t) = &tc.title {
-            claims.push(format!("Agent says: {}", reveal(t)));
+            claims.push(format!("Title: {}", reveal(t)));
         }
-        let mut options: Vec<PromptOption> = Vec::new();
-        for o in &req.options {
-            let label = match o.kind {
+        claims.extend(d.reported);
+        let mut options: Vec<PromptOption> = vec![PromptOption { label: "Deny".into(), choice: Choice::Deny }];
+        let rank = |k: &PermissionKind| match k {
+            PermissionKind::RejectOnce => 0,
+            PermissionKind::AllowOnce => 1,
+            PermissionKind::RejectAlways => 2,
+            PermissionKind::AllowAlways => 3,
+            PermissionKind::Other(_) => 4,
+        };
+        let mut offered: Vec<&crate::protocol::PermissionOption> = req.options.iter().filter(|o| o.kind != PermissionKind::RejectOnce).collect();
+        offered.sort_by_key(|o| rank(&o.kind));
+        for o in offered.into_iter().take(16) {
+            let label = match &o.kind {
                 PermissionKind::AllowOnce => "Allow Once".to_string(),
                 PermissionKind::AllowAlways => format!("Always Allow (the agent remembers: \u{201c}{}\u{201d})", reveal(&o.name)),
-                PermissionKind::RejectOnce => "Reject".to_string(),
-                PermissionKind::RejectAlways => format!("Always Reject (\u{201c}{}\u{201d})", reveal(&o.name)),
-                PermissionKind::Other(_) => format!("\u{201c}{}\u{201d} (unknown kind: treated as reject)", reveal(&o.name)),
+                PermissionKind::RejectAlways => format!("Always Deny (the agent remembers: \u{201c}{}\u{201d})", reveal(&o.name)),
+                PermissionKind::RejectOnce => "Deny".to_string(),
+                PermissionKind::Other(k) => format!("\u{201c}{}\u{201d} (unknown option kind `{}`: Ferrum cannot tell what it does)", reveal(&o.name), reveal(k)),
             };
-            let kind = match &o.kind {
-                PermissionKind::Other(_) => PermissionKind::RejectOnce,
-                k => k.clone(),
-            };
-            options.push(PromptOption { label, choice: Choice::Agent { option_id: o.id.clone(), kind } });
+            let choice = Choice::Agent { option_id: o.id.clone(), kind: o.kind.clone() };
+            if !options.iter().any(|x| x.choice == choice) {
+                options.push(PromptOption { label, choice });
+            }
         }
-        if options.is_empty() {
-            return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
-        }
-        // safe default: the first reject option; put rejects first
-        options.sort_by_key(|o| o.choice.allows());
         let dangerous = tc.kind.as_ref().is_some_and(|k| matches!(k, ToolKind::Execute | ToolKind::Delete | ToolKind::Move | ToolKind::Fetch))
-            || facts.iter().any(|f| f.starts_with("Dangerous"));
+            || d.facts.iter().any(|f| f.starts_with("Dangerous"));
         let pid = PromptId(self.next_prompt);
         self.next_prompt += 1;
-        let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what, answer: None, allowed: None }, loc, Some(tc.id.clone()));
-        let prompt = PermissionPrompt {
+        PermissionPrompt {
             id: pid,
             session: req.session_id.clone(),
             turn: Some(turn),
             title: format!("Allow {} to {}?", self.cfg.agent_name, tool_verb(tc.kind.as_ref())),
-            facts,
+            facts: d.facts,
             claims,
             options,
             default_option: 0,
             dangerous,
             agent_side: true,
-        };
-        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
-        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry });
+            tool_call: Some(tc.id.clone()),
+            diff: d.diff,
+            diff_source: d.diff_source,
+            sig: 0,
+        }
+        .seal()
     }
 
-    /// Editor-computed facts about an agent-side tool call: real paths and containment of
-    /// its locations / diffs, the reported command classified. Returns a reason to reject
-    /// automatically (a write the policy would deny outright).
-    fn describe_tool(&self, tc: &ToolCallFields) -> (Vec<String>, Option<String>) {
-        let mut facts = Vec::new();
-        let mut auto = None;
-        let writes = tc.kind.as_ref().is_some_and(ToolKind::writes);
+    /// The agent changed a tool call it is waiting on (`tool_call_update` with new content,
+    /// kind, title, locations or input): the shown prompt no longer describes the request.
+    /// It becomes inert and a new prompt with the changed content replaces it.
+    fn reprompt_changed(&mut self, session: &str, tool: &str, host: &mut dyn Host) {
+        let ids: Vec<PromptId> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| p.prompt.session == session && p.prompt.tool_call.as_deref() == Some(tool) && matches!(p.gated, Gated::AgentPermission { .. }))
+            .map(|(k, _)| *k)
+            .collect();
+        for old in ids {
+            let Some(p) = self.parked.remove(&old) else { continue };
+            let Gated::AgentPermission { id, req } = p.gated else { continue };
+            let Some(tc) = self.sessions.get(session).and_then(|s| s.tool_calls.get(tool)).cloned() else { continue };
+            let d = self.describe_tool(&tc, host);
+            let turn = p.prompt.turn.unwrap_or(TurnId(0));
+            let prompt = self.agent_prompt(&req, &tc, turn, d);
+            let new = prompt.id;
+            self.out.push(RuntimeEvent::PermissionSuperseded { old, new: Some(new), why: "the agent changed the request after asking".into() });
+            self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+            self.parked.insert(new, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry: p.entry });
+        }
+    }
+
+    /// What Ferrum checks itself about an agent-side tool call (real paths and containment,
+    /// policy verdicts, a diff recomputed against the current buffer / file, the reported
+    /// command's risk classification), apart from what the agent reports. Also a reason to
+    /// reject automatically (a write the policy would deny outright).
+    fn describe_tool(&self, tc: &ToolCallFields, host: &mut dyn Host) -> Described {
+        let mut d = Described::default();
         let mut paths: Vec<PathBuf> = tc.locations.iter().flatten().map(|l| l.path.clone()).collect();
-        for c in tc.content.iter().flatten() {
-            if let ToolContent::Diff { path, old_text, new_text, .. } = c {
-                if !paths.contains(path) {
-                    paths.push(path.clone());
-                }
-                let (mut a, mut d) = (0, 0);
-                for h in crate::diff::line_hunks(old_text.as_deref().unwrap_or(""), new_text) {
-                    a += h.new.len();
-                    d += h.old.len();
-                }
-                facts.push(format!("Change to {}: +{a} \u{2212}{d} lines (from the agent's diff)", reveal(&path.to_string_lossy())));
+        let diffs: Vec<(PathBuf, Option<String>, String)> = tc
+            .content
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                ToolContent::Diff { path, old_text, new_text, .. } => Some((path.clone(), old_text.clone(), new_text.clone())),
+                _ => None,
+            })
+            .collect();
+        for (p, _, _) in &diffs {
+            if !paths.contains(p) {
+                paths.push(p.clone());
             }
         }
-        for p in &paths {
+        let writes = tc.kind.as_ref().is_some_and(ToolKind::writes) || !diffs.is_empty();
+        for p in paths.iter().take(32) {
             match self.policy.resolve(&*self.fs, p) {
                 Ok(f) => {
-                    let inside = f.root.is_some();
-                    facts.push(format!("{}: {}{}", if writes { "Writes" } else { "Uses" }, reveal(&f.real.to_string_lossy()), if inside { "" } else { " (OUTSIDE the workspace)" }));
-                    if writes && let (Verdict::Deny(why), _) = self.policy.check_write(&*self.fs, p, 0) {
-                        auto = Some(why);
-                    }
-                    if !writes && let (Verdict::Deny(why), _) = self.policy.check_read(&*self.fs, p) {
-                        facts.push(format!("Ferrum would refuse to show this file: {why}"));
+                    let place = if f.root.is_some() { "inside the workspace" } else { "OUTSIDE the workspace" };
+                    let link = if f.real != *p { format!(" (the agent named {}; it resolves there through a link)", reveal(&p.to_string_lossy())) } else { String::new() };
+                    d.facts.push(format!("{}: {} \u{2014} {place}{link}", if writes { "Writes" } else { "Uses" }, reveal(&f.real.to_string_lossy())));
+                    if writes {
+                        if let (Verdict::Deny(why), _) = self.policy.check_write(&*self.fs, p, 0) {
+                            d.auto_reject = Some(why);
+                        }
+                    } else if let (Verdict::Deny(why), _) = self.policy.check_read(&*self.fs, p) {
+                        d.facts.push(format!("Ferrum's policy would refuse to show this file: {why}"));
                     }
                 }
-                Err(e) => facts.push(format!("Path: {} ({e})", reveal(&p.to_string_lossy()))),
+                Err(e) => d.facts.push(format!("Path: {} ({e})", reveal(&p.to_string_lossy()))),
             }
+        }
+        // The diff: recomputed by Ferrum from the current text when the agent's old text is
+        // found in it (exactly once), else the agent's own diff, labelled as its claim.
+        for (path, old, new) in diffs.iter().take(8) {
+            let shown = reveal(&path.to_string_lossy());
+            let (mut a, mut r) = (0, 0);
+            for h in crate::diff::line_hunks(old.as_deref().unwrap_or(""), new) {
+                a += h.new.len();
+                r += h.old.len();
+            }
+            d.reported.push(format!("Its diff for {shown}: +{a} \u{2212}{r} lines"));
+            // Only files the policy lets Ferrum read without asking (never secrets).
+            let readable = self.policy.may_show(&*self.fs, path) && matches!(self.policy.check_read(&*self.fs, path).0, Verdict::Allow);
+            let current = if readable { host.read_text(path) } else { Err(HostError::Io("not read".into())) };
+            let old_s = old.as_deref().unwrap_or("");
+            let recomputed = match (&current, old_s.is_empty()) {
+                (Err(HostError::NotFound(_)), true) => {
+                    d.facts.push(format!("{shown} does not exist yet: the change creates it"));
+                    Some((String::new(), new.clone()))
+                }
+                (Ok(cur), _) if cur.text == old_s => Some((cur.text.clone(), new.clone())),
+                (Ok(cur), false) if cur.text.matches(old_s).count() == 1 => Some((cur.text.clone(), cur.text.replacen(old_s, new, 1))),
+                (Ok(cur), false) if cur.text.contains(old_s) => {
+                    d.facts.push(format!("The agent's old text occurs more than once in the current file {shown}: Ferrum cannot tell which place it changes; the diff shown is the agent's claim"));
+                    None
+                }
+                (Ok(_), _) => {
+                    d.facts.push(format!("The agent's old text does not occur in the current file {shown}: the diff shown is the agent's claim"));
+                    None
+                }
+                (Err(_), _) => {
+                    d.facts.push(format!("Ferrum did not read {shown}: the diff shown is the agent's claim"));
+                    None
+                }
+            };
+            match recomputed {
+                Some((before, after)) => {
+                    let lines = diff_lines(&before, &after, 4);
+                    let (add, del) = (lines.iter().filter(|l| l.1 == '+').count(), lines.iter().filter(|l| l.1 == '-').count());
+                    d.facts.push(format!("Diff recomputed by Ferrum against the current {shown}: +{add} \u{2212}{del} lines"));
+                    if d.diff_source != DiffSource::Agent {
+                        d.diff_source = DiffSource::Ferrum;
+                        d.diff.extend(lines);
+                    }
+                }
+                None => {
+                    if d.diff_source != DiffSource::Agent {
+                        d.diff.clear();
+                    }
+                    d.diff_source = DiffSource::Agent;
+                    d.diff.extend(diff_lines(old_s, new, 4));
+                }
+            }
+        }
+        if diffs.is_empty() {
+            d.facts.push("Diff: no diff reported".into());
         }
         if let Some(cmd) = tc.raw_input.as_ref().and_then(|r| r.get("command")) {
-            let argv: Vec<String> = match cmd {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-                _ => vec![],
-            };
-            if !argv.is_empty() {
-                facts.push(format!("Command (as the agent reports it; the agent runs it itself): {}", display_argv(&argv)));
-                let via_shell = argv.len() == 1 && argv[0].contains(' ');
-                let parts: Vec<String> = if via_shell { argv[0].split_whitespace().map(str::to_string).collect() } else { argv };
-                for r in crate::policy::classify(&parts, false) {
-                    facts.push(match r {
-                        crate::policy::CommandRisk::Dangerous(s) => format!("Dangerous: {s}"),
-                        crate::policy::CommandRisk::Network(s) => format!("Network: {s}"),
-                    });
+            match cmd {
+                Value::String(line) => {
+                    d.reported.push(format!("Command: {}", reveal(line)));
+                    d.facts.extend(crate::policy::classify_command_line(line));
                 }
-                if via_shell && parts.iter().any(|p| p.contains('|') || p.contains(';') || p.contains("&&")) {
-                    facts.push("Dangerous: a shell command line with pipes or command lists".into());
+                Value::Array(a) => {
+                    let argv: Vec<String> = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                    if !argv.is_empty() {
+                        d.reported.push(format!("Command: {}", display_argv(&argv)));
+                        d.facts.extend(crate::policy::classify_reported_argv(&argv));
+                    }
                 }
+                _ => {}
             }
         }
-        if facts.is_empty() {
-            facts.push(format!("Tool: {} (the agent gave no file or command details)", tc.kind.as_ref().map_or("unknown", ToolKind::as_str)));
-        }
-        (facts, auto)
+        d
     }
 
     fn do_read(&mut self, id: Id, p: FsReadParams, real: PathBuf, host: &mut dyn Host) {
@@ -1617,6 +1851,32 @@ impl AgentRuntime {
         }
         Some(eid)
     }
+}
+
+/// What [`AgentRuntime::describe_tool`] found.
+#[derive(Default)]
+struct Described {
+    facts: Vec<String>,
+    reported: Vec<String>,
+    diff: Vec<(String, char)>,
+    diff_source: DiffSource,
+    auto_reject: Option<String>,
+}
+
+/// Removed / added lines of the first `max` hunks of `old` -> `new`.
+pub fn diff_lines(old: &str, new: &str, max: usize) -> Vec<(String, char)> {
+    let o: Vec<&str> = old.split('\n').collect();
+    let n: Vec<&str> = new.split('\n').collect();
+    let mut out = Vec::new();
+    for h in crate::diff::line_hunks(old, new).into_iter().take(max) {
+        for l in o.get(h.old.clone()).unwrap_or(&[]) {
+            out.push((format!("- {}", reveal(l)), '-'));
+        }
+        for l in n.get(h.new.clone()).unwrap_or(&[]) {
+            out.push((format!("+ {}", reveal(l)), '+'));
+        }
+    }
+    out
 }
 
 /// Told to agents that use the client file system (session system prompt).

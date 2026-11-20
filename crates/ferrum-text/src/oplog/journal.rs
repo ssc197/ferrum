@@ -1620,15 +1620,24 @@ pub struct Salvage {
 }
 
 impl Salvage {
-    /// What can be shown as a copy, if anything: (text, it is a whole version).
-    /// Inserts after the last snapshot: the fragments (the version alone would miss them);
-    /// none: the snapshot as a whole version.
-    pub fn text(&self) -> Option<(String, bool)> {
+    /// Everything that can be shown as copies, best first: (text, it is a whole version).
+    /// The last whole snapshot after the damage (the best available version), THEN the
+    /// fragments inserted after it — never one instead of the other.
+    pub fn offers(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.snapshot {
+            out.push((s.clone(), true));
+        }
         let parts: Vec<&str> = self.inserts.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).collect();
         if !parts.is_empty() {
-            return Some((parts.join("\n"), false));
+            out.push((parts.join("\n"), false));
         }
-        self.snapshot.clone().map(|s| (s, true))
+        out
+    }
+
+    /// The best of [`Salvage::offers`] (the whole later version when there is one).
+    pub fn text(&self) -> Option<(String, bool)> {
+        self.offers().into_iter().next()
     }
 }
 

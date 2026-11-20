@@ -14,11 +14,22 @@ fn state_text(wb: &Workbench) -> Option<(String, String, bool)> {
     let a = &wb.agent;
     let id = &a.selected;
     let c = a.conns.get(id)?;
-    let name = c.name.clone();
+    // The mode as the agent last reported it (never the one Ferrum asked for).
+    let mode = c.rt.as_ref().zip(c.session.as_ref()).and_then(|(rt, sid)| rt.session(sid)).and_then(|s| {
+        let m = s.mode.as_ref()?;
+        Some(s.mode_names.iter().find(|(i, _)| i == m).map(|(_, n)| n.clone()).unwrap_or_else(|| m.clone()))
+    });
+    let name = match mode {
+        Some(m) => format!("{} ({})", c.name, ferrum_agent::policy::reveal(&m)),
+        None => c.name.clone(),
+    };
     if let Some(e) = &c.exited {
         return Some((format!("{name}: stopped"), e.clone(), false));
     }
     let rt = c.rt.as_ref()?;
+    if c.held.is_some() {
+        return Some((format!("{name}: message held"), "The agent did not switch to the asking mode: your message was not sent. Open the chat to choose.".into(), false));
+    }
     let waiting = a.cards.values().filter(|k| k.conn == *id && k.answer.is_none()).count();
     if waiting > 0 {
         return Some((format!("{name}: waiting for you"), format!("{waiting} request(s) need your answer: click to open the chat."), false));

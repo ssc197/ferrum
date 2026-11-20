@@ -303,7 +303,7 @@ fn chat_is_keyboard_operable_and_the_status_item_follows_the_agent() {
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let w = state(&e, "waiting.json");
-    assert_eq!(w["statusById"]["status.agent"], "Fake Agent: waiting for you", "{}", w["statusById"]);
+    assert_eq!(w["statusById"]["status.agent"], "Fake Agent (Manual): waiting for you", "{}", w["statusById"]);
     let st = state(&e, "stopped.json");
     assert!(st["agent"]["cards"][0]["answer"].as_str().unwrap().contains("Cancelled"), "Escape stops the turn and withdraws the request: {}", st["agent"]["cards"]);
     let k = state(&e, "keys.json");

@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use ferrum_agent::activity::{Kind, Provenance, TurnId};
+use ferrum_agent::activity::{Kind, TurnId};
 use ferrum_agent::protocol::{ToolContent, ToolKind};
 use ferrum_agent::runtime::AgentRuntime;
 use ferrum_text::oplog::{Author, EditContext, Frontier};
@@ -150,23 +150,13 @@ pub type Diff = (Option<String>, String);
 /// A tool call claiming to write a path: (tool call id, its diffs for the path, kind).
 pub type Claim = (String, Vec<Diff>, ToolKind);
 
+/// Reads the activity's per-turn write-claim index (never evicted while the turn is
+/// reviewable), not the bounded log.
 pub fn claims_for(rt: &AgentRuntime, turn: TurnId, path: &Path) -> Vec<Claim> {
     let mut out: Vec<Claim> = Vec::new();
     let tool_calls = rt.turn(turn).and_then(|t| rt.session(&t.session)).map(|s| &s.tool_calls);
-    for e in rt.activity().turn_entries(turn) {
-        if e.provenance != Provenance::Claimed {
-            continue;
-        }
-        let Kind::Tool { tool_kind, locations, diffs, .. } = &e.kind else { continue };
-        let Some(id) = e.tool_call.as_ref() else { continue };
-        if out.iter().any(|(t, _, _)| t == id) {
-            continue;
-        }
-        let names = locations.iter().any(|l| l.path == path) || diffs.iter().any(|(p, _, _)| p == path);
-        let writes = tool_kind.writes() || !diffs.is_empty();
-        if !names || !writes {
-            continue;
-        }
+    for (id, tool_kind) in rt.activity().write_claims_for(turn, path) {
+        let id = &id;
         let mut d = Vec::new();
         if let Some(tc) = tool_calls.and_then(|m| m.get(id)) {
             for c in tc.content.iter().flatten() {
