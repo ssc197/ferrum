@@ -254,9 +254,12 @@ pub enum Removal {
     Gone,
     /// Already gone (somebody else removed it).
     Missing,
-    /// Windows: delete pending (another handle is open) or a sharing violation: it goes when
-    /// the last handle closes; its folder is removed by a later scan.
+    /// Windows: delete pending (another handle is open): it goes when the last handle
+    /// closes; its folder is removed by a later scan.
     Pending,
+    /// Windows: a sharing / lock violation — another window has it open.
+    /// Nothing is pending: it was KEPT, in use by another window (counted as such).
+    InUse,
     Failed,
 }
 
@@ -271,7 +274,10 @@ pub fn classify_removal(kind: io::ErrorKind, raw: Option<i32>, windows: bool) ->
     if kind == io::ErrorKind::NotFound {
         return Removal::Missing;
     }
-    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY)) {
+    if windows && matches!(raw, Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) {
+        return Removal::InUse;
+    }
+    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_DIR_NOT_EMPTY)) {
         return Removal::Pending;
     }
     // ACCESS_DENIED (a read-only attribute, an ACL...) never goes by itself: a failure, and
@@ -523,11 +529,12 @@ mod tests {
         assert!(young.exists(), "a folder created a moment ago stays");
         assert_eq!(classify_removal(K::NotFound, Some(2), true), Removal::Missing);
         assert_eq!(classify_removal(K::PermissionDenied, Some(303), true), Removal::Pending, "delete pending");
-        assert_eq!(classify_removal(K::Other, Some(32), true), Removal::Pending, "sharing violation");
+        assert_eq!(classify_removal(K::Other, Some(32), true), Removal::InUse, "sharing violation: kept, in use by another window (nothing is pending)");
         assert_eq!(classify_removal(K::Other, Some(145), true), Removal::Pending, "folder not empty");
         assert_eq!(classify_removal(K::PermissionDenied, Some(13), false), Removal::Failed);
         assert_eq!(classify_removal(K::PermissionDenied, Some(5), true), Removal::Failed, "ACCESS_DENIED is a reported failure, never 'pending'");
-        assert_eq!(classify_removal(K::Other, Some(33), true), Removal::Pending, "lock violation");
+        assert_eq!(classify_removal(K::Other, Some(33), true), Removal::InUse, "lock violation");
+        assert_eq!(classify_removal(K::Other, Some(32), false), Removal::Failed, "not the Windows table");
         assert_eq!(classify_removal(K::DirectoryNotEmpty, Some(39), false), Removal::Pending);
     }
 

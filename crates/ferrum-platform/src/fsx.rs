@@ -70,37 +70,39 @@ pub fn same_held_identity(a: Option<crate::fsid::FileId>, b: Option<crate::fsid:
 }
 
 /// Delete `path`, a file we hold open as `handle` (and may hold locked), without a window in
-/// which another process could take its name: Unix unlinks while the handle (and its lock)
-/// is still held — after checking that the name still refers to that file; Windows (an
-/// open file without share-delete cannot be deleted) closes the handle and deletes only if
-/// the name still has the identity the handle had (volume serial + file id). Returns
-/// `Ok(false)` when the name now refers to another file (nothing deleted).
+/// which another process could take its name or read it: Unix unlinks while the handle (and
+/// its lock) is still held — after checking that the name still refers to that file (lstat);
+/// Windows deletes through a second handle opened on the name itself (no
+/// reparse point followed) whose identity is checked against ours by the same method
+/// ([`crate::fsid::same_file_ids`]), with POSIX semantics (`FileDispositionInfoEx`: the name
+/// goes at once) while ours — and its lock — is still held; where POSIX deletion is not
+/// available it closes ours and reopens the name EXCLUSIVELY (no other reader can open it),
+/// checks the identity on that handle and deletes it on close. Returns `Ok(false)` when the
+/// name now refers to another file (nothing deleted); a sharing violation (another window
+/// has it open) is an error the caller classifies as "kept, in use".
 pub fn remove_held(path: &Path, handle: Option<File>) -> io::Result<bool> {
     let Some(f) = handle else {
         std::fs::remove_file(path)?;
         return Ok(true);
     };
-    let held = crate::fsid::file_id(&f).ok();
     #[cfg(unix)]
     {
-        let now = std::fs::symlink_metadata(path).map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            crate::fsid::FileId { dev: m.dev(), ino: m.ino() }
-        })?;
-        if !same_held_identity(held, Some(now)) {
+        let held = crate::fsid::file_ids(&f);
+        let now = crate::fsid::path_ids_nofollow(path)?;
+        if !crate::fsid::same_file_ids(&held, &now) {
             return Ok(false);
         }
         std::fs::remove_file(path)?;
         drop(f);
         Ok(true)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        imp::remove_held(path, f)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         drop(f);
-        let now = crate::fsid::path_id(path)?;
-        if !same_held_identity(held, Some(now)) {
-            return Ok(false);
-        }
         std::fs::remove_file(path)?;
         Ok(true)
     }
@@ -254,6 +256,64 @@ mod imp {
         // ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS (ErrorKind::AlreadyExists).
         let ok = unsafe { fs::MoveFileExW(r.as_ptr(), t.as_ptr(), fs::MOVEFILE_WRITE_THROUGH) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Open the name itself (no reparse point followed) for deletion; `share`: what other
+    /// openers may do meanwhile (0: nobody — the exclusive fallback).
+    fn open_for_delete(path: &Path, share: u32) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(fs::DELETE | fs::FILE_READ_ATTRIBUTES)
+            .share_mode(share)
+            .custom_flags(fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn set_disposition(f: &File, posix: bool) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the handle is open (with DELETE access) for the duration of the call; each
+        // buffer is exactly one structure of the class named.
+        let ok = unsafe {
+            if posix {
+                let info = fs::FILE_DISPOSITION_INFO_EX { Flags: fs::FILE_DISPOSITION_FLAG_DELETE | fs::FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+                fs::SetFileInformationByHandle(f.as_raw_handle(), fs::FileDispositionInfoEx, (&info as *const fs::FILE_DISPOSITION_INFO_EX).cast(), std::mem::size_of::<fs::FILE_DISPOSITION_INFO_EX>() as u32)
+            } else {
+                let info = fs::FILE_DISPOSITION_INFO { DeleteFile: true };
+                fs::SetFileInformationByHandle(f.as_raw_handle(), fs::FileDispositionInfo, (&info as *const fs::FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<fs::FILE_DISPOSITION_INFO>() as u32)
+            }
+        };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// See [`super::remove_held`].
+    pub fn remove_held(path: &Path, held: File) -> io::Result<bool> {
+        let ids = crate::fsid::file_ids(&held);
+        let all = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+        // 1. POSIX delete while our handle (and lock) is still held: no gap at all.
+        match open_for_delete(path, all) {
+            Ok(d) => {
+                if !crate::fsid::same_file_ids(&ids, &crate::fsid::file_ids(&d)) {
+                    return Ok(false);
+                }
+                if set_disposition(&d, true).is_ok() {
+                    drop(d);
+                    drop(held);
+                    return Ok(true);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+        // 2. No POSIX semantics here (FAT, older Windows): ours closes, the name is reopened
+        // exclusively (another window opening it now gets a sharing violation: "in use"),
+        // identity checked on that handle, deleted when it closes.
+        drop(held);
+        let d = open_for_delete(path, 0)?;
+        if !crate::fsid::same_file_ids(&ids, &crate::fsid::file_ids(&d)) {
+            return Ok(false);
+        }
+        set_disposition(&d, false)?;
+        drop(d);
+        Ok(true)
     }
 
     fn move_replace(tmp: &Path, target: &Path) -> io::Result<()> {

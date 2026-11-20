@@ -341,8 +341,9 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                 Msg::RemoveHeld { files, reason, tag } => {
                     let r = store::remove(files, &reason, &stats);
                     let removed = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let in_use = r.iter().filter(|x| x.1 == store::Removal::InUse).count();
                     let failed = failed_of(r);
-                    events(Event::Removed { tag, removed, in_use: 0, failed });
+                    events(Event::Removed { tag, removed, in_use, failed });
                 }
                 Msg::Sync { ack } => acks.extend(ack),
                 Msg::DeleteUnlocked { root, tag } => {
@@ -352,9 +353,11 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     let own: Vec<Target> = adopt.drain(..).flat_map(|(_, _, f)| f).collect();
                     let r = store::remove(own, &reason, &stats);
                     let r0 = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let u0 = r.iter().filter(|x| x.1 == store::Removal::InUse).count();
                     let mut failed = failed_of(r);
                     let mine: Vec<PathBuf> = open.values().map(|o| o.path.clone()).collect();
                     let (removed, in_use, f1) = delete_unlocked_failed(&root, &mine, &stats);
+                    let in_use = in_use + u0;
                     failed.extend(f1);
                     events(Event::Removed { tag, removed: removed + r0, in_use, failed });
                 }
@@ -672,6 +675,8 @@ pub fn remove_unlocked_failed(files: Vec<PathBuf>, reason: &Reason, stats: &Stat
     }
     let r = store::remove(targets, reason, stats);
     let removed = r.iter().filter(|r| r.1 == store::Removal::Gone).count();
+    // (Windows: another window opened it between our lock check and the delete.)
+    let in_use = in_use + r.iter().filter(|r| r.1 == store::Removal::InUse).count();
     (removed, in_use, failed_of(r))
 }
 

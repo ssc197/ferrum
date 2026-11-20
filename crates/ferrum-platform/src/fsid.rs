@@ -19,11 +19,38 @@ pub struct FileId {
     pub ino: u64,
 }
 
+/// Every identity of one file the platform can report, each by ONE method:
+/// Windows `ex` = volume serial (64-bit) + file id from `FileIdInfo`, `legacy` = 32-bit volume
+/// serial + file index from `GetFileInformationByHandle`; Unix `ex` = (st_dev, st_ino).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileIds {
+    pub ex: Option<FileId>,
+    pub legacy: Option<FileId>,
+}
+
+/// Are `a` and `b` the same file? (Pure.) The two are compared by the SAME method: the
+/// `FileIdInfo` identities when both have one, else the legacy ones when both have one;
+/// anything else (no common method) is never a match.
+pub fn same_file_ids(a: &FileIds, b: &FileIds) -> bool {
+    match ((a.ex, b.ex), (a.legacy, b.legacy)) {
+        ((Some(x), Some(y)), _) => x == y,
+        (_, (Some(x), Some(y))) => x == y,
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+    pub fn file_ids(f: &File) -> FileIds {
+        FileIds { ex: file_id(f).ok(), legacy: None }
+    }
+    pub fn path_ids_nofollow(p: &Path) -> io::Result<FileIds> {
+        let m = std::fs::symlink_metadata(p)?;
+        Ok(FileIds { ex: Some(FileId { dev: m.dev(), ino: m.ino() }), legacy: None })
+    }
     pub fn file_id(f: &File) -> io::Result<FileId> {
         let m = f.metadata()?;
         Ok(FileId { dev: m.dev(), ino: m.ino() })
@@ -70,6 +97,49 @@ mod imp {
         // SAFETY: the handle is open for the duration of the call; `info` is a valid out pointer.
         let ok = unsafe { fs::GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(info) }
+    }
+
+    /// Open `p` itself (never following a reparse point: a link is the link), for attribute
+    /// queries, without blocking other readers, writers or deleters.
+    pub fn open_attrs_nofollow(p: &Path) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(fs::FILE_READ_ATTRIBUTES)
+            .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+            .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+    }
+
+    fn id_info(f: &File) -> Option<FileId> {
+        // SAFETY: plain-data out structure, all-zero is a valid value.
+        let mut id: fs::FILE_ID_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open; the buffer is exactly one FILE_ID_INFO.
+        let ok = unsafe {
+            fs::GetFileInformationByHandleEx(
+                f.as_raw_handle(),
+                fs::FileIdInfo,
+                (&mut id as *mut fs::FILE_ID_INFO).cast(),
+                std::mem::size_of::<fs::FILE_ID_INFO>() as u32,
+            )
+        };
+        (ok != 0).then(|| {
+            let b = id.FileId.Identifier;
+            let lo = u64::from_le_bytes(b[..8].try_into().unwrap_or_default());
+            let hi = u64::from_le_bytes(b[8..].try_into().unwrap_or_default());
+            let ino = if hi == 0 { lo } else { lo ^ hi.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15 };
+            FileId { dev: id.VolumeSerialNumber, ino }
+        })
+    }
+
+    /// Both identities of an open handle, each by its own method (see [`FileIds`]).
+    pub fn file_ids(f: &File) -> FileIds {
+        let legacy = by_handle(f).ok().map(|i| FileId { dev: u64::from(i.dwVolumeSerialNumber), ino: (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow) });
+        FileIds { ex: id_info(f), legacy }
+    }
+
+    /// Both identities of the file AT `p` itself (reparse points not followed), queried
+    /// through a handle exactly like [`file_ids`] (one method for both sides).
+    pub fn path_ids_nofollow(p: &Path) -> io::Result<FileIds> {
+        Ok(file_ids(&open_attrs_nofollow(p)?))
     }
 
     pub fn file_id(f: &File) -> io::Result<FileId> {
@@ -131,6 +201,17 @@ pub fn file_id(f: &File) -> io::Result<FileId> {
     imp::file_id(f)
 }
 
+/// Every identity of an open file (see [`FileIds`]; compare with [`same_file_ids`]).
+pub fn file_ids(f: &File) -> FileIds {
+    imp::file_ids(f)
+}
+
+/// Every identity of the file at `p` ITSELF (a link is not followed: Unix `lstat`, Windows
+/// `FILE_FLAG_OPEN_REPARSE_POINT`), queried the same way as [`file_ids`].
+pub fn path_ids_nofollow(p: &Path) -> io::Result<FileIds> {
+    imp::path_ids_nofollow(p)
+}
+
 /// Identity of the file or directory at `p` (links followed).
 pub fn path_id(p: &Path) -> io::Result<FileId> {
     imp::path_id(p)
@@ -186,5 +267,25 @@ mod tests {
         assert!(is_disk_file(&open).unwrap());
         assert!(!is_mount_point(d.path()));
         assert!(!is_remote(d.path()));
+        assert!(same_file_ids(&file_ids(&open), &path_ids_nofollow(&f).unwrap()));
+        assert!(!same_file_ids(&file_ids(&open), &path_ids_nofollow(d.path()).unwrap()));
+    }
+
+    /// Identities compare by ONE method, never across methods; unknown never matches.
+    #[test]
+    fn identities_compare_by_one_method() {
+        let id = |dev, ino| Some(FileId { dev, ino });
+        let a = FileIds { ex: id(0x1_0000_0001, 7), legacy: id(1, 7) };
+        assert!(same_file_ids(&a, &a));
+        // The handle route had FileIdInfo, the path route only the legacy one: the legacy
+        // identities are compared (both have one), never a 64-bit serial with a 32-bit one.
+        let b = FileIds { ex: None, legacy: id(1, 7) };
+        assert!(same_file_ids(&a, &b));
+        assert!(!same_file_ids(&a, &FileIds { ex: None, legacy: id(1, 8) }));
+        // FileIdInfo on both: it decides, even if the legacy indexes collide.
+        assert!(!same_file_ids(&a, &FileIds { ex: id(0x1_0000_0001, 9), legacy: id(1, 7) }));
+        // No common method: never the same.
+        assert!(!same_file_ids(&FileIds { ex: id(1, 7), legacy: None }, &FileIds { ex: None, legacy: id(1, 7) }));
+        assert!(!same_file_ids(&FileIds::default(), &FileIds::default()));
     }
 }
