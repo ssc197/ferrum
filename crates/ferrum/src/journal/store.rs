@@ -127,6 +127,9 @@ pub enum Nothing {
     NotAJournal,
     /// An empty journal directory.
     EmptyDirectory,
+    /// A segment that never finished starting (`*.fjl.part`: its header / base were never
+    /// acknowledged; the work is in the journal it was to continue, or in the editor).
+    UnfinishedStart,
 }
 
 /// Why recovery data may go (see the module docs).

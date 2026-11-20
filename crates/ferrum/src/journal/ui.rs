@@ -99,6 +99,20 @@ pub fn deleted_message(removed: usize, in_use: usize) -> String {
     s
 }
 
+/// The result of "Delete Recovery Data", as it really happened: files removed (this
+/// window's dropped histories included), kept because another window uses them, that could
+/// not be removed, and documents of this window whose history could not be removed.
+pub fn deleted_report(removed: usize, in_use: usize, failed: usize, history: &[(String, String)]) -> String {
+    let mut s = deleted_message(removed, in_use);
+    if failed > 0 {
+        s.push_str(&format!(" {failed} file{} could not be deleted.", if failed == 1 { "" } else { "s" }));
+    }
+    for (title, why) in history {
+        s.push_str(&format!(" The history of '{title}' could not be removed: {why}."));
+    }
+    s
+}
+
 pub fn leftovers_message(n: usize) -> String {
     if n == 1 { "1 file has unsaved changes from a previous session.".into() } else { format!("{n} files have unsaved changes from a previous session.") }
 }
@@ -140,6 +154,11 @@ pub fn register(c: &mut CommandRegistry) {
     c.register(Command::new("ferrum.journal.retry", "Retry Crash Recovery", |wb, _cx, _args| {
         wb.journal.retry(&wb.docs);
     }).hidden());
+    // "Retry" on the result of a Delete Recovery Data that partly failed: the user's press
+    // repeats the deletion they confirmed.
+    c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, _args| {
+        wb.journal.delete_recovery_data(&mut wb.docs);
+    }).hidden());
     c.register(
         Command::new("ferrum.journal.deleteRecoveryData", "Delete Recovery Data", |wb, cx, _args| {
             let live = wb.journal.live_count();
@@ -165,8 +184,10 @@ pub fn register(c: &mut CommandRegistry) {
 
 /// Test-only commands (scripted mode).
 pub fn register_test(c: &mut CommandRegistry) {
-    c.register(Command::new("workbench.test.journalFlush", "Journal: Flush Now", |wb, _cx, _args| {
+    c.register(Command::new("workbench.test.journalFlush", "Journal: Flush Now", |wb, cx, _args| {
         wb.journal.flush(&mut wb.docs, true);
+        // What the writer answered is handled as the event loop would (a wake).
+        on_wake(wb, cx);
     }).test_only());
     c.register(Command::new("workbench.test.crashAt", "Journal: Crash At", |_wb, _cx, args| {
         super::faults::arm(args.get("point").and_then(Value::as_str));
@@ -222,6 +243,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         }
         if n.check {
             actions.push(ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({})));
+        }
+        if n.retry_delete {
+            actions.push(ToastAction::new("Retry", "ferrum.journal.deleteRecoveryDataRetry", json!({})));
         }
         let level = if n.warning { Level::Warning } else { Level::Info };
         if actions.is_empty() {

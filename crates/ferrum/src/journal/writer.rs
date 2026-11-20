@@ -111,6 +111,8 @@ pub enum Msg {
     Remove { files: Vec<Target>, reason: Reason },
     /// Remove these leftovers unless another process holds them; answers with `Event::Removed`.
     RemoveUnlocked { files: Vec<PathBuf>, reason: Reason, tag: u64 },
+    /// Remove these files this window holds (locked by us); answers with `Event::Removed`.
+    RemoveHeld { files: Vec<Target>, reason: Reason, tag: u64 },
     /// Everything written so far made durable; then `ack`.
     Sync { ack: Option<Sender<()>> },
     /// Delete every journal file under `root` that no live session holds (this session's
@@ -133,8 +135,14 @@ pub enum Event {
     Rotated { key: u64, salt: u64 },
     /// The rotation to `salt` failed: the old segment stays live.
     RotationFailed { key: u64, salt: u64, detail: String },
-    /// A removal the UI asked for finished: files removed, files skipped (in use).
-    Removed { tag: u64, removed: usize, in_use: usize },
+    /// A removal the UI asked for finished: files removed, files skipped (in use), files
+    /// that could not be removed (an error: they are still there).
+    Removed { tag: u64, removed: usize, in_use: usize, failed: usize },
+    /// A rotation's old segment (successor `salt`) was removed (`gone`) or not (`detail`).
+    Superseded { key: u64, salt: u64, gone: bool, detail: String },
+    /// The file of `key`'s live segment is not the one it created (removed or replaced by
+    /// someone else): nothing written to it is recovery data any more.
+    Unlinked { key: u64, salt: u64, detail: String },
     /// A folder of ours that others can read (never changed by us).
     Exposed { path: PathBuf },
     /// The writer thread panicked.
@@ -231,7 +239,10 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                                 faults::hit("journal.rotateBeforeRemove");
                                 let Open { file, path, .. } = o;
                                 let file = file.into_inner().ok();
-                                store::remove(vec![Target { path, handle: file }], &Reason::Covered(CoverProof::durable_successor(&new.path)), &stats);
+                                let r = store::remove(vec![Target { path, handle: file }], &Reason::Covered(CoverProof::durable_successor(&new.path)), &stats);
+                                let res = r.first().map_or(store::Removal::Missing, |x| x.1);
+                                let gone = matches!(res, store::Removal::Gone | store::Removal::Missing);
+                                events(Event::Superseded { key, salt, gone, detail: if gone { String::new() } else { format!("the old recovery file could not be deleted ({res:?})") } });
                             }
                             open.insert(key, new);
                             events(Event::Rotated { key, salt });
@@ -317,14 +328,26 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     store::remove(files, &reason, &stats);
                 }
                 Msg::RemoveUnlocked { files, reason, tag } => {
-                    let (removed, in_use) = remove_unlocked(files, &reason, &stats);
-                    events(Event::Removed { tag, removed, in_use });
+                    let (removed, in_use, failed) = remove_unlocked_counted(files, &reason, &stats);
+                    events(Event::Removed { tag, removed, in_use, failed });
+                }
+                Msg::RemoveHeld { files, reason, tag } => {
+                    let r = store::remove(files, &reason, &stats);
+                    let removed = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let failed = r.iter().filter(|x| x.1 == store::Removal::Failed).count();
+                    events(Event::Removed { tag, removed, in_use: 0, failed });
                 }
                 Msg::Sync { ack } => acks.extend(ack),
                 Msg::DeleteUnlocked { root, tag } => {
+                    // Leftovers this window adopted and still holds (locked by us): deleted
+                    // here, never counted as "in use by another window".
+                    let reason = Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData));
+                    let own: Vec<Target> = adopt.drain(..).flat_map(|(_, _, f)| f).collect();
+                    let r = store::remove(own, &reason, &stats);
+                    let (r0, f0) = (r.iter().filter(|x| x.1 == store::Removal::Gone).count(), r.iter().filter(|x| x.1 == store::Removal::Failed).count());
                     let mine: Vec<PathBuf> = open.values().map(|o| o.path.clone()).collect();
-                    let (removed, in_use) = delete_unlocked(&root, &mine, &stats);
-                    events(Event::Removed { tag, removed, in_use });
+                    let (removed, in_use, failed) = delete_unlocked_counted(&root, &mine, &stats);
+                    events(Event::Removed { tag, removed: removed + r0, in_use, failed: failed + f0 });
                 }
                 Msg::Stop { ack } => stop = Some(ack),
             }
@@ -333,11 +356,15 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
             }
         }
         for (key, o) in open.iter_mut() {
-            if o.unsynced
-                && !o.failed
-                && let Err(e) = sync(o, &stats)
-            {
-                fail(o, *key, &e, &stats, &*events);
+            if o.unsynced && !o.failed {
+                if let Err(e) = sync(o, &stats) {
+                    fail(o, *key, &e, &stats, &*events);
+                } else if !still_named(o.file.get_ref(), &o.path) {
+                    // Removed / replaced by someone else: what it holds is no recovery data.
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    o.failed = true;
+                    events(Event::Unlinked { key: *key, salt: o.salt, detail: o.path.display().to_string() });
+                }
             }
         }
         // Adopted leftovers go once the journal holding their work is durable.
@@ -380,13 +407,22 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         return Err((Cause::Start, std::io::Error::other("simulated failure")));
     }
     let rep = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
+    // The segment is created as `<name>.fjl.part` (scans never look at it), locked,
+    // written and fsynced, checked to still be the file at that name, and only then renamed
+    // to `<name>.fjl`: no other window ever sees a journal before it is one, so the
+    // create -> lock window cannot make another scan class it "not a journal".
     let mut path = dir.join(&name);
+    let mut part = part_path(&path);
     let mut file = None;
     for k in 0..8 {
         if k > 0 {
             path = dir.join(format!("{}-{k}.fjl", name.trim_end_matches(".fjl")));
+            part = part_path(&path);
         }
-        match ferrum_platform::private::create_new_private(&path) {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue; // the name is taken
+        }
+        match ferrum_platform::private::create_new_private(&part) {
             Ok(f) => {
                 file = Some(f);
                 break;
@@ -400,8 +436,12 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     // used at all (Windows: an unlocked journal could be recovered or deleted by another
     // window while this one writes it).
     if let Err(e) = file.try_lock().map_err(std::io::Error::from) {
-        store::remove(vec![Target { path, handle: Some(file) }], &Reason::Nothing(Nothing::NotAJournal), stats);
+        store::remove(vec![Target { path: part, handle: Some(file) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
         return Err((Cause::Lock, e));
+    }
+    // Locked: is it still the file at that name (nobody removed / replaced it meanwhile)?
+    if !still_named(&file, &part) {
+        return Err((Cause::Unlinked, std::io::Error::other("the new recovery file was removed while it was being created")));
     }
     let created = (|| {
         let mut file = BufWriter::with_capacity(64 << 10, file);
@@ -417,6 +457,17 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         stats.fsyncs.fetch_add(1, Ordering::Relaxed);
         Ok::<_, std::io::Error>((file, w))
     })();
+    // Durable: it becomes a journal (renamed under its final name, still locked).
+    let created = created.and_then(|(file, w)| {
+        if !still_named(file.get_ref(), &part) {
+            return Err(std::io::Error::other("the new recovery file was removed while it was being written"));
+        }
+        std::fs::rename(&part, &path)?;
+        if !still_named(file.get_ref(), &path) {
+            return Err(std::io::Error::other("the new recovery file was replaced while it was being renamed"));
+        }
+        Ok((file, w))
+    });
     match created {
         Ok((file, w)) => {
             store::sync_dir(&dir);
@@ -426,9 +477,44 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         }
         Err(e) => {
             // Never acknowledged and it holds no op: it is not a journal of any work.
-            store::remove(vec![Target::path(&path)], &Reason::Nothing(Nothing::NotAJournal), stats);
+            store::remove(vec![Target::path(&part)], &Reason::Nothing(Nothing::UnfinishedStart), stats);
             Err((Cause::Start, e))
         }
+    }
+}
+
+/// `<name>.fjl` -> `<name>.fjl.part` (a segment being started).
+pub fn part_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(".");
+    s.push(PART_EXT);
+    PathBuf::from(s)
+}
+
+/// Is `f` (still) the file named `p`? Unix: same device and inode. Elsewhere: the name
+/// still exists
+fn still_named(f: &File, p: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
+    same_file_identity(file_id(&a), file_id(&b))
+}
+
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Pure: identities (device, inode) compare equal; unknown identities (a platform without
+/// them) count as the same file once both names resolved.
+pub fn same_file_identity(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
     }
 }
 
@@ -509,6 +595,13 @@ fn retire(mut o: Open, reason: &Reason, stats: &Stats) {
 
 /// Lock each file (skipping what another process holds) and remove the rest.
 pub fn remove_unlocked(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize) {
+    let (removed, in_use, _) = remove_unlocked_counted(files, reason, stats);
+    (removed, in_use)
+}
+
+/// [`remove_unlocked`], also counting the files that could not be removed (an error, not
+/// "in use": they are still there and the user is told).
+pub fn remove_unlocked_counted(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize, usize) {
     let mut targets = Vec::new();
     let mut in_use = 0;
     for p in files {
@@ -519,29 +612,45 @@ pub fn remove_unlocked(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (
             Err(_) => in_use += 1,
         }
     }
-    let removed = store::remove(targets, reason, stats).iter().filter(|r| r.1 == store::Removal::Gone).count();
-    (removed, in_use)
+    let r = store::remove(targets, reason, stats);
+    let removed = r.iter().filter(|r| r.1 == store::Removal::Gone).count();
+    let failed = r.iter().filter(|r| r.1 == store::Removal::Failed).count();
+    (removed, in_use, failed)
 }
 
 /// Every journal file below `root` that no live session holds (bounded: 20k folders);
 /// `mine`: this session's live journals (skipped: rotated by the UI instead).
 pub fn delete_unlocked(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize) {
-    let (mut removed, mut in_use) = (0, 0);
-    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0) };
+    let (removed, in_use, _) = delete_unlocked_counted(root, mine, stats);
+    (removed, in_use)
+}
+
+/// [`delete_unlocked`] with the count of files that could not be removed. Segments being
+/// started (`*.fjl.part`) that no live session holds go too (they may hold a snapshot).
+pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize, usize) {
+    let (mut removed, mut in_use, mut failed) = (0, 0, 0);
+    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0, 0) };
     for d in dirs.flatten().take(20_000) {
         let Ok(ft) = d.file_type() else { continue };
         if !ft.is_dir() {
             continue;
         }
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
-        let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl") && !mine.contains(p)).collect();
+        let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl" || e == PART_EXT) && !mine.contains(p)).collect();
         let empty = ps.is_empty();
-        let (r, u) = remove_unlocked(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
+        let (r, u, f) = remove_unlocked_counted(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
         removed += r;
         in_use += u;
+        failed += f;
         if empty {
             store::remove_dir_if_empty(&d.path());
         }
     }
-    (removed, in_use)
+    (removed, in_use, failed)
 }
+
+/// The extension of a segment being started (`<name>.fjl.part`): renamed to `<name>.fjl`
+/// once its header and base are durable and it is locked (scanners never see a
+/// journal before it is one).
+pub const PART_EXT: &str = "part";
+

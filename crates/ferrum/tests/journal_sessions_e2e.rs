@@ -208,7 +208,10 @@ fn rotation_failure_keeps_the_old_segment_live() {
     let (code, err, d) = run(&e, &s, &[&fs]);
     assert_eq!(code, CRASH, "{err}");
     assert!(d["journal"]["rotationFailures"].as_u64().unwrap_or(0) >= 1, "{}", d["journal"]);
-    assert_eq!(d["journal"]["protectionOff"], json!([]), "writing never stopped");
+    // The failure is shown ("Recovery off", told once) — the old segment
+    // still being written (up to its cap) is never presented as protection.
+    assert_eq!(d["journal"]["protectionOff"][0]["cause"], json!("Rotate"), "{}", d["journal"]);
+    assert!(toasts(&d).iter().any(|t| t.starts_with("Crash recovery is not available for 'a.txt': a new recovery data file could not be started")), "{:?}", toasts(&d));
     let last = doc_text(&d, "a.txt").unwrap();
     assert!(last.starts_with("LAST"), "{last:?}");
     let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);

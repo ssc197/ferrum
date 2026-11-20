@@ -248,6 +248,102 @@ fn file_size_limit_is_a_write_error_not_a_kill() {
 
 // ----------------------------------------------------------------
 
+fn status_has_recovery_off(d: &Value) -> bool {
+    d["status"].as_array().is_some_and(|s| s.contains(&json!("Recovery off")))
+}
+
+/// inverted) Write failure, Retry whose new segment cannot be started: still "Recovery off",
+/// listed as unprotected, told again; a later Retry that works restores protection.
+#[test]
+fn failed_retry_stays_recovery_off_and_says_so() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let d0 = e.root.join("first.json");
+    let s = format!(
+        "settle\ntype FIRST_\n{FLUSH}\ncmd workbench.test.crashAt {{\"point\": \"journal.writeError\"}}\ntype SECOND_\n{FLUSH}\nsettle\nwait 300\nsettle\ndump-state {}\ncmd workbench.test.crashAt {{\"point\": \"journal.startError\"}}\ncmd ferrum.journal.retry\nsettle\ntype AFTER_RETRY_\n{FLUSH}\nsettle\nwait 300\nsettle\ncmd workbench.test.crashAt {{}}\ntype MORE_\n{FLUSH}\nsettle\nwait 300\nsettle\nDUMP\ncmd ferrum.journal.retry\nsettle\nwait-for 5000 /journal/protectionOff == []\ntype PROTECTED_AGAIN_\n{FLUSH}\nsettle\ncrash\n",
+        d0.display()
+    );
+    let (code, err, d) = run(&e, &s, &[&fs]);
+    assert_eq!(code, CRASH, "{err}");
+    let first: Value = serde_json::from_str(&std::fs::read_to_string(&d0).unwrap_or_default()).unwrap_or(Value::Null);
+    assert!(first["journal"]["protectionOff"].as_array().is_some_and(|a| !a.is_empty()), "the write failure was shown");
+    assert!(d["journal"]["protectionOff"].as_array().is_some_and(|a| !a.is_empty()), "after the failed retry: still off: {}", d["journal"]);
+    assert!(status_has_recovery_off(&d), "{}", d["status"]);
+    assert_eq!(d["journal"]["segments"], json!([]), "never reported as protected");
+    assert_eq!(d["journal"]["invariant"], json!([]));
+    assert!(toasts(&d).iter().filter(|t| t.starts_with("Crash recovery is not available for 'a.txt'")).count() >= 1, "{:?}", toasts(&d));
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
+    assert!(doc_text(&d, "a.txt").unwrap_or_default().contains("PROTECTED_AGAIN_"), "the second Retry protects again: {:?}", doc_text(&d, "a.txt"));
+}
+
+/// Delete Recovery Data while this window's new segment cannot start: the result says the
+/// history of 'a.txt' could not be removed (and offers Retry); Retry once it works removes it.
+#[test]
+fn delete_recovery_data_reports_history_it_could_not_remove() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let s = format!(
+        "settle\ntype SECRET_PASSWORD_123\n{FLUSH}\nkey shift+ctrl+home\nkey backspace\ntype harmless\n{FLUSH}\ncmd workbench.test.crashAt {{\"point\": \"journal.startError\"}}\ncmd ferrum.journal.deleteRecoveryData\nadvance 500\nkey left\nkey enter\nsettle\nwait-for 10000 /notifications contains \"history\"\nsettle\nDUMP\ncmd workbench.test.crashAt {{}}\ncmd ferrum.journal.deleteRecoveryDataRetry\nsettle\nwait-for 10000 /notifications contains \"Deleted 1 recovery data file.\"\nsettle\nwait 300\ncrash\n"
+    );
+    let (code, err, d) = run(&e, &s, &[&fs]);
+    assert_eq!(code, CRASH, "{err}");
+    let t = toasts(&d);
+    assert!(
+        t.iter().any(|x| x.starts_with("Deleted 0 recovery data files. The history of 'a.txt' could not be removed: simulated failure.")),
+        "said plainly: {t:?} {}",
+        d["notifications"]
+    );
+    assert!(status_has_recovery_off(&d), "and protection is shown off: {}", d["status"]);
+    assert!(!e.journals_contain("SECRET_PASSWORD_123"), "the Retry removed the history: {:?}", e.journal_files());
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
+    assert_eq!(doc_text(&d, "a.txt").as_deref(), Some("harmlessbase\n"), "the work itself is still protected");
+}
+
+///  A rotation
+/// that keeps failing: told, shown off, and the journal stops at its cap.
+#[test]
+fn failing_rotation_is_told_and_bounded() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100, "ferrum.journal.maxSizeMB": 0.01}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let mut s = format!("settle\ntype x\n{FLUSH}\nsettle\ncmd workbench.test.crashAt {{\"point\": \"journal.startError\"}}\n");
+    let big = "z".repeat(2000);
+    for _ in 0..200 {
+        s.push_str(&format!("type {big}\nkey shift+ctrl+home\nkey backspace\n{FLUSH}\n"));
+    }
+    s.push_str("settle\nwait 300\nsettle\nDUMP\ncrash\n");
+    let (_, _, d) = run(&e, &s, &[&fs]);
+    let size: u64 = e.journal_files().iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).sum();
+    let total_cap = 16 * (0.01 * 1024.0 * 1024.0) as u64;
+    assert!(size <= total_cap, "bounded: {size} bytes against a total cap of {total_cap}");
+    assert!(toasts(&d).iter().any(|t| t.starts_with("Crash recovery is not available for 'a.txt'")), "told: {:?}", toasts(&d));
+    assert!(status_has_recovery_off(&d), "{}", d["status"]);
+    assert_eq!(d["journal"]["invariant"], json!([]));
+}
+
+/// The plain flow stays silent: edit, save, close, reopen: no prompt, no toast, no journal.
+#[test]
+fn plain_edit_save_close_reopen_has_no_prompts() {
+    let e = env(json!({}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let s = format!("settle\ntype hello\n{FLUSH}\nsettle\nDUMP\ncmd workbench.action.files.save\nsettle\nwait 300\ncmd workbench.action.closeActiveEditor\nsettle\n");
+    let (_, _, d) = run(&e, &s, &[&fs]);
+    assert_eq!(d["journal"]["invariant"], json!([]));
+    assert_eq!(d["journal"]["segments"].as_array().map(Vec::len), Some(1), "protected once confirmed");
+    let (_, _, d2) = run(&e, "settle\nwait 1500\nsettle\nDUMP\n", &[&fs]);
+    assert!(d2["modal"].is_null() && toasts(&d2).is_empty(), "{:?}", toasts(&d2));
+    assert!(e.journal_files().is_empty());
+}
+
+// ----------------------------------------------------------------
+
 /// Six batches typed, then one bit flipped two thirds into the journal: a damaged restore.
 fn damaged_restore_env() -> (Env, PathBuf, String) {
     let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));

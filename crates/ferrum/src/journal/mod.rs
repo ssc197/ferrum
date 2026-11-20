@@ -195,6 +195,33 @@ struct DocJ {
     /// until the user chooses Keep or Discard.
     damaged_origin: u64,
     held_original: Vec<Target>,
+    /// Protection is off and a new segment (salt) is on its way: shown off until the writer
+    /// confirms it (Started / Rotated), off again if it fails.
+    awaiting: Option<u64>,
+    /// The rotation (salt) Delete Recovery Data asked for (its result is reported).
+    fresh: Option<u64>,
+    /// Writing the live segment failed (the writer writes nothing more to it).
+    seg_failed: bool,
+}
+
+/// The result of one "Delete Recovery Data", reported once every part of it answered.
+#[derive(Default)]
+struct DeleteReport {
+    removed: usize,
+    in_use: usize,
+    failed: usize,
+    /// Removal answers (`Event::Removed`) still awaited.
+    parts: usize,
+    /// This window's documents whose history is being dropped (a fresh segment).
+    fresh: HashMap<DocId, String>,
+    /// Documents whose history could not be removed: (title, why).
+    history: Vec<(String, String)>,
+}
+
+/// The most one live segment may grow to without a successful rotation (4 x the rotation
+/// threshold; at most half the recovery read limit).
+fn live_cap(cfg: Config, doc_len: u64) -> u64 {
+    cfg.max_doc_bytes.max(2 * doc_len).saturating_mul(4).min(READ_CAP / 2)
 }
 
 /// What the user decides about a recovery (toast buttons, by token).
@@ -302,11 +329,13 @@ pub struct Notice {
     pub retry: bool,
     /// Offer "Check for Recoverable Files".
     pub check: bool,
+    /// Offer "Retry" of Delete Recovery Data (part of it failed).
+    pub retry_delete: bool,
 }
 
 /// What a finished removal was for.
 enum Purpose {
-    DeleteRecoveryData,
+    DeleteRecoveryData(Box<DeleteReport>),
     Quiet,
 }
 
@@ -383,6 +412,8 @@ pub struct Journal {
     /// "Don't Save" / "Replace" presses of the workbench's prompts, per document: the only
     /// way a dirty document's journal goes when it is closed ([`store::UserProof`]).
     pressed: HashMap<DocId, Choice>,
+    /// Segment sizes the invariant check saw last (a protected segment never shrinks).
+    inv_seen: Mutex<HashMap<PathBuf, u64>>,
 }
 
 pub fn private_state_dir() -> bool {
@@ -427,6 +458,7 @@ impl Journal {
                 text: format!("Recovery data is stored in '{}', outside your user profile: other users may be able to read it.", state_dir().display()),
                 retry: false,
                 check: false,
+                retry_delete: false,
             });
         }
         j
@@ -472,6 +504,7 @@ impl Journal {
             private_state: true,
             forced_off: false,
             pressed: HashMap::new(),
+            inv_seen: Mutex::new(HashMap::new()),
         };
         if cfg.enabled {
             j.start_thread();
@@ -742,7 +775,8 @@ impl Journal {
             // (never retried, so no timer keeps firing).
             return d.load != crate::docs::LoadState::Loading;
         }
-        let live_total: u64 = self.docs.values().filter_map(|j| j.seg.as_ref().map(|s| s.bytes)).sum();
+        // (A segment being rotated away counts with its successor's size: see the live cap.)
+        let live_total: u64 = self.docs.values().filter_map(|j| j.seg.as_ref().map(|s| j.rotating.as_ref().map_or(s.bytes, |r| r.bytes.min(s.bytes)))).sum();
         let mut tell: Option<(Cause, String, String)> = None;
         let j = {
             let key = &mut self.next_key;
@@ -753,9 +787,38 @@ impl Journal {
                 DocJ { key: *key, ..Default::default() }
             })
         };
-        if j.off.is_some() && j.want != Some(Want::Retry) {
-            // Not protected (the user was told): keep the op log's backlog bounded.
+        // Not protected (the user was told): keep the op log's backlog bounded. Except: a new
+        // segment is on its way (Retry, Delete Recovery Data) or awaited; after a failed
+        // rotation the old segment is still live and keeps being written, up to the cap.
+        let rotate_off = matches!(j.off, Some((Cause::Rotate, _))) && j.seg.is_some();
+        if j.off.is_some() && j.awaiting.is_none() && !rotate_off && !matches!(j.want, Some(Want::Retry | Want::Fresh)) {
             let _ = d.buffer.take_committed().count();
+            return true;
+        }
+        // The caps hold for LIVE growth too (a rotation that keeps failing must not grow a
+        // journal without bound): past them nothing more is appended, the user is told once.
+        // (4 x the rotation threshold: a rotation in flight normally completes long before;
+        // one that never answers does not lift the cap. A new segment the user asked for —
+        // Retry, Delete Recovery Data — or one awaited is let through.)
+        // During a rotation the writer appends to whichever segment is live: the new one,
+        // once it started (its own, small size counts).
+        let cur = j.seg.as_ref().map(|s| j.rotating.as_ref().map_or(s.bytes, |r| r.bytes.min(s.bytes)));
+        if let Some(cur) = cur
+            && !matches!(j.want, Some(Want::Retry | Want::Fresh))
+            && j.awaiting.is_none()
+            && (cur > live_cap(cfg, d.buffer.len_bytes() as u64) || live_total > cfg.max_total_bytes)
+        {
+            let _ = d.buffer.take_committed().count();
+            let (cause, detail, why) = if live_total > cfg.max_total_bytes {
+                let mb = cfg.max_total_bytes >> 20;
+                (Cause::Limit, format!("{mb} MB"), format!("the recovery data limit ({mb} MB) is reached"))
+            } else {
+                let mb = (live_cap(cfg, d.buffer.len_bytes() as u64) as f64 / (1 << 20) as f64).max(0.01);
+                (Cause::Limit, format!("{mb:.2} MB"), format!("its recovery data reached its size limit ({mb:.2} MB) and could not be rotated"))
+            };
+            j.off = Some((cause, detail));
+            let title = d.title();
+            self.tell(cause, &title, &why);
             return true;
         }
         if j.seg.is_none() && j.rotating.is_none() {
@@ -790,7 +853,10 @@ impl Journal {
                 };
                 let (pred, link) = j.link.take().unwrap_or((0, LinkKind::None));
                 let (seg, start) = start_segment(&root, j, d, base, pred, link);
-                j.off = None;
+                // Still "off" (if it was) until the writer confirms this segment.
+                if j.off.is_some() {
+                    j.awaiting = Some(seg.salt);
+                }
                 j.want = None;
                 if tx.send(Msg::Start { key: j.key, seg: Box::new(start) }).is_err() {
                     return true;
@@ -867,8 +933,15 @@ impl Journal {
                 let old_salt = old.salt;
                 let (seg, start) = start_segment(&root, j, d, base, old_salt, if rebind { LinkKind::Rebind } else { LinkKind::Rotation });
                 let rec = rebind.then(|| PathRecord { path: d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), raw: d.path().map(RawPath::of) });
+                let salt = seg.salt;
                 if tx.send(Msg::Rotate { key: j.key, seg: Box::new(start), rebind: rec }).is_ok() {
                     j.rotating = Some(seg);
+                    if j.off.is_some() {
+                        j.awaiting = Some(salt); // off until this segment is confirmed
+                    }
+                    if j.want == Some(Want::Fresh) {
+                        j.fresh = Some(salt);
+                    }
                 }
                 j.want = None;
             } else if wanted {
@@ -882,7 +955,7 @@ impl Journal {
     fn tell(&mut self, cause: Cause, title: &str, why: &str) {
         if self.told.insert(cause) {
             let text = if title.is_empty() { format!("Crash recovery is not available: {why}.") } else { ui::unavailable_message(title, why) };
-            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false });
+            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false, retry_delete: false });
             self.wake();
         }
     }
@@ -913,11 +986,18 @@ impl Journal {
         for ev in evs {
             use writer::Event as E;
             match ev {
+                // Protection is a POSITIVE confirmation of the current segment (Started /
+                // Rotated); every failure event turns it off (and tells the user once).
                 E::Started { key, salt } => {
                     if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
                         && let Some(s) = j.seg.as_mut().filter(|s| s.salt == salt)
                     {
                         s.confirmed = true;
+                        if j.awaiting == Some(salt) {
+                            j.awaiting = None;
+                            j.off = None;
+                            changed = true;
+                        }
                     }
                 }
                 E::StartFailed { key, salt, cause, detail } => {
@@ -929,12 +1009,18 @@ impl Journal {
                         if j.rotating.as_ref().is_some_and(|s| s.salt == salt) {
                             j.rotating = None;
                         }
+                        if j.awaiting == Some(salt) {
+                            j.awaiting = None;
+                        }
                     }
                     self.set_off(docs, id, cause, &detail);
                     changed = true;
                 }
                 E::WriteFailed { key, detail } => {
                     let Some(&id) = self.keys.get(&key) else { continue };
+                    if let Some(j) = self.docs.get_mut(&id) {
+                        j.seg_failed = true;
+                    }
                     self.set_off(docs, id, Cause::Write, &detail);
                     changed = true;
                 }
@@ -947,23 +1033,72 @@ impl Journal {
                             s.confirmed = true;
                         }
                         j.seg = s;
-                        j.off = None;
+                        // Protected again only by the segment started AFTER the protection
+                        // went off (from the text as it was then): one sent earlier misses
+                        // what was dropped meanwhile.
+                        if j.awaiting == Some(salt) || matches!(j.off, Some((Cause::Rotate, _))) {
+                            j.off = None;
+                        }
+                        j.awaiting = None;
+                        j.seg_failed = false;
+                        j.rotate_floor = 0;
                         changed = true;
                     }
                 }
-                E::RotationFailed { key, salt, .. } => {
-                    if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
-                        && j.rotating.as_ref().is_some_and(|s| s.salt == salt)
+                E::RotationFailed { key, salt, detail } => {
+                    let Some(&id) = self.keys.get(&key) else { continue };
+                    let Some(j) = self.docs.get_mut(&id).filter(|j| j.rotating.as_ref().is_some_and(|s| s.salt == salt)) else { continue };
+                    j.rotating = None;
+                    if j.awaiting == Some(salt) {
+                        j.awaiting = None;
+                    }
+                    let fresh_failed = j.fresh.take() == Some(salt);
+                    // Back off: no new attempt until the journal doubled (events, no timer).
+                    j.rotate_floor = j.seg.as_ref().map_or(0, |s| s.bytes.saturating_mul(2).max(1 << 20));
+                    // A failed segment and no new one: nothing is written at all.
+                    let cause = if j.seg_failed { Cause::Write } else { Cause::Rotate };
+                    if fresh_failed {
+                        self.fresh_result(id, Err(detail.clone()));
+                    }
+                    // Off (shown, told once per cause) — the old segment may still be written,
+                    // up to the cap, but the protection the user sees is never assumed.
+                    self.set_off(docs, id, cause, &detail);
+                    changed = true;
+                }
+                E::Removed { tag, removed, in_use, failed } => {
+                    match self.purposes.get_mut(&tag) {
+                        Some(Purpose::DeleteRecoveryData(r)) => {
+                            r.removed += removed;
+                            r.in_use += in_use;
+                            r.failed += failed;
+                            r.parts = r.parts.saturating_sub(1);
+                            changed |= self.finish_delete(tag);
+                        }
+                        Some(Purpose::Quiet) => {
+                            self.purposes.remove(&tag);
+                        }
+                        None => {}
+                    }
+                }
+                E::Unlinked { key, salt, detail } => {
+                    let Some(&id) = self.keys.get(&key) else { continue };
+                    if let Some(j) = self.docs.get_mut(&id)
+                        && j.seg.as_ref().is_some_and(|s| s.salt == salt)
                     {
-                        j.rotating = None;
-                        // Back off: no new attempt until the journal doubled (events, no timer).
-                        j.rotate_floor = j.seg.as_ref().map_or(0, |s| s.bytes.saturating_mul(2).max(1 << 20));
+                        j.seg_failed = true;
                     }
+                    self.set_off(docs, id, Cause::Unlinked, &detail);
+                    changed = true;
                 }
-                E::Removed { tag, removed, in_use } => {
-                    if let Some(Purpose::DeleteRecoveryData) = self.purposes.remove(&tag) {
-                        self.notices.push(Notice { warning: false, text: ui::deleted_message(removed, in_use), retry: false, check: false });
-                        changed = true;
+                E::Superseded { key, salt, gone, detail } => {
+                    // The old segment of a rotation: for Delete Recovery Data, whether its
+                    // history really went.
+                    if let Some(&id) = self.keys.get(&key)
+                        && let Some(j) = self.docs.get_mut(&id)
+                        && j.fresh == Some(salt)
+                    {
+                        j.fresh = None;
+                        changed |= self.fresh_result(id, if gone { Ok(()) } else { Err(detail) });
                     }
                 }
                 E::Exposed { path } => {
@@ -974,6 +1109,7 @@ impl Journal {
                             text: format!("The recovery data folder '{}' can be read by other users (its permissions were left as they are).", path.display()),
                             retry: false,
                             check: false,
+                            retry_delete: false,
                         });
                         changed = true;
                     }
@@ -985,6 +1121,16 @@ impl Journal {
                     for id in ids {
                         self.set_off(docs, id, Cause::Writer, &detail);
                     }
+                    // Nothing more will answer: report what is known.
+                    let tags: Vec<u64> = self.purposes.keys().copied().collect();
+                    for tag in tags {
+                        if let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.get_mut(&tag) {
+                            let titles: Vec<String> = r.fresh.drain().map(|(_, t)| t).collect();
+                            r.history.extend(titles.into_iter().map(|t| (t, "the recovery writer stopped".to_string())));
+                            r.parts = 0;
+                            self.finish_delete(tag);
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -992,9 +1138,81 @@ impl Journal {
         changed
     }
 
+    /// One of this window's documents had its history dropped (Ok) or not (Err: why) for a
+    /// Delete Recovery Data: recorded in its report (which is finished when complete).
+    fn fresh_result(&mut self, id: DocId, r: Result<(), String>) -> bool {
+        let Some(tag) = self.purposes.iter().find_map(|(t, p)| matches!(p, Purpose::DeleteRecoveryData(d) if d.fresh.contains_key(&id)).then_some(*t)) else { return false };
+        if let Some(Purpose::DeleteRecoveryData(d)) = self.purposes.get_mut(&tag) {
+            let title = d.fresh.remove(&id).unwrap_or_default();
+            match r {
+                Ok(()) => d.removed += 1,
+                Err(why) => d.history.push((title, why)),
+            }
+        }
+        self.finish_delete(tag)
+    }
+
+    /// Report a Delete Recovery Data once every part answered (true: a notice was added).
+    fn finish_delete(&mut self, tag: u64) -> bool {
+        let done = matches!(self.purposes.get(&tag), Some(Purpose::DeleteRecoveryData(r)) if r.parts == 0 && r.fresh.is_empty());
+        if !done {
+            return false;
+        }
+        let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.remove(&tag) else { return false };
+        let failed = r.failed > 0 || !r.history.is_empty();
+        self.notices.push(Notice { warning: failed, text: ui::deleted_report(r.removed, r.in_use, r.failed, &r.history), retry: false, check: false, retry_delete: failed });
+        self.wake();
+        true
+    }
+
     /// Messages for the user (drained by `ui`).
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// THE protection state of a document — the only place it is derived: protected exactly
+    /// when the writer CONFIRMED its current segment durable (`Started` / `Rotated`) and no
+    /// failure event came since (start, write, rotation, unlink, size cap, writer death all
+    /// set `off`; only a confirmation of a new segment clears it). The status item, the dump
+    /// and the invariant check all read this.
+    pub fn protected(&self, id: DocId) -> bool {
+        self.cfg.enabled && self.tx.is_some() && self.docs.get(&id).is_some_and(|j| j.off.is_none() && !j.seg_failed && j.seg.as_ref().is_some_and(|s| s.confirmed))
+    }
+
+    /// The invariant (checked by tests through dump-state, and by debug builds): every
+    /// document [`Journal::protected`] says is protected has a durable, locked, growing
+    /// segment on disk. Returns the violations (empty: it holds). Does file IO: not for
+    /// the hot path.
+    pub fn invariant_violations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = self.inv_seen.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, j) in &self.docs {
+            if !self.protected(*id) {
+                continue;
+            }
+            let Some(s) = j.seg.as_ref() else { continue };
+            let len = match std::fs::symlink_metadata(&s.path) {
+                Ok(m) if m.is_file() => m.len(),
+                _ => {
+                    out.push(format!("{}: protected but its segment is missing", s.path.display()));
+                    continue;
+                }
+            };
+            if len < FRAME_OVERHEAD as u64 {
+                out.push(format!("{}: protected but its segment holds no header", s.path.display()));
+            }
+            if let Ok(f) = ferrum_platform::private::open_private_read(&s.path)
+                && f.try_lock_shared().is_ok()
+            {
+                let _ = f.unlock();
+                out.push(format!("{}: protected but its segment is not locked", s.path.display()));
+            }
+            let prev = seen.insert(s.path.clone(), len).unwrap_or(0);
+            if len < prev {
+                out.push(format!("{}: protected but its segment shrank ({prev} -> {len} bytes)", s.path.display()));
+            }
+        }
+        out
     }
 
     /// Documents whose protection is off (status item).
@@ -1008,7 +1226,8 @@ impl Journal {
     }
 
     /// "Retry": try again to protect every unprotected document (a new journal from its
-    /// current text; the writer thread is restarted if it died).
+    /// current text; the writer thread is restarted if it died). The document stays "off"
+    /// (shown) until the writer confirms the new segment; a failure tells the user again.
     pub fn retry(&mut self, docs: &DocStore) {
         if self.tx.is_none() && self.cfg.enabled {
             self.start_thread();
@@ -1017,12 +1236,10 @@ impl Journal {
         let ids: Vec<DocId> = self.docs.iter().filter(|(_, j)| j.off.is_some()).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(j) = self.docs.get_mut(&id) {
-                j.off = None;
-                if j.seg.is_some() {
-                    j.want = Some(Want::Retry);
-                } else {
+                if j.seg.is_none() {
                     j.base = None; // start from the current text
                 }
+                j.want = Some(Want::Retry);
             }
             if docs.get(id).is_some_and(Document::is_dirty) {
                 self.note_edit(id);
@@ -1126,14 +1343,19 @@ impl Journal {
         {
             let _ = tx.send(Msg::Remove { files: held, reason: r.clone() });
         }
+        let mut fresh = None;
         if j.seg.take().is_some()
             && let Some(tx) = tx
         {
+            fresh = Some(if reason.is_some() { Ok(()) } else { Err("its recovery data was kept".to_string()) });
             let _ = tx.send(match reason {
                 Some(reason) => Msg::Close { key: j.key, reason },
                 None => Msg::Release { key: j.key },
             });
         }
+        j.fresh = None;
+        j.awaiting = None;
+        j.seg_failed = false;
         j.off = None;
         j.want = None;
         j.link = None;
@@ -1145,6 +1367,9 @@ impl Journal {
         }
         self.undecided.remove(&id);
         self.pending.retain(|x| *x != id);
+        if let Some(r) = fresh {
+            self.fresh_result(id, r);
+        }
     }
 
     /// A document was closed. Clean: its journal goes (`Nothing`). Dirty: only when the user
@@ -1173,7 +1398,10 @@ impl Journal {
                 } else {
                     Msg::Release { key: j.key }
                 };
+                let gone = matches!(msg, Msg::Close { .. });
                 let _ = tx.send(msg);
+                // A Delete Recovery Data waiting for this document's fresh segment.
+                self.fresh_result(id, if gone { Ok(()) } else { Err("it was closed and its recovery data kept".into()) });
             }
         }
     }
@@ -1377,8 +1605,8 @@ impl Journal {
                 let stats = self.stats.clone();
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
-                    let (removed, in_use) = writer::remove_unlocked(files, &reason, &stats);
-                    sink(writer::Event::Removed { tag, removed, in_use });
+                    let (removed, in_use, failed) = writer::remove_unlocked_counted(files, &reason, &stats);
+                    sink(writer::Event::Removed { tag, removed, in_use, failed });
                 });
             }
         }
@@ -1390,6 +1618,8 @@ impl Journal {
     /// (their history goes, their protection never lapses). The result is reported as a
     /// notice (how many were removed, how many skipped because other windows use them).
     pub fn delete_recovery_data(&mut self, docs: &mut DocStore) {
+        let reason = || Reason::User(UserProof::pressed(Choice::DeleteRecoveryData));
+        // Recovery data this window holds (locked by us: never "in use by another window").
         let mut held: Vec<Target> = std::mem::take(&mut self.held);
         let mut paths: Vec<PathBuf> = Vec::new();
         let tokens: Vec<u64> = self.actions.iter().filter(|(_, p)| !matches!(p, Pending::Restored { .. })).map(|(t, _)| *t).collect();
@@ -1400,39 +1630,51 @@ impl Journal {
                 _ => {}
             }
         }
+        for j in self.docs.values_mut() {
+            held.extend(std::mem::take(&mut j.held_original));
+            j.damaged_origin = 0;
+        }
         for l in self.leftovers.drain(..) {
             paths.extend(l.files);
         }
-        self.remove(held, Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)));
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        let mut rep = DeleteReport::default();
+        // This window's live journals: each continues in a fresh segment from the current
+        // text (the history goes, the protection stays); each result is reported.
         let live: Vec<DocId> = self.docs.iter().filter(|(_, j)| j.seg.is_some()).map(|(id, _)| *id).collect();
         for id in live {
             if let Some(j) = self.docs.get_mut(&id) {
                 j.want = Some(Want::Fresh);
             }
+            rep.fresh.insert(id, docs.get(id).map(|d| d.title()).unwrap_or_default());
             self.note_edit(id);
         }
-        self.flush(docs, false);
-        let tag = self.next_tag;
-        self.next_tag += 1;
-        self.purposes.insert(tag, Purpose::DeleteRecoveryData);
         let root = self.root.clone();
         match &self.tx {
             Some(tx) => {
+                rep.parts = 2 + usize::from(!paths.is_empty());
+                let _ = tx.send(Msg::RemoveHeld { files: held, reason: reason(), tag });
                 if !paths.is_empty() {
-                    let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason: Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)), tag: 0 });
+                    let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason: reason(), tag });
                 }
                 let _ = tx.send(Msg::DeleteUnlocked { root, tag });
             }
             None => {
+                rep.parts = 1;
                 let stats = self.stats.clone();
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
-                    let (r0, u0) = writer::remove_unlocked(paths, &Reason::User(UserProof::pressed(Choice::DeleteRecoveryData)), &stats);
-                    let (r, u) = writer::delete_unlocked(&root, &[], &stats);
-                    sink(writer::Event::Removed { tag, removed: r + r0, in_use: u + u0 });
+                    let h = store::remove(held, &reason(), &stats);
+                    let (r0, f0) = (h.iter().filter(|x| x.1 == store::Removal::Gone).count(), h.iter().filter(|x| x.1 == store::Removal::Failed).count());
+                    let (r1, u1, f1) = writer::remove_unlocked_counted(paths, &reason(), &stats);
+                    let (r2, u2, f2) = writer::delete_unlocked_counted(&root, &[], &stats);
+                    sink(writer::Event::Removed { tag, removed: r0 + r1 + r2, in_use: u1 + u2, failed: f0 + f1 + f2 });
                 });
             }
         }
+        self.purposes.insert(tag, Purpose::DeleteRecoveryData(Box::new(rep)));
+        self.flush(docs, false);
     }
 
     /// How many of this window's documents have live journals (for the confirmation).
@@ -1459,11 +1701,11 @@ impl Journal {
 
     pub fn dump(&self, docs: &DocStore) -> Value {
         let s = &self.stats;
-        // Only journals the writer confirmed and that are being written.
+        // Only journals the writer confirmed and that are being written (= `protected`).
         let segs: Vec<Value> = self
             .docs
             .iter()
-            .filter(|(_, j)| j.off.is_none())
+            .filter(|(id, _)| self.protected(**id))
             .filter_map(|(id, j)| {
                 j.seg.as_ref().filter(|g| g.confirmed).map(|g| json!({"doc": id, "title": docs.get(*id).map(|d| d.title()), "file": g.path.to_string_lossy(), "bytes": g.bytes, "ops": g.ops}))
             })
@@ -1472,12 +1714,14 @@ impl Journal {
         let mut undecided: Vec<DocId> = self.undecided.keys().copied().collect();
         undecided.sort_unstable();
         json!({
-            "enabled": self.enabled(),
+            "enabled": self.enabled() && self.cfg.enabled,
             "dir": self.root.to_string_lossy(),
             "intervalMs": self.cfg.interval.as_millis() as u64,
             "timerArmed": self.timer_armed,
             "pending": self.pending.len(),
             "segments": segs,
+            "invariant": self.invariant_violations(),
+            "heldOriginals": self.docs.values().map(|j| j.held_original.len()).sum::<usize>(),
             "protectionOff": off,
             "undecided": undecided,
             "leftovers": self.leftovers.len(),
@@ -1633,6 +1877,20 @@ struct DirInfo {
     disk: Option<(u64, u128)>,
 }
 
+/// A segment that never finished starting (`*.fjl.part`, left by a crash during its start):
+/// removed once nobody holds it and it is older than [`STALE_PART`] (a window creating one
+/// locks it right away and renames it within milliseconds).
+fn clean_stale_part(p: &Path, stats: &Stats) {
+    let Ok(f) = ferrum_platform::private::open_private_read(p) else { return };
+    let old = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= STALE_PART);
+    if old && f.try_lock().is_ok() {
+        store::remove(vec![Target { path: p.to_path_buf(), handle: Some(f) }], &Reason::Nothing(Nothing::UnfinishedStart), stats);
+    }
+}
+
+/// A `*.fjl.part` older than this, that nobody holds, never becomes a journal.
+const STALE_PART: Duration = Duration::from_secs(600);
+
 /// A quick look at one journal directory (headers and times, no recovery). None: nothing
 /// usable (empty: removed; live elsewhere; planted).
 fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
@@ -1646,6 +1904,10 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     for e in rd.flatten().take(restore::MAX_FILES_PER_DIR) {
         let p = e.path();
         any = true;
+        if p.extension().is_some_and(|x| x == writer::PART_EXT) {
+            clean_stale_part(&p, stats);
+            continue;
+        }
         if p.extension().is_none_or(|x| x != "fjl") {
             continue;
         }
@@ -1654,8 +1916,10 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
             return None; // a live session holds a journal of this document
         }
         let mtime = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-        headerless = headerless.max(Some(mtime));
         let h = ferrum_text::oplog::JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
+        if h.is_none() {
+            headerless = headerless.max(Some(mtime));
+        }
         if let Some(h) = h
             && best.as_ref().is_none_or(|b| mtime >= b.0)
         {
