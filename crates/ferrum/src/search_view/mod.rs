@@ -25,7 +25,7 @@ use ferrum_text::{Buffer, Finder, Rope};
 use crate::docs::{DiskStamp, DocId};
 use crate::host::HostPath;
 use crate::host::services::{HostSearchEvent, HostSearchHandle, HostStamp};
-use ferrum_workspace::search::{FileMatches, FileStamp, LineMatch, SearchQuery};
+use ferrum_workspace::search::{FileStamp, LineMatch, SearchQuery};
 use replace::{Expect, FileJob, ResultStamp, Target};
 use serde_json::{Value, json};
 use std::any::Any;
@@ -98,7 +98,7 @@ struct Row {
 }
 
 enum BufEvent {
-    Files(Vec<(FileMatches, DocId, u64)>),
+    Files(Vec<(HostPath, Vec<LineMatch>, DocId, u64)>),
     Done { truncated: bool },
 }
 
@@ -141,6 +141,9 @@ pub struct SearchView {
     replace_busy: u32,
     /// Replaces running on the server (stat check, then the rewrite).
     remote_replaces: Vec<RemoteReplaceJob>,
+    /// Single-match replaces in remote files that were not open: (document opened for it,
+    /// the job, query, replacement, edit context), run once the document has loaded.
+    deferred: Vec<(DocId, FileJob, SearchQuery, String, ferrum_text::oplog::EditContext)>,
     /// The host connection generation the results came from (a reconnect clears them).
     results_generation: u64,
     pending_select: Option<PendingSelect>,
@@ -271,6 +274,7 @@ impl SearchView {
             replace_rx,
             replace_busy: 0,
             remote_replaces: Vec::new(),
+            deferred: Vec::new(),
             results_generation: 0,
             pending_select: None,
             scroll: 0.0,
@@ -401,22 +405,20 @@ impl SearchView {
             return;
         }
         self.results_generation = wb.host.generation();
-        // Dirty open buffers are searched from memory; their disk copies are ignored.
-        // (Documents are local files: a remote workspace has none to search here.)
-        let mut bufs: Vec<(PathBuf, Rope, DocId, u64)> = Vec::new();
-        let local_root = root.as_local().map(std::path::Path::to_path_buf);
+        // Dirty open buffers are searched from memory; their disk copies are ignored (local
+        // and remote documents alike: a remote document's unsaved text is only here).
+        let mut bufs: Vec<(HostPath, Rope, DocId, u64)> = Vec::new();
         for d in wb.docs.iter() {
             if d.is_ready()
                 && d.buffer.is_dirty()
                 && !d.large
                 && d.buffer.len_bytes() <= MAX_BUFFER_BYTES
-                && let Some(p) = d.path()
-                && let Some(lr) = local_root.as_deref()
-                && p.starts_with(lr)
+                && let Some(p) = d.host_path()
+                && p.starts_with(&root)
                 && d.untitled.is_none()
             {
-                self.dirty_paths.insert(HostPath::Local(p.to_path_buf()));
-                bufs.push((p.to_path_buf(), d.buffer.rope().clone(), d.id, d.buffer.version()));
+                self.dirty_paths.insert(p.clone());
+                bufs.push((p, d.buffer.rope().clone(), d.id, d.buffer.version()));
             }
         }
         self.status = Status::Searching;
@@ -427,7 +429,6 @@ impl SearchView {
             self.status = Status::Error(wb.host.offline().unwrap_or_else(|| "The search is not available.".into()));
             return;
         }
-        let root = local_root.unwrap_or_default();
         if bufs.is_empty() {
             self.buf_done = true;
         } else {
@@ -513,8 +514,8 @@ impl SearchView {
                 changed = true;
                 match e {
                     BufEvent::Files(fs) => {
-                        for (f, id, version) in fs {
-                            self.insert_file(HostPath::Local(f.path), f.matches, ResultStamp::Doc { id, version }, &root);
+                        for (path, matches, id, version) in fs {
+                            self.insert_file(path, matches, ResultStamp::Doc { id, version }, &root);
                         }
                     }
                     BufEvent::Done { truncated } => {
@@ -627,7 +628,7 @@ impl SearchView {
                 // Character column of the match start (the line text may be truncated; the
                 // editor fix-up below uses the real buffer line).
                 let col = m.line_text[..rg.start.min(m.line_text.len())].chars().count() as u32 + 1;
-                self.pending_select = path.as_local().map(|_| PendingSelect { path: path.clone(), line: m.line_number, text: m.line_text.clone(), range: rg, offset: m.offset });
+                self.pending_select = Some(PendingSelect { path: path.clone(), line: m.line_number, text: m.line_text.clone(), range: rg, offset: m.offset });
                 wb.open_host_file(
                     cx,
                     &path,
@@ -641,9 +642,7 @@ impl SearchView {
     /// Select the match text in the editor once the document is loaded.
     fn apply_pending_select(&mut self, wb: &mut Workbench) -> bool {
         let Some(p) = &self.pending_select else { return false };
-        let Some(local) = p.path.as_local() else { return false };
-        let norm = crate::docs::normalize_path(local);
-        let Some(id) = wb.docs.by_path(&norm) else { return false };
+        let Some(id) = wb.docs.by_host_path(&p.path.normalized()) else { return false };
         let ready = wb.docs.get(id).is_some_and(|d| d.is_ready());
         if !ready {
             return true;
@@ -755,58 +754,25 @@ impl SearchView {
         );
         let prev_ctx = wb.edit_ctx.replace(ctx);
         for j in &jobs {
-            let Some(local) = j.path.as_local() else {
-                // A file in WSL: rewritten by the server. Single matches need the document
-                // Only whole files here.
-                if j.targets.is_some() {
-                    wb.notify(Level::Info, "Replacing single matches in WSL files is not available yet; use Replace All in this file.");
-                    stale.insert(j.path.clone());
-                    continue;
-                }
-                if let (Some(p), ResultStamp::Remote(s)) = (j.path.as_remote(), j.stamp) {
-                    remote.push((p.clone(), s));
-                }
-                continue;
-            };
-            let norm = crate::docs::normalize_path(local);
             let open = wb
                 .docs
-                .by_path(&norm)
+                .by_host_path(&j.path.normalized())
                 .filter(|id| wb.docs.get(*id).is_some_and(|d| d.is_ready() && d.read_only.is_none()));
-            match open {
-                Some(id) => {
-                    // The document must still be what the results were computed from.
-                    let fresh = wb.docs.get(id).is_some_and(|d| match j.stamp {
-                        ResultStamp::Doc { id: sid, version } => sid == id && d.buffer.version() == version,
-                        ResultStamp::Disk(st) => {
-                            !d.buffer.is_dirty()
-                                && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len }))
-                        }
-                        ResultStamp::Remote(_) => false,
-                    });
-                    if !fresh {
-                        stale.insert(j.path.clone());
-                        continue;
-                    }
-                    let version = wb.docs.get(id).map(|d| d.buffer.version());
-                    let plan = match wb.docs.get(id) {
-                        Some(d) => replace::plan_replace(&d.buffer, &q, &replacement, j.targets.as_deref()),
-                        None => Ok((Vec::new(), 0)),
-                    };
-                    let res = plan.and_then(|(edits, refused)| {
-                        if refused > 0 {
-                            stale.insert(j.path.clone());
-                            return Ok(Vec::new());
-                        }
-                        wb.apply_edits(id, &edits, crate::docs::bus::EditOrigin::Search, version, crate::workbench::UndoGroup::Separate)
-                            .map_err(|e| e.to_string())
-                    });
-                    if let Err(e) = res {
-                        stale.insert(j.path.clone());
-                        wb.notify(Level::Error, &format!("Replace failed in {}: {e}", j.path.display()));
+            match (open, j.path.as_remote()) {
+                (Some(id), _) => replace_in_doc(wb, id, j, &q, &replacement, &mut stale),
+                // A file in WSL that is not open: a whole-file replace runs on the server
+                // (after a stat); a single match is replaced in the document, which is
+                // opened for it (in the background) and replaced once it loaded.
+                (None, Some(p)) => {
+                    if j.targets.is_some() {
+                        let doc = wb.docs.open_remote(p);
+                        self.deferred.push((doc, j.clone(), q.clone(), replacement.clone(), ctx));
+                        self.replace_busy += 1;
+                    } else if let ResultStamp::Remote(s) = j.stamp {
+                        remote.push((p.clone(), s));
                     }
                 }
-                None => disk.push(j.clone()),
+                (None, None) => disk.push(j.clone()),
             }
         }
         wb.edit_ctx = prev_ctx;
@@ -861,8 +827,7 @@ impl SearchView {
             }
             if let Some(fi) = self.files.iter().position(|f| f.path == j.path) {
                 // The edit was ours: the surviving results describe the new text.
-                let norm = j.path.as_local().map(crate::docs::normalize_path);
-                if let Some(id) = norm.and_then(|n| wb.docs.by_path(&n))
+                if let Some(id) = wb.docs.by_host_path(&j.path.normalized())
                     && let Some(d) = wb.docs.get(id)
                 {
                     self.files[fi].stamp = ResultStamp::Doc { id, version: d.buffer.version() };
@@ -1031,7 +996,38 @@ fn plural(n: usize) -> &'static str {
 /// Worker: search the in-memory text of dirty open buffers. Results follow the library
 /// path exactly: at most `MAX_RESULTS` matches overall, long lines cut to the display window
 /// around the first match (char-boundary safe; `LineMatch::offset` locates the window).
-fn search_buffers(bufs: Vec<(PathBuf, Rope, DocId, u64)>, root: PathBuf, q: SearchQuery, tx: Sender<BufEvent>, cancel: Arc<AtomicBool>, waker: crate::workbench::Waker) {
+/// Replace `j` in the open document `id` (in memory, through the edit path), when the
+/// document is still what the results were computed from; otherwise `j.path` goes to `stale`.
+fn replace_in_doc(wb: &mut Workbench, id: DocId, j: &FileJob, q: &SearchQuery, replacement: &str, stale: &mut HashSet<HostPath>) {
+    let fresh = wb.docs.get(id).is_some_and(|d| match j.stamp {
+        ResultStamp::Doc { id: sid, version } => sid == id && d.buffer.version() == version,
+        ResultStamp::Disk(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len })),
+        // A remote file the server searched: the document must be its unchanged disk text.
+        ResultStamp::Remote(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len })),
+    });
+    if !fresh {
+        stale.insert(j.path.clone());
+        return;
+    }
+    let version = wb.docs.get(id).map(|d| d.buffer.version());
+    let plan = match wb.docs.get(id) {
+        Some(d) => replace::plan_replace(&d.buffer, q, replacement, j.targets.as_deref()),
+        None => Ok((Vec::new(), 0)),
+    };
+    let res = plan.and_then(|(edits, refused)| {
+        if refused > 0 {
+            stale.insert(j.path.clone());
+            return Ok(Vec::new());
+        }
+        wb.apply_edits(id, &edits, crate::docs::bus::EditOrigin::Search, version, crate::workbench::UndoGroup::Separate).map_err(|e| e.to_string())
+    });
+    if let Err(e) = res {
+        stale.insert(j.path.clone());
+        wb.notify(Level::Error, &format!("Replace failed in {}: {e}", j.path.display()));
+    }
+}
+
+fn search_buffers(bufs: Vec<(HostPath, Rope, DocId, u64)>, root: HostPath, q: SearchQuery, tx: Sender<BufEvent>, cancel: Arc<AtomicBool>, waker: crate::workbench::Waker) {
     let Ok(finder) = Finder::new(&q.pattern, replace::options(&q)) else {
         let _ = tx.send(BufEvent::Done { truncated: false });
         waker();
@@ -1045,7 +1041,7 @@ fn search_buffers(bufs: Vec<(PathBuf, Rope, DocId, u64)>, root: PathBuf, q: Sear
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let rel = path.relative_to(&root).unwrap_or_else(|| path.display()).replace('\\', "/");
         if !glob::allowed(&q.include_globs, &q.exclude_globs, &rel) {
             continue;
         }
@@ -1075,7 +1071,7 @@ fn search_buffers(bufs: Vec<(PathBuf, Rope, DocId, u64)>, root: PathBuf, q: Sear
             lines.push(LineMatch { line_number: row as u64 + 1, line_text, ranges, offset });
         }
         if !lines.is_empty() {
-            out.push((FileMatches { path, matches: lines, stamp: None }, id, version));
+            out.push((path, lines, id, version));
         }
         if truncated {
             break 'files;
@@ -1230,6 +1226,34 @@ impl SidebarView for SearchView {
     }
 
     fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        // Deferred single-match replaces of remote files whose document finished loading.
+        if !self.deferred.is_empty() {
+            let mut keep = Vec::new();
+            for (doc, j, q, r, ctx) in std::mem::take(&mut self.deferred) {
+                match wb.docs.get(doc).map(|d| d.load.clone()) {
+                    Some(crate::docs::LoadState::Loading) => keep.push((doc, j, q, r, ctx)),
+                    Some(crate::docs::LoadState::Ready) => {
+                        self.replace_busy = self.replace_busy.saturating_sub(1);
+                        let mut stale = HashSet::new();
+                        let prev = wb.edit_ctx.replace(ctx);
+                        replace_in_doc(wb, doc, &j, &q, &r, &mut stale);
+                        wb.edit_ctx = prev;
+                        if stale.is_empty() {
+                            if let Some(fi) = self.files.iter().position(|f| f.path == j.path)
+                                && let Some(d) = wb.docs.get(doc)
+                            {
+                                self.files[fi].stamp = ResultStamp::Doc { id: doc, version: d.buffer.version() };
+                            }
+                        } else {
+                            wb.notify(Level::Warning, &format!("{} changed since the search and was not modified.", j.path.display()));
+                        }
+                        self.rows_dirty = true;
+                    }
+                    _ => self.replace_busy = self.replace_busy.saturating_sub(1),
+                }
+            }
+            self.deferred = keep;
+        }
         let mut redraw = self.poll_results(wb);
         if let Some(t) = self.pending_start {
             if Instant::now() >= t {

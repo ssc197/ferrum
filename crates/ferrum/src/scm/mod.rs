@@ -98,9 +98,9 @@ fn severity(k: GitStatusKind) -> u8 {
 }
 
 /// Hunks of one open document against HEAD.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct DocGit {
-    pub path: PathBuf,
+    pub path: HostPath,
     pub hunks: Vec<Hunk>,
     /// Buffer version the hunks were computed for.
     pub version: u64,
@@ -136,6 +136,11 @@ pub struct ScmShared {
     pub remote_commit_after_stage: Option<String>,
     /// Remote: "Open Changes" waiting for HEAD's text and the working text.
     pub remote_diff: Option<RemoteDiff>,
+    /// Remote gutter: HEAD text per file (with the commit it was read at), fetched through
+    /// `RemoteGit::head_content`; documents waiting for one; requests in flight.
+    pub remote_heads: HashMap<ferrum_remote::RemotePath, (Option<String>, Option<Arc<String>>)>,
+    pub remote_heads_wanted: std::cell::RefCell<Vec<ferrum_remote::RemotePath>>,
+    pub remote_heads_pending: std::collections::HashSet<ferrum_remote::RemotePath>,
 }
 
 /// The two halves of a remote diff view (`None` = not here yet; `Some(None)` = absent).
@@ -183,6 +188,9 @@ pub fn install(wb: &mut Workbench) {
         error: None,
         remote_commit_after_stage: None,
         remote_diff: None,
+        remote_heads: HashMap::new(),
+        remote_heads_wanted: Default::default(),
+        remote_heads_pending: Default::default(),
     }));
     wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
     wb.add_extension(Box::new(Controller { s: shared.clone() }));
@@ -253,20 +261,32 @@ fn request_gutter(sh: &ScmShared, doc: &Document) {
     if sh.diffs.contains_key(&doc.id) || !doc.is_ready() || doc.untitled.is_some() {
         return;
     }
-    let (Some(path), Some(st)) = (doc.path(), sh.state.as_ref()) else { return };
-    // Documents are local files: only a local repository has a gutter for them.
-    let Some(root) = st.root.as_local() else { return };
-    if doc.buffer.len_bytes() > jobs::GUTTER_MAX_BYTES {
+    let (Some(path), Some(st)) = (doc.host_path(), sh.state.as_ref()) else { return };
+    if doc.buffer.len_bytes() > jobs::GUTTER_MAX_BYTES || !path.starts_with(&st.root) {
         return;
     }
+    // A remote document: HEAD's text comes from the server (cached per commit); the
+    // worker only diffs.
+    let head = match path.as_remote() {
+        Some(rp) => match sh.remote_heads.get(rp) {
+            Some((commit, text)) if *commit == st.branch.oid => Some(text.clone()),
+            _ => {
+                sh.remote_heads_wanted.borrow_mut().push(rp.clone());
+                sh.jobs.wake();
+                return;
+            }
+        },
+        None => None,
+    };
     sh.jobs.request_gutter(GutterReq {
         doc: doc.id,
-        path: path.to_path_buf(),
-        root: root.to_path_buf(),
+        path,
+        root: st.root.as_local().map(|r| r.to_path_buf()),
         rope: doc.buffer.rope().clone(),
         version: doc.buffer.version(),
         epoch: sh.epoch,
         commit: st.branch.oid.clone(),
+        head,
     });
 }
 
@@ -423,6 +443,8 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             sh.trust_note_shown = false;
             sh.remote_commit_after_stage = None;
             sh.remote_diff = None;
+            sh.remote_heads.clear();
+            sh.remote_heads_pending.clear();
             // Locally a `.git` up the tree says "repository"; remotely the server's first
             // answer decides (no local disk call for a remote path).
             sh.is_repo = root.as_ref().and_then(HostPath::as_local).map(|r| r.ancestors().any(|a| a.join(".git").exists()));
@@ -468,6 +490,19 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
         if state_changed {
             for d in wb.docs.iter() {
                 request_gutter(&sh, d);
+            }
+        }
+    }
+    // Remote gutter: ask the server for the HEAD text the documents need (once per file
+    // and commit).
+    let wanted: Vec<ferrum_remote::RemotePath> = shared.borrow().remote_heads_wanted.borrow_mut().drain(..).collect();
+    if !wanted.is_empty()
+        && let Some(g) = wb.workspace.as_ref().and_then(|w| w.git.remote_service())
+    {
+        let mut sh = shared.borrow_mut();
+        for p in wanted {
+            if sh.remote_heads_pending.insert(p.clone()) {
+                g.head_content(&p);
             }
         }
     }
@@ -563,6 +598,16 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             }
             HostGitResult::HeadContent { path, content } => {
                 let mut sh = shared.borrow_mut();
+                // The remote gutter's HEAD text.
+                if let Some(rp) = path.as_remote()
+                    && sh.remote_heads_pending.remove(rp)
+                {
+                    let commit = sh.state.as_ref().and_then(|s| s.branch.oid.clone());
+                    sh.remote_heads.insert(rp.clone(), (commit, content.as_deref().map(|t| Arc::new(jobs::norm(t)))));
+                    for d in wb.docs.iter().filter(|d| d.remote.as_ref() == Some(rp)) {
+                        request_gutter(&sh, d);
+                    }
+                }
                 if let Some(d) = sh.remote_diff.as_mut()
                     && d.path.as_ref() == Some(&path)
                 {
@@ -643,7 +688,7 @@ pub fn dump(wb: &mut Workbench) -> Value {
         .map(|(id, g)| {
             let cur = wb.docs.get(*id).map(|d| d.buffer.version());
             serde_json::json!({
-                "path": g.path.to_string_lossy(),
+                "path": g.path.display(),
                 "fresh": cur == Some(g.version),
                 "hunks": g.hunks.iter().map(|h| serde_json::json!({
                     "kind": format!("{:?}", h.kind), "newStart": h.new_start, "newLines": h.new_lines,

@@ -874,3 +874,29 @@ fn untrusted_remote_folder_gets_no_language_server() {
     assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["lsp"]);
     assert!(lsp_received(&log).is_empty(), "a language server ran for an untrusted folder");
 }
+
+/// The SCM gutter of a remote document: HEAD's text comes from the server (`GitHead`), the
+/// diff follows every edit; search sees the unsaved text of remote buffers and replaces a
+/// single match in a remote file (in its document).
+#[test]
+fn remote_gutter_search_in_unsaved_buffers_and_single_match_replace() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}wait-for 10000 /scm/gutter/0/hunks/0/kind == \"Modified\"\nkey ctrl+end\ntype zebra unsaved\nwait-for 10000 /scm/gutter/0/hunks/0/newLines == 2\n\
+         key ctrl+shift+f\ntype zebra\nwait-state 10000 {SEARCH}/results 1\nwait-state {SEARCH}/status \"done\"\nkey escape\n\
+         cmd workbench.action.closeAllEditors\nkey tab\nkey enter\nsettle\n\
+         key ctrl+shift+h\nkey ctrl+a\ntype needle\nwait-state 10000 {SEARCH}/results 3\nwait-state {SEARCH}/status \"done\"\nkey tab\ntype pin\nkey down\nkey down\n\
+         cmd search.action.replaceSelected\nwait-state 10000 {SEARCH}/replacing 0\nsettle",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["scm"], r.state["sidebarViews"][1]["state"]);
+    // The single match was replaced in the (now open) remote document, unsaved.
+    let docs = r.state["docs"].as_array().unwrap();
+    let edited: Vec<&Value> = docs.iter().filter(|d| d["dirty"] == true).collect();
+    assert_eq!(edited.len(), 1, "{docs:?}");
+    assert_eq!(edited[0]["remote"], true);
+    assert!(edited[0]["text"].as_str().unwrap().contains("pin"), "{}", edited[0]["text"]);
+}
