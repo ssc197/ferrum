@@ -420,7 +420,8 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     // Sort the outcomes.
     let mut in_place: Vec<ChainResult> = Vec::new();
     let mut take: Vec<(Vec<usize>, Disposition)> = Vec::new();
-    let mut salvaged: Vec<CopyOffer> = Vec::new();
+    // (read_idx of the chain they come from, the offer)
+    let mut salvaged: Vec<(usize, CopyOffer)> = Vec::new();
     for r in rest {
         if r.live {
             take.push((r.files.clone(), Disposition::Untouched));
@@ -431,8 +432,8 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             continue;
         }
         // Intact records after the damage: say so, and offer what they show as a copy.
-        if let Some(c) = salvage_offer(&mut segs[r.read_idx], &r.rec, max_bytes) {
-            salvaged.push(c);
+        for c in salvage_offers(&mut segs[r.read_idx], &r.rec, max_bytes) {
+            salvaged.push((r.read_idx, c));
         }
         let lossless = is_lossless(&r.rec);
         let copy = |why: CopyWhy, text: String| Disposition::Copy { text, why, damaged: is_damaged(&r.rec), when: r.when_ms, tail: r.tail_salt, untitled: r.rec.header.as_ref().map_or(0, |h| h.untitled) };
@@ -489,7 +490,12 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             Disposition::Empty(n)
         } else {
             let sv = read_salvage(&mut segs[i].file, max_bytes, 0);
-            match sv.text() {
+            let offers = sv.offers();
+            // The best version holds the file; any later fragments are offered beside it.
+            for (text, whole) in offers.iter().skip(1).cloned() {
+                salvaged.push((usize::MAX, CopyOffer { text, why: CopyWhy::Salvaged { records: sv.records, whole }, damaged: true, when_ms: segs[i].mtime_ms, files: Vec::new(), tail_salt: 0, untitled: 0 }));
+            }
+            match offers.into_iter().next() {
                 Some((text, whole)) => Disposition::Copy { text, why: CopyWhy::Salvaged { records: sv.records, whole }, damaged: true, when: segs[i].mtime_ms, tail: 0, untitled: 0 },
                 None => Disposition::Kept(KeptWhy::Damaged),
             }
@@ -511,6 +517,7 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     // Hand out the file handles.
     let mut handles: Vec<Option<SegFile>> = segs.into_iter().map(Some).collect();
     let mut grab = |idx: &[usize]| -> Vec<Target> { idx.iter().filter_map(|&i| handles[i].take()).map(|s| Target { path: s.path, handle: Some(s.file) }).collect() };
+    let primary_idx = primary.as_ref().map(|r| r.read_idx);
     if let Some(r) = primary {
         let b = base();
         out.start_rope = Some(b.rope().clone());
@@ -559,7 +566,18 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             Disposition::Untouched => {}
         }
     }
-    out.copies.extend(salvaged);
+    // What the damaged original of the in-place restore still shows (a later whole version,
+    // fragments) is offered; that original then goes only with a decision about THOSE copies
+    // (Open Recovered Copy adopts it, Discard of the copy removes it) — never with a Keep /
+    // Discard of the partial restore alone, which never showed that text.
+    let mut first_salvage = true;
+    for (from, mut c) in salvaged {
+        if first_salvage && Some(from) == primary_idx && !out.held_original.is_empty() {
+            c.files = std::mem::take(&mut out.held_original);
+            first_salvage = false;
+        }
+        out.copies.push(c);
+    }
     if out.buffer.is_none() && (!out.copies.is_empty() || !out.kept.is_empty()) {
         out.status = RecoveryStatus::StaleOrForeign;
     }
@@ -646,23 +664,26 @@ fn read_salvage(f: &mut File, max_bytes: u64, after: u64) -> ferrum_text::oplog:
 /// [`salvage`](ferrum_text::oplog::salvage) reads at most this much of a damaged journal.
 const SALVAGE_MAX: u64 = 256 << 20;
 
-/// The copy offer of what a damaged journal's intact records after its first loss show.
-fn salvage_offer(s: &mut SegFile, rec: &Recovery, max_bytes: u64) -> Option<CopyOffer> {
-    let loss = rec.report.first_loss.as_ref()?;
+/// The copy offers of what a damaged journal's intact records after its first loss show:
+/// the whole later version (if any) first, then the fragments after it.
+fn salvage_offers(s: &mut SegFile, rec: &Recovery, max_bytes: u64) -> Vec<CopyOffer> {
+    let Some(loss) = rec.report.first_loss.as_ref() else { return Vec::new() };
     if rec.report.lost_records == 0 {
-        return None;
+        return Vec::new();
     }
     let sv = read_salvage(&mut s.file, max_bytes, loss.offset);
-    let (text, whole) = sv.text()?;
-    Some(CopyOffer {
-        text,
-        why: CopyWhy::Salvaged { records: rec.report.lost_records, whole },
-        damaged: true,
-        when_ms: s.mtime_ms,
-        files: Vec::new(),
-        tail_salt: 0,
-        untitled: rec.header.as_ref().map_or(0, |h| h.untitled),
-    })
+    sv.offers()
+        .into_iter()
+        .map(|(text, whole)| CopyOffer {
+            text,
+            why: CopyWhy::Salvaged { records: rec.report.lost_records, whole },
+            damaged: true,
+            when_ms: s.mtime_ms,
+            files: Vec::new(),
+            tail_salt: 0,
+            untitled: rec.header.as_ref().map_or(0, |h| h.untitled),
+        })
+        .collect()
 }
 
 /// Is the group a simple, consistent chain? (Header links only; close records are checked

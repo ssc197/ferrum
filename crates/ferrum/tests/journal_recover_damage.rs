@@ -102,13 +102,16 @@ fn damaged_first_batch_is_kept_shown_damaged_and_its_later_records_offered() {
         assert!(!removable(&r).contains(&p), "{source:?}: never declared void");
         assert_eq!(r.status, RecoveryStatus::Partial, "{source:?}: shown as damaged");
         assert_eq!(r.buffer.as_ref().map(|b| b.text()).as_deref(), Some("base\n"), "the longest valid prefix");
-        assert_eq!(r.held_original.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![p.clone()], "the damaged original is held until Keep / Discard");
+        // (the damaged original still shows text the restore does not: it is
+        // held by the copy of that text, so a Keep / Discard of the restore alone never
+        // deletes it.)
+        assert!(r.held_original.is_empty(), "held by the salvaged copy instead");
         assert!(r.old_files.is_empty() && r.tail_salt == 0, "not covered by the new journal");
         assert_ne!(r.damaged_origin, 0);
         let salvaged: Vec<&ferrum::journal::restore::CopyOffer> = r.copies.iter().filter(|c| matches!(c.why, CopyWhy::Salvaged { .. })).collect();
         assert_eq!(salvaged.len(), 1, "{source:?}: the intact later records are offered");
         assert!(salvaged[0].text.contains("SECOND BATCH OF WORK") && salvaged[0].text.contains("THIRD BATCH OF WORK"), "{:?}", salvaged[0].text);
-        assert!(salvaged[0].files.is_empty(), "the copy holds no file of its own (the original is held)");
+        assert_eq!(salvaged[0].files.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![p.clone()], "the copy holds the damaged original until the user decides about it");
     }
 }
 

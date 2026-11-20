@@ -45,7 +45,7 @@ pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
             p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
         ),
         CopyWhy::Salvaged { records, whole: true } => format!(
-            "Part of the recovery data of '{title}' is damaged. A later version of its text was found after the damage ({records} intact record{}); it can be opened as a copy (changes made after that version are missing).",
+            "Part of the recovery data of '{title}' is damaged. A later complete version of its text was found after the damage ({records} intact record{}); it can be opened as a copy. Changes made after that version, if any, are offered separately.",
             if *records == 1 { "" } else { "s" }
         ),
         CopyWhy::Salvaged { records, whole: false } => format!(
