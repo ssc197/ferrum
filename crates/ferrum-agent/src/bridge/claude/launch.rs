@@ -89,6 +89,69 @@ pub struct CliFeatures {
     pub auth_login: bool,
     /// Read from real help text (false = assumed defaults).
     pub detected: bool,
+    /// `claude --version` (e.g. `2.1.329`), when it could be read.
+    pub version: Option<String>,
+}
+
+/// Claude Code versions this bridge was tested with (inclusive): 2.1.329 verified live.
+/// Outside: one visible notice per connection; what the bridge depends on is checked by
+/// capability ([`CliFeatures`]), not by number.
+pub const TESTED_MIN: (u32, u32, u32) = (2, 1, 329);
+pub const TESTED_MAX: (u32, u32, u32) = (2, 1, u32::MAX);
+
+/// `2.1.329 (Claude Code)` -> `2.1.329`.
+pub fn version_from_output(out: &str) -> Option<String> {
+    let first = out.split_whitespace().next()?;
+    crate::bridge::codex::parse_version(first)?;
+    Some(first.chars().take(40).collect())
+}
+
+/// Is `v` inside [`TESTED_MIN`]..=[`TESTED_MAX`]?
+pub fn version_tested(v: &str) -> bool {
+    crate::bridge::codex::parse_version(v).is_some_and(|x| x >= TESTED_MIN && x <= TESTED_MAX)
+}
+
+/// The launch limits this CLI cannot apply, by flag (empty: all apply).
+pub fn missing_limit_flags(features: &CliFeatures, limits: &LaunchLimits) -> Vec<&'static str> {
+    let mut m = Vec::new();
+    if !features.detected {
+        return vec!["--setting-sources", "--strict-mcp-config", "--settings"]
+            .into_iter()
+            .filter(|f| (*f != "--settings" && limits.user_settings_only) || (*f == "--settings" && limits.no_hooks))
+            .collect();
+    }
+    if limits.user_settings_only {
+        if !features.setting_sources {
+            m.push("--setting-sources");
+        }
+        if !features.strict_mcp_config {
+            m.push("--strict-mcp-config");
+        }
+    }
+    if limits.no_hooks && !features.settings {
+        m.push("--settings");
+    }
+    m
+}
+
+/// `Some(message)` when Ferrum must NOT start this CLI: a launch limit Ferrum promises
+/// (project settings, the project's MCP servers and hooks off) cannot be applied. The
+/// message names the version, what is missing and the two choices.
+pub fn limits_refusal(features: &CliFeatures, limits: &LaunchLimits) -> Option<String> {
+    let missing = missing_limit_flags(features, limits);
+    if missing.is_empty() {
+        return None;
+    }
+    let version = features.version.as_deref().map(|v| format!("Claude Code {v}")).unwrap_or_else(|| "The installed Claude Code".into());
+    let flags = missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+    let what = if features.detected {
+        format!("{version} does not offer {flags}")
+    } else {
+        format!("Ferrum could not read `claude --help`, so it cannot tell whether {} offers {flags}", version.replace("The installed", "the installed"))
+    };
+    Some(format!(
+        "{what}, which Ferrum needs to keep this folder's own settings, hooks and MCP servers (.claude/settings*.json, .mcp.json) from loading. Ferrum did not start it. Either: Update Claude Code (`claude update`), or turn on the user setting `ferrum.agent.claude.projectSettings` to run Claude Code with the project's settings, hooks and MCP servers."
+    ))
 }
 
 impl Default for CliFeatures {
@@ -107,6 +170,7 @@ impl Default for CliFeatures {
             model: true,
             auth_login: true,
             detected: false,
+            version: None,
         }
     }
 }
@@ -114,10 +178,17 @@ impl Default for CliFeatures {
 impl CliFeatures {
     /// Parse `claude --help` (and optionally `claude auth --help`) output.
     pub fn from_help(help: &str, auth_help: Option<&str>) -> CliFeatures {
+        // An option counts only where it is DEFINED: a line starting with options, at most
+        // slightly indented (`  -x, --flag <v>   description`), not a mention in another
+        // option's prose (continuation lines are indented to the description column).
         let has = |flag: &str| {
-            help.match_indices(flag).any(|(i, _)| {
-                let after = help[i + flag.len()..].chars().next();
-                !matches!(after, Some(c) if c.is_ascii_alphanumeric() || c == '-')
+            help.lines().any(|l| {
+                let head = l.trim_start();
+                if !head.starts_with('-') || l.len() - head.len() > 4 {
+                    return false;
+                }
+                let spec = head.split("  ").next().unwrap_or("");
+                spec.split([',', ' ', '=']).any(|t| t == flag)
             })
         };
         // The permission-mode choices: `(choices: "acceptEdits", "auto", ..., "manual", ...)`.
@@ -148,6 +219,7 @@ impl CliFeatures {
             model: has("--model"),
             auth_login,
             detected: true,
+            version: None,
         }
     }
 }
@@ -322,6 +394,33 @@ Commands:
         // `--settings` must not be found inside `--setting-sources`
         let f = CliFeatures::from_help("--setting-sources <s>\n", None);
         assert!(f.setting_sources && !f.settings);
+        // a mention in another option's prose is not a definition (the real 2.1.329 help
+        // names --settings and --strict-mcp-config in continuation lines)
+        let prose = "  --bare      Minimal mode, skips:\n                                        --settings, --agents, --plugin-dir.\n                                        --strict-mcp-config to skip MCP servers\n  --other x\n";
+        let f = CliFeatures::from_help(prose, None);
+        assert!(!f.settings && !f.strict_mcp_config, "{f:?}");
+        assert_eq!(version_from_output("2.1.329 (Claude Code)\n").as_deref(), Some("2.1.329"));
+        assert!(version_tested("2.1.329") && version_tested("2.1.400") && !version_tested("2.0.9") && !version_tested("3.0.0"));
+    }
+
+    #[test]
+    fn missing_limit_flags_refuse_the_launch() {
+        let f = CliFeatures::from_help(HELP, None);
+        assert_eq!(limits_refusal(&f, &LaunchLimits::default()), None);
+        let mut old = CliFeatures::from_help("--permission-mode <m>\n--settings x\n", None);
+        old.version = Some("2.0.1".into());
+        let m = limits_refusal(&old, &LaunchLimits::default()).expect("refused");
+        assert!(m.contains("Claude Code 2.0.1") && m.contains("`--setting-sources`, `--strict-mcp-config`") && !m.contains("`--settings`"), "{m}");
+        assert!(m.contains("Update Claude Code") && m.contains("ferrum.agent.claude.projectSettings"), "{m}");
+        // with project settings on, only the hooks limit is required
+        let open = LaunchLimits { user_settings_only: false, ..Default::default() };
+        assert_eq!(limits_refusal(&old, &open), None);
+        let nothing = CliFeatures::from_help("--permission-mode <m>\n", None);
+        assert!(limits_refusal(&nothing, &open).unwrap().contains("`--settings`"));
+        // assumed (not read) features never count as support
+        let assumed = CliFeatures::default();
+        assert!(limits_refusal(&assumed, &LaunchLimits::default()).unwrap().contains("could not read `claude --help`"));
+        assert_eq!(limits_refusal(&assumed, &LaunchLimits { user_settings_only: false, no_hooks: false, ..Default::default() }), None);
     }
 
     #[test]

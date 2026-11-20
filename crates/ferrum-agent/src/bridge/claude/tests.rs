@@ -6,7 +6,7 @@ use super::*;
 const SID_ARG: &str = "--session-id";
 
 fn cfg() -> ClaudeConfig {
-    let f = CliFeatures { ask_mode_value: "manual".into(), ..Default::default() };
+    let f = CliFeatures { ask_mode_value: "manual".into(), detected: true, ..Default::default() };
     ClaudeConfig::new("/opt/bin/claude".into(), f, 42)
 }
 
@@ -322,15 +322,26 @@ fn allow_always_only_with_suggestions_and_echoed() {
     assert_eq!(r["updatedPermissions"], json!([{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test:*"}],"behavior":"allow","destination":"session"}]));
 
     // with project settings on, the destination is kept and named
-    let mut c = cfg();
-    c.limits.user_settings_only = false;
-    let (mut t, _) = ready_with(c);
-    edit_turn(&mut t);
-    let out = t.cli(can_use("r1", json!({"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Edit"}],"behavior":"allow","destination":"localSettings"}]})));
-    let p = perm_request(&out);
-    assert_eq!(p["params"]["options"][1]["name"], "Always allow Edit in this project (saved in .claude/settings.local.json)");
-    let l = answer(&mut t, &p, selected("allow_always"));
-    assert_eq!(l[0].1["response"]["response"]["updatedPermissions"][0]["destination"], "localSettings");
+    // project settings on: still the session, unless the user allows persistent rules;
+    // then the destination is kept and the file named
+    for persistent in [false, true] {
+        let mut c = cfg();
+        c.limits.user_settings_only = false;
+        c.allow_persistent_rules = persistent;
+        let (mut t, _) = ready_with(c);
+        edit_turn(&mut t);
+        let out = t.cli(can_use("r1", json!({"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Edit"}],"behavior":"allow","destination":"localSettings"}]})));
+        let p = perm_request(&out);
+        let l = answer(&mut t, &p, selected("allow_always"));
+        let dest = &l[0].1["response"]["response"]["updatedPermissions"][0]["destination"];
+        if persistent {
+            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Edit call in this project (saved to /w/.claude/settings.local.json)");
+            assert_eq!(dest, "localSettings");
+        } else {
+            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Edit call for this session");
+            assert_eq!(dest, "session");
+        }
+    }
 
     // only dangerous suggestions, or suppressed by the CLI: no allow_always
     let mut t = ready();
@@ -438,9 +449,26 @@ fn mode_switch_confirms_only_after_the_cli() {
     // the CLI reporting a mode change (plan accepted) is forwarded
     let out = t.cli(json!({"type":"system","subtype":"status","status":null,"permissionMode":"plan"}));
     assert_eq!(updates(&out)[0]["currentModeId"], "plan");
-    // the CLI reporting an unattended mode: a visible notice
+    // the CLI reporting an unattended mode: shown AS the mode, with a danger notice, and
+    // the bridge asks for Ask back at once
     let out = t.cli(json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions"}));
-    assert_eq!(updates(&out)[0]["sessionUpdate"], "notice");
+    let u = updates(&out);
+    assert_eq!(u[0]["sessionUpdate"], "current_mode_update");
+    assert_eq!(u[0]["currentModeId"], "bypassPermissions");
+    assert!(u[1]["title"].as_str().unwrap().starts_with("DANGER"), "{u:?}");
+    let back = lines(&out).into_iter().find(|(_, l)| l["request"]["subtype"] == "set_permission_mode").expect("asks for Ask back").1;
+    assert_eq!(back["request"]["mode"], "default");
+    // permission requests and prompts while unattended: refused by the bridge
+    let out = t.cli(can_use("rx", json!({})));
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"));
+    assert_eq!(lines(&out)[0].1["response"]["response"]["behavior"], "deny");
+    let (pid, out) = t.prompt("go on");
+    assert!(response(&out, pid)["error"]["message"].as_str().unwrap().contains("unattended"));
+    // the CLI confirms Ask: shown, prompts go through again
+    let out = t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":back["request_id"],"response":{}}}));
+    assert_eq!(updates(&out)[0]["currentModeId"], "default");
+    let (_, out) = t.prompt("go on");
+    assert_eq!(lines(&out)[0].1["type"], "user");
 }
 
 #[test]
@@ -609,28 +637,33 @@ fn several_sessions_several_processes_bounded() {
     let mut kids = vec![first.1];
     let mut sids = vec![first.0.clone()];
     for i in 0..2 {
-        let (id, out) = t.req("session/new", json!({"cwd":"/w"}));
+        let (id, mut out) = t.req("session/new", json!({"cwd":"/w"}));
+        if i == 1 {
+            // the third session closes the least recently used idle one (the first) and
+            // starts only once it is gone (closing processes count toward the cap)
+            assert!(spawns(&out).is_empty(), "{out:?}");
+            assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { child } if *child == first.1)), "{out:?}");
+            out = t.b.on_child_exit(first.1, Some(0));
+        }
         let (child, _) = spawns(&out).pop().unwrap();
         let init = lines(&out).into_iter().find(|(_, l)| l["request"]["subtype"] == "initialize").unwrap().1;
         let out2 = t.b.on_child_line(child, &json!({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"],"response":{}}}).to_string());
         sids.push(response(&out2, id)["result"]["sessionId"].as_str().unwrap().to_string());
         kids.push(child);
-        if i == 1 {
-            // the third session closes the least recently used idle one (the first)
-            assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { child } if *child == first.1)), "{out:?}");
-        }
     }
     assert_eq!(sids.iter().collect::<HashSet<_>>().len(), 3, "distinct session ids");
     assert_eq!(kids.iter().collect::<HashSet<_>>().len(), 3, "one process per session");
-    // the closed one's exit is expected: no error
-    assert!(t.b.on_child_exit(first.1, Some(0)).is_empty());
-    // prompting the first session again resumes it
+    // prompting the first session again: it waits for a slot (the cap is full), the LRU
+    // idle one is closed, and the first starts once that one is gone
     t.sid = first.0.clone();
     let (_, out) = t.prompt("again");
+    assert!(spawns(&out).is_empty());
+    let closed = out.iter().find_map(|o| if let ClaudeOut::CloseChild { child } = o { Some(*child) } else { None }).expect("one closed");
+    let out = t.b.on_child_exit(closed, Some(0));
     let (_, spec) = spawns(&out).pop().unwrap();
     assert!(!args(&spec).join(" ").contains("--resume"), "no conversation yet: --session-id again");
     // session/close closes the process
-    let s2 = sids[1].clone();
+    let s2 = sids[2].clone();
     let (id, out) = t.req("session/close", json!({"sessionId": s2}));
     assert_eq!(response(&out, id)["result"], json!({}));
     assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { .. })));
@@ -814,7 +847,7 @@ fn replay_of_the_live_write_deny_turn() {
             assert_eq!(p["params"]["toolCall"]["toolCallId"], "toolu_W1");
             assert_eq!(p["params"]["toolCall"]["content"][0], json!({"type":"diff","path":"/w/a.txt","newText":"hi\n"}));
             let names: Vec<&str> = p["params"]["options"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
-            assert_eq!(names, ["Allow once", "Always allow edits without asking (Auto-edit) for this session", "Deny"]);
+            assert_eq!(names, ["Allow once", "Always allow edits without asking (switches to Auto-edit) for this session", "Deny"]);
             let l = answer(&mut t, &p, selected("reject"));
             assert_eq!(l[0].1["response"]["request_id"], "11111111-aaaa-4bbb-8ccc-000000000001");
             assert_eq!(l[0].1["response"]["response"]["behavior"], "deny");

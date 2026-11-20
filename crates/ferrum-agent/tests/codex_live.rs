@@ -5,10 +5,12 @@
 //!
 //! In a fresh temporary directory with a tiny git repository, in the asking mode: (1)
 //! "Reply with the single word OK", (2) "Create a file named a.txt containing hi" answered
-//! with deny, (3) the same answered with allow. The raw native traffic is written to
-//! `$FERRUM_CODEX_LIVE_DIR` (or the temp dir, printed) as `native-in.jsonl` /
-//! `native-out.jsonl` (account e-mail redacted), and every native message is checked
-//! against the method lists of the schema the bridge was built from.
+//! with deny, (3) the same answered with allow. The native traffic is captured in the
+//! test's temporary directory only, with account fields removed as it is written
+//! (`native-in.jsonl` / `native-out.jsonl`), checked against the method lists of the
+//! schema the bridge was built from (`tests/fixtures/codex-0.145/methods.json`, or the
+//! full schema in `$FERRUM_CODEX_SCHEMA_DIR`), and deleted with the directory when the
+//! test ends, passed or failed.
 
 mod common;
 
@@ -28,15 +30,38 @@ use ferrum_agent::transport::{EnvSpec, SpawnSpec, SpawnTarget};
 use ferrum_text::oplog::AgentId;
 use serde_json::Value;
 
+/// Copies the bytes of one direction, line by line with account fields removed
+/// ([`ferrum_agent::bridge::redact_account`]), into a capture file.
 struct Tee<T> {
     inner: T,
     file: Arc<Mutex<std::fs::File>>,
+    buf: Vec<u8>,
+}
+
+impl<T> Tee<T> {
+    fn new(inner: T, file: Arc<Mutex<std::fs::File>>) -> Tee<T> {
+        Tee { inner, file, buf: Vec::new() }
+    }
+    fn copy(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+        while let Some(i) = self.buf.iter().position(|&c| c == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            let text = match serde_json::from_slice::<Value>(&line) {
+                Ok(mut v) => {
+                    ferrum_agent::bridge::redact_account(&mut v);
+                    v.to_string()
+                }
+                Err(_) => "(not JSON)".to_string(),
+            };
+            let _ = writeln!(self.file.lock().unwrap(), "{text}");
+        }
+    }
 }
 
 impl<T: Read> Read for Tee<T> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(b)?;
-        let _ = self.file.lock().unwrap().write_all(&b[..n]);
+        self.copy(&b[..n]);
         Ok(n)
     }
 }
@@ -44,7 +69,7 @@ impl<T: Read> Read for Tee<T> {
 impl<T: Write> Write for Tee<T> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(b)?;
-        let _ = self.file.lock().unwrap().write_all(&b[..n]);
+        self.copy(&b[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -75,11 +100,26 @@ fn ctx_switches(pid: &str) -> u64 {
     n
 }
 
+/// The method names of the schema: `$FERRUM_CODEX_SCHEMA_DIR/<file>` (the full generated
+/// schema) or the list copied into the fixtures. Empty (the check is skipped, said so) if
+/// neither is there.
 fn schema_methods(file: &str) -> Vec<String> {
-    let p = std::env::var("FERRUM_CODEX_SCHEMA_DIR").unwrap_or_else(|_| "/home/me/project/agent-protocols/cx".into());
-    let Ok(s) = std::fs::read_to_string(Path::new(&p).join(file)) else { return vec![] };
+    if let Some(dir) = std::env::var_os("FERRUM_CODEX_SCHEMA_DIR") {
+        let Ok(s) = std::fs::read_to_string(Path::new(&dir).join(file)) else {
+            eprintln!("no {file} in FERRUM_CODEX_SCHEMA_DIR: method check skipped");
+            return vec![];
+        };
+        let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+        return v["oneOf"].as_array().map(|a| a.iter().filter_map(|x| x.pointer("/properties/method/enum/0").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default();
+    }
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-0.145/methods.json");
+    let Ok(s) = std::fs::read_to_string(&p) else {
+        eprintln!("no {}: method check skipped", p.display());
+        return vec![];
+    };
     let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-    v["oneOf"].as_array().map(|a| a.iter().filter_map(|x| x.pointer("/properties/method/enum/0").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default()
+    let key = if file.contains("Request") { "requests" } else { "notifications" };
+    v[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
 #[test]
@@ -93,7 +133,10 @@ fn live_codex_conformance() {
     for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
         assert!(std::process::Command::new("git").args(args).current_dir(&root).status().unwrap().success());
     }
-    let out_dir = std::env::var("FERRUM_CODEX_LIVE_DIR").map(PathBuf::from).unwrap_or_else(|_| dir.path().to_path_buf());
+    // captures live only in the temporary directory: deleted when the test ends, passed
+    // or failed (the TempDir is dropped while unwinding too)
+    let capture = tempfile::tempdir().unwrap();
+    let out_dir = capture.path().to_path_buf();
     std::fs::create_dir_all(&out_dir).unwrap();
     let fin = Arc::new(Mutex::new(std::fs::File::create(out_dir.join("native-in.jsonl")).unwrap()));
     let fout = Arc::new(Mutex::new(std::fs::File::create(out_dir.join("native-out.jsonl")).unwrap()));
@@ -107,8 +150,8 @@ fn live_codex_conformance() {
         SpawnSpec { program: codex, args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None },
     );
     let mut native = ferrum_agent::transport::spawn_local(&spec).unwrap();
-    native.reader = Box::new(Tee { inner: native.reader, file: fin });
-    native.writer = Box::new(Tee { inner: native.writer, file: fout });
+    native.reader = Box::new(Tee::new(native.reader, fin));
+    native.writer = Box::new(Tee::new(native.writer, fout));
     let cfg = ConnectionConfig::default();
     let transport = bridge::bridge_transport(native, BridgeKind::Codex.create(&BridgeOptions::default()), cfg.max_message_bytes).unwrap();
     let wakes = Arc::new(AtomicU64::new(0));
@@ -198,20 +241,17 @@ fn live_codex_conformance() {
     let notes = schema_methods("ServerNotification.json");
     let reqs = schema_methods("ServerRequest.json");
     let raw = std::fs::read_to_string(out_dir.join("native-in.jsonl")).unwrap();
-    let mut redacted = String::new();
     let mut findings: std::collections::BTreeMap<String, u32> = Default::default();
     let mut note = |s: String| *findings.entry(s).or_default() += 1;
     for l in raw.lines() {
-        let mut v: Value = match serde_json::from_str(l) {
+        let v: Value = match serde_json::from_str(l) {
             Ok(v) => v,
             Err(_) => {
                 note("not JSON".into());
                 continue;
             }
         };
-        if let Some(a) = v.pointer_mut("/result/account").and_then(Value::as_object_mut) {
-            a.insert("email".into(), Value::Null);
-        }
+        assert!(v.pointer("/result/account").is_none(), "the capture never holds account fields");
         if v.get("jsonrpc").is_some() {
             note("has a jsonrpc field".into());
         }
@@ -220,18 +260,14 @@ fn live_codex_conformance() {
             (Some(_), Some(m)) if !reqs.is_empty() && !reqs.iter().any(|x| x == m) => note(format!("request not in schema: {m}")),
             _ => {}
         }
-        let extra: Vec<&String> = v.as_object().unwrap().keys().filter(|k| !["id", "method", "params", "result", "error"].contains(&k.as_str())).collect();
+        let extra: Vec<&String> = v.as_object().map(|o| o.keys().filter(|k| !["id", "method", "params", "result", "error"].contains(&k.as_str())).collect()).unwrap_or_default();
         if !extra.is_empty() {
             note(format!("top-level fields beyond JSON-RPC: {extra:?}"));
         }
-        redacted.push_str(&v.to_string());
-        redacted.push('\n');
     }
     for (k, n) in &findings {
         eprintln!("CONFORMANCE {k} (x{n})");
     }
-    std::fs::write(out_dir.join("native-in.jsonl"), redacted).unwrap();
-    eprintln!("native traffic in {}", out_dir.display());
 }
 
 fn dirs_home() -> Option<PathBuf> {
