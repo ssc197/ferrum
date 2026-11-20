@@ -22,7 +22,8 @@ fn active_text(v: &Value) -> String {
     v["active"]["text"].as_str().unwrap_or("").to_string()
 }
 
-const ASK: &str = "settle\nkey ctrl+i\nwait-for 15000 /agent/conns/0/ready == true\ntype return 2\nkey enter\nwait-for 15000 /agent/inline/hasProposal == true\n";
+// Ctrl+I starts nothing; the first Enter starts the agent.
+const ASK: &str = "settle\nkey ctrl+i\ntype return 2\nkey enter\nwait-for 15000 /agent/inline/hasProposal == true\n";
 
 #[test]
 fn inline_edit_accept_is_one_agent_undo_step_in_the_buffer_only() {
