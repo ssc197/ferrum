@@ -82,6 +82,7 @@ impl OwnRunProof {
 /// for the bytes `written` (length, hash), those are exactly the bytes of the saved record
 /// the journal made durable before the rename, and the document is clean at that state.
 #[derive(Clone, Copy, Debug)]
+#[allow(clippy::manual_non_exhaustive)] // the private field is the point: only `of_save` makes one
 pub struct SavedProof {
     /// (length, hash) of the bytes the save wrote.
     pub written: (u64, u128),

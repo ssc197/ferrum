@@ -541,10 +541,6 @@ mod r5 {
         v
     }
 
-    fn toasts(d: &Value) -> Vec<String> {
-        d["toasts"].as_array().map(|a| a.iter().filter_map(|t| t["message"].as_str().map(str::to_string)).collect()).unwrap_or_default()
-    }
-
     /// A check run: open `paths`, let recovery run, dump, crash (the crash keeps the journals,
     /// and is itself one more crash while undecided).
     fn check(e: &Env, paths: &[&str]) -> Value {
@@ -553,10 +549,6 @@ mod r5 {
         let mut c = spawn5(e, &format!("settle\nwait 1500\nsettle\ndump-state {}\ncrash\n", out.display()), paths);
         wait_exit(&mut c, Duration::from_secs(60));
         read_json(&out).unwrap_or(Value::Null)
-    }
-
-    fn doc<'a>(d: &'a Value, name: &str) -> Option<&'a Value> {
-        d["docs"].as_array()?.iter().find(|x| x["path"].as_str().is_some_and(|p| p.ends_with(name)))
     }
 
     #[derive(Default, Debug)]
