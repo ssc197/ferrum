@@ -886,9 +886,15 @@ impl SidebarView for ChatView {
                 let n = self.acts.len();
                 match key {
                     Key::Escape => {
-                        if !super::cancel(wb) {
+                        // Stops the turn only from the input (a picker, toast or dialog took
+                        // its Escape before it got here); on a focused button or card it only
+                        // returns to the input. The Stop button / Agent: Stop always work.
+                        if self.focus.is_some() {
                             self.focus = None;
+                            self.card_moved = None;
                             self.input.set_focused(true);
+                        } else {
+                            super::cancel(wb);
                         }
                         cx.request_redraw();
                         return true;
