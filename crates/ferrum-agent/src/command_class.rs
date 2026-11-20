@@ -15,10 +15,19 @@
 //!   `~user` or `..` targets outside the folder are dangerous; so are Git configuration
 //!   injection (`git -c`, `--config-env`, `--exec-path`) and Git run on another repository
 //!   (`-C`, `--git-dir`, `--work-tree` outside the folder).
+//! * Three honest levels per command: a KNOWN read-only / build / test command
+//!   ([`KNOWN`], and the programs handled below when nothing risky is found) gives no fact;
+//!   a program Ferrum does not know gives a neutral "Not known to Ferrum: … runs a program
+//!   Ferrum does not know" (it is not called safe, and not called dangerous); "Dangerous"
+//!   is reserved for what is known to be destructive, writes outside the folder, runs code
+//!   Ferrum cannot inspect (inline interpreter code, `awk` `system()`), or depends on the
+//!   shell. A line of known commands joined by `;`, `&&`, `||`, `|` with redirections only
+//!   to `/dev/null` or between descriptors (`2>&1`) is not a "shell line" (what runs is
+//!   exactly its segments: `cd x && cargo test 2>&1 | tail -20`).
 //! * What Ferrum cannot tell (the program name is computed at run time, control
 //!   structures, here-documents, encoded PowerShell, a program file from the folder, input
-//!   it cannot parse) is "Unknown: Ferrum could not classify this command (…)", never a
-//!   guess. Callers treat Unknown like Dangerous.
+//!   it cannot parse) is "Unknown: Ferrum could not classify this command (…)". Callers
+//!   treat Unknown like Dangerous.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -37,7 +46,45 @@ pub enum Risk {
     Network(String),
     /// Ferrum could not tell what runs (the text says why).
     Unknown(String),
+    /// A program Ferrum does not know (neither in [`KNOWN`] nor handled): what it does is
+    /// up to it. Neutral: not "safe", not "dangerous".
+    Unfamiliar(String),
 }
+
+/// The text of an Unfamiliar risk.
+pub const NOT_KNOWN: &str = "Not known to Ferrum";
+
+/// Read-only, build and test programs Ferrum knows (no fact when nothing else is found).
+pub const KNOWN: &[&str] = &[
+    "ls", "dir", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "pwd", "cd", "true", "false", "test", "[", "which",
+    "where", "type", "file", "stat", "du", "df", "sort", "uniq", "cut", "tr", "diff", "cmp", "comm", "less", "more", "tree", "basename", "dirname",
+    "realpath", "readlink", "date", "uname", "whoami", "id", "hostname", "printenv", "locale", "jq", "yq", "sed", "awk", "gawk", "mawk", "make", "cmake",
+    "ninja", "meson", "go", "rustc", "rustfmt", "cargo", "tsc", "eslint", "prettier", "black", "ruff", "mypy", "flake8", "pylint", "pytest", "gofmt",
+    "golangci-lint", "clang", "clang++", "gcc", "g++", "cc", "c++", "javac", "mkdir", "xxd", "hexdump", "od", "nl", "column", "paste", "join", "fold",
+    "expand", "seq", "sleep", "tac", "rev", "strings", "sha256sum", "sha1sum", "md5sum", "shasum", "b2sum", "cksum", "base64", "ps", "free", "uptime",
+    "nproc", "lscpu", "jest", "vitest", "mocha", "tox", "nox", "bazel", "buck2", "zig", "swift", "swiftc", "kotlinc", "deno", "time",
+    "get-childitem", "gci", "get-content", "gc", "select-string", "sls", "write-output", "write-host", "get-location", "set-location", "sl",
+    "measure-object", "test-path", "get-item", "gi", "resolve-path", "sort-object", "select-object", "where-object", "format-table", "ft",
+];
+
+/// Programs the classifier handles itself (wrappers, destructive, writes, network, ...).
+const HANDLED: &[&str] = &[
+    "env", "nice", "nohup", "setsid", "time", "unbuffer", "stdbuf", "ionice", "exec", "timeout", "command", "builtin", "busybox", "toybox", "sudo", "doas", "su",
+    "pkexec", "runas", "gsudo", "run0", "xargs", "watch", "find", "fd", "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "nu", "cmd",
+    "powershell", "pwsh", "eval", "source", ".", "rm", "rmdir", "del", "rd", "erase", "shred", "unlink", "remove-item", "ri", "dd", "mkfs", "fdisk",
+    "parted", "diskpart", "format", "format-volume", "clear-disk", "remove-partition", "wipefs", "chmod", "chown", "chgrp", "icacls", "takeown", "cp", "mv",
+    "install", "ln", "copy-item", "move-item", "cpi", "mi", "copy", "move", "rsync", "scp", "tee", "set-content", "add-content", "out-file", "sc", "ac",
+    "new-item", "ni", "touch", "truncate", "clear-content", "clc", "git", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "poetry", "dotnet", "mvn",
+    "gradle", "docker", "podman", "helm", "flit", "hatch", "uv", "npx", "bunx", "pipx", "uvx", "pip", "pip3", "curl", "wget", "ssh", "sftp", "nc", "ncat",
+    "telnet", "ftp", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer", "invoke-expression", "iex", "invoke-command", "icm",
+    "start-process", "saps", "start", "kill", "killall", "pkill", "taskkill", "shutdown", "reboot", "systemctl", "launchctl", "crontab", "at", "schtasks",
+    "stop-process", "spps", "stop-service", "restart-computer", "stop-computer", "set-executionpolicy", "set-itemproperty", "new-itemproperty",
+    "remove-itemproperty", "reg", "sp", "rp", "ssh-keygen",
+];
+
+/// Interpreters: inline code is code Ferrum cannot inspect; a script file is a program
+/// Ferrum does not know.
+const INTERPRETERS: &[&str] = &["python", "python3", "python2", "node", "perl", "ruby", "php", "deno", "bun", "lua", "osascript", "tclsh", "Rscript", "rscript"];
 
 /// The text of an Unknown risk.
 pub const COULD_NOT_CLASSIFY: &str = "Ferrum could not classify this command";
@@ -461,6 +508,12 @@ fn line_risks(line: &str, ctx: &Ctx, depth: usize) -> Vec<String> {
     if cmds.iter().any(|c| c.words.first().is_some_and(is_assignment)) {
         why.push("a leading variable assignment");
     }
+    // plain structure: lists / pipes, and redirections only to /dev/null or between fds
+    let benign_redirs = cmds.iter().all(|c| c.redirs.iter().all(|(op, t)| match t {
+        None => true,
+        Some(w) => !w.expansion && w.subst.is_empty() && !w.glob && w.text == "/dev/null" && op.contains('>'),
+    }));
+    let structure_only = !why.is_empty() && benign_redirs && why.iter().all(|w| matches!(*w, "command lists" | "a pipe" | "redirection")) && !trimmed_ops.iter().any(|o| matches!(*o, "|&" | ";;"));
     if !why.is_empty() {
         out.push(format!("Dangerous: shell line ({}): what it runs depends on the shell", why.join(", ")));
     }
@@ -483,8 +536,14 @@ fn line_risks(line: &str, ctx: &Ctx, depth: usize) -> Vec<String> {
                 Risk::Dangerous(s) => format!("Dangerous: segment `{seg}`: {s}"),
                 Risk::Network(s) => format!("Network: segment `{seg}`: {s}"),
                 Risk::Unknown(s) => format!("Unknown: segment `{seg}`: {COULD_NOT_CLASSIFY} ({s})"),
+                Risk::Unfamiliar(s) => format!("{NOT_KNOWN}: segment `{seg}`: {s}"),
             });
         }
+    }
+    // a line of known commands with plain structure is exactly its segments: no shell-line
+    // fact (only the segment facts, if any, stand)
+    if structure_only && out.iter().all(|l| !l.starts_with("Dangerous: segment") && !l.starts_with("Unknown") && !l.starts_with(NOT_KNOWN)) {
+        out.retain(|l| !l.starts_with("Dangerous: shell line"));
     }
     dedup_keep_order(&mut out);
     out
@@ -820,6 +879,49 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
             }
         }
         "mkfs" | "fdisk" | "parted" | "diskpart" | "format" | "format-volume" | "clear-disk" | "remove-partition" | "wipefs" => d!("writes to disks"),
+        p if p.starts_with("mkfs.") || p.starts_with("mke2fs") || p.starts_with("mkswap") => d!("writes to disks"),
+        "sed" | "gsed" if args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || (a.starts_with("-i") && !a.starts_with("--")) || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i') && !a.contains('e') && a.len() <= 4)) => {
+            // the files after the script (or all positionals with -e / -f)
+            let explicit_script = args.iter().any(|a| a == "-e" || a == "-f" || a.starts_with("--expression") || a.starts_with("--file"));
+            let mut skipped_script = explicit_script;
+            let mut k = 0;
+            while k < args.len() {
+                let a = &args[k];
+                if a == "-e" || a == "-f" {
+                    k += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    k += 1;
+                    continue;
+                }
+                if !skipped_script {
+                    skipped_script = true;
+                } else if let Some(r) = write_target_risk(a, targs.get(k).copied().unwrap_or(false), ctx) {
+                    out.push(r);
+                }
+                k += 1;
+            }
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            if args.iter().any(|a| a == "-f" || a.starts_with("--file")) {
+                out.push(Risk::Unfamiliar("runs an awk program file Ferrum does not inspect".into()));
+            } else if args.iter().any(|a| a.contains("system(") || a.contains("| getline") || a.contains("|getline") || a.contains("print >") || a.contains("printf >") || a.contains("\" |") || a.contains("print |")) {
+                d!("runs commands or writes files from its program (code Ferrum cannot inspect)");
+            }
+        }
+        "ssh-keygen" => {
+            let mut k = 0;
+            while k < args.len() {
+                if args[k] == "-f"
+                    && let Some(x) = args.get(k + 1)
+                    && let Some(r) = write_target_risk(x, targs.get(k + 1).copied().unwrap_or(false), ctx)
+                {
+                    out.push(r);
+                }
+                k += 1;
+            }
+        }
         "chmod" | "chown" | "chgrp" | "icacls" | "takeown" if short_flags('R') || has("--recursive") || has("/T") => d!("changes permissions recursively"),
         // ---- writes with a destination
         "cp" | "mv" | "install" | "ln" | "copy-item" | "move-item" | "cpi" | "mi" | "copy" | "move" | "rsync" | "scp" => {
@@ -860,6 +962,16 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
                 && let Some(last) = pos.pop()
             {
                 dests.push(last);
+            }
+            if prog == "ln" {
+                for (s, t) in &pos {
+                    if let Some(p) = resolve(s, *t, ctx)
+                        && !ctx.roots.is_empty()
+                        && !inside(&p, ctx)
+                    {
+                        d!(format!("links to a file outside the folder: {}", crate::policy::reveal(s)));
+                    }
+                }
             }
             if matches!(prog.as_str(), "mv" | "move-item" | "mi" | "move") {
                 for (s, t) in &pos {
@@ -947,11 +1059,25 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
         "set-itemproperty" | "new-itemproperty" | "remove-itemproperty" | "reg" | "sp" | "rp" => d!("changes the registry or item properties"),
         _ => {}
     }
-    if let Some(i) = args.iter().position(|a| a == "-c" || a == "-e" || a == "--eval")
-        && matches!(prog.as_str(), "python" | "python3" | "node" | "perl" | "ruby" | "php" | "deno" | "bun" | "lua" | "osascript")
+    let interp = INTERPRETERS.iter().any(|i| i.eq_ignore_ascii_case(&prog));
+    if let Some(i) = args.iter().position(|a| a == "-c" || a == "-e" || a == "--eval" || a == "-E" || a == "-p" || a == "--print")
+        && interp
         && i + 1 < args.len()
     {
-        d!("runs inline code");
+        d!("runs inline code (code Ferrum cannot inspect)");
+    } else if interp && !matches!(prog.as_str(), "deno" | "bun") {
+        // `python -m pytest` (a known tool) / `python --version`: known; a script file: not
+        let m = args.iter().position(|a| a == "-m").and_then(|i| args.get(i + 1));
+        let known_module = m.is_some_and(|m| matches!(m.as_str(), "pytest" | "unittest" | "mypy" | "black" | "ruff" | "flake8" | "pylint" | "py_compile" | "compileall" | "tox" | "nox" | "pydoc" | "json.tool" | "venv"));
+        let only_opts = args.iter().all(|a| a.starts_with('-'));
+        if !known_module && !only_opts && out.is_empty() {
+            out.push(Risk::Unfamiliar(match m {
+                Some(m) => format!("runs the module `{}`, which Ferrum does not know", crate::policy::reveal(m)),
+                None => "runs a script Ferrum does not inspect".into(),
+            }));
+        }
+    } else if out.is_empty() && !KNOWN.contains(&prog.as_str()) && !HANDLED.contains(&prog.as_str()) && !interp {
+        out.push(Risk::Unfamiliar(format!("runs `{}`, a program Ferrum does not know (what it does is up to that program)", crate::policy::reveal(&prog))));
     }
     out
 }

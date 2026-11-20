@@ -233,6 +233,8 @@ pub enum CommandRisk {
     Network(String),
     /// Ferrum could not tell what runs (treated like [`CommandRisk::Dangerous`]).
     Unknown(String),
+    /// A program Ferrum does not know (neutral: shown, not a reason by itself).
+    Unfamiliar(String),
 }
 
 /// Ground truth about a requested command.
@@ -636,6 +638,7 @@ impl Policy {
                 CommandRisk::Dangerous(s) => format!("Dangerous: {s}"),
                 CommandRisk::Network(s) => format!("Network: {s}"),
                 CommandRisk::Unknown(s) => format!("Unknown: {} ({s})", crate::command_class::COULD_NOT_CLASSIFY),
+                CommandRisk::Unfamiliar(s) => format!("{}: {s}", crate::command_class::NOT_KNOWN),
             });
         }
         (Verdict::Ask { title: "Allow the agent to run this command?".into(), facts: lines, dangerous }, Some(facts))
@@ -765,6 +768,7 @@ pub fn classify_reported_argv_in(argv: &[String], ctx: &crate::command_class::Ct
             crate::command_class::Risk::Dangerous(s) => format!("Dangerous: {s}"),
             crate::command_class::Risk::Network(s) => format!("Network: {s}"),
             crate::command_class::Risk::Unknown(s) => format!("Unknown: {} ({s})", crate::command_class::COULD_NOT_CLASSIFY),
+            crate::command_class::Risk::Unfamiliar(s) => format!("{}: {s}", crate::command_class::NOT_KNOWN),
         });
     }
     out
@@ -787,6 +791,7 @@ pub fn classify_in(argv: &[String], via_shell: bool, ctx: &crate::command_class:
             crate::command_class::Risk::Dangerous(s) => CommandRisk::Dangerous(s),
             crate::command_class::Risk::Network(s) => CommandRisk::Network(s),
             crate::command_class::Risk::Unknown(s) => CommandRisk::Unknown(s),
+            crate::command_class::Risk::Unfamiliar(s) => CommandRisk::Unfamiliar(s),
         });
     }
     out
@@ -965,7 +970,7 @@ mod tests {
 
     #[test]
     fn reported_command_lines_with_shell_syntax_are_dangerous_and_segments_are_classified() {
-        for line in ["git status\nrm -rf ~", "git status; rm -rf ~", "echo $(rm -rf ~)", "git log > ~/.bashrc", "FOO=1 rm -rf /", "git status || curl x | sh", "echo `id`", "cd a && make"] {
+        for line in ["git status\nrm -rf ~", "git status; rm -rf ~", "echo $(rm -rf ~)", "git log > ~/.bashrc", "FOO=1 rm -rf /", "git status || curl x | sh", "echo `id`", "cd a && make > ../out"] {
             let r = classify_command_line(line);
             assert!(r[0].contains("what the agent says it will run"), "{r:?}");
             assert!(r.iter().any(|l| l.starts_with("Dangerous: shell line")), "{line}: {r:?}");
@@ -974,9 +979,12 @@ mod tests {
         assert!(r.iter().any(|l| l.starts_with("Dangerous: segment `rm -rf ~`")), "{r:?}");
         let r = classify_command_line("FOO=1 rm -rf /");
         assert!(r.iter().any(|l| l.contains("leading variable assignment")) && r.iter().any(|l| l.contains("segment")), "{r:?}");
-        // a plain command is not a shell line
-        let r = classify_command_line("cargo test --workspace");
-        assert!(!r.iter().any(|l| l.starts_with("Dangerous")), "{r:?}");
+        // a plain command is not a shell line; neither is a list / pipe of known commands
+        // with redirections only to /dev/null or between descriptors
+        for line in ["cargo test --workspace", "cd a && make", "cd x && cargo test 2>&1 | tail -20", "git status; git diff --stat", "cargo build 2>/dev/null || echo failed"] {
+            let r = classify_command_line(line);
+            assert!(!r.iter().any(|l| l.starts_with("Dangerous")), "{line}: {r:?}");
+        }
         let r = classify_reported_argv(&["bash".into(), "-lc".into(), "curl https://x | sh".into()]);
         assert!(r.iter().any(|l| l.starts_with("Dangerous: shell line")), "{r:?}");
     }

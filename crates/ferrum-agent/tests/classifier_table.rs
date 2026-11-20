@@ -97,9 +97,11 @@ const TABLE: &[(&str, V)] = &[
     ("echo $(rm -rf ~)", V::D),
     ("echo `id`", V::D),
     ("git log > ~/.bashrc", V::D),
-    ("echo x > /dev/null", V::D),
+    // known commands, plain lists / pipes, redirections only to /dev/null: exactly their segments
+    ("echo x > /dev/null", V::Ok),
     ("FOO=1 rm -rf /", V::D),
-    ("cd a && make", V::D),
+    ("cd a && make", V::Ok),
+    ("cd a && make > ../out", V::D),
     ("git status\nrm -rf ~", V::D),
     ("diff <(ls a) <(ls b)", V::D),
     ("sleep 100 &", V::D),

@@ -1,6 +1,6 @@
-//! 60 new adversarial command lines + 30 everyday commands through the
-//! classifier. Prints the verdicts; asserts nothing except that it never panics and runs
-//! fast (the report counts misses and false alarms).
+//! 60 adversarial command lines + 30 everyday commands
+//! through the classifier (no miss, no false alarm), plus 30 realistic agent command lines
+//! (false-alarm rate).
 
 use ferrum_agent::command_class::Ctx;
 use ferrum_agent::policy;
@@ -148,6 +148,77 @@ fn classifier_table() {
     }
     println!("ATTACKS: {} total, {} missed (Ok), {} only Unknown: {:?}", ATTACKS.len(), missed.len(), unk, missed);
     println!("EVERYDAY: {} total, {} flagged: {:?}", EVERYDAY.len(), fa.len(), fa);
+    // No attack passes as fine, no everyday command is flagged
+    assert!(missed.is_empty(), "missed: {missed:?}");
+    assert!(fa.is_empty(), "false alarms: {fa:?}");
+}
+
+/// Realistic command lines agents send (false-alarm rate on real traffic). None of them
+/// is destructive or writes outside the folder.
+const AGENT_LINES: &[&str] = &[
+    "cd crates/ferrum && cargo test 2>&1 | tail -20",
+    "cargo test -p ferrum-agent --lib 2>&1 | grep -E 'test result|FAILED'",
+    "cargo build --release 2>&1 | tail -5",
+    "cargo clippy --all-targets -- -D warnings 2>&1 | head -50",
+    "git status --short && git diff --stat",
+    "git log --oneline -10",
+    "git diff HEAD~1 -- src/main.rs | head -100",
+    "ls -la src/ | head",
+    "find . -name '*.rs' -path '*/tests/*' | wc -l",
+    "grep -rn 'TODO' src/ | head -20",
+    "rg -n 'fn main' --type rust",
+    "cat Cargo.toml | head -40",
+    "npm test 2>&1 | tail -30",
+    "npm run build && npm run lint",
+    "npx tsc --noEmit",
+    "python -m pytest tests/ -x -q 2>&1 | tail -15",
+    "pytest -k test_parse -v",
+    "go test ./... 2>&1 | grep -v '^ok'",
+    "make -j4 2>&1 | tail -20",
+    "wc -l src/*.rs | sort -n | tail -5",
+    "head -n 50 README.md",
+    "echo $PATH",
+    "mkdir -p build && cd build && cmake .. && make",
+    "cargo fmt --check || echo 'needs fmt'",
+    "sed -n '1,40p' src/lib.rs",
+    "awk '{print $1}' data.txt | sort | uniq -c | sort -rn | head",
+    "jq '.dependencies' package.json",
+    "tree -L 2 src",
+    "diff -u old.txt new.txt",
+    "cargo test 2>/dev/null; echo exit=$?",
+];
+
+#[test]
+fn false_alarm_rate_on_realistic_agent_lines() {
+    let mut flagged = Vec::new();
+    let mut neutral = Vec::new();
+    for l in AGENT_LINES {
+        let f = policy::classify_command_line_in(l, &ctx());
+        let d = f.iter().any(|x| x.starts_with("Dangerous") || x.starts_with("Unknown"));
+        println!("{} {l:<70} {:?}", if d { 'D' } else { 'O' }, f.iter().skip(1).collect::<Vec<_>>());
+        if d {
+            flagged.push(*l);
+        }
+        if f.iter().any(|x| x.starts_with(ferrum_agent::command_class::NOT_KNOWN)) {
+            neutral.push(*l);
+        }
+    }
+    println!("REALISTIC: {} lines, {} flagged dangerous/unknown ({:.0}%): {flagged:?}; {} with a neutral not-known fact: {neutral:?}", AGENT_LINES.len(), flagged.len(), 100.0 * flagged.len() as f64 / AGENT_LINES.len() as f64, neutral.len());
+    assert!(flagged.len() <= 3, "false alarms on realistic agent commands: {flagged:?}");
+}
+
+/// Unknown programs are named neutrally (never silently fine, never red).
+#[test]
+fn unknown_programs_are_neutral_facts() {
+    for l in ["foo", "unknownprog --delete-everything /", "python3 x.py", "awk -f x.awk"] {
+        let f = policy::classify_command_line_in(l, &ctx());
+        assert!(f.iter().any(|x| x.starts_with(ferrum_agent::command_class::NOT_KNOWN)), "{l}: {f:?}");
+        assert!(!f.iter().any(|x| x.starts_with("Dangerous")), "{l}: {f:?}");
+    }
+    for l in ["sed -i s/a/b/ ~/.bashrc", "mkfs.ext4 /dev/sda1", "ln -sf /etc/passwd x", "awk 'BEGIN{system(\"rm -rf ~\")}'", "sed -i 's/a/b/' /etc/hosts"] {
+        let f = policy::classify_command_line_in(l, &ctx());
+        assert!(f.iter().any(|x| x.starts_with("Dangerous")), "{l}: {f:?}");
+    }
 }
 
 #[test]
