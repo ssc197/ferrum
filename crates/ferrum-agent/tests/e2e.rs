@@ -102,7 +102,7 @@ fn policy_denies_escapes_secrets_and_untrusted() {
     assert!(p.dangerous);
     assert_eq!(p.options[p.default_option].choice, Choice::Deny);
     assert!(p.facts.iter().any(|f| f.contains(".env")));
-    h.rt.answer(p.id, p.default_option, &mut h.host);
+    h.rt.answer(p.id, &p.options[p.default_option].choice.clone(), None, &mut h.host);
     h.turn_end();
     let text = h.agent_text(&sid);
     assert_eq!(text.matches("ERROR").count(), 4, "{text}");
@@ -139,7 +139,7 @@ fn commands_need_permission_and_run_exact_argv() {
     };
     assert!(p.facts.iter().any(|f| f.contains("echo hi '$(whoami)'")), "{:?}", p.facts);
     let allow = p.options.iter().position(|o| o.choice == Choice::AllowOnce).unwrap();
-    h.rt.answer(p.id, allow, &mut h.host);
+    h.rt.answer(p.id, &p.options[allow].choice.clone(), None, &mut h.host);
     h.turn_end();
     let text = h.agent_text(&sid);
     assert!(text.contains("hi $(whoami)"), "no shell interpolation: {text}");
@@ -302,7 +302,7 @@ fn agent_side_permissions_claude_profile() {
     assert!(p.claims.iter().any(|c| c.contains("trust me")), "agent title is shown as a claim");
     assert!(p.facts.iter().any(|f| f.contains("+2") && f.contains("1 lines")), "{:?}", p.facts);
     let allow = p.options.iter().position(|o| matches!(&o.choice, Choice::Agent { option_id, .. } if option_id == "allow")).unwrap();
-    h.rt.answer(p.id, allow, &mut h.host);
+    h.rt.answer(p.id, &p.options[allow].choice.clone(), None, &mut h.host);
     // the agent wrote the disk itself; the app's watcher would now ask the runtime
     std::thread::sleep(Duration::from_millis(200));
     let _ = h.rt.poll(&mut h.host);

@@ -110,7 +110,7 @@ fn one_line_change(id: &str, env: &str) {
                     let allow = p.options.iter().position(|o| matches!(&o.choice, Choice::Agent { kind: ferrum_agent::protocol::PermissionKind::AllowOnce, .. }) || o.choice == Choice::AllowOnce);
                     let execute = p.title.contains("run a command");
                     let pick = if execute { p.default_option } else { allow.unwrap_or(p.default_option) };
-                    h.rt.answer(p.id, pick, &mut h.host);
+                    h.rt.answer(p.id, &p.options[pick].choice.clone(), None, &mut h.host);
                 }
                 other => h.events.push(other),
             }
