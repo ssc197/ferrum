@@ -168,7 +168,9 @@ text events **before** keybindings while the editor has focus (return true to co
 
 ### Documents and edits (the single edit path)
 `wb.docs` (`DocStore`) holds one `Document` per canonical path (`buffer`, `language`,
-`syntax`, `read_only`, disk state, `conflict`, `deleted_on_disk`) plus virtual documents
+`syntax`, `read_only`, disk state, `conflict`, `deleted_on_disk`) — local files, and in a WSL
+window remote files (`Document::remote`, the server's canonical path; such a buffer has NO
+local path: `Document::path()` is local-only, `Document::host_path()` is the identity, look
 (`docs.open_virtual(key, title, read_only_reason)`: no path, never dirty, never saved;
 LSP, search, session and reopen-closed skip them; e.g. the SCM diff view, Save's Compare).
 Never edit `doc.buffer` directly. Every mutation that is not typing in the focused editor goes
@@ -267,12 +269,19 @@ document open there has unsaved changes the dialog says so) and closes the docum
 there. A save of a document deleted on disk recreates the file and clears `(deleted)`.
 Autosave never writes a read-only / lossy / conflicted / deleted document; a dirty one it
 skipped shows the status item "Not auto-saved" (no toast) until it is saved.
+Remote documents take the same pipeline; their write is the two-phase save
+(`RemoteDocs::save_gated`: the server prepares + fsyncs the temp file, the journal's saved
+record is made durable, then the server renames) and their failures add
+`SaveFailure::NotConnected` (toast "Not connected to WSL: Ubuntu: ..." with Reconnect) and
+`SaveFailure::RemoteIncomplete` (a timed-out / lost save: toast, document stays dirty).
+Save As of a remote / untitled document in a WSL window goes into the distro
+(`save_as_to_remote`); a cross-host Save As is refused with a message.
 Close flows: `close_view`, `close_all_then(cx, AfterCloseAll::{Nothing, OpenFolder(..)})`,
 `request_quit` — Save All saves dirty documents one by one (each may prompt), any Cancel
 stops the flow (and clears a pending quit). `open_folder` (Open Folder, Open Recent, folder
 drop, opening a directory) goes through `close_all_then`. File moves / deletes from the
 explorer, LSP resource ops, git and the watcher call `wb.files_moved(from, to)` /
-`wb.files_deleted(path)`: documents are rebound (path, lookup, watcher, language) and get
+`wb.files_deleted(path)` (host paths: `host_files_moved` / `host_files_deleted`): documents are rebound (path, lookup, watcher, language) and get
 `Renamed`; deleted ones stay open marked `(deleted)` and get `Deleted`. Modals are a queue:
 `wb.show_modal(Modal::new(..))` never replaces the one on screen; `.for_doc(doc)` ties a
 dialog to a document, and a queued (or shown) dialog whose document closed is dropped (its
@@ -332,6 +341,14 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   is saved or closed and the journal deleted). Command **Developer: Delete Recovery Data**
   (`ferrum.journal.deleteRecoveryData`) deletes every journal no live session holds and
   restarts this session's from a fresh copy.
+- **Remote documents** (WSL): the journal stays client-side, directory
+  `hash128("wsl+<distro>:<canonical remote path>")` (`journal::dir_key_for_remote`), header
+  `path` = that key; base identity = the server's raw length + `hash128`; the saved record is
+  written in the two-phase save's gate (before the server renames). The startup scan keeps
+  remote leftovers in `wb.pending_remote_recovery` until that host is connected, then opens
+  the documents (recovered by the loader against the server's bytes). Quit while
+  disconnected with dirty remote documents: "Quit and Keep Changes" (`quit_keep_journals`).
+  Crash point `save.beforeCommit` (saved record durable, server has not renamed).
 - **Scripted tests**: the normal end of a script is a decided quit (journals are closed and
   deleted, so runs stay independent); step `crash` (hard exit, code 99, no cleanup) leaves them; test-only commands
   `workbench.test.journalFlush` (flush and wait until durable) and `workbench.test.crashAt`;
@@ -544,15 +561,21 @@ enums with the local services' shape: `ws.tree: HostTree`, `ws.finder: HostFinde
 `ws.git: HostGit` (state `HostRepoState`), `HostSearchHandle`, terminals `HostTerminal`. Paths
 in views are `host::HostPath` (`Local(PathBuf)` | `Remote(RemotePath)`): reach the local disk
 only through `HostPath::as_local()`; `Workspace::local_root()` is the root for code that is
-local-only (LSP, journals, sessions). Open a file with `wb.open_host_file(cx, &path, opts)`
-(remote files: read-only views until 2b). Show `wb.host.offline()` instead of data while the
+local-only. Open a file with `wb.open_host_file(cx, &path, opts)` (a remote path opens a
+remote document). Documents, LSP, journals and sessions are host-aware: the LSP glue
+talks to `lsp::backend::{Mgr, Client, ServerKey}` (`Local(LspManager)` | `Remote(RemoteLsp)`,
+requests through `ferrum_lsp::Requests`), and URIs cross the app boundary only through
+`lsp::backend::{uri_of, host_path_of}` (a remote document's URI is its REMOTE file URI). Show `wb.host.offline()` instead of data while the
 host is unreachable and drop results when `wb.host.generation()` changes. Remote terminal
 queries are asynchronous (`host::term::Answer::Later(id)`, answered by a `Reply` event).
 Commands: `workbench.action.remote.showMenu`, `remote-wsl.connect`,
 `remote-wsl.connectUsingDistro {"distro"}`, `remote-wsl.reopenInWSL`,
 `remote-wsl.reopenInWindows`, `workbench.action.remote.close`, `remote-wsl.showLog`,
 `ferrum.remote.reconnect`, `workbench.action.terminal.newLocal`; test-only
-`workbench.test.remote.kill`. CLI: `--remote wsl+<distro> [path]`, `--folder-uri
+`workbench.test.remote.kill`, `workbench.test.remote.stop` / `.cont` (SIGSTOP / SIGCONT the
+direct test server), `workbench.test.remote.timeout {"ms"}` (request deadline),
+`workbench.test.open {"path", "line"}` (open a host path). Dump-state `/remote/linkBytes`,
+`/terminalDefault` (what a new default terminal would run), `/benchType` (last `bench-type`). CLI: `--remote wsl+<distro> [path]`, `--folder-uri
 vscode-remote://wsl+<distro>/<path>`; scripted mode also `--remote test+direct:<name> <path>`
 (the server binary `FERRUM_TEST_SERVER` / next to the exe, started directly). Dump-state
 `/remote` (`state`, `label`, `generation`, `tree`, `settings`, `serverCtxt`, ...) and `/title`.

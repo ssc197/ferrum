@@ -1,0 +1,6 @@
+wait-for 20000 /workspace contains "ferrum-win-e2e"
+assert-state /remote/host "local"
+wait-for 5000 /toasts contains "This folder is in the WSL distribution 'Ubuntu'"
+assert-state /statusById/status.remote "Open in WSL"
+assert-state /terminalDefault/wslFolder true
+dump-state OUT\remote-cargo-unc.json
