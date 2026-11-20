@@ -451,7 +451,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
         registry::AgentKind::Native { bridge, .. } => {
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), ..Default::default() };
+            // Old text for card diffs is read through Ferrum's own policy (never a
+            // sensitive file, never outside the folder, regular files, bounded).
+            let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) });
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view) };
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
         }
         registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
@@ -493,6 +496,27 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     );
     wb.agent.chat_dirty = true;
     Ok(())
+}
+
+/// The bridges' file reads (old text for card diffs) through Ferrum's policy: only what
+/// the policy may show without asking (inside the folder, not denied, not a sensitive path),
+/// then the bridge's own checks (regular file, size bound, UTF-8).
+pub struct PolicyFileView {
+    pub cfg: PolicyConfig,
+}
+
+impl ferrum_agent::bridge::paths::FileView for PolicyFileView {
+    fn read(&self, roots: &[PathBuf], path: &Path, max: u64) -> Result<String, ferrum_agent::bridge::paths::NotRead> {
+        use ferrum_agent::bridge::paths::NotRead;
+        let p = Policy::new(self.cfg.clone());
+        if !p.may_show(&StdFs, path) {
+            return Err(NotRead::Refused("Ferrum's policy does not show this file".into()));
+        }
+        if !matches!(p.check_read(&StdFs, path).0, ferrum_agent::policy::Verdict::Allow) {
+            return Err(NotRead::Refused("Ferrum's policy asks before this file is read (sensitive)".into()));
+        }
+        ferrum_agent::bridge::paths::FileView::read(&ferrum_agent::bridge::paths::RootsFileView, roots, path, max)
+    }
 }
 
 /// Stop every agent (folder switch, host switch, trust change): each connection's stdin is

@@ -585,3 +585,26 @@ fn saves_by_ferrum_are_attributed_not_unannounced() {
     assert!(review["savedInFerrum"].to_string().contains("u.txt \u{2014} saved by you"), "{}", review["savedInFerrum"]);
     assert!(review["unannounced"].to_string().contains("agent.txt"), "the agent's silent write still is");
 }
+
+/// Bridge hook (FileView): the Claude bridge reads old text for card diffs through Ferrum's
+/// policy: a sensitive file inside the folder (`.env`) is never read into a card.
+#[test]
+fn a_sensitive_file_is_not_read_into_a_card_by_the_claude_bridge() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
+    let ask = json!({"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tw","input":{"file_path": e.ws.join(".env").to_string_lossy(),"content":"SECRET=changed\n"}});
+    std::fs::write(bin.join("claude.json"), json!({"turns": [[{"ask": ask, "id": "r1", "allow": [{"text": "allowed"}], "deny": [{"text": "refused"}]}]]}).to_string()).unwrap();
+    std::fs::write(e.ws.join(".env"), "SECRET=hunter2\n").unwrap();
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}",
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let c = &state(&e, "c.json")["agent"]["cards"][0];
+    let all = c.to_string();
+    eprintln!("{}", c["diff"]);
+    assert!(!all.contains("hunter2"), "the sensitive file's content reached the card: {all}");
+}

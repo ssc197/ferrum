@@ -590,7 +590,7 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
     }
     // scripts the settings / MCP servers run from the folder
     let mut referenced: Vec<(String, Kind)> = Vec::new();
-    let mut outside_refs: Vec<String> = Vec::new();
+    let mut outside_refs: Vec<(String, String)> = Vec::new();
     for (rel, text) in &files {
         let cmds = if rel.ends_with("settings.json") || rel.ends_with("settings.local.json") {
             serde_json::from_str::<Value>(text).ok().map(|v| (settings_commands(&v), Kind::ClaudeHook))
@@ -602,7 +602,7 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         let Some((cmds, kind)) = cmds else { continue };
         for c in cmds {
             let (ins, outs) = referenced_files(root, &c);
-            outside_refs.extend(outs);
+            outside_refs.extend(outs.into_iter().map(|o| (rel.clone(), o)));
             for p in ins {
                 let r = rel_of(root, &p);
                 if r.starts_with("..") || s.entries.contains_key(&r) || !p.exists() {
@@ -663,11 +663,18 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
     for (rel, kind) in referenced {
         s.cfg.findings.push(Finding { file: reveal(&rel), kind, outside: false, lines: vec![if kind == Kind::McpScript { "a script an MCP server of .mcp.json starts".into() } else { "a script the settings run (hook / helper)".into() }] });
     }
-    if !outside_refs.is_empty() {
-        outside_refs.sort();
-        outside_refs.dedup();
-        let shown: Vec<String> = outside_refs.iter().map(|o| short(o, 80)).collect();
-        s.cfg.findings.push(Finding { file: ".claude/settings*.json".into(), kind: Kind::ClaudeHook, outside: false, lines: vec![format!("runs programs outside this folder (not checked): {}", listed(&shown, 8))] });
+    outside_refs.sort();
+    outside_refs.dedup();
+    let mut sources: Vec<String> = outside_refs.iter().map(|(r, _)| r.clone()).collect();
+    sources.dedup();
+    for src in sources {
+        let shown: Vec<String> = outside_refs.iter().filter(|(r, _)| *r == src).map(|(_, o)| short(o, 80)).collect();
+        let line = format!("runs programs outside this folder (not checked): {}", listed(&shown, 8));
+        let file = reveal(&src);
+        match s.cfg.findings.iter_mut().find(|f| f.file == file) {
+            Some(f) => f.lines.push(line),
+            None => s.cfg.findings.push(Finding { kind: kind_of(&src), file, outside: false, lines: vec![line] }),
+        }
     }
     for (label, text) in parents {
         let mut lines = Vec::new();

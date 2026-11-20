@@ -127,6 +127,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         return Ok(key);
     }
     let (_, profile) = family_and_profile(wb, id);
+    let probe = claude_probe_input(wb, id);
     let g = &mut wb.agent.project;
     let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
     if fresh {
@@ -156,6 +157,11 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
             .spawn(move || {
+                // the Claude bridge: whether the installed claude applies the launch limits
+                // (cached for the dialog and the bridge; bounded, never on the UI thread)
+                if let Some((program, limits)) = probe {
+                    let _ = ferrum_agent::bridge::claude::limits_probe_blocking(&program, &limits);
+                }
                 let _ = tx.send(project_config::scan_with(&r, &p, project_config::MAX_WALK, project_config::MAX_TIME));
                 waker();
             })
@@ -168,16 +174,31 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     Err(format!("{GATE_PENDING} (checking it)."))
 }
 
-/// The paragraph of the dialog about what the agent about to start does with the found items.
-fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig) -> String {
+/// The installed `claude` and the limits to check, for the Claude bridge.
+fn claude_probe_input(wb: &Workbench, id: &str) -> Option<(PathBuf, ferrum_agent::registry::LaunchLimits)> {
+    let e = wb.agent.entry(id)?;
+    if !matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) {
+        return None;
+    }
+    let program = match wb.agent.avail.get(id) {
+        Some(super::Avail::Ready { program, .. }) => program.clone(),
+        _ => return None,
+    };
+    Some((program, wb.agent.settings.claude_options(id).limits))
+}
+
+/// The paragraph of the dialog about what the agent about to start does with the found
+/// items. `verified`: the probe of the installed claude (Some(true): it lists every limit).
+fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig, verified: Option<bool>) -> String {
     let a = cfg.applies(family);
     let list = |v: &[String]| v.join(", ");
     let mut out = Vec::new();
     match family {
         Family::ClaudeBridge { limits: true } => {
-            out.push(format!(
-                "{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off; where the installed claude lists them in its --help, else the session says which limit does not apply)."
-            ));
+            out.push(match verified {
+                Some(true) => format!("{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off): the installed claude lists all of them."),
+                _ => format!("{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off); Ferrum has not checked the installed claude yet (the bridge refuses to start one that lacks them)."),
+            });
             if !a.not_loaded.is_empty() {
                 out.push(format!("Not loaded because of these limits: {} (permissions, hooks, environment, MCP servers of this folder).", list(&a.not_loaded)));
             }
@@ -224,6 +245,32 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig) -> String {
 fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
     let name = wb.agent.display_name(&id);
     let (family, _) = family_and_profile(wb, &id);
+    let probe = claude_probe_input(wb, &id).and_then(|(program, limits)| ferrum_agent::bridge::claude::limits_probe_cached(&program, &limits));
+    if let Some(Err(text)) = probe {
+        // The bridge will refuse to start this claude: say so instead of offering a start.
+        let detail = format!("{}\n\n{}", cfg.summary(30), ferrum_agent::policy::reveal_text(&text));
+        let r2 = root.clone();
+        let sel = id.clone();
+        let m = crate::modal::Modal::new(&format!("{name} cannot be started with Ferrum's launch limits"), &detail, &["OK"], 0, move |wb, _cx, _| {
+            wb.agent.project.asking = false;
+            if super::root(wb).as_ref() != Some(&r2) {
+                return;
+            }
+            if let Some((text, _)) = wb.agent.project.queued.take() {
+                crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.set_input(&text));
+            }
+            if wb.agent.inline.pending {
+                wb.agent.inline.pending = false;
+                super::inline::failed(wb, &sel, "Not started: the installed claude does not support Ferrum's launch limits.");
+            }
+            super::push_extra(wb, &sel, super::Extra::Notice("Not started: the installed claude does not support Ferrum's launch limits. Your message was not sent.".into()));
+            wb.agent.chat_dirty = true;
+        })
+        .for_folder(root);
+        wb.show_modal(m);
+        return;
+    }
+    let verified = probe.map(|r| r.is_ok());
     let closed = cfg.key.is_none();
     let tail = if closed {
         "Ferrum could not check everything (see \u{201c}Not checked\u{201d}): this decision is not remembered, Ferrum asks again before the next start."
@@ -233,7 +280,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     let detail = format!(
         "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}",
         cfg.summary(40),
-        agent_paragraph(&name, family, &cfg)
+        agent_paragraph(&name, family, &cfg, verified)
     );
     let key = cfg.key;
     let r2 = root.clone();
