@@ -290,7 +290,7 @@ pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
         return Some("Agents are turned off (`ferrum.agent.enabled` is false in your user settings).".into());
     }
     let Some(ws) = wb.workspace.as_ref() else {
-        return Some("Open a folder to work with an agent: the agent works in the folder (its working directory and the only place it may change).".into());
+        return Some("Open a folder to work with an agent. The agent starts in that folder, but it reads, writes and runs commands with your user's permissions anywhere your account can reach.".into());
     };
     if ws.root.is_remote() {
         return Some(
@@ -731,7 +731,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: true,
             can_edit: true,
-            summary: "Claude Code (mode Manual) asks before every edit and command: Ferrum shows each request and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes on disk and attributes them to the turn).".into(),
+            summary: "Claude Code (mode Manual) asks before edits and commands, except what its settings (yours or this project's) pre-approve or run as hooks: Ferrum shows each request it receives and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes in this folder and attributes them to the turn).".into(),
         },
         ("claude-code", Some(m)) => Caps {
             reads_observed: false,
@@ -745,7 +745,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: false,
             can_edit: false,
-            summary: "Codex is in mode Read-only: it can read and answer but declines to edit. To let it edit, choose the mode Workspace (workspace-write) knowingly: it then edits files and runs sandboxed commands WITHOUT asking; Ferrum observes the writes on disk, attributes them to the turn and lets you review or revert them, but can only stop it, not hold single actions.".into(),
+            summary: "Codex is in mode Read-only: it reads files and runs read-only commands without asking, and its own sandbox keeps it from editing. To let it edit, choose the mode Workspace (workspace-write) knowingly: it then edits files and runs sandboxed commands WITHOUT asking; Ferrum observes the writes in this folder, attributes them to the turn and lets you review or revert them, but can only stop it, not hold single actions.".into(),
         },
         ("codex", Some(m)) => Caps {
             reads_observed: false,

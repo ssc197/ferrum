@@ -126,7 +126,7 @@ pub fn builtin() -> Vec<AgentEntry> {
                 uses_client_terminal: false,
                 asks_before_tools: true,
                 notes: vec![
-                    "Edits files and runs commands itself; in mode \"default\" (Manual) it asks before every edit and command.".into(),
+                    "Edits files and runs commands itself; in mode \"default\" (Manual) it asks before edits and commands, except what its settings (the user's or the project's) pre-approve or run as hooks.".into(),
                     "Its default mode when started is \"auto\" (it decides itself): Ferrum switches the session to \"default\".".into(),
                 ],
             },
@@ -155,7 +155,7 @@ pub fn builtin() -> Vec<AgentEntry> {
                 uses_client_terminal: false,
                 asks_before_tools: true,
                 notes: vec![
-                    "Edits files and runs commands itself inside its own sandbox; in mode \"read-only\" it asks before editing files or using the network.".into(),
+                    "Edits files and runs commands itself inside its own sandbox; in mode \"read-only\" it reads and runs read-only commands without asking and its sandbox keeps it from editing; escalations ask.".into(),
                     "Its default mode when started is \"agent\" (auto review): Ferrum switches the session to \"read-only\".".into(),
                 ],
             },
