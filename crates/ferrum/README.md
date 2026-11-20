@@ -400,6 +400,18 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   at all. Protection = `Journal::protected` (the writer confirmed the current segment, no
   failure since; Retry stays "off" until confirmed); dump-state lists only those segments and
   `journal.invariant` (protected ⇒ a present, locked, never-shrinking segment).
+  a `docs::OpStamp` (token, buffer version, path generation, save epoch) and land only while
+  it matches (`DocStore::poll`, again in `Workbench::handle_doc_event`): a revert edited over
+  is `StoreEvent::RevertStale` ("'X' was edited while it was being reverted; your changes are
+  kept.", **Revert Again**); a save for a path the document no longer has is
+  `StoreEvent::SavedElsewhere` (not clean, journal kept, told). Saves wait for an outstanding
+  revert / re-read (`Workbench::queued_writes`), Revert waits for a save
+  (`DocStore::queued_revert`), explorer / LSP moves of a document being saved are applied
+  when the save lands (`DocStore::defer_rebind` → `StoreEvent::DeferredMove`). Script step
+  `explorer-move <from> <to>` (tests) renames a file and rebinds like the explorer.
+  (`Journal::originals`: copy notifications and opened copies); an opened copy's journal
+  carries `copy_of` / `copy_kind`, so a copy open at a crash (or opened before a WSL host
+  connected) is recognised and the same work is offered once.
 - **Save-protocol crash points** (`workbench.test.crashAt {"point"}`): `save.beforeSavedRecord`
   → disk unchanged, header base matches: everything restored; `save.afterSavedRecord` → disk
   unchanged (rename never happened), the saved record does not match the disk, the header does:
