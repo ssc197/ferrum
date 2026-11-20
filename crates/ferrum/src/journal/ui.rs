@@ -383,6 +383,9 @@ fn drop_empty(wb: &mut Workbench, r: &mut Restored) {
     for (t, n) in std::mem::take(&mut r.empty) {
         wb.journal.remove(vec![t], Reason::Nothing(n));
     }
+    for (t, by) in std::mem::take(&mut r.covered) {
+        wb.journal.remove(vec![t], Reason::Covered(super::store::CoverProof::verified_successor(&by)));
+    }
 }
 
 fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {

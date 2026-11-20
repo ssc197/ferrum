@@ -165,6 +165,9 @@ pub struct Restored {
     /// Files that hold no unsaved work (closed clean, nothing after the base, the text
     /// equals the file, not a journal): removable under `Reason::Nothing`.
     pub empty: Vec<(Target, super::store::Nothing)>,
+    /// Files whose work a verified successor elsewhere holds: removable under
+    /// `Reason::Covered` (the successor's path).
+    pub covered: Vec<(Target, PathBuf)>,
     /// Journals of this file held by another live Ferrum session.
     pub live_elsewhere: usize,
     /// The file could not be reached (folder not mounted, permission denied): nothing was
@@ -188,6 +191,7 @@ impl Restored {
             copies: Vec::new(),
             kept: Vec::new(),
             empty: Vec::new(),
+            covered: Vec::new(),
             live_elsewhere: 0,
             unreachable: None,
             path: None,
@@ -222,6 +226,9 @@ struct ChainResult {
     tail_salt: u64,
     when_ms: u64,
     rebound_to: Option<PathBuf>,
+    /// Its newest journal was superseded by a successor elsewhere (a rebind) that exists
+    /// and is intact: that successor holds the same work.
+    covered_by: Option<PathBuf>,
 }
 
 /// Recover every chain in `dir` against `disk` (the file's bytes now; None: an untitled
@@ -300,6 +307,10 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     let mut in_place: Vec<ChainResult> = Vec::new();
     let mut take: Vec<(Vec<usize>, Disposition)> = Vec::new();
     for r in results {
+        if let Some(by) = &r.covered_by {
+            take.push((r.files.clone(), Disposition::Covered(by.clone())));
+            continue;
+        }
         let copy = |why: CopyWhy, text: String| Disposition::Copy { text, why, damaged: is_damaged(&r.rec), when: r.when_ms, tail: r.tail_salt, untitled: r.rec.header.as_ref().map_or(0, |h| h.untitled) };
         // No op at all in the journal (and nothing unreadable after it): no unsaved work.
         let no_work = r.rec.ops_after_base == 0 && r.rec.report.lost_records == 0;
@@ -365,6 +376,7 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
                 out.kept.push(Kept { why, files: paths });
             }
             Disposition::Empty(n) => out.empty.extend(grab(&files).into_iter().map(|t| (t, n))),
+            Disposition::Covered(by) => out.covered.extend(grab(&files).into_iter().map(|t| (t, by.clone()))),
         }
     }
     if out.buffer.is_none() && (!out.copies.is_empty() || !out.kept.is_empty()) {
@@ -379,6 +391,7 @@ enum Disposition {
     Copy { text: String, why: CopyWhy, damaged: bool, when: u64, tail: u64, untitled: u32 },
     Kept(KeptWhy),
     Empty(super::store::Nothing),
+    Covered(PathBuf),
 }
 
 fn is_damaged(r: &Recovery) -> bool {
@@ -438,6 +451,19 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
                 LinkKind::Adoption => rec.checkpoints > 0 && rec.status != RecoveryStatus::Unreadable,
                 LinkKind::None => rec.status != RecoveryStatus::Unreadable,
             };
+        // Superseded by a successor outside this chain (a rebind into another directory):
+        // when that successor is there and intact, it holds this work.
+        if Some(i) == order.last().copied()
+            && rec.closed() == Some(CloseReason::Superseded)
+            && rec.lost.is_none()
+            && let Some(next) = rec.successor()
+            && !all_salts.contains(&next.salt)
+            && let Some(root) = dir.parent()
+            && successor_intact(&root.join(&next.name), next.salt, max_bytes)
+        {
+            let by = root.join(&next.name);
+            return Some(ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None, covered_by: Some(by) });
+        }
         let has_pred = order.iter().any(|&j| salt_of(j) == pred_of(i));
         if intact || !has_pred {
             let rebound_to = rec.rebound.then(|| rec.path_raw.as_ref().map_or_else(|| PathBuf::from(&rec.path), |r| r.to_path())).filter(|p| super::dir_key_for_path(p) != dir_name);
@@ -446,13 +472,22 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
                 Some(_) if disk.is_some() => read(&mut segs[i].file, None, max_bytes).unwrap_or(rec),
                 _ => rec,
             };
-            return Some(ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to });
+            return Some(ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to, covered_by: None });
         }
         if fallback.is_none() {
             fallback = Some(rec);
         }
     }
-    fallback.map(|rec| ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None })
+    fallback.map(|rec| ChainResult { files: g.to_vec(), rec, tail_salt, when_ms, rebound_to: None, covered_by: None })
+}
+
+/// Is the journal at `p` the successor with `salt`, and does it hold its base text in full
+/// (or was it closed by a decision)? Read link-free, never locked: only looked at.
+fn successor_intact(p: &Path, salt: u64, max_bytes: u64) -> bool {
+    let Ok(f) = ferrum_platform::private::open_private_read(p) else { return false };
+    let rec = recover_with(std::io::BufReader::new(f), None, RecoverOptions { max_bytes });
+    rec.header.as_ref().is_some_and(|h| h.salt == salt)
+        && (rec.text.is_some() || matches!(rec.closed(), Some(CloseReason::Clean | CloseReason::Discarded)))
 }
 
 fn read(f: &mut File, disk: Option<&[u8]>, max_bytes: u64) -> Option<Recovery> {

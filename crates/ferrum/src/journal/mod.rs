@@ -1576,6 +1576,9 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
     for (t, n) in empty {
         store::remove(vec![t], &Reason::Nothing(n), stats);
     }
+    for (t, by) in std::mem::take(&mut r.covered) {
+        store::remove(vec![t], &Reason::Covered(store::CoverProof::verified_successor(&by)), stats);
+    }
     let status = if r.buffer.is_some() {
         if r.status == RecoveryStatus::Partial { LeftoverStatus::Damaged } else { LeftoverStatus::Unsaved }
     } else if let Some(c) = r.copies.first() {

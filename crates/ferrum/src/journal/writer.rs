@@ -357,6 +357,9 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     }
     // <state>/journals/<key>: <state> is Ferrum's own from here down.
     let state = dir.parent().and_then(Path::parent).unwrap_or(&dir).to_path_buf();
+    if faults::armed("journal.startError") {
+        return Err((Cause::Start, std::io::Error::other("simulated failure")));
+    }
     let rep = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
     let mut path = dir.join(&name);
     let mut file = None;

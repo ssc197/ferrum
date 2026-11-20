@@ -66,6 +66,11 @@ impl CoverProof {
     pub(crate) fn durable_successor(by: &Path) -> CoverProof {
         CoverProof { by: by.to_path_buf(), _p: () }
     }
+    /// Recovery read `by` from disk: the covered journal's close record names it as its
+    /// successor (written only after `by` was durable), its salt matches and its base text
+    pub(crate) fn verified_successor(by: &Path) -> CoverProof {
+        CoverProof { by: by.to_path_buf(), _p: () }
+    }
 }
 
 /// Evidence that a file holds no unsaved work.
