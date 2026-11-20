@@ -21,6 +21,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.follow",
     "ferrum.agent.inlineChat.agent",
     "ferrum.agent.claude",
+    "ferrum.agent.codex.transport",
 ];
 
 /// How following starts in a new window (the chat header toggle changes it per window).
@@ -40,11 +41,20 @@ pub struct AgentSettings {
     pub raw: Value,
     pub follow: FollowDefault,
     pub inline_agent: Option<String>,
+    /// Hidden fallback (`ferrum.agent.codex.transport`): `"acp-adapter"` runs Codex through
+    /// the Node ACP adapter instead of the built-in bridge (`"native"`, the default).
+    pub codex_transport: Option<String>,
+    /// Hidden fallback (`ferrum.agent.claude.transport`): `"acp-adapter"` runs Claude Code
+    /// through the Node adapter `claude-agent-acp`; anything else = the built-in bridge.
+    pub claude_transport: Option<String>,
+    /// `ferrum.agent.claude.projectSettings`: load the folder's own Claude Code settings,
+    /// `.mcp.json` and hooks (off by default).
+    pub claude_project_settings: bool,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None }
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false }
     }
 }
 
@@ -66,6 +76,9 @@ impl AgentSettings {
             _ => FollowDefault::Off,
         };
         out.inline_agent = get("ferrum.agent.inlineChat.agent").and_then(|v| v.as_str().map(str::to_string));
+        out.codex_transport = get("ferrum.agent.codex.transport").and_then(|v| v.as_str().map(str::to_string));
+        out.claude_transport = get("ferrum.agent.claude.transport").and_then(|v| v.as_str().map(str::to_string));
+        out.claude_project_settings = get("ferrum.agent.claude.projectSettings").and_then(|v| v.as_bool()).unwrap_or(false);
         out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
         out
     }
@@ -94,7 +107,7 @@ impl AgentSettings {
     /// configuration (`.claude/settings*.json`, `.mcp.json`) stays unloaded unless the user
     /// sets `ferrum.agent.claude.projectSettings: true`; hooks are off with it.
     pub fn claude_options(&self, id: &str) -> ferrum_agent::bridge::claude::ClaudeOptions {
-        let project = self.raw.get("claude").and_then(|c| c.get("projectSettings")).and_then(Value::as_bool).unwrap_or(false);
+        let project = self.claude_project_settings;
         let mut limits = ferrum_agent::registry::LaunchLimits::default();
         if project {
             limits.user_settings_only = false;

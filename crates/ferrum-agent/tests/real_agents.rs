@@ -24,8 +24,10 @@ use ferrum_agent::transport::SpawnSpec;
 use ferrum_text::oplog::{AgentId, Author, EditContext};
 use serde_json::json;
 
+/// The ACP entries (Codex through its Node adapter: the built-in bridge has its own tests,
+/// `codex_bridge.rs` / `codex_live.rs`).
 fn entry(id: &str) -> AgentEntry {
-    registry::builtin().into_iter().find(|e| e.id == id).unwrap()
+    registry::with_codex_transport(registry::builtin(), Some("acp-adapter")).into_iter().find(|e| e.id == id).unwrap()
 }
 
 fn spec_for(id: &str, env: &str, root: &Path) -> Option<SpawnSpec> {

@@ -281,11 +281,12 @@ fn first_run_panel_explains_missing_and_signed_out_agents() {
     assert_eq!(ag["availKind"]["claude-code"], "notSignedIn", "{}", ag["avail"]);
     assert_eq!(ag["availKind"]["codex"], "notInstalled", "{}", ag["avail"]);
     assert!(ag["avail"]["claude-code"].as_str().unwrap().contains("claude"), "sign-in guidance: {}", ag["avail"]);
-    assert!(ag["avail"]["codex"].as_str().unwrap().contains("npm install -g @agentclientprotocol/codex-acp"), "install guidance: {}", ag["avail"]);
+    assert!(ag["avail"]["codex"].as_str().unwrap().contains("Codex was not found. Install Codex CLI and run `codex login`."), "install guidance: {}", ag["avail"]);
+    assert!(!ag["avail"].to_string().contains("npm install -g @agentclientprotocol/codex-acp"), "no npm instruction for Codex: {}", ag["avail"]);
     let acts = ag["view"]["acts"].to_string();
-    assert!(acts.contains("npm install -g @agentclientprotocol/codex-acp"), "copyable command: {acts}");
+    assert!(acts.contains("codex login"), "copyable command: {acts}");
     assert_eq!(a["focus"], "aux", "ctrl+alt+i opens and focuses the chat");
-    assert!(ag["caps"]["codex"].as_str().unwrap().contains("Read-only"), "{}", ag["caps"]);
+    assert!(ag["caps"]["codex"].as_str().unwrap().contains("mode Ask"), "{}", ag["caps"]);
     assert_eq!(ag["conns"], json!([]), "nothing starts without an installed, signed-in agent");
     assert!(ag["extras"].to_string().contains("not signed in"), "sending explains: {}", ag["extras"]);
 }

@@ -8,11 +8,13 @@
 //! Built in:
 //! * **Claude Code** through the bridge built into Ferrum ([`crate::bridge::claude`]): the
 //!   user's own, unmodified `claude` in its stream-JSON mode with the user's own sign-in,
-//!   one process per session; no Node.js, no adapter. The former route through the Node
-//!   adapter `@agentclientprotocol/claude-agent-acp` stays as a hidden fallback (USER
-//!   setting `ferrum.agent.claude.transport: "acp-adapter"`, [`claude_code_adapter`]).
-//! * **Codex** through `@agentclientprotocol/codex-acp` (Apache-2.0): `codex-acp`, with
-//!   `CODEX_PATH` pointing at the user's own `codex` (its ChatGPT / API-key login).
+//!   one process per session; no Node.js, no adapter. The Node adapter
+//!   `@agentclientprotocol/claude-agent-acp` remains as a hidden fallback
+//!   ([`claude_code_adapter`], user setting `ferrum.agent.claude.transport: "acp-adapter"`).
+//! * **Codex**: the user's own `codex` (its ChatGPT / API-key login) as `codex app-server`
+//!   through Ferrum's built-in bridge ([`crate::bridge::codex`]; no Node.js). The Node
+//!   adapter `@agentclientprotocol/codex-acp` remains as a hidden fallback
+//!   ([`codex_acp_adapter`], user setting `ferrum.agent.codex.transport: "acp-adapter"`).
 //!
 //! User-defined agents come from the USER settings key `agent.customAgents` only (never a
 //! workspace: a repository must not be able to choose what program the editor launches).
@@ -113,17 +115,19 @@ pub enum AgentKind {
 
 /// The built-in entries.
 pub fn builtin() -> Vec<AgentEntry> {
+    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
     vec![
         claude_code_native(),
         AgentEntry {
             id: "codex".into(),
             display_name: "Codex".into(),
-            programs: vec![exe("codex-acp")],
+            programs: vec![exe("codex")],
             args: vec![],
-            env_programs: vec![EnvProgram { var: "CODEX_PATH".into(), program: exe("codex") }],
+            env_programs: vec![],
             env: vec![],
-            min_version: Some((2, 0, 0)),
-            install_hint: "Install the Codex ACP adapter: `npm install -g @agentclientprotocol/codex-acp` (Node.js 22 or later). Codex itself (`codex`) must be installed.".into(),
+            // the bridge checks the CLI version itself (`bridge::codex::TESTED_MIN..=TESTED_MAX`)
+            min_version: None,
+            install_hint: "Codex was not found. Install Codex CLI and run `codex login`.".into(),
             sign_in: Some(StatusProbe {
                 program: exe("codex"),
                 args: vec!["login".into(), "status".into()],
@@ -131,19 +135,19 @@ pub fn builtin() -> Vec<AgentEntry> {
             }),
             sign_in_hint: "Sign in with Codex itself: run `codex login` in a terminal. Ferrum uses that login; it never sees your credentials.".into(),
             quirks: Quirks {
-                preferred_mode: Some("read-only".into()),
-                unattended_modes: vec!["agent".into(), "agent-full-access".into(), "workspace-write".into()],
+                preferred_mode: Some("ask".into()),
+                unattended_modes: vec!["auto-edit".into()],
                 restrictive_modes: vec!["read-only".into()],
                 uses_client_fs: false,
                 uses_client_terminal: false,
                 asks_before_tools: true,
                 notes: vec![
-                    "Edits files and runs commands itself inside its own sandbox; in mode \"read-only\" it reads and runs read-only commands without asking and its sandbox keeps it from editing; escalations ask.".into(),
-                    "Its default mode when started is \"agent\" (auto review): Ferrum switches the session to \"read-only\".".into(),
+                    "Runs the user's own `codex app-server` through Ferrum's built-in bridge (no Node.js, no adapter).".into(),
+                    "Edits files and runs commands itself inside its own sandbox; in mode \"ask\" (the default) it asks before every edit and every command it does not know to be read-only; \"auto-edit\" edits the workspace without asking. Ferrum never offers full access.".into(),
                 ],
             },
             builtin: true,
-            kind: AgentKind::Acp,
+            kind: AgentKind::Native { bridge: crate::bridge::BridgeKind::Codex, program: exe("codex") },
         },
     ]
 }
@@ -173,7 +177,7 @@ pub fn claude_code_native() -> AgentEntry {
         sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
         quirks: Quirks {
             preferred_mode: Some("default".into()),
-            // the only mode offered that acts without asking (bypassPermissions, dontAsk
+            // the only offered mode that acts without asking (bypassPermissions, dontAsk
             // and auto are never offered by the bridge)
             unattended_modes: vec!["acceptEdits".into()],
             restrictive_modes: vec!["plan".into(), "default".into()],
@@ -227,6 +231,65 @@ pub fn claude_code_adapter() -> AgentEntry {
         builtin: true,
         kind: AgentKind::Acp,
     }
+}
+
+/// Apply `ferrum.agent.claude.transport` (user layer): `"acp-adapter"` swaps the built-in
+/// bridge entry for [`claude_code_adapter`]; anything else keeps the bridge.
+pub fn with_claude_transport(mut entries: Vec<AgentEntry>, transport: Option<&str>) -> Vec<AgentEntry> {
+    if transport == Some("acp-adapter")
+        && let Some(e) = entries.iter_mut().find(|e| e.id == "claude-code" && e.builtin)
+    {
+        *e = claude_code_adapter();
+    }
+    entries
+}
+
+/// The Codex entry through the Node ACP adapter `@agentclientprotocol/codex-acp` (the
+/// hidden user setting `ferrum.agent.codex.transport: "acp-adapter"`; the default is the
+/// built-in bridge).
+pub fn codex_acp_adapter() -> AgentEntry {
+    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+    AgentEntry {
+        id: "codex".into(),
+        display_name: "Codex".into(),
+        programs: vec![exe("codex-acp")],
+        args: vec![],
+        env_programs: vec![EnvProgram { var: "CODEX_PATH".into(), program: exe("codex") }],
+        env: vec![],
+        min_version: Some((2, 0, 0)),
+        install_hint: "Install the Codex ACP adapter: `npm install -g @agentclientprotocol/codex-acp` (Node.js 22 or later). Codex itself (`codex`) must be installed.".into(),
+        sign_in: Some(StatusProbe {
+            program: exe("codex"),
+            args: vec!["login".into(), "status".into()],
+            parse: StatusParse::ExitZeroContains("Logged in".into()),
+        }),
+        sign_in_hint: "Sign in with Codex itself: run `codex login` in a terminal. Ferrum uses that login; it never sees your credentials.".into(),
+        quirks: Quirks {
+            preferred_mode: Some("read-only".into()),
+            unattended_modes: vec!["agent".into(), "agent-full-access".into(), "workspace-write".into()],
+            restrictive_modes: vec!["read-only".into()],
+            uses_client_fs: false,
+            uses_client_terminal: false,
+            asks_before_tools: true,
+            notes: vec![
+                "Edits files and runs commands itself inside its own sandbox; in mode \"read-only\" it reads and runs read-only commands without asking and its sandbox keeps it from editing; escalations ask.".into(),
+                "Its default mode when started is \"agent\" (auto review): Ferrum switches the session to \"read-only\".".into(),
+            ],
+        },
+        builtin: true,
+        kind: AgentKind::Acp,
+    }
+}
+
+/// Apply `ferrum.agent.codex.transport` (user layer): `"acp-adapter"` swaps the built-in
+/// bridge entry for [`codex_acp_adapter`]; anything else keeps the bridge.
+pub fn with_codex_transport(mut entries: Vec<AgentEntry>, transport: Option<&str>) -> Vec<AgentEntry> {
+    if transport == Some("acp-adapter")
+        && let Some(e) = entries.iter_mut().find(|e| e.id == "codex" && e.builtin)
+    {
+        *e = codex_acp_adapter();
+    }
+    entries
 }
 
 /// What Ferrum asks of an agent at launch to limit the project's own configuration
@@ -285,6 +348,7 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
     }
     let adapter = match entry.id.as_str() {
         "claude-code" => "claude-agent-acp",
+        "codex" if matches!(entry.kind, AgentKind::Native { .. }) => "the built-in Codex bridge (codex app-server)",
         "codex" => "codex-acp",
         _ => "this agent",
     };
@@ -317,13 +381,6 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
 /// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
 /// env of that entry. Malformed entries are skipped.
 pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
-    // Hidden fallback: Claude Code through the Node adapter (USER setting only).
-    let transport = user_settings.get("agent").and_then(|a| a.get("claude")).and_then(|c| c.get("transport")).and_then(Value::as_str);
-    if transport == Some("acp-adapter")
-        && let Some(e) = entries.iter_mut().find(|e| e.id == "claude-code" && e.builtin)
-    {
-        *e = claude_code_adapter();
-    }
     let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
     let Some(list) = list.and_then(Value::as_array) else { return entries };
     for v in list.iter().take(64) {
@@ -337,9 +394,10 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
             .unwrap_or_default();
         if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
             if let Some(c) = command {
-                // a user's command is an ACP agent (also for a built-in id)
+                if let AgentKind::Native { program, .. } = &mut e.kind {
+                    *program = c.clone();
+                }
                 e.programs = vec![c];
-                e.kind = AgentKind::Acp;
             }
             if let Some(a) = args {
                 e.args = a;
@@ -662,7 +720,7 @@ mod tests {
     fn detects_installed_and_signed_in_without_keeping_output() {
         let reg = builtin();
         let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
-        assert!(matches!(claude.kind, AgentKind::Native { .. }), "Claude Code is native by default");
+        assert!(matches!(claude.kind, AgentKind::Native { bridge: crate::bridge::BridgeKind::Claude, .. }), "Claude Code is native by default");
         let d = detect(claude, &[], &resolver(&["claude"]), &FakeRunner(0, r#"{"loggedIn": true, "email": "x@y"}"#));
         assert_eq!(d.installed, Installed::Yes { program: "/opt/bin/claude".into() });
         assert_eq!(d.signed_in, SignedIn::Yes);
@@ -671,6 +729,9 @@ mod tests {
         let d = detect(claude, &[], &resolver(&[]), &FakeRunner(0, ""));
         assert_eq!(d.installed, Installed::No { hint: "Claude Code was not found. Install Claude Code and sign in.".into() });
         assert!(!claude.install_hint.contains("npm") && !claude.install_hint.contains("Node"));
+        let fb = with_claude_transport(builtin(), Some("acp-adapter"));
+        assert_eq!(fb.iter().find(|e| e.id == "claude-code").unwrap().kind, AgentKind::Acp);
+        assert_eq!(with_claude_transport(builtin(), Some("native")), builtin());
         let codex = reg.iter().find(|e| e.id == "codex").unwrap();
         let d = detect(codex, &[], &resolver(&["codex-acp", "codex"]), &FakeRunner(0, "Logged in using ChatGPT"));
         assert_eq!(d.signed_in, SignedIn::Yes);
@@ -726,6 +787,29 @@ mod tests {
             crate::transport::sanitize_path_list(std::ffi::OsStr::new("node_modules/.bin::/usr/bin:.:/bin:rel")),
             Some(OsString::from("/usr/bin:/bin"))
         );
+    }
+
+    #[test]
+    fn codex_is_native_by_default_and_the_adapter_is_a_fallback() {
+        let reg = builtin();
+        let codex = reg.iter().find(|e| e.id == "codex").unwrap();
+        assert!(matches!(&codex.kind, AgentKind::Native { bridge: crate::bridge::BridgeKind::Codex, program } if program.starts_with("codex")));
+        assert!(!codex.install_hint.contains("npm"));
+        assert_eq!(codex.quirks.preferred_mode.as_deref(), Some("ask"));
+        // detection resolves the native program, nothing else
+        let d = detect(codex, &[], &resolver(&["codex"]), &FakeRunner(0, "Logged in using ChatGPT"));
+        assert_eq!(d.installed, Installed::Yes { program: "/opt/bin/codex".into() });
+        let d = detect(codex, &[], &resolver(&["codex-acp"]), &FakeRunner(0, ""));
+        assert!(matches!(d.installed, Installed::No { hint } if hint == "Codex was not found. Install Codex CLI and run `codex login`."));
+        let fb = with_codex_transport(builtin(), Some("acp-adapter"));
+        let c = fb.iter().find(|e| e.id == "codex").unwrap();
+        assert_eq!(c.kind, AgentKind::Acp);
+        assert!(c.programs[0].starts_with("codex-acp"));
+        assert_eq!(with_codex_transport(builtin(), Some("native")), builtin());
+        assert_eq!(with_codex_transport(builtin(), Some("bogus")), builtin());
+        // a user command for the built-in id points the bridge at that program
+        let r = with_user_agents(builtin(), &serde_json::json!({"agent.customAgents": [{"id": "codex", "command": "/opt/my/codex"}]}));
+        assert!(matches!(&r.iter().find(|e| e.id == "codex").unwrap().kind, AgentKind::Native { program, .. } if program == "/opt/my/codex"));
     }
 
     #[test]
