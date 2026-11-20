@@ -229,7 +229,7 @@ impl RawPath {
     /// The path on this platform (a path written on the other platform kind is decoded
     /// lossily: it is then only shown, never matched).
     pub fn to_path(&self) -> std::path::PathBuf {
-        let wide = || -> Vec<u16> { self.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        let wide = || -> Vec<u16> { self.bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect() };
         match self.kind {
             #[cfg(unix)]
             1 => {

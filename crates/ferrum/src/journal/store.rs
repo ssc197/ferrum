@@ -53,6 +53,7 @@ impl SavedProof {
 
 /// (c) Evidence that another journal holds the same work and is durable.
 #[derive(Clone, Debug)]
+#[allow(clippy::manual_non_exhaustive)] // the private field is the point: only the constructors make one
 pub struct CoverProof {
     /// The covering journal.
     pub by: PathBuf,

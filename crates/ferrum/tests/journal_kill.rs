@@ -148,11 +148,11 @@ fn script_for(p: &Plan, dumps: &Path, pre: &str, churn: bool) -> String {
 fn states(base: &str, p: &Plan, dumps: &Path, churn: bool) -> Vec<(String, Option<std::time::SystemTime>)> {
     let mut out = vec![(base.to_string(), None)];
     let mut typed = String::new();
-    for i in 0..p.chunks.len() {
+    for (i, chunk) in p.chunks.iter().enumerate() {
         if churn {
             typed.clear();
         }
-        typed.push_str(&p.chunks[i]);
+        typed.push_str(chunk);
         let f = dumps.join(format!("d{i:04}.json"));
         let t = std::fs::metadata(&f).ok().and_then(|m| m.modified().ok());
         out.push((format!("{typed}{base}"), t));

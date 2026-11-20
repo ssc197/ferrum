@@ -1587,13 +1587,12 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
             restore::CopyWhy::Missing => LeftoverStatus::Missing,
             restore::CopyWhy::Moved(p) => LeftoverStatus::Moved(p.clone()),
         }
-    } else if let Some(k) = r.kept.first() {
-        match k.why {
+    } else {
+        // Nothing kept either: it held nothing (cleaned above).
+        match r.kept.first()?.why {
             restore::KeptWhy::NewerVersion => LeftoverStatus::Newer,
             restore::KeptWhy::BaseGone { .. } => LeftoverStatus::NoCopy,
         }
-    } else {
-        return None; // held nothing: cleaned
     };
     drop(r); // (its locks)
     let files: Vec<PathBuf> = files.into_iter().filter(|p| p.exists()).collect();

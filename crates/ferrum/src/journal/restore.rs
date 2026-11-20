@@ -268,7 +268,7 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
     // Chains: union of predecessor links and superseded-successor links within `dir`.
     let by_salt: HashMap<u64, usize> = usable.iter().filter_map(|&i| segs[i].header.as_ref().map(|h| (h.salt, i))).collect();
     let mut parent: Vec<usize> = (0..segs.len()).collect();
-    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    fn find(p: &mut [usize], x: usize) -> usize {
         let mut r = x;
         while p[r] != r {
             r = p[r];
