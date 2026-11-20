@@ -600,6 +600,10 @@ pub struct NewSession {
     pub session_id: String,
     pub current_mode: Option<String>,
     pub modes: Vec<String>,
+    /// (id, display name) of every mode (the name is the agent's own wording).
+    pub mode_names: Vec<(String, String)>,
+    /// `configOptions` as sent (model / effort pickers), size-capped; `Null` when absent.
+    pub config_options: Value,
 }
 
 impl NewSession {
@@ -609,8 +613,61 @@ impl NewSession {
             session_id: short(r.get("sessionId"))?,
             current_mode: short(modes.and_then(|m| m.get("currentModeId"))),
             modes: list(modes.and_then(|m| m.get("availableModes"))).iter().filter_map(|m| short(m.get("id"))).collect(),
+            mode_names: list(modes.and_then(|m| m.get("availableModes")))
+                .iter()
+                .filter_map(|m| {
+                    let id = short(m.get("id"))?;
+                    let name = short(m.get("name")).unwrap_or_else(|| id.clone());
+                    Some((id, name))
+                })
+                .collect(),
+            config_options: raw(r.get("configOptions")).unwrap_or(Value::Null),
         })
     }
+}
+
+/// One selectable session config option (a `configOptions` entry of type `select`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    /// `model`, `mode`, `thought_level`, ... when the agent says so.
+    pub category: Option<String>,
+    pub current: Option<String>,
+    /// (value, display name).
+    pub values: Vec<(String, String)>,
+}
+
+/// Parse a `configOptions` array leniently (select options only; grouped option lists
+/// are flattened; malformed entries are skipped).
+pub fn parse_config_options(v: &Value) -> Vec<ConfigOption> {
+    let mut out = Vec::new();
+    for o in list(Some(v)) {
+        let Some(id) = short(o.get("id")) else { continue };
+        if o.get("type").and_then(Value::as_str).is_some_and(|t| t != "select") {
+            continue;
+        }
+        let mut values = Vec::new();
+        for x in list(o.get("options")) {
+            if let Some(val) = short(x.get("value")) {
+                values.push((val.clone(), short(x.get("name")).unwrap_or(val)));
+            } else {
+                for y in list(x.get("options")) {
+                    if let Some(val) = short(y.get("value")) {
+                        values.push((val.clone(), short(y.get("name")).unwrap_or(val)));
+                    }
+                }
+            }
+        }
+        out.push(ConfigOption {
+            name: short(o.get("name")).unwrap_or_else(|| id.clone()),
+            id,
+            category: short(o.get("category")),
+            current: o.get("currentValue").and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_bool().map(|b| b.to_string()))),
+            values,
+        });
+    }
+    out
 }
 
 /// What the client advertises in `initialize`.

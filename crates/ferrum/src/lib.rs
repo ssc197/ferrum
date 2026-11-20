@@ -1,6 +1,7 @@
 //! Ferrum application library: the workbench shell and editor. The `ferrum` binary
 //! (`main.rs`) is a thin CLI over this crate. See README.md for the extension seams.
 
+pub mod agent;
 pub mod app;
 pub mod clock;
 pub mod applog;

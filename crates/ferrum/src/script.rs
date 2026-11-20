@@ -275,6 +275,36 @@ impl Runner {
                     self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0)}));
                 }
             }
+            "bench-type-busy" => {
+                // Typing latency while background work streams in: before each key the
+                // pending wake (agent messages, ...) is handled first, as the window's event
+                // loop would; the key's latency includes that wake. `bench-type-busy N gap_ms`.
+                let mut it = rest.split_whitespace();
+                let n: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(100);
+                let gap: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(16);
+                let mut lat = Vec::with_capacity(n);
+                let mut wakes = 0u64;
+                for i in 0..n {
+                    std::thread::sleep(Duration::from_millis(gap));
+                    let ch = (b'a' + (i % 26) as u8) as char;
+                    let t0 = Instant::now();
+                    let woke = {
+                        let mut g = self.signal.flag.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::replace(&mut *g, false)
+                    };
+                    if woke {
+                        wakes += 1;
+                        let cx = self.h.cx();
+                        self.wb.on_wake(cx);
+                    }
+                    self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
+                    lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                lat.sort_by(|a, b| a.total_cmp(b));
+                let q = |f: f64| if lat.is_empty() { 0.0 } else { lat[((lat.len() - 1) as f64 * f).round() as usize] };
+                println!("bench-type-busy {n} keys ({wakes} wakes): median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), q(1.0));
+                self.wb.bench_type = Some(json!({"keys": n, "wakes": wakes, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": q(1.0)}));
+            }
             "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
                 let v = nums(2)?;
                 let (button, count, mods) = match op {
@@ -1021,7 +1051,7 @@ impl Workbench {
             "tabs": tabs,
             "activeGroup": self.active_group,
             "groups": self.groups.len(),
-            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel" },
+            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux" },
             "quickInput": quick,
             "modal": self.modal.as_ref().map(|m| json!({
                 "message": m.message,
@@ -1081,6 +1111,9 @@ impl Workbench {
         out["statusRects"] = Value::Object(status_rects);
         out["remote"] = crate::host::ui::dump(self);
         out["title"] = Value::from(self.window_title.clone());
+        out["agent"] = crate::agent::dump(self);
+        out["auxVisible"] = Value::from(self.aux.visible);
+        out["auxWidth"] = Value::from(self.layout.aux.w);
         out
     }
 }

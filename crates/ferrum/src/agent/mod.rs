@@ -1,0 +1,1244 @@
+//! AI agents in the app: the agent service over the headless
+//! `ferrum-agent` crate, the Chat view in the Secondary Side Bar, activity / follow /
+//! presence, the Review surface, inline chat (Ctrl+I) and the status item.
+//!
+//! Energy: nothing here exists until the user opens the chat or runs an agent command:
+//! no thread, no timer, no wake. Detection runs once on a short-lived thread; a connected
+//! idle agent costs nothing (its connection threads block; the UI is woken only by its
+//! messages); during a turn the chat repaints at most every [`REPAINT_MS`] and only while
+//! it is visible.
+
+pub mod attribution;
+pub mod chat;
+pub mod follow;
+pub mod host;
+pub mod inline;
+pub mod review;
+pub mod settings;
+mod status;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, unbounded};
+use ferrum_agent::activity::{Kind, Provenance, TurnId};
+use ferrum_agent::audit::AuditFlag;
+use ferrum_agent::connection::{AgentConnection, ConnectionConfig};
+use ferrum_agent::policy::{Policy, PolicyConfig, StdFs};
+use ferrum_agent::registry::{self, AgentEntry, Detection, Installed, SignedIn};
+use ferrum_agent::runtime::{AgentRuntime, PermissionPrompt, PromptId, Purpose, RuntimeConfig, RuntimeEvent};
+use ferrum_gfx::Cx;
+use ferrum_text::oplog::AgentId;
+use serde_json::{Value, json};
+
+use crate::commands::Command;
+use crate::notify::{Level, ToastAction};
+use crate::workbench::{TIMER_USER_BASE, Workbench};
+
+pub use settings::AgentSettings;
+
+/// The chat view's id (VS Code's chat view container id).
+pub const VIEW_ID: &str = "workbench.panel.chat";
+/// Repaint coalescing timer for the chat (streaming).
+pub const TIMER_REPAINT: u64 = TIMER_USER_BASE + 0xA6E0;
+/// Background work tick (attribution batches, follow hops, status throttle).
+pub const TIMER_WORK: u64 = TIMER_USER_BASE + 0xA6E1;
+/// Shortest interval between two chat frames while a turn streams.
+pub const REPAINT_MS: u64 = 50;
+/// Shortest interval between two changes of the status item's step count.
+pub const STATUS_MS: u64 = 1000;
+/// Agent messages handled per wake (the rest on the next wake, after pending input).
+pub const POLL_BATCH: usize = 150;
+
+/// What is known about an agent's availability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Avail {
+    Unknown,
+    Detecting,
+    /// Installed and (as its own CLI reports, or without a sign-in check) usable.
+    Ready { program: PathBuf, note: Option<String> },
+    NotInstalled { hint: String },
+    Refused { reason: String },
+    NotSignedIn { hint: String },
+}
+
+/// One running agent process (one connection; chat and inline sessions on it).
+pub struct Conn {
+    pub id: String,
+    pub name: String,
+    pub agent: AgentId,
+    /// Taken out while the runtime runs with `&mut Workbench` as its Host.
+    pub rt: Option<AgentRuntime>,
+    pub ready: bool,
+    pub exited: Option<String>,
+    /// The chat session shown in the view (newest), and earlier chats of this window.
+    pub session: Option<String>,
+    pub history: Vec<String>,
+    pub creating_session: bool,
+    /// A prompt sent before the session existed.
+    pub queued: Option<(String, Vec<Value>)>,
+    pub inline_session: Option<String>,
+    pub creating_inline: bool,
+    /// Activity entries already looked at (preloading of announced files).
+    pub scanned: usize,
+    pub started_ms: u64,
+}
+
+/// A permission request shown as a card (and a toast while the chat is hidden).
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub conn: String,
+    pub prompt: PermissionPrompt,
+    /// When the card first became visible (the input guard starts then).
+    pub shown_at: Option<Duration>,
+    pub answer: Option<String>,
+    /// Index into the transcript when it arrived (rendering position).
+    pub at_item: usize,
+    pub session: String,
+}
+
+/// An extra transcript row the runtime does not keep (stop reasons, errors, notices).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Extra {
+    Stop { turn: TurnId, reason: String, ok: bool },
+    Error(String),
+    Notice(String),
+    Card(PromptId),
+}
+
+/// Context-audit results and flags per finished turn.
+#[derive(Clone, Debug, Default)]
+pub struct TurnAudit {
+    pub flags: Vec<AuditFlag>,
+    /// Editor-side flags (conflicts with unsaved changes, external changes).
+    pub notes: Vec<String>,
+}
+
+pub struct AgentService {
+    pub installed: bool,
+    pub settings: AgentSettings,
+    pub entries: Vec<AgentEntry>,
+    pub avail: BTreeMap<String, Avail>,
+    detect_rx: Option<Receiver<Vec<(String, Detection)>>>,
+    pub detect_runs: u64,
+    pub conns: BTreeMap<String, Conn>,
+    /// The agent picked in the chat.
+    pub selected: String,
+    pub cards: BTreeMap<PromptId, Card>,
+    pub extras: BTreeMap<String, Vec<(usize, Extra)>>,
+    pub audits: BTreeMap<(String, TurnId), TurnAudit>,
+    pub attribution: attribution::Tracker,
+    pub terms: host::Terminals,
+    /// Documents the agent service keeps open without a tab (files an agent announced it
+    /// will write: their history must exist before the write lands).
+    pub kept: BTreeSet<crate::docs::DocId>,
+    pub follow: follow::Follow,
+    pub review: review::ReviewState,
+    pub inline: inline::InlineState,
+    pub decor: Rc<RefCell<follow::Decor>>,
+    pub decor_dirty: bool,
+    /// Something the chat shows changed (repaint when visible, coalesced).
+    pub chat_dirty: bool,
+    last_chat_frame_ms: u64,
+    repaint_armed: bool,
+    pub want_work_timer: bool,
+    /// Catch-up: when the user stopped looking (window unfocused / chat hidden) while an
+    /// agent worked; the banner shows what happened since.
+    pub away_since: Option<u64>,
+    pub catchup: Option<(u64, ferrum_agent::catchup::Catchup)>,
+    pub status_shown: (String, u64),
+    pub chat_frames: u64,
+    pub chat_skipped: u64,
+    /// The chat view requested focus of a card (from the toast / command).
+    pub focus_card: Option<PromptId>,
+    pub focus_input: bool,
+    pub last_error: Option<String>,
+    pub turns_started: u64,
+    /// The chat view's state mirrored at paint (dump-state).
+    pub view_state: Value,
+    /// `@` typed: open the file picker on the next wake.
+    pub open_attach: bool,
+}
+
+impl Default for AgentService {
+    fn default() -> Self {
+        AgentService {
+            installed: false,
+            settings: AgentSettings::default(),
+            entries: Vec::new(),
+            avail: BTreeMap::new(),
+            detect_rx: None,
+            detect_runs: 0,
+            conns: BTreeMap::new(),
+            selected: String::new(),
+            cards: BTreeMap::new(),
+            extras: BTreeMap::new(),
+            audits: BTreeMap::new(),
+            attribution: Default::default(),
+            terms: Default::default(),
+            kept: BTreeSet::new(),
+            follow: Default::default(),
+            review: Default::default(),
+            inline: Default::default(),
+            decor: Rc::new(RefCell::new(follow::Decor::default())),
+            decor_dirty: false,
+            chat_dirty: false,
+            last_chat_frame_ms: 0,
+            repaint_armed: false,
+            want_work_timer: false,
+            away_since: None,
+            catchup: None,
+            status_shown: (String::new(), 0),
+            chat_frames: 0,
+            chat_skipped: 0,
+            focus_card: None,
+            focus_input: false,
+            last_error: None,
+            turns_started: 0,
+            view_state: Value::Null,
+            open_attach: false,
+        }
+    }
+}
+
+impl AgentService {
+    pub fn entry(&self, id: &str) -> Option<&AgentEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn conn(&self, id: &str) -> Option<&Conn> {
+        self.conns.get(id)
+    }
+
+    pub fn rt(&self, id: &str) -> Option<&AgentRuntime> {
+        self.conns.get(id).and_then(|c| c.rt.as_ref())
+    }
+
+    /// The selected agent's runtime and chat session.
+    pub fn current(&self) -> Option<(&Conn, &AgentRuntime, &str)> {
+        let c = self.conns.get(&self.selected)?;
+        let rt = c.rt.as_ref()?;
+        Some((c, rt, c.session.as_deref()?))
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.conns.values().any(|c| c.rt.as_ref().is_some_and(|rt| rt.running_turn().is_some_and(|t| is_chat_turn(rt, t.id))))
+    }
+
+    pub fn display_name(&self, id: &str) -> String {
+        self.entry(id).map(|e| e.display_name.clone()).unwrap_or_else(|| id.to_string())
+    }
+}
+
+/// Turns of chat sessions (inline-edit turns are not "agent activity").
+pub fn is_chat_turn(rt: &AgentRuntime, t: TurnId) -> bool {
+    rt.turn(t).and_then(|t| rt.session(&t.session)).is_some_and(|s| s.purpose != Some(Purpose::InlineEdit))
+}
+
+/// Register commands, keybindings, the chat view and the editor decorations. Cheap: no
+/// thread, no timer; the registry is read from the user settings.
+pub fn install(wb: &mut Workbench) {
+    wb.agent.installed = true;
+    reload_settings(wb);
+    wb.register_aux_view(Box::new(chat::ChatView::new()));
+    wb.register_aux_view(Box::new(review::ReviewView::new()));
+    wb.file_decorations.insert(0, Box::new(follow::AgentFileDecorations::new(wb.agent.decor.clone())));
+    wb.add_extension(Box::new(follow::AgentDecorations::new(wb.agent.decor.clone())));
+    register_commands(wb);
+}
+
+/// User settings changed (or first read): registry, selection.
+pub fn reload_settings(wb: &mut Workbench) {
+    let s = AgentSettings::from_user(&wb.settings);
+    let entries = registry::with_user_agents(registry::builtin(), &s.nested());
+    if wb.agent.selected.is_empty() || !entries.iter().any(|e| e.id == wb.agent.selected) {
+        wb.agent.selected = if entries.iter().any(|e| e.id == s.default_agent) { s.default_agent.clone() } else { entries.first().map(|e| e.id.clone()).unwrap_or_default() };
+    }
+    if wb.agent.entries != entries {
+        wb.agent.avail.clear();
+    }
+    wb.agent.entries = entries;
+    if wb.agent.follow.mode_from_settings.is_none() {
+        wb.agent.follow.set_default(s.follow);
+    }
+    wb.agent.settings = s;
+}
+
+// ---------------------------------------------------------------- availability
+
+/// Why agents cannot run in this window at all (no folder, Restricted Mode, WSL, off).
+pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
+    if !wb.agent.settings.enabled {
+        return Some("Agents are turned off (`ferrum.agent.enabled` is false in your user settings).".into());
+    }
+    let Some(ws) = wb.workspace.as_ref() else {
+        return Some("Open a folder to work with an agent: the agent works in the folder (its working directory and the only place it may change).".into());
+    };
+    if ws.root.is_remote() {
+        return Some(
+            "Agents are not available in a WSL window yet: an agent started here would run on Windows and see Windows paths, not the distribution's files and login. Reopen the folder from a Linux window (or use the agent in the distribution's terminal)."
+                .into(),
+        );
+    }
+    if !wb.is_trusted() {
+        return Some("Agents are disabled in Restricted Mode. An agent reads, changes and runs code in this folder; trust the folder first (Manage Workspace Trust) if you trust its authors.".into());
+    }
+    None
+}
+
+/// Start detection (once; `force` re-runs it). Runs on a short-lived thread.
+pub fn ensure_detect(wb: &mut Workbench, force: bool) {
+    if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) {
+        return;
+    }
+    let roots: Vec<PathBuf> = wb.workspace.as_ref().and_then(|w| w.local_root()).into_iter().collect();
+    let entries = wb.agent.entries.clone();
+    for e in &entries {
+        wb.agent.avail.insert(e.id.clone(), Avail::Detecting);
+    }
+    let (tx, rx) = unbounded();
+    let waker = wb.waker.clone();
+    wb.agent.detect_rx = Some(rx);
+    wb.agent.detect_runs += 1;
+    let spawned = std::thread::Builder::new().name("ferrum-agent-detect".into()).spawn(move || {
+        let out: Vec<(String, Detection)> = entries.iter().map(|e| (e.id.clone(), registry::detect(e, &roots, &registry::resolve_program, &registry::StdRunner))).collect();
+        let _ = tx.send(out);
+        waker();
+    });
+    if spawned.is_err() {
+        wb.agent.detect_rx = None;
+    }
+}
+
+fn avail_of(d: Detection) -> Avail {
+    match (d.installed, d.signed_in) {
+        (Installed::No { hint }, _) => Avail::NotInstalled { hint },
+        (Installed::Refused { reason }, _) => Avail::Refused { reason },
+        (Installed::Yes { .. }, SignedIn::No { hint }) => Avail::NotSignedIn { hint },
+        (Installed::Yes { program }, SignedIn::Yes) => Avail::Ready { program, note: None },
+        (Installed::Yes { program }, SignedIn::Unknown { why }) => Avail::Ready { program, note: Some(why) },
+    }
+}
+
+// ---------------------------------------------------------------- connections
+
+fn root(wb: &Workbench) -> Option<PathBuf> {
+    let r = wb.workspace.as_ref()?.local_root()?;
+    Some(ferrum_platform::paths::canonicalize(&r).unwrap_or(r))
+}
+
+fn policy_config(wb: &Workbench, root: &Path) -> PolicyConfig {
+    let mut cfg = PolicyConfig {
+        trusted: wb.is_trusted(),
+        roots: vec![root.to_path_buf()],
+        editor_dirs: vec![ferrum_workspace::settings::config_dir(), crate::journal::state_dir()],
+        home: dirs::home_dir(),
+        ..Default::default()
+    };
+    wb.agent.settings.apply_policy(&mut cfg);
+    cfg
+}
+
+/// Start the agent process for `id` (if not running). Errors are user-facing text.
+pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
+    if let Some(why) = unavailable_reason(wb) {
+        return Err(why);
+    }
+    if wb.agent.conns.get(id).is_some_and(|c| c.exited.is_none()) {
+        return Ok(());
+    }
+    let entry = wb.agent.entry(id).cloned().ok_or_else(|| format!("unknown agent `{id}`"))?;
+    let program = match wb.agent.avail.get(id) {
+        Some(Avail::Ready { program, .. }) => program.clone(),
+        Some(Avail::NotInstalled { hint }) => return Err(format!("{} is not installed. {hint}", entry.display_name)),
+        Some(Avail::NotSignedIn { hint }) => return Err(format!("{} is not signed in. {hint}", entry.display_name)),
+        Some(Avail::Refused { reason }) => return Err(format!("{}: {reason}", entry.display_name)),
+        _ => {
+            ensure_detect(wb, false);
+            return Err(format!("Checking whether {} is installed…", entry.display_name));
+        }
+    };
+    let root = root(wb).ok_or("no folder")?;
+    let spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program);
+    let transport = ferrum_agent::transport::spawn_local(&spec).map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
+    let conn = AgentConnection::start(transport, ConnectionConfig::default(), wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
+    let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
+    let agent = AgentId(index as u64 + 1);
+    let mut rc = RuntimeConfig::new(agent, &entry.display_name);
+    rc.preferred_mode = wb.agent.settings.mode_for(id).or(entry.quirks.preferred_mode.clone());
+    rc.uses_client_fs = entry.quirks.uses_client_fs;
+    let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), Box::new(StdFs), rc);
+    wb.agent.conns.insert(
+        id.to_string(),
+        Conn {
+            id: id.to_string(),
+            name: entry.display_name.clone(),
+            agent,
+            rt: Some(rt),
+            ready: false,
+            exited: None,
+            session: None,
+            history: Vec::new(),
+            creating_session: false,
+            queued: None,
+            inline_session: None,
+            creating_inline: false,
+            scanned: 0,
+            started_ms: ferrum_agent::util::now_ms(),
+        },
+    );
+    wb.agent.chat_dirty = true;
+    Ok(())
+}
+
+/// Stop every agent (folder switch, trust revoked, window close).
+pub fn stop_all(wb: &mut Workbench, why: &str) {
+    if wb.agent.conns.is_empty() {
+        return;
+    }
+    log::info!("stopping agents: {why}");
+    for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
+        if let Some(rt) = c.rt.take() {
+            rt.connection().kill();
+        }
+    }
+    wb.agent.terms.kill_all();
+    wb.agent.cards.clear();
+    wb.agent.inline = Default::default();
+    wb.agent.chat_dirty = true;
+}
+
+/// Run `f` with the runtime of `id` taken out of the workbench (it needs `&mut Workbench`
+/// as its Host).
+pub fn with_rt<R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut AgentRuntime, &mut Workbench) -> R) -> Option<R> {
+    let mut rt = wb.agent.conns.get_mut(id)?.rt.take()?;
+    let r = f(&mut rt, wb);
+    if let Some(c) = wb.agent.conns.get_mut(id) {
+        c.rt = Some(rt);
+    }
+    Some(r)
+}
+
+/// Keep `doc` open without a tab (an agent announced it will write it).
+pub fn keep_doc(wb: &mut Workbench, id: crate::docs::DocId, path: &Path) {
+    // No tab, no view count: a document with views == 0 stays open until a tab of it is
+    // closed (then the normal close prompt applies and its review history is gone, which
+    // the review says).
+    if wb.agent.kept.insert(id)
+        && let Some(w) = &wb.watcher
+    {
+        w.watch_file(path);
+        if let Some(p) = path.parent() {
+            w.watch_dir(p);
+        }
+    }
+}
+
+/// The running chat turn (or the most recent one that ended within the grace period).
+pub fn live_turn(wb: &Workbench, now: u64) -> Option<(String, TurnId)> {
+    let mut best: Option<(String, TurnId, u64)> = None;
+    for (id, c) in &wb.agent.conns {
+        let Some(rt) = c.rt.as_ref() else { continue };
+        for t in rt.turns().iter().rev().take(4) {
+            if !is_chat_turn(rt, t.id) {
+                continue;
+            }
+            let end = t.ended_ms.unwrap_or(u64::MAX);
+            if t.ended_ms.is_none() || now.saturating_sub(end) <= attribution::GRACE_MS {
+                if best.as_ref().is_none_or(|b| end > b.2) {
+                    best = Some((id.clone(), t.id, end));
+                }
+                break;
+            }
+        }
+    }
+    best.map(|(c, t, _)| (c, t))
+}
+
+/// Attach an editor-side note to a turn (shown in the activity and the turn summary).
+pub fn flag_turn(wb: &mut Workbench, conn: &str, turn: TurnId, note: String) {
+    let a = wb.agent.audits.entry((conn.to_string(), turn)).or_default();
+    if !a.notes.contains(&note) {
+        a.notes.push(note);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// Is the chat on screen?
+pub fn chat_visible(wb: &Workbench) -> bool {
+    wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID)
+}
+
+// ---------------------------------------------------------------- user actions
+
+/// Open the chat (and focus its input).
+pub fn open_chat(wb: &mut Workbench, cx: &mut Cx) {
+    if let Some(i) = wb.aux.index_of(VIEW_ID) {
+        wb.aux.active = i;
+    }
+    wb.aux.visible = true;
+    wb.focus_aux(cx);
+    wb.agent.focus_input = true;
+    ensure_detect(wb, false);
+    cx.request_redraw();
+}
+
+/// A new chat with the selected agent (the old one stays in the history list).
+pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
+    let id = wb.agent.selected.clone();
+    if let Some(c) = wb.agent.conns.get_mut(&id)
+        && let Some(s) = c.session.take()
+        && !c.history.contains(&s)
+    {
+        c.history.push(s);
+    }
+    wb.agent.catchup = None;
+    wb.agent.review.selected_turn = None;
+    open_chat(wb, cx);
+    wb.agent.chat_dirty = true;
+}
+
+/// Submit a prompt from the chat input. `blocks`: attached context (resource links /
+/// embedded resources).
+pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), String> {
+    let id = wb.agent.selected.clone();
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    start(wb, &id)?;
+    let c = wb.agent.conns.get_mut(&id).ok_or("the agent is not running")?;
+    if let Some(e) = &c.exited {
+        return Err(e.clone());
+    }
+    match c.session.clone() {
+        Some(sid) if c.ready => {
+            let r = with_rt(wb, &id, |rt, _| rt.prompt_with(&sid, text, blocks)).unwrap_or(Err("the agent is busy".into()));
+            if r.is_ok() {
+                wb.agent.turns_started += 1;
+            }
+            wb.agent.chat_dirty = true;
+            r.map(|_| ())
+        }
+        _ => {
+            c.queued = Some((text.to_string(), blocks));
+            let need = c.ready && !c.creating_session;
+            if need {
+                create_session(wb, &id);
+            }
+            wb.agent.chat_dirty = true;
+            Ok(())
+        }
+    }
+}
+
+fn create_session(wb: &mut Workbench, id: &str) {
+    let Some(root) = root(wb) else { return };
+    let r = with_rt(wb, id, |rt, _| rt.new_session(&root, Purpose::Chat));
+    match r {
+        Some(Ok(_)) => {
+            if let Some(c) = wb.agent.conns.get_mut(id) {
+                c.creating_session = true;
+            }
+        }
+        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
+        None => {}
+    }
+}
+
+/// Stop the selected agent's running turn (Escape / Stop button / Agent: Stop).
+pub fn cancel(wb: &mut Workbench) -> bool {
+    let id = wb.agent.selected.clone();
+    let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return false };
+    let running = wb.agent.rt(&id).is_some_and(|rt| rt.running_turn().is_some_and(|t| t.session == sid));
+    if !running {
+        return false;
+    }
+    with_rt(wb, &id, |rt, _| rt.cancel(&sid));
+    for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none()) {
+        c.answer = Some("Cancelled (the turn was stopped)".into());
+    }
+    wb.agent.chat_dirty = true;
+    true
+}
+
+/// Answer a permission card with option `index` (the view enforced the input rules).
+pub fn answer(wb: &mut Workbench, id: PromptId, index: usize) {
+    let Some(card) = wb.agent.cards.get(&id).cloned() else { return };
+    if card.answer.is_some() {
+        return;
+    }
+    let name = wb.agent.display_name(&card.conn);
+    let label = chat::card_options(&card.prompt, &name)
+        .into_iter()
+        .find(|o| o.1 == index)
+        .map(|o| o.0)
+        .unwrap_or_else(|| card.prompt.options.get(index).map(|o| o.label.clone()).unwrap_or_default());
+    with_rt(wb, &card.conn, |rt, wb| rt.answer(id, index, &mut host::AppHost { wb }));
+    if let Some(c) = wb.agent.cards.get_mut(&id) {
+        c.answer = Some(label);
+    }
+    wb.toasts.dismiss_key(&format!("agent.permission.{}", id.0));
+    wb.agent.chat_dirty = true;
+}
+
+/// Run control (Pause / Step / Resume): only where gating works (see `Caps`).
+pub fn run_control(wb: &mut Workbench, what: &str) {
+    let id = wb.agent.selected.clone();
+    with_rt(wb, &id, |rt, wb| match what {
+        "pause" => rt.pause(),
+        "step" => rt.step(&mut host::AppHost { wb }),
+        _ => rt.resume(&mut host::AppHost { wb }),
+    });
+    wb.agent.chat_dirty = true;
+}
+
+pub fn push_extra(wb: &mut Workbench, conn: &str, e: Extra) {
+    let sid = wb.agent.conns.get(conn).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{conn}"));
+    let at = wb.agent.rt(conn).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
+    wb.agent.extras.entry(sid).or_default().push((at, e));
+    wb.agent.chat_dirty = true;
+}
+
+// ---------------------------------------------------------------- what each agent allows
+
+/// What Ferrum can observe and gate for an agent in its current mode (shown in the UI,
+/// computed from the registry quirks and the session mode, never from what the agent
+/// says about itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Reads go through Ferrum (observed) or are only reported by the agent (claimed).
+    pub reads_observed: bool,
+    /// Writes go through Ferrum's buffers (mediated) or are observed on disk.
+    pub writes_mediated: bool,
+    /// Every edit / command waits for an answer Ferrum relays (pause / step possible).
+    pub gated: bool,
+    /// The mode lets the agent edit files at all.
+    pub can_edit: bool,
+    pub summary: String,
+}
+
+pub fn caps(wb: &Workbench, id: &str) -> Caps {
+    let e = wb.agent.entry(id);
+    let fs = e.is_some_and(|e| e.quirks.uses_client_fs);
+    let name = e.map(|e| e.display_name.clone()).unwrap_or_default();
+    let mode = wb.agent.conns.get(id).and_then(|c| c.rt.as_ref().zip(c.session.as_ref())).and_then(|(rt, s)| rt.session(s)).and_then(|s| s.mode.clone());
+    let mode = mode.or_else(|| wb.agent.settings.mode_for(id)).or_else(|| e.and_then(|e| e.quirks.preferred_mode.clone()));
+    if fs {
+        return Caps {
+            reads_observed: true,
+            writes_mediated: true,
+            gated: true,
+            can_edit: true,
+            summary: format!("{name} reads and writes through Ferrum: edits land in your editor as unsaved changes; every action can be paused."),
+        };
+    }
+    match (id, mode.as_deref()) {
+        ("claude-code", Some("default")) | ("claude-code", None) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: true,
+            can_edit: true,
+            summary: "Claude Code (mode Manual) asks before every edit and command: Ferrum shows each request and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes on disk and attributes them to the turn).".into(),
+        },
+        ("claude-code", Some(m)) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: m == "plan",
+            can_edit: m != "plan",
+            summary: format!("Claude Code in mode \u{201c}{m}\u{201d} may act without asking: Ferrum can only observe its writes on disk and stop the turn."),
+        },
+        ("codex", Some("read-only")) | ("codex", None) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: false,
+            can_edit: false,
+            summary: "Codex is in mode Read-only: it can read and answer but declines to edit. To let it edit, choose the mode Workspace (workspace-write) knowingly: it then edits files and runs sandboxed commands WITHOUT asking; Ferrum observes the writes on disk, attributes them to the turn and lets you review or revert them, but can only stop it, not hold single actions.".into(),
+        },
+        ("codex", Some(m)) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: m.starts_with("permission-profile"),
+            can_edit: true,
+            summary: format!("Codex in mode \u{201c}{m}\u{201d} edits and runs commands without asking Ferrum: its writes are observed on disk and attributed to the turn; only Stop can interrupt it."),
+        },
+        _ => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: e.is_some_and(|e| e.quirks.asks_before_tools),
+            can_edit: true,
+            summary: format!("{name} works on the files itself: its writes are observed on disk."),
+        },
+    }
+}
+
+// ---------------------------------------------------------------- wake
+
+/// Poll detection and every agent. Returns true when something visible changed.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    if !wb.agent.installed {
+        return false;
+    }
+    let mut visible = false;
+    if let Some(rx) = &wb.agent.detect_rx
+        && let Ok(results) = rx.try_recv()
+    {
+        wb.agent.detect_rx = None;
+        for (id, d) in results {
+            wb.agent.avail.insert(id, avail_of(d));
+        }
+        wb.agent.chat_dirty = true;
+    }
+    let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
+    for id in ids {
+        // Bounded work per frame: a flood is drained in batches, input is handled between them.
+        let (events, more) = with_rt(wb, &id, |rt, wb| rt.poll_max(&mut host::AppHost { wb }, POLL_BATCH)).unwrap_or_default();
+        if more {
+            (wb.waker)();
+        }
+        if !events.is_empty() {
+            handle_events(wb, &id, events);
+        }
+        scan_activity(wb, &id);
+    }
+    // Attribution work for files that are not open.
+    if wb.agent.attribution.has_pending() && attribution::process(wb) {
+        wb.agent.want_work_timer = true;
+    }
+    if follow::tick(wb, cx) {
+        visible = true;
+    }
+    inline::poll(wb, cx);
+    // Away tracking for the catch-up banner.
+    let now = ferrum_agent::util::now_ms();
+    let looking = chat_visible(wb) && wb.window_focused;
+    if wb.agent.any_running() && !looking && wb.agent.away_since.is_none() {
+        wb.agent.away_since = Some(now);
+    }
+    if wb.agent.decor_dirty {
+        wb.agent.decor_dirty = false;
+        visible |= follow::refresh_decor(wb);
+    }
+    status::update(wb, cx);
+    if wb.agent.chat_dirty {
+        if chat_visible(wb) {
+            let since = now.saturating_sub(wb.agent.last_chat_frame_ms);
+            if since >= REPAINT_MS {
+                wb.agent.chat_dirty = false;
+                wb.agent.last_chat_frame_ms = now;
+                wb.agent.chat_frames += 1;
+                visible = true;
+            } else if !wb.agent.repaint_armed {
+                wb.agent.repaint_armed = true;
+                wb.timers.request(cx, Duration::from_millis(REPAINT_MS - since), TIMER_REPAINT);
+            }
+        } else {
+            // Hidden: nothing to paint (the status item shows the activity).
+            wb.agent.chat_dirty = false;
+            wb.agent.chat_skipped += 1;
+        }
+    }
+    if wb.agent.repaint_armed && !wb.timers.list.iter().any(|t| t.1 == TIMER_REPAINT) {
+        wb.agent.repaint_armed = false;
+    }
+    let work_due = wb.agent.want_work_timer || follow::next_deadline(wb).is_some();
+    if work_due && !wb.timers.list.iter().any(|t| t.1 == TIMER_WORK) {
+        let ms = follow::next_deadline(wb).map(|d| d.saturating_sub(now).clamp(10, 2000)).unwrap_or(100);
+        wb.agent.want_work_timer = false;
+        wb.timers.request(cx, Duration::from_millis(ms), TIMER_WORK);
+    }
+    visible
+}
+
+/// Look at new activity entries: preload documents the agent announced it will write
+/// (their history must exist before the write lands), feed follow / presence.
+fn scan_activity(wb: &mut Workbench, id: &str) {
+    let Some(root) = root(wb) else { return };
+    let (new, upto): (Vec<PathBuf>, usize) = {
+        let Some(c) = wb.agent.conns.get(id) else { return };
+        let Some(rt) = c.rt.as_ref() else { return };
+        let entries = rt.activity().entries();
+        if entries.len() == c.scanned {
+            return;
+        }
+        let from = c.scanned.min(entries.len());
+        let mut paths = Vec::new();
+        for e in &entries[from..] {
+            if e.provenance != Provenance::Claimed || !is_chat_turn(rt, e.turn) {
+                continue;
+            }
+            if let Kind::Tool { tool_kind, locations, diffs, .. } = &e.kind
+                && (tool_kind.writes() || !diffs.is_empty())
+            {
+                for p in locations.iter().map(|l| l.path.clone()).chain(diffs.iter().map(|d| d.0.clone())) {
+                    if p.starts_with(&root) && !paths.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+        (paths, entries.len())
+    };
+    if let Some(c) = wb.agent.conns.get_mut(id) {
+        c.scanned = upto;
+    }
+    for p in new.into_iter().take(200) {
+        if wb.docs.by_path(&p).is_none() && !p.is_dir() {
+            let small = std::fs::metadata(&p).map(|m| m.len() <= 16 << 20).unwrap_or(true);
+            if small {
+                let doc = wb.docs.open(&p);
+                keep_doc(wb, doc, &p);
+            }
+        } else if let Some(doc) = wb.docs.by_path(&p)
+            && let Some(w) = &wb.watcher
+        {
+            let _ = doc;
+            w.watch_file(&p);
+        }
+    }
+    wb.agent.decor_dirty = true;
+    wb.agent.chat_dirty = true;
+}
+
+/// Open (without a tab) the files the session's unfinished write-kind tool calls name
+/// (agents like Claude Code send the paths and the diff with the permission request): their
+/// history must exist before the agent writes them.
+fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
+    let Some(root) = root(wb) else { return };
+    let paths: Vec<PathBuf> = {
+        let Some(rt) = wb.agent.rt(id) else { return };
+        let Some(s) = rt.session(session) else { return };
+        let mut v = Vec::new();
+        for tc in s.tool_calls.values() {
+            if tc.status.as_ref().is_some_and(|x| x.is_final()) {
+                continue;
+            }
+            let diffs: Vec<PathBuf> = tc.content.iter().flatten().filter_map(|c| match c {
+                ferrum_agent::protocol::ToolContent::Diff { path, .. } => Some(path.clone()),
+                _ => None,
+            }).collect();
+            if !(tc.kind.as_ref().is_some_and(|k| k.writes()) || !diffs.is_empty()) {
+                continue;
+            }
+            for p in tc.locations.iter().flatten().map(|l| l.path.clone()).chain(diffs) {
+                if p.starts_with(&root) && !v.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
+                    v.push(p);
+                }
+            }
+        }
+        v
+    };
+    for p in paths.into_iter().take(200) {
+        if wb.docs.by_path(&p).is_none() && !p.is_dir() && std::fs::metadata(&p).map(|m| m.len() <= 16 << 20).unwrap_or(true) {
+            let doc = wb.docs.open(&p);
+            keep_doc(wb, doc, &p);
+        } else if let Some(w) = &wb.watcher {
+            w.watch_file(&p);
+        }
+    }
+}
+
+fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
+    for ev in events {
+        match ev {
+            RuntimeEvent::Ready(init) => {
+                let entry = wb.agent.entry(id).cloned();
+                if let Some(e) = &entry
+                    && let Err(msg) = registry::check_version(e, &init)
+                {
+                    push_extra(wb, id, Extra::Notice(msg));
+                }
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.ready = true;
+                }
+                let queued = wb.agent.conns.get(id).is_some_and(|c| c.queued.is_some() || c.session.is_none());
+                if queued {
+                    create_session(wb, id);
+                }
+            }
+            RuntimeEvent::Failed(e) => {
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.exited = Some(e.clone());
+                }
+                push_extra(wb, id, Extra::Error(e));
+            }
+            RuntimeEvent::SessionReady { session } => {
+                let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
+                if purpose == Some(Purpose::InlineEdit) {
+                    inline::session_ready(wb, id, &session);
+                    continue;
+                }
+                let model = wb.agent.settings.model_for(id);
+                let mut queued = None;
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.creating_session = false;
+                    if let Some(old) = c.session.replace(session.clone())
+                        && !c.history.contains(&old)
+                    {
+                        c.history.push(old);
+                    }
+                    queued = c.queued.take();
+                }
+                if let Some(m) = model {
+                    with_rt(wb, id, |rt, _| {
+                        if rt.session(&session).is_some_and(|s| s.config_options.iter().any(|o| o.id == "model" && o.values.iter().any(|v| v.0 == m))) {
+                            rt.set_config_option(&session, "model", &m);
+                        }
+                    });
+                }
+                if let Some((text, blocks)) = queued {
+                    let r = with_rt(wb, id, |rt, _| rt.prompt_with(&session, &text, blocks));
+                    match r {
+                        Some(Ok(_)) => wb.agent.turns_started += 1,
+                        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
+                        None => {}
+                    }
+                }
+            }
+            RuntimeEvent::SessionFailed { error } => {
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.creating_session = false;
+                    c.queued = None;
+                    c.creating_inline = false;
+                }
+                inline::failed(wb, id, &error);
+                push_extra(wb, id, Extra::Error(error));
+            }
+            RuntimeEvent::TurnStarted { turn, .. } => {
+                wb.agent.follow.turn_started(turn);
+                wb.agent.decor_dirty = true;
+            }
+            RuntimeEvent::TurnEnded { session, turn, stop, error } => {
+                let inline_turn = wb.agent.rt(id).is_some_and(|rt| !is_chat_turn(rt, turn));
+                if inline_turn {
+                    inline::turn_ended(wb, id, &session, turn, error);
+                    continue;
+                }
+                let at = wb.agent.rt(id).and_then(|rt| rt.session(&session)).map(|s| s.transcript.len()).unwrap_or(0);
+                let (reason, ok) = match (&stop, &error) {
+                    (_, Some(e)) => (format!("Stopped: {e}"), false),
+                    (Some(ferrum_agent::protocol::StopReason::EndTurn), _) => ("Done".to_string(), true),
+                    (Some(ferrum_agent::protocol::StopReason::Cancelled), _) => ("Stopped (cancelled)".to_string(), false),
+                    (Some(ferrum_agent::protocol::StopReason::MaxTokens), _) => ("Stopped: the agent reached its output limit".to_string(), false),
+                    (Some(ferrum_agent::protocol::StopReason::MaxTurnRequests), _) => ("Stopped: the agent reached its request limit for one turn".to_string(), false),
+                    (Some(ferrum_agent::protocol::StopReason::Refusal), _) => ("The agent refused".to_string(), false),
+                    (Some(ferrum_agent::protocol::StopReason::Other(o)), _) => (format!("Stopped: {o}"), false),
+                    (None, None) => ("Done".to_string(), true),
+                };
+                wb.agent.extras.entry(session.clone()).or_default().push((at, Extra::Stop { turn, reason, ok }));
+                for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none() && c.prompt.turn == Some(turn)) {
+                    c.answer = Some("Withdrawn (the turn ended)".into());
+                }
+                end_of_turn(wb, id, turn);
+            }
+            RuntimeEvent::SessionChanged { .. } | RuntimeEvent::ModeChanged { .. } => wb.agent.chat_dirty = true,
+            RuntimeEvent::PermissionNeeded(p) => {
+                preload_announced(wb, id, &p.session);
+                let sid = p.session.clone();
+                let at = wb.agent.rt(id).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
+                let pid = p.id;
+                let title = p.title.clone();
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone() });
+                wb.agent.extras.entry(sid).or_default().push((at, Extra::Card(pid)));
+                if !chat_visible(wb) || !wb.window_focused {
+                    let name = wb.agent.display_name(id);
+                    wb.toasts.push_keyed(
+                        &format!("agent.permission.{}", pid.0),
+                        Level::Warning,
+                        &format!("{name} is waiting for you: {title}"),
+                        vec![
+                            ToastAction::new("Show Request", "agent.showPermission", json!({ "id": pid.0 })),
+                            ToastAction::new("Deny", "agent.denyPermission", json!({ "id": pid.0 })),
+                        ],
+                        true,
+                    );
+                }
+                wb.agent.chat_dirty = true;
+            }
+            RuntimeEvent::PermissionResolved { id: pid } => {
+                if let Some(c) = wb.agent.cards.get_mut(&pid)
+                    && c.answer.is_none()
+                {
+                    c.answer = Some("Withdrawn by the agent".into());
+                }
+                wb.toasts.dismiss_key(&format!("agent.permission.{}", pid.0));
+                wb.agent.chat_dirty = true;
+            }
+            RuntimeEvent::Notice(n) => push_extra(wb, id, Extra::Notice(n)),
+            RuntimeEvent::AgentExited { info, expected } => {
+                let name = wb.agent.display_name(id);
+                let msg = if expected {
+                    format!("{name} stopped.")
+                } else {
+                    format!(
+                        "{name} exited unexpectedly ({}). Its partial changes stay in the turn and can be reviewed or reverted. Send a message to start it again.",
+                        match (info.code, info.signal) {
+                            (Some(c), _) => format!("exit code {c}"),
+                            (_, Some(s)) => format!("signal {s}"),
+                            _ => "no status".into(),
+                        }
+                    )
+                };
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.exited = Some(msg.clone());
+                    c.ready = false;
+                }
+                for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none()) {
+                    c.answer = Some("Withdrawn (the agent exited)".into());
+                }
+                inline::failed(wb, id, &msg);
+                push_extra(wb, id, Extra::Error(msg));
+                wb.agent.terms.kill_all();
+            }
+        }
+    }
+}
+
+/// A chat turn ended: context audit, review data, follow / presence dimming.
+fn end_of_turn(wb: &mut Workbench, id: &str, turn: TurnId) {
+    let flags = {
+        let Some(rt) = wb.agent.rt(id) else { return };
+        let Some(t) = rt.turn(turn) else { return };
+        let mut overlaps = Vec::new();
+        for p in t.files.keys() {
+            if let Some(d) = wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+                let o = ferrum_agent::audit::user_overlaps(&d.buffer, t.group, t.started_ms, t.ended_ms.unwrap_or(u64::MAX));
+                if !o.is_empty() {
+                    overlaps.push((p.clone(), o));
+                }
+            }
+        }
+        let input = ferrum_agent::audit::AuditInput { client_fs_agent: wb.agent.entry(id).is_some_and(|e| e.quirks.uses_client_fs), user_overlaps: overlaps };
+        ferrum_agent::audit::audit(rt.activity(), turn, &input)
+    };
+    // One flag per finding (the audit can report the same finding from several entries).
+    let mut uniq: Vec<AuditFlag> = Vec::new();
+    for f in flags {
+        match uniq.iter_mut().find(|u| u.flag == f.flag) {
+            Some(u) => u.evidence.extend(f.evidence),
+            None => uniq.push(f),
+        }
+    }
+    let a = wb.agent.audits.entry((id.to_string(), turn)).or_default();
+    a.flags = uniq;
+    wb.agent.review.invalidate();
+    wb.agent.follow.turn_ended();
+    wb.agent.decor_dirty = true;
+    wb.agent.chat_dirty = true;
+}
+
+// ---------------------------------------------------------------- reload hooks
+
+/// The document store is about to apply a reload: the agent's context if it is the agent's.
+pub fn reload_context(wb: &mut Workbench, doc: crate::docs::DocId, new: &ferrum_text::Buffer) -> Option<attribution::ReloadToken> {
+    if wb.agent.conns.is_empty() {
+        return None;
+    }
+    attribution::reload_context(wb, doc, &new.text())
+}
+
+// ---------------------------------------------------------------- commands
+
+fn register_commands(wb: &mut Workbench) {
+    let c = &mut wb.commands;
+    c.register(
+        Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
+            wb.aux.visible = !wb.aux.visible;
+            if wb.aux.visible {
+                wb.focus_aux(cx);
+                ensure_detect(wb, false);
+            } else if wb.focus == crate::workbench::Focus::Aux {
+                wb.focus_editor(cx);
+            }
+        })
+        .category("View"),
+    );
+    c.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
+    c.register(Command::new("workbench.action.chat.open", "Open Chat", |wb, cx, _| open_chat(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.selectMode", "Select Mode...", |wb, cx, _| chat::pick_mode(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.selectModel", "Select Model...", |wb, cx, _| chat::pick_model(wb, cx)).category("Chat"));
+    c.register(
+        Command::new("workbench.action.chat.submit", "Send", |wb, cx, a| {
+            let text = a.get("text").and_then(Value::as_str).map(str::to_string);
+            chat::submit_from_view(wb, cx, text);
+        })
+        .category("Chat"),
+    );
+    c.register(Command::new("workbench.action.chat.cancel", "Stop", |wb, _cx, _| {
+        cancel(wb);
+    })
+    .category("Chat"));
+    c.register(Command::new("agent.stop", "Stop", |wb, _cx, _| {
+        cancel(wb);
+    })
+    .category("Agent"));
+    c.register(Command::new("agent.pause", "Pause Before Next Action", |wb, _cx, _| run_control(wb, "pause")).category("Agent"));
+    c.register(Command::new("agent.step", "Allow One Action, Then Pause", |wb, _cx, _| run_control(wb, "step")).category("Agent"));
+    c.register(Command::new("agent.resume", "Resume", |wb, _cx, _| run_control(wb, "resume")).category("Agent"));
+    c.register(Command::new("agent.followInSideGroup", "Follow in Side Group", |wb, cx, _| follow::set_mode(wb, cx, follow::Mode::Side)).category("Agent"));
+    c.register(Command::new("agent.followPeek", "Follow in Peek", |wb, cx, _| follow::set_mode(wb, cx, follow::Mode::Peek)).category("Agent"));
+    c.register(Command::new("agent.followOff", "Stop Following", |wb, cx, _| follow::set_mode(wb, cx, follow::Mode::Off)).category("Agent"));
+    c.register(Command::new("agent.toggleFollow", "Toggle Follow Agent", |wb, cx, _| follow::toggle(wb, cx)).category("Agent"));
+    c.register(Command::new("agent.resumeFollowing", "Resume Following", |wb, cx, _| follow::resume(wb, cx)).category("Agent"));
+    c.register(Command::new("agent.reviewLastTurn", "Review Last Turn", |wb, cx, _| review::open_last(wb, cx)).category("Agent"));
+    c.register(Command::new("agent.revertTurn", "Revert This Turn", review::revert_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.keepTurn", "Keep Changes of This Turn", review::keep_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.replayTurn", "Replay Turn", review::replay_cmd).category("Agent"));
+    c.register(Command::new("agent.refreshAgents", "Check Installed Agents", |wb, _cx, _| {
+        ensure_detect(wb, true);
+        wb.agent.chat_dirty = true;
+    })
+    .category("Agent"));
+    c.register(Command::new("inlineChat.start", "Start in Editor", |wb, cx, _| inline::start(wb, cx)).category("Inline Chat"));
+    c.register(Command::new("inlineChat.accept", "Accept Changes", |wb, cx, _| inline::accept(wb, cx)).category("Inline Chat"));
+    c.register(Command::new("inlineChat.discard", "Discard", |wb, cx, _| inline::discard(wb, cx)).category("Inline Chat"));
+    c.register(Command::new("inlineChat.regenerate", "Regenerate", |wb, cx, _| inline::regenerate(wb, cx)).category("Inline Chat"));
+    c.register(
+        Command::new("agent.showPermission", "Show Permission Request", |wb, cx, a| {
+            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
+            open_chat(wb, cx);
+            wb.agent.focus_input = false;
+            wb.agent.focus_card = Some(id);
+        })
+        .hidden(),
+    );
+    c.register(
+        Command::new("agent.denyPermission", "Deny Permission Request", |wb, _cx, a| {
+            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
+            let deny = wb.agent.cards.get(&id).map(|c| c.prompt.default_option);
+            if let Some(i) = deny {
+                answer(wb, id, i);
+            }
+        })
+        .hidden(),
+    );
+    c.register(
+        Command::new("agent.copyText", "Copy", |_wb, cx, a| {
+            if let Some(t) = a.get("text").and_then(Value::as_str) {
+                cx.clipboard_set(t.to_string());
+            }
+        })
+        .hidden(),
+    );
+    c.register(
+        Command::new("agent.test.answer", "Answer Permission (test)", |wb, _cx, a| {
+            // Scripted tests only: bypasses the card's input guard on purpose to test the runtime path.
+            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
+            let idx = a.get("option").and_then(Value::as_u64).unwrap_or(0) as usize;
+            answer(wb, id, idx);
+        })
+        .test_only(),
+    );
+}
+
+// ---------------------------------------------------------------- dump
+
+pub fn dump(wb: &Workbench) -> Value {
+    let a = &wb.agent;
+    let conns: Vec<Value> = a
+        .conns
+        .values()
+        .map(|c| {
+            let rt = c.rt.as_ref();
+            let sess = rt.zip(c.session.as_ref()).and_then(|(rt, s)| rt.session(s));
+            let turns: Vec<Value> = rt
+                .map(|rt| {
+                    rt.turns()
+                        .iter()
+                        .filter(|t| is_chat_turn(rt, t.id))
+                        .map(|t| {
+                            json!({
+                                "id": t.id.0,
+                                "group": crate::workbench::history::group_str(t.group),
+                                "running": t.is_running(),
+                                "stop": t.stop.as_ref().map(|s| format!("{s:?}")),
+                                "error": t.error,
+                                "files": t.files.keys().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                                "flags": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.flags.iter().map(|f| format!("{:?}", f.flag).split([' ', '{']).next().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default(),
+                                "notes": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.notes.clone()).unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "id": c.id,
+                "ready": c.ready,
+                "exited": c.exited,
+                "session": c.session,
+                "history": c.history,
+                "mode": sess.and_then(|s| s.mode.clone()),
+                "modes": sess.map(|s| s.modes.clone()),
+                "configOptions": sess.map(|s| s.config_options.iter().map(|o| json!({"id": o.id, "current": o.current, "values": o.values.iter().map(|v| v.0.clone()).collect::<Vec<_>>()})).collect::<Vec<_>>()),
+                "transcript": sess.map(|s| s.transcript.iter().map(|t| match t {
+                    ferrum_agent::runtime::TranscriptItem::User(x) => json!({"user": x}),
+                    ferrum_agent::runtime::TranscriptItem::Agent { text, .. } => json!({"agent": text.chars().take(4000).collect::<String>()}),
+                    ferrum_agent::runtime::TranscriptItem::Thought { text, .. } => json!({"thought": text.chars().take(400).collect::<String>()}),
+                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}"))}),
+                }).collect::<Vec<_>>()),
+                "usage": sess.and_then(|s| s.usage),
+                "plan": sess.map(|s| s.plan.iter().map(|p| json!([p.content, p.status])).collect::<Vec<_>>()),
+                "turns": turns,
+                "runState": rt.map(|rt| format!("{:?}", rt.run_state())),
+                "activity": rt.map(|rt| rt.activity().entries().len()),
+                "stats": rt.map(|rt| { let s = rt.connection().stats(); json!({"wakes": s.wakes, "in": s.messages_in, "ticks": s.ticks, "coalesced": s.coalesced}) }),
+            })
+        })
+        .collect();
+    json!({
+        "installed": a.installed,
+        "selected": a.selected,
+        "enabled": a.settings.enabled,
+        "unavailable": unavailable_reason(wb),
+        "avail": a.avail.iter().map(|(k, v)| (k.clone(), Value::from(format!("{v:?}")))).collect::<serde_json::Map<String, Value>>(),
+        "availKind": a.avail.iter().map(|(k, v)| (k.clone(), Value::from(match v { Avail::Unknown => "unknown", Avail::Detecting => "detecting", Avail::Ready { .. } => "ready", Avail::NotInstalled { .. } => "notInstalled", Avail::Refused { .. } => "refused", Avail::NotSignedIn { .. } => "notSignedIn" }))).collect::<serde_json::Map<String, Value>>(),
+        "detecting": a.detect_rx.is_some(),
+        "detectRuns": a.detect_runs,
+        "conns": conns,
+        "cards": a.cards.values().map(|c| json!({
+            "id": c.prompt.id.0, "title": c.prompt.title, "facts": c.prompt.facts, "claims": c.prompt.claims,
+            "options": c.prompt.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
+            "default": c.prompt.default_option, "dangerous": c.prompt.dangerous, "agentSide": c.prompt.agent_side,
+            "answer": c.answer, "shown": c.shown_at.is_some(),
+            "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
+        "attribution": a.attribution.dump(),
+        "kept": a.kept.len(),
+        "terminals": a.terms.len(),
+        "follow": follow::dump(wb),
+        "review": review::dump(wb),
+        "inline": inline::dump(wb),
+        "chatFrames": a.chat_frames,
+        "chatSkipped": a.chat_skipped,
+        "chatVisible": chat_visible(wb),
+        "awaySince": a.away_since,
+        "catchup": a.catchup.as_ref().map(|(_, c)| json!({
+            "filesRead": c.files_read, "filesEdited": c.files_edited, "commandsRun": c.commands_run, "commandsFailed": c.commands_failed,
+            "flags": c.flags, "claimedOnly": c.claimed_only, "text": chat::catchup_text(c),
+        })),
+        "caps": a.entries.iter().map(|e| (e.id.clone(), Value::from(caps(wb, &e.id).summary))).collect::<serde_json::Map<String, Value>>(),
+        "status": wb.status.get(status::ID).map(|s| s.text.clone()),
+        "lastError": a.last_error,
+        "turnsStarted": a.turns_started,
+        "threadsAlive": a.conns.len(),
+        // Threads of this process that belong to agents (Linux; read only when dumped).
+        "agentThreads": std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("acp-") || c.starts_with("ferrum-agent"))).count()).unwrap_or(0),
+        "view": chat::dump_view(wb),
+    })
+}
+
+/// `when` keys: chat / inline chat state.
+pub fn context_keys(wb: &Workbench, k: &mut crate::keymap::ContextKeys) {
+    k.set("inlineChatVisible", wb.agent.inline.visible);
+    k.set("inlineChatHasProposal", wb.agent.inline.has_proposal);
+    k.set("inlineChatHasProvider", wb.agent.installed && wb.agent.settings.enabled);
+    k.set("chatIsRunning", wb.agent.any_running());
+}

@@ -138,6 +138,8 @@ pub enum Focus {
     Editor,
     Sidebar,
     Panel,
+    /// The Secondary Side Bar (VS Code's auxiliary bar: Chat).
+    Aux,
 }
 
 /// The opened folder and its background services, on the window's host (`crate::host`).
@@ -172,6 +174,7 @@ pub enum Hit {
     Activity(usize),
     ActivityManage,
     SidebarSash,
+    AuxSash,
     PanelSash,
     GroupSash(usize),
     PanelTab(usize),
@@ -290,6 +293,9 @@ pub struct Workbench {
     /// Relative widths of the editor groups.
     pub group_weights: Vec<f32>,
     pub sidebar: ViewHost<dyn SidebarView>,
+    /// The Secondary Side Bar (right; Chat). Toggled with ctrl+alt+b, resizable, its
+    /// visibility / width remembered per workspace.
+    pub aux: ViewHost<dyn SidebarView>,
     pub panel: ViewHost<dyn PanelView>,
     pub panel_maximized: bool,
     pub status: StatusBar,
@@ -390,6 +396,8 @@ pub struct Workbench {
     pub remote_ui: crate::host::ui::RemoteUi,
     /// The window title last set (dump-state `/title`).
     pub window_title: String,
+    /// AI agents (chat, activity, follow, review, inline chat); see `crate::agent`.
+    pub agent: crate::agent::AgentService,
 }
 
 impl Workbench {
@@ -433,6 +441,7 @@ impl Workbench {
             active_group: 0,
             group_weights: vec![1.0],
             sidebar: ViewHost::new(260.0, true),
+            aux: ViewHost::new(340.0, false),
             panel: ViewHost::new(240.0, false),
             panel_maximized: false,
             status: StatusBar::default(),
@@ -506,6 +515,7 @@ impl Workbench {
             host: crate::host::Host::Local,
             remote_ui: Default::default(),
             window_title: "Ferrum".into(),
+            agent: Default::default(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -563,6 +573,18 @@ impl Workbench {
         }));
         self.register_panel_view(Box::new(crate::terminal::TerminalView::new()));
         crate::lsp::install(self);
+        crate::agent::install(self);
+    }
+
+    /// A view in the Secondary Side Bar (Chat).
+    pub fn register_aux_view(&mut self, v: Box<dyn SidebarView>) {
+        let id = v.id();
+        if let Some(i) = self.aux.index_of(id) {
+            self.aux.views[i] = Some(v);
+        } else {
+            self.aux.ids.push(id);
+            self.aux.views.push(Some(v));
+        }
     }
 
     pub fn register_sidebar_view(&mut self, v: Box<dyn SidebarView>) {
@@ -718,6 +740,9 @@ impl Workbench {
         }
         self.recompute_metrics(cx);
         crate::lsp::settings_changed(self);
+        if self.agent.installed {
+            crate::agent::reload_settings(self);
+        }
         let jc = crate::journal::Config::from_settings(&self.settings);
         if jc != self.journal.cfg {
             self.journal.configure(jc, &mut self.docs);
@@ -854,7 +879,16 @@ impl Workbench {
             {
                 v.context_keys(pf, &mut k);
             }
+            let af = self.focus == Focus::Aux && self.aux.visible;
+            if let Some(Some(v)) = self.aux.views.get(self.aux.active)
+                && self.aux.visible
+            {
+                v.context_keys(af, &mut k);
+            }
         }
+        k.set("auxiliaryBarVisible", self.aux.visible);
+        k.set("auxiliaryBarFocus", !blocked && self.focus == Focus::Aux && self.aux.visible);
+        crate::agent::context_keys(self, &mut k);
         for o in &self.overlays {
             o.context_keys(&mut k);
         }
@@ -1063,6 +1097,8 @@ impl Workbench {
             let events = w.poll();
             if !events.is_empty() {
                 crate::lsp::fs_events(self, &events);
+                // Agent turns: note which changes may be the agent's (before the reloads).
+                crate::agent::attribution::fs_events(self, &events);
                 if let Some(ws) = self.workspace.as_mut() {
                     ws.tree.apply_local_events(&events);
                     ws.finder.apply_local_events(&events);
@@ -1194,6 +1230,12 @@ impl Workbench {
                 redraw |= r;
             }
         }
+        // AI agents (reports itself whether anything visible changed).
+        redraw |= crate::agent::on_wake(self, cx);
+        for i in 0..self.aux.views.len() {
+            let v = views::with_aux(self, i, |v, wb| v.on_wake(wb, cx));
+            redraw |= v.unwrap_or(false);
+        }
         let mut exts = std::mem::take(&mut self.extensions);
         for e in exts.iter_mut() {
             redraw |= e.on_wake(self, cx);
@@ -1223,6 +1265,7 @@ impl Workbench {
         self.dialogs.is_open().hash(&mut h);
         self.host.offline().hash(&mut h);
         self.host.generation().hash(&mut h);
+        self.aux.visible.hash(&mut h);
         for i in self.status.items() {
             i.id.hash(&mut h);
             i.text.hash(&mut h);
@@ -1304,7 +1347,16 @@ impl Workbench {
                 if let Some(d) = self.docs.get_mut(doc) {
                     d.disk_ident = ident;
                 }
-                self.apply_disk_text(doc, &new);
+                // A file an agent wrote itself during its turn: the reload is the agent's
+                // edit (its author and turn group), through the same edit path.
+                match crate::agent::reload_context(self, doc, &new) {
+                    Some(token) => {
+                        let ctx = token.ctx;
+                        self.with_edit_context(ctx, |wb| wb.apply_disk_text(doc, &new));
+                        crate::agent::attribution::after_reload(self, doc, token);
+                    }
+                    None => self.apply_disk_text(doc, &new),
+                }
             }
             StoreEvent::Duplicate { doc, existing } => {
                 // The same file under another spelling (symlink): show the open document.
@@ -1329,6 +1381,7 @@ impl Workbench {
             StoreEvent::ExternalConflict(id) => {
                 // The file the journal applies to changed under unsaved changes.
                 self.journal.base_at_risk(&mut self.docs, id);
+                crate::agent::attribution::external_conflict(self, id);
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 self.show_modal(Modal::new(
                     &format!("'{title}' has changed on disk."),

@@ -757,6 +757,11 @@ pub fn is_restricted_key(k: &str) -> bool {
         "ferrum.dialogs.",
         // Crash recovery: a workspace must not disable it, shrink it or redirect it.
         "ferrum.journal.",
+        // AI agents: which agent runs, its mode / model, the command allowlist, sensitive
+        // paths, custom agents. The agent module reads them from the user layer only
+        // (trusted or not); this keeps every other accessor honest too.
+        "ferrum.agent.",
+        "agent.",
     ];
     if PREFIXES.iter().any(|p| k == p.trim_end_matches('.') || k.starts_with(p)) {
         return true;

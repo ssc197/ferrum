@@ -1,0 +1,109 @@
+//! Agent settings: read from the USER settings layer only (`ferrum.agent.*`). A workspace
+//! (trusted or not) can neither configure, enable nor pre-approve anything: every key
+//! below is also in `trust::is_restricted_key`, and this module never looks at the
+//! workspace layer at all.
+
+use ferrum_agent::policy::PolicyConfig;
+use ferrum_workspace::Settings;
+use ferrum_workspace::settings::lookup;
+use serde_json::{Value, json};
+
+/// The keys (documented in the crate README); all user-only.
+pub const KEYS: &[&str] = &[
+    "ferrum.agent.enabled",
+    "ferrum.agent.defaultAgent",
+    "ferrum.agent.agents",
+    "ferrum.agent.terminal.autoApprove",
+    "ferrum.agent.sensitivePaths",
+    "ferrum.agent.customAgents",
+    "ferrum.agent.limits",
+    "ferrum.agent.allowShellCommandLines",
+    "ferrum.agent.follow",
+    "ferrum.agent.inlineChat.agent",
+];
+
+/// How following starts in a new window (the chat header toggle changes it per window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowDefault {
+    Off,
+    Side,
+    Peek,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentSettings {
+    pub enabled: bool,
+    pub default_agent: String,
+    /// The `ferrum.agent` object of the user layer (nested form), for the readers of the nested form
+    /// (`PolicyConfig::from_user_settings`, `registry::with_user_agents`) as `{"agent": ..}`.
+    pub raw: Value,
+    pub follow: FollowDefault,
+    pub inline_agent: Option<String>,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None }
+    }
+}
+
+impl AgentSettings {
+    /// Read from the user layer of `s` (never the workspace layer).
+    pub fn from_user(s: &Settings) -> AgentSettings {
+        let user = s.user_layer();
+        let get = |k: &str| lookup(user, k);
+        let mut out = AgentSettings::default();
+        if let Some(b) = get("ferrum.agent.enabled").and_then(|v| v.as_bool()) {
+            out.enabled = b;
+        }
+        if let Some(a) = get("ferrum.agent.defaultAgent").and_then(|v| v.as_str().map(str::to_string)).filter(|a| !a.is_empty() && a.len() <= 64) {
+            out.default_agent = a;
+        }
+        out.follow = match get("ferrum.agent.follow").and_then(|v| v.as_str().map(str::to_string)).as_deref() {
+            Some("side") => FollowDefault::Side,
+            Some("peek") => FollowDefault::Peek,
+            _ => FollowDefault::Off,
+        };
+        out.inline_agent = get("ferrum.agent.inlineChat.agent").and_then(|v| v.as_str().map(str::to_string));
+        out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
+        out
+    }
+
+    /// The nested shape: `{"agent": {...}}`.
+    pub fn nested(&self) -> Value {
+        json!({ "agent": self.raw })
+    }
+
+    /// Per-agent `mode` override (`ferrum.agent.agents.<id>.mode`).
+    pub fn mode_for(&self, id: &str) -> Option<String> {
+        self.raw.get("agents").and_then(|a| a.get(id)).and_then(|a| a.get("mode")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    /// Per-agent `model` (`ferrum.agent.agents.<id>.model`): a config option value.
+    pub fn model_for(&self, id: &str) -> Option<String> {
+        self.raw.get("agents").and_then(|a| a.get(id)).and_then(|a| a.get("model")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    /// Policy inputs from the user layer (allowlist, sensitive paths, limits, shell lines).
+    pub fn apply_policy(&self, cfg: &mut PolicyConfig) {
+        cfg.from_user_settings(&self.nested());
+    }
+
+    pub fn sensitive(&self) -> Vec<String> {
+        self.raw.get("sensitivePaths").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_is_restricted_for_workspaces() {
+        for k in KEYS {
+            assert!(crate::trust::is_restricted_key(k), "{k} must be user-only");
+        }
+        assert!(crate::trust::is_restricted_key("ferrum.agent.agents.codex.mode"));
+        assert!(crate::trust::is_restricted_key("ferrum.agent"));
+    }
+}

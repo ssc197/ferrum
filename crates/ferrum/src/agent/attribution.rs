@@ -1,0 +1,449 @@
+//! Watcher attribution: Claude Code and Codex write files themselves, so the editor
+//! OBSERVES their writes (the file watcher) and must decide which reloads belong to the
+//! agent's turn.
+//!
+//! Rules (deterministic; nothing is guessed):
+//! 1. Only while a turn runs, or within [`GRACE_MS`] after it ended (the watcher debounce
+//!    and the background reload arrive after the agent's write), is a disk change a
+//!    candidate at all. Otherwise this module does nothing (zero cost).
+//! 2. A change is attributed to the agent only when one of the turn's agent-reported
+//!    write-kind tool calls (edit / delete / move, or any tool call carrying a diff) names
+//!    the path AND, when that tool call carried diff content, the new disk text contains
+//!    the announced new text (or no longer contains the announced old text for a pure
+//!    deletion). A tool call that named the path but sent no diff attributes "by path
+//!    only" (labelled so). Everything else is an "external change during agent turn":
+//!    reloaded as an ordinary external change (author `Tool(Reload)`), listed in the
+//!    activity, never folded into the agent's group.
+//! 3. An open document with unsaved changes is never overwritten: the existing conflict
+//!    flow (Reload / Keep My Changes) applies and the turn is flagged.
+//! 4. An attributed reload is applied through the normal edit path
+//!    (`apply_disk_text` = `replace_text` → `apply_edits`, minimal edits) inside
+//!    `with_edit_context(Agent, turn group)`: the journal, undo and the op log see it
+//!    like any edit, and the turn can be reviewed / reverted as one group.
+//! 5. Floods: changes are coalesced per path, open documents are reloaded by the
+//!    document store's own background loader, and the rest is processed at most
+//!    [`BATCH`] paths per timer tick.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use ferrum_agent::activity::{Kind, Provenance, TurnId};
+use ferrum_agent::protocol::{ToolContent, ToolKind};
+use ferrum_agent::runtime::AgentRuntime;
+use ferrum_text::oplog::{Author, EditContext, Frontier};
+use ferrum_workspace::FsEventKind;
+use serde_json::{Value, json};
+
+use crate::docs::DocId;
+use crate::workbench::Workbench;
+
+/// A change this long after the turn ended still counts as a candidate.
+pub const GRACE_MS: u64 = 3000;
+/// Paths processed per tick.
+pub const BATCH: usize = 32;
+
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub path: PathBuf,
+    pub kind: FsEventKind,
+    pub at_ms: u64,
+    pub conn: String,
+    pub turn: TurnId,
+}
+
+/// What became of one observed change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Folded into the agent's turn group. `by_content`: the announced diff matched.
+    Agent { tool: Option<String>, by_content: bool },
+    /// Not tied to the agent with certainty: an ordinary external change.
+    External { why: String },
+    /// The open document had unsaved changes: the conflict flow applies; turn flagged.
+    Conflict,
+}
+
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub path: PathBuf,
+    pub conn: String,
+    pub turn: TurnId,
+    pub kind: &'static str,
+    pub verdict: Verdict,
+    pub at_ms: u64,
+}
+
+impl Record {
+    pub fn to_json(&self) -> Value {
+        let (v, extra) = match &self.verdict {
+            Verdict::Agent { tool, by_content } => ("agent", json!({ "tool": tool, "byContent": by_content })),
+            Verdict::External { why } => ("external", json!({ "why": why })),
+            Verdict::Conflict => ("conflict", Value::Null),
+        };
+        json!({ "path": self.path.display().to_string(), "turn": self.turn.0, "kind": self.kind, "verdict": v, "detail": extra })
+    }
+}
+
+/// State kept between the watcher event and the document store's reload.
+#[derive(Default)]
+pub struct Tracker {
+    pending: BTreeMap<PathBuf, Observation>,
+    expect: HashMap<DocId, Observation>,
+    pub records: Vec<Record>,
+    pub processed: u64,
+    pub ticks: u64,
+    pub max_batch: usize,
+    pub events_seen: u64,
+    /// Files whose change landed before their document had loaded (not revertable here).
+    pub late: std::collections::BTreeSet<PathBuf>,
+}
+
+/// A reload being applied for the agent: what the edit path needs, and what to record.
+pub struct ReloadToken {
+    pub ctx: EditContext,
+    obs: Observation,
+    tool: Option<String>,
+    version_before: u64,
+    frontier_before: Frontier,
+    old: String,
+    created: bool,
+}
+
+impl Tracker {
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.expect.is_empty()
+    }
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn record(&mut self, o: &Observation, kind: &'static str, verdict: Verdict) {
+        self.records.push(Record { path: o.path.clone(), conn: o.conn.clone(), turn: o.turn, kind, verdict, at_ms: o.at_ms });
+        if self.records.len() > 4000 {
+            self.records.drain(..1000);
+        }
+    }
+
+    /// External changes recorded for a turn (the activity view lists them).
+    pub fn external_for(&self, conn: &str, turn: TurnId) -> impl Iterator<Item = &Record> {
+        let c = conn.to_string();
+        self.records.iter().filter(move |r| r.conn == c && r.turn == turn && !matches!(r.verdict, Verdict::Agent { .. }))
+    }
+
+    pub fn dump(&self) -> Value {
+        json!({
+            "pending": self.pending.len(),
+            "expect": self.expect.len(),
+            "late": self.late.len(),
+            "processed": self.processed,
+            "ticks": self.ticks,
+            "maxBatch": self.max_batch,
+            "eventsSeen": self.events_seen,
+            "records": self.records.iter().rev().take(200).map(Record::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// The agent tool calls of `turn` that claim to write `path`: (tool id, diffs for the path
+/// as (old, new)).
+/// An announced diff for a path: (old text, new text).
+pub type Diff = (Option<String>, String);
+/// A tool call claiming to write a path: (tool call id, its diffs for the path, kind).
+pub type Claim = (String, Vec<Diff>, ToolKind);
+
+pub fn claims_for(rt: &AgentRuntime, turn: TurnId, path: &Path) -> Vec<Claim> {
+    let mut out: Vec<Claim> = Vec::new();
+    let tool_calls = rt.turn(turn).and_then(|t| rt.session(&t.session)).map(|s| &s.tool_calls);
+    for e in rt.activity().turn_entries(turn) {
+        if e.provenance != Provenance::Claimed {
+            continue;
+        }
+        let Kind::Tool { tool_kind, locations, diffs, .. } = &e.kind else { continue };
+        let Some(id) = e.tool_call.as_ref() else { continue };
+        if out.iter().any(|(t, _, _)| t == id) {
+            continue;
+        }
+        let names = locations.iter().any(|l| l.path == path) || diffs.iter().any(|(p, _, _)| p == path);
+        let writes = tool_kind.writes() || !diffs.is_empty();
+        if !names || !writes {
+            continue;
+        }
+        let mut d = Vec::new();
+        if let Some(tc) = tool_calls.and_then(|m| m.get(id)) {
+            for c in tc.content.iter().flatten() {
+                if let ToolContent::Diff { path: p, old_text, new_text, .. } = c
+                    && p == path
+                {
+                    d.push((old_text.clone(), new_text.clone()));
+                }
+            }
+        }
+        out.push((id.clone(), d, tool_kind.clone()));
+    }
+    out
+}
+
+/// Does the new disk text match one of the announced diffs?
+pub fn content_matches(new_disk: &str, diffs: &[(Option<String>, String)]) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n");
+    let new_disk = norm(new_disk);
+    diffs.iter().any(|(old, new)| {
+        let new = norm(new);
+        if !new.is_empty() {
+            new_disk.contains(&new)
+        } else {
+            old.as_ref().is_some_and(|o| !o.is_empty() && !new_disk.contains(&norm(o)))
+        }
+    })
+}
+
+fn inside(root: &Path, p: &Path) -> bool {
+    p.starts_with(root) && !p.components().any(|c| c.as_os_str() == ".git")
+}
+
+/// Watcher events (called from the workbench's wake before the document store reacts).
+pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
+    let now = ferrum_agent::util::now_ms();
+    let Some((conn, turn)) = super::live_turn(wb, now) else { return };
+    let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()) else { return };
+    let mut arm = false;
+    for e in events {
+        if !inside(&root, &e.path) {
+            continue;
+        }
+        wb.agent.attribution.events_seen += 1;
+        let obs = Observation { path: e.path.clone(), kind: e.kind, at_ms: now, conn: conn.clone(), turn };
+        let open = wb.docs.by_path(&e.path).and_then(|id| wb.docs.get(id).map(|d| (id, d.is_ready(), d.is_dirty() || d.conflict)));
+        match open {
+            Some((id, true, dirty)) if e.kind != FsEventKind::Removed || e.path.exists() => {
+                if dirty {
+                    // The store raises its conflict dialog; we flag the turn now.
+                    let t = &mut wb.agent.attribution;
+                    t.record(&obs, "modified", Verdict::Conflict);
+                    super::flag_turn(wb, &conn, turn, format!("changed {} on disk while it had your unsaved changes: your changes were kept (resolve the conflict to see the agent's version)", display(&e.path)));
+                } else {
+                    wb.agent.attribution.expect.insert(id, obs);
+                    arm = true;
+                }
+            }
+            _ => {
+                wb.agent.attribution.pending.insert(e.path.clone(), obs);
+                arm = true;
+            }
+        }
+    }
+    if arm {
+        wb.agent.want_work_timer = true;
+    }
+}
+
+fn display(p: &Path) -> String {
+    crate::pathfmt::escape(&p.display().to_string())
+}
+
+/// The document store is about to apply a reload of `doc` (text `new`). Returns the
+/// agent context when the change is the agent's (see the module rules).
+pub fn reload_context(wb: &mut Workbench, doc: DocId, new: &str) -> Option<ReloadToken> {
+    let obs = wb.agent.attribution.expect.remove(&doc)?;
+    let verdict = {
+        let rt = wb.agent.conns.get(&obs.conn).and_then(|c| c.rt.as_ref())?;
+        let claims = claims_for(rt, obs.turn, &obs.path);
+        if claims.is_empty() {
+            Verdict::External { why: "no tool call of the agent named this file".into() }
+        } else {
+            let with_diff: Vec<&Claim> = claims.iter().filter(|c| !c.1.is_empty()).collect();
+            if with_diff.is_empty() {
+                Verdict::Agent { tool: claims.last().map(|c| c.0.clone()), by_content: false }
+            } else {
+                match with_diff.iter().rev().find(|c| content_matches(new, &c.1)) {
+                    Some(c) => Verdict::Agent { tool: Some(c.0.clone()), by_content: true },
+                    None => Verdict::External { why: "the new content does not match the edit the agent announced".into() },
+                }
+            }
+        }
+    };
+    let kind = if matches!(obs.kind, FsEventKind::Created) { "created" } else { "modified" };
+    match verdict {
+        Verdict::Agent { tool, by_content } => {
+            let agent = wb.agent.conns.get(&obs.conn)?.agent;
+            let group = wb.agent.conns.get(&obs.conn).and_then(|c| c.rt.as_ref()).and_then(|rt| rt.turn(obs.turn)).map(|t| t.group)?;
+            let d = wb.docs.get_mut(doc)?;
+            d.buffer.flush_ops();
+            let token = ReloadToken {
+                ctx: EditContext::new(Author::Agent(agent), group),
+                tool: tool.clone(),
+                version_before: d.buffer.version(),
+                frontier_before: d.buffer.committed_frontier(),
+                old: d.buffer.text(),
+                created: d.buffer.len_bytes() == 0 && !d.buffer.is_dirty() && d.disk.is_none(),
+                obs: obs.clone(),
+            };
+            wb.agent.attribution.record(&obs, kind, Verdict::Agent { tool, by_content });
+            Some(token)
+        }
+        v => {
+            wb.agent.attribution.record(&obs, kind, v);
+            wb.agent.chat_dirty = true;
+            None
+        }
+    }
+}
+
+/// After the attributed reload was applied: record it in the turn (observed on disk).
+pub fn after_reload(wb: &mut Workbench, doc: DocId, t: ReloadToken) {
+    let Some(d) = wb.docs.get_mut(doc) else { return };
+    d.buffer.flush_ops();
+    let new = d.buffer.text();
+    let (pieces, added, removed) = super::host::pieces_of(&t.old, &new);
+    let outcome = ferrum_agent::host::HostWriteOutcome {
+        version_before: t.version_before,
+        version_after: d.buffer.version(),
+        pieces,
+        lines_added: added,
+        lines_removed: removed,
+        created: t.created,
+        opened: false,
+        minimal: true,
+        frontier_before: t.frontier_before,
+        frontier_after: d.buffer.committed_frontier(),
+        total_lines: ferrum_agent::util::line_count(&new) as u32,
+    };
+    if let Some(rt) = wb.agent.conns.get_mut(&t.obs.conn).and_then(|c| c.rt.as_mut()) {
+        rt.record_disk_edit(t.obs.turn, &t.obs.path, outcome, t.tool.as_deref());
+    }
+    wb.agent.chat_dirty = true;
+    wb.agent.decor_dirty = true;
+}
+
+/// The store found unsaved changes under a disk change (its conflict dialog is up).
+pub fn external_conflict(wb: &mut Workbench, doc: DocId) {
+    if let Some(obs) = wb.agent.attribution.expect.remove(&doc) {
+        let already = wb.agent.attribution.records.iter().rev().take(8).any(|r| r.path == obs.path && r.verdict == Verdict::Conflict);
+        if !already {
+            wb.agent.attribution.record(&obs, "modified", Verdict::Conflict);
+            super::flag_turn(wb, &obs.conn, obs.turn, format!("changed {} on disk while it had your unsaved changes: your changes were kept", display(&obs.path)));
+        }
+    }
+}
+
+/// Process queued observations of files that are not open (and deletions), at most
+/// [`BATCH`] per call. Returns whether more remain.
+pub fn process(wb: &mut Workbench) -> bool {
+    let now = ferrum_agent::util::now_ms();
+    let t = &mut wb.agent.attribution;
+    t.ticks += 1;
+    // An open document whose reload never came: the store loaded the file AFTER the agent
+    // wrote it (a document Ferrum opened when the agent announced the edit, but the write
+    // was faster). Its earlier text is unknown: observed and listed, not revertable here.
+    let stale: Vec<DocId> = t.expect.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 1500).map(|(d, _)| *d).collect();
+    for d in stale {
+        if let Some(o) = t.expect.remove(&d) {
+            t.late.insert(o.path.clone());
+            t.pending.insert(o.path.clone(), Observation { at_ms: 0, ..o });
+        }
+    }
+    // Give the agent's tool-call report a moment to arrive (it may come right after the write).
+    let ready: Vec<PathBuf> = t.pending.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 80).map(|(p, _)| p.clone()).take(BATCH).collect();
+    t.max_batch = t.max_batch.max(ready.len());
+    for p in ready {
+        let Some(obs) = wb.agent.attribution.pending.remove(&p) else { continue };
+        wb.agent.attribution.processed += 1;
+        let exists = obs.path.exists();
+        let Some(rt) = wb.agent.conns.get(&obs.conn).and_then(|c| c.rt.as_ref()) else { continue };
+        let claims = claims_for(rt, obs.turn, &obs.path);
+        let kind_s = if !exists {
+            "deleted"
+        } else if obs.kind == FsEventKind::Created || obs.kind == FsEventKind::Renamed {
+            "created"
+        } else {
+            "modified"
+        };
+        if claims.is_empty() && !exists && wb.docs.by_path(&obs.path).is_none() {
+            // Gone, never open, never named: a temporary file (an atomic write's), or a
+            // deletion nobody here can attribute or review: not listed.
+            continue;
+        }
+        if claims.is_empty() {
+            wb.agent.attribution.record(&obs, kind_s, Verdict::External { why: "no tool call of the agent named this file".into() });
+            wb.agent.chat_dirty = true;
+            continue;
+        }
+        let tool = claims.last().map(|c| c.0.clone());
+        let kind = if !exists {
+            // A move tool call naming this path as its source: a rename.
+            match claims.iter().find(|c| c.2 == ToolKind::Move) {
+                Some(_) => {
+                    let to = move_target(rt, obs.turn, &obs.path);
+                    match to {
+                        Some(to) => Kind::Rename { from: obs.path.clone(), to },
+                        None => Kind::Delete { path: obs.path.clone() },
+                    }
+                }
+                None => Kind::Delete { path: obs.path.clone() },
+            }
+        } else if kind_s == "created" {
+            Kind::Create { path: obs.path.clone() }
+        } else {
+            Kind::DiskChange { path: obs.path.clone() }
+        };
+        // Content check for files we could not watch as documents: small files only.
+        let mut by_content = false;
+        if exists {
+            let diffs: Vec<(Option<String>, String)> = claims.iter().flat_map(|c| c.1.clone()).collect();
+            if !diffs.is_empty() {
+                let text = std::fs::metadata(&obs.path).ok().filter(|m| m.len() <= super::host::MAX_SYNC_READ).and_then(|_| std::fs::read_to_string(&obs.path).ok());
+                match text {
+                    Some(t) if content_matches(&t, &diffs) => by_content = true,
+                    Some(_) => {
+                        wb.agent.attribution.record(&obs, kind_s, Verdict::External { why: "the new content does not match the edit the agent announced".into() });
+                        wb.agent.chat_dirty = true;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some(rt) = wb.agent.conns.get_mut(&obs.conn).and_then(|c| c.rt.as_mut()) {
+            rt.record_disk_event(obs.turn, kind, tool.as_deref());
+        }
+        if wb.agent.attribution.late.remove(&obs.path) {
+            super::flag_turn(
+                wb,
+                &obs.conn,
+                obs.turn,
+                "some files changed on disk before Ferrum had loaded their previous text: they are in the activity but cannot be reviewed or reverted here".into(),
+            );
+        }
+        wb.agent.attribution.record(&obs, kind_s, Verdict::Agent { tool, by_content });
+        wb.agent.chat_dirty = true;
+        wb.agent.decor_dirty = true;
+    }
+    wb.agent.attribution.has_pending()
+}
+
+/// The destination a move tool call of `turn` names for `from` (its second location).
+fn move_target(rt: &AgentRuntime, turn: TurnId, from: &Path) -> Option<PathBuf> {
+    for e in rt.activity().turn_entries(turn) {
+        if let Kind::Tool { tool_kind: ToolKind::Move, locations, .. } = &e.kind
+            && locations.first().is_some_and(|l| l.path == from)
+        {
+            return locations.get(1).map(|l| l.path.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_matching_is_strict() {
+        let d = vec![(Some("old".to_string()), "new line\n".to_string())];
+        assert!(content_matches("a\nnew line\nb\n", &d));
+        assert!(!content_matches("a\nsomething else\n", &d));
+        let del = vec![(Some("gone\n".to_string()), String::new())];
+        assert!(content_matches("a\n", &del));
+        assert!(!content_matches("a\ngone\n", &del));
+        assert!(content_matches("x\r\nnew line\r\n", &d));
+    }
+}

@@ -194,6 +194,10 @@ impl TextArea {
     pub fn rect(&self) -> Rect {
         self.rect
     }
+    /// Byte offset of the caret.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
     pub fn line_count(&self) -> usize {
         self.text.split('\n').count()
     }

@@ -278,6 +278,9 @@ impl Workbench {
         match ev {
             Event::KeyDown { key, mods, text, .. } => {
                 self.key_probe = Some(std::time::Instant::now());
+                if self.focus == Focus::Editor && !key.is_modifier() && crate::agent::follow::is_agent_group(self, self.active_group) {
+                    crate::agent::follow::user_interacted(self);
+                }
                 if self.focus == Focus::Editor && self.overlay_event(ev, cx) {
                     return;
                 }
@@ -392,6 +395,12 @@ impl Workbench {
                 super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, rect));
                 cx.request_redraw();
             }
+            Focus::Aux => {
+                let i = self.aux.active;
+                let rect = self.layout.aux_content;
+                super::views::with_aux(self, i, |v, wb| v.event(wb, ev, cx, rect));
+                cx.request_redraw();
+            }
         }
     }
 
@@ -407,7 +416,7 @@ impl Workbench {
                 }
                 cx.request_redraw();
             }
-            Focus::Sidebar | Focus::Panel => self.deliver_key(ev, &Key::Unknown, None, cx),
+            Focus::Sidebar | Focus::Panel | Focus::Aux => self.deliver_key(ev, &Key::Unknown, None, cx),
         }
     }
 
@@ -631,7 +640,19 @@ impl Workbench {
         super::views::with_sidebar(self, si, |v, wb| v.on_focus(wb, f == Focus::Sidebar));
         let pi = self.panel.active;
         super::views::with_panel(self, pi, |v, wb| v.on_focus(wb, f == Focus::Panel));
+        let ai = self.aux.active;
+        super::views::with_aux(self, ai, |v, wb| v.on_focus(wb, f == Focus::Aux));
         self.reset_blink(cx);
+    }
+
+    /// Focus the Secondary Side Bar (shows it if hidden).
+    pub fn focus_aux(&mut self, cx: &mut Cx) {
+        self.aux.visible = true;
+        if self.focus == Focus::Aux {
+            let ai = self.aux.active;
+            super::views::with_aux(self, ai, |v, wb| v.on_focus(wb, true));
+        }
+        self.set_focus(Focus::Aux, cx);
     }
 
     /// Focus the side bar (shows it if hidden).
@@ -678,7 +699,7 @@ impl Workbench {
                     crate::lsp::status_hovered(self);
                 }
                 let mut cursor = match hover {
-                    Some(Hit::SidebarSash) | Some(Hit::GroupSash(_)) => CursorIcon::ResizeEw,
+                    Some(Hit::SidebarSash) | Some(Hit::AuxSash) | Some(Hit::GroupSash(_)) => CursorIcon::ResizeEw,
                     Some(Hit::PanelSash) => CursorIcon::ResizeNs,
                     _ => CursorIcon::Default,
                 };
@@ -718,7 +739,7 @@ impl Workbench {
                         }
                     }
                 }
-                if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) {
+                if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) || l.aux.contains(pos) {
                     self.route_to_views(ev, pos, cx);
                 }
                 cx.set_cursor(cursor);
@@ -747,9 +768,10 @@ impl Workbench {
                     return;
                 }
                 match self.hits.hit(pos) {
-                    Some(h @ (Hit::SidebarSash | Hit::PanelSash | Hit::GroupSash(_))) => {
+                    Some(h @ (Hit::SidebarSash | Hit::AuxSash | Hit::PanelSash | Hit::GroupSash(_))) => {
                         let start_size = match h {
                             Hit::SidebarSash => self.sidebar.size,
+                            Hit::AuxSash => self.layout.aux.w,
                             Hit::PanelSash => self.panel.size,
                             Hit::GroupSash(i) => self.layout.groups.get(i.saturating_sub(1)).map(|r| r.w).unwrap_or(0.0),
                             _ => 0.0,
@@ -827,7 +849,19 @@ impl Workbench {
                     cx.request_redraw();
                     return;
                 }
+                if l.aux.contains(pos) {
+                    self.set_focus(Focus::Aux, cx);
+                    self.route_to_views(ev, pos, cx);
+                    cx.request_redraw();
+                    return;
+                }
                 for gi in 0..self.groups.len() {
+                    // The agent's group: its "Following paused — Resume" bar, else any press
+                    // there pauses following.
+                    if self.groups[gi].rect.contains(pos) && crate::agent::follow::group_press(self, gi, pos, cx) {
+                        cx.request_redraw();
+                        return;
+                    }
                     if !self.groups[gi].rect.contains(pos) {
                         continue;
                     }
@@ -875,9 +909,14 @@ impl Workbench {
                     self.run_command(cx, cmd, &Value::Null);
                     return;
                 }
-                if l.sidebar.contains(pos) || l.panel.contains(pos) {
+                if l.sidebar.contains(pos) || l.panel.contains(pos) || l.aux.contains(pos) {
                     self.route_to_views(ev, pos, cx);
                     return;
+                }
+                if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos))
+                    && crate::agent::follow::is_agent_group(self, gi)
+                {
+                    crate::agent::follow::user_interacted(self);
                 }
                 for g in &mut self.groups {
                     if g.strip.contains(pos) {
@@ -915,6 +954,10 @@ impl Workbench {
         if l.panel_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.panel.h > 0.0) {
             let i = self.panel.active;
             super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, l.panel_content));
+        }
+        if l.aux.contains(pos) || (matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) && l.aux.w > 0.0) {
+            let i = self.aux.active;
+            super::views::with_aux(self, i, |v, wb| v.event(wb, ev, cx, l.aux_content));
         }
     }
 
@@ -1071,6 +1114,7 @@ impl Workbench {
             Some(WbDrag::Sash { hit, start, start_size }) => {
                 match hit {
                     Hit::SidebarSash => self.sidebar.size = (start_size + pos.x - start.x).clamp(140.0, self.size.w - 300.0),
+                    Hit::AuxSash => self.aux.size = (start_size - (pos.x - start.x)).clamp(220.0, (self.size.w - 300.0).max(220.0)),
                     Hit::PanelSash => self.panel.size = (start_size - (pos.y - start.y)).clamp(80.0, self.size.h - 150.0),
                     Hit::GroupSash(i) => {
                         let total: f32 = self.layout.editor_area.w;
