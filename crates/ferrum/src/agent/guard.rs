@@ -176,7 +176,7 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig) -> String {
     match family {
         Family::ClaudeBridge { limits: true } => {
             out.push(format!(
-                "{name} is started with Ferrum's launch limits (`--setting-sources user`, `--strict-mcp-config`, hooks off; where the installed claude lists them in its --help, else the session says which limit does not apply)."
+                "{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off; where the installed claude lists them in its --help, else the session says which limit does not apply)."
             ));
             if !a.not_loaded.is_empty() {
                 out.push(format!("Not loaded because of these limits: {} (permissions, hooks, environment, MCP servers of this folder).", list(&a.not_loaded)));
@@ -186,7 +186,7 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig) -> String {
             }
         }
         Family::ClaudeBridge { limits: false } => {
-            out.push(format!("{name} loads this folder's settings, MCP servers and hooks (your user setting `ferrum.agent.claude.projectSettings` is on)."));
+            out.push(format!("{name} loads this folder's settings, MCP servers and hooks (your user setting ferrum.agent.claude.projectSettings is on)."));
             if !a.applies.is_empty() {
                 out.push(format!("Applies: {}.", list(&a.applies)));
             }
@@ -205,7 +205,7 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig) -> String {
         }
         Family::CodexBridge => {
             out.push(format!(
-                "Ferrum's Codex bridge sends its own approval and sandbox policy with every turn (the mode you pick): a project `.codex/config.toml` cannot widen them. Project configuration can still define MCP servers, model providers and base URLs, notification commands and the shell environment (once Codex trusts the project), and instruction files become part of {name}'s prompt."
+                "Ferrum's Codex bridge sends its own approval and sandbox policy with every turn (the mode you pick): a project .codex/config.toml cannot widen them. Project configuration can still define MCP servers, model providers and base URLs, notification commands and the shell environment (once Codex trusts the project), and instruction files become part of {name}'s prompt."
             ));
             if !a.applies.is_empty() {
                 out.push(format!("Read by {name}: {}.", list(&a.applies)));

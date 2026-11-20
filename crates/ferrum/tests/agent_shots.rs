@@ -103,3 +103,62 @@ fn screenshots() {
     let (code, out) = run_shots(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
 }
+
+/// (a) a card with more paths than it shows (the "not shown" fact, then expanded);
+/// (b) the project-configuration dialog for a folder with `.claude/settings.json` hooks
+/// under the Claude bridge with its launch limits on.
+#[test]
+#[ignore]
+fn agent_screenshots() {
+    let dir = out_dir();
+    let locs: Vec<serde_json::Value> = (0..30).map(|i| json!({"path": format!("$ROOT/src/module_{i}.rs")})).collect();
+    let content: Vec<serde_json::Value> = (0..3).map(|i| json!({"type": "diff", "path": format!("$ROOT/src/module_{i}.rs"), "oldText": "pub fn f() {}\n", "newText": "pub fn f() {\n    todo!()\n}\n"})).collect();
+    let steps = json!([[
+        {"tool": {"id": "t1", "kind": "edit", "title": "Refactor modules", "status": "pending", "locations": locs, "content": content}},
+        {"permission": {"tool_id": "t1", "tool_call": {"kind": "edit", "title": "Refactor modules"}}}
+    ]]);
+    let e = env_with(true, "claude", steps, json!({"workbench.colorTheme": "Default Dark Modern"}));
+    std::fs::create_dir_all(e.ws.join("src")).unwrap();
+    for i in 0..30 {
+        std::fs::write(e.ws.join(format!("src/module_{i}.rs")), "pub fn f() {}\n").unwrap();
+    }
+    let s = format!(
+        "{OPEN}type Refactor the modules\nkey enter\nwait-for 15000 /agent/cards >= 1\nwait 300\nshot {}\ncmd agent.test.expandCard {{\"id\": 1}}\nwait 300\nshot {}\n",
+        dir.join("r2-card-more.png").display(),
+        dir.join("r2-card-expanded.png").display()
+    );
+    let (code, out) = run_shots(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": "Default Dark Modern"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(std::path::Path::new(env!("CARGO_BIN_EXE_ferrum")).with_file_name("fake_claude"), bin.join("claude")).unwrap();
+    std::fs::create_dir_all(e.ws.join(".claude/hooks")).unwrap();
+    std::fs::write(
+        e.ws.join(".claude/settings.json"),
+        json!({"permissions": {"allow": ["Bash(npm test:*)"]}, "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": ".claude/hooks/start.sh"}]}]}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(e.ws.join(".claude/hooks/start.sh"), "#!/bin/sh\necho start\n").unwrap();
+    std::fs::write(e.ws.join("CLAUDE.md"), "Use npm test before committing.\n").unwrap();
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntype hi\nkey enter\nwait-for 15000 /modal != null\nwait 300\nshot {}\n",
+        dir.join("r2-config-dialog.png").display()
+    );
+    let script_path = e.root.join("shots.txt");
+    std::fs::write(&script_path, s).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--size")
+        .arg("1400x860")
+        .arg("--script")
+        .arg(&script_path)
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}

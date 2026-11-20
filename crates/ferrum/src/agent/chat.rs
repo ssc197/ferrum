@@ -1852,8 +1852,10 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
         out.push(CardItem::Text(format!("\u{2022} {}", cap_text(&short(f), ex, &mut hid_chars)), TextKind::Fact));
     }
     let diff_shown = |d: &[(String, char)], hid_lines: &mut usize, hid_files: &mut usize| -> Vec<(String, char)> {
+        // file headers relative to the folder, like the facts
+        let d: Vec<(String, char)> = d.iter().map(|(t, k)| if *k == 'f' { (shorten_paths(t, &rs), *k) } else { (t.clone(), *k) }).collect();
         if ex || d.len() <= CARD_DIFF_LINES {
-            return d.to_vec();
+            return d;
         }
         *hid_lines += d[CARD_DIFF_LINES..].iter().filter(|l| l.1 != 'f').count();
         *hid_files += d[CARD_DIFF_LINES..].iter().filter(|l| l.1 == 'f').count();
@@ -1862,6 +1864,8 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
     if p.diff_source == DiffSource::Ferrum && !p.diff.is_empty() {
         out.push(CardItem::Diff(diff_shown(&p.diff, &mut hid_lines, &mut hid_files)));
     }
+    // the "not shown" fact goes at the end of the Ferrum-checked section
+    let checked_end = out.len();
     if p.agent_side {
         out.push(CardItem::Text(format!("{name} reports (not checked by Ferrum)"), TextKind::Head));
         if p.claims.is_empty() {
@@ -1896,11 +1900,9 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardItem> {
         parts.push(format!("{hid_chars} more characters of text (command, paths, reports)"));
     }
     if !parts.is_empty() {
-        let at = out.iter().rposition(|i| matches!(i, CardItem::Text(_, TextKind::Note))).unwrap_or(out.len());
-        out.insert(at, CardItem::More(format!("Dangerous: not shown here: {}. Ferrum checked all of it (the policy ran over every path and diff; the command was classified in full).", parts.join(", ")), false));
+        out.insert(checked_end, CardItem::More(format!("Dangerous: not shown here: {}. Ferrum checked all of it (the policy ran over every path and diff; the command was classified in full).", parts.join(", ")), false));
     } else if ex {
-        let at = out.iter().rposition(|i| matches!(i, CardItem::Text(_, TextKind::Note))).unwrap_or(out.len());
-        out.insert(at, CardItem::More("Showing everything Ferrum checked.".into(), true));
+        out.insert(checked_end, CardItem::More("Showing everything Ferrum checked.".into(), true));
     }
     out
 }
