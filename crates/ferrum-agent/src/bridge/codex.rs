@@ -19,9 +19,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::paths::{self, FileView, NotRead};
 use super::{Bridge, BridgeOptions, BridgeOut, LaunchSpec, error_response, request, response, session_update};
 use crate::jsonrpc::codes;
 
@@ -37,11 +39,22 @@ pub const TESTED_MAX: (u32, u32, u32) = (0, 145, u32::MAX);
 /// Longest command output kept per tool call (the tail), and the tail shown while it streams.
 const OUTPUT_KEEP: usize = 64 * 1024;
 const OUTPUT_STREAM: usize = 8 * 1024;
+/// Output retained by all running commands of one turn together; beyond it a command keeps
+/// only the streamed tail. Finished commands keep nothing.
+const TURN_OUTPUT_KEEP: usize = 8 << 20;
+/// A streamed output update is sent when the new output is at least 1/4 of what the update
+/// carries (bytes out stay within ~4x of bytes in), or at once while the output is short.
+const OUTPUT_AMPLIFICATION: usize = 4;
 /// Largest file read to turn a unified diff into old / new text.
 const MAX_DIFF_FILE: u64 = 4 << 20;
+/// File bytes read for the diffs of one native line, and of one turn.
+const READ_LINE_BUDGET: u64 = 8 << 20;
+const READ_TURN_BUDGET: u64 = 32 << 20;
 /// Bound on tracked items per turn / pending approvals.
 const MAX_ITEMS: usize = 10_000;
 const MAX_APPROVALS: usize = 1_000;
+/// Label of old text Ferrum derived itself.
+const RECONSTRUCTED: &str = "Diff reconstructed by Ferrum from the patch and the file on disk.";
 
 /// The session modes the bridge offers. Never `danger-full-access`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +156,11 @@ struct Tool {
     kind: &'static str,
     title: String,
     raw_input: Value,
+    /// File texts read before the change (fileChange): at completion the diff is derived
+    /// from these and the patch, never by applying the patch to the changed file again.
+    pre: HashMap<PathBuf, String>,
+    /// Bytes of `output` counted in the turn's retention.
+    retained: usize,
 }
 
 #[derive(Debug)]
@@ -156,13 +174,22 @@ struct Turn {
     /// Message / reasoning items that streamed deltas (their `item/completed` text is
     /// not sent again); reasoning: last summary index.
     streamed: HashMap<String, i64>,
+    /// File bytes still to be read for diffs this turn.
+    read_budget: u64,
+    /// Command output retained by the turn's running commands.
+    retained: usize,
 }
 
 #[derive(Debug)]
 struct Session {
     cwd: PathBuf,
     mode: Mode,
+    /// A mode chosen during a running turn: it applies from the next turn (`mode` stays the
+    /// effective one until then).
+    next_mode: Option<Mode>,
     turn: Option<Turn>,
+    /// Notices shown once per session.
+    noted: HashSet<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,10 +209,16 @@ struct Approval {
     allow: Vec<(String, Value)>,
 }
 
+/// The legacy `ReviewDecision` for a user's deny (0.145 schema: `denied` exists only as the
+/// object form; the string values are approved, approved_for_session, timed_out, abort).
+fn legacy_denied() -> Value {
+    json!({ "denied": { "rejection": "The user denied this in the editor." } })
+}
+
 impl Approval {
     fn deny(&self) -> Value {
         match self.kind {
-            ApprovalKind::Legacy => json!("denied"),
+            ApprovalKind::Legacy => legacy_denied(),
             _ => json!("decline"),
         }
     }
@@ -211,6 +244,10 @@ pub struct CodexBridge {
     next_acp: i64,
     approvals: HashMap<i64, Approval>,
     exited: bool,
+    /// The seam found Codex's input queue full (it stopped reading): it is being killed.
+    stalled: bool,
+    /// How old text is read (default: the session's workspace root).
+    view: Arc<dyn FileView>,
     pub counters: Counters,
 }
 
@@ -228,7 +265,23 @@ impl CodexBridge {
             next_acp: 1,
             approvals: HashMap::new(),
             exited: false,
+            stalled: false,
+            view: paths::view_or_default(opts.file_view.as_ref()),
             counters: Counters::default(),
+        }
+    }
+
+    /// A notice once per session (`key`).
+    fn notice_once(&mut self, sid: &str, key: &'static str, text: &str) -> Vec<BridgeOut> {
+        match self.sessions.get_mut(sid) {
+            Some(s) => {
+                if s.noted.insert(key) {
+                    vec![BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "notice", "severity": "warning", "title": text })))]
+                } else {
+                    vec![]
+                }
+            }
+            None => vec![],
         }
     }
 
@@ -318,8 +371,25 @@ impl CodexBridge {
                 let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
                 let mode = params.get("modeId").and_then(Value::as_str).and_then(Mode::parse);
                 match (self.sessions.get_mut(sid), mode) {
+                    // During a turn: the running turn keeps its policy (it was sent with
+                    // turn/start); the new mode applies from the next turn and the shown mode
+                    // stays the effective one until then.
+                    (Some(s), Some(m)) if s.turn.is_some() && m != s.mode => {
+                        s.next_mode = Some(m);
+                        let cur = s.mode;
+                        vec![
+                            BridgeOut::ToClient(response(&id, json!({}))),
+                            BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": cur.id() }))),
+                            BridgeOut::ToClient(session_update(
+                                sid,
+                                json!({ "sessionUpdate": "notice", "severity": "warning",
+                                    "title": format!("Codex: {} applies from the next turn; the running turn continues in {}.", m.name(), cur.name()) }),
+                            )),
+                        ]
+                    }
                     (Some(s), Some(m)) => {
                         s.mode = m;
+                        s.next_mode = None;
                         vec![BridgeOut::ToClient(response(&id, json!({})))]
                     }
                     (None, _) => vec![BridgeOut::ToClient(error_response(&id, codes::RESOURCE_NOT_FOUND, "unknown session"))],
@@ -360,6 +430,8 @@ impl CodexBridge {
                 error: None,
                 tools: HashMap::new(),
                 streamed: HashMap::new(),
+                read_budget: READ_TURN_BUDGET,
+                retained: 0,
             });
         }
         vec![out]
@@ -495,7 +567,7 @@ impl CodexBridge {
                             self.version = r.get("thread").and_then(|t| t.get("cliVersion")).and_then(Value::as_str).map(|s| s.chars().take(64).collect());
                         }
                         let tid = tid.to_string();
-                        self.sessions.insert(tid.clone(), Session { cwd, mode: Mode::Ask, turn: None });
+                        self.sessions.insert(tid.clone(), Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new() });
                         let modes: Vec<Value> = MODES.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
                         out.push(BridgeOut::ToClient(response(
                             &acp_id,
@@ -617,15 +689,25 @@ impl CodexBridge {
                 let item = text("itemId");
                 let delta = text("delta");
                 let Some(t) = self.turn_mut(&sid) else { return vec![] };
+                let over = t.retained >= TURN_OUTPUT_KEEP;
                 let Some(tool) = t.tools.get_mut(&item) else { return vec![] };
                 if tool.finished {
                     return vec![];
                 }
-                push_tail(&mut tool.output, &delta, OUTPUT_KEEP);
+                // retention: 64 KiB per command, all running commands of the turn together
+                // at most TURN_OUTPUT_KEEP (beyond: only the streamed tail)
+                let keep = if over && tool.retained == 0 { OUTPUT_STREAM } else { OUTPUT_KEEP };
+                push_tail(&mut tool.output, &delta, keep);
+                let before = tool.retained;
+                tool.retained = if keep == OUTPUT_KEEP { tool.output.len() } else { 0 };
+                t.retained = (t.retained + tool.retained).saturating_sub(before);
                 tool.unsent += delta.len();
-                // Coalesce without a timer: forward on a line end or every 256 bytes; the
-                // client merges consecutive updates of one tool call.
-                if tool.unsent < 256 && !delta.contains('\n') {
+                // Coalesce without a timer: forward on a line end or every 256 bytes, and
+                // only when the new output is at least 1/OUTPUT_AMPLIFICATION of the tail an
+                // update carries (no re-sending of the whole tail on every line). The
+                // client replaces the content with each update.
+                let shown_len = tool.output.len().min(OUTPUT_STREAM);
+                if (tool.unsent < 256 && !delta.contains('\n')) || tool.unsent * OUTPUT_AMPLIFICATION < shown_len {
                     return vec![];
                 }
                 tool.unsent = 0;
@@ -638,8 +720,7 @@ impl CodexBridge {
             "item/fileChange/patchUpdated" => {
                 let Some(sid) = sid else { return vec![] };
                 let item = text("itemId");
-                let cwd = self.sessions.get(&sid).map(|s| s.cwd.clone()).unwrap_or_default();
-                let (content, locations, _, _) = changes_content(&cwd, p.get("changes"));
+                let (content, locations, _, _) = self.file_changes(&sid, &item, p.get("changes"), false);
                 let Some(t) = self.turn_mut(&sid) else { return vec![] };
                 let Some(tool) = t.tools.get_mut(&item) else { return vec![] };
                 tool.content = content.clone();
@@ -695,7 +776,27 @@ impl CodexBridge {
                     None => vec![],
                 }
             }
-            m if IGNORED_NOTIFICATIONS.contains(&m) => {
+            // Safety-relevant notifications this Ferrum does not act on: shown once.
+            "windows/worldWritableWarning" => {
+                let Some(sid) = sid.or_else(|| (self.sessions.len() == 1).then(|| self.sessions.keys().next().cloned()).flatten()) else { return vec![] };
+                let sample: Vec<String> = p.get("samplePaths").and_then(Value::as_array).map(|a| a.iter().take(5).filter_map(Value::as_str).map(|s| short(s, 200)).collect()).unwrap_or_default();
+                let extra = p.get("extraCount").and_then(Value::as_u64).unwrap_or(0);
+                let text = format!(
+                    "Codex: folders writable by everyone{}{}: its Windows sandbox cannot protect them (this Ferrum does not support changing that).",
+                    if sample.is_empty() { String::new() } else { format!(" ({})", sample.join(", ")) },
+                    if extra > 0 { format!(" and {extra} more") } else { String::new() }
+                );
+                self.notice_once(&sid, "worldWritable", &text)
+            }
+            "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" => {
+                let Some(sid) = sid else { return vec![] };
+                self.notice_once(
+                    &sid,
+                    "autoReview",
+                    "Codex reviewed an approval request automatically (auto-review). This Ferrum does not support auto-review: it shows only the approvals Codex sends to it.",
+                )
+            }
+            m if IGNORED_NOTIFICATIONS.contains(&m) || IGNORED_PREFIXES.iter().any(|p| m.starts_with(p)) => {
                 self.counters.ignored_notifications += 1;
                 vec![]
             }
@@ -704,6 +805,24 @@ impl CodexBridge {
                 vec![]
             }
         }
+    }
+
+    /// The ACP content of a `fileChange`'s changes: files read only through the file view
+    /// (inside the workspace, regular, size-bounded), each path once, within the line and
+    /// turn budgets; old text read before the change is kept for the completion.
+    fn file_changes(&mut self, sid: &str, item_id: &str, changes: Option<&Value>, completed: bool) -> (Vec<Value>, Vec<Value>, &'static str, String) {
+        let view = self.view.clone();
+        let Some(s) = self.sessions.get_mut(sid) else { return changes_content(Path::new("/"), changes, None) };
+        let cwd = s.cwd.clone();
+        let roots = vec![cwd.clone()];
+        let Some(t) = s.turn.as_mut() else { return changes_content(&cwd, changes, None) };
+        let mut budget = t.read_budget;
+        let mut scratch = HashMap::new();
+        let can_track = t.tools.len() < MAX_ITEMS || t.tools.contains_key(item_id);
+        let pre = if can_track { &mut t.tools.entry(item_id.to_string()).or_default().pre } else { &mut scratch };
+        let r = changes_content(&cwd, changes, Some(&mut Reads { view: &*view, roots: &roots, budget: &mut budget, pre, completed }));
+        t.read_budget = budget;
+        r
     }
 
     /// `item/started` / `item/completed`.
@@ -720,6 +839,11 @@ impl CodexBridge {
             Some("failed") | Some("declined") => "failed",
             _ if completed => "completed",
             _ => "in_progress",
+        };
+        let file_change = if ty == "fileChange" && self.turn_mut(sid).is_some_and(|t| !t.tools.get(&id).is_some_and(|x| x.finished)) {
+            Some(self.file_changes(sid, &id, item.get("changes"), completed))
+        } else {
+            None
         };
         let Some(t) = self.turn_mut(sid) else { return vec![] };
         // messages and reasoning: only what did not stream
@@ -760,7 +884,7 @@ impl CodexBridge {
                 )
             }
             "fileChange" => {
-                let (content, locations, kind, title) = changes_content(&cwd, item.get("changes"));
+                let Some((content, locations, kind, title)) = file_change else { return vec![] };
                 (kind, title, Value::Null, Some(content), locations)
             }
             "mcpToolCall" => (
@@ -772,7 +896,10 @@ impl CodexBridge {
             ),
             "dynamicToolCall" => ("other", short(&s_text("tool"), 200), capped(item.get("arguments")), None, vec![]),
             "webSearch" => ("fetch", format!("Search the web: {}", short(&s_text("query"), 200)), json!({ "query": s_text("query") }), None, vec![]),
-            "imageView" => ("read", format!("View image {}", short(&s_text("path"), 200)), Value::Null, None, vec![json!({ "path": s_text("path") })]),
+            "imageView" => {
+                let p = paths::normalize(&cwd, &s_text("path")).path;
+                ("read", format!("View image {}", short(&p.to_string_lossy(), 200)), Value::Null, None, vec![json!({ "path": p.to_string_lossy() })])
+            }
             "collabAgentToolCall" | "subAgentActivity" => ("other", "Sub-agent".into(), Value::Null, None, vec![]),
             _ => return vec![],
         };
@@ -809,7 +936,7 @@ impl CodexBridge {
                 push_tail(&mut tool.output, a, OUTPUT_KEEP);
             }
             let exit = item.get("exitCode").and_then(Value::as_i64);
-            let mut text = tool.output.clone();
+            let mut text = tail(&tool.output, OUTPUT_KEEP);
             if let Some(c) = exit {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -831,7 +958,14 @@ impl CodexBridge {
         let first = !tool.announced;
         tool.announced = true;
         if completed {
+            // a finished item keeps nothing big (its output and diffs were sent)
             tool.finished = true;
+            let freed = tool.retained;
+            tool.retained = 0;
+            tool.output = String::new();
+            tool.content = Vec::new();
+            tool.pre = HashMap::new();
+            t.retained = t.retained.saturating_sub(freed);
         }
         u["sessionUpdate"] = json!(if first { "tool_call" } else { "tool_call_update" });
         vec![BridgeOut::ToClient(session_update(sid, u))]
@@ -864,6 +998,13 @@ impl CodexBridge {
             out.push(BridgeOut::ToClient(super::notification("$/cancel_request", json!({ "requestId": k }))));
         }
         out.push(BridgeOut::ToClient(ans));
+        // a mode chosen during the turn is the effective one from now on
+        if let Some(s) = self.sessions.get_mut(sid)
+            && let Some(m) = s.next_mode.take()
+        {
+            s.mode = m;
+            out.push(BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": m.id() }))));
+        }
         out
     }
 
@@ -895,36 +1036,46 @@ impl CodexBridge {
         let legacy = matches!(method, "execCommandApproval" | "applyPatchApproval");
         let thread = if legacy { p.get("conversationId") } else { p.get("threadId") };
         let sid = thread.and_then(Value::as_str).filter(|t| self.sessions.contains_key(*t)).map(str::to_string);
-        let deny = if legacy { json!("denied") } else { json!("decline") };
+        let deny = if legacy { legacy_denied() } else { json!("decline") };
         let Some(sid) = sid else { return vec![Self::native_response(&id, json!({ "decision": deny }))] };
         if self.approvals.len() >= MAX_APPROVALS || self.turn_mut(&sid).is_none_or(|t| t.cancelled) {
             return vec![Self::native_response(&id, json!({ "decision": if legacy { json!("abort") } else { json!("cancel") } }))];
         }
-        let cwd = self.sessions.get(&sid).map(|s| s.cwd.clone()).unwrap_or_default();
         let call_id: String = if legacy { p.get("callId") } else { p.get("itemId") }.and_then(Value::as_str).unwrap_or("").chars().take(256).collect();
         if call_id.is_empty() {
             return vec![Self::native_response(&id, json!({ "decision": deny }))];
         }
         let reason = p.get("reason").and_then(Value::as_str).map(|r| short(r, 2000));
         let is_cmd = matches!(method, "item/commandExecution/requestApproval" | "execCommandApproval");
+        let legacy_changes = if legacy && !is_cmd {
+            p.get("fileChanges").and_then(Value::as_object).map(|m| {
+                let changes: Vec<Value> = m.iter().take(crate::protocol::caps::LIST).map(|(path, c)| legacy_change(path, c)).collect();
+                self.file_changes(&sid, &call_id, Some(&Value::Array(changes)), false)
+            })
+        } else {
+            None
+        };
         let mut out = Vec::new();
         let Some(t) = self.turn_mut(&sid) else { return vec![Self::native_response(&id, json!({ "decision": deny }))] };
         let tool = t.tools.entry(call_id.clone()).or_default();
         let (kind, title) = if is_cmd {
-            let cmd = match p.get("command") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
-                _ => String::new(),
+            // argv stays argv (boundaries visible); a string is the shell line Codex sent
+            let (cmd, shown) = match p.get("command") {
+                Some(Value::String(s)) => (json!(s), s.clone()),
+                Some(Value::Array(a)) => {
+                    let argv: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                    let shown = quote_argv(&argv);
+                    (json!(argv), shown)
+                }
+                _ => (Value::Null, String::new()),
             };
-            if !cmd.is_empty() {
+            if !shown.is_empty() {
                 tool.raw_input = json!({ "command": cmd, "cwd": p.get("cwd").and_then(Value::as_str).unwrap_or("") });
-                tool.title = format!("Run {}", short(&cmd, 200));
+                tool.title = format!("Run {}", short(&shown, 200));
             }
             ("execute", if tool.title.is_empty() { "Run a command".to_string() } else { tool.title.clone() })
         } else {
-            if legacy && let Some(m) = p.get("fileChanges").and_then(Value::as_object) {
-                let changes: Vec<Value> = m.iter().take(crate::protocol::caps::LIST).map(|(path, c)| legacy_change(path, c)).collect();
-                let (content, locations, kind, title) = changes_content(&cwd, Some(&Value::Array(changes)));
+            if let Some((content, locations, kind, title)) = legacy_changes {
                 tool.content = content;
                 tool.locations = locations;
                 tool.kind = kind;
@@ -1001,8 +1152,6 @@ const IGNORED_NOTIFICATIONS: &[&str] = &[
     "hook/completed",
     "turn/diff/updated",
     "turn/moderationMetadata",
-    "item/autoApprovalReview/started",
-    "item/autoApprovalReview/completed",
     "item/fileChange/outputDelta",
     "item/commandExecution/terminalInteraction",
     "item/mcpToolCall/progress",
@@ -1021,7 +1170,12 @@ const IGNORED_NOTIFICATIONS: &[&str] = &[
     "process/outputDelta",
     "process/exited",
     "command/exec/outputDelta",
+    "windowsSandbox/setupCompleted",
 ];
+
+/// Families of native notifications Ferrum does not use (no effect on what runs): realtime
+/// voice, importing other agents' configuration, fuzzy file search sessions.
+const IGNORED_PREFIXES: &[&str] = &["thread/realtime/", "externalAgentConfig/", "fuzzyFileSearch/"];
 
 impl Bridge for CodexBridge {
     fn on_start(&mut self) -> Vec<BridgeOut> {
@@ -1050,9 +1204,15 @@ impl Bridge for CodexBridge {
         self.native_line(line)
     }
 
+    fn on_agent_stalled(&mut self) -> Vec<BridgeOut> {
+        self.stalled = true;
+        Vec::new()
+    }
+
     fn on_agent_exit(&mut self, code: Option<i32>) -> Vec<BridgeOut> {
         self.exited = true;
         let how = match code {
+            _ if self.stalled => "it stopped responding: it stopped reading its input, and Ferrum stopped it".to_string(),
             Some(c) => format!("exit code {c}"),
             None => "no exit code".into(),
         };
@@ -1127,10 +1287,11 @@ fn capped(v: Option<&Value>) -> Value {
     }
 }
 
-/// Append `add`, keeping only the last `max` bytes (on a char boundary).
+/// Append `add`, keeping at least the last `max` bytes and at most 2 x `max` (on a char
+/// boundary): the buffer is trimmed only when it doubled, so appends are O(1) amortised.
 fn push_tail(s: &mut String, add: &str, max: usize) {
     s.push_str(add);
-    if s.len() > max {
+    if s.len() > 2 * max {
         let mut cut = s.len() - max;
         while !s.is_char_boundary(cut) {
             cut += 1;
@@ -1205,20 +1366,58 @@ fn legacy_change(path: &str, c: &Value) -> Value {
     json!({ "path": path, "kind": { "type": ty, "move_path": c.get("move_path") }, "diff": diff })
 }
 
-/// `FileUpdateChange`s -> (ACP tool call content, locations, kind, title).
-fn changes_content(cwd: &Path, changes: Option<&Value>) -> (Vec<Value>, Vec<Value>, &'static str, String) {
+/// Reading files for the diffs of one `fileChange` (see [`CodexBridge::file_changes`]).
+struct Reads<'a> {
+    view: &'a dyn FileView,
+    roots: &'a [PathBuf],
+    /// The turn's remaining read budget.
+    budget: &'a mut u64,
+    /// Old texts read before the change, by path (filled at first sight, used at completion).
+    pre: &'a mut HashMap<PathBuf, String>,
+    /// `item/completed`: the change happened; never apply the patch to the file again.
+    completed: bool,
+}
+
+impl Reads<'_> {
+    /// The file's text through the view, within the budgets (`line`: this native line's).
+    fn read(&mut self, p: &Path, line: &mut u64) -> Result<String, String> {
+        let max = MAX_DIFF_FILE.min(*line).min(*self.budget);
+        match self.view.read(self.roots, p, max) {
+            Ok(t) => {
+                *line = line.saturating_sub(t.len() as u64);
+                *self.budget = self.budget.saturating_sub(t.len() as u64);
+                Ok(t)
+            }
+            Err(NotRead::TooLarge(n)) if n <= MAX_DIFF_FILE => Err(format!("Ferrum's read budget is used up ({n} bytes)")),
+            Err(e) => Err(e.why()),
+        }
+    }
+}
+
+fn patch_only(path: &str, why: &str, diff: &str) -> Value {
+    json!({ "type": "content", "content": { "type": "text",
+        "text": format!("Patch for {path} as sent by Codex (file not read: {why}):\n{diff}") } })
+}
+
+/// `FileUpdateChange`s -> (ACP tool call content, locations, kind, title). Without `rd` no
+/// file is read (patches as sent).
+fn changes_content(cwd: &Path, changes: Option<&Value>, mut rd: Option<&mut Reads<'_>>) -> (Vec<Value>, Vec<Value>, &'static str, String) {
     let list = changes.and_then(Value::as_array).map(|a| &a[..a.len().min(crate::protocol::caps::LIST)]).unwrap_or(&[]);
     let mut content = Vec::new();
     let mut locations = Vec::new();
     let mut kinds = HashSet::new();
     let mut names = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut line_budget = READ_LINE_BUDGET;
+    let mut reconstructed = false;
     for ch in list {
         let Some(p) = ch.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else { continue };
-        let path = abs(cwd, p);
+        let norm = paths::normalize(cwd, p);
+        let path = norm.path;
         let kind = ch.get("kind");
         // `kind` is an object `{type, move_path}` in the schema; accept a bare string too
         let ty = kind.and_then(|k| k.get("type").and_then(Value::as_str).or_else(|| k.as_str())).unwrap_or("update");
-        let moved = kind.and_then(|k| k.get("move_path")).and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| abs(cwd, m));
+        let moved = kind.and_then(|k| k.get("move_path")).and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| paths::normalize(cwd, m).path);
         let diff = ch.get("diff").and_then(Value::as_str).unwrap_or("");
         let shown = moved.clone().unwrap_or_else(|| path.clone());
         let ps = path.to_string_lossy().into_owned();
@@ -1234,29 +1433,87 @@ fn changes_content(cwd: &Path, changes: Option<&Value>) -> (Vec<Value>, Vec<Valu
             _ => "update",
         });
         let shown_s = shown.to_string_lossy().into_owned();
+        // each path once per item: a repeated one is shown as sent, not read again
+        let first = seen.insert(path.clone());
+        if !first {
+            content.push(json!({ "type": "content", "content": { "type": "text", "text": format!("{ty} {ps} again (the same file is named again in this change; shown once)") } }));
+            continue;
+        }
+        let read = |rd: &mut Option<&mut Reads<'_>>, line: &mut u64| -> Result<String, String> {
+            if !norm.ok {
+                return Err("the path cannot be normalised".into());
+            }
+            match rd.as_deref_mut() {
+                Some(r) => r.read(&path, line),
+                None => Err("not read".into()),
+            }
+        };
         match ty {
             "add" => {
                 let text = if looks_unified(diff) { apply_unified("", diff, false).unwrap_or_else(|| diff.to_string()) } else { diff.to_string() };
                 content.push(json!({ "type": "diff", "path": shown_s, "oldText": null, "newText": text }));
             }
             "delete" => {
-                let old = read_small(&path).or_else(|| (!looks_unified(diff)).then(|| diff.to_string())).unwrap_or_default();
-                content.push(json!({ "type": "diff", "path": ps, "oldText": old, "newText": "" }));
+                let completed = rd.as_ref().is_some_and(|r| r.completed);
+                let pre = rd.as_ref().and_then(|r| r.pre.get(&path).cloned());
+                let old = match pre {
+                    Some(t) => Ok(t),
+                    None if completed => Err("the file is gone".to_string()),
+                    None => read(&mut rd, &mut line_budget),
+                };
+                match old {
+                    Ok(t) => {
+                        if let Some(r) = rd.as_deref_mut() {
+                            r.pre.entry(path.clone()).or_insert_with(|| t.clone());
+                        }
+                        content.push(json!({ "type": "diff", "path": ps, "oldText": t, "newText": "" }));
+                    }
+                    Err(why) if !looks_unified(diff) && !diff.is_empty() => {
+                        content.push(json!({ "type": "diff", "path": ps, "oldText": diff, "newText": "" }));
+                        content.push(json!({ "type": "content", "content": { "type": "text", "text": format!("Delete {ps}: the old text is as sent by Codex (file not read: {why}).") } }));
+                    }
+                    Err(why) => content.push(json!({ "type": "content", "content": { "type": "text", "text": format!("Delete {ps} (patch as sent by Codex, file not read: {why}).{}", if diff.is_empty() { String::new() } else { format!("\n{diff}") }) } })),
+                }
             }
             _ => {
-                // the file as it is now: before the patch (approval) or after it (completed)
-                let disk = read_small(&path).or_else(|| moved.as_ref().and_then(|m| read_small(m)));
-                let pair = disk.as_ref().and_then(|cur| match apply_unified(cur, diff, false) {
-                    Some(new) => Some((cur.clone(), new)),
-                    None => apply_unified(cur, diff, true).map(|old| (old, cur.clone())),
-                });
+                let completed = rd.as_ref().is_some_and(|r| r.completed);
+                let pre = rd.as_ref().and_then(|r| r.pre.get(&path).cloned());
+                let pair: Result<(String, String), String> = match pre {
+                    // the old text read before the change + the patch: what happened
+                    Some(old) => apply_unified(&old, diff, false).map(|new| (old, new)).ok_or_else(|| "the patch does not match the file as it was".to_string()),
+                    None => {
+                        let cur = read(&mut rd, &mut line_budget).or_else(|e| match &moved {
+                            Some(m) if norm.ok && first => rd.as_deref_mut().map(|r| r.read(m, &mut line_budget)).unwrap_or(Err(e)),
+                            _ => Err(e),
+                        });
+                        match cur {
+                            // at completion the file already has the change: only un-apply
+                            Ok(cur) if completed => apply_unified(&cur, diff, true).map(|old| (old, cur)).ok_or_else(|| "the patch does not match the changed file".to_string()),
+                            Ok(cur) => {
+                                if let Some(r) = rd.as_deref_mut() {
+                                    r.pre.insert(path.clone(), cur.clone());
+                                }
+                                match apply_unified(&cur, diff, false) {
+                                    Some(new) => Ok((cur, new)),
+                                    None => apply_unified(&cur, diff, true).map(|old| (old, cur)).ok_or_else(|| "the patch does not match the file on disk".to_string()),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
                 match pair {
-                    Some((old, new)) => content.push(json!({ "type": "diff", "path": shown_s, "oldText": old, "newText": new })),
-                    None => content.push(json!({ "type": "content", "content": { "type": "text",
-                        "text": format!("Patch for {shown_s} (Ferrum could not match it to the file on disk; shown as Codex sent it):\n{diff}") } })),
+                    Ok((old, new)) => {
+                        reconstructed = true;
+                        content.push(json!({ "type": "diff", "path": shown_s, "oldText": old, "newText": new }));
+                    }
+                    Err(why) => content.push(patch_only(&shown_s, &why, diff)),
                 }
             }
         }
+    }
+    if reconstructed {
+        content.push(json!({ "type": "content", "content": { "type": "text", "text": RECONSTRUCTED } }));
     }
     let kind = if kinds.len() == 1 && kinds.contains("delete") {
         "delete"
@@ -1279,21 +1536,18 @@ fn changes_content(cwd: &Path, changes: Option<&Value>) -> (Vec<Value>, Vec<Valu
     (content, locations, kind, title)
 }
 
-fn abs(cwd: &Path, p: &str) -> PathBuf {
-    let p = PathBuf::from(p);
-    if p.is_absolute() { p } else { cwd.join(p) }
-}
-
-/// A regular file of at most [`MAX_DIFF_FILE`] bytes, as UTF-8.
-fn read_small(p: &Path) -> Option<String> {
-    let m = std::fs::metadata(p).ok()?;
-    if !m.is_file() || m.len() > MAX_DIFF_FILE {
-        return None;
-    }
-    let mut f = std::fs::File::open(p).ok()?;
-    let mut b = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_DIFF_FILE + 1), &mut b).ok()?;
-    String::from_utf8(b).ok()
+/// argv for display: each argument shell-quoted when it needs it (boundaries visible).
+pub fn quote_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_./=:@%+,-".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn looks_unified(d: &str) -> bool {

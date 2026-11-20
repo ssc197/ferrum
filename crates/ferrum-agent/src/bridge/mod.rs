@@ -80,6 +80,11 @@ pub trait Bridge: Send {
     fn on_agent_line(&mut self, line: &str) -> Vec<BridgeOut>;
     /// The native agent exited.
     fn on_agent_exit(&mut self, code: Option<i32>) -> Vec<BridgeOut>;
+    /// The native agent stopped reading its input (its queue is full): the seam kills its
+    /// tree next; the bridge can say so in its last words.
+    fn on_agent_stalled(&mut self) -> Vec<BridgeOut> {
+        Vec::new()
+    }
 }
 
 /// The built-in bridges (registry: `AgentKind::Native { bridge, program }`).
@@ -322,7 +327,10 @@ impl Seam {
                         Some(Push::Queued) => {
                             self.stats.to_agent.fetch_add(1, Ordering::Relaxed);
                         }
-                        Some(Push::Full) if fatal.is_none() => fatal = Some("the agent stopped reading its input".into()),
+                        Some(Push::Full) if fatal.is_none() => {
+                            fatal = Some("the agent stopped reading its input".into());
+                            let _ = b.on_agent_stalled();
+                        }
                         _ => {}
                     }
                 }
