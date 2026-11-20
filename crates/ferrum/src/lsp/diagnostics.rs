@@ -1,6 +1,8 @@
 //! Diagnostics: storage from `publishDiagnostics`, squiggles / gutter / overview marks,
 //! next / previous problem (F8 / shift+F8).
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{DocDiag, FileDiags, LspState};
 use crate::docs::{DocId, Document};
 use crate::editor::ext::{GutterDecoration, GutterLane, GutterMark, InlineDecoration, InlineStyle, OverviewMark};
@@ -9,8 +11,8 @@ use crate::theme::UiTheme;
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_gfx::{Color, Cx};
 use ferrum_lsp::lsp_types::{Diagnostic, Uri};
-use ferrum_lsp::ServerKey;
-use ferrum_lsp::uri::{normalize_uri_str, uri_to_path};
+use super::backend::ServerKey;
+use ferrum_lsp::uri::normalize_uri_str;
 
 /// Diagnostic colors resolved from the theme (decorations get no theme access).
 #[derive(Clone, Debug)]
@@ -92,7 +94,7 @@ pub fn publish(wb: &mut Workbench, uri: &Uri, items: Vec<Diagnostic>, server: Op
     if items.is_empty() {
         s.files.remove(&norm);
     } else {
-        s.files.insert(norm.clone(), FileDiags { uri: uri.clone(), path: uri_to_path(uri), items: items.clone(), server });
+        s.files.insert(norm.clone(), FileDiags { uri: uri.clone(), path: super::backend::host_path_of(uri, wb.host.is_remote()), items: items.clone(), server });
     }
     if let Some(id) = s.doc_by_norm(&norm)
         && let Some(d) = wb.docs.get(id)
@@ -212,8 +214,8 @@ pub fn at_offset(s: &LspState, doc: DocId, off: usize) -> Vec<DocDiag> {
 pub fn goto_next(wb: &mut Workbench, cx: &mut Cx, forward: bool) {
     let rc = super::rc(wb);
     // Problems of the active file (ordered by position).
-    let active = wb.active_doc_view().map(|(d, v)| (d.id, v.sels.primary().head, d.path().map(|p| p.to_path_buf())));
-    type Target = (Option<DocId>, std::path::PathBuf, usize, (u32, u32));
+    let active = wb.active_doc_view().map(|(d, v)| (d.id, v.sels.primary().head, d.host_path()));
+    type Target = (Option<DocId>, crate::host::HostPath, usize, (u32, u32));
     let target: Option<Target> = {
         let s = rc.borrow();
         let mut in_file: Vec<(usize, u8)> = Vec::new();
@@ -234,7 +236,7 @@ pub fn goto_next(wb: &mut Workbench, cx: &mut Cx, forward: bool) {
             (Some((off, _)), Some((id, _, Some(p)))) => Some((Some(*id), p.clone(), off, (0, 0))),
             _ => {
                 // Next file with problems (sorted by path), wrapping to this file.
-                let mut files: Vec<(std::path::PathBuf, Vec<(u32, u32)>)> = s
+                let mut files: Vec<(crate::host::HostPath, Vec<(u32, u32)>)> = s
                     .files
                     .values()
                     .filter_map(|f| {
@@ -283,7 +285,7 @@ pub fn goto_next(wb: &mut Workbench, cx: &mut Cx, forward: bool) {
             super::hover::show_diagnostics_at(wb, cx, id, off);
         }
         _ => {
-            wb.open_file(cx, &path, OpenOptions { goto: Some((lsp.0 + 1, lsp.1 + 1)), ..Default::default() });
+            wb.open_host_file(cx, &path, OpenOptions { goto: Some((lsp.0 + 1, lsp.1 + 1)), ..Default::default() });
             super::hover::show_diagnostics_when_ready(wb, path, lsp);
         }
     }

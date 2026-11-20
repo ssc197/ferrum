@@ -229,8 +229,19 @@ fn default_start(wb: &Workbench, doc: Option<DocId>) -> Option<PathBuf> {
     start_dir(file.as_deref(), ws.as_deref(), wb.store.state.last_dialog_dir.as_deref(), home().as_deref(), &|p| p.is_dir())
 }
 
-fn suggested_name(wb: &Workbench, doc: DocId) -> String {
+/// The dialog browses the window's remote host (everything on a remote host but the Save
+/// As of a LOCAL file document).
+pub(crate) fn remote_dialog(wb: &Workbench, purpose: Purpose) -> bool {
+    wb.host.is_remote()
+        && match purpose {
+            Purpose::SaveAs(d) => !wb.docs.get(d).is_some_and(|d| d.path().is_some()),
+            _ => true,
+        }
+}
+
+pub(crate) fn suggested_name(wb: &Workbench, doc: DocId) -> String {
     match wb.docs.get(doc) {
+        Some(d) if d.is_remote() => d.title(),
         Some(d) => match d.path().and_then(Path::file_name) {
             Some(n) => n.to_string_lossy().into_owned(),
             None => format!("{}.txt", d.title()),
@@ -278,8 +289,9 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         return;
     }
     // A remote (WSL) host: the system dialog cannot browse the distro's Linux paths
-    // reliably; the built-in dialog lists them through the server (Save As stays local).
-    let remote = wb.host.is_remote() && !matches!(purpose, Purpose::SaveAs(_));
+    // reliably; the built-in dialog lists them through the server. Save As of a local file
+    // document (dropped into a remote window) stays local.
+    let remote = remote_dialog(wb, purpose);
     if remote || wb.settings.get_bool("files.simpleDialog.enable") {
         simple::open(wb, cx, purpose, start.as_deref());
         return;

@@ -73,6 +73,8 @@ pub enum RemoteGitEvent {
     Branches(Vec<BranchEntry>),
     HeadContent { path: RemotePath, content: Option<String> },
     OpDone { op: GitOp, result: Result<(), String> },
+    /// `git init` finished (protocol 3, [`RemoteGit::init`]).
+    InitDone { result: Result<(), String> },
 }
 
 fn kind_in(k: GitKindW) -> GitStatusKind {
@@ -87,15 +89,16 @@ fn kind_in(k: GitKindW) -> GitStatusKind {
     }
 }
 
-fn op_in(k: GitOpKind) -> GitOp {
-    match k {
+fn op_in(k: GitOpKind) -> Option<GitOp> {
+    Some(match k {
         GitOpKind::Stage => GitOp::Stage,
         GitOpKind::Unstage => GitOp::Unstage,
         GitOpKind::Discard => GitOp::Discard,
         GitOpKind::Commit => GitOp::Commit,
         GitOpKind::Checkout => GitOp::Checkout,
         GitOpKind::CreateBranch => GitOp::CreateBranch,
-    }
+        GitOpKind::Init => return None,
+    })
 }
 
 /// Mirrors `GitService`. `watch` asks the server to watch `.git` itself (the local
@@ -209,7 +212,13 @@ impl RemoteGit {
                     b.list.into_iter().map(|e| BranchEntry { name: e.name, is_current: e.is_current, is_remote: e.is_remote }).collect(),
                 )),
                 Msg::GitHeadContent(h) => v.push(RemoteGitEvent::HeadContent { path: h.path, content: h.content }),
-                Msg::GitOpDone(d) => v.push(RemoteGitEvent::OpDone { op: op_in(d.op), result: d.error.map_or(Ok(()), Err) }),
+                Msg::GitOpDone(d) => {
+                    let result = d.error.map_or(Ok(()), Err);
+                    v.push(match op_in(d.op) {
+                        Some(op) => RemoteGitEvent::OpDone { op, result },
+                        None => RemoteGitEvent::InitDone { result },
+                    })
+                }
                 _ => {}
             }
         }
@@ -248,6 +257,11 @@ impl RemoteGit {
     }
     pub fn create_branch(&self, branch: &str) {
         self.op(GitOpKind::CreateBranch, vec![], branch, None)
+    }
+    /// `git init` in the channel's directory (the hardened helper, server-side). Needs the
+    /// `git-init` capability (`Connection::server_has`). Result: [`RemoteGitEvent::InitDone`].
+    pub fn init(&self) {
+        self.op(GitOpKind::Init, vec![], "", None)
     }
     pub fn list_branches(&self) {
         self.chan.send(msg::GitListBranches {});

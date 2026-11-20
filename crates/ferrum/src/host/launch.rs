@@ -126,16 +126,41 @@ pub enum UncAction {
 
 /// Decide what opening the Windows path `win` should do.
 pub fn unc_action(win: &str, pref: UncPref) -> UncAction {
-    let Some(distro) = ferrum_remote::path::wsl_unc_distro(win) else { return UncAction::OpenLocal };
-    if !super::valid_distro_name(&distro) {
-        return UncAction::OpenLocal;
-    }
-    let Some(linux) = ferrum_remote::path::windows_to_wsl(win, &distro, "/mnt/") else { return UncAction::OpenLocal };
+    let Some((distro, linux)) = wsl_location(win) else { return UncAction::OpenLocal };
     match pref {
         UncPref::Ask => UncAction::Ask { distro, linux },
         UncPref::Always => UncAction::Reopen { distro, linux },
         UncPref::Never => UncAction::OpenLocal,
     }
+}
+
+/// The WSL distribution and Linux path of a Windows path that lies inside a distro, in
+/// every spelling Windows accepts: `\\wsl$\<distro>\...`, `\\wsl.localhost\<distro>\...`,
+/// the `\\?\UNC\` forms of both, forward or back slashes, any letter case, and a drive
+/// letter mapped to one of those shares (resolved by `ferrum_platform::paths::
+/// unmap_network_drive`, Windows only). `None` for anything else.
+pub fn wsl_location(win: &str) -> Option<(String, RemotePath)> {
+    let direct = |w: &str| {
+        let distro = ferrum_remote::path::wsl_unc_distro(w)?;
+        if !super::valid_distro_name(&distro) {
+            return None;
+        }
+        let linux = ferrum_remote::path::windows_to_wsl(w, &distro, "/mnt/")?;
+        Some((distro, linux))
+    };
+    direct(win).or_else(|| direct(&ferrum_platform::paths::unmap_network_drive(win)?))
+}
+
+/// The terminal a local window opens for a folder inside a distro: that distro's shell at
+/// the folder (`wsl.exe -d <distro> --cd <linux path>`), unless the user chose a Windows
+/// shell or profile explicitly. Pure: `system32` is `%SystemRoot%\System32`.
+pub fn wsl_folder_shell(folder: &str, explicit_windows_shell: bool, system32: &str) -> Option<(String, Vec<String>, String)> {
+    if explicit_windows_shell {
+        return None;
+    }
+    let (distro, linux) = wsl_location(folder)?;
+    let program = ferrum_platform::winpath::join(system32, "wsl.exe");
+    Some((program, vec!["-d".into(), distro.clone(), "--cd".into(), linux.display().into_owned()], format!("{distro} (WSL)")))
 }
 
 /// The warning for a WSL workspace on a Windows drive (`/mnt/c/...` through 9p): file
@@ -162,6 +187,44 @@ mod tests {
 
     fn rp(s: &str) -> RemotePath {
         RemotePath::parse(s).unwrap()
+    }
+
+    /// Every spelling of a folder inside a distro is recognised (drive mappings are resolved
+    /// by the platform layer on Windows only: off Windows a drive path is never WSL).
+    #[test]
+    fn wsl_locations_in_every_spelling() {
+        let want = Some(("Ubuntu".to_string(), rp("/home/me/proj")));
+        for p in [
+            r"\\wsl$\Ubuntu\home\me\proj",
+            r"\\wsl.localhost\Ubuntu\home\me\proj",
+            r"\\WSL.LOCALHOST\Ubuntu\home\me\proj",
+            r"\\Wsl$\Ubuntu\home\me\proj\",
+            "//wsl.localhost/Ubuntu/home/me/proj",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\me\proj",
+            r"\\?\unc\wsl$\Ubuntu\home\me\proj",
+        ] {
+            assert_eq!(wsl_location(p), want, "{p}");
+        }
+        for p in [r"C:\Users\me\proj", r"\\server\share\proj", r"\\wsl$\", r"\\wsl.localhost\bad name\x", "/home/me/proj"] {
+            assert_eq!(wsl_location(p), None, "{p}");
+        }
+        if cfg!(not(windows)) {
+            assert_eq!(wsl_location(r"Z:\home\me\proj"), None);
+        }
+    }
+
+    /// The default terminal of a Windows window on a WSL folder: that distro's shell at the
+    /// translated Linux path, `wsl.exe` from System32; an explicit Windows shell setting wins.
+    #[test]
+    fn wsl_folder_default_terminal() {
+        let (prog, args, name) = wsl_folder_shell(r"\\wsl.localhost\Ubuntu\home\me\my proj", false, r"C:\Windows\System32").unwrap();
+        assert_eq!(prog, r"C:\Windows\System32\wsl.exe");
+        assert_eq!(args, vec!["-d", "Ubuntu", "--cd", "/home/me/my proj"]);
+        assert_eq!(name, "Ubuntu (WSL)");
+        assert_eq!(wsl_folder_shell(r"\\wsl.localhost\Ubuntu\home\me\proj", true, r"C:\Windows\System32"), None);
+        assert_eq!(wsl_folder_shell(r"C:\Users\me\proj", false, r"C:\Windows\System32"), None);
+        // The arguments reach CreateProcess quoted by the platform's argument quoting.
+        assert_eq!(ferrum_platform::quote::msvcrt_arg("/home/me/my proj"), "\"/home/me/my proj\"");
     }
 
     #[test]

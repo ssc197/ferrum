@@ -1,6 +1,8 @@
 //! Signature help: on trigger characters (`(` `,`), re-triggered while typing inside
 //! the call, and ctrl+shift+space. The active parameter is highlighted.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::markdown::{self, Block, Laid, Span};
 use super::state::{LspState, Pending, TIMER_SIGNATURE};
 use crate::docs::DocId;

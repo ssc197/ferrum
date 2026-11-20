@@ -433,10 +433,17 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
         r.pending.insert(id, Pending::Folder);
         conn.request(id, Msg::PathQuery(msg::PathQuery { id, path: f, canonicalize: true }));
     }
+    // Documents: open remote documents are re-validated against the server (unchanged ->
+    // continue; changed -> the external-change / conflict flow; gone -> marked deleted).
+    let ident = crate::docs::RemoteIdent { prefix: r.key_prefix(), label: r.label() };
+    let generation = r.generation;
+    wb.docs.attach_remote(&conn, generation, ident);
     wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
+    wb.toasts.dismiss_key(ui::TOAST_SAVE_OFFLINE);
     if was_reconnect {
         wb.notify(Level::Info, &format!("Reconnected to {}.", wb.host.label()));
     }
+    crate::journal::ui::open_remote_recoveries(wb, _cx);
 }
 
 fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
@@ -451,6 +458,9 @@ fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
     r.phase = Phase::Disconnected(reason.clone());
     r.pending.clear();
     let label = r.label();
+    // Open remote documents stay open and editable (their journals keep protecting them);
+    // whatever was waiting for the server fails now (saves stay dirty).
+    wb.docs.detach_remote(&reason);
     if let Some(ws) = wb.workspace.as_ref() {
         let exp: Vec<RemotePath> = ws.tree.expanded_paths().iter().filter_map(|p| p.as_remote().cloned()).collect();
         if let Some(r) = wb.host.remote_mut() {

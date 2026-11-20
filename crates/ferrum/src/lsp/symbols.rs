@@ -1,5 +1,7 @@
 //! Symbol / completion-kind glyphs (vector, like codicons), kind names and colors.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use ferrum_gfx::{Color, Point, Rect, Scene};
 
 /// Glyph codes: LSP `SymbolKind` numbers (1..=26) plus completion-only kinds.

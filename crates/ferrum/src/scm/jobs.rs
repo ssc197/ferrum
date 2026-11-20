@@ -42,16 +42,20 @@ pub struct GutterReq {
     /// HEAD commit the diff is against (`None`: unborn branch).
     pub commit: Option<String>,
     pub doc: DocId,
-    pub path: PathBuf,
-    pub root: PathBuf,
+    pub path: crate::host::HostPath,
+    /// The local repository root (`None` for a remote document: `head` is given).
+    pub root: Option<PathBuf>,
     pub rope: Rope,
     pub version: u64,
     pub epoch: u64,
+    /// HEAD's text when the caller already has it (remote: `RemoteGit::head_content`):
+    /// `Some(None)` = not in HEAD. `None`: resolve it locally with git.
+    pub head: Option<Option<Arc<String>>>,
 }
 
 pub struct GutterRes {
     pub doc: DocId,
-    pub path: PathBuf,
+    pub path: crate::host::HostPath,
     pub version: u64,
     pub epoch: u64,
     pub hunks: Vec<Hunk>,
@@ -98,6 +102,11 @@ impl Jobs {
 
     pub fn request_gutter(&self, req: GutterReq) {
         let _ = self.gtx.send(GutterMsg::Req(req));
+    }
+
+    /// Wake the UI (a remote gutter needs HEAD text that only the UI thread can ask for).
+    pub fn wake(&self) {
+        (self.waker)();
     }
 
     pub fn forget_gutter(&self, doc: DocId) {
@@ -158,7 +167,7 @@ pub fn diff_inputs(root: PathBuf, path: PathBuf) -> JobResult {
     JobResult::Diff { path: crate::host::HostPath::Local(path), head, work }
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     if s.contains('\r') { s.replace("\r\n", "\n") } else { s.to_string() }
 }
 
@@ -195,7 +204,7 @@ impl BlobCache {
 
 /// What the worker knows about one document's HEAD side.
 struct HeadEntry {
-    path: PathBuf,
+    path: crate::host::HostPath,
     /// The commit the entry was resolved at.
     commit: Option<String>,
     head: Option<Arc<String>>,
@@ -229,13 +238,17 @@ fn gutter_worker(rx: Receiver<GutterMsg>, tx: Sender<GutterRes>, waker: Waker, c
             }
         }
         for (doc, req) in latest {
-            let fresh = matches!(heads.get(&doc), Some(h) if h.path == req.path && h.commit == req.commit);
-            if !fresh {
-                let head = match git::head_blob_oid(&req.root, &req.path) {
+            let fresh = req.head.is_none() && matches!(heads.get(&doc), Some(h) if h.path == req.path && h.commit == req.commit);
+            if let Some(given) = req.head.clone() {
+                heads.insert(doc, HeadEntry { path: req.path.clone(), commit: req.commit.clone(), head: given });
+            } else if !fresh
+                && let (Some(root), Some(local)) = (req.root.as_ref(), req.path.as_local())
+            {
+                let head = match git::head_blob_oid(root, local) {
                     None => None,
                     Some(oid) => match blobs.get(&oid) {
                         Some(t) => Some(t),
-                        None => git::blob_content(&req.root, &oid).map(|h| {
+                        None => git::blob_content(root, &oid).map(|h| {
                             let t = Arc::new(norm(&h));
                             blobs.put(oid, t.clone());
                             t

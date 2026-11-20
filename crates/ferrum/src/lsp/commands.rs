@@ -1,5 +1,7 @@
 //! LSP commands (VS Code ids). Default keybindings live in `keymap/defaults.rs`.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::GotoKind;
 use crate::commands::Command;
 use crate::workbench::Workbench;

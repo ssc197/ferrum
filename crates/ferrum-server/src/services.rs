@@ -330,6 +330,10 @@ pub struct GitSvc {
     /// The login-shell environment was still being captured at open: apply it (and
     /// refresh) on the wake that follows the capture.
     env_pending: bool,
+    /// The channel's directory (`git init` runs there).
+    dir: PathBuf,
+    /// A running `git init` (worker thread; result polled on wake).
+    init: Option<Receiver<Result<(), String>>>,
 }
 
 impl GitSvc {
@@ -357,7 +361,7 @@ impl GitSvc {
             g.set_trusted(true);
         }
         let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
-        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending }
+        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None }
     }
 }
 
@@ -404,6 +408,18 @@ impl Service for GitSvc {
                     msg::GitOpKind::Commit => self.g.commit(&o.arg),
                     msg::GitOpKind::Checkout => self.g.checkout(&o.arg),
                     msg::GitOpKind::CreateBranch => self.g.create_branch(&o.arg),
+                    msg::GitOpKind::Init => {
+                        // The hardened `git init` (no hooks, no prompts) on a worker.
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let (dir, waker) = (self.dir.clone(), cx.waker.clone());
+                        match std::thread::Builder::new().name("ferrum-git-init".into()).spawn(move || {
+                            let _ = tx.send(ferrum_workspace::git::init(&dir));
+                            waker();
+                        }) {
+                            Ok(_) => self.init = Some(rx),
+                            Err(e) => self.out.push(msg::GitOpDone { op: msg::GitOpKind::Init, error: Some(e.to_string()) }),
+                        }
+                    }
                 }
             }
             _ => {}
@@ -413,6 +429,11 @@ impl Service for GitSvc {
 
     fn on_wake(&mut self, cx: &Cx) {
         self.apply_login_env();
+        if let Some(r) = self.init.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.init = None;
+            self.out.push(msg::GitOpDone { op: msg::GitOpKind::Init, error: r.err() });
+            self.g.refresh();
+        }
         if let Some(w) = &self.w {
             let evs = w.poll();
             if !evs.is_empty() {

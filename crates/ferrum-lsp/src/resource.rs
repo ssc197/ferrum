@@ -139,6 +139,53 @@ const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
 impl ResourceLimits {
+    /// Every field as JSON (bytes and milliseconds): the form a remote host's manager
+    /// receives them in (`ferrum-remote-proto` `LspSetLimits`).
+    pub fn to_json(&self) -> serde_json::Value {
+        let ms = |d: Duration| d.as_millis() as u64;
+        serde_json::json!({
+            "soft": self.soft_rss,
+            "hard": self.hard_rss,
+            "maxRestarts": self.max_restarts_for_memory,
+            "restartWindowMs": ms(self.memory_restart_window),
+            "cpu": self.cpu_runaway.map(|c| serde_json::json!({"percent": c.percent, "forMs": ms(c.for_duration)})),
+            "idleMs": self.idle_shutdown.map(ms),
+            "osCap": self.os_cap,
+            "hardSamples": self.hard_samples,
+            "hardSpanMs": ms(self.hard_span),
+            "hardExplicit": self.hard_explicit,
+        })
+    }
+
+    /// Inverse of [`ResourceLimits::to_json`] (`None` for anything that is not an object;
+    /// missing fields take the [`Default`] values).
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let o = v.as_object()?;
+        let d = Self::default();
+        let u = |k: &str| o.get(k).and_then(serde_json::Value::as_u64);
+        let dur = |k: &str| u(k).map(Duration::from_millis);
+        let b = |k: &str, def: bool| o.get(k).and_then(serde_json::Value::as_bool).unwrap_or(def);
+        Some(Self {
+            soft_rss: if o.contains_key("soft") { u("soft") } else { d.soft_rss },
+            hard_rss: if o.contains_key("hard") { u("hard") } else { d.hard_rss },
+            max_restarts_for_memory: u("maxRestarts").map_or(d.max_restarts_for_memory, |x| x.min(u32::MAX as u64) as u32),
+            memory_restart_window: dur("restartWindowMs").unwrap_or(d.memory_restart_window),
+            cpu_runaway: match o.get("cpu") {
+                Some(c) if c.is_object() => Some(CpuRunaway {
+                    percent: c.get("percent").and_then(serde_json::Value::as_u64).unwrap_or(90).min(100_000) as u32,
+                    for_duration: Duration::from_millis(c.get("forMs").and_then(serde_json::Value::as_u64).unwrap_or(120_000)),
+                }),
+                Some(_) => None,
+                None => d.cpu_runaway,
+            },
+            idle_shutdown: if o.contains_key("idleMs") { dur("idleMs") } else { d.idle_shutdown },
+            os_cap: b("osCap", d.os_cap),
+            hard_samples: u("hardSamples").map_or(d.hard_samples, |x| x.clamp(1, 1000) as u32),
+            hard_span: dur("hardSpanMs").unwrap_or(d.hard_span),
+            hard_explicit: b("hardExplicit", d.hard_explicit),
+        })
+    }
+
     /// No limit, no idle shutdown: pure measurement.
     pub fn disabled() -> Self {
         Self {

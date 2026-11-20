@@ -2,7 +2,7 @@
 #
 #   .\build-windows.ps1                 # release build (target\release\ferrum.exe)
 #   .\build-windows.ps1 -Test           # cargo test --workspace (twice), then build
-#   .\build-windows.ps1 -Package        # build + portable zip + MSI (if WiX is installed)
+#   .\build-windows.ps1 -Package        # build with the embedded Linux server + portable zip + MSI (if WiX is installed)
 #
 # Prerequisites (see docs\WINDOWS.md): rustup with the stable-x86_64-pc-windows-msvc
 # toolchain, Visual Studio Build Tools with the "Desktop development with C++" workload
@@ -30,8 +30,27 @@ if ($Test) {
     }
 }
 
-Step "cargo build --release -p ferrum"
-cargo build --release -p ferrum
+if ($Package) {
+    # The package ships the static Linux server inside ferrum.exe (feature `embed-server`),
+    # so connecting to WSL needs nothing else. The binary comes from FERRUM_EMBED_SERVER, else
+    # the default build location (target\x86_64-unknown-linux-musl\release-server), else it
+    # is built here through WSL with scripts/build-server.sh (a user-level command in the
+    # default distribution; nothing is installed).
+    $server = $env:FERRUM_EMBED_SERVER
+    if (-not $server) { $server = Join-Path $PSScriptRoot "target\x86_64-unknown-linux-musl\release-server\ferrum-server" }
+    if (-not (Test-Path $server)) {
+        Step "building the Linux server in WSL (scripts/build-server.sh)"
+        $linuxRoot = (wsl.exe -e wslpath -a "$PSScriptRoot").Trim()
+        wsl.exe -e sh -c 'cd "$1" && sh scripts/build-server.sh' sh "$linuxRoot"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $server)) { throw "no Linux server binary at $server (set FERRUM_EMBED_SERVER)" }
+    }
+    $env:FERRUM_EMBED_SERVER = (Resolve-Path $server).Path
+    Step "cargo build --release -p ferrum --features embed-server (server: $env:FERRUM_EMBED_SERVER)"
+    cargo build --release -p ferrum --features embed-server
+} else {
+    Step "cargo build --release -p ferrum"
+    cargo build --release -p ferrum
+}
 if ($LASTEXITCODE -ne 0) { throw "release build failed" }
 $exe = Join-Path $PSScriptRoot "target\release\ferrum.exe"
 Write-Host ("ferrum.exe: {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))

@@ -59,6 +59,9 @@ pub struct AppState {
     pub dont_show: Vec<String>,
     /// Answer to "this folder is in WSL: reopen it there?" (`always` / `never`; absent: ask).
     pub wsl_unc_choice: Option<String>,
+    /// Folders (`wsl+<distro>:<linux path>` keys) for which the user chose "Don't Ask Again
+    /// for This Folder".
+    pub wsl_unc_never_folders: Vec<String>,
 }
 
 impl AppState {
@@ -81,6 +84,16 @@ impl AppState {
 
     pub fn workspace_mut(&mut self, root: &Path) -> &mut WorkspaceState {
         self.workspaces.entry(root.to_string_lossy().into_owned()).or_default()
+    }
+
+    /// The session of a remote folder, keyed by its remote key (`wsl+<distro>:<path>`; such a
+    /// key never equals a local path). Its tab / folder paths are remote keys too.
+    pub fn remote_workspace(&self, key: &str) -> Option<&WorkspaceState> {
+        self.workspaces.get(key)
+    }
+
+    pub fn remote_workspace_mut(&mut self, key: &str) -> &mut WorkspaceState {
+        self.workspaces.entry(key.to_string()).or_default()
     }
 }
 
