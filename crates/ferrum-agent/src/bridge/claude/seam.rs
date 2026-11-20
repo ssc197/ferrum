@@ -114,7 +114,7 @@ struct Inner {
     life_cv: Condvar,
     stats: Arc<SeamStats>,
     /// Conformance checks only: every native line in both directions (can contain
-    /// account details: never enabled by the app).
+    /// account details: written with account fields removed; never enabled by the app).
     capture: Option<Mutex<std::fs::File>>,
     /// The feature probe still to run (program, its leading args).
     probe: Mutex<Option<(PathBuf, Vec<String>)>>,
@@ -241,9 +241,12 @@ impl Inner {
         Ok(())
     }
 
+    /// Capture one native line with its account fields removed (never written).
     fn record(&self, child: ChildId, dir: &str, line: &str) {
         if let Some(f) = &self.capture {
-            let _ = writeln!(lock(f), "{}", serde_json::json!({ "child": child, dir: line }));
+            let mut v: Value = serde_json::from_str(line).unwrap_or_else(|_| Value::String("(not JSON)".into()));
+            crate::bridge::redact_account(&mut v);
+            let _ = writeln!(lock(f), "{}", serde_json::json!({ "child": child, dir: v }));
         }
     }
 
@@ -470,7 +473,7 @@ pub fn transport(template: SpawnSpec, cfg: ClaudeConfig, probe: bool, max_line: 
 }
 
 /// [`transport`] that also writes every native line to `capture` (live conformance
-/// checks; the file can contain account details).
+/// checks; account fields are removed before a line is written).
 pub fn transport_with_capture(
     template: SpawnSpec,
     cfg: ClaudeConfig,

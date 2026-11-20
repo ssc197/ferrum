@@ -480,8 +480,9 @@ impl H {
 /// ONE small live conformance check against the installed `claude` (it uses the running user's
 /// subscription: three short turns). A fresh temp folder with a tiny git repository, mode
 /// Ask, project settings off. Run manually:
-/// `CLAUDE_LIVE_CAPTURE=<scratch file> cargo test -p ferrum-agent --test claude_bridge live_ -- --ignored --nocapture`
-/// (the capture can contain account details: never commit it; delete it after reading).
+/// `cargo test -p ferrum-agent --test claude_bridge live_ -- --ignored --nocapture`
+/// (the native traffic is captured with account fields removed, in a temporary directory
+/// that is deleted when the test ends, passed or failed).
 #[test]
 #[ignore]
 fn live_conformance_with_the_installed_claude() {
@@ -501,7 +502,9 @@ fn live_conformance_with_the_installed_claude() {
         reaper: None,
     };
     let cfg = ClaudeConfig::new(program, CliFeatures::default(), seam::seed());
-    let capture = std::env::var_os("CLAUDE_LIVE_CAPTURE").map(|p| std::fs::File::create(p).unwrap());
+    let cap_dir = tempfile::tempdir().unwrap();
+    let cap_path = cap_dir.path().join("native.jsonl");
+    let capture = Some(std::fs::File::create(&cap_path).unwrap());
     let threads_none = proc_field("/proc/self/status", "Threads:").unwrap_or(0);
     let rss_none = proc_field("/proc/self/status", "VmRSS:").unwrap_or(0);
     let (transport, stats) = seam::transport_with_capture(template, cfg, true, seam::MAX_CHILD_LINE, capture).unwrap();
@@ -572,5 +575,30 @@ fn live_conformance_with_the_installed_claude() {
     let evs = h.rt.poll_blocking(&mut h.host, Duration::from_secs(3));
     println!("idle after turns: events {}, UI wakes {}", evs.len(), h.wakes.load(Ordering::SeqCst) - w1);
     println!("counters: {:?}", h.stats);
+    drop(h);
+    let cap = std::fs::read_to_string(&cap_path).unwrap_or_default();
+    for k in ["\"account\"", "\"email\"", "\"organization\""] {
+        assert!(!cap.contains(k), "the capture never holds {k}");
+    }
+    // `cap_dir` (and the capture) is deleted here, and on a panic while unwinding
+}
+
+/// L7: the capture of a live check never holds account fields (the seam removes them as it
+/// writes; checked here with the fake CLI, whose initialize answer carries an account).
+#[test]
+fn captures_never_hold_account_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    let cap = dir.path().join("cap.jsonl");
+    let template = SpawnSpec { program: fake_claude(), args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None };
+    let help = "--permission-mode <m>\n--setting-sources x\n--strict-mcp-config\n--settings x\n--output-format x\n";
+    let cfg = ClaudeConfig::new(fake_claude(), CliFeatures::from_help(help, None), 7);
+    let (transport, stats) = seam::transport_with_capture(template, cfg, false, seam::MAX_CHILD_LINE, Some(std::fs::File::create(&cap).unwrap())).unwrap();
+    let mut h = connect(dir, root, transport, stats, PathBuf::new());
+    let _sid = h.session();
+    let text = std::fs::read_to_string(&cap).unwrap();
+    assert!(text.contains("\"models\""), "the initialize answer was captured: {text}");
+    assert!(!text.contains("fake@example.invalid") && !text.contains("\"account\""), "{text}");
 }
 

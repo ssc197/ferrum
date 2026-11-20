@@ -252,6 +252,22 @@ pub fn child_writer(name: &str, mut w: Box<dyn Write + Send>, cap: usize) -> std
     Ok(ChildWriter { tx })
 }
 
+/// Remove account fields from a native message (captures of live conformance checks):
+/// every member named like an account, e-mail or organization, at any depth.
+pub fn redact_account(v: &mut Value) {
+    const KEYS: [&str; 10] = ["account", "email", "emailAddress", "organization", "organizationName", "organizationUuid", "organization_uuid", "accountUuid", "account_uuid", "planType"];
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, _| !KEYS.iter().any(|x| k.eq_ignore_ascii_case(x)));
+            for x in m.values_mut() {
+                redact_account(x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(redact_account),
+        _ => {}
+    }
+}
+
 /// Drain a native agent's stderr on its own thread: a byte count at debug level; the text
 /// only at trace level and only with `FERRUM_AGENT_STDERR=1` (it can carry account details).
 pub fn drain_stderr(thread: &str, what: &'static str, err: Box<dyn Read + Send>) {
