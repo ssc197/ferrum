@@ -714,6 +714,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "dirs",
+ "ferrum-agent",
  "ferrum-gfx",
  "ferrum-lsp",
  "ferrum-platform",
