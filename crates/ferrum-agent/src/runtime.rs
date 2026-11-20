@@ -578,6 +578,13 @@ impl AgentRuntime {
     }
 
     fn check_waits(&mut self, host: &mut dyn Host) {
+        // record exits of commands nobody waits for (bounded: a few terminals)
+        let running: Vec<(String, HostTerminal)> = self.terminals.iter().filter(|(_, t)| !t.exited).map(|(k, t)| (k.clone(), t.host)).collect();
+        for (tid, ht) in running {
+            if let Some(x) = host.terminal_exit(ht) {
+                self.note_exit(&tid, x, host);
+            }
+        }
         let waits = std::mem::take(&mut self.waits);
         for (id, tid) in waits {
             let Some(t) = self.terminals.get(&tid) else {
