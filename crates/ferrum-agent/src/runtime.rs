@@ -1395,7 +1395,10 @@ impl AgentRuntime {
         let now = self.now();
         let turn = self.turns.iter().rev().find(|t| t.is_running())?;
         let (tid, group) = (turn.id, turn.group);
-        let (claimed, tool) = self.activity.active_tool_for(tid, &ToolKind::writes, Some(path))?;
+        let (claimed, tool) = self
+            .activity
+            .active_tool_for(tid, &ToolKind::writes, Some(path))
+            .or_else(|| self.activity.claimed_write_of(tid, path))?;
         let eid = self.activity.push(
             tid,
             now,

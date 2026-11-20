@@ -529,31 +529,31 @@ impl Shared {
         if q.closed && !must_deliver {
             return;
         }
+        let cost = ev.cost();
+        // Backpressure first (also for events that would merge into the tail): wait for the
+        // UI to drain. Only the reader thread pushes agent traffic, so blocking here stops
+        // reading from the agent.
+        let mut waited = false;
+        while !must_deliver
+            && !q.closed
+            && !q.events.is_empty()
+            && (q.bytes + cost > self.cfg.max_queue_bytes || q.events.len() >= self.cfg.max_queue_events)
+        {
+            if !waited {
+                waited = true;
+                lock(&self.stats).backpressure_waits += 1;
+            }
+            q = self.queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        if q.closed && !must_deliver {
+            return;
+        }
         if coalesce(&mut q.events, &ev) {
             lock(&self.stats).coalesced += 1;
-            q.bytes += ev.cost();
         } else {
-            let cost = ev.cost();
-            // Backpressure: wait for the UI to drain. Only the reader thread pushes
-            // agent traffic, so blocking here stops reading from the agent.
-            let mut waited = false;
-            while !must_deliver
-                && !q.closed
-                && !q.events.is_empty()
-                && (q.bytes + cost > self.cfg.max_queue_bytes || q.events.len() >= self.cfg.max_queue_events)
-            {
-                if !waited {
-                    waited = true;
-                    lock(&self.stats).backpressure_waits += 1;
-                }
-                q = self.queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
-            }
-            if q.closed && !must_deliver {
-                return;
-            }
             q.events.push_back(ev);
-            q.bytes += cost;
         }
+        q.bytes += cost;
         {
             let mut s = lock(&self.stats);
             s.queue_peak_bytes = s.queue_peak_bytes.max(q.bytes as u64);
@@ -588,11 +588,17 @@ impl Shared {
                 let due = t.last_wake.map_or(now, |l| l + self.cfg.min_wake_interval);
                 if due <= now {
                     t.wake_requested = false;
-                    t.last_wake = Some(now);
                     drop(t);
-                    self.wakes.fetch_add(1, Ordering::SeqCst);
-                    (self.waker)();
+                    // the UI may have drained meanwhile (it polls for other reasons too)
+                    let has_events = !lock(&self.queue).events.is_empty();
                     t = lock(&self.ticker);
+                    if has_events {
+                        t.last_wake = Some(now);
+                        drop(t);
+                        self.wakes.fetch_add(1, Ordering::SeqCst);
+                        (self.waker)();
+                        t = lock(&self.ticker);
+                    }
                     continue;
                 }
                 next = Some(due);

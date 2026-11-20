@@ -506,6 +506,20 @@ impl ActivityLog {
             })
     }
 
+    /// The newest claimed write-kind tool call of `turn` (any status) that names `path` in
+    /// its locations or diffs: for a disk change seen just after the agent reported the
+    /// tool call finished.
+    pub fn claimed_write_of(&self, turn: TurnId, path: &std::path::Path) -> Option<(EntryId, String)> {
+        self.entries.iter().rev().filter(|e| e.turn == turn && e.provenance == Provenance::Claimed && e.status != Status::Failed).find_map(|e| match &e.kind {
+            Kind::Tool { tool_kind, locations, diffs, .. }
+                if tool_kind.writes() && (locations.iter().any(|l| l.path == path) || diffs.iter().any(|d| d.0 == path)) =>
+            {
+                Some((e.id, e.tool_call.clone().unwrap_or_default()))
+            }
+            _ => None,
+        })
+    }
+
     /// Link an observed entry to the claimed tool call it belongs to.
     pub fn confirm(&mut self, claimed: EntryId, observed: EntryId) {
         let tc = self.get(claimed).and_then(|e| e.tool_call.clone());
