@@ -728,6 +728,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "ferrum-platform",
+ "ferrum-syntax",
+ "ferrum-text",
+ "libc",
+ "log",
+ "regex",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "tree-sitter",
+]
+
+[[package]]
 name = "ferrum-gfx"
 version = "0.1.0"
 dependencies = [
