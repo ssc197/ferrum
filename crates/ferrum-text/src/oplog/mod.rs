@@ -46,9 +46,9 @@ pub use attr::{AttrSource, Attribution, LineAttribution};
 pub use encode::{DecodeError, FORMAT_VERSION, MAX_PARENTS, MAX_TEXT_BYTES, decode, encode, encode_ref};
 pub use journal::{
     BaseSource, CheckpointRecord, CloseReason, DiskIdentity, FRAME_OVERHEAD, JOURNAL_FORMAT, JOURNAL_MAGIC, JOURNAL_MIN_READER, JournalError,
-    JournalHeader, JournalItem, JournalReader, JournalScan, JournalWriter, LOADER_VERSION, Loss, LossKind, MAX_FRAME_PAYLOAD, MAX_RECORD_BYTES,
-    OpEncoder, RecoverOptions, Recovery, RecoveryBase, RecoveryStatus, SavedRecord, ScanReport, SnapshotRecord, read_journal, recover,
-    recover_with, text_hash,
+    JournalHeader, JournalItem, JournalReader, JournalScan, JournalWriter, LOADER_VERSION, LinkKind, Loss, LossKind, MAX_FRAME_PAYLOAD,
+    MAX_RECORD_BYTES, OpEncoder, PathRecord, RawPath, RecoverOptions, Recovery, RecoveryBase, RecoveryStatus, SavedRecord, ScanReport,
+    SnapshotRecord, Successor, read_journal, recover, recover_with, text_hash,
 };
 pub use log::{CommittedOps, LogError, OpLogStats};
 pub use replay::{OpGraph, ReplayError, replay, replay_from, version_at};

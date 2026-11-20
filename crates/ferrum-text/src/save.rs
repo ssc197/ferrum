@@ -132,11 +132,15 @@ fn is_readonly(target: &Path, meta: &fs::Metadata) -> bool {
 pub struct WrittenBytes {
     pub len: u64,
     pub hash: u128,
+    /// The file is about to be truncated and rewritten in place (not atomic: a crash in
+    /// the middle leaves neither the old nor the new bytes on disk).
+    pub in_place: bool,
 }
 
 /// Called with the exact bytes' identity after they are written and synced to the temp
 /// file and BEFORE the rename makes them the file (in-place writes: before the file is
-/// truncated). The crash journal makes its `saved` record durable here.
+/// truncated). The crash journal makes its `saved` record durable here — and, before an
+/// in-place write, a full copy of the text, since the old file is about to be destroyed.
 pub type CommitHook<'a> = &'a dyn Fn(&WrittenBytes);
 
 /// Counts and hashes everything written through it.
@@ -321,7 +325,7 @@ fn write_atomic(
     let mut w = io::BufWriter::with_capacity(1 << 16, file);
     let mut tee = Tee { inner: &mut w, h: crate::hash::Hasher128::new() };
     body(&mut tee).map_err(|e| fatal("writing", e))?;
-    let written = WrittenBytes { len: tee.h.len(), hash: tee.h.finish() };
+    let written = WrittenBytes { len: tee.h.len(), hash: tee.h.finish(), in_place: false };
     let file = w.into_inner().map_err(|e| fatal("writing", e.into_error()))?;
     sync(&file).map_err(|e| fatal("syncing", e))?;
     drop(file);
@@ -365,7 +369,7 @@ fn write_in_place(
         // encoding pass, on the saving thread).
         let mut sink = crate::hash::Hasher128::new();
         body(&mut sink).map_err(|e| io_err(target, "encoding", e))?;
-        h(&WrittenBytes { len: sink.len(), hash: sink.finish() });
+        h(&WrittenBytes { len: sink.len(), hash: sink.finish(), in_place: true });
     }
     // Forced overwrite of a read-only file: temporarily grant ourselves write access.
     let mut restore = None;

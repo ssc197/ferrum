@@ -4,7 +4,11 @@
 //!
 //! Points: `save.beforeSavedRecord`, `save.afterSavedRecord` (durable, before the rename),
 //! `save.afterRename` (before the UI hears of the save, so before any rotation),
-//! `journal.midBatch` (half of the next batch is written), `journal.beforeFsync`.
+//! `journal.midBatch` (half of the next batch is written), `journal.beforeFsync`,
+//! `journal.startBeforeFsync` (a new segment written, not yet fsynced),
+//! `journal.rotateBeforeRemove` (rotation: successor durable, old one closed, not removed).
+//! Faults that are not crashes: `journal.startError` (starting a segment fails),
+//! `journal.writeError` (writing a batch fails).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

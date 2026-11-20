@@ -210,6 +210,8 @@ struct Loaded {
     ident: Option<ferrum_text::oplog::DiskIdentity>,
     /// Leftover crash-recovery journals of the file, recovered on this thread.
     restored: Option<Box<crate::journal::restore::Restored>>,
+    /// The file has recovery data but cannot be reached (why): not opened, data untouched.
+    unreachable: Option<String>,
 }
 
 enum LoadMsg {
@@ -332,14 +334,28 @@ pub fn journal_dir(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
 fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
     use ferrum_workspace::safe_read::{ReadError, ReadPolicy, Symlinks, read_file};
     let jdir = journal_dir(journal, path);
-    if jdir.is_some() && !path.exists() {
-        // Only the journal remains (the file was deleted, or never written).
-        let mut base = Buffer::new();
-        base.set_path(Some(path.to_path_buf()));
-        let restored = jdir.and_then(|d| crate::journal::restore::recover_dir(&d, None, crate::journal::READ_CAP, || base));
-        let mut buffer = Buffer::new();
-        buffer.set_path(Some(path.to_path_buf()));
-        return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new) });
+    if let Some(d) = &jdir {
+        // Unreachable is not deleted is not changed: each is recovered (or not) differently.
+        match crate::journal::restore_reach(path) {
+            crate::journal::Reach::Present => {}
+            crate::journal::Reach::Missing => {
+                // Only the journal remains (the file was deleted / renamed, or never written).
+                let mut base = Buffer::new();
+                base.set_path(Some(path.to_path_buf()));
+                let restored = crate::journal::restore::recover_dir(d, None, crate::journal::READ_CAP, || base);
+                let mut buffer = Buffer::new();
+                buffer.set_path(Some(path.to_path_buf()));
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), unreachable: None });
+            }
+            crate::journal::Reach::Unreachable(why) => {
+                // Folder not mounted, permission denied...: the journals are left exactly as
+                // they are and looked at again when the file can be reached.
+                let mut buffer = Buffer::new();
+                buffer.set_path(Some(path.to_path_buf()));
+                let r = crate::journal::restore::Restored::unreachable(path, why.clone());
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: Some(Box::new(r)), unreachable: Some(why) });
+            }
+        }
     }
     let policy = ReadPolicy { max_bytes: MAX_FILE_BYTES, symlinks: Symlinks::Follow };
     let bytes = match read_file(path, &policy) {
@@ -372,7 +388,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
         }
         _ => None,
     };
-    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored: restored.map(Box::new) })
+    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored: restored.map(Box::new), unreachable: None })
 }
 
 fn edit_config(lang: &Language) -> EditConfig {
@@ -477,6 +493,22 @@ impl DocStore {
         let id = self.new_doc(b, LoadState::Ready);
         let n = self.next_untitled;
         self.next_untitled += 1;
+        if let Some(d) = self.docs.get_mut(&id) {
+            d.untitled = Some(n);
+        }
+        id
+    }
+
+    /// A new empty untitled document numbered `n` when no open document has that number
+    /// (a restored `Untitled-N` keeps its name), else the next free number.
+    pub fn new_untitled_numbered(&mut self, n: u32) -> DocId {
+        if n == 0 || self.docs.values().any(|d| d.untitled == Some(n)) {
+            return self.new_untitled();
+        }
+        let mut b = Buffer::new();
+        b.tab_width = self.tab_width;
+        let id = self.new_doc(b, LoadState::Ready);
+        self.next_untitled = self.next_untitled.max(n.saturating_add(1));
         if let Some(d) = self.docs.get_mut(&id) {
             d.untitled = Some(n);
         }
@@ -695,6 +727,18 @@ impl DocStore {
         while let Ok(msg) = self.load_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             match msg {
+                LoadMsg::Open(id, Ok(l)) if l.unreachable.is_some() => {
+                    if let Some(d) = self.docs.get_mut(&id) {
+                        let why = l.unreachable.unwrap_or_default();
+                        let e = format!("The file cannot be reached ({why}).");
+                        d.load = LoadState::Failed(e.clone());
+                        d.read_only = Some(e.clone());
+                        if let Some(info) = l.restored {
+                            out.push(StoreEvent::Recovered { doc: id, info });
+                        }
+                        out.push(StoreEvent::LoadFailed(id, e));
+                    }
+                }
                 LoadMsg::Open(id, Ok(l)) => {
                     let tab_width = self.tab_width;
                     if let Some(d) = self.docs.get_mut(&id) {
