@@ -900,3 +900,135 @@ fn remote_gutter_search_in_unsaved_buffers_and_single_match_replace() {
     assert_eq!(edited[0]["remote"], true);
     assert!(edited[0]["text"].as_str().unwrap().contains("pin"), "{}", edited[0]["text"]);
 }
+
+fn open_close_pairing(msgs: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut open = std::collections::BTreeSet::new();
+    for m in msgs {
+        let u = m["params"]["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        match m["method"].as_str() {
+            Some("textDocument/didOpen") => assert!(open.insert(u.clone()), "second didOpen without didClose for {u}"),
+            Some("textDocument/didClose") => assert!(open.remove(&u), "didClose without didOpen for {u}"),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// The LSP mirror invariant on the REMOTE host (the random-operations script of
+/// `tests/lsp.rs`, adapted: Save As through the host-aware dialog): typing, multi-cursor,
+/// undo / redo, format, rename, code actions, search replace, revert, explorer renames,
+/// Save As, close / reopen — the language server inside the distro holds exactly every
+/// buffer, URIs open / close in strict pairs, and the remote gutter equals a fresh diff.
+#[test]
+fn remote_random_operations_keep_every_mirror_exact() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let ins = |t: &str| serde_json::json!([ { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": t } ]);
+    let (cfg, docs_dir, log) = with_fake_lsp(
+        &e,
+        serde_json::json!({ "responses": {
+            "textDocument/formatting": { "result": ins("// f\n") },
+            "textDocument/prepareRename": { "result": { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "placeholder": "nm" } },
+            "textDocument/rename": { "result": { "documentChanges": [ { "textDocument": { "uri": "$URI", "version": "$VERSION" }, "edits": ins("r") } ] } },
+            "textDocument/codeAction": { "result": [ { "title": "Insert", "kind": "quickfix", "edit": { "changes": { "$URI": ins("// ca\n") } } } ] }
+        } }),
+        serde_json::json!({ "editor.formatOnSave": true, "files.trimTrailingWhitespace": true, "files.insertFinalNewline": true }),
+    );
+    let main = e.ws.join("main.rs");
+    std::fs::write(&main, "fn main() {\n    let alpha = 1;   \n    let beta = alpha + 2;\n}\n// é ü 😀 tail").unwrap();
+    std::fs::write(e.ws.join("a_p1.rs"), "// preview one alpha\n").unwrap();
+    std::fs::write(e.ws.join("b_ren_0.rs"), "fn ren() { alpha }\n").unwrap();
+    std::fs::write(e.ws.join("other.rs"), "pub fn other() -> i32 { alpha() }\n").unwrap();
+    git(&e.ws, &["add", "-A"]);
+    git(&e.ws, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "rs"]);
+    std::fs::write(&main, "fn main() {\n    let alpha = 10;   \n    let beta = alpha + 2;\n    extra();\n}\n// é ü 😀 tail").unwrap();
+    let ws = e.ws.display().to_string();
+    let s_view = "/sidebarViews/1/state";
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let words = ["x", "foo", "é", "😀", "ab cd", "{", "(", ";", "alpha", "日本", "  "];
+    let back = "key escape\ncmd workbench.action.focusActiveEditorGroup";
+    let tracked = "wait-for 5000 /lsp/activeTracked == true\nwait-for 5000 /lsp/pendingRequests == 0";
+    let mut script = vec![
+        format!("{}{}{}", open_cmd(&e.ws.join("other.rs")), open_cmd(&e.ws.join("b_ren_0.rs")), open_cmd(&main)),
+        LSP_READY.to_string(),
+    ];
+    let (mut ren, mut saved) = (0u32, 0u32);
+    for _ in 0..160 {
+        let step = match rnd(30) {
+            0..=6 => format!("text {}", words[rnd(words.len() as u64) as usize]),
+            7 => "key enter".into(),
+            8 => "key backspace".into(),
+            9 => "key ctrl+d".into(),
+            10 => "key ctrl+z".into(),
+            11 => "key ctrl+y".into(),
+            12 => "key alt+down".into(),
+            13 => ["key up", "key down", "key home", "key end", "key ctrl+end", "key ctrl+home"][rnd(6) as usize].to_string(),
+            14 => format!("{tracked}\ncmd editor.action.formatDocument"),
+            15 => "key ctrl+s\nsettle".into(),
+            16 => format!("{tracked}\nkey ctrl+home\nkey f2\nwait-for 3000 /lsp/rename != null\ntype zz\nkey enter\n{back}"),
+            17 => format!("{tracked}\ncmd editor.action.quickFix\nwait-for 3000 /contextMenu != null\nkey enter\n{back}"),
+            18 => format!(
+                "cmd workbench.action.replaceInFiles\nkey ctrl+a\ntype alpha\nwait-for 5000 {s_view}/status == \"done\"\nkey tab\nkey ctrl+a\ntype alpha2\n\
+                 cmd search.action.replaceAllNoConfirm\nwait-for 5000 {s_view}/replacing == 0\nsettle\n{back}"
+            ),
+            19 => "key ctrl+a\ncmd git.revertSelectedRanges\nkey ctrl+home".into(),
+            21 => {
+                ren += 1;
+                format!("cmd workbench.view.explorer\ncmd renameFile {{\"path\":\"{ws}/b_ren_{}.rs\"}}\nkey ctrl+a\ntype b_ren_{ren}.rs\nkey enter\nsettle\n{back}", ren - 1)
+            }
+            22 => {
+                saved += 1;
+                format!("cmd workbench.action.files.saveAs\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {ws}/zz_saved_{saved}.rs\nkey enter\nsettle\n{back}")
+            }
+            23 => format!("cmd workbench.action.closeActiveEditor\nkey enter\nsettle\ncmd workbench.action.reopenClosedEditor\nsettle\n{back}"),
+            24 => "cmd workbench.action.nextEditor".into(),
+            25 => "key ctrl+shift+k".into(),
+            26 => "key ctrl+/".into(),
+            _ => "type ok".into(),
+        };
+        script.push(step);
+    }
+    script.push("settle\nwait-for 10000 /lsp/pendingRequests == 0\nwait-for 5000 /lsp/pendingSaves == 0\nwait-for 5000 /lsp/editJobs == 0\nsettle".into());
+    script.push("wait-for 10000 /scm/allFresh == true\nsettle".into());
+    let r = run_full(&e, &script.join("\n"), &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), serde_json::to_string_pretty(&r.state["lsp"]["log"]).unwrap_or_default());
+    let msgs = lsp_received(&log);
+    assert!(msgs.iter().all(|m| m.get("fake_error").is_none()), "fake server errors: {:?}", msgs.iter().filter(|m| m.get("fake_error").is_some()).collect::<Vec<_>>());
+    let still_open = open_close_pairing(&msgs);
+    let docs = r.state["lsp"]["docs"].as_array().unwrap();
+    let tracked_uris: std::collections::BTreeSet<String> = docs.iter().map(|d| d["uri"].as_str().unwrap().to_string()).collect();
+    assert_eq!(still_open, tracked_uris, "the server's open documents differ from the editor's");
+    assert!(docs.len() >= 2, "{docs:?}");
+    for d in docs {
+        assert!(d["uri"].as_str().unwrap().starts_with(&format!("file://{}", e.ws.display())), "remote URI: {}", d["uri"]);
+        let name = d["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+        let server = std::fs::read_to_string(docs_dir.join(name)).unwrap_or_else(|_| panic!("no server copy of {name}"));
+        assert_eq!(server, d["text"].as_str().unwrap(), "server copy of {name} diverged from the buffer");
+    }
+    for m in ["textDocument/formatting", "textDocument/rename", "textDocument/codeAction", "textDocument/didSave", "textDocument/didClose"] {
+        assert!(msgs.iter().any(|x| x["method"] == m), "no {m} in the run");
+    }
+    // Remote gutter == a fresh diff against HEAD for every open file.
+    for g in r.state["scm"]["gutter"].as_array().unwrap() {
+        let path = g["path"].as_str().unwrap();
+        let uri = format!("file://{path}");
+        let Some(text) = docs.iter().find(|d| d["uri"] == uri).and_then(|d| d["text"].as_str()) else { continue };
+        let rel = Path::new(path).strip_prefix(&e.ws).unwrap().to_string_lossy().into_owned();
+        let head = Command::new("git").args(["show", &format!("HEAD:{rel}")]).current_dir(&e.ws).output().unwrap();
+        let expect: Vec<Value> = if head.status.success() {
+            ferrum_workspace::git::diff_hunks(&String::from_utf8_lossy(&head.stdout), text)
+                .iter()
+                .map(|h| serde_json::json!({ "kind": format!("{:?}", h.kind), "newStart": h.new_start, "newLines": h.new_lines, "oldStart": h.old_start, "oldLines": h.old_lines }))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(g["hunks"], serde_json::json!(expect), "gutter of {rel} differs from a fresh diff");
+    }
+}
