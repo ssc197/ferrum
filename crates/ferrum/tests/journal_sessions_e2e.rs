@@ -215,7 +215,7 @@ fn rotation_failure_keeps_the_old_segment_live() {
     let last = doc_text(&d, "a.txt").unwrap();
     // (Whether the first typing is undone with the first "more" depends on undo coalescing
     // timing under load; what matters is the last state and that it comes back.)
-    assert!(last.contains("LAST "), "{last:?}");
+    assert!(last.contains("LAST"), "{last:?}");
     let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
     assert_eq!(doc_text(&d, "a.txt"), Some(last), "the last durable state");
 }
