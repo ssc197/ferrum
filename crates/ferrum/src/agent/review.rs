@@ -434,10 +434,29 @@ pub fn mark(wb: &mut Workbench, key: HunkKey, reviewed: bool) {
     wb.agent.decor_dirty = true;
 }
 
+/// The Review lines of the turn's unattributed changes (dangerous ones first).
+pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> {
+    let (conn, turn) = target(wb)?;
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let (v, truncated) = super::guard::unannounced(wb, &conn, turn)?;
+    let lines = v
+        .iter()
+        .map(|u| {
+            let rel = crate::pathfmt::escape(&rel_of(root.as_deref(), &u.path));
+            match u.dangerous {
+                Some(why) => (format!("\u{26a0} {rel} {} \u{2014} DANGEROUS: {why}", u.change), true),
+                None => (format!("{rel} {} \u{2014} unannounced during this turn \u{2014} not attributed", u.change), false),
+            }
+        })
+        .collect();
+    Some((lines, truncated))
+}
+
 pub fn dump(wb: &Workbench) -> Value {
     let r = &wb.agent.review;
     let c = r.cache.as_ref();
     json!({
+        "unannounced": unannounced_lines(wb).map(|(l, _)| l.into_iter().map(|x| x.0).collect::<Vec<_>>()),
         "generation": r.generation,
         "turn": c.map(|c| c.turn.0),
         "files": c.map(|c| c.review.order.iter().filter_map(|&i| c.review.files.get(i)).map(|f| json!({
@@ -615,6 +634,26 @@ impl SidebarView for ReviewView {
             crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
             *y += l.height + m.px(3.0);
         };
+        // Everything that changed in the folder during the turn without being attributed to
+        // the agent (also never-open files, deletes, .git): control files first.
+        match unannounced_lines(wb) {
+            None => para(cx, scene, &mut y, "Checking the folder for changes the agent did not announce\u{2026}", th.desc_fg, false),
+            Some((lines, truncated)) => {
+                if !lines.is_empty() {
+                    para(cx, scene, &mut y, &format!("Changed in this folder during the turn, not attributed to {name} ({})", lines.len()), th.fg, true);
+                    for (l, danger) in lines.iter().take(40) {
+                        para(cx, scene, &mut y, &format!("\u{2022} {l}"), if *danger { th.error_fg } else { th.warning_icon }, false);
+                    }
+                    if lines.len() > 40 {
+                        para(cx, scene, &mut y, &format!("\u{2026} and {} more", lines.len() - 40), th.desc_fg, false);
+                    }
+                }
+                if truncated {
+                    para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);
+                }
+            }
+        }
+        para(cx, scene, &mut y, "Review cannot see changes outside this folder, and a revert does not undo what commands did.", th.desc_fg, false);
         para(cx, scene, &mut y, "Evidence (computed by Ferrum)", th.fg, true);
         if c.evidence.is_empty() {
             para(cx, scene, &mut y, "\u{2022} No test, build or check command was run in this turn.", th.warning_icon, false);

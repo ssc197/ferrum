@@ -32,7 +32,8 @@ fn no_agent_means_no_threads_no_detection_and_no_wakes() {
 #[test]
 fn an_idle_connected_agent_with_the_chat_open_costs_zero_wakes() {
     let e = env(true, "claude", json!([[{"text": "hi"}]]));
-    let s = format!("{OPEN}{SUBMIT}{}settle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
+    // idle = after the turn and its grace period (the folder comparison of the turn ran)
+    let s = format!("{OPEN}{SUBMIT}{}wait-for 10000 /agent/conns/0/turns/0/scanned == true\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", turn_done(0), dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));

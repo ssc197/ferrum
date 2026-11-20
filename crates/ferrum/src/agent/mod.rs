@@ -11,6 +11,7 @@
 pub mod attribution;
 pub mod chat;
 pub mod follow;
+pub mod guard;
 pub mod host;
 pub mod inline;
 pub mod review;
@@ -169,6 +170,10 @@ pub struct AgentService {
     pub view_state: Value,
     /// `@` typed: open the file picker on the next wake.
     pub open_attach: bool,
+    /// The project-configuration gate before the first start in a folder.
+    pub project: guard::ProjectGate,
+    /// Folder snapshots around chat turns (what changed, attributed or not).
+    pub scans: guard::TurnScans,
 }
 
 impl Default for AgentService {
@@ -208,6 +213,8 @@ impl Default for AgentService {
             turns_started: 0,
             view_state: Value::Null,
             open_attach: false,
+            project: Default::default(),
+            scans: Default::default(),
         }
     }
 }
@@ -373,6 +380,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         }
     };
     let root = root(wb).ok_or("no folder")?;
+    // The folder's own agent configuration is shown (and must be accepted) first.
+    guard::project_gate(wb)?;
     let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
         .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
     // Linux: through the reaper (this binary), so every descendant dies with the agent and
@@ -432,6 +441,8 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     }
     wb.agent.inline = Default::default();
     wb.agent.kept.clear();
+    wb.agent.scans = Default::default();
+    wb.agent.project = Default::default();
     // What was detected belongs to the old folder / trust state.
     wb.agent.avail.clear();
     wb.agent.detect_rx = None;
@@ -580,19 +591,24 @@ pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), 
     if text.trim().is_empty() {
         return Ok(());
     }
-    start(wb, &id)?;
+    if let Err(e) = start(wb, &id) {
+        if e.starts_with(guard::GATE_PENDING) {
+            // sent once the user decided about the folder's agent configuration
+            wb.agent.project.queued = Some((text.to_string(), blocks));
+            wb.agent.chat_dirty = true;
+            return Ok(());
+        }
+        return Err(e);
+    }
     let c = wb.agent.conns.get_mut(&id).ok_or("the agent is not running")?;
     if let Some(e) = &c.exited {
         return Err(e.clone());
     }
     match c.session.clone() {
         Some(sid) if c.ready => {
-            let r = with_rt(wb, &id, |rt, _| rt.prompt_with(&sid, text, blocks)).unwrap_or(Err("the agent is busy".into()));
-            if r.is_ok() {
-                wb.agent.turns_started += 1;
-            }
+            let r = guard::send_prompt(wb, &id, &sid, text.to_string(), blocks);
             wb.agent.chat_dirty = true;
-            r.map(|_| ())
+            r
         }
         _ => {
             c.queued = Some((text.to_string(), blocks));
@@ -783,6 +799,12 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             handle_events(wb, &id, events);
         }
         scan_activity(wb, &id);
+    }
+    guard::poll_gate(wb);
+    if let Some(ms) = guard::poll_scans(wb)
+        && !wb.timers.list.iter().any(|t| t.1 == TIMER_WORK)
+    {
+        wb.timers.request(cx, Duration::from_millis(ms.clamp(10, attribution::GRACE_MS + 100)), TIMER_WORK);
     }
     // Attribution work for files that are not open.
     if wb.agent.attribution.has_pending() && attribution::process(wb) {
@@ -1072,6 +1094,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     c.answer = Some("Withdrawn (the turn ended)".into());
                 }
                 end_of_turn(wb, id, turn);
+                guard::turn_ended(wb, id, turn);
             }
             RuntimeEvent::ModeRefused { session: _, wanted, error } => {
                 log::warn!("agent {id} refused mode {wanted}: {error}");
@@ -1165,11 +1188,28 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
 }
 
 fn send_queued(wb: &mut Workbench, id: &str, session: &str, text: String, blocks: Vec<Value>) {
-    let r = with_rt(wb, id, |rt, _| rt.prompt_with(session, &text, blocks));
+    if let Err(e) = guard::send_prompt(wb, id, session, text, blocks) {
+        push_extra(wb, id, Extra::Error(e));
+    }
+}
+
+/// Send a chat prompt now (`guard::send_prompt` calls this once the folder snapshot that
+/// precedes it exists).
+pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str, blocks: Vec<Value>, before: Option<std::sync::Arc<ferrum_agent::manifest::Manifest>>) -> Result<(), String> {
+    let r = with_rt(wb, id, |rt, _| rt.prompt_with(session, text, blocks)).unwrap_or(Err("the agent is not running".into()));
     match r {
-        Some(Ok(_)) => wb.agent.turns_started += 1,
-        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
-        None => {}
+        Ok(turn) => {
+            wb.agent.turns_started += 1;
+            if let Some(m) = before {
+                guard::note_before(wb, id, turn, m);
+            }
+            wb.agent.chat_dirty = true;
+            Ok(())
+        }
+        Err(e) => {
+            push_extra(wb, id, Extra::Error(e.clone()));
+            Err(e)
+        }
     }
 }
 
@@ -1362,6 +1402,8 @@ pub fn dump(wb: &Workbench) -> Value {
                                 "files": t.files.keys().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                                 "flags": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.flags.iter().map(|f| format!("{:?}", f.flag).split([' ', '{']).next().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default(),
                                 "notes": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.notes.clone()).unwrap_or_default(),
+                                "scanned": guard::unannounced(wb, &c.id, t.id).is_some(),
+                                "unannounced": guard::unannounced(wb, &c.id, t.id).map(|(v, _)| v.iter().map(|u| json!({"path": u.path.display().to_string(), "change": u.change, "dangerous": u.dangerous.is_some(), "why": u.dangerous})).collect::<Vec<_>>()),
                             })
                         })
                         .collect()

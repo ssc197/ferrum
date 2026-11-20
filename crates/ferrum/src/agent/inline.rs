@@ -186,7 +186,10 @@ pub fn send(wb: &mut Workbench) {
         return;
     }
     if let Err(e) = super::start(wb, &id) {
-        if matches!(wb.agent.avail.get(&id), None | Some(super::Avail::Detecting) | Some(super::Avail::Unknown)) {
+        if e.starts_with(super::guard::GATE_PENDING) {
+            wb.agent.inline.pending = true;
+            set_phase(wb, Phase::Waiting, &e);
+        } else if matches!(wb.agent.avail.get(&id), None | Some(super::Avail::Detecting) | Some(super::Avail::Unknown)) {
             wb.agent.inline.pending = true;
             set_phase(wb, Phase::Waiting, "Starting the agent\u{2026}");
         } else {
@@ -276,6 +279,7 @@ pub fn poll(wb: &mut Workbench, _cx: &mut Cx) {
         && !wb.agent.conns.contains_key(&id)
         && matches!(wb.agent.avail.get(&id), Some(super::Avail::Ready { .. }))
         && let Err(e) = super::start(wb, &id)
+        && !e.starts_with(super::guard::GATE_PENDING)
     {
         set_phase(wb, Phase::Error(e.clone()), &e);
     }
