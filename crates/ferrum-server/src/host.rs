@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use ferrum_workspace::FsEvent;
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -96,6 +97,55 @@ pub struct Host {
     stopping: AtomicBool,
     /// Temp dirs made by `MkTemp` (removed at shutdown).
     pub temps: Mutex<Vec<PathBuf>>,
+    /// Channels (finder / git opened with `server_events`) fed with the fs events of every
+    /// watcher channel of this connection, in process: no client round trip.
+    fs_subs: Mutex<Vec<FsSub>>,
+}
+
+/// One server-side subscriber to watcher events: its queue and its worker's waker.
+struct FsSub {
+    chan: u32,
+    tx: Sender<FsBatch>,
+    waker: Waker,
+}
+
+/// One batch of watcher events, shared by every subscriber.
+pub type FsBatch = Arc<[FsEvent]>;
+
+impl Host {
+    /// Subscribe channel `chan` to the fs events of every watcher channel; `waker` (the
+    /// channel worker's own) runs after each batch is queued. Nothing runs while no watcher
+    /// reports anything. Ends with [`Host::unsubscribe_fs`] (done when the channel closes).
+    pub fn subscribe_fs(&self, chan: u32, waker: Waker) -> Receiver<FsBatch> {
+        let (tx, rx) = unbounded();
+        let mut subs = lock(&self.fs_subs);
+        subs.retain(|s| s.chan != chan);
+        subs.push(FsSub { chan, tx, waker });
+        rx
+    }
+
+    pub fn unsubscribe_fs(&self, chan: u32) {
+        lock(&self.fs_subs).retain(|s| s.chan != chan);
+    }
+
+    /// Hand a batch of watcher events to every subscriber (called by watcher channels).
+    pub fn publish_fs(&self, events: &[FsEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let wake: Vec<Waker> = {
+            let mut subs = lock(&self.fs_subs);
+            if subs.is_empty() {
+                return;
+            }
+            let batch: FsBatch = events.to_vec().into();
+            subs.retain(|s| s.tx.send(batch.clone()).is_ok());
+            subs.iter().map(|s| s.waker.clone()).collect()
+        };
+        for w in wake {
+            w();
+        }
+    }
 }
 
 struct HostHandler(Arc<Host>);
@@ -238,6 +288,7 @@ fn worker(host: Arc<Host>, link: Link, chan: u32, open: Msg, open_size: u32, tx:
 }
 
 fn finish(cx: &Cx, failure: Option<(u16, String)>, reason: &str) {
+    cx.host.unsubscribe_fs(cx.chan);
     lock(&cx.host.chans).remove(&cx.chan);
     cx.link.set_drained_notify(cx.chan, None);
     if let Some((c, m)) = failure {
@@ -271,6 +322,7 @@ pub fn run() -> i32 {
         shutdown: sd_tx,
         stopping: AtomicBool::new(false),
         temps: Mutex::new(Vec::new()),
+        fs_subs: Mutex::new(Vec::new()),
     });
     let link = match Link::start(input, output, Arc::new(HostHandler(host.clone())), LinkOptions::default()) {
         Ok(l) => l,

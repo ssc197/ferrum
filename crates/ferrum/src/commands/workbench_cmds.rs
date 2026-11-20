@@ -8,11 +8,12 @@ use crate::workbench::views::with_sidebar_of;
 use crate::workbench::{Focus, OpenOptions, Workbench};
 use ferrum_gfx::Cx;
 use serde_json::Value;
+use crate::host::HostPath;
 use std::path::{Path, PathBuf};
 
-fn arg_path(wb: &Workbench, a: &Value) -> Option<PathBuf> {
+fn arg_path(wb: &Workbench, a: &Value) -> Option<HostPath> {
     if let Some(p) = a.get("path").and_then(Value::as_str) {
-        return Some(PathBuf::from(p));
+        return wb.host_path_arg(p);
     }
     if wb.focus == Focus::Sidebar
         && let Some(i) = wb.sidebar.index_of(explorer::ID)
@@ -21,10 +22,10 @@ fn arg_path(wb: &Workbench, a: &Value) -> Option<PathBuf> {
         // Selected explorer entry (read without taking the view out).
         return None;
     }
-    wb.active_doc_view().and_then(|(d, _)| d.path().map(Path::to_path_buf))
+    wb.active_doc_view().and_then(|(d, _)| d.path().map(|p| HostPath::Local(p.to_path_buf())))
 }
 
-fn explorer_path(wb: &mut Workbench, a: &Value) -> Option<PathBuf> {
+fn explorer_path(wb: &mut Workbench, a: &Value) -> Option<HostPath> {
     arg_path(wb, a).or_else(|| with_sidebar_of::<Explorer, _>(wb, explorer::ID, |e, _| e.selected_path()).flatten())
 }
 
@@ -122,7 +123,7 @@ fn indentation_picker(wb: &mut Workbench) {
 }
 
 fn recent_picker(wb: &mut Workbench) {
-    let items: Vec<QuickItem> = wb
+    let mut items: Vec<QuickItem> = wb
         .store
         .state
         .recent_folders
@@ -135,7 +136,29 @@ fn recent_picker(wb: &mut Workbench) {
             ..Default::default()
         })
         .collect();
+    // Remote folders: "proj  ~/proj [WSL: Ubuntu]" (VS Code's recent list).
+    for k in &wb.store.state.recent_remote_folders {
+        let Some((auth, path)) = crate::trust::split_remote_key(k) else { continue };
+        let Some((_, distro)) = auth.split_once('+') else { continue };
+        let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
+        items.push(QuickItem {
+            label: name,
+            description: format!("{path} [WSL: {distro}]"),
+            id: format!("\u{0}{k}"),
+            icon: Some(crate::icons::Icon::Remote),
+            ..Default::default()
+        });
+    }
     quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| {
+        if let Some(k) = it.id.strip_prefix('\u{0}') {
+            if let Some((auth, path)) = crate::trust::split_remote_key(k)
+                && let Some(a) = crate::host::Authority::parse(auth)
+                && let Some(p) = crate::host::launch::percent_decoded_path(path)
+            {
+                wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
+            }
+            return;
+        }
         let p = PathBuf::from(&it.id);
         wb.open_folder(cx, &p, true);
     });
@@ -144,8 +167,8 @@ fn recent_picker(wb: &mut Workbench) {
 fn copy_path(wb: &mut Workbench, cx: &mut Cx, a: &Value, relative: bool) {
     let Some(p) = explorer_path(wb, a) else { return };
     let s = match (&wb.workspace, relative) {
-        (Some(ws), true) => p.strip_prefix(&ws.root).unwrap_or(&p).to_string_lossy().into_owned(),
-        _ => p.to_string_lossy().into_owned(),
+        (Some(ws), true) => p.relative_to(&ws.root).filter(|r| !r.is_empty()).unwrap_or_else(|| p.display()),
+        _ => p.display(),
     };
     cx.clipboard_set(s);
 }
@@ -155,9 +178,10 @@ fn copy_path(wb: &mut Workbench, cx: &mut Cx, a: &Value, relative: bool) {
 /// the mode that will actually be used; a permanent delete always asks.
 fn delete_file(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let Some(p) = explorer_path(wb, a) else { return };
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&n), 80)).unwrap_or_default();
+    let name = p.file_name().map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&n), 80)).unwrap_or_default();
     let trash = wb.settings.get_bool("files.enableTrash");
-    let dir = p.is_dir();
+    // Folder or file: what the tree listed (never a local disk call for a remote path).
+    let dir = wb.workspace.as_ref().and_then(|w| w.tree.entry_is_dir(&p)).or_else(|| p.as_local().map(Path::is_dir)).unwrap_or(false);
     let doit = move |wb: &mut Workbench, _cx: &mut Cx| {
         if let Some(ws) = wb.workspace.as_mut() {
             if trash {
@@ -407,28 +431,29 @@ pub fn register(r: &mut CommandRegistry) {
         with_sidebar_of::<Explorer, _>(wb, explorer::ID, |e, wb| e.select(wb, cx));
     }).hidden());
     r.register(c("explorer.newFile", "New File...", "File", |wb, cx, a| {
-        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let at = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p));
         wb.focus_sidebar(cx);
         if let Some(i) = wb.sidebar.index_of(explorer::ID) {
             wb.sidebar.active = i;
         }
-        with_explorer(wb, |e, wb| e.start_new(wb, false, at.as_deref()));
+        with_explorer(wb, |e, wb| e.start_new(wb, false, at.as_ref()));
     }));
     r.register(c("explorer.newFolder", "New Folder...", "File", |wb, cx, a| {
-        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let at = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p));
         wb.focus_sidebar(cx);
-        with_explorer(wb, |e, wb| e.start_new(wb, true, at.as_deref()));
+        with_explorer(wb, |e, wb| e.start_new(wb, true, at.as_ref()));
     }));
     r.register(c("renameFile", "Rename", "Explorer", |wb, cx, a| {
-        let at = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let at = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p));
         wb.focus_sidebar(cx);
-        with_explorer(wb, |e, wb| e.start_rename(wb, at.as_deref()));
+        with_explorer(wb, |e, wb| e.start_rename(wb, at.as_ref()));
     }));
     r.register(c("deleteFile", "Delete", "Explorer", delete_file));
     r.register(c("copyFilePath", "Copy Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, false)));
     r.register(c("copyRelativeFilePath", "Copy Relative Path of Active File", "File", |wb, cx, a| copy_path(wb, cx, a, true)));
     r.register(c("revealFileInOS", "Reveal in File Manager", "File", |wb, _, a| {
-        let Some(p) = explorer_path(wb, a) else { return };
+        // Remote files have no local file manager location.
+        let Some(p) = explorer_path(wb, a).and_then(|p| p.as_local().map(Path::to_path_buf)) else { return };
         let dir = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
         // Unix: `xdg-open <dir>`; Windows: ShellExecuteW on the absolute folder (never a shell).
         if let Err(e) = ferrum_platform::open::open_folder(&dir) {

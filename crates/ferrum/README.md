@@ -538,6 +538,26 @@ Use `wb.timers.request(cx, delay, id)` with ids >= `workbench::TIMER_USER_BASE` 
 runner fires these; raw `cx.request_timer` timers never fire headlessly). Unknown ids run a
 full wake (`on_wake` of every view and extension), so poll your state there.
 
+### Hosts: local or WSL (`host/`)
+A window has ONE host: `wb.host` is `Host::Local` or `Host::Remote` (a WSL distribution
+enums with the local services' shape: `ws.tree: HostTree`, `ws.finder: HostFinder`,
+`ws.git: HostGit` (state `HostRepoState`), `HostSearchHandle`, terminals `HostTerminal`. Paths
+in views are `host::HostPath` (`Local(PathBuf)` | `Remote(RemotePath)`): reach the local disk
+only through `HostPath::as_local()`; `Workspace::local_root()` is the root for code that is
+local-only (LSP, journals, sessions). Open a file with `wb.open_host_file(cx, &path, opts)`
+(remote files: read-only views until 2b). Show `wb.host.offline()` instead of data while the
+host is unreachable and drop results when `wb.host.generation()` changes. Remote terminal
+queries are asynchronous (`host::term::Answer::Later(id)`, answered by a `Reply` event).
+Commands: `workbench.action.remote.showMenu`, `remote-wsl.connect`,
+`remote-wsl.connectUsingDistro {"distro"}`, `remote-wsl.reopenInWSL`,
+`remote-wsl.reopenInWindows`, `workbench.action.remote.close`, `remote-wsl.showLog`,
+`ferrum.remote.reconnect`, `workbench.action.terminal.newLocal`; test-only
+`workbench.test.remote.kill`. CLI: `--remote wsl+<distro> [path]`, `--folder-uri
+vscode-remote://wsl+<distro>/<path>`; scripted mode also `--remote test+direct:<name> <path>`
+(the server binary `FERRUM_TEST_SERVER` / next to the exe, started directly). Dump-state
+`/remote` (`state`, `label`, `generation`, `tree`, `settings`, `serverCtxt`, ...) and `/title`.
+Tests: `tests/remote.rs`.
+
 ## Scripted headless mode
 `ferrum --script s.txt [--no-render] [--screenshot out.png] PATHS...` runs the real app
 offscreen. Steps: `key ctrl+k ctrl+s`, `type text\n`, `text <ime commit>`, `click x y`,

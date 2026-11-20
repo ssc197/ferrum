@@ -324,7 +324,7 @@ pub fn status_hovered(wb: &mut Workbench) {
 /// Why a server must not be (re)started from here (the same rules as the first start).
 fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
     let root_ok = match &wb.workspace {
-        Some(ws) if key.root == ws.root => wb.is_trusted(),
+        Some(ws) if ws.root.as_local() == Some(key.root.as_path()) => wb.is_trusted(),
         _ => crate::trust::code_allowed(&key.root),
     };
     if !root_ok {

@@ -118,6 +118,10 @@ impl RemoteTerminal {
     pub fn is_exited(&self) -> bool {
         self.exited
     }
+    /// Frames applied to the mirror so far (the remote counterpart of `Terminal::wake_count`).
+    pub fn frames(&self) -> u64 {
+        self.frame_gen
+    }
     pub fn set_visibility(&mut self, v: Visibility) {
         if v != self.visibility {
             self.visibility = v;

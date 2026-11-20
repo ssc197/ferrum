@@ -117,6 +117,11 @@ pub const QUIT_BOUND: Duration = Duration::from_millis(500);
 
 impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
+        // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
+        if let Some(r) = self.start.remote.clone() {
+            self.switch_host_now(cx, crate::host::ui::HostTarget::Remote(r.authority, r.folder));
+            return;
+        }
         let args = self.start.paths.clone();
         let mut folder: Option<PathBuf> = None;
         let mut files: Vec<(PathBuf, Option<(u32, u32)>)> = Vec::new();
@@ -156,6 +161,15 @@ impl Workbench {
     }
 
     pub fn request_open_folder(&mut self, cx: &mut Cx, root: &Path, restore: bool) {
+        // `\\wsl$\<distro>\...`: offer (or, by the user's choice, do) a reopen in WSL.
+        if crate::host::ui::check_unc_open(self, cx, root) {
+            return;
+        }
+        if self.host.is_remote() {
+            // A local folder in a remote window: back to the local host.
+            self.switch_host(cx, crate::host::ui::HostTarget::Local(Some(root.to_path_buf())));
+            return;
+        }
         let root = crate::docs::normalize_path(root);
         if !root.is_dir() {
             self.notify(Level::Error, &format!("'{}' is not a folder", root.display()));
@@ -189,11 +203,11 @@ impl Workbench {
         // whatever the new folder allows is started again by the next reconcile.
         crate::lsp::stop_all(self, "folder switched");
         // Dialogs about the previous folder (the trust prompt...) never apply to this one.
-        self.drop_folder_modals(&root);
+        self.drop_folder_modals(&crate::host::HostPath::Local(root.clone()));
         crate::trust::set_open_folder(Some(&root));
         let decision = crate::trust::decide_open_folder(&root);
         let trusted = decision == crate::trust::Decision::Trusted;
-        self.trust = crate::trust::TrustState { root: Some(root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided };
+        self.trust = crate::trust::TrustState { root: Some(crate::host::HostPath::Local(root.clone())), trusted, decided: decision != crate::trust::Decision::Undecided };
         self.settings = crate::trust::load_settings(Some(&root), trusted);
         if let Some(w) = &self.watcher {
             self.settings.watch(w);
@@ -207,9 +221,122 @@ impl Workbench {
             self.restore_session(cx);
         }
         let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        cx.set_title(&format!("{title} - Ferrum"));
+        self.set_window_title(cx, Some(&title));
         log::info!("opened folder {} ({})", root.display(), if trusted { "trusted" } else { "restricted" });
         self.prompt_trust_if_undecided();
+    }
+
+    /// Set the window title (`proj [WSL: Ubuntu] - Ferrum`).
+    pub fn set_window_title(&mut self, cx: &mut Cx, folder: Option<&str>) {
+        let t = crate::host::ui::window_title(folder, &self.host);
+        if t != self.window_title {
+            self.window_title = t.clone();
+        }
+        cx.set_title(&t);
+    }
+
+    /// Switch the window to another host (through the unsaved-changes prompt): connect to a
+    /// WSL distribution, reopen a folder there, or go back to the local host.
+    pub fn switch_host(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
+        self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
+    }
+
+    /// [`Workbench::switch_host`] once nothing unsaved would be lost.
+    pub(crate) fn switch_host_now(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
+        use crate::host::ui::HostTarget;
+        if self.docs.iter().any(|d| d.is_dirty()) {
+            self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
+            return;
+        }
+        if self.workspace.is_some() {
+            self.save_session();
+        }
+        self.force_close_all(cx);
+        crate::lsp::stop_all(self, "host switched");
+        // Shells of the old host never outlive the switch.
+        for t in crate::terminal::take_terminals(self) {
+            drop(t);
+        }
+        self.workspace = None;
+        crate::host::shutdown(&mut self.host);
+        self.toasts.dismiss_key(crate::host::ui::TOAST_DISCONNECTED);
+        self.toasts.dismiss_key(crate::host::ui::TOAST_FAILED);
+        self.toasts.dismiss_key(crate::host::ui::TOAST_MNT);
+        self.trust = Default::default();
+        crate::trust::set_open_folder(None);
+        self.settings = crate::trust::load_settings(None, true);
+        if let Some(w) = &self.watcher {
+            self.settings.watch(w);
+        }
+        match target {
+            HostTarget::Local(folder) => {
+                self.host = crate::host::Host::Local;
+                self.set_window_title(cx, None);
+                self.apply_settings(cx);
+                if let Some(f) = folder {
+                    self.open_folder_now(cx, &f, true);
+                }
+            }
+            HostTarget::Remote(authority, folder) => {
+                let mut r = crate::host::RemoteHost::new(authority, folder);
+                crate::host::start(&mut r, &self.waker, self.start.test_mode);
+                self.host = crate::host::Host::Remote(Box::new(r));
+                self.set_window_title(cx, None);
+                self.apply_settings(cx);
+            }
+        }
+        self.update_builtin_status();
+        cx.request_redraw();
+    }
+
+    /// Open the REMOTE folder `root` (canonical, a directory: the server said so) as the
+    /// workspace. Called by the connection manager once the folder facts are known, also
+    /// after a reconnect (`reopen`: the same folder again, services made anew).
+    pub(crate) fn open_remote_folder_now(&mut self, cx: &mut Cx, root: ferrum_remote::RemotePath, reopen: bool) {
+        let Some(conn) = self.host.conn().cloned() else { return };
+        let generation = self.host.generation();
+        let host_root = crate::host::HostPath::Remote(root.clone());
+        if !reopen {
+            self.drop_folder_modals(&host_root);
+        }
+        crate::trust::set_open_folder(None);
+        let decision = crate::trust::decide_remote_folder(self);
+        let trusted = decision == crate::trust::Decision::Trusted;
+        let was = self.trust.trusted;
+        self.trust = crate::trust::TrustState { root: Some(host_root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided };
+        // The user layer is local; the workspace layer comes from the server (requested
+        // below) and is restricted until the folder is trusted.
+        let mut settings = crate::trust::load_settings(None, trusted);
+        if reopen && let Some(m) = self.settings.workspace_layer_external().cloned() {
+            settings.set_workspace_layer_external(m);
+        }
+        self.settings = settings;
+        if let Some(w) = &self.watcher {
+            self.settings.watch(w);
+        }
+        let ws = super::make_remote_workspace(&conn, generation, &root, &self.waker, &self.settings, trusted);
+        self.workspace = Some(ws);
+        // Restore the explorer after a reconnect (each folder once its parent is listed).
+        let expanded = self.host.remote_mut().map(|r| std::mem::take(&mut r.restore_expanded)).unwrap_or_default();
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.pending_expand = expanded.into_iter().map(crate::host::HostPath::Remote).collect();
+        }
+        if let Some(key) = self.host.remote().map(|r| r.key_of(&root)) {
+            self.store.state.add_recent_remote_folder(&key);
+            self.store.save_in_background();
+        }
+        crate::host::request_settings(self);
+        self.apply_settings(cx);
+        let title = root.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "/".into());
+        self.set_window_title(cx, Some(&title));
+        log::info!("opened remote folder {} on {} ({})", root.display(), self.host.label(), if trusted { "trusted" } else { "restricted" });
+        // (Trust was applied above while building the services, as for a local folder: no
+        // "trust changed" notification for opening a folder.)
+        let _ = was;
+        crate::host::ui::maybe_warn_mnt(self);
+        self.prompt_trust_if_undecided();
+        self.update_builtin_status();
+        cx.request_redraw();
     }
 
     /// Open (or focus) `path` in an editor. A directory becomes the workspace.
@@ -290,7 +417,7 @@ impl Workbench {
     }
 
     pub fn reveal_in_explorer(&mut self, path: &Path) {
-        let p = path.to_path_buf();
+        let p = crate::host::HostPath::Local(path.to_path_buf());
         super::views::with_sidebar_of::<crate::explorer::Explorer, _>(self, crate::explorer::ID, |e, wb| {
             e.reveal(wb, &p)
         });
@@ -472,6 +599,7 @@ impl Workbench {
         match then {
             AfterCloseAll::Nothing => {}
             AfterCloseAll::OpenFolder(root, restore) => self.open_folder_now(cx, &root, restore),
+            AfterCloseAll::SwitchHost(t) => self.switch_host_now(cx, t),
         }
     }
 
@@ -1183,7 +1311,7 @@ impl Workbench {
 
     /// Persist open tabs / layout for the current workspace.
     pub fn save_session(&mut self) {
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+        let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()) else {
             self.save_ui_state();
             return;
         };
@@ -1216,7 +1344,11 @@ impl Workbench {
                 });
             }
         }
-        let expanded = self.workspace.as_ref().map(|w| w.tree.expanded_paths()).unwrap_or_default();
+        let expanded: Vec<PathBuf> = self
+            .workspace
+            .as_ref()
+            .map(|w| w.tree.expanded_paths().into_iter().filter_map(|p| p.as_local().map(Path::to_path_buf)).collect())
+            .unwrap_or_default();
         let ws = self.store.state.workspace_mut(&root);
         ws.open_tabs = tabs;
         ws.active_tab = active;
@@ -1233,13 +1365,13 @@ impl Workbench {
     }
 
     fn restore_session(&mut self, cx: &mut Cx) {
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()) else { return };
         let Some(ws) = self.store.state.workspace(&root).cloned() else { return };
         for d in &ws.expanded_dirs {
             if let Some(w) = self.workspace.as_mut()
                 && d.is_dir()
             {
-                w.tree.expand(d);
+                w.tree.expand(&crate::host::HostPath::Local(d.clone()));
             }
         }
         let mut active_vid = None;
@@ -1292,7 +1424,7 @@ impl Workbench {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("recentCommands".into(), json!(self.recent_commands));
             if let Some(ws) = &self.workspace {
-                let key = ws.root.to_string_lossy().into_owned();
+                let key = crate::host::ui::trust_key(&self.host, &ws.root);
                 let entry = obj.entry("workspaces").or_insert_with(|| json!({}));
                 if let Some(e) = entry.as_object_mut() {
                     e.insert(
@@ -1326,7 +1458,7 @@ impl Workbench {
     }
 
     fn load_ui_state_workspace(&mut self) {
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.to_string_lossy().into_owned()) else { return };
+        let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()).map(|r| r.to_string_lossy().into_owned()) else { return };
         let v = Self::read_ui_state();
         let Some(w) = v.get("workspaces").and_then(|w| w.get(&root)).cloned() else { return };
         if let Some(l) = w.get("layout") {

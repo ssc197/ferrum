@@ -105,12 +105,39 @@ pub struct RemoteGit {
     trusted: bool,
     state: Option<Arc<RemoteRepoState>>,
     repo: Option<RemoteRepoInfo>,
+    server_events: bool,
 }
 
 impl RemoteGit {
     pub fn new(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool) -> RemoteGit {
-        let chan = Chan::open(conn, Msg::OpenGit(msg::OpenGit { dir, trusted: false, watch }), waker, None);
-        RemoteGit { chan, trusted: false, state: None, repo: None }
+        Self::open(conn, dir, waker, watch, false)
+    }
+
+    /// Like [`RemoteGit::new`], but the server feeds the repository's status refresh the fs
+    /// events of every [`RemoteWatcher`](crate::RemoteWatcher) of this connection itself:
+    /// [`RemoteGit::handle_fs_events`] becomes a no-op. `watch` keeps its meaning (the
+    /// server also watches `.git` itself). Needs a server with the `fs-subscriptions`
+    /// capability and a connected [`Connection`]; otherwise this is `new` and
+    /// `handle_fs_events` forwards as before: check [`RemoteGit::server_events`].
+    pub fn with_server_events(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool) -> RemoteGit {
+        let on = conn.server_has(ferrum_remote_proto::version::CAP_FS_SUBSCRIPTIONS);
+        Self::open(conn, dir, waker, watch, on)
+    }
+
+    fn open(conn: &Connection, dir: RemotePath, waker: Waker, watch: bool, server_events: bool) -> RemoteGit {
+        let chan = Chan::open(conn, Msg::OpenGit(msg::OpenGit { dir, trusted: false, watch, server_events }), waker, None);
+        RemoteGit { chan, trusted: false, state: None, repo: None, server_events }
+    }
+
+    /// The server feeds this repository its watcher events (see
+    /// [`RemoteGit::with_server_events`]).
+    pub fn server_events(&self) -> bool {
+        self.server_events
+    }
+
+    /// Messages this proxy sent to the server after opening (tests, diagnostics).
+    pub fn sent_messages(&self) -> u64 {
+        self.chan.sent()
     }
 
     pub fn set_trusted(&mut self, trusted: bool) {
@@ -228,8 +255,10 @@ impl RemoteGit {
     pub fn head_content(&self, path: &RemotePath) {
         self.chan.send(msg::GitHead { path: path.clone() });
     }
+    /// Forward watcher events (`GitFsEvents`). A no-op when the server feeds the repository
+    /// itself ([`RemoteGit::server_events`]).
     pub fn handle_fs_events(&self, events: &[RemoteFsEvent]) {
-        if !events.is_empty() {
+        if !self.server_events && !events.is_empty() {
             self.chan.send(msg::GitFsEvents { events: events_out(events) });
         }
     }

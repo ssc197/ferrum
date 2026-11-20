@@ -1,0 +1,611 @@
+//! The window's host: where the workspace's files, git, search and terminals live.
+//!
+//! `Host::Local` is this machine (the services of `ferrum_workspace` / `ferrum_term`);
+//! `Host::Remote` is a `ferrum-server` inside a WSL distribution reached through
+//! `ferrum_remote::Connection` (or, in scripted tests, a server started directly as a child
+//! process: `--remote test+direct <path>`). Views ask the host's services (`services.rs`,
+//! `term.rs`) and use [`HostPath`]; they never know which host they are on.
+//!
+//! The connection manager (this file) owns the lifecycle: distro discovery, server
+//! installation (`bundle.rs`), connect + handshake, `Disconnected` handling and explicit
+//! reconnects. All of it runs off the UI thread; the UI thread only drains results in
+//! [`on_wake`]. Nothing polls and nothing retries by itself.
+
+pub mod bundle;
+pub mod launch;
+pub mod path;
+pub mod preview;
+pub mod services;
+pub mod term;
+pub mod ui;
+
+pub use path::HostPath;
+
+use crate::notify::Level;
+use crate::workbench::{Waker, Workbench};
+use crossbeam_channel::{Receiver, unbounded};
+use ferrum_gfx::Cx;
+use ferrum_remote::msg_types as msg;
+use ferrum_remote::{ConnEvent, Connection, Msg, RemotePath, ServerInfo, SpawnSpec};
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Which remote: a WSL distribution (`wsl+Ubuntu`) or, in scripted tests only, a server
+/// spawned directly as a child process (`test+<name>`, shown like a distro named `<name>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// `None`: the default distribution (resolved by the bootstrap).
+    Wsl(Option<String>),
+    Test(String),
+}
+
+impl Authority {
+    /// `wsl+Ubuntu`, `wsl` (default distro), `test+name`.
+    pub fn parse(s: &str) -> Option<Authority> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("wsl") {
+            return Some(Authority::Wsl(None));
+        }
+        if let Some(d) = s.strip_prefix("wsl+").or_else(|| s.strip_prefix("WSL+")) {
+            return valid_distro_name(d).then(|| Authority::Wsl(Some(d.to_string())));
+        }
+        if let Some(n) = s.strip_prefix("test+") {
+            let n = n.strip_prefix("direct:").unwrap_or(n);
+            return valid_distro_name(n).then(|| Authority::Test(n.to_string()));
+        }
+        None
+    }
+}
+
+/// Distribution names as `wsl.exe` accepts them (letters, digits, `.`, `_`, `-`).
+pub fn valid_distro_name(d: &str) -> bool {
+    !d.is_empty() && d.len() <= 64 && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Where the connection is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Finding the distribution / checking the installed server.
+    Opening,
+    /// Copying the server into the distribution.
+    Installing,
+    /// Server started, waiting for the handshake.
+    Connecting,
+    Connected,
+    /// Was connected; the server or the pipe is gone. Nothing reconnects by itself.
+    Disconnected(String),
+    /// Never got connected (no such distro, install failed, incompatible server...).
+    Failed(String),
+}
+
+/// Messages of the bootstrap thread.
+enum Boot {
+    Distro(String),
+    Installing,
+    /// The `ferrum .` launcher was installed: the PATH hint to show (once).
+    Launcher(String),
+    Spawned(Connection),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Env,
+    Folder,
+    Settings,
+}
+
+/// What the server said about the opened folder (trust identity and checks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderFacts {
+    pub canonical: RemotePath,
+    pub ident: Option<crate::trust::Identity>,
+    pub mount_point: bool,
+    pub contains_mount: bool,
+}
+
+pub struct RemoteHost {
+    pub authority: Authority,
+    /// Resolved distribution name (`""` until known).
+    pub distro: String,
+    pub phase: Phase,
+    pub conn: Option<Connection>,
+    pub info: Option<ServerInfo>,
+    pub env: Option<msg::EnvInfo>,
+    /// The folder the window opens (as asked; canonical once the server answered).
+    pub folder: Option<RemotePath>,
+    pub facts: Option<FolderFacts>,
+    /// Bumped on every successful (re)connect: services made on an older one are dead.
+    pub generation: u64,
+    pub connected_at: Option<Instant>,
+    boot: Option<Receiver<Boot>>,
+    pending: HashMap<u64, Pending>,
+    /// Expanded explorer folders to restore after a reconnect.
+    pub restore_expanded: Vec<RemotePath>,
+    /// The `/mnt/<drive>` warning was considered for this folder.
+    pub mnt_checked: bool,
+    /// The settings layer is being (re)read.
+    pub settings_pending: bool,
+}
+
+pub enum Host {
+    Local,
+    Remote(Box<RemoteHost>),
+}
+
+impl Host {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Host::Remote(_))
+    }
+
+    pub fn remote(&self) -> Option<&RemoteHost> {
+        match self {
+            Host::Remote(r) => Some(r),
+            Host::Local => None,
+        }
+    }
+
+    pub fn remote_mut(&mut self) -> Option<&mut RemoteHost> {
+        match self {
+            Host::Remote(r) => Some(r),
+            Host::Local => None,
+        }
+    }
+
+    /// The live connection (`None` locally and while not connected).
+    pub fn conn(&self) -> Option<&Connection> {
+        match self {
+            Host::Remote(r) if r.phase == Phase::Connected => r.conn.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// `WSL: Ubuntu` (empty for the local host).
+    pub fn label(&self) -> String {
+        match self {
+            Host::Local => String::new(),
+            Host::Remote(r) => r.label(),
+        }
+    }
+
+    /// Why the host's services are unavailable right now (`None`: they are live). Views
+    /// show this instead of data that would look live.
+    pub fn offline(&self) -> Option<String> {
+        match self {
+            Host::Local => None,
+            Host::Remote(r) => match &r.phase {
+                Phase::Connected => None,
+                Phase::Disconnected(_) => Some(format!("Disconnected from {}", r.label())),
+                Phase::Failed(why) => Some(format!("Could not connect to {}: {why}", r.label())),
+                Phase::Installing => Some(format!("Installing Ferrum server in {}…", r.distro_or_default())),
+                Phase::Opening | Phase::Connecting => Some("Opening Remote…".into()),
+            },
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.remote().map_or(0, |r| r.generation)
+    }
+
+    /// Prefix of trust / recent-folder keys (`wsl+Ubuntu`), `None` locally.
+    pub fn key_prefix(&self) -> Option<String> {
+        self.remote().map(RemoteHost::key_prefix)
+    }
+}
+
+impl RemoteHost {
+    pub fn new(authority: Authority, folder: Option<RemotePath>) -> RemoteHost {
+        let distro = match &authority {
+            Authority::Wsl(Some(d)) => d.clone(),
+            Authority::Wsl(None) => String::new(),
+            Authority::Test(n) => n.clone(),
+        };
+        RemoteHost {
+            authority,
+            distro,
+            phase: Phase::Opening,
+            conn: None,
+            info: None,
+            env: None,
+            folder,
+            facts: None,
+            generation: 0,
+            connected_at: None,
+            boot: None,
+            pending: HashMap::new(),
+            restore_expanded: Vec::new(),
+            mnt_checked: false,
+            settings_pending: false,
+        }
+    }
+
+    pub fn distro_or_default(&self) -> String {
+        if self.distro.is_empty() { "the default distribution".into() } else { self.distro.clone() }
+    }
+
+    pub fn label(&self) -> String {
+        if self.distro.is_empty() { "WSL".into() } else { format!("WSL: {}", self.distro) }
+    }
+
+    pub fn key_prefix(&self) -> String {
+        match &self.authority {
+            Authority::Test(n) => format!("test+{n}"),
+            Authority::Wsl(_) => format!("wsl+{}", self.distro),
+        }
+    }
+
+    /// `wsl+Ubuntu:/home/me/proj` (`ferrum_remote::path::remote_key`'s encoding).
+    pub fn key_of(&self, p: &RemotePath) -> String {
+        let k = ferrum_remote::path::remote_key(&self.distro, p);
+        match &self.authority {
+            Authority::Wsl(_) => k,
+            Authority::Test(n) => format!("test+{n}:{}", k.split_once(':').map(|x| x.1).unwrap_or("")),
+        }
+    }
+
+    /// The authority string of the command line / URI (`wsl+Ubuntu`).
+    pub fn authority_arg(&self) -> String {
+        self.key_prefix()
+    }
+}
+
+impl Workbench {
+    /// A path argument of a command (`{"path": ...}`, written by `HostPath::to_arg`) on the
+    /// window's host: a Linux path in a remote window, a local path otherwise.
+    pub fn host_path_arg(&self, s: &str) -> Option<HostPath> {
+        match &self.host {
+            Host::Remote(_) => RemotePath::parse(s).ok().filter(RemotePath::is_absolute).map(HostPath::Remote),
+            Host::Local => Some(HostPath::Local(std::path::PathBuf::from(s))),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------- lifecycle
+
+/// Start connecting `host` (bootstrap thread for WSL, a direct child process for tests).
+pub fn start(host: &mut RemoteHost, waker: &Waker, test_mode: bool) {
+    host.phase = Phase::Opening;
+    host.pending.clear();
+    let (tx, rx) = unbounded();
+    host.boot = Some(rx);
+    let w = waker.clone();
+    let authority = host.authority.clone();
+    let send = move |m: Boot| {
+        let _ = tx.send(m);
+        w();
+    };
+    let conn_waker = waker.clone();
+    match authority {
+        Authority::Test(_) => {
+            if !test_mode {
+                send(Boot::Failed("test hosts exist only in scripted test mode".into()));
+                return;
+            }
+            let server = bundle::test_server_path();
+            log::info!("remote: starting test server {}", server.display());
+            match Connection::spawn(SpawnSpec::direct(server), conn_waker) {
+                Ok(c) => send(Boot::Spawned(c)),
+                Err(e) => send(Boot::Failed(format!("{e:#}"))),
+            }
+        }
+        Authority::Wsl(distro) => {
+            let r = std::thread::Builder::new().name("ferrum-remote-boot".into()).spawn(move || bootstrap_wsl(distro, send, conn_waker));
+            if let Err(e) = r {
+                log::error!("remote: cannot start the bootstrap thread: {e}");
+            }
+        }
+    }
+}
+
+/// Find the distribution, make sure our server is installed in it, start it.
+fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker) {
+    use ferrum_remote::bootstrap::{Installer, WslExe, build_id};
+    let runner = WslExe;
+    let t0 = Instant::now();
+    let distro = match distro {
+        Some(d) => d,
+        None => match Installer::new(&runner, "").distros() {
+            Ok(list) => match list.iter().find(|d| d.default).or(list.first()) {
+                Some(d) => d.name.clone(),
+                None => return send(Boot::Failed("no WSL distribution is installed (wsl.exe --install)".into())),
+            },
+            Err(e) => return send(Boot::Failed(e.to_string())),
+        },
+    };
+    send(Boot::Distro(distro.clone()));
+    let installer = Installer::new(&runner, &distro);
+    // Development builds can point at a server that is already in the distro.
+    let path = if let Some(p) = std::env::var("FERRUM_WSL_SERVER").ok().filter(|p| p.starts_with('/')) {
+        log::info!("remote: using FERRUM_WSL_SERVER={p}");
+        p
+    } else {
+        let bin = match bundle::server_binary() {
+            Ok(b) => b,
+            Err(e) => return send(Boot::Failed(e)),
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        let id = build_id(version, &bin);
+        match installer.probe(&id) {
+            Ok(p) if p.installed.as_ref().is_some_and(|(size, _)| *size == bin.len() as u64) => {}
+            Ok(_) => send(Boot::Installing),
+            Err(e) => return send(Boot::Failed(e.to_string())),
+        }
+        match installer.ensure(version, &bin) {
+            Ok(p) => p,
+            Err(e) => return send(Boot::Failed(e.to_string())),
+        }
+    };
+    // `ferrum .` from a WSL shell: `~/.ferrum-server/bin/ferrum` runs this executable through
+    // interop. Best effort (a failure only means no launcher); never touches rc files.
+    if let Some(exe) = std::env::current_exe().ok().and_then(|e| ferrum_remote::path::windows_to_wsl(&e.to_string_lossy(), &distro, "/mnt/")) {
+        match installer.install_launcher(&exe.display()) {
+            // The default install root: `$HOME/.ferrum-server/bin`.
+            Ok(_) => send(Boot::Launcher(ferrum_remote::bootstrap::launcher_path_hint(""))),
+            Err(e) => log::warn!("remote: launcher not installed: {e}"),
+        }
+    }
+    log::info!("remote: server for {distro} at {path} ({} ms)", t0.elapsed().as_millis());
+    match Connection::spawn(SpawnSpec::wsl(&distro, &path), conn_waker) {
+        Ok(c) => send(Boot::Spawned(c)),
+        Err(e) => send(Boot::Failed(format!("{e:#}"))),
+    }
+}
+
+/// Drain the connection manager (called from `Workbench::on_wake`). Returns true when
+/// something visible changed.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut changed = false;
+    // Bootstrap progress.
+    let boot: Vec<Boot> = match wb.host.remote() {
+        Some(r) => r.boot.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default(),
+        None => return false,
+    };
+    for b in boot {
+        changed = true;
+        let Some(r) = wb.host.remote_mut() else { break };
+        match b {
+            Boot::Distro(d) => r.distro = d,
+            Boot::Installing => r.phase = Phase::Installing,
+            Boot::Launcher(hint) => {
+                log::info!("remote: {hint}");
+                if !wb.store.state.dont_show.iter().any(|k| k == ui::DONT_SHOW_LAUNCHER) {
+                    wb.toasts.push_keyed(
+                        ui::TOAST_LAUNCHER,
+                        Level::Info,
+                        &hint,
+                        vec![crate::notify::ToastAction::new("Don't Show Again", "ferrum.remote.dontShowLauncherHint", serde_json::Value::Null)],
+                        false,
+                    );
+                }
+            }
+            Boot::Spawned(c) => {
+                r.phase = Phase::Connecting;
+                r.conn = Some(c);
+                r.boot = None;
+            }
+            Boot::Failed(why) => {
+                r.boot = None;
+                r.phase = Phase::Failed(why.clone());
+                let label = r.label();
+                log::error!("remote: {label}: {why}");
+                ui::show_failed(wb, &label, &why);
+            }
+        }
+    }
+    // Connection events.
+    let events = wb.host.remote().and_then(|r| r.conn.as_ref()).map(Connection::poll).unwrap_or_default();
+    for ev in events {
+        changed = true;
+        match ev {
+            ConnEvent::Connected(info) => connected(wb, cx, info),
+            ConnEvent::Disconnected { reason } => disconnected(wb, cx, reason),
+            ConnEvent::Reply { id, msg } => reply(wb, cx, id, msg),
+        }
+    }
+    changed |= watcher_events(wb, cx);
+    changed
+}
+
+fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
+    let Some(r) = wb.host.remote_mut() else { return };
+    let Some(conn) = r.conn.clone() else { return };
+    let was_reconnect = r.generation > 0;
+    r.phase = Phase::Connected;
+    r.generation += 1;
+    r.connected_at = Some(Instant::now());
+    log::info!(
+        "remote: connected to {} (server {} {}, pid {}, ready after {:?})",
+        r.label(),
+        info.version,
+        info.build_id,
+        info.pid,
+        conn.ready_after()
+    );
+    r.info = Some(info);
+    // Facts of the previous process are stale: the folder opens once both are new.
+    r.env = None;
+    r.facts = None;
+    let id = conn.next_id();
+    r.pending.insert(id, Pending::Env);
+    conn.request(id, Msg::EnvQuery(msg::EnvQuery { id }));
+    if let Some(f) = r.folder.clone() {
+        let id = conn.next_id();
+        r.pending.insert(id, Pending::Folder);
+        conn.request(id, Msg::PathQuery(msg::PathQuery { id, path: f, canonicalize: true }));
+    }
+    wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
+    if was_reconnect {
+        wb.notify(Level::Info, &format!("Reconnected to {}.", wb.host.label()));
+    }
+}
+
+fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
+    let Some(r) = wb.host.remote_mut() else { return };
+    // A failed handshake (incompatible server) is a connect failure, not a disconnect.
+    if r.phase != Phase::Connected {
+        r.phase = Phase::Failed(reason.clone());
+        let label = r.label();
+        ui::show_failed(wb, &label, &reason);
+        return;
+    }
+    r.phase = Phase::Disconnected(reason.clone());
+    r.pending.clear();
+    let label = r.label();
+    if let Some(ws) = wb.workspace.as_ref() {
+        let exp: Vec<RemotePath> = ws.tree.expanded_paths().iter().filter_map(|p| p.as_remote().cloned()).collect();
+        if let Some(r) = wb.host.remote_mut() {
+            r.restore_expanded = exp;
+        }
+    }
+    log::warn!("remote: disconnected from {label}: {reason}");
+    ui::show_disconnected(wb, &label);
+    wb.update_builtin_status();
+    cx.request_redraw();
+}
+
+fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
+    let Some(p) = wb.host.remote_mut().and_then(|r| r.pending.remove(&id)) else { return };
+    match (p, m) {
+        (Pending::Env, Msg::EnvInfo(e)) => {
+            log::info!(
+                "remote: {} {} ({}), user {}, shell {}, login environment {}",
+                e.os_pretty,
+                e.kernel,
+                e.libc,
+                e.user,
+                e.shell,
+                if e.login_env { "captured".to_string() } else { format!("not captured: {}", e.login_env_error.clone().unwrap_or_default()) }
+            );
+            if let Some(r) = wb.host.remote_mut() {
+                if r.distro.is_empty() && !e.distro.is_empty() {
+                    r.distro = e.distro.clone();
+                }
+                r.env = Some(e);
+            }
+            maybe_open_folder(wb, cx);
+        }
+        (Pending::Folder, Msg::PathInfo(info)) => {
+            let Some(r) = wb.host.remote_mut() else { return };
+            let asked = r.folder.clone().unwrap_or_default();
+            if info.kind != 2 {
+                let label = r.label();
+                r.folder = None;
+                wb.notify(Level::Error, &format!("'{}' is not a folder in {label}.", asked.display()));
+                return;
+            }
+            let canonical = info.canonical.clone().unwrap_or(asked);
+            r.facts = Some(crate::trust::remote_facts(&info, canonical.clone()));
+            r.folder = Some(canonical);
+            maybe_open_folder(wb, cx);
+        }
+        (Pending::Settings, Msg::SettingsLayer(l)) => {
+            if let Some(r) = wb.host.remote_mut() {
+                r.settings_pending = false;
+            }
+            apply_settings_layer(wb, cx, l);
+        }
+        (p, Msg::Error(e)) => {
+            log::warn!("remote: request {p:?} failed: {}", e.message);
+            if p == Pending::Folder {
+                let shown = wb.host.remote().and_then(|r| r.folder.clone()).map(|f| f.display().into_owned()).unwrap_or_default();
+                if let Some(r) = wb.host.remote_mut() {
+                    r.folder = None;
+                }
+                wb.notify(Level::Error, &format!("Could not open '{shown}': {}", e.message));
+            }
+            if p == Pending::Settings
+                && let Some(r) = wb.host.remote_mut()
+            {
+                r.settings_pending = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Open the remote folder once the environment and the folder facts are known.
+fn maybe_open_folder(wb: &mut Workbench, cx: &mut Cx) {
+    let Some(r) = wb.host.remote() else { return };
+    let (Some(_), Some(facts)) = (&r.env, &r.facts) else { return };
+    let root = facts.canonical.clone();
+    let reopen = wb.workspace.as_ref().is_some_and(|w| w.root == HostPath::Remote(root.clone()));
+    wb.open_remote_folder_now(cx, root, reopen);
+}
+
+/// Ask the server for the workspace settings layer of the open remote folder.
+pub fn request_settings(wb: &mut Workbench) {
+    let Some(r) = wb.host.remote_mut() else { return };
+    let (Some(conn), Some(root)) = (r.conn.clone().filter(|_| r.phase == Phase::Connected), r.folder.clone()) else { return };
+    let id = conn.next_id();
+    r.pending.insert(id, Pending::Settings);
+    r.settings_pending = true;
+    conn.request(id, Msg::SettingsQuery(msg::SettingsQuery { id, root }));
+}
+
+fn apply_settings_layer(wb: &mut Workbench, cx: &mut Cx, l: msg::SettingsLayer) {
+    let map = match serde_json::from_str::<serde_json::Value>(&l.json) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => {
+            log::warn!("remote: workspace settings are not a JSON object");
+            serde_json::Map::new()
+        }
+    };
+    if let Some(e) = &l.error {
+        wb.notify(Level::Error, &format!("Failed to parse workspace settings: {e}"));
+    }
+    if wb.settings.workspace_layer_external() == Some(&map) {
+        return;
+    }
+    wb.settings.set_workspace_layer_external(map);
+    wb.apply_settings(cx);
+}
+
+/// Remote watcher events: explorer, finder / git (unless the server feeds them itself),
+/// the workspace settings file.
+fn watcher_events(wb: &mut Workbench, _cx: &mut Cx) -> bool {
+    let Some(ws) = wb.workspace.as_mut() else { return false };
+    let Some(w) = ws.remote_watcher.as_ref() else { return false };
+    let events = w.poll();
+    if events.is_empty() {
+        return false;
+    }
+    ws.tree.apply_remote_events(&events);
+    ws.finder.apply_remote_events(&events);
+    ws.git.handle_remote_events(&events);
+    let settings_file = ws.root.as_remote().map(|r| r.join_str(".vscode/settings.json"));
+    let vscode_dir = ws.root.as_remote().map(|r| r.join_str(".vscode"));
+    if events.iter().any(|e| Some(&e.path) == settings_file.as_ref() || Some(&e.path) == vscode_dir.as_ref()) {
+        request_settings(wb);
+    }
+    false
+}
+
+/// Explicit reconnect ("Reconnect" on the banner, or the command).
+pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
+    let waker = wb.waker.clone();
+    let test_mode = wb.start.test_mode;
+    let Some(r) = wb.host.remote_mut() else { return };
+    if matches!(r.phase, Phase::Connected | Phase::Opening | Phase::Installing | Phase::Connecting) {
+        return;
+    }
+    wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
+    wb.toasts.dismiss_key(ui::TOAST_FAILED);
+    let Some(r) = wb.host.remote_mut() else { return };
+    // The old process is gone; its proxies stay dead and are replaced once connected.
+    if let Some(c) = r.conn.take() {
+        c.kill();
+    }
+    log::info!("remote: reconnecting to {}", r.label());
+    start(r, &waker, test_mode);
+    wb.update_builtin_status();
+    cx.request_redraw();
+}
+
+/// Stop the server at exit or when the window goes back to the local host.
+pub fn shutdown(host: &mut Host) {
+    if let Host::Remote(r) = host
+        && let Some(c) = r.conn.take()
+    {
+        c.shutdown();
+    }
+}

@@ -149,7 +149,7 @@ pub fn with_sidebar_of<T: 'static, R>(
 
 /// Supplies per-file decorations in the explorer (git status colors / badges).
 pub trait FileDecorationProvider {
-    fn decoration(&self, path: &std::path::Path) -> Option<FileDecoration>;
+    fn decoration(&self, path: &crate::host::HostPath) -> Option<FileDecoration>;
 }
 
 #[derive(Clone, Debug, PartialEq)]

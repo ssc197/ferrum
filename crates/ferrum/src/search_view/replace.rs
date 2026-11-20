@@ -12,6 +12,8 @@ pub enum ResultStamp {
     Doc { id: DocId, version: u64 },
     /// The file on disk (modification time + length) when it was searched.
     Disk(Option<FileStamp>),
+    /// A file inside WSL as the server reported it when it was searched.
+    Remote(Option<ferrum_remote::DiskStamp>),
 }
 
 /// One match to replace: 1-based line and the byte offset of the match start within that
@@ -32,7 +34,7 @@ pub struct Expect {
 
 #[derive(Clone, Debug)]
 pub struct FileJob {
-    pub path: PathBuf,
+    pub path: crate::host::HostPath,
     /// `None` = every match in the file.
     pub targets: Option<Vec<Expect>>,
     pub stamp: ResultStamp,
@@ -106,15 +108,18 @@ pub fn plan_replace(buf: &Buffer, q: &SearchQuery, replacement: &str, targets: O
     Ok((edits, refused))
 }
 
-/// Blocking: replace in files that are not open in the editor.
-pub fn replace_on_disk(q: &SearchQuery, replacement: &str, jobs: &[FileJob]) -> Vec<(PathBuf, Result<usize, String>)> {
+/// Blocking: replace in LOCAL files that are not open in the editor (remote files are
+/// rewritten by the server; they never reach this).
+pub fn replace_on_disk(q: &SearchQuery, replacement: &str, jobs: &[FileJob]) -> Vec<(crate::host::HostPath, Result<usize, String>)> {
     jobs.iter()
-        .map(|j| {
+        .filter_map(|j| Some((j, j.path.as_local()?.to_path_buf())))
+        .map(|(j, path)| {
+            let j = LocalJob { path, targets: j.targets.clone(), stamp: j.stamp };
             // The file must still be what was searched (cheap stat; no read).
             if let ResultStamp::Disk(Some(want)) = j.stamp
                 && FileStamp::of(&j.path) != Some(want)
             {
-                return (j.path.clone(), Err("file changed since the search".to_string()));
+                return (crate::host::HostPath::Local(j.path.clone()), Err("file changed since the search".to_string()));
             }
             let r = match &j.targets {
                 None => replace_in_files(q, replacement, std::slice::from_ref(&j.path))
@@ -134,9 +139,15 @@ pub fn replace_on_disk(q: &SearchQuery, replacement: &str, jobs: &[FileJob]) -> 
                     Ok(n)
                 }),
             };
-            (j.path.clone(), r)
+            (crate::host::HostPath::Local(j.path.clone()), r)
         })
         .collect()
+}
+
+struct LocalJob {
+    path: PathBuf,
+    targets: Option<Vec<Expect>>,
+    stamp: ResultStamp,
 }
 
 #[cfg(test)]
@@ -162,7 +173,7 @@ mod tests {
         let p = d.path().join("a.txt");
         std::fs::write(&p, "foo foo foo\nfoo\n").unwrap();
         let job = FileJob {
-            path: p.clone(),
+            path: crate::host::HostPath::Local(p.clone()),
             targets: Some(vec![Expect { target: Target { line: 1, start: Some(8) }, text: Some("foo".into()) }]),
             stamp: ResultStamp::Disk(FileStamp::of(&p)),
         };
@@ -189,7 +200,7 @@ mod tests {
         std::fs::write(&p, "foo\n").unwrap();
         let stamp = ResultStamp::Disk(FileStamp::of(&p));
         std::fs::write(&p, "foo bar longer\n").unwrap(); // length differs: stamp is stale
-        let job = FileJob { path: p.clone(), targets: None, stamp };
+        let job = FileJob { path: crate::host::HostPath::Local(p.clone()), targets: None, stamp };
         let r = replace_on_disk(&q("foo"), "X", &[job]);
         assert!(r[0].1.is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "foo bar longer\n");

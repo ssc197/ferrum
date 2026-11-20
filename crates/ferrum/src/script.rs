@@ -870,7 +870,17 @@ impl Workbench {
                 }
             }
         }
-        true
+        // The remote host: connecting, its folder / settings answers, read-only file loads.
+        if let Some(r) = self.host.remote() {
+            use crate::host::Phase;
+            if matches!(r.phase, Phase::Opening | Phase::Installing | Phase::Connecting) || r.settings_pending {
+                return false;
+            }
+            if r.phase == Phase::Connected && r.folder.is_some() && self.workspace.is_none() {
+                return false;
+            }
+        }
+        !crate::host::preview::busy(self)
     }
 
     /// JSON snapshot of the UI state for scripted tests.
@@ -1038,7 +1048,7 @@ impl Workbench {
             "theme": self.theme.name,
             "zoom": self.zoom_level,
             "editorFontSize": self.m.editor_font,
-            "workspace": self.workspace.as_ref().map(|w| w.root.to_string_lossy().into_owned()),
+            "workspace": self.workspace.as_ref().map(|w| w.root.display()),
             "notifications": self.toasts.list.iter().map(|t| t.message.clone()).collect::<Vec<_>>(),
             "status": self.status.items().iter().map(|i| i.text.clone()).collect::<Vec<_>>(),
             "statusById": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.text.clone()))).collect::<serde_json::Map<String, Value>>(),
@@ -1058,6 +1068,8 @@ impl Workbench {
         out["timers"] = json!(self.timers.list.iter().map(|t| t.1).collect::<Vec<_>>());
         out["journal"] = self.journal.dump(&self.docs);
         out["statusRects"] = Value::Object(status_rects);
+        out["remote"] = crate::host::ui::dump(self);
+        out["title"] = Value::from(self.window_title.clone());
         out
     }
 }

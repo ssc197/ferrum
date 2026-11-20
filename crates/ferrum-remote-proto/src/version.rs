@@ -6,13 +6,36 @@
 //! (a field's meaning changed, a message became mandatory); a client then refuses an older
 //! server and the bootstrap installs the matching one.
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// History: 1 = the first protocol. 2 = `PathInfo` identity fields (`ident`, `dev`, `ino`,
+/// `btime`, `mount_point`, `contains_mount`), `OpenFinder.server_events` /
+/// `OpenGit.server_events` (capability [`CAP_FS_SUBSCRIPTIONS`]). Both additive.
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
 /// features the server does not list).
-pub const CAPABILITIES: &[&str] =
-    &["fs", "tree", "watcher", "finder", "search", "replace", "git", "lsp", "terminal", "settings", "env", "tempdir"];
+pub const CAPABILITIES: &[&str] = &[
+    "fs",
+    "tree",
+    "watcher",
+    "finder",
+    "search",
+    "replace",
+    "git",
+    "lsp",
+    "terminal",
+    "settings",
+    "env",
+    "tempdir",
+    CAP_FS_SUBSCRIPTIONS,
+    CAP_PATH_IDENTITY,
+];
+
+/// The server honours `server_events` on `OpenFinder` / `OpenGit` (it feeds its own watcher
+/// events to them). A client must forward events itself to a server without it.
+pub const CAP_FS_SUBSCRIPTIONS: &str = "fs-subscriptions";
+/// `PathInfo` carries the identity fields (`ident` set when they are valid).
+pub const CAP_PATH_IDENTITY: &str = "path-identity";
 
 /// `Ok` when two peers can talk: each one's version is at least the other's minimum.
 pub fn check(own: (u16, u16), peer: (u16, u16)) -> Result<(), String> {

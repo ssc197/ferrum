@@ -1,5 +1,6 @@
 //! Keyboard, text, mouse and wheel handling for the terminal view.
 
+use crate::host::term::Answer;
 use super::{Tab, TerminalView, UiHit};
 use crate::menu::MenuEntry;
 use crate::statusbar::StatusItem;
@@ -10,6 +11,15 @@ use ferrum_term::{MouseEvent, MouseKind, SearchDirection, SelectionKind, TermKey
 /// Opens `uri` with `xdg-open` on a worker thread. Only `http` / `https` links are allowed
 /// (`mailto:` is refused: query parameters such as `attach=` make mail clients attach
 /// local files).
+/// The status text of a hovered link (an OSC 8 link names its real target).
+pub fn link_text(info: &ferrum_term::LinkInfo) -> String {
+    if info.is_osc8 && info.visible_text != info.uri {
+        format!("Ctrl+Click to open: {}  (shown as \"{}\")", info.uri, info.visible_text)
+    } else {
+        format!("Ctrl+Click to open: {}", info.uri)
+    }
+}
+
 pub fn open_uri(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
     let ok = ["http://", "https://"].iter().any(|s| lower.starts_with(s))
@@ -129,12 +139,15 @@ impl TerminalView {
 
     pub(crate) fn copy_selection(&mut self, cx: &mut Cx) -> bool {
         let Some(tab) = self.tabs.get(self.active) else { return false };
-        match tab.term.selection_text() {
+        // A remote terminal answers later (the clipboard is set then); its mirror says
+        // whether there is a selection to copy.
+        let remote_sel = tab.term.is_remote() && tab.term.has_selection();
+        match self.ask_selection(super::Ask::Copy) {
             Some(t) if !t.is_empty() => {
                 cx.clipboard_set(t);
                 true
             }
-            _ => false,
+            _ => remote_sel,
         }
     }
 
@@ -173,7 +186,12 @@ impl TerminalView {
                 t.term.search_clear();
                 t.find_match = None;
             } else {
-                t.find_match = t.term.search(&q, dir);
+                match t.term.search(&q, dir) {
+                    Answer::Now(m) => t.find_match = m,
+                    Answer::Later(id) => {
+                        t.asks.insert(id, super::Ask::Find);
+                    }
+                }
             }
         }
     }
@@ -290,12 +308,21 @@ impl TerminalView {
         if button == MouseButton::Left
             && mods.ctrl
             && !reporting
-            && let Some(info) = tab.term.link_info_at(row, col)
         {
-            if !open_uri(&info.uri) {
-                wb.notify(crate::notify::Level::Warning, "Only http and https links can be opened from the terminal.");
+            match tab.term.link_info_at(row, col) {
+                Answer::Now(Some(info)) => {
+                    if !open_uri(&info.uri) {
+                        wb.notify(crate::notify::Level::Warning, "Only http and https links can be opened from the terminal.");
+                    }
+                    return true;
+                }
+                Answer::Now(None) => {}
+                // Remote: the link (if any) is opened when the answer arrives.
+                Answer::Later(id) => {
+                    tab.asks.insert(id, super::Ask::OpenLink);
+                    return true;
+                }
             }
-            return true;
         }
         if reporting {
             if let Some(b) = term_button(button) {
@@ -367,18 +394,19 @@ impl TerminalView {
         }
         // Ctrl+hover: show the real link target in the status bar.
         let mut shown = false;
-        if mods.ctrl
-            && grid.contains(pos)
-            && tab.exited.is_none()
-            && let Some(info) = tab.term.link_info_at(row, col)
-        {
-            let text = if info.is_osc8 && info.visible_text != info.uri {
-                format!("Ctrl+Click to open: {}  (shown as \"{}\")", info.uri, info.visible_text)
-            } else {
-                format!("Ctrl+Click to open: {}", info.uri)
-            };
-            wb.status.set(StatusItem::new("terminal.link", text).left(-1000));
-            shown = true;
+        if mods.ctrl && grid.contains(pos) && tab.exited.is_none() {
+            match tab.term.link_info_at(row, col) {
+                Answer::Now(Some(info)) => {
+                    wb.status.set(StatusItem::new("terminal.link", link_text(&info)).left(-1000));
+                    shown = true;
+                }
+                Answer::Now(None) => {}
+                // Remote: the status item follows the answer.
+                Answer::Later(id) => {
+                    tab.asks.insert(id, super::Ask::HoverLink);
+                    shown = true;
+                }
+            }
         }
         if !shown && self.link_shown {
             wb.status.remove("terminal.link");

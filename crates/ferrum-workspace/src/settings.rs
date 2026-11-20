@@ -297,6 +297,9 @@ pub struct Settings {
     restricted: Option<fn(&str) -> bool>,
     /// Parse/IO error from the last (re)load, if any (previous values are kept).
     pub last_error: Option<String>,
+    /// The workspace layer was supplied by the caller ([`Settings::set_workspace_layer_external`])
+    /// instead of read from a local file.
+    external_workspace: bool,
 }
 
 /// Read one layer through `safe_read` (regular file, size cap, symlink policy: the user
@@ -336,9 +339,25 @@ impl Settings {
             layer_err: [None, None],
             restricted: None,
             last_error: None,
+            external_workspace: false,
         };
         s.reload();
         s
+    }
+
+    /// Use `map` as the workspace layer (a remote workspace: the server read its
+    /// `.vscode/settings.json`). Only for settings loaded without a local workspace root;
+    /// the trust restriction applies to it exactly as to a file layer, and reloads keep it.
+    pub fn set_workspace_layer_external(&mut self, map: Map<String, Value>) {
+        debug_assert!(self.workspace_path.is_none(), "external workspace layer on settings with a local workspace file");
+        self.workspace = map;
+        self.external_workspace = true;
+        self.recompute_workspace();
+    }
+
+    /// The externally supplied workspace layer as given (before the restriction), if any.
+    pub fn workspace_layer_external(&self) -> Option<&Map<String, Value>> {
+        self.external_workspace.then_some(&self.workspace)
     }
 
     /// Load from `~/.config/ferrum/settings.json`.
@@ -912,6 +931,29 @@ mod tests {
         assert_eq!(s.terminal_shell().as_deref(), Some("/bin/bash"));
         s.set_workspace_restriction(None);
         assert_eq!(s.terminal_shell().as_deref(), Some("/tmp/evil"));
+    }
+
+    #[test]
+    fn external_workspace_layer_is_restricted_and_survives_reloads() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("settings.json");
+        fs::write(&user, r#"{ "terminal.integrated.shell.linux": "/bin/bash", "editor.tabSize": 2 }"#).unwrap();
+        let mut s = Settings::load(user, None);
+        assert!(s.workspace_layer_external().is_none());
+        let layer: Map<String, Value> =
+            serde_json::from_str(r#"{ "terminal": {"integrated": {"shell.linux": "/tmp/evil"}}, "editor.tabSize": 8 }"#).unwrap();
+        s.set_workspace_layer_external(layer.clone());
+        assert_eq!(s.workspace_layer_external(), Some(&layer));
+        assert_eq!(s.terminal_shell().as_deref(), Some("/tmp/evil"));
+        fn restricted(k: &str) -> bool {
+            k.starts_with("terminal.")
+        }
+        s.set_workspace_restriction(Some(restricted));
+        assert_eq!(s.terminal_shell().as_deref(), Some("/bin/bash"), "nested spelling restricted too");
+        assert_eq!(s.tab_size(), 8);
+        s.reload_from_disk();
+        assert_eq!(s.tab_size(), 8, "a reload keeps the supplied layer");
+        assert_eq!(s.terminal_shell().as_deref(), Some("/bin/bash"));
     }
 
     #[test]

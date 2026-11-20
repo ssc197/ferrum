@@ -225,7 +225,7 @@ fn default_start(wb: &Workbench, doc: Option<DocId>) -> Option<PathBuf> {
     let file = doc.and_then(|d| wb.docs.get(d)).filter(|d| !d.is_virtual()).and_then(|d| d.path().map(Path::to_path_buf)).or_else(|| {
         wb.active_doc_view().and_then(|(d, _)| (!d.is_virtual()).then(|| d.path().map(Path::to_path_buf)).flatten())
     });
-    let ws = wb.workspace.as_ref().map(|w| w.root.clone());
+    let ws = wb.workspace.as_ref().and_then(|w| w.local_root());
     start_dir(file.as_deref(), ws.as_deref(), wb.store.state.last_dialog_dir.as_deref(), home().as_deref(), &|p| p.is_dir())
 }
 
@@ -277,7 +277,10 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         }
         return;
     }
-    if wb.settings.get_bool("files.simpleDialog.enable") {
+    // A remote (WSL) host: the system dialog cannot browse the distro's Linux paths
+    // reliably; the built-in dialog lists them through the server (Save As stays local).
+    let remote = wb.host.is_remote() && !matches!(purpose, Purpose::SaveAs(_));
+    if remote || wb.settings.get_bool("files.simpleDialog.enable") {
         simple::open(wb, cx, purpose, start.as_deref());
         return;
     }
@@ -292,7 +295,7 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         start_dir: start.clone(),
         filters: Vec::new(),
         parent: parent_of(cx),
-        forbidden_roots: wb.workspace.as_ref().map(|w| vec![w.root.clone()]).unwrap_or_default(),
+        forbidden_roots: wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| vec![r]).unwrap_or_default(),
         wsl_windows_picker: wb.settings.get_bool("ferrum.dialogs.wslWindowsPicker"),
     };
     match wb.dialogs.service.request(req) {

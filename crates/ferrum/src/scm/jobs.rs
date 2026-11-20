@@ -29,7 +29,7 @@ pub enum OpKind {
 pub enum JobResult {
     Op { kind: OpKind, result: Result<(), String> },
     Branches(Result<Vec<BranchEntry>, String>),
-    Diff { path: PathBuf, head: Option<String>, work: Option<String> },
+    Diff { path: crate::host::HostPath, head: Option<String>, work: Option<String> },
 }
 
 pub enum GutterMsg {
@@ -155,7 +155,7 @@ pub fn diff_inputs(root: PathBuf, path: PathBuf) -> JobResult {
     let head = git::head_content(&root, &path);
     let policy = ferrum_workspace::safe_read::ReadPolicy::config().with_max(GUTTER_MAX_BYTES as u64);
     let work = ferrum_workspace::safe_read::read_file(&path, &policy).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-    JobResult::Diff { path, head, work }
+    JobResult::Diff { path: crate::host::HostPath::Local(path), head, work }
 }
 
 fn norm(s: &str) -> String {

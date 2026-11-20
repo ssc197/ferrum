@@ -341,10 +341,10 @@ pub fn shutdown(wb: &mut Workbench) {
 
 /// Workspace root used for `path` (the open folder if it contains the file, else its directory).
 pub(crate) fn root_for(wb: &Workbench, path: &Path) -> PathBuf {
-    if let Some(ws) = &wb.workspace
-        && path.starts_with(&ws.root)
+    if let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root())
+        && path.starts_with(&root)
     {
-        return ws.root.clone();
+        return root;
     }
     path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -400,7 +400,7 @@ fn reconcile(wb: &mut Workbench) {
         // Trust is a property of the location: both the document's folder and the server
         // root must be trusted (the open folder's cached decision for its own root).
         let root_ok = match &wb.workspace {
-            Some(ws) if root == ws.root => wb.is_trusted(),
+            Some(ws) if ws.root.as_local() == Some(root.as_path()) => wb.is_trusted(),
             _ => crate::trust::code_allowed(&root),
         };
         // Rule 6: a server rooted at a folder that CONTAINS a folder recorded untrusted
@@ -470,7 +470,7 @@ pub fn wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut redraw = false;
     {
         let mut s = rc.borrow_mut();
-        s.root = wb.workspace.as_ref().map(|w| w.root.clone());
+        s.root = wb.workspace.as_ref().and_then(|w| w.local_root());
         if s.colors.theme_name != wb.theme.name {
             s.colors = diagnostics::Colors::from_theme(&wb.theme);
         }
@@ -703,7 +703,7 @@ fn handle_lsp_event(wb: &mut Workbench, cx: &mut Cx, server: ServerKey, event: L
                 .collect();
             let mut s = rc.borrow_mut();
             s.watchers.insert((server.clone(), id), globs);
-            if let (Some(w), Some(root)) = (s.fs_watcher.clone(), wb.workspace.as_ref().map(|w| w.root.clone()))
+            if let (Some(w), Some(root)) = (s.fs_watcher.clone(), wb.workspace.as_ref().and_then(|w| w.local_root()))
                 && s.watched_dirs.insert(root.clone())
             {
                 w.watch_dir(&root);

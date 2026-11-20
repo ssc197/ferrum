@@ -1,7 +1,8 @@
 //! Channel opening, and the smaller hosted services: watcher, finder, search, replace, git.
 
 use crate::conv::{self, events_in, np, rp};
-use crate::host::{Cx, Outbox, Service};
+use crate::host::{Cx, FsBatch, Outbox, Service};
+use crossbeam_channel::Receiver;
 use ferrum_remote_proto::msg::{self, FsEventW, Msg, code};
 use ferrum_workspace::git::{GitEvent, GitService, UntrackedPolicy};
 use ferrum_workspace::search::SearchEvent;
@@ -114,7 +115,11 @@ impl Service for WatchSvc {
     }
 
     fn on_wake(&mut self, cx: &Cx) {
-        for e in self.w.poll() {
+        let evs = self.w.poll();
+        // Server-side subscribers (finder / git with `server_events`) get every batch as the
+        // watcher reported it, before the per-client coalescing below.
+        cx.host.publish_fs(&evs);
+        for e in evs {
             self.add(e.path, e.kind);
         }
         // Coalesce while the client has not taken the previous batch.
@@ -140,6 +145,8 @@ pub struct FinderSvc {
     f: FileFinder,
     limit: usize,
     sent: Option<(u64, bool, usize)>,
+    /// Watcher events of this connection, when opened with `server_events`.
+    subs: Option<Receiver<FsBatch>>,
 }
 
 impl FinderSvc {
@@ -148,7 +155,8 @@ impl FinderSvc {
         if !root.is_dir() {
             return Err((code::NOT_FOUND, format!("{} is not a folder", o.root.display())));
         }
-        Ok(FinderSvc { f: FileFinder::new(root, cx.waker.clone()), limit: (o.limit as usize).clamp(1, 500), sent: None })
+        let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
+        Ok(FinderSvc { f: FileFinder::new(root, cx.waker.clone()), limit: (o.limit as usize).clamp(1, 500), sent: None, subs })
     }
 }
 
@@ -175,6 +183,13 @@ impl Service for FinderSvc {
     }
 
     fn on_wake(&mut self, cx: &Cx) {
+        if let Some(rx) = &self.subs {
+            // As the client's `apply_events` does: content changes do not change the index.
+            let evs: Vec<_> = rx.try_iter().flat_map(|b| b.to_vec()).filter(|e| e.kind != FsEventKind::Modified).collect();
+            if !evs.is_empty() {
+                self.f.apply_events(&evs);
+            }
+        }
         let now = (self.f.results_version(), self.f.is_indexing(), self.f.file_count());
         if self.sent == Some(now) || cx.link.queued(cx.chan) > 0 {
             return;
@@ -310,16 +325,39 @@ pub struct GitSvc {
     out: Outbox,
     /// Latest state not yet sent (replaced, never queued twice).
     state: Option<msg::GitState>,
+    /// Watcher events of this connection, when opened with `server_events`.
+    subs: Option<Receiver<FsBatch>>,
+    /// The login-shell environment was still being captured at open: apply it (and
+    /// refresh) on the wake that follows the capture.
+    env_pending: bool,
 }
 
 impl GitSvc {
     fn open(cx: &Cx, o: msg::OpenGit) -> GitSvc {
         let w = if o.watch { Watcher::new(cx.waker.clone()).ok() } else { None };
-        let g = GitService::new(np(&o.dir), cx.waker.clone(), w.clone());
+        // Git runs with the user's login-shell environment (PATH, SSH_AUTH_SOCK, credential
+        // helpers) as its base. The capture runs in the background from startup; if it is
+        // not done yet, git starts with the server's own environment and switches at the
+        // first wake after the capture finished (one helper thread blocks on it, bounded
+        // by `loginenv::WAIT`): the channel never waits for it.
+        let ready = crate::loginenv::wait(Duration::ZERO).is_some();
+        let g = GitService::new_with_env(np(&o.dir), cx.waker.clone(), w.clone(), crate::loginenv::git_env());
+        let mut env_pending = false;
+        if !ready {
+            let waker = cx.waker.clone();
+            env_pending = std::thread::Builder::new()
+                .name("ferrum-git-env".into())
+                .spawn(move || {
+                    crate::loginenv::wait(crate::loginenv::WAIT);
+                    waker();
+                })
+                .is_ok();
+        }
         if o.trusted {
             g.set_trusted(true);
         }
-        GitSvc { g, w, out: Outbox::default(), state: None }
+        let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
+        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending }
     }
 }
 
@@ -331,8 +369,23 @@ fn untracked(u: msg::UntrackedW) -> UntrackedPolicy {
     }
 }
 
+impl GitSvc {
+    /// Switch to the login environment once its capture is done (checked before every
+    /// message and wake, so whatever the client sends after the capture finished uses it).
+    fn apply_login_env(&mut self) {
+        if self.env_pending && crate::loginenv::wait(Duration::ZERO).is_some() {
+            self.env_pending = false;
+            if let Some(env) = crate::loginenv::git_env() {
+                self.g.set_env(Some(env));
+                self.g.refresh();
+            }
+        }
+    }
+}
+
 impl Service for GitSvc {
     fn on_msg(&mut self, cx: &Cx, m: Msg) {
+        self.apply_login_env();
         match m {
             Msg::GitSetTrusted(t) => self.g.set_trusted(t.trusted),
             Msg::GitRefresh(_) => self.g.refresh(),
@@ -359,8 +412,15 @@ impl Service for GitSvc {
     }
 
     fn on_wake(&mut self, cx: &Cx) {
+        self.apply_login_env();
         if let Some(w) = &self.w {
             let evs = w.poll();
+            if !evs.is_empty() {
+                self.g.handle_fs_events(&evs);
+            }
+        }
+        if let Some(rx) = &self.subs {
+            let evs: Vec<_> = rx.try_iter().flat_map(|b| b.to_vec()).collect();
             if !evs.is_empty() {
                 self.g.handle_fs_events(&evs);
             }

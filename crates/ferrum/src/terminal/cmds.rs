@@ -50,6 +50,12 @@ pub fn register_commands(r: &mut CommandRegistry) {
         show(wb, cx);
         with_view(wb, |v, _| v.request_new());
     }));
+    // VS Code's "Create New Integrated Terminal (Local)": a shell on this machine in a
+    // remote window (the same as Create New Terminal in a local one).
+    r.register(cmd("workbench.action.terminal.newLocal", "Create New Integrated Terminal (Local)", |wb, cx, _| {
+        show(wb, cx);
+        with_view(wb, |v, _| v.request_new_local());
+    }));
     r.register(cmd("workbench.action.terminal.focus", "Focus Terminal", |wb, cx, _| {
         show(wb, cx);
     }));
@@ -98,7 +104,8 @@ pub fn register_commands(r: &mut CommandRegistry) {
                 b.slice(s.range()).into_owned()
             }
         });
-        let from_term = with_view(wb, |v, _| v.active_tab().and_then(|t| t.term.selection_text())).flatten();
+        // A remote terminal's selection arrives later and is run then.
+        let from_term = with_view(wb, |v, _| v.ask_selection(super::Ask::RunSelected)).flatten();
         let Some(text) = from_editor.filter(|t| !t.is_empty()).or(from_term).filter(|t| !t.is_empty()) else { return };
         show(wb, cx);
         with_view(wb, |v, _| v.run_text(text));
@@ -262,7 +269,7 @@ pub fn invalidate_rows(wb: &mut Workbench) {
 
 /// App quit: take every shell out of the view so they can be shut down concurrently
 /// ([`Workbench::shutdown_services`]).
-pub fn take_terminals(wb: &mut Workbench) -> Vec<ferrum_term::Terminal> {
+pub fn take_terminals(wb: &mut Workbench) -> Vec<crate::host::term::HostTerminal> {
     with_view(wb, |v, _| v.tabs.drain(..).map(|t| t.term).collect()).unwrap_or_default()
 }
 

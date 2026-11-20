@@ -253,8 +253,8 @@ fn expected_for(wb: &Workbench, doc: DocId, version: Option<i32>) -> Result<Opti
 /// The roots a server's edit must stay inside: the open folder, else the root of the
 /// server that produced it.
 fn edit_roots(wb: &Workbench, primary: Option<(DocId, u64)>, reply: Option<&(ServerKey, ServerRequestId)>) -> Vec<PathBuf> {
-    if let Some(ws) = &wb.workspace {
-        return vec![ws.root.clone()];
+    if let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()) {
+        return vec![root];
     }
     if let Some((k, _)) = reply {
         return vec![k.root.clone()];

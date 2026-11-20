@@ -337,7 +337,8 @@ impl Workbench {
             .workspace
             .as_ref()
             .and_then(|w| w.root.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
+            // VS Code: `proj [WSL: Ubuntu]`.
+            .map(|n| if self.host.is_remote() { format!("{n} [{}]", self.host.label()) } else { n });
         let file = self.active_doc_view().map(|(d, _)| {
             let dirty = if d.is_dirty() { "● " } else { "" };
             format!("{dirty}{}", d.title())
@@ -346,6 +347,7 @@ impl Workbench {
             (Some(f), Some(d)) => format!("{f} - {d} - Ferrum"),
             (Some(f), None) => format!("{f} - Ferrum"),
             (None, Some(d)) => format!("{d} - Ferrum"),
+            (None, None) if self.host.is_remote() => format!("[{}] - Ferrum", self.host.label()),
             (None, None) => "Ferrum".into(),
         }
     }

@@ -257,7 +257,14 @@ fn command_items(wb: &Workbench, q: &str) -> Vec<QuickItem> {
 fn file_items(wb: &mut Workbench, text: &str) -> Option<Vec<QuickItem>> {
     let (query, _) = split_line_suffix(text.trim());
     let query = query.trim().to_string();
-    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    if let Some(why) = wb.host.offline() {
+        // The host's file index is out of reach: no results that look live.
+        if let Some(q) = wb.quick.as_mut() {
+            q.message = why;
+        }
+        return Some(Vec::new());
+    }
     if query.is_empty() {
         let mut v = Vec::new();
         for p in &wb.recent_files {
@@ -265,7 +272,7 @@ fn file_items(wb: &mut Workbench, text: &str) -> Option<Vec<QuickItem>> {
             v.push(QuickItem {
                 label: name,
                 description: desc,
-                id: p.to_string_lossy().into_owned(),
+                id: crate::host::path::item_id(&crate::host::HostPath::Local(p.clone())),
                 icon: Some(Icon::Files),
                 ..Default::default()
             });
@@ -284,11 +291,11 @@ fn file_items(wb: &mut Workbench, text: &str) -> Option<Vec<QuickItem>> {
     }
     let Some(ws) = wb.workspace.as_ref() else {
         // No folder: accept a typed path.
-        let p = PathBuf::from(&query);
+        let Some(p) = wb.host_path_arg(&query) else { return Some(Vec::new()) };
         return Some(vec![QuickItem {
             label: query.clone(),
             description: "open path".into(),
-            id: p.to_string_lossy().into_owned(),
+            id: crate::host::path::item_id(&p),
             ..Default::default()
         }]);
     };
@@ -338,7 +345,7 @@ fn file_items(wb: &mut Workbench, text: &str) -> Option<Vec<QuickItem>> {
             description: desc,
             highlights: hl,
             desc_highlights: dhl,
-            id: m.path.to_string_lossy().into_owned(),
+            id: crate::host::path::item_id(&m.path),
             icon: Some(Icon::Files),
             ..Default::default()
         });
@@ -449,19 +456,19 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx) {
         QuickMode::Files => {
             let (query, pos) = split_line_suffix(text.trim());
             let path = match item {
-                Some(it) => Some(PathBuf::from(it.id)),
-                None if !query.trim().is_empty() => {
+                Some(it) => crate::host::path::parse_item_id(&it.id),
+                None if !query.trim().is_empty() && !wb.host.is_remote() => {
                     let p = PathBuf::from(query.trim());
-                    let p = match (&wb.workspace, p.is_absolute()) {
-                        (Some(ws), false) => ws.root.join(p),
+                    let p = match (wb.workspace.as_ref().and_then(|w| w.local_root()), p.is_absolute()) {
+                        (Some(root), false) => root.join(p),
                         _ => p,
                     };
-                    p.exists().then_some(p)
+                    p.exists().then_some(crate::host::HostPath::Local(p))
                 }
                 None => None,
             };
             if let Some(p) = path {
-                wb.open_file(
+                wb.open_host_file(
                     cx,
                     &p,
                     OpenOptions {

@@ -1,0 +1,54 @@
+wait-for 90000 /remote/state == "connected"
+wait-for 30000 /workspace == "/tmp/ferrum-win-e2e/proj"
+assert-state /statusById/status.remote "WSL: Ubuntu"
+assert-state /title "proj [WSL: Ubuntu] - Ferrum"
+wait-for 10000 /modal/message contains "trust the authors"
+advance 500
+key escape
+wait-for 5000 /trust/decided == true
+wait-for 20000 /remote/tree contains "src/"
+assert-state /remote/settings/tabSize 7
+assert-state /remote/settings/shell null
+assert-state /remote/serverEvents true
+cmd workbench.view.explorer
+advance 500
+key down
+advance 500
+key right
+wait-for 20000 /remote/tree contains "src/main.rs"
+cmd workbench.action.quickOpen
+type main
+wait-for 20000 /quickInput/items contains "main.rs"
+advance 500
+key enter
+wait-for 20000 /active/text contains "needle one"
+advance 500
+key ctrl+shift+f
+type needle
+wait-state 20000 /sidebarViews/1/state/results 3
+wait-state 20000 /sidebarViews/1/state/status "done"
+wait-for 20000 /sidebarViews/2/state/changes contains "notes.txt"
+cmd git.stage {"path": "/tmp/ferrum-win-e2e/proj/notes.txt"}
+wait-for 20000 /sidebarViews/2/state/staged contains "notes.txt"
+cmd workbench.view.scm
+type commit from windows
+cmd git.commit
+wait-for 20000 /notifications contains "Committed."
+cmd workbench.action.terminal.toggleTerminal
+wait-for 30000 /panelViews/1/state/tabs/0/pid > 0
+type echo HELLO-$((6*7)) $WSL_DISTRO_NAME\n
+wait-term 20000 HELLO-42 Ubuntu
+dump-state OUT\remote-e2e-connected.json
+wait 3000
+dump-state OUT\remote-e2e-idle0.json
+wait 4000
+dump-state OUT\remote-e2e-idle1.json
+cmd workbench.test.remote.kill
+wait-for 20000 /remote/state == "disconnected"
+wait-for 5000 /notifications contains "Disconnected from WSL: Ubuntu"
+assert-state /statusById/status.remote "Disconnected from WSL: Ubuntu"
+click-toast Reconnect
+wait-for 90000 /remote/state == "connected"
+assert-state /remote/generation 2
+wait-for 20000 /remote/tree contains "src/main.rs"
+dump-state OUT\remote-e2e-final.json
