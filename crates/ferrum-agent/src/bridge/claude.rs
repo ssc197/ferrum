@@ -156,6 +156,31 @@ pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, view: Opt
     Ok(t)
 }
 
+/// For the project-configuration gate, which is shown BEFORE the first start: does this
+/// `claude` apply Ferrum's launch limits? From the probe cache only (never blocks):
+/// `None` = not probed in this process yet (run [`limits_probe_blocking`] on a background
+/// thread, then ask again); `Some(Err(text))` = the bridge will refuse to start it, with
+/// that text (version, what is missing, the two choices).
+pub fn limits_probe_cached(program: &std::path::Path, limits: &LaunchLimits) -> Option<Result<(), String>> {
+    let f = seam::probe_result(program, &[])?;
+    Some(limits_verdict(f, limits))
+}
+
+/// [`limits_probe_cached`], probing first if needed (`claude --help` / `--version`, bounded:
+/// at most ~30 s). Blocking: never on the UI thread. The seam reuses the cached result.
+pub fn limits_probe_blocking(program: &std::path::Path, limits: &LaunchLimits) -> Result<(), String> {
+    let f = seam::probe_cached(program, &[], &crate::registry::StdRunner);
+    limits_verdict(f, limits)
+}
+
+fn limits_verdict(f: Option<CliFeatures>, limits: &LaunchLimits) -> Result<(), String> {
+    let f = f.unwrap_or_default();
+    match launch::limits_refusal(&f, limits) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
 /// Things the bridge ignored, counted (for tests and diagnostics).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counters {

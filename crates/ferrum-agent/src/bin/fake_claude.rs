@@ -1,6 +1,10 @@
 //! A fake `claude` for tests: speaks Claude Code's stream-JSON protocol on stdin / stdout,
-//! driven by a script (`FAKE_CLAUDE_SCRIPT`, a JSON file). It records its argv and every
-//! line it receives to `FAKE_CLAUDE_LOG` (JSON lines) when set.
+//! driven by a script (`FAKE_CLAUDE_SCRIPT`, a JSON file; default `<argv0>.json`, so a
+//! `claude` link on a test's PATH finds its script). It records its argv and every line it
+//! receives to `FAKE_CLAUDE_LOG` (JSON lines; default `<argv0>.log` when the script is the
+//! default one). The probes Ferrum runs answer like 2.1.329: `--help` (the options the
+//! bridge needs; the script's `"help"` replaces the text), `--version`, `auth --help`,
+//! `auth status --json` (`"logged_in": false` in the script: signed out).
 //!
 //! Script:
 //! ```json
@@ -14,8 +18,12 @@
 //! events + the complete message), `{"ask": <can_use_tool request>, "id": "r1",
 //! "allow": [steps], "deny": [steps]}` (waits for the answer), `{"cancel_ask": "r1"}`,
 //! `{"wait_interrupt": [steps]}` (waits for an interrupt, then runs the steps, by default an
-//! interrupted result), `{"write": {"path", "content"}}`, `{"exit": code}`. A turn
-//! without its own `result` line ends with a success result.
+//! interrupted result), `{"write": {"path", "content"}}` (written without any tool call),
+//! `{"exit": code}`, lifecycle probes `{"pid": true}` / `{"pwd": true}` (text `agentpid:N`
+//! / `cwd:P`), `{"spawn_child": true}` / `{"spawn_detached": true}` (a `sleep` child, the
+//! latter in its own process group; text `child:N` / `detached:N`), `{"hang": true}` (stops
+//! reading stdin forever: a stalled CLI that never sees EOF). A turn without its own
+//! `result` line ends with a success result.
 
 use std::io::{BufRead, Write};
 
@@ -98,6 +106,35 @@ impl Fake {
             } else if let Some(c) = s.get("exit").and_then(Value::as_i64) {
                 let _ = self.out.flush();
                 std::process::exit(c as i32);
+            } else if let Some(n) = s.get("flood").and_then(Value::as_u64) {
+                // n streamed text deltas of one message
+                self.msg += 1;
+                let id = format!("msg_{}", self.msg);
+                self.emit(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id}},"parent_tool_use_id":null}));
+                for i in 0..n {
+                    self.emit(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{} ", i % 10)}},"parent_tool_use_id":null}));
+                }
+            } else if s.get("pid").is_some() {
+                steps.insert(0, json!({"text": format!("agentpid:{} ", std::process::id())}));
+            } else if s.get("pwd").is_some() {
+                steps.insert(0, json!({"text": format!("cwd:{} ", self.cwd)}));
+            } else if s.get("spawn_child").is_some() || s.get("spawn_detached").is_some() {
+                let mut c = std::process::Command::new("/bin/sleep");
+                c.arg("1000");
+                #[cfg(unix)]
+                if s.get("spawn_detached").is_some() {
+                    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+                }
+                if let Ok(c) = c.spawn() {
+                    let tag = if s.get("spawn_detached").is_some() { "detached" } else { "child" };
+                    steps.insert(0, json!({"text": format!("{tag}:{} ", c.id())}));
+                    std::mem::forget(c);
+                }
+            } else if s.get("hang").is_some() {
+                let _ = self.out.flush();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
             }
         }
         if !self.result_sent {
@@ -179,16 +216,60 @@ impl Fake {
     }
 }
 
-fn main() {
+/// What `claude --help` of 2.1.329 lists for the options the bridge uses.
+const HELP: &str = "Usage: claude [options] [command] [prompt]
+
+Options:
+  --add-dir <directories...>            More directories Claude can access
+  --append-system-prompt <prompt>       Add text to the end of the default
+  --disallowedTools, --disallowed-tools <tools...>
+  --include-partial-messages            Include partial message chunks
+  --model <model>                       Model for the current session
+  --output-format <format>              Output format (only works with --print)
+  --permission-mode <mode>              Permission mode to use for the session
+                                        (choices: \"acceptEdits\", \"auto\",
+                                        \"bypassPermissions\", \"manual\",
+                                        \"dontAsk\", \"plan\")
+  --permission-prompts <target>         Who answers permission prompts
+  --session-id <uuid>                   Use a specific session ID
+  --setting-sources <sources>           Comma-separated list of setting sources
+  --settings <file-or-json>             Settings file or JSON string to load
+  --strict-mcp-config                   Only use MCP servers from --mcp-config
+Commands:
+  auth                                  Manage authentication
+";
+
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let sid = after("--session-id").or_else(|| after("--resume")).unwrap_or_else(|| "no-session".into());
-    let script = std::env::var("FAKE_CLAUDE_SCRIPT")
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({}));
-    let log = std::env::var("FAKE_CLAUDE_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let default_script = std::env::var_os("FAKE_CLAUDE_SCRIPT").is_none();
+    let script_path = std::env::var("FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| format!("{argv0}.json"));
+    let script = std::fs::read_to_string(&script_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    // the probes Ferrum runs (detection, features)
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        ["--help"] => {
+            print!("{}", script.get("help").and_then(Value::as_str).unwrap_or(HELP));
+            return;
+        }
+        ["--version"] => {
+            println!("{} (Claude Code)", script.get("version").and_then(Value::as_str).unwrap_or("2.1.329"));
+            return;
+        }
+        ["auth", "--help"] => {
+            println!("Usage: claude auth [options] [command]\n\nCommands:\n  login\n  logout\n  status");
+            return;
+        }
+        ["auth", "status", ..] => {
+            println!("{}", json!({"loggedIn": script.get("logged_in").and_then(Value::as_bool).unwrap_or(true)}));
+            return;
+        }
+        _ => {}
+    }
+    let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));
+    let log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume") };
     f.log(json!({ "argv": args, "pid": std::process::id() }));

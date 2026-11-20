@@ -143,10 +143,14 @@ pub fn limits_refusal(features: &CliFeatures, limits: &LaunchLimits) -> Option<S
         return None;
     }
     let version = features.version.as_deref().map(|v| format!("Claude Code {v}")).unwrap_or_else(|| "The installed Claude Code".into());
-    let how = if features.detected { "does not offer" } else { "could not be checked for (Ferrum could not read `claude --help`)" };
+    let flags = missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+    let what = if features.detected {
+        format!("{version} does not offer {flags}")
+    } else {
+        format!("Ferrum could not read `claude --help`, so it cannot tell whether {} offers {flags}", version.replace("The installed", "the installed"))
+    };
     Some(format!(
-        "{version} {how} {}, which Ferrum needs to keep this folder's own settings, hooks and MCP servers (.claude/settings*.json, .mcp.json) from loading. Ferrum did not start it. Either: Update Claude Code (`claude update`), or turn on the user setting `ferrum.agent.claude.projectSettings` to run Claude Code with the project's settings, hooks and MCP servers.",
-        missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+        "{what}, which Ferrum needs to keep this folder's own settings, hooks and MCP servers (.claude/settings*.json, .mcp.json) from loading. Ferrum did not start it. Either: Update Claude Code (`claude update`), or turn on the user setting `ferrum.agent.claude.projectSettings` to run Claude Code with the project's settings, hooks and MCP servers."
     ))
 }
 
@@ -415,7 +419,7 @@ Commands:
         assert!(limits_refusal(&nothing, &open).unwrap().contains("`--settings`"));
         // assumed (not read) features never count as support
         let assumed = CliFeatures::default();
-        assert!(limits_refusal(&assumed, &LaunchLimits::default()).unwrap().contains("could not be checked"));
+        assert!(limits_refusal(&assumed, &LaunchLimits::default()).unwrap().contains("could not read `claude --help`"));
         assert_eq!(limits_refusal(&assumed, &LaunchLimits { user_settings_only: false, no_hooks: false, ..Default::default() }), None);
     }
 
