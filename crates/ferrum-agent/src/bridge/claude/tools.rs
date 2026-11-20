@@ -1,0 +1,411 @@
+//! Claude Code tool calls → ACP tool calls: kind, title, locations, content (diffs are
+//! built from the tool INPUT: Claude Code sends no diff on the wire), plans from
+//! TodoWrite, and tool results → `tool_call_update`.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+/// Caps for what the bridge forwards.
+pub const MAX_OUTPUT_TEXT: usize = 64 * 1024;
+pub const MAX_DIFF_TEXT: usize = 4 << 20;
+pub const MAX_TITLE: usize = 300;
+pub const MAX_RAW: usize = 48 * 1024;
+
+pub fn cap(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut end = n;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// Make control and bidirectional characters harmless in one-line text (titles).
+pub fn one_line(s: &str, n: usize) -> String {
+    let first = s.lines().next().unwrap_or("");
+    let more = s.lines().nth(1).is_some();
+    let cleaned: String = first.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut t = cap(cleaned.trim(), n);
+    if more {
+        t.push_str(" …");
+    }
+    t
+}
+
+/// Strip ANSI escapes and other control characters except newlines and tabs.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while let Some(&d) = it.peek() {
+                    it.next();
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+/// A path the tool named, made absolute against the session cwd.
+pub fn abs_path(cwd: &Path, p: &str) -> PathBuf {
+    let p = Path::new(p);
+    if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+}
+
+fn raw_input(input: &Value) -> Value {
+    let n = serde_json::to_vec(input).map(|b| b.len()).unwrap_or(usize::MAX);
+    if n > MAX_RAW {
+        // keep the small fields (paths, commands), drop the big texts
+        let mut o = serde_json::Map::new();
+        if let Some(m) = input.as_object() {
+            for (k, v) in m {
+                let small = serde_json::to_vec(v).map(|b| b.len() <= 4096).unwrap_or(false);
+                if small {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        o.insert("_ferrum".into(), json!("large fields dropped"));
+        Value::Object(o)
+    } else {
+        input.clone()
+    }
+}
+
+fn text_content(t: &str) -> Value {
+    json!({ "type": "content", "content": { "type": "text", "text": t } })
+}
+
+fn diff(path: &Path, old: Option<&str>, new: &str) -> Value {
+    let mut d = json!({ "type": "diff", "path": path.to_string_lossy(), "newText": cap(new, MAX_DIFF_TEXT) });
+    if let Some(o) = old {
+        d["oldText"] = json!(cap(o, MAX_DIFF_TEXT));
+    }
+    d
+}
+
+/// What a tool_use becomes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mapped {
+    /// An ACP tool call: the fields of a `tool_call` update (without `sessionUpdate`).
+    Call { fields: Value, kind: &'static str },
+    /// TodoWrite: an ACP plan (entries), no tool call.
+    Plan(Value),
+}
+
+/// Map one Claude Code tool_use (`name`, `input`) with id `id`.
+pub fn map_tool_use(id: &str, name: &str, input: &Value, cwd: &Path, parent: Option<&str>) -> Mapped {
+    let path_of = |k: &str| s(input, k).map(|p| abs_path(cwd, p));
+    let loc = |p: &Path, line: Option<u64>| {
+        let mut l = json!({ "path": p.to_string_lossy() });
+        if let Some(n) = line.filter(|n| *n > 0) {
+            l["line"] = json!(n);
+        }
+        l
+    };
+    let mut content: Vec<Value> = Vec::new();
+    let mut locations: Vec<Value> = Vec::new();
+    let (kind, title): (&'static str, String) = match name {
+        "Read" => {
+            let p = path_of("file_path");
+            let off = input.get("offset").and_then(Value::as_u64);
+            let lim = input.get("limit").and_then(Value::as_u64);
+            if let Some(p) = &p {
+                locations.push(loc(p, off));
+            }
+            let range = match (off, lim) {
+                (Some(o), Some(l)) => format!(" (lines {}-{})", o, o + l.saturating_sub(1)),
+                (Some(o), None) => format!(" (from line {o})"),
+                _ => String::new(),
+            };
+            ("read", format!("Read {}{range}", p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()))
+        }
+        "LS" => {
+            let p = path_of("path");
+            if let Some(p) = &p {
+                locations.push(loc(p, None));
+            }
+            ("search", format!("List {}", p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()))
+        }
+        "Glob" => {
+            if let Some(p) = path_of("path") {
+                locations.push(loc(&p, None));
+            }
+            ("search", format!("Find files {}", s(input, "pattern").unwrap_or("")))
+        }
+        "Grep" => {
+            if let Some(p) = path_of("path") {
+                locations.push(loc(&p, None));
+            }
+            ("search", format!("Search for {}", s(input, "pattern").unwrap_or("")))
+        }
+        "Edit" => {
+            let p = path_of("file_path").unwrap_or_default();
+            locations.push(loc(&p, None));
+            content.push(diff(&p, Some(s(input, "old_string").unwrap_or("")), s(input, "new_string").unwrap_or("")));
+            ("edit", format!("Edit {}", p.display()))
+        }
+        "MultiEdit" => {
+            let p = path_of("file_path").unwrap_or_default();
+            locations.push(loc(&p, None));
+            if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+                for e in edits.iter().take(256) {
+                    content.push(diff(&p, Some(s(e, "old_string").unwrap_or("")), s(e, "new_string").unwrap_or("")));
+                }
+            }
+            ("edit", format!("Edit {}", p.display()))
+        }
+        "Write" => {
+            let p = path_of("file_path").unwrap_or_default();
+            locations.push(loc(&p, None));
+            content.push(diff(&p, None, s(input, "content").unwrap_or("")));
+            ("edit", format!("Write {}", p.display()))
+        }
+        "NotebookEdit" => {
+            let p = path_of("notebook_path").unwrap_or_default();
+            locations.push(loc(&p, None));
+            content.push(diff(&p, None, s(input, "new_source").unwrap_or("")));
+            ("edit", format!("Edit notebook {}", p.display()))
+        }
+        "Bash" => {
+            let cmd = s(input, "command").unwrap_or("");
+            if let Some(d) = s(input, "description").filter(|d| !d.is_empty()) {
+                content.push(text_content(&cap(d, 4096)));
+            }
+            ("execute", one_line(cmd, MAX_TITLE))
+        }
+        "BashOutput" | "KillShell" | "KillBash" => ("execute", format!("{name} {}", s(input, "bash_id").or(s(input, "shell_id")).unwrap_or(""))),
+        "WebFetch" => ("fetch", format!("Fetch {}", s(input, "url").unwrap_or(""))),
+        "WebSearch" => ("fetch", format!("Search the web: {}", s(input, "query").unwrap_or(""))),
+        "Task" | "Agent" => {
+            if let Some(pr) = s(input, "prompt") {
+                content.push(text_content(&cap(pr, 8192)));
+            }
+            ("think", format!("Subagent: {}", s(input, "description").unwrap_or(s(input, "subagent_type").unwrap_or("task"))))
+        }
+        "ExitPlanMode" => {
+            if let Some(pl) = s(input, "plan") {
+                content.push(text_content(&cap(pl, MAX_OUTPUT_TEXT)));
+            }
+            ("switch_mode", "Ready to code: leave plan mode".into())
+        }
+        "EnterPlanMode" => ("switch_mode", "Enter plan mode".into()),
+        "TodoWrite" => {
+            let entries: Vec<Value> = input
+                .get("todos")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .take(512)
+                        .map(|t| {
+                            let status = match s(t, "status") {
+                                Some("in_progress") => "in_progress",
+                                Some("completed") => "completed",
+                                _ => "pending",
+                            };
+                            json!({ "content": cap(s(t, "content").unwrap_or(""), 4096), "priority": "medium", "status": status })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Mapped::Plan(json!(entries));
+        }
+        n if n.starts_with("mcp__") => {
+            let mut it = n.trim_start_matches("mcp__").splitn(2, "__");
+            let server = it.next().unwrap_or("");
+            let tool = it.next().unwrap_or("");
+            content.push(text_content(&cap(&serde_json::to_string_pretty(input).unwrap_or_default(), 4096)));
+            ("other", format!("MCP {server}: {tool}"))
+        }
+        other => {
+            content.push(text_content(&cap(&serde_json::to_string_pretty(input).unwrap_or_default(), 4096)));
+            ("other", other.to_string())
+        }
+    };
+    let mut title = one_line(&title, MAX_TITLE);
+    if parent.is_some() {
+        title = format!("↳ {title}");
+    }
+    let mut fields = json!({
+        "toolCallId": id,
+        "title": title,
+        "name": cap(name, 200),
+        "kind": kind,
+        "status": "pending",
+        "rawInput": raw_input(input),
+    });
+    if !content.is_empty() {
+        fields["content"] = json!(content);
+    }
+    if !locations.is_empty() {
+        fields["locations"] = json!(locations);
+    }
+    if let Some(p) = parent {
+        fields["_meta"] = json!({ "claudeCode": { "parentToolUseId": p } });
+    }
+    Mapped::Call { fields, kind }
+}
+
+/// The text of a tool_result `content` (a string or a list of blocks).
+pub fn result_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(a)) => {
+            let mut out = String::new();
+            for b in a.iter().take(256) {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(b.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                    Some("image") => out.push_str("[image]"),
+                    _ => {}
+                }
+                if out.len() > MAX_OUTPUT_TEXT {
+                    break;
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// The `tool_call_update` fields for a tool result. `kind` is the mapped kind of the call
+/// (edits keep their diff; their output text is not shown in place of it).
+pub fn map_tool_result(id: &str, kind: Option<&str>, name: Option<&str>, is_error: bool, text: &str, structured: Option<&Value>, cwd: &Path) -> Value {
+    let mut u = json!({ "toolCallId": id, "status": if is_error { "failed" } else { "completed" } });
+    let edit = kind == Some("edit");
+    if edit && !is_error {
+        // Write of an existing file: the structured result carries the original text.
+        if name == Some("Write")
+            && let Some(st) = structured
+            && let (Some(p), Some(orig), Some(new)) = (s(st, "filePath"), s(st, "originalFile"), s(st, "content"))
+        {
+            u["content"] = json!([diff(&abs_path(cwd, p), Some(orig), new)]);
+        }
+    } else if !text.is_empty() {
+        u["content"] = json!([text_content(&cap(&strip_ansi(text), MAX_OUTPUT_TEXT))]);
+    }
+    if is_error && edit {
+        u["content"] = json!([text_content(&cap(&strip_ansi(text), MAX_OUTPUT_TEXT))]);
+    }
+    if let Some(st) = structured {
+        let n = serde_json::to_vec(st).map(|b| b.len()).unwrap_or(usize::MAX);
+        if n <= MAX_RAW {
+            u["rawOutput"] = st.clone();
+        }
+    }
+    u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, input: Value) -> (Value, &'static str) {
+        match map_tool_use("tu1", name, &input, Path::new("/w"), None) {
+            Mapped::Call { fields, kind } => (fields, kind),
+            Mapped::Plan(_) => panic!("plan"),
+        }
+    }
+
+    #[test]
+    fn kinds_titles_locations() {
+        let cases = [
+            ("Read", json!({"file_path":"/w/a.rs","offset":10,"limit":5}), "read", "Read /w/a.rs (lines 10-14)"),
+            ("Glob", json!({"pattern":"**/*.rs"}), "search", "Find files **/*.rs"),
+            ("Grep", json!({"pattern":"fn main","path":"src"}), "search", "Search for fn main"),
+            ("LS", json!({"path":"/w"}), "search", "List /w"),
+            ("Bash", json!({"command":"cargo test\n--all","description":"run tests"}), "execute", "cargo test …"),
+            ("WebFetch", json!({"url":"https://x.y"}), "fetch", "Fetch https://x.y"),
+            ("WebSearch", json!({"query":"rust"}), "fetch", "Search the web: rust"),
+            ("Task", json!({"description":"look around","prompt":"p"}), "think", "Subagent: look around"),
+            ("mcp__gh__list_prs", json!({"repo":"r"}), "other", "MCP gh: list_prs"),
+            ("Mystery", json!({"x":1}), "other", "Mystery"),
+        ];
+        for (name, input, kind, title) in cases {
+            let (f, k) = call(name, input);
+            assert_eq!(k, kind, "{name}");
+            assert_eq!(f["title"], title, "{name}");
+            assert_eq!(f["toolCallId"], "tu1");
+        }
+        let (f, _) = call("Read", json!({"file_path":"/w/a.rs","offset":10}));
+        assert_eq!(f["locations"], json!([{"path":"/w/a.rs","line":10}]));
+        let (f, _) = call("Grep", json!({"pattern":"x","path":"src"}));
+        assert_eq!(f["locations"][0]["path"], "/w/src", "relative paths are made absolute against the cwd");
+        let (f, _) = call("Mystery", json!({"x":1}));
+        assert!(f["content"][0]["content"]["text"].as_str().unwrap().contains("\"x\": 1"));
+    }
+
+    #[test]
+    fn edits_carry_real_paths_and_diffs() {
+        let (f, k) = call("Edit", json!({"file_path":"/w/a.txt","old_string":"hello","new_string":"goodbye"}));
+        assert_eq!(k, "edit");
+        assert_eq!(f["content"], json!([{"type":"diff","path":"/w/a.txt","oldText":"hello","newText":"goodbye"}]));
+        assert_eq!(f["locations"], json!([{"path":"/w/a.txt"}]));
+        let (f, _) = call("MultiEdit", json!({"file_path":"b.txt","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}));
+        assert_eq!(f["content"].as_array().unwrap().len(), 2);
+        assert_eq!(f["content"][1]["path"], "/w/b.txt");
+        let (f, _) = call("Write", json!({"file_path":"/w/n.txt","content":"hi\n"}));
+        assert_eq!(f["content"], json!([{"type":"diff","path":"/w/n.txt","newText":"hi\n"}]));
+        let (f, _) = call("NotebookEdit", json!({"notebook_path":"/w/n.ipynb","new_source":"x=1"}));
+        assert_eq!(f["kind"], "edit");
+        assert_eq!(f["content"][0]["newText"], "x=1");
+        // a Write of an existing file: the result supplies the old text
+        let u = map_tool_result("tu1", Some("edit"), Some("Write"), false, "ok", Some(&json!({"type":"update","filePath":"/w/n.txt","content":"new","originalFile":"old"})), Path::new("/w"));
+        assert_eq!(u["content"][0]["oldText"], "old");
+        assert_eq!(u["status"], "completed");
+        // an edit's output text does not replace its diff
+        let u = map_tool_result("tu1", Some("edit"), Some("Edit"), false, "The file has been updated", None, Path::new("/w"));
+        assert!(u.get("content").is_none());
+        let u = map_tool_result("tu1", Some("edit"), Some("Edit"), true, "String not found", None, Path::new("/w"));
+        assert_eq!(u["status"], "failed");
+        assert_eq!(u["content"][0]["content"]["text"], "String not found");
+    }
+
+    #[test]
+    fn todo_write_is_a_plan_and_results_are_text() {
+        let m = map_tool_use("t", "TodoWrite", &json!({"todos":[{"content":"a","status":"completed","activeForm":"A"},{"content":"b","status":"weird"}]}), Path::new("/w"), None);
+        assert_eq!(m, Mapped::Plan(json!([{"content":"a","priority":"medium","status":"completed"},{"content":"b","priority":"medium","status":"pending"}])));
+        assert_eq!(result_text(Some(&json!([{"type":"text","text":"a"},{"type":"text","text":"b"}]))), "a\nb");
+        assert_eq!(result_text(Some(&json!("plain"))), "plain");
+        let u = map_tool_result("t", Some("execute"), Some("Bash"), false, "\u{1b}[31mred\u{1b}[0m out", None, Path::new("/w"));
+        assert_eq!(u["content"][0]["content"]["text"], "red out");
+        let big = "x".repeat(MAX_OUTPUT_TEXT * 2);
+        let u = map_tool_result("t", Some("read"), Some("Read"), false, &big, None, Path::new("/w"));
+        assert!(u["content"][0]["content"]["text"].as_str().unwrap().len() <= MAX_OUTPUT_TEXT + 4);
+    }
+
+    #[test]
+    fn subagent_calls_are_marked_and_big_inputs_trimmed() {
+        let m = map_tool_use("t", "Read", &json!({"file_path":"/w/a"}), Path::new("/w"), Some("parent1"));
+        let Mapped::Call { fields, .. } = m else { panic!() };
+        assert!(fields["title"].as_str().unwrap().starts_with("↳ "));
+        assert_eq!(fields["_meta"]["claudeCode"]["parentToolUseId"], "parent1");
+        let (f, _) = call("Write", json!({"file_path":"/w/big","content":"y".repeat(MAX_RAW * 2)}));
+        assert_eq!(f["rawInput"]["file_path"], "/w/big");
+        assert!(f["rawInput"].get("content").is_none());
+        assert_eq!(one_line("a\u{202e}b\u{7}c", 10), "a\u{202e}b c");
+    }
+}
