@@ -61,7 +61,7 @@ pub fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
         // No real adapters: detection of the built-ins finds nothing (fast, deterministic).
-        .env("PATH", "/usr/bin:/bin");
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
     let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
