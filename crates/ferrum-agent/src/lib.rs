@@ -12,7 +12,8 @@
 //!   bounded coalescing event queue.
 //! * [`registry`]: declarative agent entries (Claude Code, Codex, user-defined), detection.
 //! * [`bridge`]: built-in translators that present a native agent CLI as an ACP agent.
-//! * [`policy`], [`host`]: the safety layer between agent requests and the editor.
+//! * [`policy`], [`host`], [`command_class`]: the safety layer between agent requests and
+//!   the editor; command risk classification.
 //! * [`runtime`]: sessions, prompt turns (one `GroupId` per turn), tool calls,
 //!   permissions, run control; ties connection + policy + host together.
 //! * [`activity`], [`follow`], [`presence`], [`audit`], [`replay`], [`catchup`]: what the
@@ -26,6 +27,7 @@ pub mod activity;
 pub mod audit;
 pub mod bridge;
 pub mod catchup;
+pub mod command_class;
 pub mod connection;
 pub mod diff;
 pub mod follow;
@@ -42,6 +44,7 @@ pub mod registry;
 pub mod replay;
 pub mod review;
 pub mod runtime;
+pub mod sha256;
 pub mod transport;
 pub mod util;
 
