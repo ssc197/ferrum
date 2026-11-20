@@ -244,6 +244,9 @@ struct DocJ {
     seg_failed: bool,
     /// The saved record of the save in flight, once durable ([`SaveHook::recorded`]).
     saved: Arc<Mutex<Option<(u64, u128)>>>,
+    /// The user decided about an undecided restore by saving it explicitly: its held
+    /// original goes once a save is DURABLE (`Reason::Saved` in [`Journal::disk_synced`]).
+    keep_on_save: bool,
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -1495,10 +1498,17 @@ impl Journal {
         // The damaged original of an undecided restore goes only with the user's press.
         let held = std::mem::take(&mut j.held_original);
         j.damaged_origin = 0;
-        if let (Some(tx), Some(r @ Reason::User(_))) = (&tx, &reason)
+        // (An explicit save was the user's Keep: the original goes now that it is durable.)
+        let keep = std::mem::take(&mut j.keep_on_save);
+        let held_reason = match &reason {
+            Some(r @ Reason::User(_)) => Some(r.clone()),
+            Some(Reason::Saved(_)) if keep => Some(Reason::User(UserProof::pressed(Choice::Keep))),
+            _ => None,
+        };
+        if let (Some(tx), Some(r)) = (&tx, held_reason)
             && !held.is_empty()
         {
-            let _ = tx.send(Msg::Remove { files: held, reason: r.clone() });
+            let _ = tx.send(Msg::Remove { files: held, reason: r });
         }
         let mut fresh = None;
         if j.seg.take().is_some()
@@ -1704,6 +1714,18 @@ impl Journal {
             let _ = tx.send(Msg::Remove { files: held, reason: Reason::User(UserProof::pressed(Choice::Keep)) });
         }
         self.note_edit(doc);
+    }
+
+    /// An explicit save of a restored document is the user's decision (Keep): it is no longer
+    /// undecided, but a damaged original it holds goes only when a save of it is DURABLE
+    /// (a save that fails leaves it).
+    pub fn decide_by_save(&mut self, doc: DocId) {
+        self.undecided.remove(&doc);
+        if let Some(j) = self.docs.get_mut(&doc)
+            && !j.held_original.is_empty()
+        {
+            j.keep_on_save = true;
+        }
     }
 
     /// Before [`Journal::adopt`] of a restore from damaged recovery data (`origin` != 0):

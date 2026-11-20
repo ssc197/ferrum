@@ -258,3 +258,34 @@ fn moved_restores_only_missing_files_and_keep_the_original_until_decided() {
         assert!(std::fs::read_dir(&old_dir).into_iter().flatten().flatten().any(|x| x.path().extension().is_some_and(|x| x == "fjl")), "{case}: the original journal is kept until the user decides");
     }
 }
+
+/// An explicit save of an undecided restore from DAMAGED recovery
+/// data is the Keep: the damaged original journal goes only once that save is durable — a
+/// save that fails leaves it (and the user is told the save failed).
+#[test]
+fn keep_by_save_removes_the_damaged_original_only_after_a_durable_save() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let (code, _, _) = run(&e, &format!("settle\ntype FIRST_\n{FLUSH}\nsettle\ntype SECOND_\n{FLUSH}\nsettle\ncrash\n"), &[&fs]);
+    assert_eq!(code, CRASH);
+    let files = e.journal_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let original = files[0].clone();
+    let mut b = std::fs::read(&original).unwrap();
+    let n = b.len();
+    b[n - 6] ^= 0x40; // inside the last checkpoint: some of the last changes are lost
+    std::fs::write(&original, &b).unwrap();
+    // The save fails: the file's name is a folder now.
+    let (_, _, d) = run(&e, &format!("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nremove-file {fs}\nmkdir {fs}\nkey ctrl+s\nsettle\nwait 800\nsettle\nDUMP\ncrash\n"), &[&fs]);
+    assert!(d["journal"]["restored"].as_array().is_some_and(|a| a.iter().any(|r| r["status"] == "Partial")), "a restore from damaged data: {}", d["journal"]["restored"]);
+    assert!(f.is_dir(), "nothing was written");
+    assert!(original.exists(), "the damaged original stays: the save that would have kept it failed");
+    // The same with a save that works: once it is durable, the original goes.
+    std::fs::remove_dir(&f).unwrap();
+    std::fs::write(&f, "base\n").unwrap();
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nkey ctrl+s\nsettle\nwait-for 10000 /docs/0/dirty == false\nwait 300\nsettle\nDUMP\ncrash\n", &[&fs]);
+    assert!(std::fs::read_to_string(&f).unwrap().contains("FIRST_"), "saved: {}", d["docs"]);
+    assert!(!original.exists(), "the durable save was the Keep: the damaged original went");
+}

@@ -972,8 +972,8 @@ impl Workbench {
         }
         self.save_kinds.insert(doc_id, req.kind);
         // A save the user asked for decides a restored document (auto-save never gets here
-        // for one; Save All asks first).
-        self.journal.decide(doc_id);
+        // for one; Save All asks first); a damaged original goes once the save is durable.
+        self.journal.decide_by_save(doc_id);
         // The journal gets the ops up to the saved state now; the save worker records the
         // save in it (durably) before the rename.
         let hook = self.journal.before_save(&mut self.docs, doc_id);
@@ -1501,7 +1501,7 @@ impl Workbench {
                 move |wb, cx, c| {
                     if c == 0 {
                         for id in restored {
-                            wb.journal.decide(id);
+                            wb.journal.decide_by_save(id);
                             wb.save_doc(cx, id, SaveKind::SaveAll);
                         }
                     }
