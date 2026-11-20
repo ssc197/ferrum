@@ -304,3 +304,29 @@ fn unreadable_recovery_data_is_never_called_untitled() {
     assert!(!t.iter().any(|x| x.contains("Untitled")), "{t:?}");
     assert!(d["journal"]["leftoverTitles"].as_array().is_some_and(|a| a.iter().any(|x| x == "Unknown file")), "listed: {}", d["journal"]);
 }
+
+/// Usability (asserted): ordinary flows show no recovery prompt or toast.
+/// edit -> save -> close -> reopen: nothing; crash -> Keep -> save -> close: the one restore
+/// toast, and no recovery data left; Revert of an edited file: nothing but the revert.
+#[test]
+fn ordinary_flows_show_no_recovery_prompts() {
+    let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let fs = f.to_string_lossy().into_owned();
+    let (_, _, d) = run(&e, "settle\ntype hello\nkey ctrl+s\nsettle\nwait-for 10000 /docs/0/dirty == false\nsettle\nkey ctrl+w\nsettle\nDUMP\n", &[&fs]);
+    assert!(d["modal"].is_null() && toasts(&d).is_empty(), "(a) {} {:?}", d["modal"], toasts(&d));
+    assert!(e.journal_files().is_empty(), "(a) no recovery data: {:?}", e.journal_files());
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/scanDone == true\nwait 500\nsettle\nDUMP\n", &[&fs]);
+    assert!(d["modal"].is_null() && toasts(&d).is_empty(), "(a') reopen {:?}", toasts(&d));
+    let (code, _, _) = run(&e, &format!("settle\ntype CRASHWORK\n{FLUSH}\nsettle\ncrash\n"), &[&fs]);
+    assert_eq!(code, CRASH);
+    let (_, _, d) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nclick-toast Keep\nsettle\nkey ctrl+s\nsettle\nwait-for 10000 /docs/0/dirty == false\nwait 300\nsettle\nkey ctrl+w\nsettle\nwait 300\nsettle\nDUMP\n", &[&fs]);
+    let t = toasts(&d);
+    assert!(t.iter().filter(|x| x.contains("previous session")).count() <= 1 && d["modal"].is_null(), "(b) {t:?}");
+    assert!(std::fs::read_to_string(&f).unwrap().contains("CRASHWORK"));
+    assert!(e.journal_files().is_empty(), "(b) no recovery data left: {:?}", e.journal_files());
+    let (_, _, d) = run(&e, "settle\ntype EDIT\nsettle\ncmd workbench.action.files.revert\nwait-for 10000 /docs/0/dirty == false\nsettle\nkey ctrl+w\nsettle\nDUMP\n", &[&fs]);
+    assert!(d["modal"].is_null() && toasts(&d).is_empty(), "(c) revert {} {:?}", d["modal"], toasts(&d));
+    assert!(e.journal_files().is_empty(), "(c) {:?}", e.journal_files());
+}
