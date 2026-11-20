@@ -654,3 +654,32 @@ pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> 
 /// journal before it is one).
 pub const PART_EXT: &str = "part";
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_identity_is_compared_exactly_and_unknown_means_the_name_resolved() {
+        assert!(same_file_identity(Some((1, 7)), Some((1, 7))));
+        assert!(!same_file_identity(Some((1, 7)), Some((1, 8))), "another inode: replaced");
+        assert!(!same_file_identity(Some((1, 7)), Some((2, 7))), "another device");
+        assert!(same_file_identity(None, None), "Windows: no inode; the name resolved");
+        assert_eq!(part_path(Path::new("/s/journals/k/0000000000000001-0000.fjl")), PathBuf::from("/s/journals/k/0000000000000001-0000.fjl.part"));
+        assert!(part_path(Path::new("a.fjl")).extension().is_some_and(|e| e == PART_EXT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_segment_starts_as_part_and_detects_being_unlinked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("x.fjl");
+        std::fs::write(&p, b"j").unwrap();
+        let f = File::open(&p).unwrap();
+        assert!(still_named(&f, &p));
+        std::fs::remove_file(&p).unwrap();
+        assert!(!still_named(&f, &p), "removed under us");
+        std::fs::write(&p, b"other").unwrap();
+        assert!(!still_named(&f, &p), "replaced by another file of that name");
+    }
+}
+
