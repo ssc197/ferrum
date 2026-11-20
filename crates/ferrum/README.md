@@ -100,6 +100,31 @@ placeholders for them and `ctrl+shift+f` / `ctrl+shift+g` (`workbench.view.searc
 concrete view with `views::with_sidebar_of::<MyView, _>(wb, ID, |v, wb| ...)`. Views run
 "taken out" of the workbench, so they get `&mut Workbench`.
 
+### Secondary Side Bar (Chat, Review)
+`wb.aux` is a second `ViewHost<dyn SidebarView>` on the right (VS Code's auxiliary bar):
+`wb.register_aux_view(Box::new(v))`, `views::with_aux` / `with_aux_of`, `wb.focus_aux(cx)`,
+`Focus::Aux`, layout `Layout::{aux, aux_content, aux_sash}` (resizable; width and visibility
+saved per workspace in `ui-state.json`), commands `workbench.action.toggleAuxiliaryBar`
+(`ctrl+alt+b`) / `workbench.action.focusAuxiliaryBar`, `when` keys `auxiliaryBarVisible`,
+`auxiliaryBarFocus`. An aux view paints its own title row above its content rect.
+
+### AI agents (`agent/`)
+the workbench: `agent::on_wake` (polls the agents, reports visible changes),
+`agent::attribution::fs_events` (watcher events, before the store reloads),
+`agent::reload_context` / `attribution::after_reload` around `apply_disk_text` (an agent's
+disk write becomes the agent's edit in its turn group), `attribution::external_conflict`,
+`follow::group_press` / `user_interacted` (pause following), `follow::paint_group_chrome`
+(tab badges, follow bar), `agent::context_keys` (`inlineChatVisible`,
+`inlineChatHasProposal`, `inlineChatHasProvider`, `chatIsRunning`; the chat view adds
+`chatFocus`, `chatInputFocus`). Settings `ferrum.agent.*` are user-layer only. Dump-state
+`/agent` (`avail`, `availKind`, `conns[].{transcript,turns,mode,configOptions,usage,plan,
+stats}`, `cards`, `extras`, `attribution`, `follow`, `review`, `inline`, `catchup`,
+`chatFrames`, `agentThreads`, `view`), `/auxVisible`, `/auxWidth`. Test-only command
+`agent.test.answer {"id", "option"}`. Script step `bench-type-busy N gap_ms` (typing latency
+with pending wakes handled first). Tests: `tests/agent_{chat,follow,review,inline,energy}.rs`
+with `ferrum-fake-acp-agent` (the `ferrum-agent` fake, built here too) as a user-settings
+custom agent; screenshots `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_shots -- --ignored`.
+
 ### Add a panel view (Terminal, Problems)
 Implement `PanelView` and `self.register_panel_view(Box::new(...))`. Registering with id
 `terminal` replaces the placeholder (`workbench.action.terminal.toggleTerminal` / ctrl+\`
