@@ -10,9 +10,12 @@
 //! (relative path, file type, SHA-256 of the content) of every entry under the control
 //! locations (`.claude/`, `.codex/`, `.agents/`, the fixed files at the root), every
 //! instruction file (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`,
-//! nested ones, and the ones in parent folders up to the Git root or the home folder), every
-//! script the settings name as a hook / helper / MCP server inside the folder, and the
-//! launch profile of the agent (what Ferrum's launch limits switch off). A file too big to
+//! nested ones, nested `.claude/` folders, the files they import with `@path` (recursively,
+//! bounded), and the instruction files in every parent folder up to `/`), every script the
+//! settings name as a hook / helper / MCP server inside the folder (also a bare file name),
+//! the executable bit and link target of each entry, the list of folders the nested search
+//! does not enter (`node_modules`, `target`, deeper than 12 levels: stated in the dialog),
+//! and the launch profile of the agent (what Ferrum's launch limits switch off). A file too big to
 //! read, an unreadable entry, a special file or a link leading outside the folder makes the
 //! scan FAIL CLOSED: `key` is None, the dialog says why and the decision is not remembered.
 
@@ -55,6 +58,9 @@ pub const MAX_WALK: usize = 200_000;
 /// Time for the whole scan (more: the search for nested instruction files stops, reported).
 pub const MAX_TIME: Duration = Duration::from_secs(3);
 const MAX_DEPTH: usize = 12;
+/// `@` imports followed from instruction files: hops and files in all.
+const MAX_IMPORT_HOPS: usize = 5;
+const MAX_IMPORTS: usize = 64;
 const MAX_LINES: usize = 12;
 
 /// Is `rel` (a `/`-separated path relative to the folder) project agent configuration?
@@ -109,11 +115,20 @@ pub struct ProjectConfig {
     pub walk_stopped: Option<String>,
     /// Entries looked at.
     pub walked: usize,
+    /// Folders the search for nested instruction files does not enter (dependency and
+    /// build folders, folders deeper than the depth bound): stated in the dialog and part of
+    /// the key (their list, not their content).
+    pub skipped: Vec<String>,
 }
 
 impl ProjectConfig {
     pub fn is_empty(&self) -> bool {
         self.findings.is_empty() && self.failures.is_empty() && self.walk_stopped.is_none()
+    }
+
+    /// Whether the dialog states folders it did not search (they alone are not a reason to ask).
+    pub fn has_skipped(&self) -> bool {
+        !self.skipped.is_empty()
     }
 
     /// The summary as text (one finding per paragraph), at most `max_lines` lines (the cut
@@ -128,6 +143,12 @@ impl ProjectConfig {
         }
         for f in &self.failures {
             out.push(format!("Not checked: {f}"));
+        }
+        if !self.skipped.is_empty() {
+            out.push(format!(
+                "Not checked: instruction files (CLAUDE.md, AGENTS.md) inside {} (dependency / build folders and folders more than {MAX_DEPTH} levels down are not searched; an agent may still read files there)",
+                listed(&self.skipped.iter().map(|d| reveal(d)).collect::<Vec<_>>(), 6)
+            ));
         }
         if let Some(w) = &self.walk_stopped {
             out.push(w.clone());
@@ -190,6 +211,7 @@ impl Scan<'_> {
                 }
             }
         }
+        let link_target = if ty == 'l' { std::fs::read_link(p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() };
         let md = match std::fs::metadata(p) {
             Ok(m) => m,
             Err(e) => {
@@ -199,6 +221,13 @@ impl Scan<'_> {
         };
         if md.is_dir() {
             return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o111 != 0 {
+                ty = if ty == 'l' { 'L' } else { 'x' };
+            }
         }
         if !md.is_file() {
             self.fail(format!("{} is not a regular file", reveal(rel)));
@@ -215,7 +244,8 @@ impl Scan<'_> {
         match std::fs::read(p) {
             Ok(b) => {
                 self.bytes += b.len() as u64;
-                self.entries.insert(rel.to_string(), (ty, hex(&sha256(&b))));
+                let h = if link_target.is_empty() { hex(&sha256(&b)) } else { format!("{} -> {}", hex(&sha256(&b)), link_target) };
+                self.entries.insert(rel.to_string(), (ty, h));
                 Some(String::from_utf8_lossy(&b).into_owned())
             }
             Err(e) => {
@@ -416,6 +446,31 @@ fn instructions(text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// The `@path` imports of an instruction file (`@docs/x.md`, `@~/notes.md`, `@./a`),
+/// outside fenced code (as Claude Code reads them).
+fn import_targets(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fence = false;
+    for l in text.lines() {
+        if l.trim_start().starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        for w in l.split_whitespace() {
+            if let Some(t) = w.strip_prefix('@') {
+                let t = t.trim_end_matches(['.', ',', ';', ':', ')', ']']);
+                if !t.is_empty() && !t.contains("://") && (t.contains('/') || t.contains('.')) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn codex_toml(text: &str, out: &mut Vec<String>) {
     let mut section = String::new();
     for l in text.lines().map(str::trim) {
@@ -467,7 +522,7 @@ fn kind_of(rel: &str) -> Kind {
         Kind::ClaudeHook
     } else if name.starts_with("CLAUDE") && name.ends_with(".md") {
         Kind::ClaudeInstructions
-    } else if rel.starts_with(".claude/") {
+    } else if rel.starts_with(".claude/") || rel.contains("/.claude/") {
         Kind::ClaudeItems
     } else if rel.starts_with(".codex/") {
         Kind::Codex
@@ -489,7 +544,10 @@ fn referenced_files(root: &Path, cmd: &str) -> (Vec<PathBuf>, Vec<String>) {
     };
     for w in words {
         let w = w.replace("${CLAUDE_PROJECT_DIR}", ".").replace("$CLAUDE_PROJECT_DIR", ".");
-        if !(w.contains('/') || [".sh", ".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd"].iter().any(|e| w.ends_with(e))) {
+        // a word naming a file of the folder (`python3 hookmain`), with or without a slash
+        // or an extension
+        let names_file = !w.is_empty() && !w.starts_with('-') && !w.contains("://") && !w.contains('=') && root.join(&w).is_file();
+        if !(names_file || w.contains('/') || [".sh", ".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd"].iter().any(|e| w.ends_with(e))) {
             continue;
         }
         let p = Path::new(&w);
@@ -557,9 +615,25 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
             let name = e.file_name();
             let n = name.to_string_lossy();
             if ft.is_dir() {
-                if depth < MAX_DEPTH && n != ".git" && n != "node_modules" && n != "target" && !(dir == root && CONTROL_DIRS.contains(&n.as_ref())) {
-                    stack.push((e.path(), depth + 1));
+                if dir == root && CONTROL_DIRS.contains(&n.as_ref()) {
+                    continue;
                 }
+                if n == ".claude" {
+                    // a nested `.claude/` (skills, commands, agents of a sub-folder): all of it
+                    s.walk_control(&e.path(), 0, &mut files);
+                    continue;
+                }
+                if n == ".git" {
+                    continue;
+                }
+                if n == "node_modules" || n == "target" || depth >= MAX_DEPTH {
+                    let r = rel_of(root, &e.path());
+                    if s.cfg.skipped.len() < 1000 {
+                        s.cfg.skipped.push(r);
+                    }
+                    continue;
+                }
+                stack.push((e.path(), depth + 1));
             } else if INSTRUCTION_FILES.contains(&n.as_ref()) && dir != root {
                 let rel = rel_of(root, &e.path());
                 if let Some(t) = s.read(&e.path(), &rel, false) {
@@ -568,10 +642,10 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
             }
         }
     }
-    // instruction files in parent folders, up to the Git root or the home folder
+    // instruction files in every parent folder up to `/` (Claude Code reads CLAUDE.md up to
+    // the root of the file system, also above a Git root)
     let mut parents: Vec<(String, String)> = Vec::new();
-    if !root.join(".git").exists() {
-        let home = home_dir();
+    {
         let mut up = String::from("..");
         let mut cur = s.croot.parent().map(Path::to_path_buf);
         while let Some(d) = cur {
@@ -581,11 +655,49 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
                     parents.push((label, t));
                 }
             }
-            if d.join(".git").exists() || home.as_ref().is_some_and(|h| *h == d) || d.parent().is_none() {
-                break;
-            }
             up.push_str("/..");
             cur = d.parent().map(Path::to_path_buf);
+        }
+    }
+    // `@path` imports of instruction files, recursively (Claude Code follows up to 5 hops),
+    // bounded: their content is part of the key and they are listed
+    let mut imported: Vec<(String, String)> = Vec::new();
+    {
+        let mut queue: Vec<(PathBuf, String, usize)> = Vec::new();
+        for (rel, text) in files.iter().filter(|(r, _)| INSTRUCTION_FILES.contains(&r.rsplit('/').next().unwrap_or("")) || r.ends_with(".claude/CLAUDE.md")) {
+            let base = root.join(rel).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+            queue.push((base, text.clone(), 0));
+        }
+        for (label, text) in &parents {
+            let base = s.croot.join(label).parent().map(Path::to_path_buf).unwrap_or_else(|| s.croot.clone());
+            queue.push((base, text.clone(), 0));
+        }
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        while let Some((base, text, hops)) = queue.pop() {
+            if hops >= MAX_IMPORT_HOPS {
+                continue;
+            }
+            for target in import_targets(&text) {
+                if seen.len() >= MAX_IMPORTS {
+                    s.fail(format!("the instruction files import more than {MAX_IMPORTS} files"));
+                    break;
+                }
+                let p = if let Some(rest) = target.strip_prefix("~/") { home_dir().map(|h| h.join(rest)) } else { Some(base.join(&target)) };
+                let Some(p) = p else { continue };
+                let real = std::fs::canonicalize(&p).unwrap_or(p.clone());
+                if !seen.insert(real.clone()) || !real.is_file() {
+                    continue;
+                }
+                let label = if real.starts_with(&s.croot) { rel_of(&s.croot, &real) } else { format!("(imported) {}", real.display()) };
+                if s.entries.contains_key(&label) {
+                    continue;
+                }
+                if let Some(t) = s.read(&real, &label, true) {
+                    let nb = real.parent().map(Path::to_path_buf).unwrap_or_else(|| base.clone());
+                    queue.push((nb, t.clone(), hops + 1));
+                    imported.push((label, t));
+                }
+            }
         }
     }
     // scripts the settings / MCP servers run from the folder
@@ -682,6 +794,14 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         let kind = kind_of(&label);
         s.cfg.findings.push(Finding { file: reveal(&label), kind, outside: true, lines });
     }
+    for (label, text) in imported {
+        let mut lines = vec!["imported by an instruction file (part of the agent's prompt)".to_string()];
+        if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            lines.push(format!("begins: \u{201c}{}\u{201d}", short(first, 100)));
+        }
+        let outside = label.starts_with("(imported)");
+        s.cfg.findings.push(Finding { file: reveal(&label), kind: Kind::ClaudeInstructions, outside, lines });
+    }
     if s.cfg.failures.is_empty() {
         let mut h = Sha256::new();
         h.update(b"ferrum project agent configuration v2\n");
@@ -695,6 +815,11 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         }
         if s.cfg.walk_stopped.is_some() {
             h.update(b"walk stopped\n");
+        }
+        for d in &s.cfg.skipped {
+            h.update(b"skipped ");
+            h.update(d.as_bytes());
+            h.update(b"\n");
         }
         s.cfg.key = Some(h.finish());
     }
