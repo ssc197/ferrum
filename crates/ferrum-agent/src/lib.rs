@@ -29,6 +29,7 @@ pub mod bridge;
 pub mod catchup;
 pub mod command_class;
 pub mod connection;
+pub mod contain;
 pub mod diff;
 pub mod follow;
 pub mod glob;
