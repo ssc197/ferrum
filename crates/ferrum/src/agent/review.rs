@@ -591,12 +591,10 @@ impl SidebarView for ReviewView {
             let label = format!("{}  {}", f.rel, if unread_f > 0 { format!("{unread_f} unread") } else { "reviewed".into() });
             let l = text(cx, &label, th.fg, m.ui);
             scene.draw_text_line(&l, Point::new(row.x + m.px(20.0), row.y), row.h);
-            if f.score > 0 {
-                crate::view_kit::paint_badge(scene, cx, &th, &m, row.right() - m.px(4.0), row.y + row.h * 0.5, f.score as usize);
-            }
+            let _ = f.score;
             y += m.px(24.0);
             // reasons
-            for fact in f.facts.iter().take(3) {
+            for fact in f.facts.iter().filter(|x| x.weight > 0 && !matches!(x.risk, rv::Risk::NoneDetected { .. })).take(3) {
                 let l = text(cx, &format!("\u{2691} {}", fact.reason), th.warning_icon, m.ui_small);
                 scene.draw_text_line(&l, Point::new(x + m.px(20.0), y), m.px(18.0));
                 y += m.px(18.0);

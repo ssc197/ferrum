@@ -76,16 +76,19 @@ pub(crate) fn pieces_of(old: &str, new: &str) -> (Vec<EditPiece>, u32, u32) {
     let edits = ferrum_agent::diff::minimal_edits(old, new);
     let mut pieces = Vec::new();
     let mut delta: isize = 0;
-    let (mut added, mut removed) = (0u32, 0u32);
     for (r, t) in &edits {
         let start_after = (r.start as isize + delta) as usize;
         let after = start_after..start_after + t.len();
         let lb = line_range(old, r);
         let la = line_range(new, &after);
-        removed += lb.end - lb.start;
-        added += la.end - la.start;
         pieces.push(EditPiece { before: r.clone(), after, lines_before: lb, lines_after: la });
         delta += t.len() as isize - r.len() as isize;
+    }
+    // Line counts as a diff shows them (a changed line is -1 +1), not per piece.
+    let (mut added, mut removed) = (0u32, 0u32);
+    for h in ferrum_agent::diff::line_hunks(old, new) {
+        added += h.new.len() as u32;
+        removed += h.old.len() as u32;
     }
     (pieces, added, removed)
 }

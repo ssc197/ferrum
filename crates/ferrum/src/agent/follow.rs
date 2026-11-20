@@ -517,7 +517,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             let c = if writing { write_color(th.dark) } else { read_color(th.dark) };
             let c = if d.active { c } else { c.fade(0.55) };
             let s = m.px(12.0);
-            let g = Rect::new(r.x + m.px(3.0), r.y + m.px(3.0), s, s);
+            let g = Rect::new(r.right() - m.px(30.0) - s - m.px(6.0), r.y + (r.h - s) * 0.5, s, s);
             if writing {
                 draw_pencil(scene, g, c);
             } else {
@@ -525,7 +525,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             }
             if n > 1 {
                 let l = cx.text().shape(&n.to_string(), FontId::UI, m.ui_small - 2.0, c);
-                scene.draw_text_line(&l, Point::new(g.right(), g.y - m.px(1.0)), s);
+                scene.draw_text_line(&l, Point::new(g.right(), g.y - m.px(2.0)), s);
             }
         }
     }
@@ -533,12 +533,9 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
     if is_agent_group(wb, gi) && wb.agent.follow.mode == Mode::Side {
         let body = wb.groups[gi].body;
         let h = m.px(24.0);
-        let bar = Rect::new(body.x, body.y, body.w, h);
         let paused = wb.agent.follow.paused;
         let name = wb.agent.display_name(&wb.agent.selected);
         scene.push_layer();
-        scene.fill_rect(bar, th.get("editorWidget.background", th.widget_bg));
-        scene.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), th.widget_border);
         let text = if paused {
             "Following paused".to_string()
         } else {
@@ -552,6 +549,12 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             format!("Following {name}{}", doing.map(|d| format!(" \u{2014} {d}")).unwrap_or_default())
         };
         let l = cx.text().shape(&text, FontId::UI, m.ui_small, th.fg);
+        let resume_w = if paused { cx.text().shape("Resume", FontId::UI, m.ui_small, th.button_fg).width() + m.px(22.0) } else { 0.0 };
+        let bw = (l.width() + m.px(16.0) + resume_w).min(body.w - m.px(24.0));
+        let bar = Rect::new(body.right() - bw - m.px(20.0), body.y + m.px(4.0), bw, h);
+        scene.shadow_rounded(bar, 4.0, 6.0, th.shadow);
+        scene.fill_rounded(bar, 4.0, th.get("editorWidget.background", th.widget_bg));
+        scene.border(bar, 1.0, 4.0, th.widget_border);
         scene.draw_text_line(&l, Point::new(bar.x + m.px(8.0), bar.y), h);
         wb.agent.follow.resume_rect = None;
         if paused {

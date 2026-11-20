@@ -376,7 +376,7 @@ pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) ->
             Choice::AllowSession => ("Allow for This Chat Session (this exact target)".to_string(), true, true),
             Choice::Agent { kind, option_id: _ } => match kind {
                 PermissionKind::AllowOnce => ("Allow Once".to_string(), true, false),
-                PermissionKind::AllowAlways => (format!("Always Allow ({agent} remembers it: {})", o.label.split('\u{201c}').nth(1).map(|s| format!("\u{201c}{}", s)).unwrap_or_default()), true, true),
+                PermissionKind::AllowAlways => (format!("Always Allow (kept by {agent})"), true, true),
                 PermissionKind::RejectOnce => ("Deny".to_string(), false, false),
                 PermissionKind::RejectAlways => ("Always Deny".to_string(), false, true),
                 PermissionKind::Other(_) => (o.label.clone(), false, false),
@@ -1533,6 +1533,12 @@ impl ChatView {
         let t = shape_bold(cx, &ferrum_agent::policy::reveal(&c.prompt.title), m.ui, th.fg);
         scene.draw_text_line(&t, Point::new(x, y), m.px(22.0));
         y += m.px(26.0);
+        if let Some(a) = &c.answer {
+            let l = shape(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
+            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
+            return;
+        }
         let name = wb.agent.display_name(&c.conn);
         let mut lines: Vec<(String, Color, bool)> = Vec::new();
         lines.push(("Ferrum checked:".into(), th.desc_fg, true));
@@ -1614,6 +1620,10 @@ impl ChatView {
                     self.button(scene, cx, wb, br, &label, Act::Card(c.prompt.id, idx), primary, !guarded);
                     bx += w + m.px(6.0);
                 }
+                if labels.iter().any(|l| l.starts_with("Always Allow")) {
+                    let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself (it says: {}).", c.prompt.options.iter().find(|o| matches!(o.choice, Choice::Agent { kind: PermissionKind::AllowAlways, .. })).map(|o| o.label.split('\u{201c}').nth(1).unwrap_or("").trim_end_matches(['\u{201d}', ')']).to_string()).unwrap_or_default()), m.ui_small, th.desc_fg, inner);
+                    scene.draw_text_line(&l, Point::new(x, by + bh + m.px(4.0)), m.px(18.0));
+                }
                 self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
             }
         }
@@ -1643,6 +1653,9 @@ fn card_diff(wb: &Workbench, c: &super::Card) -> Vec<(String, char)> {
 
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     let m = wb.m;
+    if c.answer.is_some() {
+        return m.px(68.0);
+    }
     let inner = cw - m.px(20.0);
     let mut h = m.px(8.0) + m.px(26.0);
     let ui_h = (m.ui * 1.5).round();
@@ -1662,7 +1675,7 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
         h += d as f32 * m.px(17.0) + m.px(14.0);
     }
     let rows = if c.answer.is_some() { 1.0 } else { (card_options(&c.prompt, "").len() as f32 / 2.0).ceil().max(1.0) };
-    h + m.px(4.0) + rows * m.px(30.0) + m.px(16.0)
+    h + m.px(4.0) + rows * m.px(30.0) + m.px(16.0) + if c.prompt.dangerous { 0.0 } else { m.px(20.0) }
 }
 
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.

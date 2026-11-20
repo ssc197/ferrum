@@ -970,8 +970,16 @@ fn end_of_turn(wb: &mut Workbench, id: &str, turn: TurnId) {
         let input = ferrum_agent::audit::AuditInput { client_fs_agent: wb.agent.entry(id).is_some_and(|e| e.quirks.uses_client_fs), user_overlaps: overlaps };
         ferrum_agent::audit::audit(rt.activity(), turn, &input)
     };
+    // One flag per finding (the audit can report the same finding from several entries).
+    let mut uniq: Vec<AuditFlag> = Vec::new();
+    for f in flags {
+        match uniq.iter_mut().find(|u| u.flag == f.flag) {
+            Some(u) => u.evidence.extend(f.evidence),
+            None => uniq.push(f),
+        }
+    }
     let a = wb.agent.audits.entry((id.to_string(), turn)).or_default();
-    a.flags = flags;
+    a.flags = uniq;
     wb.agent.review.invalidate();
     wb.agent.follow.turn_ended();
     wb.agent.decor_dirty = true;
