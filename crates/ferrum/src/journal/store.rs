@@ -230,9 +230,12 @@ impl Reason {
     }
 }
 
-/// A journal file to remove, with the handle (and lock) we may still hold on it: the
-/// handle is closed right before the unlink (Windows cannot delete an open file without
-/// share-delete, and a delete-pending file keeps its folder from being removed).
+/// A journal file to remove, with the handle (and lock) we may still hold on it. Unix:
+/// unlinked while the handle (and its lock) is still held, after checking the name still
+/// refers to that file — no window in which another process could take it. Windows (an
+/// open file without share-delete cannot be deleted; a delete-pending file keeps its folder):
+/// the handle is closed and the file deleted only if its name still has the identity the
+/// handle had (`ferrum_platform::fsx::remove_held`).
 pub struct Target {
     pub path: PathBuf,
     pub handle: Option<File>,
@@ -293,11 +296,16 @@ pub fn remove(targets: Vec<Target>, reason: &Reason, stats: &Stats) -> Vec<(Path
     let mut out = Vec::with_capacity(targets.len());
     let mut dirs: Vec<PathBuf> = Vec::new();
     for t in targets {
-        drop(t.handle);
-        let r = match std::fs::remove_file(&t.path) {
-            Ok(()) => {
+        let r = match ferrum_platform::fsx::remove_held(&t.path, t.handle) {
+            Ok(true) => {
                 stats.segments_deleted.fetch_add(1, Ordering::Relaxed);
                 Removal::Gone
+            }
+            Ok(false) => {
+                // The name now refers to another file (replaced since we opened ours): that
+                // one is not what the reason is about; ours is not at that name any more.
+                log::warn!("journal: {} was replaced by another file; it was left alone", t.path.display());
+                Removal::Missing
             }
             Err(e) => {
                 let r = classify(&e);
