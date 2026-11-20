@@ -10,7 +10,9 @@
 //! Steps (one JSON object each; see the match in `run_step`): `text`, `thought`,
 //! `chunks` (flood), `plan`, `tool`, `tool_update`, `tool_flood`, `read`, `echo_last`,
 //! `write`, `replace`, `terminal`, `permission`, `sleep_ms`, `wait_cancel`, `raw`, `big`,
-//! `crash`, `hang`, `stop`, `spawn_child`.
+//! `crash`, `hang`, `stop`, `spawn_child`; agent-side file changes like Claude Code / Codex
+//! make them (an announced tool call, then the write on disk): `write_disk`,
+//! `delete_disk`, `rename_disk`; `usage`, `update_flood`.
 //! Everything received is appended to `FAKE_ACP_LOG` (if set), one JSON line each.
 
 use std::collections::VecDeque;
@@ -98,7 +100,7 @@ impl Agent {
     }
 }
 
-fn main() {
+pub fn main() {
     let path = std::env::args().nth(1).or_else(|| std::env::var("FAKE_ACP_SCRIPT").ok()).unwrap_or_default();
     let script: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let (tx, rx) = channel();
@@ -167,7 +169,14 @@ fn main() {
                 if !modes.is_null() {
                     r["modes"] = modes;
                 }
+                if a.profile == "claude" || a.profile == "codex" || script.get("config_options").and_then(Value::as_bool) == Some(true) {
+                    r["configOptions"] = json!([{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default",
+                        "options": [{"value": "default", "name": "Default"}, {"value": "fast", "name": "Fast"}]}]);
+                }
                 a.send(&json!({"jsonrpc":"2.0","id": id, "result": r}));
+            }
+            ("session/set_config_option", Some(id)) => {
+                a.send(&json!({"jsonrpc":"2.0","id": id, "result": {}}));
             }
             ("session/set_mode", Some(id)) => {
                 let mode = m["params"]["modeId"].as_str().unwrap_or("").to_string();
@@ -345,6 +354,68 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         loop {
             std::thread::sleep(Duration::from_secs(3600));
         }
+    } else if let Some(w) = step.get("write_disk") {
+        // What Claude Code / Codex do: announce an edit tool call with a diff, write the file
+        // themselves, report completion. `claim` replaces the diff's new text (a lie);
+        // `announce: false` writes without any tool call.
+        let path = s(w, "path");
+        let content = s(w, "content");
+        let tid = w.get("tool_id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("w-{}", a.next_id));
+        a.next_id += 1;
+        let announce = w.get("announce").and_then(Value::as_bool).unwrap_or(true);
+        let old = std::fs::read_to_string(&path).ok();
+        if announce {
+            let claimed = w.get("claim").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| content.clone());
+            let mut diff = json!({"type": "diff", "path": path, "newText": claimed});
+            if let Some(o) = &old {
+                diff["oldText"] = json!(o);
+            }
+            a.update(json!({"sessionUpdate": "tool_call", "toolCallId": tid, "title": format!("Edit {}", path.rsplit('/').next().unwrap_or("")),
+                "kind": "edit", "status": "in_progress", "locations": [{"path": path}], "content": [diff]}));
+        }
+        if let Some(d) = w.get("delay_ms").and_then(Value::as_u64) {
+            std::thread::sleep(Duration::from_millis(d));
+        }
+        let _ = std::fs::write(&path, &content);
+        if announce {
+            a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));
+        }
+    } else if let Some(d) = step.get("delete_disk") {
+        let path = s(d, "path");
+        let tid = format!("d-{}", a.next_id);
+        a.next_id += 1;
+        a.update(json!({"sessionUpdate": "tool_call", "toolCallId": tid, "title": format!("Delete {path}"), "kind": "delete", "status": "in_progress", "locations": [{"path": path}]}));
+        let _ = std::fs::remove_file(&path);
+        a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));
+    } else if let Some(r) = step.get("rename_disk") {
+        let (from, to) = (s(r, "from"), s(r, "to"));
+        let tid = format!("m-{}", a.next_id);
+        a.next_id += 1;
+        a.update(json!({"sessionUpdate": "tool_call", "toolCallId": tid, "title": format!("Move {from} to {to}"), "kind": "move", "status": "in_progress",
+            "locations": [{"path": from}, {"path": to}]}));
+        let _ = std::fs::rename(&from, &to);
+        a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));
+    } else if let Some(u) = step.get("usage") {
+        a.update(json!({"sessionUpdate": "usage_update", "used": u.get("used").cloned().unwrap_or(json!(0)), "size": u.get("size").cloned().unwrap_or(json!(0))}));
+    } else if let Some(f) = step.get("update_flood") {
+        // Many updates of ONE tool call (progress spam), e.g. hundreds per second.
+        let n = f.get("count").and_then(Value::as_u64).unwrap_or(1);
+        let tid = f.get("id").and_then(Value::as_str).unwrap_or("flood").to_string();
+        let per_ms = f.get("pause_every").and_then(Value::as_u64).unwrap_or(0);
+        a.update(json!({"sessionUpdate": "tool_call", "toolCallId": tid, "title": "Searching", "kind": "search", "status": "in_progress"}));
+        for i in 0..n {
+            a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "title": format!("Searching ({i})")}));
+            a.update(json!({"sessionUpdate": "tool_call", "toolCallId": format!("{tid}-r{i}"), "title": format!("Read {i}"), "kind": "read", "status": "completed",
+                "locations": [{"path": format!("{}{}", s(f, "path_prefix"), i % 40)}]}));
+            if per_ms > 0 && i % per_ms == per_ms - 1 {
+                std::thread::sleep(Duration::from_millis(1));
+                a.check_cancel();
+                if a.cancelled {
+                    return Some("cancelled".into());
+                }
+            }
+        }
+        a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));
     } else if let Some(st) = step.get("stop").and_then(Value::as_str) {
         return Some(st.to_string());
     } else if step.get("spawn_child").is_some() {

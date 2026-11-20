@@ -214,6 +214,14 @@ pub struct SessionState {
     pub plan: Vec<PlanEntry>,
     pub current_turn: Option<TurnId>,
     pub usage: Option<(u64, u64)>,
+    /// (id, the agent's name for it) of every mode offered.
+    pub mode_names: Vec<(String, String)>,
+    /// Select-type config options the agent offered (model, effort, ...).
+    pub config_options: Vec<crate::protocol::ConfigOption>,
+    /// The agent's title for the session (`session_info_update`).
+    pub title: Option<String>,
+    /// Slash commands the agent advertises.
+    pub commands: Vec<String>,
     /// Document versions the agent knows (last read or own write), for stale-write checks.
     known_versions: HashMap<PathBuf, u64>,
     message_entry: Option<(bool, Option<String>, EntryId)>,
@@ -264,6 +272,9 @@ enum Pending {
     SetMode { session: String, mode: String },
     Prompt { turn: TurnId },
     Config { what: String },
+    /// A mode the user picked (not the preferred mode selected after `session/new`).
+    UserMode { session: String, mode: String },
+    ConfigSet { session: String, id: String, value: String },
 }
 
 /// See the module docs.
@@ -400,11 +411,43 @@ impl AgentRuntime {
             json!({ "sessionId": session, "configId": config_id, "value": value }),
             Some(Duration::from_secs(30)),
         );
-        self.pending.insert(id, Pending::Config { what: format!("{config_id} = {value}") });
+        if self.sessions.contains_key(session) {
+            self.pending.insert(id, Pending::ConfigSet { session: session.into(), id: config_id.into(), value: value.into() });
+        } else {
+            self.pending.insert(id, Pending::Config { what: format!("{config_id} = {value}") });
+        }
+    }
+
+    /// Switch a session's mode on the user's request (`session/set_mode`). The mode
+    /// changes when the agent confirms (`RuntimeEvent::ModeChanged`); a refusal is a notice.
+    pub fn set_mode(&mut self, session: &str, mode: &str) {
+        let r = self.conn.request("session/set_mode", json!({ "sessionId": session, "modeId": mode }), Some(Duration::from_secs(30)));
+        self.pending.insert(r, Pending::UserMode { session: session.into(), mode: mode.into() });
+    }
+
+    /// What the agent said about itself in `initialize` (after `Ready`).
+    pub fn init(&self) -> Option<&AgentInit> {
+        self.init.as_ref()
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.cfg
+    }
+
+    /// The running turn, if any.
+    pub fn running_turn(&self) -> Option<&TurnInfo> {
+        self.turns.iter().rev().find(|t| t.is_running())
     }
 
     /// Send a user prompt. Starts a turn with a fresh group.
     pub fn prompt(&mut self, session: &str, text: &str) -> Result<TurnId, String> {
+        self.prompt_with(session, text, Vec::new())
+    }
+
+    /// Send a user prompt with extra ACP content blocks after the text (resource links /
+    /// embedded resources for `@`-mentioned files and attached selections; the caller
+    /// chooses the block types the agent's prompt capabilities allow). Starts a turn.
+    pub fn prompt_with(&mut self, session: &str, text: &str, extra: Vec<Value>) -> Result<TurnId, String> {
         if !self.policy.config().trusted {
             return Err("Agents are not available in Restricted Mode.".into());
         }
@@ -419,11 +462,9 @@ impl AgentRuntime {
         let group = GroupId::fresh();
         let now = self.now();
         self.policy.begin_turn();
-        let req = self.conn.request(
-            "session/prompt",
-            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }),
-            None,
-        );
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(extra);
+        let req = self.conn.request("session/prompt", json!({ "sessionId": session, "prompt": blocks }), None);
         self.pending.insert(req, Pending::Prompt { turn });
         self.turns.push(TurnInfo {
             id: turn,
@@ -701,7 +742,16 @@ impl AgentRuntime {
             Pending::NewSession { purpose, cwd } => match result.as_ref().ok().and_then(NewSession::parse) {
                 Some(ns) => {
                     let sid = ns.session_id.clone();
-                    let mut s = SessionState { id: sid.clone(), cwd, purpose: Some(purpose), mode: ns.current_mode.clone(), modes: ns.modes.clone(), ..Default::default() };
+                    let mut s = SessionState {
+                        id: sid.clone(),
+                        cwd,
+                        purpose: Some(purpose),
+                        mode: ns.current_mode.clone(),
+                        modes: ns.modes.clone(),
+                        mode_names: ns.mode_names.clone(),
+                        config_options: crate::protocol::parse_config_options(&ns.config_options),
+                        ..Default::default()
+                    };
                     let want = match purpose {
                         Purpose::InlineEdit => None,
                         Purpose::Chat => self.cfg.preferred_mode.clone(),
@@ -752,6 +802,31 @@ impl AgentRuntime {
                     self.out.push(RuntimeEvent::Notice(format!("{} refused setting {what}: {e}", self.cfg.agent_name)));
                 }
             }
+            Pending::UserMode { session, mode } => match result {
+                Ok(_) => {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        s.mode = Some(mode.clone());
+                    }
+                    self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
+                    self.out.push(RuntimeEvent::SessionChanged { session });
+                }
+                Err(e) => self.out.push(RuntimeEvent::Notice(format!("{} did not switch to mode {mode}: {e}", self.cfg.agent_name))),
+            },
+            Pending::ConfigSet { session, id, value } => match result {
+                Ok(v) => {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        // The answer may carry the complete new option list.
+                        let full = v.get("configOptions").map(crate::protocol::parse_config_options).unwrap_or_default();
+                        if !full.is_empty() {
+                            s.config_options = full;
+                        } else if let Some(o) = s.config_options.iter_mut().find(|o| o.id == id) {
+                            o.current = Some(value);
+                        }
+                    }
+                    self.out.push(RuntimeEvent::SessionChanged { session });
+                }
+                Err(e) => self.out.push(RuntimeEvent::Notice(format!("{} refused setting {id} = {value}: {e}", self.cfg.agent_name))),
+            },
             Pending::Prompt { turn } => {
                 let now = self.now();
                 let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) else { return };
@@ -860,6 +935,18 @@ impl AgentRuntime {
                 self.out.push(RuntimeEvent::ModeChanged { session: session.into(), mode: m });
             }
             SessionUpdate::Usage { used, size } => s.usage = Some((used, size)),
+            SessionUpdate::ConfigOptions(v) => {
+                let parsed = crate::protocol::parse_config_options(&v);
+                if !parsed.is_empty() {
+                    s.config_options = parsed;
+                }
+            }
+            SessionUpdate::SessionInfo { title } => {
+                if let Some(t) = title {
+                    s.title = Some(reveal(&t));
+                }
+            }
+            SessionUpdate::AvailableCommands(c) => s.commands = c.into_iter().take(200).collect(),
             SessionUpdate::Notice { title, .. } => self.out.push(RuntimeEvent::Notice(reveal(&title))),
             _ => {}
         }
@@ -1438,6 +1525,78 @@ impl AgentRuntime {
         );
         self.activity.confirm(claimed, eid);
         Some((self.cfg.agent, group, Some(tool)))
+    }
+
+    /// The claimed (agent-reported) entry of tool call `tool` in `turn`.
+    fn claimed_entry(&self, turn: TurnId, tool: &str) -> Option<EntryId> {
+        self.activity
+            .turn_entries(turn)
+            .filter(|e| e.provenance == Provenance::Claimed && e.tool_call.as_deref() == Some(tool))
+            .map(|e| e.id)
+            .last()
+    }
+
+    /// The app applied a change it saw on disk to the open document of `path` under this
+    /// turn's agent context (`Author::Agent`, the turn's group) after matching it to the
+    /// agent's announced edits (watcher attribution). Records an `Edit` entry with
+    /// provenance [`Provenance::ObservedDisk`] (pieces and frontiers as for a mediated
+    /// write, so presence, replay and review work the same), notes the file in the turn,
+    /// and links the claimed tool call `tool` it matched. Works on a turn that already
+    /// ended (the watcher and the reload arrive after the agent's write).
+    pub fn record_disk_edit(&mut self, turn: TurnId, path: &Path, o: crate::host::HostWriteOutcome, tool: Option<&str>) -> Option<EntryId> {
+        let now = self.now();
+        let group = self.turn(turn)?.group;
+        if let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) {
+            let tf = t.files.entry(path.to_path_buf()).or_insert(TurnFile {
+                version_before: o.version_before,
+                frontier_before: o.frontier_before.clone(),
+                frontier_after: o.frontier_after.clone(),
+                created: o.created,
+                edits: 0,
+            });
+            tf.frontier_after = o.frontier_after.clone();
+            tf.edits += 1;
+        }
+        let first_line = o.pieces.first().map(|x| x.lines_after.clone());
+        let kind = Kind::Edit {
+            path: path.to_path_buf(),
+            pieces: o.pieces,
+            lines_added: o.lines_added,
+            lines_removed: o.lines_removed,
+            group,
+            minimal: o.minimal,
+            version_before: o.version_before,
+            version_after: o.version_after,
+            created: o.created,
+            frontier_after: o.frontier_after,
+        };
+        let eid = self.activity.push(
+            turn,
+            now,
+            Status::Done,
+            Provenance::ObservedDisk,
+            kind,
+            Some(Location { path: path.to_path_buf(), lines: first_line }),
+            tool.map(str::to_string),
+        );
+        if let Some(c) = tool.and_then(|t| self.claimed_entry(turn, t)) {
+            self.activity.confirm(c, eid);
+        }
+        Some(eid)
+    }
+
+    /// A file the agent created / deleted / renamed on disk itself, seen by the watcher
+    /// (`kind` is `Kind::Create`, `Kind::Delete` or `Kind::Rename`), linked to the claimed
+    /// tool call it matched.
+    pub fn record_disk_event(&mut self, turn: TurnId, kind: Kind, tool: Option<&str>) -> Option<EntryId> {
+        self.turn(turn)?;
+        let now = self.now();
+        let loc = kind.path().map(|p| Location { path: p.clone(), lines: None });
+        let eid = self.activity.push(turn, now, Status::Done, Provenance::ObservedDisk, kind, loc, tool.map(str::to_string));
+        if let Some(c) = tool.and_then(|t| self.claimed_entry(turn, t)) {
+            self.activity.confirm(c, eid);
+        }
+        Some(eid)
     }
 }
 
