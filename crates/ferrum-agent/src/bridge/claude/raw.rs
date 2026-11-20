@@ -8,7 +8,12 @@ use std::collections::HashSet;
 struct Sc<'a> {
     s: &'a [u8],
     i: usize,
+    /// Nesting of the value being read (bounded: [`MAX_DEPTH`]).
+    depth: usize,
 }
+
+/// Deepest nesting `raw_member` reads (deeper: no member; serde_json stops at 128 first).
+pub const MAX_DEPTH: usize = 256;
 
 impl<'a> Sc<'a> {
     fn ws(&mut self) {
@@ -44,6 +49,16 @@ impl<'a> Sc<'a> {
     /// Skip one value (checking duplicate keys in every object when `dups` is set);
     /// returns its span.
     fn value(&mut self, dups: &mut bool) -> Option<(usize, usize)> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let r = self.value_inner(dups);
+        self.depth -= 1;
+        r
+    }
+
+    fn value_inner(&mut self, dups: &mut bool) -> Option<(usize, usize)> {
         self.ws();
         let start = self.i;
         match *self.s.get(self.i)? {
@@ -97,7 +112,7 @@ impl<'a> Sc<'a> {
 /// `None` when it is missing, when any object on the way repeats that key, or when the
 /// member itself contains a repeated key anywhere (ambiguous: never echoed).
 pub fn raw_member<'a>(text: &'a str, path: &[&str]) -> Option<&'a str> {
-    let mut sc = Sc { s: text.as_bytes(), i: 0 };
+    let mut sc = Sc { s: text.as_bytes(), i: 0, depth: 0 };
     let mut ignore = false;
     for (depth, want) in path.iter().enumerate() {
         sc.eat(b'{')?;

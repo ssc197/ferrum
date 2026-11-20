@@ -91,7 +91,13 @@ pub struct CliFeatures {
     pub detected: bool,
     /// `claude --version` (e.g. `2.1.329`), when it could be read.
     pub version: Option<String>,
+    /// Why the help text cannot settle whether an option is missing (it was cut at the read
+    /// bound, or names the option only where Ferrum's definition rule does not look).
+    pub help_uncertain: Option<String>,
 }
+
+/// The help text is read up to this many bytes (the probe's bound).
+pub const HELP_READ_CAP: usize = 64 * 1024;
 
 /// Claude Code versions this bridge was tested with (inclusive): 2.1.329 verified live.
 /// Outside: one visible notice per connection; what the bridge depends on is checked by
@@ -144,7 +150,9 @@ pub fn limits_refusal(features: &CliFeatures, limits: &LaunchLimits) -> Option<S
     }
     let version = features.version.as_deref().map(|v| format!("Claude Code {v}")).unwrap_or_else(|| "The installed Claude Code".into());
     let flags = missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-    let what = if features.detected {
+    let what = if let Some(why) = features.help_uncertain.as_deref().filter(|_| features.detected) {
+        format!("Ferrum could not verify that {} offers {flags} ({why}; run `claude --help` to check)", version.replace("The installed", "the installed"))
+    } else if features.detected {
         format!("{version} does not offer {flags}")
     } else {
         format!("Ferrum could not read `claude --help`, so it cannot tell whether {} offers {flags}", version.replace("The installed", "the installed"))
@@ -171,6 +179,7 @@ impl Default for CliFeatures {
             auth_login: true,
             detected: false,
             version: None,
+            help_uncertain: None,
         }
     }
 }
@@ -220,6 +229,18 @@ impl CliFeatures {
             auth_login,
             detected: true,
             version: None,
+            help_uncertain: {
+                // a limit option missing by the definition rule but present in the text, or
+                // a text cut at the read bound: "could not verify", not "does not offer"
+                let named_only = ["--setting-sources", "--strict-mcp-config", "--settings"].iter().find(|f| !has(f) && help.contains(**f));
+                if let Some(f) = named_only {
+                    Some(format!("its help names `{f}` only where Ferrum does not read option definitions (indented more than 4 columns)"))
+                } else if help.len() >= HELP_READ_CAP {
+                    Some(format!("its help text is longer than the {} KiB Ferrum reads", HELP_READ_CAP >> 10))
+                } else {
+                    None
+                }
+            },
         }
     }
 }
@@ -401,6 +422,34 @@ Commands:
         assert!(!f.settings && !f.strict_mcp_config, "{f:?}");
         assert_eq!(version_from_output("2.1.329 (Claude Code)\n").as_deref(), Some("2.1.329"));
         assert!(version_tested("2.1.329") && version_tested("2.1.400") && !version_tested("2.0.9") && !version_tested("3.0.0"));
+    }
+
+    /// A help text that names a limit option only deep in prose (indented more than the
+    /// definition rule allows) or is cut at the read bound says "could not verify", not
+    /// "does not offer".
+    #[test]
+    fn unverifiable_help_says_could_not_verify() {
+        let deep = "Options:\n        --setting-sources <s>   Comma-separated list\n  --strict-mcp-config   x\n  --settings <f>   x\n  --output-format <f>\n";
+        let f = CliFeatures::from_help(deep, None);
+        let r = limits_refusal(&f, &LaunchLimits::default()).unwrap();
+        assert!(r.contains("could not verify") && r.contains("--setting-sources") && r.contains("claude --help"), "{r}");
+        let mut big = String::from("Options:\n  --output-format <f>\n");
+        while big.len() < HELP_READ_CAP {
+            big.push_str("  --other-option   filler text for a very long help\n");
+        }
+        let r = limits_refusal(&CliFeatures::from_help(&big, None), &LaunchLimits::default()).unwrap();
+        assert!(r.contains("could not verify") && r.contains("64 KiB"), "{r}");
+        let r = limits_refusal(&CliFeatures::from_help("Options:\n  --output-format <f>\n", None), &LaunchLimits::default()).unwrap();
+        assert!(r.contains("does not offer"), "{r}");
+    }
+
+    /// `raw_member` reads nesting only to a bound.
+    #[test]
+    fn raw_member_depth_is_bounded() {
+        let deep = format!("{{\"a\":{}1{}}}", "[".repeat(super::super::raw::MAX_DEPTH + 10), "]".repeat(super::super::raw::MAX_DEPTH + 10));
+        assert_eq!(super::super::raw::raw_member(&deep, &["a"]), None);
+        let ok = format!("{{\"a\":{}1{}}}", "[".repeat(10), "]".repeat(10));
+        assert!(super::super::raw::raw_member(&ok, &["a"]).is_some());
     }
 
     #[test]

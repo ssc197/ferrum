@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
-# One-way mirror of this WSL repository to a Windows-side build copy
-# Never edit the copy; never sync back.
+# One-way mirror of this WSL repository to a Windows-side build copy (default
+# <your Windows user folder>/ferrum-win, found with `cmd.exe /c echo %USERPROFILE%` and
+# `wslpath`). Never edit the copy; never sync back.
 # Excludes target/, .work/, .git/, ferrum-preview and screenshots; deletes files that
 # were removed here. Usage: scripts/sync-to-windows.sh [DEST]
 set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="${1:-/mnt/c/Users/me/ferrum-win}"
+if [ $# -ge 1 ]; then
+  DEST="$1"
+else
+  # the Windows user folder, asked from Windows itself (never written into this script)
+  WINPROFILE="$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')"
+  if [ -z "$WINPROFILE" ] || [ "$WINPROFILE" = "%USERPROFILE%" ]; then
+    echo "sync-to-windows: could not ask Windows for the user folder (cmd.exe); pass DEST" >&2
+    exit 1
+  fi
+  DEST="$(wslpath -u "$WINPROFILE")/ferrum-win"
+fi
 mkdir -p "$DEST"
 # tools/, nuget/, dist/ exist only on the Windows side (local WiX install, packages).
 EXCL=(--exclude=/target --exclude=/.work --exclude=/.claude --exclude=/.git --exclude=/ferrum-preview --exclude=screenshots --exclude=/tools --exclude=/nuget --exclude=/dist)

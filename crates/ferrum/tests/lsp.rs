@@ -24,7 +24,7 @@ const FAKE: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
 /// `doc_dir` / `log`) and extra user `settings`.
 fn env_with(fake: Value, settings: Value) -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Canonical (Windows: %TEMP% may be an 8.3 short path such as `NAME~1`).
+    // Canonical (Windows: %TEMP% may be an 8.3 short path (`NAME~1`)).
     let root = ferrum_platform::paths::canonicalize(dir.path()).expect("tempdir");
     let ws = root.join("ws");
     let cfg = root.join("cfg");
