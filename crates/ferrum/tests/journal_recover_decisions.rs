@@ -56,3 +56,57 @@ fn salvage_offers_the_whole_later_version_and_the_fragments_after_it() {
     assert!(r.held_original.is_empty(), "a Keep / Discard of the restore alone never deletes it");
     assert!(!r.copies[0].files.is_empty(), "the whole-version copy holds the original until the user decides about it");
 }
+
+fn journal_cfg() -> ferrum::journal::Config {
+    ferrum::journal::Config { enabled: true, interval: std::time::Duration::from_millis(100), max_doc_bytes: 64 << 20, max_total_bytes: 1 << 30 }
+}
+
+fn store() -> ferrum::docs::DocStore {
+    ferrum::docs::DocStore::new(std::sync::Arc::new(|| {}))
+}
+
+/// The writer answered everything sent so far; its events are handled.
+fn settle(j: &mut ferrum::journal::Journal, docs: &ferrum::docs::DocStore) -> Vec<ferrum::journal::Notice> {
+    assert!(j.sync(std::time::Duration::from_secs(10)));
+    j.on_events(docs);
+    j.take_notices()
+}
+
+/// "Retry" on the result of a Delete Recovery Data acts ONLY on the
+/// files that failed in that confirmed operation — never on recovery data that appeared
+/// since — and only once.
+#[cfg(unix)]
+#[test]
+fn retry_of_delete_recovery_data_acts_only_on_what_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("journals");
+    let stuck = root.join("0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stuck).unwrap();
+    let a = stuck.join("000000000000000a-0000.fjl");
+    std::fs::write(&a, b"leftover A").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(stuck.join("probe")).is_ok() {
+        eprintln!("skipped: permissions are not enforced here (root?)");
+        return;
+    }
+    let mut docs = store();
+    let mut j = ferrum::journal::Journal::with_root(journal_cfg(), root.clone());
+    j.delete_recovery_data(&mut docs);
+    let n = settle(&mut j, &docs);
+    let t = n.iter().find_map(|n| n.retry_delete).expect("a Retry is offered for the failure");
+    assert!(n.iter().any(|n| n.text.contains("1 file could not be deleted")), "{n:?}");
+    // New recovery data appears (another window's journal becomes unlocked, a later leftover).
+    let later = root.join("fedcba9876543210fedcba9876543210");
+    std::fs::create_dir_all(&later).unwrap();
+    let b = later.join("000000000000000b-0000.fjl");
+    std::fs::write(&b, b"LATER WORK").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(j.retry_delete_recovery_data(&mut docs, t));
+    let n = settle(&mut j, &docs);
+    assert!(!a.exists(), "what failed is retried: {n:?}");
+    assert!(b.exists(), "recovery data that appeared since is never in the scope of the old confirmation");
+    assert!(!j.retry_delete_recovery_data(&mut docs, t), "the press is consumed once");
+    assert!(b.exists());
+    j.shutdown(&mut docs);
+}

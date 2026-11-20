@@ -258,6 +258,10 @@ struct DeleteReport {
     fresh: HashMap<DocId, String>,
     /// Documents whose history could not be removed: (title, why).
     history: Vec<(String, String)>,
+    /// What failed, exactly: the files that could not be removed, the documents whose
+    /// history could not be dropped (the only scope a Retry may act on).
+    failed_paths: Vec<PathBuf>,
+    history_docs: Vec<DocId>,
 }
 
 /// The most one live segment may grow to without a successful rotation (4 x the rotation
@@ -399,8 +403,9 @@ pub struct Notice {
     pub retry: bool,
     /// Offer "Check for Recoverable Files".
     pub check: bool,
-    /// Offer "Retry" of Delete Recovery Data (part of it failed).
-    pub retry_delete: bool,
+    /// Offer "Retry" of Delete Recovery Data (part of it failed): the token of exactly what
+    /// failed in that confirmed operation ([`Journal::retry_delete_recovery_data`]).
+    pub retry_delete: Option<u64>,
 }
 
 /// What a finished removal was for.
@@ -489,6 +494,9 @@ pub struct Journal {
     pressed: HashMap<DocId, Choice>,
     /// Segment sizes the invariant check saw last (a protected segment never shrinks).
     inv_seen: Mutex<HashMap<PathBuf, u64>>,
+    /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
+    /// that confirmed operation (consumed by the Retry press, once).
+    retry_scopes: HashMap<u64, (Vec<PathBuf>, Vec<DocId>)>,
 }
 
 pub fn private_state_dir() -> bool {
@@ -533,7 +541,7 @@ impl Journal {
                 text: format!("Recovery data is stored in '{}', outside your user profile: other users may be able to read it.", state_dir().display()),
                 retry: false,
                 check: false,
-                retry_delete: false,
+                retry_delete: None,
             });
         }
         j
@@ -580,6 +588,7 @@ impl Journal {
             forced_off: false,
             pressed: HashMap::new(),
             inv_seen: Mutex::new(HashMap::new()),
+            retry_scopes: HashMap::new(),
         };
         if cfg.enabled {
             j.start_thread();
@@ -1041,7 +1050,7 @@ impl Journal {
     fn tell(&mut self, cause: Cause, title: &str, why: &str) {
         if self.told.insert(cause) {
             let text = if title.is_empty() { format!("Crash recovery is not available: {why}.") } else { ui::unavailable_message(title, why) };
-            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false, retry_delete: false });
+            self.notices.push(Notice { warning: true, text, retry: cause != Cause::Limit, check: false, retry_delete: None });
             self.wake();
         }
     }
@@ -1158,7 +1167,8 @@ impl Journal {
                         Some(Purpose::DeleteRecoveryData(r)) => {
                             r.removed += removed;
                             r.in_use += in_use;
-                            r.failed += failed;
+                            r.failed += failed.len();
+                            r.failed_paths.extend(failed);
                             r.parts = r.parts.saturating_sub(1);
                             changed |= self.finish_delete(tag);
                         }
@@ -1197,7 +1207,7 @@ impl Journal {
                             text: format!("The recovery data folder '{}' can be read by other users (its permissions were left as they are).", path.display()),
                             retry: false,
                             check: false,
-                            retry_delete: false,
+                            retry_delete: None,
                         });
                         changed = true;
                     }
@@ -1213,8 +1223,9 @@ impl Journal {
                     let tags: Vec<u64> = self.purposes.keys().copied().collect();
                     for tag in tags {
                         if let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.get_mut(&tag) {
-                            let titles: Vec<String> = r.fresh.drain().map(|(_, t)| t).collect();
-                            r.history.extend(titles.into_iter().map(|t| (t, "the recovery writer stopped".to_string())));
+                            let titles: Vec<(DocId, String)> = r.fresh.drain().collect();
+                            r.history_docs.extend(titles.iter().map(|x| x.0));
+                            r.history.extend(titles.into_iter().map(|(_, t)| (t, "the recovery writer stopped".to_string())));
                             r.parts = 0;
                             self.finish_delete(tag);
                         }
@@ -1234,7 +1245,10 @@ impl Journal {
             let title = d.fresh.remove(&id).unwrap_or_default();
             match r {
                 Ok(()) => d.removed += 1,
-                Err(why) => d.history.push((title, why)),
+                Err(why) => {
+                    d.history.push((title, why));
+                    d.history_docs.push(id);
+                }
             }
         }
         self.finish_delete(tag)
@@ -1248,7 +1262,14 @@ impl Journal {
         }
         let Some(Purpose::DeleteRecoveryData(r)) = self.purposes.remove(&tag) else { return false };
         let failed = r.failed > 0 || !r.history.is_empty();
-        self.notices.push(Notice { warning: failed, text: ui::deleted_report(r.removed, r.in_use, r.failed, &r.history), retry: false, check: false, retry_delete: failed });
+        // Retry acts only on what failed here (never on whatever exists at the press).
+        let retry = failed.then(|| {
+            let t = self.next_token;
+            self.next_token += 1;
+            self.retry_scopes.insert(t, (r.failed_paths.clone(), r.history_docs.clone()));
+            t
+        });
+        self.notices.push(Notice { warning: failed, text: ui::deleted_report(r.removed, r.in_use, r.failed, &r.history), retry: false, check: false, retry_delete: retry });
         self.wake();
         true
     }
@@ -1749,7 +1770,7 @@ impl Journal {
                 let stats = self.stats.clone();
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
-                    let (removed, in_use, failed) = writer::remove_unlocked_counted(files, &reason, &stats);
+                    let (removed, in_use, failed) = writer::remove_unlocked_failed(files, &reason, &stats);
                     sink(writer::Event::Removed { tag, removed, in_use, failed });
                 });
             }
@@ -1810,15 +1831,57 @@ impl Journal {
                 let sink = self.sink();
                 let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
                     let h = store::remove(held, &reason(), &stats);
-                    let (r0, f0) = (h.iter().filter(|x| x.1 == store::Removal::Gone).count(), h.iter().filter(|x| x.1 == store::Removal::Failed).count());
-                    let (r1, u1, f1) = writer::remove_unlocked_counted(paths, &reason(), &stats);
-                    let (r2, u2, f2) = writer::delete_unlocked_counted(&root, &[], &stats);
-                    sink(writer::Event::Removed { tag, removed: r0 + r1 + r2, in_use: u1 + u2, failed: f0 + f1 + f2 });
+                    let r0 = h.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let mut failed = writer::failed_of(h);
+                    let (r1, u1, f1) = writer::remove_unlocked_failed(paths, &reason(), &stats);
+                    let (r2, u2, f2) = writer::delete_unlocked_failed(&root, &[], &stats);
+                    failed.extend(f1);
+                    failed.extend(f2);
+                    sink(writer::Event::Removed { tag, removed: r0 + r1 + r2, in_use: u1 + u2, failed });
                 });
             }
         }
         self.purposes.insert(tag, Purpose::DeleteRecoveryData(Box::new(rep)));
         self.flush(docs, false);
+    }
+
+    /// "Retry" on the result of a Delete Recovery Data that partly failed: acts ONLY on the
+    /// files that failed in that confirmed operation (still locked by nobody) and the
+    /// documents whose history could not be dropped — the captured scope of `token`,
+    /// consumed once. Anything that appeared since needs a new confirmation. Its result is
+    /// reported like the first one.
+    pub fn retry_delete_recovery_data(&mut self, docs: &mut DocStore, token: u64) -> bool {
+        let Some((paths, history)) = self.retry_scopes.remove(&token) else { return false };
+        let reason = Reason::User(UserProof::pressed(Choice::DeleteRecoveryData));
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        let mut rep = DeleteReport::default();
+        for id in history {
+            let Some(j) = self.docs.get_mut(&id) else { continue };
+            if j.seg.is_none() {
+                continue; // closed / saved since: its history went with it
+            }
+            j.want = Some(Want::Fresh);
+            rep.fresh.insert(id, docs.get(id).map(|d| d.title()).unwrap_or_default());
+            self.note_edit(id);
+        }
+        rep.parts = 1;
+        self.purposes.insert(tag, Purpose::DeleteRecoveryData(Box::new(rep)));
+        match &self.tx {
+            Some(tx) => {
+                let _ = tx.send(Msg::RemoveUnlocked { files: paths, reason, tag });
+            }
+            None => {
+                let stats = self.stats.clone();
+                let sink = self.sink();
+                let _ = std::thread::Builder::new().name("ferrum-journal-remove".into()).spawn(move || {
+                    let (removed, in_use, failed) = writer::remove_unlocked_failed(paths, &reason, &stats);
+                    sink(writer::Event::Removed { tag, removed, in_use, failed });
+                });
+            }
+        }
+        self.flush(docs, false);
+        true
     }
 
     /// How many of this window's documents have live journals (for the confirmation).

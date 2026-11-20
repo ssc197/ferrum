@@ -136,9 +136,10 @@ pub enum Event {
     Rotated { key: u64, salt: u64, path: PathBuf },
     /// The rotation to `salt` failed: the old segment stays live.
     RotationFailed { key: u64, salt: u64, detail: String },
-    /// A removal the UI asked for finished: files removed, files skipped (in use), files
-    /// that could not be removed (an error: they are still there).
-    Removed { tag: u64, removed: usize, in_use: usize, failed: usize },
+    /// A removal the UI asked for finished: files removed, files skipped (in use), the files
+    /// that could not be removed (an error: they are still there — exactly these are what a
+    /// Retry of a Delete Recovery Data may act on).
+    Removed { tag: u64, removed: usize, in_use: usize, failed: Vec<PathBuf> },
     /// A rotation's old segment (successor `salt`) was removed (`gone`) or not (`detail`).
     Superseded { key: u64, salt: u64, gone: bool, detail: String },
     /// The file of `key`'s live segment is not the one it created (removed or replaced by
@@ -334,13 +335,13 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     store::remove(files, &reason, &stats);
                 }
                 Msg::RemoveUnlocked { files, reason, tag } => {
-                    let (removed, in_use, failed) = remove_unlocked_counted(files, &reason, &stats);
+                    let (removed, in_use, failed) = remove_unlocked_failed(files, &reason, &stats);
                     events(Event::Removed { tag, removed, in_use, failed });
                 }
                 Msg::RemoveHeld { files, reason, tag } => {
                     let r = store::remove(files, &reason, &stats);
                     let removed = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
-                    let failed = r.iter().filter(|x| x.1 == store::Removal::Failed).count();
+                    let failed = failed_of(r);
                     events(Event::Removed { tag, removed, in_use: 0, failed });
                 }
                 Msg::Sync { ack } => acks.extend(ack),
@@ -350,10 +351,12 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     let reason = Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData));
                     let own: Vec<Target> = adopt.drain(..).flat_map(|(_, _, f)| f).collect();
                     let r = store::remove(own, &reason, &stats);
-                    let (r0, f0) = (r.iter().filter(|x| x.1 == store::Removal::Gone).count(), r.iter().filter(|x| x.1 == store::Removal::Failed).count());
+                    let r0 = r.iter().filter(|x| x.1 == store::Removal::Gone).count();
+                    let mut failed = failed_of(r);
                     let mine: Vec<PathBuf> = open.values().map(|o| o.path.clone()).collect();
-                    let (removed, in_use, failed) = delete_unlocked_counted(&root, &mine, &stats);
-                    events(Event::Removed { tag, removed: removed + r0, in_use, failed: failed + f0 });
+                    let (removed, in_use, f1) = delete_unlocked_failed(&root, &mine, &stats);
+                    failed.extend(f1);
+                    events(Event::Removed { tag, removed: removed + r0, in_use, failed });
                 }
                 Msg::Stop { ack } => stop = Some(ack),
             }
@@ -629,9 +632,20 @@ pub fn remove_unlocked(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (
     (removed, in_use)
 }
 
+/// The paths of the removals that failed.
+pub fn failed_of(r: Vec<(PathBuf, store::Removal)>) -> Vec<PathBuf> {
+    r.into_iter().filter(|x| x.1 == store::Removal::Failed).map(|x| x.0).collect()
+}
+
 /// [`remove_unlocked`], also counting the files that could not be removed (an error, not
 /// "in use": they are still there and the user is told).
 pub fn remove_unlocked_counted(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize, usize) {
+    let (r, u, f) = remove_unlocked_failed(files, reason, stats);
+    (r, u, f.len())
+}
+
+/// [`remove_unlocked_counted`] with the paths of the files that could not be removed.
+pub fn remove_unlocked_failed(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize, Vec<PathBuf>) {
     let mut targets = Vec::new();
     let mut in_use = 0;
     for p in files {
@@ -644,8 +658,7 @@ pub fn remove_unlocked_counted(files: Vec<PathBuf>, reason: &Reason, stats: &Sta
     }
     let r = store::remove(targets, reason, stats);
     let removed = r.iter().filter(|r| r.1 == store::Removal::Gone).count();
-    let failed = r.iter().filter(|r| r.1 == store::Removal::Failed).count();
-    (removed, in_use, failed)
+    (removed, in_use, failed_of(r))
 }
 
 /// Every journal file below `root` that no live session holds (bounded: 20k folders);
@@ -658,8 +671,14 @@ pub fn delete_unlocked(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, 
 /// [`delete_unlocked`] with the count of files that could not be removed. Segments being
 /// started (`*.fjl.part`) that no live session holds go too (they may hold a snapshot).
 pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize, usize) {
-    let (mut removed, mut in_use, mut failed) = (0, 0, 0);
-    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0, 0) };
+    let (r, u, f) = delete_unlocked_failed(root, mine, stats);
+    (r, u, f.len())
+}
+
+/// [`delete_unlocked_counted`] with the paths of the files that could not be removed.
+pub fn delete_unlocked_failed(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize, Vec<PathBuf>) {
+    let (mut removed, mut in_use, mut failed) = (0, 0, Vec::new());
+    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0, Vec::new()) };
     for d in dirs.flatten().take(20_000) {
         let Ok(ft) = d.file_type() else { continue };
         if !ft.is_dir() {
@@ -668,10 +687,10 @@ pub fn delete_unlocked_counted(root: &Path, mine: &[PathBuf], stats: &Stats) -> 
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
         let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl" || e == PART_EXT) && !mine.contains(p)).collect();
         let empty = ps.is_empty();
-        let (r, u, f) = remove_unlocked_counted(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
+        let (r, u, f) = remove_unlocked_failed(ps, &Reason::User(store::UserProof::pressed(store::Choice::DeleteRecoveryData)), stats);
         removed += r;
         in_use += u;
-        failed += f;
+        failed.extend(f);
         if empty {
             store::remove_dir_if_empty(&d.path());
         }

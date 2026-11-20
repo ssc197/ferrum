@@ -160,9 +160,11 @@ pub fn register(c: &mut CommandRegistry) {
         wb.journal.retry(&wb.docs);
     }).hidden());
     // "Retry" on the result of a Delete Recovery Data that partly failed: the user's press
-    // repeats the deletion they confirmed.
-    c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, _args| {
-        wb.journal.delete_recovery_data(&mut wb.docs);
+    // repeats exactly what failed in the deletion they confirmed (the token's scope), once.
+    c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, args| {
+        if let Some(t) = token_arg(args) {
+            wb.journal.retry_delete_recovery_data(&mut wb.docs, t);
+        }
     }).hidden());
     c.register(
         Command::new("ferrum.journal.deleteRecoveryData", "Delete Recovery Data", |wb, cx, _args| {
@@ -265,8 +267,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         if n.check {
             actions.push(ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({})));
         }
-        if n.retry_delete {
-            actions.push(ToastAction::new("Retry", "ferrum.journal.deleteRecoveryDataRetry", json!({})));
+        if let Some(t) = n.retry_delete {
+            actions.push(ToastAction::new("Retry", "ferrum.journal.deleteRecoveryDataRetry", json!({"token": t})));
         }
         let level = if n.warning { Level::Warning } else { Level::Info };
         if actions.is_empty() {
