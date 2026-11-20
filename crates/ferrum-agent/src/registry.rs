@@ -6,9 +6,11 @@
 //! agent-neutral.
 //!
 //! Built in:
-//! * **Claude Code** through `@agentclientprotocol/claude-agent-acp` (Apache-2.0, the
-//!   Claude Agent SDK adapter): `claude-agent-acp`, with `CLAUDE_CODE_EXECUTABLE` pointing at
-//!   the user's own `claude` so the existing Claude Code login is used.
+//! * **Claude Code** through the bridge built into Ferrum ([`crate::bridge::claude`]): the
+//!   user's own, unmodified `claude` in its stream-JSON mode with the user's own sign-in,
+//!   one process per session; no Node.js, no adapter. The former route through the Node
+//!   adapter `@agentclientprotocol/claude-agent-acp` stays as a hidden fallback (USER
+//!   setting `ferrum.agent.claude.transport: "acp-adapter"`, [`claude_code_adapter`]).
 //! * **Codex** through `@agentclientprotocol/codex-acp` (Apache-2.0): `codex-acp`, with
 //!   `CODEX_PATH` pointing at the user's own `codex` (its ChatGPT / API-key login).
 //!
@@ -111,41 +113,8 @@ pub enum AgentKind {
 
 /// The built-in entries.
 pub fn builtin() -> Vec<AgentEntry> {
-    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
     vec![
-        AgentEntry {
-            id: "claude-code".into(),
-            display_name: "Claude Code".into(),
-            programs: vec![exe("claude-agent-acp")],
-            args: vec![],
-            env_programs: vec![EnvProgram { var: "CLAUDE_CODE_EXECUTABLE".into(), program: exe("claude") }],
-            env: vec![],
-            min_version: Some((0, 100, 0)),
-            install_hint: "Install the Claude Code ACP adapter: `npm install -g @agentclientprotocol/claude-agent-acp` (Node.js 22 or later), \
-                or put the standalone `claude-agent-acp` from github.com/agentclientprotocol/claude-agent-acp/releases on PATH. \
-                Claude Code itself (`claude`) must be installed."
-                .into(),
-            sign_in: Some(StatusProbe {
-                program: exe("claude"),
-                args: vec!["auth".into(), "status".into(), "--json".into()],
-                parse: StatusParse::JsonBool("loggedIn".into()),
-            }),
-            sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
-            quirks: Quirks {
-                preferred_mode: Some("default".into()),
-                unattended_modes: vec!["acceptEdits".into(), "auto".into(), "bypassPermissions".into()],
-                restrictive_modes: vec!["plan".into(), "default".into()],
-                uses_client_fs: false,
-                uses_client_terminal: false,
-                asks_before_tools: true,
-                notes: vec![
-                    "Edits files and runs commands itself; in mode \"default\" (Manual) it asks before edits and commands, except what its settings (the user's or the project's) pre-approve or run as hooks.".into(),
-                    "Its default mode when started is \"auto\" (it decides itself): Ferrum switches the session to \"default\".".into(),
-                ],
-            },
-            builtin: true,
-            kind: AgentKind::Acp,
-        },
+        claude_code_native(),
         AgentEntry {
             id: "codex".into(),
             display_name: "Codex".into(),
@@ -177,6 +146,87 @@ pub fn builtin() -> Vec<AgentEntry> {
             kind: AgentKind::Acp,
         },
     ]
+}
+
+fn exe(n: &str) -> String {
+    if cfg!(windows) { format!("{n}.exe") } else { n.to_string() }
+}
+
+/// Claude Code through the bridge built into Ferrum ([`crate::bridge::claude`]): the
+/// user's own, unmodified `claude` (stream-JSON mode) with the user's own sign-in.
+pub fn claude_code_native() -> AgentEntry {
+    AgentEntry {
+        id: "claude-code".into(),
+        display_name: "Claude Code".into(),
+        programs: vec![exe("claude")],
+        args: vec![],
+        env_programs: vec![],
+        env: vec![],
+        // The bridge reports Ferrum's own version: nothing to compare.
+        min_version: None,
+        install_hint: "Claude Code was not found. Install Claude Code and sign in.".into(),
+        sign_in: Some(StatusProbe {
+            program: exe("claude"),
+            args: vec!["auth".into(), "status".into(), "--json".into()],
+            parse: StatusParse::JsonBool("loggedIn".into()),
+        }),
+        sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
+        quirks: Quirks {
+            preferred_mode: Some("default".into()),
+            // the only mode offered that acts without asking (bypassPermissions, dontAsk
+            // and auto are never offered by the bridge)
+            unattended_modes: vec!["acceptEdits".into()],
+            restrictive_modes: vec!["plan".into(), "default".into()],
+            uses_client_fs: false,
+            uses_client_terminal: false,
+            asks_before_tools: true,
+            notes: vec![
+                "Ferrum runs Claude Code (your own `claude`, with your own sign-in). Claude Code edits files and runs commands itself; in mode Ask it asks before edits and commands, except what your own Claude Code user settings pre-approve.".into(),
+                "Modes offered: Ask, Auto-edit (edits without asking), Plan (read-only). Modes that act without asking at all are not offered.".into(),
+                "The folder's .claude/settings*.json and .mcp.json, and hooks, are not loaded unless you set `ferrum.agent.claude.projectSettings` to true in your user settings.".into(),
+            ],
+        },
+        builtin: true,
+        kind: AgentKind::Native { bridge: crate::bridge::BridgeKind::Claude, program: exe("claude") },
+    }
+}
+
+/// The former route to Claude Code: the Node adapter `@agentclientprotocol/claude-agent-acp`
+/// (hidden fallback, USER setting `ferrum.agent.claude.transport: "acp-adapter"`).
+pub fn claude_code_adapter() -> AgentEntry {
+    AgentEntry {
+        id: "claude-code".into(),
+        display_name: "Claude Code".into(),
+        programs: vec![exe("claude-agent-acp")],
+        args: vec![],
+        env_programs: vec![EnvProgram { var: "CLAUDE_CODE_EXECUTABLE".into(), program: exe("claude") }],
+        env: vec![],
+        min_version: Some((0, 100, 0)),
+        install_hint: "Install the Claude Code ACP adapter: `npm install -g @agentclientprotocol/claude-agent-acp` (Node.js 22 or later), \
+            or put the standalone `claude-agent-acp` from github.com/agentclientprotocol/claude-agent-acp/releases on PATH. \
+            Claude Code itself (`claude`) must be installed."
+            .into(),
+        sign_in: Some(StatusProbe {
+            program: exe("claude"),
+            args: vec!["auth".into(), "status".into(), "--json".into()],
+            parse: StatusParse::JsonBool("loggedIn".into()),
+        }),
+        sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
+        quirks: Quirks {
+            preferred_mode: Some("default".into()),
+            unattended_modes: vec!["acceptEdits".into(), "auto".into(), "bypassPermissions".into()],
+            restrictive_modes: vec!["plan".into(), "default".into()],
+            uses_client_fs: false,
+            uses_client_terminal: false,
+            asks_before_tools: true,
+            notes: vec![
+                "Edits files and runs commands itself; in mode \"default\" (Manual) it asks before edits and commands, except what its settings (the user's or the project's) pre-approve or run as hooks.".into(),
+                "Its default mode when started is \"auto\" (it decides itself): Ferrum switches the session to \"default\".".into(),
+            ],
+        },
+        builtin: true,
+        kind: AgentKind::Acp,
+    }
 }
 
 /// What Ferrum asks of an agent at launch to limit the project's own configuration
@@ -216,6 +266,23 @@ pub struct LimitMapping {
 /// such options only through `session/new` `_meta`, which Ferrum does not use: the native
 /// bridges of the next work item replace the adapters).
 pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
+    if let AgentKind::Native { bridge: crate::bridge::BridgeKind::Claude, .. } = entry.kind {
+        let how = |limit: &'static str, mapped: &str| LimitMapping {
+            limit,
+            mapped: Some(mapped.to_string()),
+            why: "a launch argument of the user's `claude`, checked in its `--help` at start (a missing one is shown as a note)".into(),
+        };
+        return vec![
+            how("settings from the user only", "`--setting-sources user` and `--strict-mcp-config` (the folder's .claude/settings*.json and .mcp.json are not loaded); USER setting `ferrum.agent.claude.projectSettings: true` turns both off"),
+            how("no hooks", "`--settings {\"disableAllHooks\":true}`"),
+            how("disabled tools", "`--disallowedTools <names>`"),
+            LimitMapping {
+                limit: "restrictive mode",
+                mapped: Some("every session starts in `--permission-mode manual` (Ask); inline edits are switched to `plan`; unattended modes are never passed".into()),
+                why: "launch argument + the control request set_permission_mode (verified live with claude 2.1.329)".into(),
+            },
+        ];
+    }
     let adapter = match entry.id.as_str() {
         "claude-code" => "claude-agent-acp",
         "codex" => "codex-acp",
@@ -250,6 +317,13 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
 /// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
 /// env of that entry. Malformed entries are skipped.
 pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
+    // Hidden fallback: Claude Code through the Node adapter (USER setting only).
+    let transport = user_settings.get("agent").and_then(|a| a.get("claude")).and_then(|c| c.get("transport")).and_then(Value::as_str);
+    if transport == Some("acp-adapter")
+        && let Some(e) = entries.iter_mut().find(|e| e.id == "claude-code" && e.builtin)
+    {
+        *e = claude_code_adapter();
+    }
     let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
     let Some(list) = list.and_then(Value::as_array) else { return entries };
     for v in list.iter().take(64) {
@@ -263,7 +337,9 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
             .unwrap_or_default();
         if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
             if let Some(c) = command {
+                // a user's command is an ACP agent (also for a built-in id)
                 e.programs = vec![c];
+                e.kind = AgentKind::Acp;
             }
             if let Some(a) = args {
                 e.args = a;
@@ -586,13 +662,15 @@ mod tests {
     fn detects_installed_and_signed_in_without_keeping_output() {
         let reg = builtin();
         let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
-        let d = detect(claude, &[], &resolver(&["claude-agent-acp", "claude"]), &FakeRunner(0, r#"{"loggedIn": true, "email": "x@y"}"#));
-        assert_eq!(d.installed, Installed::Yes { program: "/opt/bin/claude-agent-acp".into() });
+        assert!(matches!(claude.kind, AgentKind::Native { .. }), "Claude Code is native by default");
+        let d = detect(claude, &[], &resolver(&["claude"]), &FakeRunner(0, r#"{"loggedIn": true, "email": "x@y"}"#));
+        assert_eq!(d.installed, Installed::Yes { program: "/opt/bin/claude".into() });
         assert_eq!(d.signed_in, SignedIn::Yes);
-        let d = detect(claude, &[], &resolver(&["claude-agent-acp", "claude"]), &FakeRunner(1, r#"{"loggedIn": false}"#));
+        let d = detect(claude, &[], &resolver(&["claude"]), &FakeRunner(1, r#"{"loggedIn": false}"#));
         assert!(matches!(d.signed_in, SignedIn::No { .. }));
         let d = detect(claude, &[], &resolver(&[]), &FakeRunner(0, ""));
-        assert!(matches!(d.installed, Installed::No { .. }));
+        assert_eq!(d.installed, Installed::No { hint: "Claude Code was not found. Install Claude Code and sign in.".into() });
+        assert!(!claude.install_hint.contains("npm") && !claude.install_hint.contains("Node"));
         let codex = reg.iter().find(|e| e.id == "codex").unwrap();
         let d = detect(codex, &[], &resolver(&["codex-acp", "codex"]), &FakeRunner(0, "Logged in using ChatGPT"));
         assert_eq!(d.signed_in, SignedIn::Yes);
@@ -602,8 +680,7 @@ mod tests {
 
     #[test]
     fn spawn_spec_points_the_adapter_at_the_users_cli() {
-        let reg = builtin();
-        let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
+        let claude = &claude_code_adapter();
         let s = spawn_spec(claude, "/opt/bin/claude-agent-acp".into(), Path::new("/w"), &[], &resolver(&["claude"])).unwrap();
         assert!(s.env.inherit);
         assert_eq!(s.env.set, vec![(OsString::from("CLAUDE_CODE_EXECUTABLE"), OsString::from("/opt/bin/claude"))]);
@@ -655,8 +732,10 @@ mod tests {
     fn version_check() {
         let reg = builtin();
         let mut init = AgentInit { version: Some("0.109.0".into()), ..Default::default() };
-        assert!(check_version(&reg[0], &init).is_ok());
+        let adapter = claude_code_adapter();
+        assert!(check_version(&adapter, &init).is_ok());
         init.version = Some("0.20.1".into());
-        assert!(check_version(&reg[0], &init).is_err());
+        assert!(check_version(&adapter, &init).is_err());
+        assert!(check_version(&reg[0], &init).is_ok(), "the native bridge has no adapter version");
     }
 }

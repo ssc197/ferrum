@@ -104,7 +104,7 @@ fn live_codex_conformance() {
     let t0 = Instant::now();
     let spec = bridge::native_spawn_spec(
         BridgeKind::Codex,
-        SpawnSpec { program: codex, args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local },
+        SpawnSpec { program: codex, args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None },
     );
     let mut native = ferrum_agent::transport::spawn_local(&spec).unwrap();
     native.reader = Box::new(Tee { inner: native.reader, file: fin });
@@ -176,7 +176,7 @@ fn live_codex_conformance() {
                         eprintln!("LIVE turn {n} permission: {:?} options {:?} tool {:?}", p.title, p.options.iter().map(|o| &o.label).collect::<Vec<_>>(), tc);
                         let want = |c: &Choice| matches!(c, Choice::Agent { kind, .. } if if allow { *kind == PermissionKind::AllowOnce } else { *kind == PermissionKind::RejectOnce });
                         let i = p.options.iter().position(|o| want(&o.choice)).unwrap_or(p.default_option);
-                        h.rt.answer(p.id, i, &mut h.host);
+                        h.rt.answer(p.id, &p.options[i].choice.clone(), Some(p.sig), &mut h.host);
                     }
                     RuntimeEvent::TurnEnded { stop, error, .. } => {
                         eprintln!("LIVE turn {n} ended: {stop:?} {error:?}");

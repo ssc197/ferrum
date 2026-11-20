@@ -48,6 +48,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
         },
         cwd: root.clone(),
         target: SpawnTarget::Local,
+        reaper: None,
     };
     let transport = bridge::spawn_native(BridgeKind::Codex, &spec, &BridgeOptions::default(), conn_cfg.max_message_bytes).unwrap();
     let wakes = Arc::new(AtomicU64::new(0));
@@ -84,7 +85,7 @@ fn permission(h: &mut Harness) -> ferrum_agent::runtime::PermissionPrompt {
 
 fn choose(h: &mut Harness, p: &ferrum_agent::runtime::PermissionPrompt, want: impl Fn(&Choice) -> bool) {
     let i = p.options.iter().position(|o| want(&o.choice)).unwrap();
-    h.rt.answer(p.id, i, &mut h.host);
+    assert!(h.rt.answer(p.id, &p.options[i].choice.clone(), Some(p.sig), &mut h.host));
 }
 
 fn allow_once(c: &Choice) -> bool {
@@ -392,6 +393,7 @@ fn launch_args_are_the_bridges() {
         env: EnvSpec::default(),
         cwd: "/w".into(),
         target: SpawnTarget::Local,
+        reaper: None,
     };
     let s = bridge::native_spawn_spec(BridgeKind::Codex, spec);
     assert_eq!(s.args, vec![std::ffi::OsString::from("app-server")]);

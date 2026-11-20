@@ -123,6 +123,17 @@ review and revert them in the editor; it cannot see changes outside the folder, 
 commands, and reverting changes the editor buffers until you save. Ferrum stores no key.
 What you type and attach, plus whatever the agent reads, goes to the agent's provider.
 
+Claude Code: Ferrum runs Claude Code, meaning it starts your own, unmodified `claude` with
+your own sign-in (`claude` then `/login`, or `claude auth login`) and talks to it through
+Claude Code's stream-JSON mode with a translator built into Ferrum (`ferrum-agent`
+`bridge::claude`); no Node.js, no adapter download. Ferrum never handles credentials and
+carries no Claude or Anthropic branding in its name or UI chrome. By default the folder's
+`.claude/settings*.json`, `.mcp.json` and all hooks are not loaded; user settings
+`ferrum.agent.claude.projectSettings: true` loads them, and
+`ferrum.agent.claude.transport: "acp-adapter"` (hidden fallback) uses the Node adapter
+`claude-agent-acp` instead.
+
+Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
 gate and the per-turn folder snapshots. Lifecycle hooks (keep them): `agent::stop_all` on
 folder switch / host switch (`workbench/files.rs`), `agent::trust_changed` in

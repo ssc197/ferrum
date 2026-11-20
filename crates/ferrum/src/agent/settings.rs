@@ -20,6 +20,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.allowShellCommandLines",
     "ferrum.agent.follow",
     "ferrum.agent.inlineChat.agent",
+    "ferrum.agent.claude",
 ];
 
 /// How following starts in a new window (the chat header toggle changes it per window).
@@ -87,6 +88,19 @@ impl AgentSettings {
     /// Policy inputs from the user layer (allowlist, sensitive paths, limits, shell lines).
     pub fn apply_policy(&self, cfg: &mut PolicyConfig) {
         cfg.from_user_settings(&self.nested());
+    }
+
+    /// Launch options of the built-in Claude Code bridge: the folder's own Claude Code
+    /// configuration (`.claude/settings*.json`, `.mcp.json`) stays unloaded unless the user
+    /// sets `ferrum.agent.claude.projectSettings: true`; hooks are off with it.
+    pub fn claude_options(&self, id: &str) -> ferrum_agent::bridge::claude::ClaudeOptions {
+        let project = self.raw.get("claude").and_then(|c| c.get("projectSettings")).and_then(Value::as_bool).unwrap_or(false);
+        let mut limits = ferrum_agent::registry::LaunchLimits::default();
+        if project {
+            limits.user_settings_only = false;
+            limits.no_hooks = false;
+        }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

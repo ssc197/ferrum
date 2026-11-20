@@ -387,7 +387,15 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     // Linux: through the reaper (this binary), so every descendant dies with the agent and
     // the agent with Ferrum, also after a crash (`ferrum_agent::transport`).
     spec.reaper = std::env::current_exe().ok().filter(|_| cfg!(target_os = "linux"));
-    let transport = ferrum_agent::transport::spawn_local(&spec).map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
+    let transport = match &entry.kind {
+        // A bridge built into Ferrum presents the agent's own CLI as an ACP agent.
+        registry::AgentKind::Native { bridge, .. } => {
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id) };
+            ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
+        }
+        registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
+    }
+    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
     let conn = AgentConnection::start(transport, ConnectionConfig::default(), wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
@@ -731,7 +739,14 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: true,
             can_edit: true,
-            summary: "Claude Code (mode Manual) asks before edits and commands, except what its settings (yours or this project's) pre-approve or run as hooks: Ferrum shows each request it receives and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes in this folder and attributes them to the turn).".into(),
+            summary: "Claude Code (mode Ask) asks before edits and commands, except what its settings pre-approve (yours; this project's only when `ferrum.agent.claude.projectSettings` is on or the fallback adapter is used): Ferrum shows each request it receives and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes in this folder and attributes them to the turn).".into(),
+        },
+        ("claude-code", Some("plan")) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: true,
+            can_edit: false,
+            summary: "Claude Code in mode Plan reads and plans only; it changes nothing until you choose another mode.".into(),
         },
         ("claude-code", Some(m)) => Caps {
             reads_observed: false,
