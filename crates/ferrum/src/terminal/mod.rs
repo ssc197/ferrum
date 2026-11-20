@@ -418,7 +418,14 @@ impl TerminalView {
             return;
         }
         let cwd = wb.workspace.as_ref().and_then(|w| w.local_root()).filter(|p| p.is_dir());
-        let (shell, args, shell_name) = if cfg!(windows) {
+        // A Windows window on a folder inside a distro: that distro's shell at the folder is
+        // the default (`wsl.exe -d <distro> --cd <linux path>`, `wsl.exe` from System32, never
+        // from the workspace), unless the user chose a Windows shell / profile, or asked for a
+        // local Windows terminal explicitly ("Create New Local Terminal").
+        let wsl_default = if cfg!(windows) && !local { wsl_folder_default(wb) } else { None };
+        let (shell, args, shell_name) = if let Some((p, a, n)) = wsl_default {
+            (Some(p), a, n)
+        } else if cfg!(windows) {
             match windows_shell(wb) {
                 Ok(c) => (Some(c.program), c.args, c.name),
                 Err(e) => {
@@ -1097,6 +1104,38 @@ impl PanelView for TerminalView {
         }
         self.paints += 1;
     }
+}
+
+/// What a new default terminal of this window would run (dump-state `/terminalDefault`;
+/// nothing is started): `{"remote": true, "shell"}` on a remote host, else the local
+/// program + arguments + tab name.
+pub fn default_shell_json(wb: &Workbench) -> serde_json::Value {
+    use serde_json::json;
+    if wb.host.is_remote() {
+        let shell = wb.settings.terminal_shell().filter(|s| s.starts_with('/')).or_else(|| wb.host.remote().and_then(|r| r.env.as_ref()).map(|e| e.shell.clone()));
+        return json!({ "remote": true, "shell": shell });
+    }
+    if cfg!(windows) {
+        if let Some((p, a, n)) = wsl_folder_default(wb) {
+            return json!({ "remote": false, "program": p, "args": a, "name": n, "wslFolder": true });
+        }
+        return match windows_shell(wb) {
+            Ok(c) => json!({ "remote": false, "program": c.program, "args": c.args, "name": c.name, "wslFolder": false }),
+            Err(e) => json!({ "remote": false, "error": e }),
+        };
+    }
+    json!({ "remote": false, "program": wb.settings.terminal_shell().or_else(|| std::env::var("SHELL").ok()), "wslFolder": false })
+}
+
+/// The WSL default of a local window whose folder is inside a distro (see `spawn_tab`).
+fn wsl_folder_default(wb: &Workbench) -> Option<(String, Vec<String>, String)> {
+    let root = wb.workspace.as_ref()?.local_root()?;
+    let user = wb.settings.user_layer();
+    let explicit = ["terminal.integrated.shell.windows", "terminal.integrated.defaultProfile.windows"]
+        .iter()
+        .any(|k| ferrum_workspace::settings::lookup(user, k).is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
+    let system32 = ferrum_platform::winpath::join(&ferrum_platform::shell::env_here().system_root, "System32");
+    crate::host::launch::wsl_folder_shell(&root.to_string_lossy(), explicit, &system32)
 }
 
 /// The Windows shell from the USER settings layer only (`terminal.integrated.shell.windows`,

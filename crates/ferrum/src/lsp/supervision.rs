@@ -11,12 +11,15 @@
 //! * Notifications are keyed per server and kind ([`toast_key`]): a second warning of the
 //!   same kind updates the one on screen.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{LspState, SrvStatus};
 use crate::notify::{Level, ToastAction};
 use crate::quick_input::{QuickItem, open_pick};
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
-use ferrum_lsp::{LimitAction, ResourceLimits, ResourceUsage, ServerKey, StopReason, SupervisionEvent};
+use super::backend::{ServerKey, SupervisionEvent};
+use ferrum_lsp::{LimitAction, ResourceLimits, ResourceUsage, StopReason};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -52,12 +55,7 @@ pub fn display_name(s: &LspState, k: &ServerKey) -> String {
     match s.servers.get(k) {
         Some(v) if !v.name.is_empty() => v.name.clone(),
         Some(v) if !v.command.is_empty() => v.command.clone(),
-        _ => s
-            .manager
-            .as_ref()
-            .and_then(|m| m.client(k))
-            .map(|c| c.name().to_string())
-            .unwrap_or_else(|| k.language_id.clone()),
+        _ => k.language_id.clone(),
     }
 }
 
@@ -67,13 +65,13 @@ pub fn toast_key(kind: &str, k: &ServerKey) -> String {
 }
 
 fn server_args(k: &ServerKey) -> Value {
-    json!({ "language": k.language_id, "root": k.root.to_string_lossy() })
+    json!({ "language": k.language_id, "root": k.root.display() })
 }
 
 fn find_server(s: &LspState, args: &Value) -> Option<ServerKey> {
     let lang = args.get("language")?.as_str()?;
     let root = args.get("root")?.as_str()?;
-    s.servers.keys().find(|k| k.language_id == lang && k.root.to_string_lossy() == root).cloned()
+    s.servers.keys().find(|k| k.language_id == lang && k.root.display() == root).cloned()
 }
 
 /// Read the sampler's last numbers of every running server into the UI state. The one
@@ -323,15 +321,17 @@ pub fn status_hovered(wb: &mut Workbench) {
 
 /// Why a server must not be (re)started from here (the same rules as the first start).
 fn start_refused(wb: &Workbench, key: &ServerKey) -> Option<String> {
-    let root_ok = match &wb.workspace {
-        Some(ws) if ws.root.as_local() == Some(key.root.as_path()) => wb.is_trusted(),
-        _ => crate::trust::code_allowed(&key.root),
+    let root_ok = match (&wb.workspace, &key.root) {
+        (Some(ws), r) if ws.root == *r => wb.is_trusted(),
+        (_, crate::host::HostPath::Local(r)) => crate::trust::code_allowed(r),
+        // A remote root outside the open (trusted) folder: never.
+        (_, crate::host::HostPath::Remote(_)) => false,
     };
     if !root_ok {
         return Some(format!("{} is not trusted", key.root.display()));
     }
-    crate::trust::untrusted_inside(&key.root)
-        .map(|bad| format!("the server root {} contains the untrusted folder {}", key.root.display(), bad.display()))
+    let local = key.root.as_local()?;
+    crate::trust::untrusted_inside(local).map(|bad| format!("the server root {} contains the untrusted folder {}", key.root.display(), bad.display()))
 }
 
 /// Restart one server through `LspManager::restart` (clears the memory-stopped state; the
@@ -389,7 +389,7 @@ pub fn restart_command(wb: &mut Workbench, args: &Value) {
                     .iter()
                     .map(|k| QuickItem {
                         label: display_name(&s, k),
-                        description: format!("{} · {}", k.language_id, crate::pathfmt::path(&k.root)),
+                        description: format!("{} · {}", k.language_id, crate::pathfmt::escape(&k.root.display())),
                         id: server_args(k).to_string(),
                         ..Default::default()
                     })
@@ -423,7 +423,7 @@ pub fn usage_command(wb: &mut Workbench) {
                 };
                 QuickItem {
                     label: format!("{}: {state}", display_name(&s, k)),
-                    description: format!("{} · {}", k.language_id, crate::pathfmt::path(&k.root)),
+                    description: format!("{} · {}", k.language_id, crate::pathfmt::escape(&k.root.display())),
                     detail: limits_line(&limits_of(&s, k)),
                     id: server_args(k).to_string(),
                     ..Default::default()

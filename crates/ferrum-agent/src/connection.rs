@@ -1,0 +1,720 @@
+//! One ACP connection: JSON-RPC over a [`Transport`], reader / writer / waiter threads,
+//! a bounded, coalescing event queue drained by the UI thread with [`AgentConnection::poll`]
+//! after the [`Waker`] fires.
+//!
+//! Energy and memory rules:
+//! * The waker fires once when the queue goes from "drained" to "has events", and at most
+//!   once per `min_wake_interval`: a flood of updates costs the UI one wake per frame, not
+//!   one per message. A UI that stops polling gets no further wakes.
+//! * The queue is bounded in bytes and events. When full, the reader thread stops reading
+//!   (the agent blocks writing to its stdout): a stalled UI does not grow memory.
+//!   Consecutive text chunks of one message are appended, consecutive updates of one tool
+//!   call are merged, before they count against the budget.
+//! * Idle (no messages, no request deadlines) every thread blocks in the OS: zero wakeups.
+//!
+//! Every message from the agent is untrusted (see [`crate::jsonrpc`], [`crate::protocol`]).
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossbeam_channel::Sender;
+use serde_json::{Value, json};
+
+use crate::jsonrpc::{self, Id, Incoming, Line, LineReader, RpcError, codes};
+use crate::protocol::{self, AgentInit, ClientCapabilities, ContentBlock, SessionUpdate};
+use crate::transport::{ExitInfo, Supervisor, Transport};
+use crate::util::lock;
+
+/// Wake callback.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Id of a request this client sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReqId(pub i64);
+
+/// Connection limits and identity.
+#[derive(Clone, Debug)]
+pub struct ConnectionConfig {
+    pub client_name: String,
+    pub client_version: String,
+    pub capabilities: ClientCapabilities,
+    /// Longest accepted line from the agent; longer ones are skipped.
+    pub max_message_bytes: usize,
+    /// Queue budget: approximate bytes of undrained events.
+    pub max_queue_bytes: usize,
+    /// Queue budget: undrained events.
+    pub max_queue_events: usize,
+    /// Minimum time between two wakes.
+    pub min_wake_interval: Duration,
+    /// Deadline for `initialize`.
+    pub init_timeout: Duration,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        ConnectionConfig {
+            client_name: "ferrum".into(),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: ClientCapabilities { read_text_file: true, write_text_file: true, terminal: true },
+            max_message_bytes: 16 << 20,
+            max_queue_bytes: 8 << 20,
+            max_queue_events: 20_000,
+            min_wake_interval: Duration::from_millis(16),
+            init_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What the connection reports to the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentEvent {
+    /// `initialize` succeeded and the agent speaks protocol version 1.
+    Ready(AgentInit),
+    /// The connection could not be established (handshake error, version mismatch); the
+    /// agent is being stopped.
+    Failed(String),
+    /// The answer to a request sent with [`AgentConnection::request`].
+    Response { id: ReqId, method: String, result: Result<Value, RpcError> },
+    /// A request from the agent (`fs/*`, `terminal/*`, `session/request_permission`):
+    /// answer it with [`AgentConnection::respond`].
+    Request { id: Id, method: String, params: Value },
+    /// A parsed `session/update`.
+    Update { session_id: String, update: SessionUpdate },
+    /// The agent withdrew one of its requests (`$/cancel_request`).
+    CancelRequest { id: Id },
+    /// Any other notification (extensions such as `_auth/status_update`); params capped.
+    Notification { method: String, params: Value },
+    /// The agent sent something unusable (counted; reported at a bounded rate).
+    ProtocolError(String),
+    /// The agent process is gone. `expected`: we stopped it.
+    Exited { info: ExitInfo, expected: bool },
+}
+
+impl AgentEvent {
+    fn cost(&self) -> usize {
+        match self {
+            AgentEvent::Update { update, .. } => update.cost(),
+            AgentEvent::Request { params, .. } | AgentEvent::Notification { params, .. } => 256 + approx_size(params),
+            AgentEvent::Response { result: Ok(v), .. } => 256 + approx_size(v),
+            _ => 256,
+        }
+    }
+}
+
+fn approx_size(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len() + 8,
+        Value::Array(a) => 8 + a.iter().map(approx_size).sum::<usize>(),
+        Value::Object(o) => 8 + o.iter().map(|(k, v)| k.len() + approx_size(v)).sum::<usize>(),
+        _ => 8,
+    }
+}
+
+/// Counters (tests, diagnostics).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnStats {
+    pub wakes: u64,
+    pub messages_in: u64,
+    pub messages_out: u64,
+    pub coalesced: u64,
+    pub protocol_errors: u64,
+    pub queue_peak_bytes: u64,
+    pub queue_peak_events: u64,
+    pub backpressure_waits: u64,
+    /// Iterations of the timer thread (each is one wakeup of it): flat while idle.
+    pub ticks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    Ready,
+    Dead,
+}
+
+struct Queue {
+    events: VecDeque<AgentEvent>,
+    bytes: usize,
+    /// A wake was requested and the UI has not polled since.
+    wake_pending: bool,
+    closed: bool,
+}
+
+struct Pending {
+    method: String,
+    deadline: Option<Instant>,
+}
+
+struct Ticker {
+    /// A wake is waiting for `min_wake_interval` to pass.
+    wake_requested: bool,
+    /// Set (under the lock) by every producer, so a notification sent while the ticker
+    /// thread is not waiting is never lost.
+    dirty: bool,
+    last_wake: Option<Instant>,
+    closed: bool,
+}
+
+struct Shared {
+    cfg: ConnectionConfig,
+    queue: Mutex<Queue>,
+    /// Signalled when the UI drains (reader backpressure) and when events arrive
+    /// (blocking test receive).
+    queue_cv: Condvar,
+    pending: Mutex<HashMap<i64, Pending>>,
+    ticker: Mutex<Ticker>,
+    ticker_cv: Condvar,
+    writer: Mutex<Option<Sender<Vec<u8>>>>,
+    phase: Mutex<Phase>,
+    init: Mutex<Option<AgentInit>>,
+    supervisor: Option<Arc<dyn Supervisor>>,
+    waker: Waker,
+    exited: AtomicBool,
+    exit_expected: AtomicBool,
+    next_id: AtomicI64,
+    stats: Mutex<ConnStats>,
+    wakes: AtomicU64,
+    errors_reported: AtomicU64,
+}
+
+/// One connection to an agent. Dropping it closes the agent's stdin and stops the
+/// process tree (after a short grace period, on a detached thread).
+pub struct AgentConnection {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for AgentConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConnection").finish_non_exhaustive()
+    }
+}
+
+const INIT_ID: i64 = 0;
+
+impl AgentConnection {
+    /// Start the reader / writer / waiter threads and send `initialize`. Returns at once;
+    /// [`AgentEvent::Ready`] (or `Failed`) arrives through [`AgentConnection::poll`].
+    pub fn start(transport: Transport, cfg: ConnectionConfig, waker: Waker) -> Result<AgentConnection> {
+        let (wr_tx, wr_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue { events: VecDeque::new(), bytes: 0, wake_pending: false, closed: false }),
+            queue_cv: Condvar::new(),
+            pending: Mutex::new(HashMap::new()),
+            ticker: Mutex::new(Ticker { wake_requested: false, dirty: false, last_wake: None, closed: false }),
+            ticker_cv: Condvar::new(),
+            writer: Mutex::new(Some(wr_tx)),
+            phase: Mutex::new(Phase::Starting),
+            init: Mutex::new(None),
+            supervisor: transport.supervisor.clone(),
+            waker,
+            exited: AtomicBool::new(false),
+            exit_expected: AtomicBool::new(false),
+            next_id: AtomicI64::new(1),
+            stats: Mutex::new(ConnStats::default()),
+            wakes: AtomicU64::new(0),
+            errors_reported: AtomicU64::new(0),
+            cfg,
+        });
+
+        let Transport { reader, writer, stderr, supervisor } = transport;
+        let mut writer = writer;
+        std::thread::Builder::new().name("acp-write".into()).spawn(move || {
+            while let Ok(bytes) = wr_rx.recv() {
+                if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+            // channel closed: dropping `writer` closes the agent's stdin
+        })?;
+        if let Some(err) = stderr {
+            std::thread::Builder::new().name("acp-stderr".into()).spawn(move || {
+                let mut r = LineReader::new(err, 8 * 1024);
+                while let Ok(Some(l)) = r.next_line() {
+                    if let Line::Message(b) = l {
+                        log::debug!("agent stderr: {}", String::from_utf8_lossy(&b));
+                    }
+                }
+            })?;
+        }
+        let rs = shared.clone();
+        std::thread::Builder::new().name("acp-read".into()).spawn(move || {
+            let mut r = LineReader::new(reader, rs.cfg.max_message_bytes);
+            loop {
+                match r.next_line() {
+                    Ok(Some(Line::Message(bytes))) => rs.handle_line(&bytes),
+                    Ok(Some(Line::TooLong(n))) => {
+                        rs.protocol_error(format!("message of {n} bytes exceeds the {} byte limit; dropped", rs.cfg.max_message_bytes))
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!("agent read error: {e}");
+                        break;
+                    }
+                }
+            }
+            rs.on_exit();
+        })?;
+        if let Some(sup) = supervisor {
+            let ws = shared.clone();
+            std::thread::Builder::new().name("acp-wait".into()).spawn(move || {
+                sup.wait_exit();
+                // give the reader a moment to deliver what the agent wrote before exiting
+                std::thread::sleep(Duration::from_millis(100));
+                ws.on_exit();
+            })?;
+        }
+        let ts = shared.clone();
+        std::thread::Builder::new().name("acp-tick".into()).spawn(move || ts.ticker_loop())?;
+
+        // initialize
+        let c = &shared.cfg;
+        let params = json!({
+            "protocolVersion": protocol::PROTOCOL_VERSION,
+            "clientCapabilities": c.capabilities.to_value(),
+            "clientInfo": { "name": c.client_name, "title": "Ferrum", "version": c.client_version }
+        });
+        lock(&shared.pending).insert(
+            INIT_ID,
+            Pending { method: "initialize".into(), deadline: Some(Instant::now() + shared.cfg.init_timeout) },
+        );
+        shared.poke_ticker();
+        shared.send(&jsonrpc::request(&Id::Num(INIT_ID), "initialize", params));
+        Ok(AgentConnection { shared })
+    }
+
+    /// Drain the queued events. Call on the UI thread after the waker fired.
+    pub fn poll(&self) -> Vec<AgentEvent> {
+        let mut q = lock(&self.shared.queue);
+        q.wake_pending = false;
+        q.bytes = 0;
+        let out: Vec<AgentEvent> = q.events.drain(..).collect();
+        drop(q);
+        self.shared.queue_cv.notify_all();
+        out
+    }
+
+    /// Block until at least one event is queued (or `d` passes), then drain. Tests and
+    /// tools only: never on the UI thread.
+    pub fn recv_timeout(&self, d: Duration) -> Vec<AgentEvent> {
+        let deadline = Instant::now() + d;
+        let mut q = lock(&self.shared.queue);
+        while q.events.is_empty() && !q.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            q = self.shared.queue_cv.wait_timeout(q, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(q);
+        self.poll()
+    }
+
+    /// Send a request. `timeout`: answer with a `TIMED_OUT` error (and send
+    /// `$/cancel_request`) if the agent has not answered by then; `None` = no deadline
+    /// (prompt turns). Never blocks.
+    pub fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> ReqId {
+        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        if *lock(&self.shared.phase) == Phase::Dead {
+            self.shared.push(AgentEvent::Response {
+                id: ReqId(id),
+                method: method.into(),
+                result: Err(RpcError::new(codes::AGENT_EXITED, "the agent is not running")),
+            });
+            return ReqId(id);
+        }
+        lock(&self.shared.pending)
+            .insert(id, Pending { method: method.into(), deadline: timeout.map(|t| Instant::now() + t) });
+        if timeout.is_some() {
+            self.shared.poke_ticker();
+        }
+        self.shared.send(&jsonrpc::request(&Id::Num(id), method, params));
+        ReqId(id)
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        self.shared.send(&jsonrpc::notification(method, params));
+    }
+
+    /// Answer a request from the agent.
+    pub fn respond(&self, id: &Id, result: Result<Value, RpcError>) {
+        self.shared.send(&jsonrpc::response(id, result));
+    }
+
+    /// Ask the agent to cancel one of our requests (`$/cancel_request`). The request stays
+    /// pending: the agent must still answer it (spec), with a result or `-32800`.
+    pub fn cancel_request(&self, id: ReqId) {
+        if lock(&self.shared.pending).contains_key(&id.0) {
+            self.notify("$/cancel_request", json!({ "requestId": id.0 }));
+        }
+    }
+
+    pub fn is_pending(&self, id: ReqId) -> bool {
+        lock(&self.shared.pending).contains_key(&id.0)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        *lock(&self.shared.phase) == Phase::Ready
+    }
+
+    pub fn is_alive(&self) -> bool {
+        *lock(&self.shared.phase) != Phase::Dead
+    }
+
+    /// What the agent reported in `initialize` (once ready).
+    pub fn init(&self) -> Option<AgentInit> {
+        lock(&self.shared.init).clone()
+    }
+
+    /// Stop the agent process tree now.
+    pub fn kill(&self) {
+        self.shared.exit_expected.store(true, Ordering::SeqCst);
+        *lock(&self.shared.writer) = None;
+        if let Some(s) = &self.shared.supervisor {
+            s.kill();
+        }
+    }
+
+    pub fn stats(&self) -> ConnStats {
+        let mut s = lock(&self.shared.stats).clone();
+        s.wakes = self.shared.wakes.load(Ordering::SeqCst);
+        s
+    }
+
+    pub fn supervisor(&self) -> Option<Arc<dyn Supervisor>> {
+        self.shared.supervisor.clone()
+    }
+}
+
+impl Drop for AgentConnection {
+    fn drop(&mut self) {
+        self.shared.exit_expected.store(true, Ordering::SeqCst);
+        *lock(&self.shared.writer) = None; // closes stdin: a well-behaved agent exits
+        {
+            let mut t = lock(&self.shared.ticker);
+            t.closed = true;
+        }
+        self.shared.ticker_cv.notify_all();
+        lock(&self.shared.queue).closed = true;
+        self.shared.queue_cv.notify_all();
+        if let Some(sup) = self.shared.supervisor.clone() {
+            let shared = self.shared.clone();
+            let _ = std::thread::Builder::new().name("acp-stop".into()).spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !shared.exited.load(Ordering::SeqCst) {
+                    sup.kill();
+                }
+            });
+        }
+    }
+}
+
+impl Shared {
+    fn poke_ticker(&self) {
+        lock(&self.ticker).dirty = true;
+        self.ticker_cv.notify_all();
+    }
+
+    fn send(&self, v: &Value) {
+        let bytes = jsonrpc::encode(v);
+        if let Some(tx) = lock(&self.writer).as_ref() {
+            let _ = tx.send(bytes);
+            lock(&self.stats).messages_out += 1;
+        }
+    }
+
+    fn protocol_error(&self, msg: String) {
+        let n = {
+            let mut s = lock(&self.stats);
+            s.protocol_errors += 1;
+            s.protocol_errors
+        };
+        log::warn!("agent protocol error: {msg}");
+        // Report the first ten, then one per hundred: a broken agent cannot flood the UI.
+        if n <= 10 || n.is_multiple_of(100) {
+            self.errors_reported.fetch_add(1, Ordering::Relaxed);
+            self.push(AgentEvent::ProtocolError(msg));
+        }
+    }
+
+    fn handle_line(&self, bytes: &[u8]) {
+        lock(&self.stats).messages_in += 1;
+        let msg = match jsonrpc::decode(bytes) {
+            Ok(m) => m,
+            Err(e) => return self.protocol_error(e.to_string()),
+        };
+        match msg {
+            Incoming::Response { id, result } => {
+                let Id::Num(n) = id else { return self.protocol_error("response with an id we never sent".into()) };
+                let Some(p) = lock(&self.pending).remove(&n) else {
+                    log::debug!("late or unknown response id {n}");
+                    return;
+                };
+                if n == INIT_ID {
+                    return self.on_initialized(result);
+                }
+                self.push(AgentEvent::Response { id: ReqId(n), method: p.method, result });
+            }
+            Incoming::Request { id, method, params } => match method.as_str() {
+                "fs/read_text_file" | "fs/write_text_file" | "terminal/create" | "terminal/output" | "terminal/release"
+                | "terminal/wait_for_exit" | "terminal/kill" | "session/request_permission" => {
+                    if *lock(&self.phase) != Phase::Ready {
+                        self.send(&jsonrpc::response(&id, Err(RpcError::new(codes::INVALID_REQUEST, "not initialized"))));
+                    } else {
+                        self.push(AgentEvent::Request { id, method, params });
+                    }
+                }
+                _ => self.send(&jsonrpc::response(
+                    &id,
+                    Err(RpcError::new(codes::METHOD_NOT_FOUND, format!("method not supported by this client: {method}"))),
+                )),
+            },
+            Incoming::Notification { method, params } => match method.as_str() {
+                "session/update" => match SessionUpdate::parse(&params) {
+                    Some((session_id, update)) => self.push(AgentEvent::Update { session_id, update }),
+                    None => self.protocol_error("malformed session/update".into()),
+                },
+                "$/cancel_request" => match params.get("requestId").and_then(|v| match v {
+                    Value::Number(n) => n.as_i64().map(Id::Num),
+                    Value::String(s) if s.len() <= jsonrpc::MAX_ID_LEN => Some(Id::Str(s.clone())),
+                    _ => None,
+                }) {
+                    Some(id) => self.push(AgentEvent::CancelRequest { id }),
+                    None => self.protocol_error("malformed $/cancel_request".into()),
+                },
+                _ => {
+                    let params = if approx_size(&params) > 64 * 1024 { json!({"_ferrum": "dropped: too large"}) } else { params };
+                    self.push(AgentEvent::Notification { method, params });
+                }
+            },
+        }
+    }
+
+    fn on_initialized(&self, result: Result<Value, RpcError>) {
+        let failed = |why: String| {
+            *lock(&self.phase) = Phase::Dead;
+            self.push(AgentEvent::Failed(why));
+            self.exit_expected.store(true, Ordering::SeqCst);
+            *lock(&self.writer) = None;
+            if let Some(s) = &self.supervisor {
+                s.kill();
+            }
+        };
+        match result {
+            Err(e) => failed(format!("the agent refused to start: {e}")),
+            Ok(v) => match AgentInit::parse(&v) {
+                None => failed("the agent's initialize answer is malformed".into()),
+                Some(init) if init.protocol_version != protocol::PROTOCOL_VERSION => failed(format!(
+                    "the agent speaks Agent Client Protocol version {}; Ferrum supports version {}",
+                    init.protocol_version,
+                    protocol::PROTOCOL_VERSION
+                )),
+                Some(init) => {
+                    *lock(&self.init) = Some(init.clone());
+                    *lock(&self.phase) = Phase::Ready;
+                    self.push(AgentEvent::Ready(init));
+                }
+            },
+        }
+    }
+
+    /// Queue an event (coalescing), applying backpressure when the budget is spent.
+    fn push(&self, ev: AgentEvent) {
+        let must_deliver = matches!(ev, AgentEvent::Exited { .. } | AgentEvent::Failed(_));
+        let mut q = lock(&self.queue);
+        if q.closed && !must_deliver {
+            return;
+        }
+        let cost = ev.cost();
+        // Backpressure first (also for events that would merge into the tail): wait for the
+        // UI to drain. Only the reader thread pushes agent traffic, so blocking here stops
+        // reading from the agent.
+        let mut waited = false;
+        while !must_deliver
+            && !q.closed
+            && !q.events.is_empty()
+            && (q.bytes + cost > self.cfg.max_queue_bytes || q.events.len() >= self.cfg.max_queue_events)
+        {
+            if !waited {
+                waited = true;
+                lock(&self.stats).backpressure_waits += 1;
+            }
+            q = self.queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        if q.closed && !must_deliver {
+            return;
+        }
+        if coalesce(&mut q.events, &ev) {
+            lock(&self.stats).coalesced += 1;
+        } else {
+            q.events.push_back(ev);
+        }
+        q.bytes += cost;
+        {
+            let mut s = lock(&self.stats);
+            s.queue_peak_bytes = s.queue_peak_bytes.max(q.bytes as u64);
+            s.queue_peak_events = s.queue_peak_events.max(q.events.len() as u64);
+        }
+        let need_wake = !q.wake_pending;
+        q.wake_pending = true;
+        drop(q);
+        self.queue_cv.notify_all();
+        if need_wake {
+            let mut t = lock(&self.ticker);
+            t.wake_requested = true;
+            t.dirty = true;
+            drop(t);
+            self.ticker_cv.notify_all();
+        }
+    }
+
+    /// The single timer thread: rate-limited wakes and request deadlines. Blocks without
+    /// a timeout when there is nothing to do.
+    fn ticker_loop(&self) {
+        let mut t = lock(&self.ticker);
+        loop {
+            if t.closed {
+                return;
+            }
+            t.dirty = false;
+            lock(&self.stats).ticks += 1;
+            let now = Instant::now();
+            // wake, if requested and the interval has passed
+            let mut next: Option<Instant> = None;
+            if t.wake_requested {
+                let due = t.last_wake.map_or(now, |l| l + self.cfg.min_wake_interval);
+                if due <= now {
+                    t.wake_requested = false;
+                    drop(t);
+                    // the UI may have drained meanwhile (it polls for other reasons too)
+                    let has_events = !lock(&self.queue).events.is_empty();
+                    t = lock(&self.ticker);
+                    if has_events {
+                        t.last_wake = Some(now);
+                        drop(t);
+                        self.wakes.fetch_add(1, Ordering::SeqCst);
+                        (self.waker)();
+                        t = lock(&self.ticker);
+                    }
+                    continue;
+                }
+                next = Some(due);
+            }
+            // request deadlines
+            drop(t);
+            let expired: Vec<(i64, String)> = {
+                let mut p = lock(&self.pending);
+                let ids: Vec<i64> = p.iter().filter(|(_, v)| v.deadline.is_some_and(|d| d <= now)).map(|(k, _)| *k).collect();
+                for v in p.values() {
+                    if let Some(d) = v.deadline.filter(|&d| d > now) {
+                        next = Some(next.map_or(d, |n| n.min(d)));
+                    }
+                }
+                ids.into_iter().filter_map(|id| p.remove(&id).map(|v| (id, v.method))).collect()
+            };
+            for (id, method) in expired {
+                if id == INIT_ID {
+                    self.on_initialized(Err(RpcError::new(codes::TIMED_OUT, "no answer to initialize")));
+                } else {
+                    self.send(&jsonrpc::notification("$/cancel_request", json!({ "requestId": id })));
+                    self.push(AgentEvent::Response {
+                        id: ReqId(id),
+                        method,
+                        result: Err(RpcError::new(codes::TIMED_OUT, "the agent did not answer in time")),
+                    });
+                }
+            }
+            t = lock(&self.ticker);
+            if t.closed {
+                return;
+            }
+            if t.dirty {
+                continue; // something arrived while the lock was released
+            }
+            t = match next {
+                Some(n) => {
+                    let d = n.saturating_duration_since(Instant::now());
+                    self.ticker_cv.wait_timeout(t, d).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => self.ticker_cv.wait(t).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+
+    /// The agent is gone (reader EOF or process exit, whichever first): runs once.
+    fn on_exit(&self) {
+        if self.exited.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *lock(&self.phase) = Phase::Dead;
+        *lock(&self.writer) = None;
+        let info = match &self.supervisor {
+            Some(s) => s.reap(),
+            None => ExitInfo::default(),
+        };
+        let drained: Vec<(i64, Pending)> = lock(&self.pending).drain().collect();
+        for (id, p) in drained {
+            if id == INIT_ID {
+                self.push(AgentEvent::Failed("the agent exited during startup".into()));
+                continue;
+            }
+            self.push(AgentEvent::Response {
+                id: ReqId(id),
+                method: p.method,
+                result: Err(RpcError::new(codes::AGENT_EXITED, "the agent exited")),
+            });
+        }
+        self.push(AgentEvent::Exited { info, expected: self.exit_expected.load(Ordering::SeqCst) });
+    }
+}
+
+/// Merge `ev` into the tail of the queue when that loses nothing: text chunks of the same
+/// message, updates of the same tool call (only across other updates: never reordered
+/// past a request or response).
+fn coalesce(events: &mut VecDeque<AgentEvent>, ev: &AgentEvent) -> bool {
+    let AgentEvent::Update { session_id, update } = ev else { return false };
+    match update {
+        SessionUpdate::AgentMessageChunk { message_id, content: ContentBlock::Text { text, truncated } }
+        | SessionUpdate::AgentThoughtChunk { message_id, content: ContentBlock::Text { text, truncated } } => {
+            let thought = matches!(update, SessionUpdate::AgentThoughtChunk { .. });
+            let Some(AgentEvent::Update { session_id: s, update: last }) = events.back_mut() else { return false };
+            if s != session_id {
+                return false;
+            }
+            let (m, t, tr) = match last {
+                SessionUpdate::AgentMessageChunk { message_id: m, content: ContentBlock::Text { text: t, truncated: tr } } if !thought => (m, t, tr),
+                SessionUpdate::AgentThoughtChunk { message_id: m, content: ContentBlock::Text { text: t, truncated: tr } } if thought => (m, t, tr),
+                _ => return false,
+            };
+            if m != message_id || t.len() + text.len() > protocol::caps::TEXT * 4 {
+                return false;
+            }
+            t.push_str(text);
+            *tr |= *truncated;
+            true
+        }
+        SessionUpdate::ToolCallUpdate(u) => {
+            for e in events.iter_mut().rev() {
+                let AgentEvent::Update { session_id: s, update: last } = e else { return false };
+                if s != session_id {
+                    continue;
+                }
+                match last {
+                    SessionUpdate::ToolCall(t) | SessionUpdate::ToolCallUpdate(t) if t.id == u.id => {
+                        t.merge(u.clone());
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}

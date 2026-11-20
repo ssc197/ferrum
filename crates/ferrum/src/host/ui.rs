@@ -43,7 +43,14 @@ pub enum HostTarget {
 pub fn decorate_status(wb: &mut Workbench) {
     let bg = wb.theme.get("statusBarItem.remoteBackground", Color::rgb(0x16825d));
     let fg = wb.theme.get("statusBarItem.remoteForeground", Color::rgb(0xffffff));
+    let in_wsl = local_folder_in_wsl(wb);
     let (text, tooltip) = match &wb.host {
+        // A Windows window on a folder that is inside a distro: an inviting state (VS Code's
+        // remote corner): click -> "Reopen Folder in WSL".
+        Host::Local if in_wsl.is_some() => {
+            let d = in_wsl.as_ref().map(|x| x.0.clone()).unwrap_or_default();
+            ("Open in WSL".to_string(), format!("This folder is in the WSL distribution '{d}': click to reopen it in WSL"))
+        }
         Host::Local => (String::new(), "Open a Remote Window".to_string()),
         Host::Remote(r) => match &r.phase {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
@@ -79,6 +86,22 @@ pub fn window_title(folder: Option<&str>, host: &Host) -> String {
 }
 
 /// The non-modal "Disconnected" banner (VS Code: a notification with Reconnect / Close).
+pub const TOAST_SAVE_OFFLINE: &str = "remote.saveOffline";
+pub const TOAST_SAVE_INCOMPLETE: &str = "remote.saveIncomplete";
+
+/// A remote document was saved while its host is disconnected: fail fast, no dialog.
+pub fn save_offline(wb: &mut Workbench, title: &str, label: &str) {
+    let msg = format!("Not connected to {label}: '{title}' was not saved. Your changes are kept (and protected by the recovery journal).");
+    log::warn!("{msg}");
+    wb.toasts.push_keyed(TOAST_SAVE_OFFLINE, Level::Warning, &msg, vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)], true);
+}
+
+/// A remote save that timed out / lost the link (non-blocking: typing goes on).
+pub fn save_incomplete(wb: &mut Workbench, msg: &str) {
+    let actions = if wb.host.conn().is_none() { vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)] } else { Vec::new() };
+    wb.toasts.push_keyed(TOAST_SAVE_INCOMPLETE, Level::Error, msg, actions, true);
+}
+
 pub fn show_disconnected(wb: &mut Workbench, label: &str) {
     wb.toasts.push_keyed(
         TOAST_DISCONNECTED,
@@ -133,15 +156,23 @@ pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -
             true
         }
         UncAction::Ask { distro, linux } => {
-            let args = json!({ "distro": distro, "path": linux.display() });
+            let key = ferrum_remote::path::remote_key(&distro, &linux);
+            if wb.store.state.wsl_unc_never_folders.contains(&key) {
+                return false;
+            }
+            let args = json!({ "distro": distro, "path": linux.display(), "key": key });
+            // Sticky: stays until answered (a WSL project opened as a Windows folder is
+            // exactly the case where the user would otherwise never learn about WSL mode).
             wb.toasts.push_keyed(
                 TOAST_UNC,
                 Level::Info,
-                &format!("This folder is in the WSL distribution '{distro}'. Reopen it in WSL to use the distribution's tools, Git and terminal, with fast file access?"),
+                &format!(
+                    "This folder is in the WSL distribution '{distro}'. Reopen it in WSL to use the distribution's tools, language servers, Git and terminal, with fast file access."
+                ),
                 vec![
-                    ToastAction::new("Reopen Folder in WSL", "ferrum.remote.uncReopen", args.clone()),
-                    ToastAction::new("Always", "ferrum.remote.uncAlways", args),
-                    ToastAction::new("Don't Ask Again", "ferrum.remote.uncNever", Value::Null),
+                    ToastAction::new("Reopen in WSL", "ferrum.remote.uncReopen", args.clone()),
+                    ToastAction::new("Not Now", "ferrum.remote.uncNotNow", Value::Null),
+                    ToastAction::new("Don't Ask Again for This Folder", "ferrum.remote.uncNeverFolder", args),
                 ],
                 true,
             );
@@ -150,16 +181,13 @@ pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -
     }
 }
 
-/// The open local folder, if it lives on a WSL share: (distro, Linux path).
-fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
+/// The open local folder, if it lives in a WSL distribution: (distro, Linux path).
+pub fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
     if wb.host.is_remote() {
         return None;
     }
     let root = wb.workspace.as_ref()?.local_root()?;
-    match super::launch::unc_action(&root.to_string_lossy(), UncPref::Ask) {
-        UncAction::Ask { distro, linux } => Some((distro, linux)),
-        _ => None,
-    }
+    super::launch::wsl_location(&root.to_string_lossy())
 }
 
 /// The remote menu (click on the indicator), VS Code's order.
@@ -283,7 +311,10 @@ pub fn register(wb: &mut Workbench) {
                 ferrum_remote::path::wsl_to_windows(f, &r.distro, &auto)
             });
             match target {
-                Some(w) if cfg!(windows) => wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w)))),
+                Some(w) if cfg!(windows) => {
+                    wb.skip_wsl_prompt = true;
+                    wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w))));
+                }
                 _ => wb.notify(Level::Info, "Reopening a WSL folder in Windows needs the Windows build."),
             }
         })
@@ -334,6 +365,19 @@ pub fn register(wb: &mut Workbench) {
         }
     };
     r.register(Command::new("ferrum.remote.uncReopen", "Reopen Folder in WSL", reopen).hidden());
+    r.register(Command::new("ferrum.remote.uncNotNow", "Not Now", |wb, _cx, _| wb.toasts.dismiss_key(TOAST_UNC)).hidden());
+    r.register(
+        Command::new("ferrum.remote.uncNeverFolder", "Don't Ask Again for This Folder", |wb, _cx, a| {
+            if let Some(k) = a.get("key").and_then(Value::as_str)
+                && !wb.store.state.wsl_unc_never_folders.iter().any(|x| x == k)
+            {
+                wb.store.state.wsl_unc_never_folders.push(k.to_string());
+                wb.store.save_in_background();
+            }
+            wb.toasts.dismiss_key(TOAST_UNC);
+        })
+        .hidden(),
+    );
     r.register(
         Command::new("ferrum.remote.uncAlways", "Always Reopen WSL Folders in WSL", move |wb, cx, a| {
             wb.store.state.wsl_unc_choice = Some("always".into());
@@ -354,6 +398,35 @@ pub fn register(wb: &mut Workbench) {
         Command::new("workbench.test.remote.kill", "Kill Remote Server (test)", |wb, _cx, _| {
             if let Some(c) = wb.host.remote().and_then(|r| r.conn.as_ref()) {
                 c.kill();
+            }
+        })
+        .test_only(),
+    );    // Scripted tests: open a host path (`{"path": "/linux/path", "line": n}`).
+    r.register(
+        Command::new("workbench.test.open", "Open Host File (test)", |wb, cx, a| {
+            if let Some(p) = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p)) {
+                let goto = a.get("line").and_then(Value::as_u64).map(|l| (l as u32, 1));
+                wb.open_host_file(cx, &p, crate::workbench::OpenOptions { goto, ..Default::default() });
+            }
+        })
+        .test_only(),
+    );
+    // Scripted tests: stall / resume the server (SIGSTOP / SIGCONT of the direct child) and
+    // shorten the request deadline (`{"ms": n}`), to test that typing never waits for it.
+    for (id, sig) in [("workbench.test.remote.stop", "-STOP"), ("workbench.test.remote.cont", "-CONT")] {
+        r.register(
+            Command::new(id, "Signal Remote Server (test)", move |wb, _cx, _| {
+                if let Some(pid) = wb.host.remote().and_then(|r| r.conn.as_ref()).and_then(|c| c.child_pid()) {
+                    let _ = std::process::Command::new("kill").arg(sig).arg(pid.to_string()).status();
+                }
+            })
+            .test_only(),
+        );
+    }
+    r.register(
+        Command::new("workbench.test.remote.timeout", "Remote Request Timeout (test)", |wb, _cx, a| {
+            if let (Some(c), Some(ms)) = (wb.host.remote().and_then(|r| r.conn.as_ref()), a.get("ms").and_then(Value::as_u64)) {
+                c.set_request_timeout(std::time::Duration::from_millis(ms));
             }
         })
         .test_only(),
@@ -389,6 +462,11 @@ pub fn dump(wb: &Workbench) -> Value {
         && let Some(pid) = r.info.as_ref().map(|i| i.pid)
     {
         v["serverCtxt"] = json!(ctxt_switches(pid));
+    }
+    // Bytes on the link (sent, received): an idle window moves none.
+    if let Some(c) = wb.host.conn() {
+        let (tx, rx) = c.traffic();
+        v["linkBytes"] = json!({"sent": tx, "received": rx});
     }
     v["settings"] = json!({
         "tabSize": wb.settings.tab_size(),

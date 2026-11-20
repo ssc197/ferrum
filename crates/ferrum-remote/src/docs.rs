@@ -1,21 +1,31 @@
 //! `RemoteDocs`: document load / save / stat on the server, with the results the local
 //! `DocStore` loader / saver produce (decoded text + report + disk stamp, typed save
-//! failures).
+//! failures), plus LSP resource operations executed server-side.
 //!
-//! Differences from the local loader: the bytes are received on the connection's reader
-//! thread (no UI-thread copying) and decoded with `ferrum_text::decode_bytes_with_report`
-//! on a worker thread, so [`RemoteDocs::poll`] only hands over finished results. Saving
-//! takes the rope (an O(1) clone) and streams it from a worker thread as UTF-8 with LF
+//! Loads: the bytes are received on the connection's reader thread (no UI-thread copying).
+//! [`RemoteDocs::load`] decodes them with `ferrum_text::decode_bytes_with_report` on a
+//! worker thread; [`RemoteDocs::load_raw`] hands over the raw bytes (the app's document
+//! store decodes them with the local loader's code and recovers crash journals against
+//! them). Both carry the server's canonical path and the server-side identity of the
+//! bytes (length + `hash128`), which is checked against the bytes received.
+//!
+//! Saves take the rope (an O(1) clone) and stream it from a worker thread as UTF-8 with LF
 //! line endings; the server rebuilds the snapshot and runs the same atomic save. The
 //! lossy-encoding refusal stays client-side (`Buffer::save_snapshot_with`).
+//! [`RemoteDocs::save_gated`] is the two-phase save: the server reports the prepared
+//! bytes' identity, the worker thread calls the caller's gate (the crash journal makes its
+//! saved record durable there) and only then tells the server to commit (rename). A gate
+//! that says no, a timeout or a lost connection before the commit leave the file untouched.
 
-use crate::conn::{Chan, Connection, Sink, lock};
 use crate::Waker;
-use ferrum_remote_proto::msg::{self, EncodingW, EolW, Msg, SaveFailKind, Stamp, code};
+use crate::conn::{Chan, Connection, Sink, lock};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use ferrum_remote_proto::msg::{self, EncodingW, EolW, Msg, ResourceOpKind, SaveFailKind, Stamp, code};
 use ferrum_remote_proto::wire::Bytes;
 use ferrum_remote_proto::{Link, RemotePath};
-use ferrum_text::{Encoding, LineEnding, LoadReport, LoadedText, Rope};
+use ferrum_text::{Encoding, LineEnding, LoadReport, LoadedText, Rope, WrittenBytes};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -40,33 +50,112 @@ pub fn stamp_in(s: &Stamp) -> DiskStamp {
     DiskStamp { mtime, len: s.len }
 }
 
+/// `(h1, h2)` of the wire -> the `u128` of `ferrum_text::hash::hash128` (`h1` low).
+pub fn hash_in(h: (u64, u64)) -> u128 {
+    (h.0 as u128) | ((h.1 as u128) << 64)
+}
+
 /// Why a save failed (as the local `SaveFailure`: the first two can be retried with an
 /// override).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaveFailure {
     ReadOnly,
     Lossy,
+    /// The server did not answer in time (the save was cancelled on the server).
+    Timeout,
+    /// The connection is gone (or there was none).
+    Disconnected(String),
     Other(String),
+}
+
+/// What a resource operation did (`ferrum_workspace::fsops::Applied` on the server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceApplied {
+    Created(RemotePath),
+    Renamed { from: RemotePath, to: RemotePath },
+    Deleted(RemotePath),
+    Skipped,
+}
+
+/// One LSP resource operation for [`RemoteDocs::resource_op`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteResourceOp {
+    Create { path: RemotePath, overwrite: bool, ignore_if_exists: bool },
+    Rename { from: RemotePath, to: RemotePath, overwrite: bool, ignore_if_exists: bool },
+    Delete { path: RemotePath, recursive: bool, ignore_if_not_exists: bool },
 }
 
 #[derive(Debug)]
 pub enum DocEvent {
-    Loaded { id: u64, path: RemotePath, text: LoadedText, report: LoadReport, stamp: DiskStamp, readonly: bool },
+    Loaded {
+        id: u64,
+        path: RemotePath,
+        text: LoadedText,
+        report: LoadReport,
+        stamp: DiskStamp,
+        readonly: bool,
+        canonical: Option<RemotePath>,
+        /// Length and `hash128` of the raw bytes (verified against what arrived).
+        ident: Option<(u64, u128)>,
+    },
+    /// [`RemoteDocs::load_raw`]: the undecoded bytes.
+    LoadedRaw {
+        id: u64,
+        path: RemotePath,
+        bytes: Vec<u8>,
+        stamp: DiskStamp,
+        readonly: bool,
+        canonical: Option<RemotePath>,
+        /// Length and `hash128` of `bytes` (computed by the server, verified here).
+        ident: Option<(u64, u128)>,
+    },
     /// `message` is the text the local loader shows for the same failure.
     LoadFailed { id: u64, path: RemotePath, code: u16, message: String },
     Saved { id: u64, stamp: DiskStamp },
-    SaveFailed { id: u64, failure: SaveFailure },
-    Stat { id: u64, stamp: Option<DiskStamp> },
+    /// `committed`: the commit had been sent when the save failed (timeout / disconnect):
+    /// the server may or may not have renamed; the prepared identity says what the file
+    /// would be if it did.
+    SaveFailed { id: u64, failure: SaveFailure, committed: bool, prepared: Option<WrittenBytes> },
+    /// `failed`: the request failed (timeout, lost connection): `stamp` says nothing.
+    Stat { id: u64, stamp: Option<DiskStamp>, failed: bool },
+    ResourceOpDone { id: u64, result: Result<ResourceApplied, String> },
+}
+
+impl DocEvent {
+    /// The request this event answers.
+    pub fn id(&self) -> u64 {
+        match self {
+            DocEvent::Loaded { id, .. }
+            | DocEvent::LoadedRaw { id, .. }
+            | DocEvent::LoadFailed { id, .. }
+            | DocEvent::Saved { id, .. }
+            | DocEvent::SaveFailed { id, .. }
+            | DocEvent::Stat { id, .. }
+            | DocEvent::ResourceOpDone { id, .. } => *id,
+        }
+    }
 }
 
 struct Acc {
     path: RemotePath,
     head: Option<msg::DocHead>,
     bytes: Vec<u8>,
+    raw: bool,
+}
+
+/// A save in flight.
+struct SaveTrack {
+    /// Where the `DocSavePrepared` identity goes (the save thread waits on it).
+    prepared: Option<Sender<WrittenBytes>>,
+    seen: Option<WrittenBytes>,
+    committed: Arc<AtomicBool>,
 }
 
 struct DocsShared {
     loads: HashMap<u64, Acc>,
+    saves: HashMap<u64, SaveTrack>,
+    resource_ops: std::collections::HashSet<u64>,
+    stats: std::collections::HashSet<u64>,
     ready: Vec<DocEvent>,
     dead: Option<String>,
     waker: Waker,
@@ -90,6 +179,28 @@ fn load_message(code: u16, server: &str, size: Option<u64>) -> String {
     }
 }
 
+fn save_failure(code: u16, message: String) -> SaveFailure {
+    match code {
+        code::TIMEOUT => SaveFailure::Timeout,
+        code::DISCONNECTED => SaveFailure::Disconnected(message),
+        _ => SaveFailure::Other(message),
+    }
+}
+
+impl DocsShared {
+    fn fail_save(&mut self, id: u64, failure: SaveFailure) -> bool {
+        match self.saves.remove(&id) {
+            Some(t) => {
+                // Dropping the sender wakes a save thread waiting for the prepared identity.
+                let committed = t.committed.load(Ordering::SeqCst);
+                self.ready.push(DocEvent::SaveFailed { id, failure, committed, prepared: t.seen });
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl Sink for DocsSink {
     fn deliver(&self, link: &Link, chan: u32, m: Msg, size: u32) {
         // Consumed at once: document bytes go straight into the document's buffer.
@@ -110,9 +221,11 @@ impl Sink for DocsSink {
                         self.conn.add_deadline(h.id, chan, self.conn.request_timeout());
                         a.bytes.reserve(h.size as usize);
                         a.head = Some(h);
+                        wake = false;
                     }
+                } else {
+                    wake = false;
                 }
-                wake = false;
             }
             Msg::DocData(d) => {
                 wake = false;
@@ -132,14 +245,36 @@ impl Sink for DocsSink {
             }
             Msg::DocEnd(e) => {
                 self.conn.clear_deadline(e.id);
+                wake = false;
                 if let Some(a) = s.loads.remove(&e.id) {
                     let shared = self.s.clone();
                     let id = e.id;
-                    // Decode off the reader thread (a 200 MB file takes a while).
+                    let server_ident = e.hash.map(|h| (e.len, hash_in(h)));
+                    // Hash (and decode) off the reader thread (a 200 MB file takes a while).
                     let _ = std::thread::Builder::new().name("ferrum-remote-decode".into()).spawn(move || {
                         let Some(head) = a.head else { return };
-                        let (text, report) = ferrum_text::decode_bytes_with_report(a.bytes);
-                        let ev = DocEvent::Loaded { id, path: a.path, text, report, stamp: stamp_in(&head.stamp), readonly: head.readonly };
+                        let mine = (a.bytes.len() as u64, ferrum_text::hash::hash128(&a.bytes));
+                        let ev = if server_ident.is_some_and(|si| si != mine) {
+                            DocEvent::LoadFailed {
+                                id,
+                                path: a.path,
+                                code: code::IO,
+                                message: "The file cannot be opened: the bytes received differ from the file on the WSL server (transfer damaged).".into(),
+                            }
+                        } else if a.raw {
+                            DocEvent::LoadedRaw {
+                                id,
+                                path: a.path,
+                                bytes: a.bytes,
+                                stamp: stamp_in(&head.stamp),
+                                readonly: head.readonly,
+                                canonical: head.canonical,
+                                ident: server_ident,
+                            }
+                        } else {
+                            let (text, report) = ferrum_text::decode_bytes_with_report(a.bytes);
+                            DocEvent::Loaded { id, path: a.path, text, report, stamp: stamp_in(&head.stamp), readonly: head.readonly, canonical: head.canonical, ident: server_ident }
+                        };
                         let mut s = lock(&shared);
                         s.ready.push(ev);
                         let w = s.waker.clone();
@@ -147,19 +282,34 @@ impl Sink for DocsSink {
                         w();
                     });
                 }
-                wake = false;
             }
             Msg::Error(e) => {
                 self.conn.clear_deadline(e.id);
                 if let Some(a) = s.loads.remove(&e.id) {
                     s.ready.push(DocEvent::LoadFailed { id: e.id, path: a.path, code: e.code, message: load_message(e.code, &e.message, None) });
-                } else {
-                    // A save (or stat) that failed before it started.
-                    s.ready.push(DocEvent::SaveFailed { id: e.id, failure: SaveFailure::Other(e.message) });
+                } else if s.resource_ops.remove(&e.id) {
+                    s.ready.push(DocEvent::ResourceOpDone { id: e.id, result: Err(e.message) });
+                } else if s.stats.remove(&e.id) {
+                    s.ready.push(DocEvent::Stat { id: e.id, stamp: None, failed: true });
+                } else if !s.fail_save(e.id, save_failure(e.code, e.message.clone())) {
+                    wake = false;
+                }
+            }
+            Msg::DocSavePrepared(p) => {
+                wake = false;
+                let w = WrittenBytes { len: p.len, hash: hash_in(p.hash), in_place: p.in_place };
+                if let Some(t) = s.saves.get_mut(&p.id) {
+                    t.seen = Some(w);
+                    // The commit phase has its own deadline.
+                    self.conn.add_deadline(p.id, chan, self.conn.request_timeout());
+                    if let Some(tx) = t.prepared.take() {
+                        let _ = tx.send(w);
+                    }
                 }
             }
             Msg::DocSaved(d) => {
                 self.conn.clear_deadline(d.id);
+                s.saves.remove(&d.id);
                 s.ready.push(DocEvent::Saved { id: d.id, stamp: stamp_in(&d.stamp) });
             }
             Msg::DocSaveFailed(f) => {
@@ -169,11 +319,30 @@ impl Sink for DocsSink {
                     SaveFailKind::Lossy => SaveFailure::Lossy,
                     SaveFailKind::Other => SaveFailure::Other(f.message),
                 };
-                s.ready.push(DocEvent::SaveFailed { id: f.id, failure });
+                // The server answered: whatever it did is final (an abort left the file).
+                match s.saves.remove(&f.id) {
+                    Some(_) => s.ready.push(DocEvent::SaveFailed { id: f.id, failure, committed: false, prepared: None }),
+                    None => wake = false,
+                }
             }
             Msg::StatReply(r) => {
                 self.conn.clear_deadline(r.id);
-                s.ready.push(DocEvent::Stat { id: r.id, stamp: r.stamp.as_ref().map(stamp_in) });
+                s.stats.remove(&r.id);
+                s.ready.push(DocEvent::Stat { id: r.id, stamp: r.stamp.as_ref().map(stamp_in), failed: false });
+            }
+            Msg::ResourceOpDone(d) => {
+                self.conn.clear_deadline(d.id);
+                s.resource_ops.remove(&d.id);
+                let result = match d.error {
+                    Some(e) => Err(e),
+                    None => Ok(match (d.applied, d.path, d.dest) {
+                        (0, Some(p), _) => ResourceApplied::Created(p),
+                        (1, Some(from), Some(to)) => ResourceApplied::Renamed { from, to },
+                        (2, Some(p), _) => ResourceApplied::Deleted(p),
+                        _ => ResourceApplied::Skipped,
+                    }),
+                };
+                s.ready.push(DocEvent::ResourceOpDone { id: d.id, result });
             }
             Msg::ChannelError(e) => s.dead = Some(e.message),
             _ => wake = false,
@@ -191,6 +360,16 @@ impl Sink for DocsSink {
         let loads: Vec<(u64, Acc)> = s.loads.drain().collect();
         for (id, a) in loads {
             s.ready.push(DocEvent::LoadFailed { id, path: a.path, code: code::DISCONNECTED, message: load_message(code::DISCONNECTED, reason, None) });
+        }
+        let saves: Vec<u64> = s.saves.keys().copied().collect();
+        for id in saves {
+            s.fail_save(id, SaveFailure::Disconnected(reason.to_string()));
+        }
+        for id in std::mem::take(&mut s.resource_ops) {
+            s.ready.push(DocEvent::ResourceOpDone { id, result: Err(format!("the connection to WSL was lost ({reason})")) });
+        }
+        for id in std::mem::take(&mut s.stats) {
+            s.ready.push(DocEvent::Stat { id, stamp: None, failed: true });
         }
         let w = s.waker.clone();
         drop(s);
@@ -212,25 +391,50 @@ pub fn encoding_out(e: Encoding) -> EncodingW {
     }
 }
 
+/// The gate of a two-phase save: called on the save thread with the identity of the bytes
+/// the server prepared; `true` commits.
+pub type SaveGate = Box<dyn FnOnce(&WrittenBytes) -> bool + Send>;
+
 impl RemoteDocs {
     pub fn new(conn: &Connection, waker: Waker) -> RemoteDocs {
-        let s = Arc::new(Mutex::new(DocsShared { loads: HashMap::new(), ready: Vec::new(), dead: None, waker: waker.clone() }));
+        let s = Arc::new(Mutex::new(DocsShared {
+            loads: HashMap::new(),
+            saves: HashMap::new(),
+            resource_ops: Default::default(),
+            stats: Default::default(),
+            ready: Vec::new(),
+            dead: None,
+            waker: waker.clone(),
+        }));
         let sink = Arc::new(DocsSink { s: s.clone(), conn: conn.clone() });
         let q = Chan::new_queue(waker);
         let chan = Chan::open_with(conn, Msg::OpenFs(msg::OpenFs {}), q, sink, Some(DOCS_WINDOW));
         RemoteDocs { chan, s }
     }
 
-    /// Start loading `path` (result: [`DocEvent::Loaded`] / [`DocEvent::LoadFailed`]).
-    pub fn load(&self, path: &RemotePath) -> u64 {
+    fn start_load(&self, path: &RemotePath, raw: bool) -> u64 {
         let id = self.chan.conn.next_id();
-        lock(&self.s).loads.insert(id, Acc { path: path.clone(), head: None, bytes: Vec::new() });
+        lock(&self.s).loads.insert(id, Acc { path: path.clone(), head: None, bytes: Vec::new(), raw });
         if !self.chan.request(id, msg::DocLoad { id, path: path.clone(), max_bytes: MAX_FILE_BYTES }) {
             let mut s = lock(&self.s);
             s.loads.remove(&id);
             s.ready.push(DocEvent::LoadFailed { id, path: path.clone(), code: code::DISCONNECTED, message: load_message(code::DISCONNECTED, "not connected", None) });
+            let w = s.waker.clone();
+            drop(s);
+            w();
         }
         id
+    }
+
+    /// Start loading `path` (result: [`DocEvent::Loaded`] / [`DocEvent::LoadFailed`]).
+    pub fn load(&self, path: &RemotePath) -> u64 {
+        self.start_load(path, false)
+    }
+
+    /// Start loading `path` undecoded (result: [`DocEvent::LoadedRaw`] /
+    /// [`DocEvent::LoadFailed`]).
+    pub fn load_raw(&self, path: &RemotePath) -> u64 {
+        self.start_load(path, true)
     }
 
     /// Cancel a load or a save in progress.
@@ -243,7 +447,15 @@ impl RemoteDocs {
     /// Save `rope` (LF text) to `path` with the given encoding and line ending (result:
     /// [`DocEvent::Saved`] with the new stamp / [`DocEvent::SaveFailed`]). Streams from a
     /// worker thread; returns at once.
-    pub fn save(
+    pub fn save(&self, path: &RemotePath, rope: &Rope, line_ending: LineEnding, encoding: Encoding, opts: ferrum_text::SaveOptions, create_parents: bool) -> u64 {
+        self.start_save(path, rope, line_ending, encoding, opts, create_parents, None)
+    }
+
+    /// Two-phase save (see the module docs): `gate` runs on the save thread once the
+    /// server has written and synced the temp file; the file is renamed only if it returns
+    /// true. Needs the `save-two-phase` capability.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_gated(
         &self,
         path: &RemotePath,
         rope: &Rope,
@@ -251,6 +463,21 @@ impl RemoteDocs {
         encoding: Encoding,
         opts: ferrum_text::SaveOptions,
         create_parents: bool,
+        gate: SaveGate,
+    ) -> u64 {
+        self.start_save(path, rope, line_ending, encoding, opts, create_parents, Some(gate))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_save(
+        &self,
+        path: &RemotePath,
+        rope: &Rope,
+        line_ending: LineEnding,
+        encoding: Encoding,
+        opts: ferrum_text::SaveOptions,
+        create_parents: bool,
+        gate: Option<SaveGate>,
     ) -> u64 {
         let id = self.chan.conn.next_id();
         let begin = msg::DocSaveBegin {
@@ -262,14 +489,32 @@ impl RemoteDocs {
             allow_lossy: opts.allow_lossy,
             create_parents,
             total_len: rope.len_bytes() as u64,
+            two_phase: gate.is_some(),
         };
-        let Some(link) = self.chan.conn.link() else {
-            lock(&self.s).ready.push(DocEvent::SaveFailed { id, failure: SaveFailure::Other("not connected".into()) });
-            return id;
+        let committed = Arc::new(AtomicBool::new(false));
+        let (ptx, prx): (Option<Sender<WrittenBytes>>, Option<Receiver<WrittenBytes>>) = match gate {
+            Some(_) => {
+                let (a, b) = bounded(1);
+                (Some(a), Some(b))
+            }
+            None => (None, None),
         };
+        let link = match self.chan.conn.link().filter(|_| self.dead().is_none()) {
+            Some(l) => l,
+            None => {
+                let mut s = lock(&self.s);
+                let why = s.dead.clone().unwrap_or_else(|| "not connected".into());
+                s.ready.push(DocEvent::SaveFailed { id, failure: SaveFailure::Disconnected(why), committed: false, prepared: None });
+                let w = s.waker.clone();
+                drop(s);
+                w();
+                return id;
+            }
+        };
+        lock(&self.s).saves.insert(id, SaveTrack { prepared: ptx, seen: None, committed: committed.clone() });
         let (rope, chan, conn) = (rope.clone(), self.chan.id, self.chan.conn.clone());
-        conn.add_deadline(id, chan, conn.request_timeout().max(std::time::Duration::from_secs(60)));
-        let _ = std::thread::Builder::new().name("ferrum-remote-save".into()).spawn(move || {
+        conn.add_deadline(id, chan, conn.request_timeout() * 2);
+        let spawned = std::thread::Builder::new().name("ferrum-remote-save".into()).spawn(move || {
             link.send(chan, &Msg::DocSaveBegin(begin));
             let mut buf: Vec<u8> = Vec::with_capacity(SAVE_CHUNK + 4096);
             for c in rope.chunks() {
@@ -278,18 +523,55 @@ impl RemoteDocs {
                     return;
                 }
             }
-            if !buf.is_empty() {
-                link.send_blocking(chan, &Msg::DocSaveData(msg::DocSaveData { id, text: Bytes(buf) }));
+            if !buf.is_empty() && !link.send_blocking(chan, &Msg::DocSaveData(msg::DocSaveData { id, text: Bytes(buf) })) {
+                return;
             }
             link.send(chan, &Msg::DocSaveCommit(msg::DocSaveCommit { id }));
+            let (Some(gate), Some(rx)) = (gate, prx) else { return };
+            // Wait for the prepared identity (a timeout / disconnect drops the sender).
+            let Ok(w) = rx.recv() else { return };
+            let commit = gate(&w);
+            if commit {
+                committed.store(true, Ordering::SeqCst);
+            }
+            link.send(chan, &Msg::DocSaveFinish(msg::DocSaveFinish { id, commit }));
         });
+        if let Err(e) = spawned {
+            let mut s = lock(&self.s);
+            s.fail_save(id, SaveFailure::Other(e.to_string()));
+        }
         id
     }
 
-    /// Current stamp of `path` (result: [`DocEvent::Stat`]).
+    /// Current stamp of `path` (result: [`DocEvent::Stat`]; `None` when missing, or with
+    /// `failed` when the request failed).
     pub fn stat(&self, path: &RemotePath) -> u64 {
         let id = self.chan.conn.next_id();
-        self.chan.request(id, msg::Stat { id, path: path.clone() });
+        lock(&self.s).stats.insert(id);
+        if !self.chan.request(id, msg::Stat { id, path: path.clone() }) {
+            let mut s = lock(&self.s);
+            s.stats.remove(&id);
+            s.ready.push(DocEvent::Stat { id, stamp: None, failed: true });
+        }
+        id
+    }
+
+    /// Run one LSP resource operation on the server, contained in `roots` (result:
+    /// [`DocEvent::ResourceOpDone`]). Needs the `resource-ops` capability.
+    pub fn resource_op(&self, op: &RemoteResourceOp, roots: &[RemotePath]) -> u64 {
+        let id = self.chan.conn.next_id();
+        let (kind, path, dest, overwrite, iie, recursive, iine) = match op.clone() {
+            RemoteResourceOp::Create { path, overwrite, ignore_if_exists } => (ResourceOpKind::Create, path, None, overwrite, ignore_if_exists, false, false),
+            RemoteResourceOp::Rename { from, to, overwrite, ignore_if_exists } => (ResourceOpKind::Rename, from, Some(to), overwrite, ignore_if_exists, false, false),
+            RemoteResourceOp::Delete { path, recursive, ignore_if_not_exists } => (ResourceOpKind::Delete, path, None, false, false, recursive, ignore_if_not_exists),
+        };
+        lock(&self.s).resource_ops.insert(id);
+        let req = msg::ResourceOpReq { id, kind, path, dest, overwrite, ignore_if_exists: iie, recursive, ignore_if_not_exists: iine, roots: roots.to_vec() };
+        if !self.chan.request(id, req) {
+            let mut s = lock(&self.s);
+            s.resource_ops.remove(&id);
+            s.ready.push(DocEvent::ResourceOpDone { id, result: Err("not connected".into()) });
+        }
         id
     }
 
@@ -302,6 +584,7 @@ impl RemoteDocs {
     }
 
     pub fn has_pending(&self) -> bool {
-        !lock(&self.s).loads.is_empty()
+        let s = lock(&self.s);
+        !s.loads.is_empty() || !s.saves.is_empty() || !s.resource_ops.is_empty() || !s.stats.is_empty()
     }
 }

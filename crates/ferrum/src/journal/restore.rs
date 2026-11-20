@@ -322,7 +322,8 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
             Some(h) => {
                 // A journal is only used from the directory its own header names (a file
                 // copied or planted elsewhere is left alone: it is not this file's).
-                let home = if h.untitled != 0 || h.path.is_empty() { super::dir_key_untitled(h.document) } else { super::dir_key_for_path(&header_path(h)) };
+                // (Remote journals by their exact `wsl+...` key: `home_dir_key`.)
+                let home = super::home_dir_key(h);
                 if home == dir_name {
                     usable.push(i);
                 }
@@ -744,7 +745,12 @@ fn recover_chain(segs: &mut [SegFile], g: &[usize], dir: &Path, disk: Option<&[u
         }
         let has_pred = order.iter().any(|&j| salt_of(j) == pred_of(i));
         if intact || !has_pred {
-            let rebound_to = rec.rebound.then(|| rec.path_raw.as_ref().map_or_else(|| PathBuf::from(&rec.path), |r| r.to_path())).filter(|p| super::dir_key_for_path(p) != dir_name);
+            let rebound_to = rec.rebound.then(|| rec.path_raw.as_ref().map_or_else(|| PathBuf::from(&rec.path), |r| r.to_path())).filter(|p| {
+                // (A remote document's PATH record is its remote key.)
+                let s = p.to_string_lossy();
+                let key = if super::is_remote_key(&s) { super::dir_key_for_remote(&s) } else { super::dir_key_for_path(p) };
+                key != dir_name
+            });
             let rec = match &rebound_to {
                 // It belongs to another path now: only ever a copy.
                 Some(_) if disk.is_some() => read(&mut segs[i].file, None, max_bytes).unwrap_or(rec),

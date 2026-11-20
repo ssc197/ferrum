@@ -6,7 +6,9 @@
 
 use crate::docs::DocId;
 use ferrum_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, ServerCapabilities, Uri};
-use ferrum_lsp::{LspManager, RequestId, ServerKey};
+use super::backend::{Client, Mgr, ServerKey};
+use crate::host::HostPath;
+use ferrum_lsp::RequestId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -27,7 +29,7 @@ pub const TIMER_EDIT_JOB: u64 = 1107;
 pub struct TrackedDoc {
     pub uri: Uri,
     pub norm: String,
-    pub path: PathBuf,
+    pub path: HostPath,
     pub language_id: String,
     pub version: i32,
     pub server: ServerKey,
@@ -92,7 +94,7 @@ pub type Counts = (usize, usize, usize);
 #[derive(Clone, Debug)]
 pub struct FileDiags {
     pub uri: Uri,
-    pub path: Option<PathBuf>,
+    pub path: Option<HostPath>,
     pub items: Vec<Diagnostic>,
     /// The server that published them (a restart of that server clears them).
     pub server: Option<ServerKey>,
@@ -204,7 +206,7 @@ impl GotoKind {
 /// A navigation history entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavEntry {
-    pub path: PathBuf,
+    pub path: HostPath,
     pub line: u32,
     pub col: u32,
 }
@@ -261,8 +263,8 @@ pub struct ChangeInfo {
 pub struct LspState {
     pub enabled: bool,
     pub installed: bool,
-    pub manager: Option<LspManager>,
-    pub root: Option<PathBuf>,
+    pub manager: Option<Mgr>,
+    pub root: Option<HostPath>,
     pub docs: HashMap<DocId, TrackedDoc>,
     pub files: BTreeMap<String, FileDiags>,
     pub servers: HashMap<ServerKey, SrvState>,
@@ -308,10 +310,10 @@ pub struct LspState {
     pub counts_cache: std::cell::Cell<Option<(u64, Counts)>>,
     pub doc_symbols_restore: Option<(DocId, ferrum_text::SelectionSet, f32)>,
     pub ws_symbols_query: Option<String>,
-    pub skipped: HashMap<DocId, (String, PathBuf)>,
+    pub skipped: HashMap<DocId, (String, HostPath)>,
     /// Documents without a server because their location is not trusted (see
     /// `trust::decide`): the folder the user would have to trust.
-    pub restricted: HashMap<DocId, PathBuf>,
+    pub restricted: HashMap<DocId, HostPath>,
     /// Documents refused because their server root CONTAINS a folder recorded untrusted
     /// (trust rule 6): that folder.
     pub restricted_inside: HashMap<DocId, PathBuf>,
@@ -322,7 +324,7 @@ pub struct LspState {
     pub usage_reads: u64,
     /// The active document the status item was last refreshed for (`Some(None)`: none).
     pub status_doc: Option<Option<DocId>>,
-    pub marker_pending: Option<(PathBuf, (u32, u32), Instant)>,
+    pub marker_pending: Option<(HostPath, (u32, u32), Instant)>,
 }
 
 impl LspState {
@@ -336,7 +338,7 @@ impl LspState {
         self.servers.get(&d.server)?.caps.clone()
     }
 
-    pub fn client_for_doc(&self, doc: DocId) -> Option<&ferrum_lsp::LspClient> {
+    pub fn client_for_doc(&self, doc: DocId) -> Option<Client<'_>> {
         let d = self.docs.get(&doc)?;
         self.manager.as_ref()?.client(&d.server)
     }

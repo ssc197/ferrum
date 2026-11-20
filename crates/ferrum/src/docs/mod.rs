@@ -1,5 +1,17 @@
 //! Document store: one [`Document`] (buffer + syntax + language + disk state) per file,
 //! shared by every editor view showing it. Loading and saving run on worker threads.
+//!
+//! **Remote documents** (a WSL window): the document's identity is its `HostPath::Remote`
+//! (the server's canonical path, `Document::remote`); its buffer has NO local path, so no
+//! code can reach the local file system with it. Loads, saves, stats and change
+//! notifications go through [`RemoteBackend`] (`ferrum_remote::RemoteDocs` + a
+//! `RemoteWatcher` of the open files) and come back as the same [`StoreEvent`]s a local
+//! file produces; the bytes are decoded and recovered against leftover journals by the
+//! same code as a local load ([`load_bytes`]). Saves are the two-phase save: the journal's
+//! saved record is made durable between the server's prepare and commit. While the host is
+//! disconnected, remote documents stay open and editable; loads / saves fail fast
+//! ([`SaveFailure::NotConnected`]) and every open remote document is re-validated (stat,
+//! then the normal external-change flow) once a backend is attached again.
 
 pub mod bus;
 pub mod diff;
@@ -10,10 +22,12 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferrum_syntax::{Language, LanguageRegistry, ScopeId};
 use ferrum_text::commands::EditConfig;
 use ferrum_text::{Buffer, SaveError, SaveOptions, TextEdit, decode_bytes_with_report};
-use std::collections::HashMap;
+use crate::host::HostPath;
+use ferrum_remote::RemotePath;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use syntax::SyntaxHandle;
 
@@ -77,17 +91,49 @@ pub struct Document {
     /// Identity of the file's bytes as last loaded / saved (length + hash, encoding...):
     /// the base a crash-recovery journal is matched against.
     pub disk_ident: Option<ferrum_text::oplog::DiskIdentity>,
+    /// A remote document: its canonical path on the window's remote host (the buffer then
+    /// has no local path). See the module docs.
+    pub remote: Option<RemotePath>,
+    /// The remote server reported the file read-only (autosave skips it; a manual save
+    /// asks to overwrite).
+    pub disk_readonly: bool,
+    /// A remote save whose outcome is unknown (the commit was sent, then the link timed out
+    /// or broke): the state id and the identity of the bytes the server would have written.
+    /// The next stat / reload that finds exactly these bytes on disk completes the save.
+    pub save_uncertain: Option<(u64, ferrum_text::WrittenBytes)>,
 }
 
 impl Document {
+    /// The LOCAL path of a local file document (`None` for remote, untitled and virtual
+    /// documents: code that touches the disk with it can only touch local files).
     pub fn path(&self) -> Option<&Path> {
         self.buffer.path()
+    }
+
+    /// The document's file on its host (local or remote).
+    pub fn host_path(&self) -> Option<HostPath> {
+        match &self.remote {
+            Some(r) => Some(HostPath::Remote(r.clone())),
+            None => self.path().map(|p| HostPath::Local(p.to_path_buf())),
+        }
+    }
+
+    /// Backed by a file (local or remote): not untitled, not virtual.
+    pub fn is_file(&self) -> bool {
+        self.remote.is_some() || self.path().is_some()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
     }
 
     /// Tab title: file name, virtual name or `Untitled-N`.
     pub fn title(&self) -> String {
         if let Some(v) = &self.virtual_name {
             return v.clone();
+        }
+        if let Some(r) = &self.remote {
+            return r.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| r.display().into_owned());
         }
         match (self.path(), self.untitled) {
             (Some(p), _) => p
@@ -210,6 +256,9 @@ struct Loaded {
     ident: Option<ferrum_text::oplog::DiskIdentity>,
     /// Leftover crash-recovery journals of the file, recovered on this thread.
     restored: Option<Box<crate::journal::restore::Restored>>,
+    /// Remote loads: the server's canonical path and read-only flag.
+    canonical: Option<RemotePath>,
+    readonly: bool,
     /// The file has recovery data but cannot be reached (why): not opened, data untouched.
     unreachable: Option<String>,
 }
@@ -217,9 +266,12 @@ struct Loaded {
 enum LoadMsg {
     Open(DocId, Result<Loaded, String>),
     Reload(DocId, Result<Loaded, String>),
+    /// A remote document whose file does not exist yet: ready (and empty) now.
+    NewRemote(DocId),
 }
 
 /// Result of a background save.
+#[derive(Debug)]
 pub struct SaveDone {
     pub doc: DocId,
     pub state_id: u64,
@@ -235,6 +287,11 @@ pub enum SaveFailure {
     ReadOnly,
     Lossy,
     Other(String),
+    /// A remote document while its host is not connected (`label`: `WSL: Ubuntu`).
+    NotConnected(String),
+    /// A remote save that did not complete: the link timed out or broke. `maybe_written`:
+    /// the commit had been sent (the file may hold the new text; the next stat decides).
+    RemoteIncomplete { why: String, maybe_written: bool },
 }
 
 impl SaveFailure {
@@ -269,6 +326,66 @@ pub enum StoreEvent {
     /// Leftover crash-recovery journals were found when the file was opened (after
     /// `Loaded`; the document's buffer is already the restored one when they applied).
     Recovered { doc: DocId, info: Box<crate::journal::restore::Restored> },
+    /// A remote document turned out to be another path's file (its canonical path is
+    /// already open as `existing`): the workbench shows `existing` instead and drops `doc`.
+    Duplicate { doc: DocId, existing: DocId },
+    /// A remote document was rebound to its canonical path (`old` was a symlinked or
+    /// non-canonical spelling).
+    Rebound { doc: DocId, old: RemotePath },
+    /// The remote file behind an open document is gone (stat after a watcher event or a
+    /// reconnect): the buffer stays, marked deleted.
+    RemoteDeleted(DocId),
+}
+
+/// What the remote backend is doing for a request id.
+enum RemoteOp {
+    Load { doc: DocId, reload: bool },
+    /// An LSP resource operation (result kept for `take_remote_resource_result`).
+    Resource,
+    Save { doc: DocId, state_id: u64, allowed_lossy: bool, written: Arc<Mutex<Option<ferrum_text::WrittenBytes>>>, encoding: ferrum_text::Encoding, line_ending: ferrum_text::LineEnding },
+    Stat { doc: DocId, why: StatWhy },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatWhy {
+    /// After a reconnect: unchanged -> nothing; changed -> reload; gone -> deleted.
+    Revalidate,
+    /// After our own save (a write by someone else may have been ignored meanwhile).
+    AfterSave,
+    /// The watcher reported the file removed (a rename-over save shows as removed too).
+    Removed,
+}
+
+/// The documents service of the connected remote host (one per connection generation).
+pub struct RemoteBackend {
+    pub generation: u64,
+    docs: ferrum_remote::RemoteDocs,
+    watcher: ferrum_remote::RemoteWatcher,
+    ops: HashMap<u64, RemoteOp>,
+    /// The server has the two-phase save and the document identity (protocol 3).
+    pub capable: bool,
+}
+
+/// Who the remote host is, for journal keys and messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteIdent {
+    /// `wsl+Ubuntu` / `test+name`.
+    pub prefix: String,
+    /// `WSL: Ubuntu`.
+    pub label: String,
+}
+
+impl RemoteIdent {
+    /// `wsl+Ubuntu:/home/me/x.rs` (the encoding of `ferrum_remote::path::remote_key`).
+    pub fn key_of(&self, p: &RemotePath) -> String {
+        let k = ferrum_remote::path::remote_key("x", p);
+        format!("{}:{}", self.prefix, k.split_once(':').map(|x| x.1).unwrap_or(""))
+    }
+}
+
+/// Server refusal messages that mean "the remote file does not exist".
+fn remote_missing(code: u16) -> bool {
+    code == ferrum_remote::code::NOT_FOUND
 }
 
 pub struct DocStore {
@@ -291,6 +408,22 @@ pub struct DocStore {
     /// Where leftover crash-recovery journals are looked for when a file is opened (None:
     /// journaling disabled).
     pub journal_root: Option<PathBuf>,
+    /// Remote documents by canonical (or, until the server answered, lexically normalized)
+    /// path.
+    by_remote: HashMap<RemotePath, DocId>,
+    /// The connected remote host's documents service (`None` locally and while
+    /// disconnected).
+    remote: Option<RemoteBackend>,
+    /// The window's remote host (kept while disconnected: journal keys, messages).
+    pub remote_ident: Option<RemoteIdent>,
+    /// Remote documents whose load failed because the link was down: loaded again when a
+    /// backend is attached.
+    retry_load: HashSet<DocId>,
+    /// Remote documents with their first load still running: a leftover journal is looked
+    /// for once the bytes arrive.
+    first_load: HashSet<DocId>,
+    /// Finished remote resource operations (by request id).
+    resource_results: HashMap<u64, Result<ferrum_remote::ResourceApplied, String>>,
 }
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
@@ -327,6 +460,56 @@ pub fn journal_dir(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
     std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()).then_some(d)
 }
 
+/// The journal directory of the remote file with key `key` (`wsl+Ubuntu:/home/..`), if it
+/// exists (one local stat: journals are client-side).
+pub fn journal_dir_remote(root: Option<&Path>, key: &str) -> Option<PathBuf> {
+    let d = root?.join(crate::journal::dir_key_for_remote(key));
+    std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()).then_some(d)
+}
+
+/// Decode a file's bytes like the local loader (binary refusal, identity = raw length +
+/// `hash128`, BOM / encoding / line-ending detection) and recover leftover journals of
+/// `jdir` against them. `path`: the buffer's local path (`None` for a remote document).
+/// `ident`: the identity the server computed (remote); checked against the bytes.
+fn load_bytes(bytes: Vec<u8>, path: Option<&Path>, jdir: Option<PathBuf>, ident: Option<(u64, u128)>) -> Result<(Buffer, ferrum_text::oplog::DiskIdentity, Option<Box<crate::journal::restore::Restored>>), String> {
+    let head = &bytes[..bytes.len().min(8000)];
+    let utf16 = head.starts_with(&[0xff, 0xfe]) || head.starts_with(&[0xfe, 0xff]);
+    if !utf16 && head.contains(&0) {
+        return Err("The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.".into());
+    }
+    let (len, hash) = (bytes.len() as u64, ferrum_text::hash::hash128(&bytes));
+    if ident.is_some_and(|i| i != (len, hash)) {
+        return Err("The file cannot be opened: the bytes received differ from the file on the server.".into());
+    }
+    let raw = jdir.as_ref().map(|_| bytes.clone());
+    let (loaded, report) = decode_bytes_with_report(bytes);
+    let ident = ferrum_text::oplog::DiskIdentity::from_parts(len, hash, loaded.encoding, loaded.line_ending, loaded.lossy, report.mixed_line_endings);
+    let mut buffer = Buffer::from_loaded_with_report(loaded.clone(), report);
+    buffer.set_path(path.map(Path::to_path_buf));
+    let restored = match (jdir, raw) {
+        (Some(d), Some(raw)) => {
+            let p = path.map(Path::to_path_buf);
+            crate::journal::restore::recover_dir(&d, Some(&raw), crate::journal::READ_CAP, move || {
+                let mut b = Buffer::from_loaded_with_report(loaded, report);
+                b.set_path(p);
+                b
+            })
+        }
+        _ => None,
+    };
+    Ok((buffer, ident, restored.map(Box::new)))
+}
+
+/// A missing file with leftover journals: recover them with no disk text.
+fn load_journal_only(jdir: &Path, path: Option<&Path>) -> Loaded {
+    let mut base = Buffer::new();
+    base.set_path(path.map(Path::to_path_buf));
+    let restored = crate::journal::restore::recover_dir(jdir, None, crate::journal::READ_CAP, || base);
+    let mut buffer = Buffer::new();
+    buffer.set_path(path.map(Path::to_path_buf));
+    Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), canonical: None, readonly: false, unreachable: None }
+}
+
 /// Background loader: kind / size checked before reading (`safe_read`: regular files only,
 /// opened non-blocking, at most `MAX_FILE_BYTES` read even from files that report size 0).
 /// With `journal`: the file's leftover crash-recovery journals are recovered against the
@@ -345,7 +528,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
                 let restored = crate::journal::restore::recover_dir(d, None, crate::journal::READ_CAP, || base);
                 let mut buffer = Buffer::new();
                 buffer.set_path(Some(path.to_path_buf()));
-                return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), unreachable: None });
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: restored.map(Box::new), unreachable: None, canonical: None, readonly: false });
             }
             crate::journal::Reach::Unreachable(why) => {
                 // Folder not mounted, permission denied...: the journals are left exactly as
@@ -353,7 +536,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
                 let mut buffer = Buffer::new();
                 buffer.set_path(Some(path.to_path_buf()));
                 let r = crate::journal::restore::Restored::unreachable(path, why.clone());
-                return Ok(Loaded { buffer, stamp: None, ident: None, restored: Some(Box::new(r)), unreachable: Some(why) });
+                return Ok(Loaded { buffer, stamp: None, ident: None, restored: Some(Box::new(r)), unreachable: Some(why), canonical: None, readonly: false });
             }
         }
     }
@@ -366,31 +549,19 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
         Err(e) => return Err(format!("The file cannot be opened: {e}.")),
     };
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let head = &bytes[..bytes.len().min(8000)];
-    let utf16 = head.starts_with(&[0xff, 0xfe]) || head.starts_with(&[0xfe, 0xff]);
-    if !utf16 && head.contains(&0) {
-        return Err("The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.".into());
-    }
-    let (len, hash) = (bytes.len() as u64, ferrum_text::hash::hash128(&bytes));
-    // No journal at this path: one whose file moved here (same bytes) is restored here.
-    let jdir = jdir.or_else(|| crate::journal::moved_match(journal, path, len, hash));
-    let raw = jdir.as_ref().map(|_| bytes.clone());
-    let (loaded, report) = decode_bytes_with_report(bytes);
-    let ident = ferrum_text::oplog::DiskIdentity::from_parts(len, hash, loaded.encoding, loaded.line_ending, loaded.lossy, report.mixed_line_endings);
-    let mut buffer = Buffer::from_loaded_with_report(loaded.clone(), report);
-    buffer.set_path(Some(path.to_path_buf()));
-    let restored = match (jdir, raw) {
-        (Some(d), Some(raw)) => {
-            let p = path.to_path_buf();
-            crate::journal::restore::recover_dir(&d, Some(&raw), crate::journal::READ_CAP, move || {
-                let mut b = Buffer::from_loaded_with_report(loaded, report);
-                b.set_path(Some(p));
-                b
-            })
-        }
-        _ => None,
+    // No journal at this LOCAL path: one whose local file moved here (same bytes) is restored
+    // here (the index holds local leftovers only, never a remote journal's base).
+    let jdir = match jdir {
+        Some(d) => Some(d),
+        None if crate::journal::moved_len_indexed(bytes.len() as u64) => crate::journal::moved_match(journal, path, bytes.len() as u64, ferrum_text::hash::hash128(&bytes)),
+        None => None,
     };
-    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored: restored.map(Box::new), unreachable: None })
+    let (buffer, ident, restored) = load_bytes(bytes, Some(path), jdir, None)?;
+    Ok(Loaded { buffer, stamp: Some(stamp_of(&meta)), ident: Some(ident), restored, canonical: None, readonly: false, unreachable: None })
+}
+
+fn stamp_from_remote(s: ferrum_remote::DiskStamp) -> DiskStamp {
+    DiskStamp { mtime: s.mtime, len: s.len }
 }
 
 fn edit_config(lang: &Language) -> EditConfig {
@@ -433,6 +604,12 @@ impl DocStore {
             pending_ident: HashMap::new(),
             in_flight: 0,
             journal_root: None,
+            by_remote: HashMap::new(),
+            remote: None,
+            remote_ident: None,
+            retry_load: HashSet::new(),
+            first_load: HashSet::new(),
+            resource_results: HashMap::new(),
         }
     }
 
@@ -452,6 +629,17 @@ impl DocStore {
     }
     pub fn by_path(&self, p: &Path) -> Option<DocId> {
         self.by_path.get(&normalize_path(p)).copied()
+    }
+    /// The open remote document of `p` (canonical or lexically normalized spelling).
+    pub fn by_remote(&self, p: &RemotePath) -> Option<DocId> {
+        self.by_remote.get(p).or_else(|| self.by_remote.get(&crate::host::path::normalize_remote(p))).copied()
+    }
+    /// The open document of a host path.
+    pub fn by_host_path(&self, p: &HostPath) -> Option<DocId> {
+        match p {
+            HostPath::Local(l) => self.by_path(l),
+            HostPath::Remote(r) => self.by_remote(r),
+        }
     }
     /// Background loads / saves in flight.
     pub fn busy(&self) -> bool {
@@ -483,6 +671,9 @@ impl DocStore {
                 deleted_on_disk: false,
                 autosave_skipped: None,
                 disk_ident: None,
+                remote: None,
+                disk_readonly: false,
+                save_uncertain: None,
             },
         );
         id
@@ -579,7 +770,7 @@ impl DocStore {
     /// Mark the document as clean at its current state (after a reload / merge).
     pub fn mark_clean(&mut self, id: DocId) {
         if let Some(d) = self.docs.get_mut(&id)
-            && let Ok(snap) = d.buffer.save_snapshot_with(&SaveOptions::new().with_allow_lossy(true))
+            && let Ok(snap) = d.buffer.content_snapshot_with(&SaveOptions::new().with_allow_lossy(true), "")
         {
             d.buffer.mark_saved(snap.state_id);
         }
@@ -608,6 +799,20 @@ impl DocStore {
         }
     }
 
+    /// Re-read a host file after an external change notification (or Revert).
+    pub fn check_external_host(&mut self, path: &HostPath) {
+        match path {
+            HostPath::Local(p) => self.check_external(p),
+            HostPath::Remote(r) => {
+                if let Some(id) = self.by_remote(r)
+                    && self.docs.get(&id).is_some_and(|d| d.is_ready() && d.saving.is_none())
+                {
+                    self.spawn_remote_load(id, true);
+                }
+            }
+        }
+    }
+
     /// Re-read a file after an external change notification.
     pub fn check_external(&mut self, path: &Path) {
         let path = normalize_path(path);
@@ -623,7 +828,9 @@ impl DocStore {
         // A shebang is short: never copy a huge first line (single-line multi-MB files).
         let end = d.buffer.line_end(0).min(d.buffer.clip_offset(256));
         let first = d.buffer.slice(0..end).into_owned();
-        let lang = self.registry.detect(d.path(), Some(&first));
+        // Remote documents: by the remote file name (a name only: never a local path).
+        let remote_name = d.remote.as_ref().and_then(|r| r.file_name()).map(|n| PathBuf::from(String::from_utf8_lossy(n).into_owned()));
+        let lang = self.registry.detect(d.path().or(remote_name.as_deref()), Some(&first));
         self.set_language(id, lang);
     }
 
@@ -661,6 +868,9 @@ impl DocStore {
         };
         if d.is_virtual() {
             return Err(SaveFailure::Other("virtual documents cannot be saved".into()));
+        }
+        if d.remote.is_some() {
+            return self.start_remote_save(id, opts, journal);
         }
         if let Some(p) = &path {
             self.rebind(id, p);
@@ -726,6 +936,7 @@ impl DocStore {
     /// Drain loader / saver results.
     pub fn poll(&mut self) -> Vec<StoreEvent> {
         let mut out = Vec::new();
+        self.poll_remote(&mut out);
         while let Ok(msg) = self.load_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             match msg {
@@ -757,7 +968,21 @@ impl DocStore {
                         d.buffer = b;
                         d.disk = l.stamp;
                         d.disk_ident = l.ident;
+                        d.disk_readonly = l.readonly;
                         d.load = LoadState::Ready;
+                        // One path <=> one document: a remote document takes its canonical
+                        // path (or, when that file is already open, gives way to it).
+                        if let (Some(old), Some(canon)) = (d.remote.clone(), l.canonical.clone())
+                            && canon != old
+                        {
+                            match self.by_remote.get(&canon).copied().filter(|o| *o != id) {
+                                Some(existing) => out.push(StoreEvent::Duplicate { doc: id, existing }),
+                                None => {
+                                    self.rebind_remote(id, &canon);
+                                    out.push(StoreEvent::Rebound { doc: id, old });
+                                }
+                            }
+                        }
                         self.detect_language(id);
                         // Recovered first: its new journal takes the restored ops before
                         // `Loaded` would make the text the journal's base.
@@ -779,6 +1004,22 @@ impl DocStore {
                 }
                 LoadMsg::Reload(id, Ok(l)) => {
                     let Some(d) = self.docs.get_mut(&id) else { continue };
+                    d.disk_readonly = l.readonly;
+                    // A remote save whose outcome was unknown: these are exactly the bytes it
+                    // wrote, so it completed (the document is clean if nothing was typed since).
+                    if let (Some((state, w)), Some(ident)) = (d.save_uncertain, l.ident)
+                        && ident.len == w.len
+                        && ident.hash == w.hash
+                    {
+                        d.save_uncertain = None;
+                        d.disk = l.stamp;
+                        d.disk_ident = Some(ident);
+                        d.buffer.mark_saved(state);
+                        d.conflict = false;
+                        d.deleted_on_disk = false;
+                        out.push(StoreEvent::Saved(id));
+                        continue;
+                    }
                     if d.disk == l.stamp {
                         continue; // our own save, or nothing changed
                     }
@@ -799,9 +1040,17 @@ impl DocStore {
                     out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident });
                 }
                 LoadMsg::Reload(_, Err(e)) => log::debug!("reload failed: {e}"),
+                LoadMsg::NewRemote(id) => {
+                    self.in_flight += 1; // (not counted when sent)
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    if self.docs.contains_key(&id) {
+                        out.push(StoreEvent::Loaded(id));
+                    }
+                }
             }
         }
         let mut recheck: Vec<(DocId, PathBuf)> = Vec::new();
+        let mut recheck_remote: Vec<DocId> = Vec::new();
         while let Ok(s) = self.save_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             let Some(d) = self.docs.get_mut(&s.doc) else { continue };
@@ -818,6 +1067,11 @@ impl DocStore {
                     // Saving recreated a file that was deleted on disk.
                     d.deleted_on_disk = false;
                     d.autosave_skipped = None;
+                    d.save_uncertain = None;
+                    // Remote: the same check through a stat (`StatWhy::AfterSave`).
+                    if d.remote.is_some() {
+                        recheck_remote.push(s.doc);
+                    }
                     // A write by someone else that landed while ours was in flight (its watcher
                     // event was ignored: `saving`) shows as a stamp that is not ours: look again.
                     if let Some(p) = d.path()
@@ -832,6 +1086,9 @@ impl DocStore {
         }
         for (id, p) in recheck {
             self.spawn_load(id, p, true);
+        }
+        for id in recheck_remote {
+            self.remote_stat(id, StatWhy::AfterSave);
         }
         out
     }
@@ -861,15 +1118,32 @@ impl DocStore {
 
     /// Drop a document (no views left).
     pub fn close(&mut self, id: DocId) {
-        if let Some(d) = self.docs.remove(&id)
-            && let Some(p) = d.buffer.path()
-            && self.by_path.get(p) == Some(&id)
-        {
-            self.by_path.remove(p);
+        if let Some(d) = self.docs.remove(&id) {
+            if let Some(p) = d.buffer.path()
+                && self.by_path.get(p) == Some(&id)
+            {
+                self.by_path.remove(p);
+            }
+            if let Some(r) = &d.remote {
+                if self.by_remote.get(r) == Some(&id) {
+                    self.by_remote.remove(r);
+                }
+                if let Some(b) = &self.remote {
+                    b.watcher.unwatch_file(r);
+                }
+            }
         }
+        self.by_remote.retain(|_, v| *v != id);
+        self.retry_load.remove(&id);
+        self.first_load.remove(&id);
         self.by_virtual.retain(|_, v| *v != id);
         self.pending_reload.remove(&id);
         self.pending_ident.remove(&id);
+    }
+
+    /// Remote paths of every open remote document.
+    pub fn remote_paths(&self) -> Vec<RemotePath> {
+        self.docs.values().filter_map(|d| d.remote.clone()).collect()
     }
 
     /// Paths of every open file document.
@@ -879,6 +1153,411 @@ impl DocStore {
             .filter_map(|d| d.path().map(Path::to_path_buf))
             .collect()
     }
+}
+
+// ------------------------------------------------------------------------- remote documents
+
+impl DocStore {
+    /// Attach the documents service of a (re)connected remote host. Every open remote
+    /// document is watched again and re-validated (stat: unchanged -> nothing; changed ->
+    /// the normal external-change flow; gone -> marked deleted); loads that failed because
+    /// the link was down run again. Work of an older backend that never got an answer is
+    /// failed first (nothing waits forever).
+    pub fn attach_remote(&mut self, conn: &ferrum_remote::Connection, generation: u64, ident: RemoteIdent) {
+        self.detach_remote("the connection was replaced");
+        let capable = conn.server_has(ferrum_remote_proto_caps::SAVE_TWO_PHASE) && conn.server_has(ferrum_remote_proto_caps::DOC_IDENTITY);
+        if !capable {
+            log::warn!("remote: the server lacks the two-phase save / document identity: remote documents are read-only");
+        }
+        let docs = ferrum_remote::RemoteDocs::new(conn, self.waker.clone());
+        let watcher = ferrum_remote::RemoteWatcher::new(conn, self.waker.clone());
+        self.remote = Some(RemoteBackend { generation, docs, watcher, ops: HashMap::new(), capable });
+        self.remote_ident = Some(ident);
+        let ids: Vec<DocId> = self.docs.values().filter(|d| d.remote.is_some()).map(|d| d.id).collect();
+        for id in ids {
+            let Some(d) = self.docs.get(&id) else { continue };
+            let Some(r) = d.remote.clone() else { continue };
+            if let Some(b) = &self.remote {
+                b.watcher.watch_file(&r);
+            }
+            if self.retry_load.remove(&id) {
+                if let Some(d) = self.docs.get_mut(&id) {
+                    d.load = LoadState::Loading;
+                    d.read_only = None;
+                }
+                self.spawn_remote_load(id, false);
+            } else if d.is_ready() {
+                self.remote_stat(id, StatWhy::Revalidate);
+            }
+        }
+    }
+
+    /// The remote host's connection is gone (or replaced): fail what is still waiting for
+    /// it (saves stay dirty, loads are retried after the next connect) and drop the backend.
+    pub fn detach_remote(&mut self, why: &str) {
+        let mut out = Vec::new();
+        self.poll_remote(&mut out);
+        let Some(mut b) = self.remote.take() else { return };
+        for (_, op) in b.ops.drain() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            match op {
+                RemoteOp::Load { doc, reload: false } => self.remote_load_failed(doc, ferrum_remote::code::DISCONNECTED, why),
+                RemoteOp::Load { .. } | RemoteOp::Stat { .. } => {}
+                RemoteOp::Resource => {
+                    // (its id is no longer known here: the edit job sees a dead backend)
+                }
+                RemoteOp::Save { doc, state_id, allowed_lossy, .. } => {
+                    let _ = self.save_tx.send(SaveDone {
+                        doc,
+                        state_id,
+                        result: Err(SaveFailure::RemoteIncomplete { why: why.to_string(), maybe_written: false }),
+                        allowed_lossy,
+                        written: None,
+                    });
+                    self.in_flight += 1; // drained (and decremented) by `poll`
+                }
+            }
+        }
+        // Events produced above (load failures) are re-queued for the next poll.
+        let _ = out;
+    }
+
+    /// The backend's generation (`None`: no live remote documents service).
+    pub fn remote_generation(&self) -> Option<u64> {
+        self.remote.as_ref().filter(|b| b.docs.dead().is_none()).map(|b| b.generation)
+    }
+
+    /// The journal key of remote path `p` (`wsl+Ubuntu:/home/..`).
+    pub fn remote_key(&self, p: &RemotePath) -> Option<String> {
+        self.remote_ident.as_ref().map(|i| i.key_of(p))
+    }
+
+    /// Open (or find) the remote document of `path`. Loading happens through the server; a
+    /// missing file opens as an empty document that will be created on save. Without a
+    /// live backend the document opens in the "failed" state and loads after reconnecting.
+    pub fn open_remote(&mut self, path: &RemotePath) -> DocId {
+        let path = crate::host::path::normalize_remote(path);
+        if let Some(id) = self.by_remote(&path) {
+            return id;
+        }
+        let mut b = Buffer::new();
+        b.tab_width = self.tab_width;
+        let id = self.new_doc(b, LoadState::Loading);
+        if let Some(d) = self.docs.get_mut(&id) {
+            d.remote = Some(path.clone());
+        }
+        self.by_remote.insert(path.clone(), id);
+        if let Some(b) = &self.remote {
+            b.watcher.watch_file(&path);
+        }
+        self.first_load.insert(id);
+        self.spawn_remote_load(id, false);
+        id
+    }
+
+    /// Bind remote document `id` to `new` (canonical path, explorer move, Save As within
+    /// the host, LSP rename). Returns the old path.
+    pub fn rebind_remote(&mut self, id: DocId, new: &RemotePath) -> Option<RemotePath> {
+        let new = crate::host::path::normalize_remote(new);
+        let d = self.docs.get_mut(&id)?;
+        let old = d.remote.replace(new.clone());
+        d.untitled = None;
+        d.deleted_on_disk = false;
+        if let Some(o) = &old {
+            if self.by_remote.get(o) == Some(&id) {
+                self.by_remote.remove(o);
+            }
+            if let Some(b) = &self.remote {
+                b.watcher.unwatch_file(o);
+            }
+        }
+        if let Some(b) = &self.remote {
+            b.watcher.watch_file(&new);
+        }
+        self.by_remote.insert(new, id);
+        old
+    }
+
+    /// Turn an untitled (or local) document into a remote file document at `path` (Save
+    /// As into the distro).
+    pub fn bind_remote_new(&mut self, id: DocId, path: &RemotePath) {
+        if let Some(d) = self.docs.get_mut(&id) {
+            let local = d.buffer.path().map(Path::to_path_buf);
+            d.buffer.set_path(None);
+            if let Some(l) = local
+                && self.by_path.get(&l) == Some(&id)
+            {
+                self.by_path.remove(&l);
+            }
+        }
+        self.rebind_remote(id, path);
+    }
+
+    fn spawn_remote_load(&mut self, id: DocId, reload: bool) {
+        let Some(path) = self.docs.get(&id).and_then(|d| d.remote.clone()) else { return };
+        match self.remote.as_mut().filter(|b| b.docs.dead().is_none()) {
+            Some(b) => {
+                let rid = b.docs.load_raw(&path);
+                b.ops.insert(rid, RemoteOp::Load { doc: id, reload });
+                self.in_flight += 1;
+            }
+            None if !reload => {
+                let why = self.remote_ident.as_ref().map_or_else(|| "not connected".to_string(), |i| format!("not connected to {}", i.label));
+                self.remote_load_failed(id, ferrum_remote::code::DISCONNECTED, &why);
+            }
+            None => {}
+        }
+    }
+
+    fn remote_stat(&mut self, id: DocId, why: StatWhy) {
+        let Some(path) = self.docs.get(&id).and_then(|d| d.remote.clone()) else { return };
+        if let Some(b) = self.remote.as_mut().filter(|b| b.docs.dead().is_none()) {
+            let rid = b.docs.stat(&path);
+            b.ops.insert(rid, RemoteOp::Stat { doc: id, why });
+            self.in_flight += 1;
+        }
+    }
+
+    /// A remote load failed: a missing file is a new (empty) document — or, when journals
+    /// are left for it, recovered without disk text; a link failure is retried after the
+    /// next connect; anything else leaves the document failed (read-only, message shown).
+    fn remote_load_failed(&mut self, id: DocId, code: u16, message: &str) {
+        let first = self.first_load.remove(&id);
+        let key = self.docs.get(&id).and_then(|d| d.remote.clone()).and_then(|r| self.remote_key(&r));
+        if remote_missing(code) {
+            let jdir = if first { key.as_deref().and_then(|k| journal_dir_remote(self.journal_root.as_deref(), k)) } else { None };
+            match jdir {
+                Some(dir) => {
+                    // Recovery reads local journal files: on a loader thread.
+                    let tx = self.load_tx.clone();
+                    let waker = self.waker.clone();
+                    self.in_flight += 1;
+                    let r = std::thread::Builder::new().name("ferrum-load".into()).spawn(move || {
+                        let _ = tx.send(LoadMsg::Open(id, Ok(load_journal_only(&dir, None))));
+                        waker();
+                    });
+                    if r.is_err() {
+                        self.in_flight -= 1;
+                    }
+                }
+                None => {
+                    if let Some(d) = self.docs.get_mut(&id) {
+                        d.load = LoadState::Ready;
+                        d.disk = None;
+                    }
+                    self.detect_language(id);
+                    let _ = self.load_tx.send(LoadMsg::NewRemote(id));
+                }
+            }
+            return;
+        }
+        if code == ferrum_remote::code::DISCONNECTED || code == ferrum_remote::code::TIMEOUT {
+            self.retry_load.insert(id);
+            if first {
+                self.first_load.insert(id);
+            }
+        }
+        let _ = self.load_tx.send(LoadMsg::Open(id, Err(message.to_string())));
+        self.in_flight += 1;
+    }
+
+    fn start_remote_save(&mut self, id: DocId, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
+        let label = self.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
+        let Some(d) = self.docs.get_mut(&id) else {
+            return Err(SaveFailure::Other("no such document".into()));
+        };
+        let Some(path) = d.remote.clone() else {
+            return Err(SaveFailure::Other("not a remote document".into()));
+        };
+        let Some(b) = self.remote.as_mut().filter(|b| b.docs.dead().is_none()) else {
+            return Err(SaveFailure::NotConnected(label));
+        };
+        if !b.capable {
+            return Err(SaveFailure::Other(format!("the Ferrum server in {label} is too old to save documents safely; reconnect to update it")));
+        }
+        let snap = d.buffer.content_snapshot_with(&opts, &path.display()).map_err(|e| SaveFailure::from_err(&e))?;
+        let allowed_lossy = opts.allow_lossy;
+        d.saving = Some(snap.state_id);
+        let written = Arc::new(Mutex::new(None));
+        let w2 = written.clone();
+        let (encoding, line_ending) = (snap.encoding, snap.line_ending);
+        let state_id = snap.state_id;
+        let rope = snap.rope.clone();
+        // The saved record is durable in the journal BEFORE the server renames (the gate runs
+        // on the save thread, between the server's prepare and our commit).
+        let gate: ferrum_remote::SaveGate = Box::new(move |w| {
+            *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some(*w);
+            if let Some(j) = &journal {
+                j.record(w, &snap);
+            }
+            crate::journal::faults::hit("save.beforeCommit");
+            true
+        });
+        let rid = b.docs.save_gated(&path, &rope, line_ending, encoding, opts, true, gate);
+        b.ops.insert(rid, RemoteOp::Save { doc: id, state_id, allowed_lossy, written, encoding, line_ending });
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// Drain the remote backend (from `poll`): results become the local loader / saver
+    /// messages, watcher events re-read or stat the open documents.
+    fn poll_remote(&mut self, out: &mut Vec<StoreEvent>) {
+        let Some(b) = self.remote.as_mut() else { return };
+        let events = b.docs.poll();
+        let fs = b.watcher.poll();
+        for ev in events {
+            let Some(b) = self.remote.as_mut() else { return };
+            let Some(op) = b.ops.remove(&ev.id()) else { continue };
+            self.in_flight = self.in_flight.saturating_sub(1);
+            match (op, ev) {
+                (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadedRaw { bytes, stamp, readonly, canonical, ident, .. }) => {
+                    let first = self.first_load.remove(&doc);
+                    let key = canonical.as_ref().or(self.docs.get(&doc).and_then(|d| d.remote.as_ref())).and_then(|r| self.remote_key(r));
+                    let jdir = if first && !reload { key.as_deref().and_then(|k| journal_dir_remote(self.journal_root.as_deref(), k)) } else { None };
+                    let tx = self.load_tx.clone();
+                    let waker = self.waker.clone();
+                    self.in_flight += 1;
+                    // Decode (and recover) on a loader thread, exactly like a local load.
+                    let r = std::thread::Builder::new().name("ferrum-load".into()).spawn(move || {
+                        let res = load_bytes(bytes, None, jdir, ident).map(|(buffer, ident, restored)| Loaded {
+                            buffer,
+                            stamp: Some(stamp_from_remote(stamp)),
+                            ident: Some(ident),
+                            restored,
+                            canonical,
+                            readonly,
+                            unreachable: None,
+                        });
+                        let _ = tx.send(if reload { LoadMsg::Reload(doc, res) } else { LoadMsg::Open(doc, res) });
+                        waker();
+                    });
+                    if r.is_err() {
+                        self.in_flight -= 1;
+                    }
+                }
+                (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadFailed { code, message, .. }) => {
+                    if reload {
+                        if remote_missing(code) {
+                            self.mark_remote_deleted(doc, out);
+                        } else {
+                            log::debug!("remote reload failed: {message}");
+                        }
+                    } else {
+                        self.remote_load_failed(doc, code, &message);
+                    }
+                }
+                (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending }, ev) => {
+                    let w = *written.lock().unwrap_or_else(|e| e.into_inner());
+                    let ident = w.map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, encoding, line_ending, false, false));
+                    let result = match ev {
+                        ferrum_remote::DocEvent::Saved { stamp, .. } => {
+                            crate::journal::faults::hit("save.afterRename");
+                            Ok(stamp_from_remote(stamp))
+                        }
+                        ferrum_remote::DocEvent::SaveFailed { failure, committed, prepared, .. } => {
+                            if committed
+                                && let (Some(p), Some(d)) = (prepared, self.docs.get_mut(&doc))
+                            {
+                                d.save_uncertain = Some((state_id, p));
+                            }
+                            Err(match failure {
+                                ferrum_remote::SaveFailure::ReadOnly => SaveFailure::ReadOnly,
+                                ferrum_remote::SaveFailure::Lossy => SaveFailure::Lossy,
+                                ferrum_remote::SaveFailure::Timeout => SaveFailure::RemoteIncomplete { why: "the WSL server did not answer in time".into(), maybe_written: committed },
+                                ferrum_remote::SaveFailure::Disconnected(why) => SaveFailure::RemoteIncomplete { why: format!("the connection was lost ({why})"), maybe_written: committed },
+                                ferrum_remote::SaveFailure::Other(m) => SaveFailure::Other(m),
+                            })
+                        }
+                        _ => Err(SaveFailure::Other("unexpected answer".into())),
+                    };
+                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident });
+                    self.in_flight += 1;
+                }
+                (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {
+                    self.resource_results.insert(id, result);
+                }
+                (RemoteOp::Stat { doc, why }, ferrum_remote::DocEvent::Stat { stamp, failed, .. }) => {
+                    // A stat that could not be answered (timeout, lost link) says nothing about
+                    // the file: never "deleted". A reconnect re-validates everything anyway.
+                    if failed {
+                        continue;
+                    }
+                    let Some(d) = self.docs.get(&doc) else { continue };
+                    let now = stamp.map(stamp_from_remote);
+                    match now {
+                        None if why != StatWhy::AfterSave || d.disk.is_some() => {
+                            if !d.deleted_on_disk && d.saving.is_none() {
+                                self.mark_remote_deleted(doc, out);
+                            }
+                        }
+                        None => {}
+                        Some(n) => {
+                            let changed = d.disk != Some(n) || d.deleted_on_disk || d.save_uncertain.is_some();
+                            if changed && d.saving.is_none() {
+                                self.spawn_remote_load(doc, true);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if fs.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        for e in fs {
+            let Some(id) = self.by_remote.get(&e.path).copied() else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(d) = self.docs.get(&id) else { continue };
+            if !d.is_ready() || d.saving.is_some() {
+                continue;
+            }
+            if e.kind == ferrum_workspace::FsEventKind::Removed {
+                self.remote_stat(id, StatWhy::Removed);
+            } else {
+                self.spawn_remote_load(id, true);
+            }
+        }
+    }
+
+    fn mark_remote_deleted(&mut self, id: DocId, out: &mut Vec<StoreEvent>) {
+        if let Some(d) = self.docs.get_mut(&id)
+            && !d.deleted_on_disk
+        {
+            d.deleted_on_disk = true;
+            d.disk = None;
+            out.push(StoreEvent::RemoteDeleted(id));
+        }
+    }
+
+    /// Remote work in flight that the scripted `settle` should wait for.
+    pub fn remote_busy(&self) -> bool {
+        self.remote.as_ref().is_some_and(|b| !b.ops.is_empty())
+    }
+
+    /// Run one LSP resource operation on the remote host (result through
+    /// [`DocStore::take_remote_resource_results`]).
+    pub fn remote_resource_op(&mut self, op: &ferrum_remote::RemoteResourceOp, roots: &[RemotePath]) -> Option<u64> {
+        let b = self.remote.as_mut().filter(|b| b.docs.dead().is_none())?;
+        let id = b.docs.resource_op(op, roots);
+        b.ops.insert(id, RemoteOp::Resource);
+        self.in_flight += 1;
+        Some(id)
+    }
+
+    /// The result of a remote resource operation, once it arrived.
+    pub fn take_remote_resource_result(&mut self, id: u64) -> Option<Result<ferrum_remote::ResourceApplied, String>> {
+        self.resource_results.remove(&id)
+    }
+}
+
+/// Capability names (re-exported here so the store does not depend on the proto crate).
+mod ferrum_remote_proto_caps {
+    pub const SAVE_TWO_PHASE: &str = "save-two-phase";
+    pub const DOC_IDENTITY: &str = "doc-identity";
 }
 
 #[cfg(test)]

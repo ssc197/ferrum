@@ -2,6 +2,8 @@
 //! from the `TextEdit`s, `didSave`, `didClose`, close/reopen on rename; plus the editor
 //! extension (decorations, wake hook).
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{ChangeInfo, LspState};
 use crate::docs::bus::{DocChange, DocEvent, DocSubscriber, EditOrigin};
 use crate::docs::{DocId, DocStore, Document};
@@ -97,10 +99,9 @@ fn on_saved(s: &LspState, doc: &Document) {
         let text = doc.buffer.text();
         m.did_save(&t.uri, Some(&text));
         // Saves count as watched-file changes for servers that registered globs.
-        let rel = t.path.strip_prefix(&t.server.root).unwrap_or(&t.path).to_string_lossy().into_owned();
-        let hit = s.watchers.iter().any(|((k, _), globs)| {
-            *k == t.server && globs.iter().any(|g| super::glob_match(g, &rel) || super::glob_match(g, &t.path.to_string_lossy()))
-        });
+        let full = t.path.display();
+        let rel = t.path.relative_to(&t.server.root).unwrap_or_else(|| full.clone());
+        let hit = s.watchers.iter().any(|((k, _), globs)| *k == t.server && globs.iter().any(|g| super::glob_match(g, &rel) || super::glob_match(g, &full)));
         if hit && let Some(c) = m.client(&t.server) {
             c.did_change_watched_files(&[(t.uri.clone(), 2)]);
         }

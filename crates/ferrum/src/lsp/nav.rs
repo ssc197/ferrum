@@ -3,6 +3,8 @@
 //! navigation history (ctrl+alt+- / ctrl+shift+-) fed by every jump through `open_file` /
 //! `goto_line_col` (quick open, go to line, LSP jumps, Problems panel, F8).
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{GotoKind, NavEntry, Pending};
 use crate::docs::DocId;
 use crate::notify::Level;
@@ -10,17 +12,17 @@ use crate::quick_input::{QuickHooks, QuickItem, open_pick};
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_gfx::{Cx, Event, MouseButton};
 use ferrum_lsp::lsp_types::{Position, Range};
-use ferrum_lsp::uri::{parse_uri, uri_to_path};
+use crate::host::HostPath;
+use ferrum_lsp::uri::parse_uri;
 use ferrum_text::Selection;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------- history
 
 fn current_location(wb: &Workbench) -> Option<NavEntry> {
     let (d, v) = wb.active_doc_view()?;
-    let path = d.path()?.to_path_buf();
+    let path = d.host_path()?;
     if !d.is_ready() {
         return None;
     }
@@ -51,7 +53,7 @@ pub fn before_jump(wb: &mut Workbench) {
 
 fn go_to_entry(wb: &mut Workbench, cx: &mut Cx, e: &NavEntry) {
     wb.lsp.0.borrow_mut().nav.suppress = true;
-    wb.open_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), ..Default::default() });
+    wb.open_host_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), ..Default::default() });
     wb.lsp.0.borrow_mut().nav.suppress = false;
 }
 
@@ -117,20 +119,21 @@ pub fn references(wb: &mut Workbench) {
     super::request(wb, doc, Pending::References, |c| c.references(&uri, pos, true));
 }
 
-/// Parse Location | Location[] | LocationLink[] into (path, range).
-pub fn parse_locations(v: &Value) -> Vec<(PathBuf, Range)> {
-    let one = |x: &Value| -> Option<(PathBuf, Range)> {
+/// Parse Location | Location[] | LocationLink[] into (path, range). `remote`: the URIs are
+/// the remote host's (a definition in `~/.cargo/registry` is a remote file too).
+pub fn parse_locations(v: &Value, remote: bool) -> Vec<(HostPath, Range)> {
+    let one = |x: &Value| -> Option<(HostPath, Range)> {
         let (u, r) = if let Some(t) = x.get("targetUri") {
             (t, x.get("targetSelectionRange").or_else(|| x.get("targetRange"))?)
         } else {
             (x.get("uri")?, x.get("range")?)
         };
         let uri = parse_uri(u.as_str()?).ok()?;
-        let path = uri_to_path(&uri)?;
+        let path = super::backend::host_path_of(&uri, remote)?;
         let range: Range = serde_json::from_value(r.clone()).ok()?;
         Some((path, range))
     };
-    let mut out: Vec<(PathBuf, Range)> = match v {
+    let mut out: Vec<(HostPath, Range)> = match v {
         Value::Array(a) => a.iter().filter_map(one).collect(),
         Value::Object(_) => one(v).into_iter().collect(),
         _ => Vec::new(),
@@ -140,10 +143,10 @@ pub fn parse_locations(v: &Value) -> Vec<(PathBuf, Range)> {
 }
 
 /// Jump to an LSP location (records history through `open_file`).
-pub fn jump(wb: &mut Workbench, cx: &mut Cx, path: &Path, pos: Position) {
-    wb.open_file(cx, path, OpenOptions { goto: Some((pos.line + 1, pos.character + 1)), ..Default::default() });
+pub fn jump(wb: &mut Workbench, cx: &mut Cx, path: &HostPath, pos: Position) {
+    wb.open_host_file(cx, path, OpenOptions { goto: Some((pos.line + 1, pos.character + 1)), ..Default::default() });
     // Exact UTF-16 column when the document is already loaded.
-    if let Some(id) = wb.docs.by_path(&crate::docs::normalize_path(path))
+    if let Some(id) = wb.docs.by_host_path(&path.normalized())
         && wb.docs.get(id).is_some_and(|d| d.is_ready())
         && wb.active_doc_id() == Some(id)
     {
@@ -155,8 +158,8 @@ pub fn jump(wb: &mut Workbench, cx: &mut Cx, path: &Path, pos: Position) {
     }
 }
 
-fn line_text(wb: &Workbench, path: &Path, line: u32) -> Option<String> {
-    let id = wb.docs.by_path(&crate::docs::normalize_path(path))?;
+fn line_text(wb: &Workbench, path: &HostPath, line: u32) -> Option<String> {
+    let id = wb.docs.by_host_path(&path.normalized())?;
     let d = wb.docs.get(id)?;
     if !d.is_ready() || line > d.buffer.max_row() {
         return None;
@@ -164,23 +167,23 @@ fn line_text(wb: &Workbench, path: &Path, line: u32) -> Option<String> {
     Some(d.buffer.line(line).trim().to_string())
 }
 
-fn location_items(wb: &Workbench, locs: &[(PathBuf, Range)]) -> Vec<QuickItem> {
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+fn location_items(wb: &Workbench, locs: &[(HostPath, Range)]) -> Vec<QuickItem> {
+    let root = wb.workspace.as_ref().map(|w| w.root.clone());
     locs.iter()
         .map(|(p, r)| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = p.file_name().unwrap_or_default();
             let dir = p
                 .parent()
                 .map(|d| match &root {
-                    Some(rt) => d.strip_prefix(rt).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| d.to_string_lossy().into_owned()),
-                    None => d.to_string_lossy().into_owned(),
+                    Some(rt) => d.relative_to(rt).unwrap_or_else(|| d.display()),
+                    None => d.display(),
                 })
                 .unwrap_or_default();
             let text = line_text(wb, p, r.start.line).unwrap_or_default();
             QuickItem {
                 label: if text.is_empty() { format!("{name}:{}", r.start.line + 1) } else { text },
                 description: format!("{name}:{}:{}  {dir}", r.start.line + 1, r.start.character + 1),
-                id: format!("{}\u{0}{}\u{0}{}", p.to_string_lossy(), r.start.line, r.start.character),
+                id: format!("{}\u{0}{}\u{0}{}", crate::host::path::item_id(p), r.start.line, r.start.character),
                 icon: Some(crate::icons::Icon::Files),
                 ..Default::default()
             }
@@ -188,9 +191,9 @@ fn location_items(wb: &Workbench, locs: &[(PathBuf, Range)]) -> Vec<QuickItem> {
         .collect()
 }
 
-fn parse_item_id(id: &str) -> Option<(PathBuf, Position)> {
+fn parse_item_id(id: &str) -> Option<(HostPath, Position)> {
     let mut it = id.split('\u{0}');
-    let p = PathBuf::from(it.next()?);
+    let p = crate::host::path::parse_item_id(it.next()?)?;
     let l = it.next()?.parse().ok()?;
     let c = it.next()?.parse().ok()?;
     Some((p, Position::new(l, c)))
@@ -205,7 +208,7 @@ fn word_at_caret(wb: &Workbench) -> String {
 pub fn on_response(wb: &mut Workbench, cx: &mut Cx, p: Pending, result: Value) {
     match p {
         Pending::Goto { kind } => {
-            let locs = parse_locations(&result);
+            let locs = parse_locations(&result, wb.host.is_remote());
             match locs.len() {
                 0 => {
                     let w = word_at_caret(wb);
@@ -223,7 +226,7 @@ pub fn on_response(wb: &mut Workbench, cx: &mut Cx, p: Pending, result: Value) {
             }
         }
         Pending::References => {
-            let locs = parse_locations(&result);
+            let locs = parse_locations(&result, wb.host.is_remote());
             if locs.is_empty() {
                 let w = word_at_caret(wb);
                 wb.notify(Level::Info, &format!("No references found for '{w}'"));
@@ -413,25 +416,26 @@ pub fn workspace_symbols(wb: &mut Workbench) {
 }
 
 fn workspace_symbol_items(wb: &Workbench, v: &Value) -> Vec<QuickItem> {
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let root = wb.workspace.as_ref().map(|w| w.root.clone());
+    let remote = wb.host.is_remote();
     let Some(a) = v.as_array() else { return Vec::new() };
     a.iter()
         .filter_map(|s| {
             let name = s["name"].as_str()?.to_string();
             let kind = s["kind"].as_u64().unwrap_or(13) as u8;
             let uri = parse_uri(s["location"]["uri"].as_str()?).ok()?;
-            let path = uri_to_path(&uri)?;
+            let path = super::backend::host_path_of(&uri, remote)?;
             let r: Option<Range> = serde_json::from_value(s["location"]["range"].clone()).ok();
             let pos = r.map(|r| r.start).unwrap_or_default();
             let rel = match &root {
-                Some(rt) => path.strip_prefix(rt).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned()),
-                None => path.to_string_lossy().into_owned(),
+                Some(rt) => path.relative_to(rt).unwrap_or_else(|| path.display()),
+                None => path.display(),
             };
             let container = s["containerName"].as_str().unwrap_or("");
             Some(QuickItem {
                 label: name,
                 description: if container.is_empty() { rel } else { format!("{container}  {rel}") },
-                id: format!("{}\u{0}{}\u{0}{}", path.to_string_lossy(), pos.line, pos.character),
+                id: format!("{}\u{0}{}\u{0}{}", crate::host::path::item_id(&path), pos.line, pos.character),
                 icon: Some(crate::icons::Icon::Symbol(kind)),
                 ..Default::default()
             })

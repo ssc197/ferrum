@@ -100,6 +100,33 @@ pub fn dir_key_for_path(p: &Path) -> String {
     format!("{:032x}", hash128(&k))
 }
 
+/// Directory name of a REMOTE file document's journals: the hash of its remote key
+/// (`wsl+<distro>:<canonical remote path>`, see `docs::RemoteIdent::key_of`). The header's
+/// `path` holds the key itself, so the startup scan knows the journal is remote and never
+/// opens it as a local file.
+pub fn dir_key_for_remote(key: &str) -> String {
+    format!("{:032x}", hash128(key.as_bytes()))
+}
+
+/// A header `path` that names a remote file (`wsl+Ubuntu:/..` / `test+name:/..`).
+pub fn is_remote_key(path: &str) -> bool {
+    (path.starts_with("wsl+") || path.starts_with("test+")) && path.contains(":/")
+}
+
+/// The directory a journal must live in, from its own header: untitled documents by
+/// document id, remote files by their remote key (never interpreted as a local path: on
+/// Windows that key would be case-folded and the journal mistaken for a foreign one),
+/// local files by path.
+pub fn home_dir_key(h: &ferrum_text::oplog::JournalHeader) -> String {
+    if h.untitled != 0 || h.path.is_empty() {
+        dir_key_untitled(h.document)
+    } else if is_remote_key(&h.path) {
+        dir_key_for_remote(&h.path)
+    } else {
+        dir_key_for_path(&restore::header_path(h))
+    }
+}
+
 /// Directory name of an untitled document's journals.
 pub fn dir_key_untitled(d: DocumentId) -> String {
     format!("u-{:032x}", d.0)
@@ -313,6 +340,9 @@ pub enum ScanEvent {
     OpenFile(PathBuf),
     /// An untitled document of the last session, recovered.
     Untitled(Box<restore::Restored>),
+    /// Leftovers of a remote document (its key): kept untouched until that host is
+    /// connected, then the document is opened (and recovered against the remote bytes).
+    OpenRemote(String),
     /// Leftovers for the "Review…" list.
     Listed(Vec<Leftover>),
     /// "Open Recovered Copy" from the list: the recovery, and the title to show.
@@ -758,6 +788,9 @@ impl Journal {
     fn drain(&mut self, docs: &mut DocStore, id: DocId) -> bool {
         let Some(tx) = self.tx.clone() else { return true };
         let cfg = self.cfg;
+        // Remote documents are keyed by `wsl+<distro>:<path>` (the store knows the host).
+        let ident = docs.remote_ident.clone();
+        let docs_key = ident.map(|i| move |r: &ferrum_remote::RemotePath| i.key_of(r));
         let root = self.root.clone();
         let Some(d) = docs.get_mut(id) else {
             if let Some(j) = self.docs.remove(&id) {
@@ -855,7 +888,8 @@ impl Journal {
                     }
                 };
                 let (pred, link) = j.link.take().unwrap_or((0, LinkKind::None));
-                let (seg, start) = start_segment(&root, j, d, base, pred, link);
+                let rkey = d.remote.as_ref().and_then(|r| docs_key.clone().map(|f| f(r)));
+                let (seg, start) = start_segment(&root, j, d, base, pred, link, rkey.as_deref());
                 // Still "off" (if it was) until the writer confirms this segment.
                 if j.off.is_some() {
                     j.awaiting = Some(seg.salt);
@@ -934,8 +968,13 @@ impl Journal {
                 let rebind = j.want == Some(Want::Rebind);
                 let base = Base { rope: d.buffer.rope().clone(), frontier: d.buffer.committed_frontier(), disk: d.disk_ident, is_disk_text: false };
                 let old_salt = old.salt;
-                let (seg, start) = start_segment(&root, j, d, base, old_salt, if rebind { LinkKind::Rebind } else { LinkKind::Rotation });
-                let rec = rebind.then(|| PathRecord { path: d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), raw: d.path().map(RawPath::of) });
+                let rkey = d.remote.as_ref().and_then(|r| docs_key.clone().map(|f| f(r)));
+                let (seg, start) = start_segment(&root, j, d, base, old_salt, if rebind { LinkKind::Rebind } else { LinkKind::Rotation }, rkey.as_deref());
+                // A remote document's PATH record is its remote key (no raw local path).
+                let rec = rebind.then(|| match &rkey {
+                    Some(k) => PathRecord { path: k.clone(), raw: None },
+                    None => PathRecord { path: d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), raw: d.path().map(RawPath::of) },
+                });
                 let salt = seg.salt;
                 if tx.send(Msg::Rotate { key: j.key, seg: Box::new(start), rebind: rec }).is_ok() {
                     j.rotating = Some(seg);
@@ -1304,7 +1343,11 @@ impl Journal {
         if j.off.is_some() || d.buffer.frontier() != d.buffer.committed_frontier() {
             return None;
         }
-        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path: d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() })
+        let path = match &d.remote {
+            Some(r) => docs.remote_key(r).unwrap_or_default(),
+            None => d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path })
     }
 
     /// A save completed and left the document clean: its journal is closed and removed (the
@@ -1588,7 +1631,7 @@ impl Journal {
         let Some(root) = self.loader_root() else { return };
         for d in docs.iter() {
             let (Some(p), Some(ident)) = (d.path(), d.disk_ident) else { continue };
-            if d.is_dirty() || d.is_virtual() || !d.is_ready() || self.docs.get(&d.id).is_some_and(|j| j.seg.is_some() || j.adopted) {
+            if d.is_remote() || d.is_dirty() || d.is_virtual() || !d.is_ready() || self.docs.get(&d.id).is_some_and(|j| j.seg.is_some() || j.adopted) {
                 continue;
             }
             let Some(dir) = moved_match(Some(&root), p, ident.len, ident.hash) else { continue };
@@ -1809,11 +1852,13 @@ pub enum Action {
 }
 
 /// The header (and snapshot) of a document's next journal.
-fn start_segment(root: &Path, j: &mut DocJ, d: &Document, base: Base, predecessor: u64, link: LinkKind) -> (Seg, SegStart) {
+fn start_segment(root: &Path, j: &mut DocJ, d: &Document, base: Base, predecessor: u64, link: LinkKind, remote_key: Option<&str>) -> (Seg, SegStart) {
     let replica = d.buffer.replica();
-    let (dir_key, path_s, raw, untitled) = match d.path() {
-        Some(p) => (dir_key_for_path(p), p.to_string_lossy().into_owned(), Some(RawPath::of(p)), 0),
-        None => (dir_key_untitled(d.buffer.document_id()), String::new(), None, d.untitled.unwrap_or(1)),
+    // A remote document: its directory and header path are its remote key (`wsl+...`).
+    let (dir_key, path_s, raw, untitled) = match (remote_key, d.path()) {
+        (Some(k), _) => (dir_key_for_remote(k), k.to_string(), None, 0),
+        (None, Some(p)) => (dir_key_for_path(p), p.to_string_lossy().into_owned(), Some(RawPath::of(p)), 0),
+        (None, None) => (dir_key_untitled(d.buffer.document_id()), String::new(), None, d.untitled.unwrap_or(1)),
     };
     let segment = j.next_segment;
     j.next_segment += 1;
@@ -1919,6 +1964,8 @@ pub fn restore_reach(p: &Path) -> Reach {
 struct DirInfo {
     dir: PathBuf,
     path: Option<PathBuf>,
+    /// A remote document's journal: its key (`wsl+<distro>:<path>`; `path` is None).
+    remote: Option<String>,
     untitled: u32,
     process: u64,
     mtime: u64,
@@ -1948,10 +1995,21 @@ pub fn moved_match(root: Option<&Path>, path: &Path, len: u64, hash: u128) -> Op
     (c.len() == 1).then(|| dirs.remove(c[0]))
 }
 
-/// Build the index from one scan's folders.
+/// Is any leftover of that raw length indexed? (Cheap: the loader hashes a file it opens
+/// again only then.)
+pub fn moved_len_indexed(len: u64) -> bool {
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.keys().any(|k| k.0 == len))
+}
+
+/// Build the index from one scan's folders: LOCAL leftovers only (a remote journal's base
+/// is a file on another host: never matched against a local file, nor the other way round —
+/// remote documents are loaded by `load_bytes` without consulting it).
 fn index_moved(infos: &[DirInfo]) {
     let mut idx: HashMap<(u64, u128), Vec<PathBuf>> = HashMap::new();
     for i in infos {
+        if i.remote.is_some() {
+            continue;
+        }
         if let (Some(p), Some(k)) = (&i.path, i.disk)
             && k.0 > 0
             && restore_reach(p) != Reach::Present
@@ -2018,16 +2076,24 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     }
     let Some((mtime, h)) = best else {
         // Only damaged journals (or empty ones, which recovery removes): listed by folder.
-        return headerless.map(|mtime| DirInfo { dir: dir.to_path_buf(), path: None, untitled: 0, process: 0, mtime, disk: None });
+        return headerless.map(|mtime| DirInfo { dir: dir.to_path_buf(), path: None, remote: None, untitled: 0, process: 0, mtime, disk: None });
     };
     let untitled = name.starts_with("u-");
+    // A remote document's journal: never read as a local path; kept untouched until that
+    // host is connected (the scan hands its key over, nothing else touches it).
+    if !untitled && is_remote_key(&h.path) {
+        if dir_key_for_remote(&h.path) != name {
+            return None; // planted / renamed: not ours
+        }
+        return Some(DirInfo { dir: dir.to_path_buf(), path: None, remote: Some(h.path.clone()), untitled: 0, process: h.process_replica.0, mtime, disk: None });
+    }
     let path = (!untitled && !h.path.is_empty()).then(|| restore::header_path(&h));
     if let Some(p) = &path
         && dir_key_for_path(p) != name
     {
         return None; // a renamed / planted directory: not opened
     }
-    Some(DirInfo { dir: dir.to_path_buf(), path, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk: h.disk.map(|d| (d.len, d.hash)) })
+    Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk: h.disk.map(|d| (d.len, d.hash)) })
 }
 
 /// The scan (its own thread).
@@ -2072,6 +2138,13 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake:
         }
     };
     for i in infos {
+        // Remote leftovers: offered when that host is connected (`ui::open_remote_recoveries`),
+        // never classified against the local disk, never removed here.
+        if let Some(k) = &i.remote {
+            let _ = tx.send(ScanEvent::OpenRemote(k.clone()));
+            wake();
+            continue;
+        }
         if startup && Some(i.process) == last && auto < AUTO_RESTORE_MAX {
             auto += 1;
             match &i.path {
@@ -2178,5 +2251,25 @@ mod tests {
         let b = Path::new(std::ffi::OsStr::from_bytes(b"/w/caf\xe8.txt"));
         assert_ne!(dir_key_for_path(a), dir_key_for_path(b), "lossy conversion would map both to U+FFFD");
         assert_eq!(dir_key_for_path(Path::new("/w/a.txt")), format!("{:032x}", hash128(b"/w/a.txt")), "UTF-8 paths keep their key");
+    }
+}
+
+#[cfg(test)]
+mod remote_key_tests {
+    use super::*;
+
+    /// A remote journal's home directory is the hash of its remote key exactly as written
+    /// (found by the Windows cross-boundary run: interpreting the key as a local path
+    /// case-folds it there, which made the journal look foreign and removed it).
+    #[test]
+    fn remote_journals_live_under_their_exact_key() {
+        let key = "wsl+Ubuntu:/Tmp/Proj/Main.rs";
+        assert!(is_remote_key(key) && is_remote_key("test+x:/a") && !is_remote_key("/home/me/a.rs") && !is_remote_key(r"C:\x"));
+        let mut h = JournalHeader::new(DocumentId(7), ReplicaId(1), &Rope::from("x"), BaseSource::Snapshot);
+        h.path = key.to_string();
+        assert_eq!(home_dir_key(&h), dir_key_for_remote(key));
+        assert_eq!(dir_key_for_remote(key), format!("{:032x}", hash128(key.as_bytes())));
+        h.path = String::new();
+        assert_eq!(home_dir_key(&h), dir_key_untitled(DocumentId(7)));
     }
 }

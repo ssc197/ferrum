@@ -1,0 +1,575 @@
+//! The activity log: an ordered, bounded, append-only record of what an agent did, per
+//! turn. Two sources, kept apart:
+//!
+//! * **Observed** entries come from the editor-mediated capabilities (the runtime saw the
+//!   read / write / command happen: ground truth), or from the editor's own observation of
+//!   the disk while an agent tool call was running ([`Provenance::ObservedDisk`]).
+//! * **Claimed** entries come from the agent's `tool_call` / `tool_call_update` reports
+//!   (title, kind, locations, raw input): what the agent SAYS it does. A claimed entry is
+//!   linked to the observed entries that happened while it ran ([`Entry::confirmed_by`]);
+//!   one that never touched a mediated capability stays claimed.
+//!
+//! Floods are coalesced: past [`COALESCE_AFTER`] reads / searches / other tool reports in
+//! one [`COALESCE_WINDOW_MS`] window, further ones fold into one [`Kind::Coalesced`] entry
+//! that keeps the exact count, the number of distinct paths and a sample. Per-file read
+//! coverage (what audit and presence need) is kept exactly in a side index regardless.
+//! Edits, commands and permission requests are never coalesced. The log holds at most
+//! `cap` entries; past that one [`Kind::Overflow`] entry counts what was dropped.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+
+use ferrum_text::oplog::{Frontier, GroupId};
+
+use crate::host::{EditPiece, ReadSource, TermExit};
+use crate::policy::Approval;
+use crate::protocol::{ToolCallFields, ToolContent, ToolKind, ToolStatus};
+
+/// Stable id of an entry (unique per log, never reused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntryId(pub u64);
+
+/// A prompt turn (one user prompt and everything the agent did for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TurnId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Provenance {
+    /// Seen by the editor (mediated capability).
+    Observed,
+    /// Seen by the editor on disk / in a document while a claimed tool call ran.
+    ObservedDisk,
+    /// Reported by the agent only.
+    Claimed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    Denied,
+}
+
+impl Status {
+    pub fn is_active(self) -> bool {
+        matches!(self, Status::Pending | Status::Running)
+    }
+
+    pub fn from_tool(s: &ToolStatus) -> Status {
+        match s {
+            ToolStatus::Pending | ToolStatus::Other(_) => Status::Pending,
+            ToolStatus::InProgress => Status::Running,
+            ToolStatus::Completed => Status::Done,
+            ToolStatus::Failed => Status::Failed,
+        }
+    }
+}
+
+/// A place in a file: 0-based, half-open line range when known.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Location {
+    pub path: PathBuf,
+    pub lines: Option<Range<u32>>,
+}
+
+/// What an entry records.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    TurnStart { prompt_chars: u64 },
+    TurnEnd { stop: String },
+    /// A message (or thought) began; `chars` grows as chunks arrive.
+    Message { thought: bool, chars: u64 },
+    Plan { entries: u32, completed: u32 },
+    Read {
+        path: PathBuf,
+        /// Lines returned (0-based, half-open); `None` = the whole file.
+        lines: Option<Range<u32>>,
+        /// Lines in the document at read time.
+        total_lines: u32,
+        bytes: u64,
+        source: Option<ReadSource>,
+        version: Option<u64>,
+    },
+    Search { query: Option<String>, results: Option<u64> },
+    Edit {
+        path: PathBuf,
+        pieces: Vec<EditPiece>,
+        lines_added: u32,
+        lines_removed: u32,
+        group: GroupId,
+        minimal: bool,
+        version_before: u64,
+        version_after: u64,
+        created: bool,
+        /// Committed frontier after the edit (replay step).
+        frontier_after: Frontier,
+    },
+    Create { path: PathBuf },
+    Delete { path: PathBuf },
+    Rename { from: PathBuf, to: PathBuf },
+    Command {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        approval: Option<Approval>,
+        exit: Option<TermExit>,
+        started_ms: u64,
+        duration_ms: Option<u64>,
+        output_bytes: u64,
+        truncated: bool,
+        /// `terminal/output` / `wait_for_exit` calls by the agent.
+        output_fetches: u32,
+        /// The agent fetched the output after the command had exited.
+        fetched_after_exit: bool,
+        /// Looks like a test / build / type check.
+        is_check: bool,
+    },
+    /// An agent-reported tool call.
+    Tool {
+        tool_kind: ToolKind,
+        title: String,
+        name: Option<String>,
+        locations: Vec<Location>,
+        /// `rawInput.command` as reported (agents that run commands themselves).
+        command: Option<String>,
+        /// Diff content the agent attached: (path, lines added, lines removed).
+        diffs: Vec<(PathBuf, u32, u32)>,
+    },
+    Permission { what: String, answer: Option<String>, allowed: Option<bool> },
+    Coalesced { what: &'static str, count: u64, paths: u64, sample: Vec<PathBuf> },
+    /// The editor saw a file change on disk while a claimed tool call ran.
+    DiskChange { path: PathBuf },
+    Overflow { dropped: u64 },
+}
+
+impl Kind {
+    fn coalesce_class(&self, prov: Provenance) -> Option<&'static str> {
+        match self {
+            Kind::Read { .. } => Some("read"),
+            Kind::Search { .. } => Some("search"),
+            Kind::Tool { tool_kind, .. } if prov == Provenance::Claimed => match tool_kind {
+                ToolKind::Read => Some("read"),
+                ToolKind::Search => Some("search"),
+                ToolKind::Fetch => Some("fetch"),
+                ToolKind::Think | ToolKind::Other(_) => Some("tool"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn path(&self) -> Option<&PathBuf> {
+        match self {
+            Kind::Read { path, .. } | Kind::Edit { path, .. } | Kind::Create { path } | Kind::Delete { path } | Kind::DiskChange { path } => Some(path),
+            Kind::Rename { to, .. } => Some(to),
+            _ => None,
+        }
+    }
+}
+
+/// One record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: EntryId,
+    pub turn: TurnId,
+    /// Wall-clock milliseconds when it started.
+    pub at_ms: u64,
+    pub status: Status,
+    pub provenance: Provenance,
+    pub kind: Kind,
+    pub location: Option<Location>,
+    /// The agent tool call this belongs to (claimed entries: their own id; observed ones:
+    /// the claimed tool call that was running, if one matched).
+    pub tool_call: Option<String>,
+    /// Claimed entries: observed entries that happened while it ran.
+    pub confirmed_by: Vec<EntryId>,
+}
+
+/// Read coverage of one file (exact, never coalesced).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadSpan {
+    pub entry: EntryId,
+    pub turn: TurnId,
+    pub lines: Option<Range<u32>>,
+    pub total_lines: u32,
+    pub version: Option<u64>,
+    pub provenance: Provenance,
+    pub at_ms: u64,
+}
+
+/// Floods: after this many coalescible entries of one class in one window...
+pub const COALESCE_AFTER: usize = 20;
+pub const COALESCE_WINDOW_MS: u64 = 1000;
+/// Distinct paths remembered per coalesced entry.
+const COALESCE_PATHS: usize = 4096;
+/// Files with read coverage kept.
+const MAX_COVERAGE_FILES: usize = 20_000;
+/// Spans kept per file.
+const MAX_SPANS_PER_FILE: usize = 256;
+
+#[derive(Default)]
+struct Window {
+    class: &'static str,
+    start_ms: u64,
+    count: usize,
+    coalesced: Option<usize>,
+    paths: HashSet<PathBuf>,
+}
+
+/// The log of one agent session.
+pub struct ActivityLog {
+    entries: Vec<Entry>,
+    cap: usize,
+    next: u64,
+    overflow: Option<usize>,
+    windows: Vec<Window>,
+    tool_entries: HashMap<String, usize>,
+    coverage: HashMap<PathBuf, Vec<ReadSpan>>,
+    generation: u64,
+    current_turn: Option<TurnId>,
+}
+
+impl Default for ActivityLog {
+    fn default() -> Self {
+        ActivityLog::new(10_000)
+    }
+}
+
+impl ActivityLog {
+    pub fn new(cap: usize) -> ActivityLog {
+        ActivityLog {
+            entries: Vec::new(),
+            cap: cap.max(16),
+            next: 1,
+            overflow: None,
+            windows: Vec::new(),
+            tool_entries: HashMap::new(),
+            coverage: HashMap::new(),
+            generation: 0,
+            current_turn: None,
+        }
+    }
+
+    /// Bumps on every change (a cheap "repaint needed" key for the UI).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn turn_entries(&self, turn: TurnId) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |e| e.turn == turn)
+    }
+
+    pub fn get(&self, id: EntryId) -> Option<&Entry> {
+        // ids are increasing: binary search
+        self.entries.binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.entries[i])
+    }
+
+    pub fn get_mut(&mut self, id: EntryId) -> Option<&mut Entry> {
+        self.generation += 1;
+        self.entries.binary_search_by_key(&id, |e| e.id).ok().map(|i| &mut self.entries[i])
+    }
+
+    pub fn current_turn(&self) -> Option<TurnId> {
+        self.current_turn
+    }
+
+    /// Exact read coverage of a file (all turns).
+    pub fn read_coverage(&self, path: &std::path::Path) -> &[ReadSpan] {
+        self.coverage.get(path).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn begin_turn(&mut self, turn: TurnId, at_ms: u64, prompt_chars: u64) -> EntryId {
+        self.current_turn = Some(turn);
+        self.windows.clear();
+        self.push(turn, at_ms, Status::Done, Provenance::Observed, Kind::TurnStart { prompt_chars }, None, None)
+    }
+
+    pub fn end_turn(&mut self, turn: TurnId, at_ms: u64, stop: &str) -> EntryId {
+        // whatever the agent left running is over now
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active()) {
+            e.status = if stop == "cancelled" { Status::Cancelled } else { Status::Done };
+        }
+        let id = self.push(turn, at_ms, Status::Done, Provenance::Observed, Kind::TurnEnd { stop: stop.into() }, None, None);
+        if self.current_turn == Some(turn) {
+            self.current_turn = None;
+        }
+        id
+    }
+
+    /// Append an entry (coalescing floods). Returns the id of the entry that holds it
+    /// (a coalesced entry's id when folded).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        turn: TurnId,
+        at_ms: u64,
+        status: Status,
+        provenance: Provenance,
+        kind: Kind,
+        location: Option<Location>,
+        tool_call: Option<String>,
+    ) -> EntryId {
+        self.generation += 1;
+        if let Kind::Read { path, lines, total_lines, version, .. } = &kind {
+            self.add_coverage(path.clone(), ReadSpan {
+                entry: EntryId(self.next),
+                turn,
+                lines: lines.clone(),
+                total_lines: *total_lines,
+                version: *version,
+                provenance,
+                at_ms,
+            });
+        }
+        if let Some(class) = kind.coalesce_class(provenance) {
+            let path = kind.path().cloned().or_else(|| location.as_ref().map(|l| l.path.clone()));
+            let wi = match self.windows.iter().position(|w| w.class == class) {
+                Some(i) => i,
+                None => {
+                    self.windows.push(Window { class, start_ms: at_ms, ..Default::default() });
+                    self.windows.len() - 1
+                }
+            };
+            let w = &mut self.windows[wi];
+            if at_ms.saturating_sub(w.start_ms) > COALESCE_WINDOW_MS {
+                *w = Window { class, start_ms: at_ms, ..Default::default() };
+            }
+            w.count += 1;
+            if w.count > COALESCE_AFTER {
+                if let Some(p) = &path
+                    && w.paths.len() < COALESCE_PATHS
+                {
+                    w.paths.insert(p.clone());
+                }
+                let npaths = w.paths.len() as u64;
+                if let Some(ci) = w.coalesced
+                    && ci < self.entries.len()
+                    && let Kind::Coalesced { count, paths, sample, .. } = &mut self.entries[ci].kind
+                {
+                    *count += 1;
+                    *paths = npaths;
+                    if let Some(p) = path
+                        && sample.len() < 8
+                        && !sample.contains(&p)
+                    {
+                        sample.push(p);
+                    }
+                    return self.entries[ci].id;
+                }
+                let sample = path.into_iter().collect();
+                let id = self.append(turn, at_ms, Status::Done, provenance, Kind::Coalesced { what: class, count: 1, paths: npaths, sample }, None, None);
+                if let Some(i) = self.entries.iter().rposition(|e| e.id == id) {
+                    self.windows[wi].coalesced = Some(i);
+                }
+                return id;
+            }
+        }
+        self.append(turn, at_ms, status, provenance, kind, location, tool_call)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &mut self,
+        turn: TurnId,
+        at_ms: u64,
+        status: Status,
+        provenance: Provenance,
+        kind: Kind,
+        location: Option<Location>,
+        tool_call: Option<String>,
+    ) -> EntryId {
+        let id = EntryId(self.next);
+        self.next += 1;
+        if self.entries.len() >= self.cap {
+            // keep the overflow counter as the last word
+            match self.overflow {
+                Some(i) => {
+                    if let Kind::Overflow { dropped } = &mut self.entries[i].kind {
+                        *dropped += 1;
+                    }
+                    return self.entries[i].id;
+                }
+                None => {
+                    self.entries.push(Entry {
+                        id,
+                        turn,
+                        at_ms,
+                        status: Status::Done,
+                        provenance: Provenance::Observed,
+                        kind: Kind::Overflow { dropped: 1 },
+                        location: None,
+                        tool_call: None,
+                        confirmed_by: Vec::new(),
+                    });
+                    self.overflow = Some(self.entries.len() - 1);
+                    return id;
+                }
+            }
+        }
+        self.entries.push(Entry { id, turn, at_ms, status, provenance, kind, location, tool_call, confirmed_by: Vec::new() });
+        id
+    }
+
+    fn add_coverage(&mut self, path: PathBuf, span: ReadSpan) {
+        if !self.coverage.contains_key(&path) && self.coverage.len() >= MAX_COVERAGE_FILES {
+            return;
+        }
+        let v = self.coverage.entry(path).or_default();
+        if v.len() >= MAX_SPANS_PER_FILE {
+            // keep the first and the newest spans: merge the oldest two of the middle
+            v.remove(1);
+        }
+        v.push(span);
+    }
+
+    /// Create or update the claimed entry of an agent tool call.
+    pub fn on_tool_call(&mut self, turn: TurnId, at_ms: u64, fields: &ToolCallFields, create: bool) -> Option<EntryId> {
+        self.generation += 1;
+        if let Some(&i) = self.tool_entries.get(&fields.id)
+            && i < self.entries.len()
+            && self.entries[i].tool_call.as_deref() == Some(fields.id.as_str())
+        {
+            let e = &mut self.entries[i];
+            if let Some(s) = &fields.status {
+                e.status = Status::from_tool(s);
+            }
+            if let Kind::Tool { title, locations, command, diffs, tool_kind, name } = &mut e.kind {
+                if let Some(t) = &fields.title {
+                    *title = t.clone();
+                }
+                if let Some(k) = &fields.kind {
+                    *tool_kind = k.clone();
+                }
+                if fields.name.is_some() {
+                    *name = fields.name.clone();
+                }
+                if let Some(l) = &fields.locations {
+                    *locations = l.iter().map(loc).collect();
+                    e.location = locations.first().cloned();
+                }
+                if let Some(c) = raw_command(fields) {
+                    *command = Some(c);
+                }
+                if let Some(c) = &fields.content {
+                    *diffs = claimed_diffs(c);
+                }
+            }
+            return Some(e.id);
+        }
+        // A new tool call (or an update for one we never saw: recorded the same way).
+        let _ = create;
+        let locations: Vec<Location> = fields.locations.as_ref().map(|l| l.iter().map(loc).collect()).unwrap_or_default();
+        let location = locations.first().cloned();
+        let kind = Kind::Tool {
+            tool_kind: fields.kind.clone().unwrap_or(ToolKind::Other("other".into())),
+            title: fields.title.clone().unwrap_or_default(),
+            name: fields.name.clone(),
+            locations,
+            command: raw_command(fields),
+            diffs: fields.content.as_deref().map(claimed_diffs).unwrap_or_default(),
+        };
+        let status = fields.status.as_ref().map_or(Status::Pending, Status::from_tool);
+        let id = self.push(turn, at_ms, status, Provenance::Claimed, kind, location, Some(fields.id.clone()));
+        if let Some(i) = self.entries.iter().rposition(|e| e.id == id)
+            && matches!(self.entries[i].kind, Kind::Tool { .. })
+        {
+            self.tool_entries.insert(fields.id.clone(), i);
+        }
+        Some(id)
+    }
+
+    /// The claimed tool call (still active) an observed capability use most likely
+    /// belongs to: the newest active one whose kind fits and whose locations (if any)
+    /// include `path`. ACP requests carry no tool-call id, so this is a best guess and is
+    /// labelled as such ("during tool call X").
+    pub fn active_tool_for(&self, turn: TurnId, fits: &dyn Fn(&ToolKind) -> bool, path: Option<&std::path::Path>) -> Option<(EntryId, String)> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.turn == turn && e.provenance == Provenance::Claimed && e.status.is_active())
+            .find_map(|e| match &e.kind {
+                Kind::Tool { tool_kind, locations, .. } if fits(tool_kind) => {
+                    let ok = match path {
+                        Some(p) => locations.is_empty() || locations.iter().any(|l| l.path == p),
+                        None => true,
+                    };
+                    ok.then(|| (e.id, e.tool_call.clone().unwrap_or_default()))
+                }
+                _ => None,
+            })
+    }
+
+    /// The newest claimed write-kind tool call of `turn` (any status) that names `path` in
+    /// its locations or diffs: for a disk change seen just after the agent reported the
+    /// tool call finished.
+    pub fn claimed_write_of(&self, turn: TurnId, path: &std::path::Path) -> Option<(EntryId, String)> {
+        self.entries.iter().rev().filter(|e| e.turn == turn && e.provenance == Provenance::Claimed && e.status != Status::Failed).find_map(|e| match &e.kind {
+            Kind::Tool { tool_kind, locations, diffs, .. }
+                if tool_kind.writes() && (locations.iter().any(|l| l.path == path) || diffs.iter().any(|d| d.0 == path)) =>
+            {
+                Some((e.id, e.tool_call.clone().unwrap_or_default()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Link an observed entry to the claimed tool call it belongs to.
+    pub fn confirm(&mut self, claimed: EntryId, observed: EntryId) {
+        let tc = self.get(claimed).and_then(|e| e.tool_call.clone());
+        if let Some(e) = self.get_mut(claimed)
+            && !e.confirmed_by.contains(&observed)
+        {
+            e.confirmed_by.push(observed);
+        }
+        if let Some(e) = self.get_mut(observed) {
+            e.tool_call = tc;
+        }
+    }
+
+    /// Mark every active entry of a turn cancelled (the user cancelled the turn).
+    pub fn cancel_active(&mut self, turn: TurnId) {
+        self.generation += 1;
+        for e in self.entries.iter_mut().filter(|e| e.turn == turn && e.status.is_active()) {
+            e.status = Status::Cancelled;
+        }
+    }
+}
+
+fn loc(l: &crate::protocol::ToolLocation) -> Location {
+    Location { path: l.path.clone(), lines: l.line.map(|n| n - 1..n) }
+}
+
+fn raw_command(f: &ToolCallFields) -> Option<String> {
+    let c = f.raw_input.as_ref()?.get("command")?;
+    match c {
+        serde_json::Value::String(s) => Some(s.chars().take(4096).collect()),
+        serde_json::Value::Array(a) => Some(
+            a.iter().filter_map(|x| x.as_str()).take(256).collect::<Vec<_>>().join(" ").chars().take(4096).collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn claimed_diffs(c: &[ToolContent]) -> Vec<(PathBuf, u32, u32)> {
+    c.iter()
+        .filter_map(|x| match x {
+            ToolContent::Diff { path, old_text, new_text, .. } => {
+                let old = old_text.as_deref().unwrap_or("");
+                let (mut add, mut del) = (0u32, 0u32);
+                for h in crate::diff::line_hunks(old, new_text) {
+                    add += (h.new.end - h.new.start) as u32;
+                    del += (h.old.end - h.old.start) as u32;
+                }
+                Some((path.clone(), add, del))
+            }
+            _ => None,
+        })
+        .collect()
+}

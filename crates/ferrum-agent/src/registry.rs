@@ -1,0 +1,481 @@
+//! The agent registry: every agent Ferrum can host is a declarative [`AgentEntry`]: how to
+//! find and launch it (an absolute program resolved outside every workspace folder, fixed
+//! argv, never a shell), the adapter version it needs, how the user signs in (with the
+//! agent's OWN command: Ferrum never sees or stores a credential), and its quirks.
+//! Everything agent-specific lives here; sessions, policy, activity and review are
+//! agent-neutral.
+//!
+//! Built in:
+//! * **Claude Code** through `@agentclientprotocol/claude-agent-acp` (Apache-2.0, the
+//!   Claude Agent SDK adapter): `claude-agent-acp`, with `CLAUDE_CODE_EXECUTABLE` pointing at
+//!   the user's own `claude` so the existing Claude Code login is used.
+//! * **Codex** through `@agentclientprotocol/codex-acp` (Apache-2.0): `codex-acp`, with
+//!   `CODEX_PATH` pointing at the user's own `codex` (its ChatGPT / API-key login).
+//!
+//! User-defined agents come from the USER settings key `agent.customAgents` only (never a
+//! workspace: a repository must not be able to choose what program the editor launches).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::protocol::AgentInit;
+use crate::transport::{EnvSpec, SpawnSpec, SpawnTarget};
+
+/// How to tell whether the user is signed in, without touching credentials: run the
+/// agent CLI's own status command and read ONE boolean out of its output. The output is
+/// discarded (it can contain account names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusParse {
+    /// stdout is JSON with this boolean field (`claude auth status --json` -> `loggedIn`).
+    JsonBool(String),
+    /// Exit code 0 and stdout / stderr contains this text (`codex login status` ->
+    /// "Logged in").
+    ExitZeroContains(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusProbe {
+    /// Bare name (PATH search outside the workspace) or absolute path.
+    pub program: String,
+    pub args: Vec<String>,
+    pub parse: StatusParse,
+}
+
+/// An environment variable set to the resolved absolute path of a program (when found).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvProgram {
+    pub var: String,
+    pub program: String,
+}
+
+/// Agent-specific behaviour the rest of the crate must not hard-code.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Quirks {
+    /// Session mode that asks before every change (selected after `session/new`).
+    pub preferred_mode: Option<String>,
+    /// Modes that act without asking (shown with a warning if the user picks one).
+    pub unattended_modes: Vec<String>,
+    /// Calls `fs/read_text_file` / `fs/write_text_file` (the editor is in the path of file
+    /// access). False for Claude Code and Codex today: they read and write files with
+    /// their own tools and report diffs.
+    pub uses_client_fs: bool,
+    /// Calls `terminal/*` (the editor runs the commands). False for both built-ins: they
+    /// run commands themselves (in Codex's case inside its own sandbox).
+    pub uses_client_terminal: bool,
+    /// Can be asked to stop before each tool via permission requests in the preferred
+    /// mode (run control by gating answers).
+    pub asks_before_tools: bool,
+    /// Free-form notes shown in the agent picker / docs.
+    pub notes: Vec<String>,
+}
+
+/// One registry entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentEntry {
+    pub id: String,
+    pub display_name: String,
+    /// Programs to try in order (bare names are searched in PATH; never inside a
+    /// workspace folder).
+    pub programs: Vec<String>,
+    pub args: Vec<String>,
+    pub env_programs: Vec<EnvProgram>,
+    /// Extra fixed environment.
+    pub env: Vec<(String, String)>,
+    /// Lowest adapter version (`agentInfo.version`) known to work.
+    pub min_version: Option<(u32, u32, u32)>,
+    pub install_hint: String,
+    pub sign_in: Option<StatusProbe>,
+    pub sign_in_hint: String,
+    pub quirks: Quirks,
+    pub builtin: bool,
+}
+
+/// The built-in entries.
+pub fn builtin() -> Vec<AgentEntry> {
+    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+    vec![
+        AgentEntry {
+            id: "claude-code".into(),
+            display_name: "Claude Code".into(),
+            programs: vec![exe("claude-agent-acp")],
+            args: vec![],
+            env_programs: vec![EnvProgram { var: "CLAUDE_CODE_EXECUTABLE".into(), program: exe("claude") }],
+            env: vec![],
+            min_version: Some((0, 100, 0)),
+            install_hint: "Install the Claude Code ACP adapter: `npm install -g @agentclientprotocol/claude-agent-acp` (Node.js 22 or later), \
+                or put the standalone `claude-agent-acp` from github.com/agentclientprotocol/claude-agent-acp/releases on PATH. \
+                Claude Code itself (`claude`) must be installed."
+                .into(),
+            sign_in: Some(StatusProbe {
+                program: exe("claude"),
+                args: vec!["auth".into(), "status".into(), "--json".into()],
+                parse: StatusParse::JsonBool("loggedIn".into()),
+            }),
+            sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
+            quirks: Quirks {
+                preferred_mode: Some("default".into()),
+                unattended_modes: vec!["acceptEdits".into(), "auto".into(), "bypassPermissions".into()],
+                uses_client_fs: false,
+                uses_client_terminal: false,
+                asks_before_tools: true,
+                notes: vec![
+                    "Edits files and runs commands itself; in mode \"default\" (Manual) it asks before every edit and command.".into(),
+                    "Its default mode when started is \"auto\" (it decides itself): Ferrum switches the session to \"default\".".into(),
+                ],
+            },
+            builtin: true,
+        },
+        AgentEntry {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            programs: vec![exe("codex-acp")],
+            args: vec![],
+            env_programs: vec![EnvProgram { var: "CODEX_PATH".into(), program: exe("codex") }],
+            env: vec![],
+            min_version: Some((2, 0, 0)),
+            install_hint: "Install the Codex ACP adapter: `npm install -g @agentclientprotocol/codex-acp` (Node.js 22 or later). Codex itself (`codex`) must be installed.".into(),
+            sign_in: Some(StatusProbe {
+                program: exe("codex"),
+                args: vec!["login".into(), "status".into()],
+                parse: StatusParse::ExitZeroContains("Logged in".into()),
+            }),
+            sign_in_hint: "Sign in with Codex itself: run `codex login` in a terminal. Ferrum uses that login; it never sees your credentials.".into(),
+            quirks: Quirks {
+                preferred_mode: Some("read-only".into()),
+                unattended_modes: vec!["agent".into(), "agent-full-access".into(), "workspace-write".into()],
+                uses_client_fs: false,
+                uses_client_terminal: false,
+                asks_before_tools: true,
+                notes: vec![
+                    "Edits files and runs commands itself inside its own sandbox; in mode \"read-only\" it asks before editing files or using the network.".into(),
+                    "Its default mode when started is \"agent\" (auto review): Ferrum switches the session to \"read-only\".".into(),
+                ],
+            },
+            builtin: true,
+        },
+    ]
+}
+
+/// Merge USER-settings entries (`agent.customAgents`: a list of objects with `id`,
+/// `name`, `command`, `args`, `env`, `preferredMode`, `usesClientFs`,
+/// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
+/// env of that entry. Malformed entries are skipped.
+pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
+    let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
+    let Some(list) = list.and_then(Value::as_array) else { return entries };
+    for v in list.iter().take(64) {
+        let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
+        let command = v.get("command").and_then(Value::as_str).map(str::to_string);
+        let args: Option<Vec<String>> = v.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+        let env: Vec<(String, String)> = v
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
+            if let Some(c) = command {
+                e.programs = vec![c];
+            }
+            if let Some(a) = args {
+                e.args = a;
+            }
+            e.env.extend(env);
+            continue;
+        }
+        let Some(command) = command else { continue };
+        entries.push(AgentEntry {
+            id: id.into(),
+            display_name: v.get("name").and_then(Value::as_str).unwrap_or(id).into(),
+            programs: vec![command],
+            args: args.unwrap_or_default(),
+            env_programs: vec![],
+            env,
+            min_version: None,
+            install_hint: "Check the `command` of this agent in your user settings (`agent.customAgents`).".into(),
+            sign_in: None,
+            sign_in_hint: "Sign in with the agent's own command.".into(),
+            quirks: Quirks {
+                preferred_mode: v.get("preferredMode").and_then(Value::as_str).map(str::to_string),
+                uses_client_fs: v.get("usesClientFs").and_then(Value::as_bool).unwrap_or(true),
+                uses_client_terminal: v.get("usesClientTerminal").and_then(Value::as_bool).unwrap_or(true),
+                ..Default::default()
+            },
+            builtin: false,
+        });
+    }
+    entries
+}
+
+/// A program resolver: (command, workspace roots) -> absolute path.
+pub type ResolveFn = dyn Fn(&str, &[PathBuf]) -> Result<PathBuf, String>;
+
+/// Resolve a program to an absolute path OUTSIDE every workspace folder, with the
+/// platform program-resolution policy (`ferrum_platform::program`): absolute PATH entries
+/// only, never the current directory, no script hosts / implicit batch files on Windows.
+pub fn resolve_program(command: &str, workspace_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        ferrum_platform::program::resolve_unix_here(command, workspace_roots).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        ferrum_platform::program::resolve_here(command, None, workspace_roots).map_err(|e| e.to_string())
+    }
+}
+
+/// PATH search for commands an agent asks the editor to run (`terminal/create`): same
+/// rules, no forbidden roots (a project's own scripts are named by path, and the prompt
+/// says when the program lies inside the workspace).
+pub fn resolve_on_path(command: &str) -> Result<PathBuf, String> {
+    resolve_program(command, &[])
+}
+
+/// Is it installed?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Installed {
+    Yes { program: PathBuf },
+    No { hint: String },
+    /// Found, but refused by the resolution policy (e.g. it lies inside the workspace).
+    Refused { reason: String },
+}
+
+/// Is the user signed in (as the agent's own CLI reports)?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignedIn {
+    Yes,
+    No { hint: String },
+    Unknown { why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detection {
+    pub installed: Installed,
+    pub signed_in: SignedIn,
+}
+
+/// Runs a status probe (tests use a fake). Returns (exit code, stdout + stderr), output
+/// capped; `None` when it could not run or timed out.
+pub trait ProbeRunner {
+    fn run(&self, program: &Path, args: &[String], timeout: Duration) -> Option<(i32, String)>;
+}
+
+/// The real runner: a child with null stdin, a deadline, output capped at 64 KiB. Blocks:
+/// call it from a background job, never on the UI thread.
+pub struct StdRunner;
+
+impl ProbeRunner for StdRunner {
+    fn run(&self, program: &Path, args: &[String], timeout: Duration) -> Option<(i32, String)> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd).ok()?;
+        let mut out = child.stdout.take()?;
+        let mut err = child.stderr.take()?;
+        let t1 = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = (&mut out).take(64 * 1024).read_to_end(&mut b);
+            b
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = (&mut err).take(64 * 1024).read_to_end(&mut b);
+            b
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    tree.kill();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let mut text = String::from_utf8_lossy(&t1.join().ok()?).into_owned();
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&t2.join().ok()?));
+        Some((status?.code().unwrap_or(-1), text))
+    }
+}
+
+/// Detect an agent: installed (and where), signed in. Never reads credential files and
+/// never keeps the status command's output.
+pub fn detect(
+    entry: &AgentEntry,
+    workspace_roots: &[PathBuf],
+    resolve: &ResolveFn,
+    runner: &dyn ProbeRunner,
+) -> Detection {
+    let mut refused = None;
+    let mut program = None;
+    for p in &entry.programs {
+        match resolve(p, workspace_roots) {
+            Ok(path) => {
+                program = Some(path);
+                break;
+            }
+            Err(e) if e.contains("refus") || e.contains("workspace") => refused = Some(e),
+            Err(_) => {}
+        }
+    }
+    let installed = match (program, refused) {
+        (Some(p), _) => Installed::Yes { program: p },
+        (None, Some(r)) => Installed::Refused { reason: r },
+        (None, None) => Installed::No { hint: entry.install_hint.clone() },
+    };
+    let signed_in = match (&installed, &entry.sign_in) {
+        (Installed::Yes { .. }, Some(probe)) => match resolve(&probe.program, workspace_roots) {
+            Err(_) => SignedIn::No { hint: format!("`{}` was not found. {}", probe.program, entry.sign_in_hint) },
+            Ok(prog) => match runner.run(&prog, &probe.args, Duration::from_secs(15)) {
+                None => SignedIn::Unknown { why: format!("`{}` did not answer", probe.program) },
+                Some((code, out)) => match parse_status(&probe.parse, code, &out) {
+                    Some(true) => SignedIn::Yes,
+                    Some(false) => SignedIn::No { hint: entry.sign_in_hint.clone() },
+                    None => SignedIn::Unknown { why: "the sign-in status could not be read".into() },
+                },
+            },
+        },
+        (Installed::Yes { .. }, None) => SignedIn::Unknown { why: "this agent has no sign-in check".into() },
+        _ => SignedIn::Unknown { why: "not installed".into() },
+    };
+    Detection { installed, signed_in }
+}
+
+/// Extract the one boolean (`None` = could not tell).
+pub fn parse_status(parse: &StatusParse, code: i32, out: &str) -> Option<bool> {
+    match parse {
+        StatusParse::JsonBool(field) => {
+            let start = out.find('{')?;
+            let end = out.rfind('}')?;
+            let v: Value = serde_json::from_str(out.get(start..=end)?).ok()?;
+            v.get(field)?.as_bool()
+        }
+        StatusParse::ExitZeroContains(text) => {
+            let low = out.to_lowercase();
+            if code == 0 && low.contains(&text.to_lowercase()) {
+                Some(true)
+            } else if low.contains("not logged in") || code != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The spawn spec for an installed entry: the resolved program, fixed args, the user's
+/// environment plus the entry's program variables (resolved outside the workspace too).
+pub fn spawn_spec(
+    entry: &AgentEntry,
+    program: PathBuf,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+    resolve: &ResolveFn,
+) -> SpawnSpec {
+    let mut set: Vec<(OsString, OsString)> = Vec::new();
+    for ep in &entry.env_programs {
+        if let Ok(p) = resolve(&ep.program, workspace_roots) {
+            set.push((ep.var.clone().into(), p.into_os_string()));
+        }
+    }
+    for (k, v) in &entry.env {
+        set.push((k.into(), v.into()));
+    }
+    SpawnSpec {
+        program,
+        args: entry.args.iter().map(OsString::from).collect(),
+        env: EnvSpec { inherit: true, set, remove: vec![] },
+        cwd: cwd.to_path_buf(),
+        target: SpawnTarget::Local,
+    }
+}
+
+/// Check the adapter version the agent reported (self-reported: compatibility only,
+/// never a security decision).
+pub fn check_version(entry: &AgentEntry, init: &AgentInit) -> Result<(), String> {
+    let Some(min) = entry.min_version else { return Ok(()) };
+    let Some(v) = init.version.as_deref() else { return Ok(()) };
+    let parts: Vec<u32> = v.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).take(3).filter_map(|s| s.parse().ok()).collect();
+    let got = (parts.first().copied().unwrap_or(0), parts.get(1).copied().unwrap_or(0), parts.get(2).copied().unwrap_or(0));
+    if got < min {
+        return Err(format!(
+            "{} adapter {v} is older than {}.{}.{}, the oldest version Ferrum was tested with. Update it.",
+            entry.display_name, min.0, min.1, min.2
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeRunner(i32, &'static str);
+    impl ProbeRunner for FakeRunner {
+        fn run(&self, _: &Path, _: &[String], _: Duration) -> Option<(i32, String)> {
+            Some((self.0, self.1.into()))
+        }
+    }
+
+    fn resolver(found: &'static [&'static str]) -> impl Fn(&str, &[PathBuf]) -> Result<PathBuf, String> {
+        move |name, _| if found.contains(&name) { Ok(PathBuf::from(format!("/opt/bin/{name}"))) } else { Err(format!("`{name}` was not found in PATH")) }
+    }
+
+    #[test]
+    fn detects_installed_and_signed_in_without_keeping_output() {
+        let reg = builtin();
+        let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
+        let d = detect(claude, &[], &resolver(&["claude-agent-acp", "claude"]), &FakeRunner(0, r#"{"loggedIn": true, "email": "x@y"}"#));
+        assert_eq!(d.installed, Installed::Yes { program: "/opt/bin/claude-agent-acp".into() });
+        assert_eq!(d.signed_in, SignedIn::Yes);
+        let d = detect(claude, &[], &resolver(&["claude-agent-acp", "claude"]), &FakeRunner(1, r#"{"loggedIn": false}"#));
+        assert!(matches!(d.signed_in, SignedIn::No { .. }));
+        let d = detect(claude, &[], &resolver(&[]), &FakeRunner(0, ""));
+        assert!(matches!(d.installed, Installed::No { .. }));
+        let codex = reg.iter().find(|e| e.id == "codex").unwrap();
+        let d = detect(codex, &[], &resolver(&["codex-acp", "codex"]), &FakeRunner(0, "Logged in using ChatGPT"));
+        assert_eq!(d.signed_in, SignedIn::Yes);
+        let d = detect(codex, &[], &resolver(&["codex-acp", "codex"]), &FakeRunner(1, "Not logged in"));
+        assert!(matches!(d.signed_in, SignedIn::No { .. }));
+    }
+
+    #[test]
+    fn spawn_spec_points_the_adapter_at_the_users_cli() {
+        let reg = builtin();
+        let claude = reg.iter().find(|e| e.id == "claude-code").unwrap();
+        let s = spawn_spec(claude, "/opt/bin/claude-agent-acp".into(), Path::new("/w"), &[], &resolver(&["claude"]));
+        assert!(s.env.inherit);
+        assert_eq!(s.env.set, vec![(OsString::from("CLAUDE_CODE_EXECUTABLE"), OsString::from("/opt/bin/claude"))]);
+        assert!(s.args.is_empty());
+    }
+
+    #[test]
+    fn user_agents_from_user_settings() {
+        let v = serde_json::json!({"agent.customAgents": [
+            {"id": "my", "name": "Mine", "command": "/opt/my-agent", "args": ["--acp"]},
+            {"id": "codex", "command": "/opt/codex-acp"},
+            {"name": "no id"}
+        ]});
+        let r = with_user_agents(builtin(), &v);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.iter().find(|e| e.id == "codex").unwrap().programs, vec!["/opt/codex-acp".to_string()]);
+        let mine = r.iter().find(|e| e.id == "my").unwrap();
+        assert!(!mine.builtin && mine.quirks.uses_client_fs);
+    }
+
+    #[test]
+    fn version_check() {
+        let reg = builtin();
+        let mut init = AgentInit { version: Some("0.109.0".into()), ..Default::default() };
+        assert!(check_version(&reg[0], &init).is_ok());
+        init.version = Some("0.20.1".into());
+        assert!(check_version(&reg[0], &init).is_err());
+    }
+}

@@ -106,9 +106,14 @@ struct Run {
 }
 
 fn run_with(e: &Env, script: &str, extra: &[&str], render: Option<&Path>) -> Run {
+    run_full(e, script, extra, render, &[], true)
+}
+
+/// `env`: extra / overriding environment; `connect`: wait for the connection first.
+fn run_full(e: &Env, script: &str, extra: &[&str], render: Option<&Path>, env: &[(&str, &str)], connect: bool) -> Run {
     let state = e.root.join(format!("state-{}.json", n()));
     let sp = e.root.join(format!("script-{}.txt", n()));
-    let prelude = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n";
+    let prelude = if connect { "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n" } else { "" };
     std::fs::write(&sp, format!("{prelude}{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     match render {
@@ -129,6 +134,9 @@ fn run_with(e: &Env, script: &str, extra: &[&str], render: Option<&Path>) -> Run
         .env("XDG_DATA_HOME", e.root.join("xdg"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("FERRUM_LOG", std::env::var("FERRUM_TEST_LOG").unwrap_or_else(|_| "info".into()));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let out = common::output(&mut cmd);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
@@ -199,9 +207,10 @@ fn explorer_expand_create_rename_delete_and_quick_open() {
     assert!(t.contains(&"src/made.rs".to_string()), "{t:?}");
     assert!(!t.contains(&"new.txt".to_string()), "deleted: {t:?}");
     assert!(e.ws.join("renamed.txt").is_file() && e.ws.join("src/made.rs").is_file() && !e.ws.join("new.txt").exists());
-    // The file opened read-only.
-    assert_eq!(r.state["active"]["virtual"], true);
-    assert!(r.state["active"]["readOnly"].as_str().unwrap().contains("read-only"));
+    // The file opened as a real (editable) remote document.
+    assert_eq!(r.state["active"]["virtual"], false);
+    assert_eq!(r.state["active"]["remote"], true);
+    assert!(r.state["active"]["readOnly"].is_null(), "{}", r.state["active"]["readOnly"]);
     assert_eq!(r.state["active"]["language"], "rust");
 }
 
@@ -336,6 +345,8 @@ fn disconnect_shows_the_banner_and_reconnect_restores_the_workspace() {
     assert_eq!(toast["buttons"], serde_json::json!(["Reconnect", "Close Remote"]));
     assert_eq!(toast["sticky"], true);
     assert_eq!(d["remote"]["generation"], 1);
+    // The Source Control badge does not show a stale count while disconnected.
+    assert_eq!(d["sidebarViews"][2]["state"]["badge"], 0, "{}", d["sidebarViews"][2]["state"]);
     assert!(r.state["notifications"].as_array().unwrap().iter().any(|n| n == "Reconnected to WSL: Ubuntu."));
     assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.disconnected"));
 }
@@ -442,4 +453,819 @@ fn screenshots() {
     );
     let r = run_with(&e, &script, &[], Some(&dir.join("final.png")));
     assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
+// ------------------------------------------------------------------------ remote documents
+
+fn open_cmd(p: &Path) -> String {
+    format!("cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/loaded == true\n", p.display())
+}
+
+fn save_temps(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|x| x.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("ferrum-save")).collect()
+}
+
+/// Edit and save a remote document: the bytes on disk are written by the server (two-phase
+/// save), the document is clean afterwards and stays one document per file.
+#[test]
+fn remote_document_edits_and_saves_through_the_server() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}assert-state /active/remote true\nassert-state /active/virtual false\nkey ctrl+end\ntype MINE\nassert-state /active/dirty true\n\
+         key ctrl+s\nwait-for 10000 /active/dirty == false\n{}assert-state /tabs/1 null",
+        open_cmd(&f),
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nMINE");
+    assert!(save_temps(&e.ws).is_empty());
+}
+
+/// Encodings and line endings survive an edit + save through the server (UTF-16 LE with
+/// BOM + CRLF, UTF-8 with BOM); a lossy file asks "Save Anyway"; a read-only file asks
+/// "Overwrite" (typed failures end to end).
+#[test]
+fn remote_document_encodings_lossy_and_read_only() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let u16f = e.ws.join("u16.txt");
+    let mut b = vec![0xFF, 0xFE];
+    for u in "héllo\r\nwörld\r\n".encode_utf16() {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&u16f, &b).unwrap();
+    let bom = e.ws.join("bom.txt");
+    std::fs::write(&bom, b"\xEF\xBB\xBFone\n").unwrap();
+    let lossy = e.ws.join("lossy.txt");
+    std::fs::write(&lossy, b"ok \xff bytes\n").unwrap();
+    let ro = e.ws.join("ro.txt");
+    std::fs::write(&ro, "ro\n").unwrap();
+    let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o444);
+    std::fs::set_permissions(&ro, perm).unwrap();
+    let script = format!(
+        "{}assert-state /active/encoding \"Utf16Le\"\nassert-state /active/eol \"Crlf\"\nkey ctrl+end\ntype X\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n\
+         {}assert-state /active/encoding \"Utf8Bom\"\nkey ctrl+end\ntype Y\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n\
+         {}key ctrl+end\ntype Z\nkey ctrl+s\nwait-for 10000 /modal/buttons == [\"Save Anyway\",\"Cancel\"]\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false\n\
+         {}key ctrl+end\ntype W\nkey ctrl+s\nwait-for 10000 /modal/buttons == [\"Overwrite\",\"Cancel\"]\nassert-state /modal/message \"Failed to save 'ro.txt': the file is read-only.\"\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false",
+        open_cmd(&u16f),
+        open_cmd(&bom),
+        open_cmd(&lossy),
+        open_cmd(&ro)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["modal"]);
+    let mut want = vec![0xFF, 0xFE];
+    for u in "héllo\r\nwörld\r\nX".encode_utf16() {
+        want.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(std::fs::read(&u16f).unwrap(), want);
+    assert_eq!(std::fs::read(&bom).unwrap(), b"\xEF\xBB\xBFone\nY");
+    assert_eq!(std::fs::read_to_string(&lossy).unwrap(), "ok \u{FFFD} bytes\nZ");
+    if !is_root() {
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "ro\nW");
+    }
+}
+
+fn is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).map(|l| l.split_whitespace().nth(1) == Some("0"))).unwrap_or(false)
+}
+
+/// External changes come from the remote watcher + stamps (no polling): a clean document
+/// reloads silently, a dirty one asks (Reload / Keep My Changes) and a manual save then asks
+/// Overwrite / Compare / Cancel; a deleted file keeps the buffer, marked deleted, and saving
+/// recreates it.
+#[test]
+fn remote_document_external_change_conflict_and_delete() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let fp = f.display();
+    let script = format!(
+        "{open}write-file {fp} external one\\n\nwait-for 10000 /active/text == \"external one\\n\"\nassert-state /active/dirty false\n\
+         key ctrl+end\ntype MINE\nwrite-file {fp} external two, longer\\n\nwait-for 10000 /modal/message contains \"has changed on disk\"\n\
+         assert-state /modal/default \"Keep My Changes\"\nkey enter\nassert-state /active/conflict true\n\
+         key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey left\nkey enter\n\
+         wait-for 10000 /active/title == \"notes.txt (Disk \u{2194} Editor)\"\ncmd workbench.action.closeActiveEditor\n\
+         key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false\n\
+         dump-state {mid}\n\
+         cmd deleteFile {{\"path\": \"{fp}\"}}\nwait-for 5000 /modal/buttons contains \"Move to Trash\"\nkey enter\nwait-for 10000 /active/deleted == true\n\
+         key ctrl+s\nwait-for 10000 /active/deleted == false",
+        open = open_cmd(&f),
+        mid = e.root.join("mid.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["modal"]);
+    let mid: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("mid.json")).unwrap()).unwrap();
+    assert_eq!(mid["active"]["text"], "external one\nMINE");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "external one\nMINE");
+}
+
+/// Save As inside the distro (the host-aware dialog lists the distro), and the refusal of
+/// a cross-host Save As.
+#[test]
+fn remote_save_as_into_the_distro() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let target = e.ws.join("src").join("copy.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype MINE\nkey ctrl+shift+s\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}\nkey enter\n\
+         wait-for 10000 /active/dirty == false\nassert-state /active/path \"{}\"\n\
+         cmd workbench.action.files.newUntitledFile\ntype fresh\nkey ctrl+s\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}\nkey enter\n\
+         wait-for 10000 /active/dirty == false",
+        open_cmd(&f),
+        target.display(),
+        target.display(),
+        e.ws.join("fresh.txt").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["quickInput"]);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "a needle\nb changed\nMINE");
+    assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb changed\n", "the original is untouched");
+    assert_eq!(std::fs::read_to_string(e.ws.join("fresh.txt")).unwrap(), "fresh");
+    assert_eq!(r.state["active"]["remote"], true);
+}
+
+/// Disconnect with unsaved remote work: documents stay open and editable, saving fails fast
+/// with "Not connected to WSL: Ubuntu" + Reconnect (no dialog), the journal keeps
+/// protecting them; after reconnect each document is re-validated: unchanged -> nothing,
+/// changed on disk -> the normal conflict flow. Nothing is lost or silently reloaded.
+#[test]
+fn remote_documents_survive_a_disconnect_and_are_revalidated_on_reconnect() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let a = e.ws.join("notes.txt");
+    let b = e.ws.join("src/main.rs");
+    let script = format!(
+        "{}key ctrl+end\ntype AAA\n{}key ctrl+end\ntype BBB\n\
+         cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\n\
+         type CCC\nassert-state /active/dirty true\nkey ctrl+s\n\
+         wait-for 5000 /toasts contains \"Not connected to WSL: Ubuntu\"\nassert-state /modal null\n\
+         cmd workbench.test.journalFlush\nwait-for 5000 /journal/segments/1 != null\n\
+         write-file {} changed while away\\n\n\
+         dump-state {}\n\
+         cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\n\
+         wait-for 10000 /modal/message contains \"'notes.txt' has changed on disk.\"\nkey enter\nsettle\n\
+         assert-state /modal null",
+        open_cmd(&a),
+        open_cmd(&b),
+        a.display(),
+        e.root.join("away.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["toasts"], r.state["modal"]);
+    let away: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("away.json")).unwrap()).unwrap();
+    let toast = away["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "remote.saveOffline").expect("offline toast");
+    assert_eq!(toast["message"], "Not connected to WSL: Ubuntu: 'main.rs' was not saved. Your changes are kept (and protected by the recovery journal).");
+    assert!(toast["buttons"].as_array().unwrap().iter().any(|b| b == "Reconnect"));
+    // Journals protect both documents while disconnected.
+    assert_eq!(away["journal"]["segments"].as_array().unwrap().len(), 2, "{}", away["journal"]);
+    let docs = r.state["docs"].as_array().unwrap();
+    let by = |name: &str| docs.iter().find(|d| d["title"] == name).cloned().unwrap();
+    // main.rs: unchanged on disk -> kept as it was (dirty, my text); notes.txt: changed on
+    // disk -> asked, I kept my changes (conflict), nothing silently reloaded.
+    assert_eq!(by("main.rs")["dirty"], true);
+    assert!(by("main.rs")["text"].as_str().unwrap().ends_with("BBBCCC"));
+    assert_eq!(by("notes.txt")["dirty"], true);
+    assert!(by("notes.txt")["text"].as_str().unwrap().ends_with("AAA"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "changed while away\n");
+}
+
+/// The link stalls (server SIGSTOPped): typing stays responsive (nothing waits for the
+/// server), a save times out cleanly with a non-blocking message (the file untouched, the
+/// document dirty), and after SIGCONT the next save goes through.
+#[test]
+fn typing_never_waits_for_a_stalled_server_and_saves_recover() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}cmd workbench.test.remote.timeout {{\"ms\": 600}}\ncmd workbench.test.remote.stop\n\
+         key ctrl+end\nbench-type 300\nassert-state /active/dirty true\nkey ctrl+s\n\
+         wait-for 15000 /toasts contains \"did not complete\"\nassert-state /modal null\nassert-state /active/dirty true\n\
+         type more\ndump-state {}\n\
+         cmd workbench.test.remote.cont\ncmd workbench.test.remote.timeout {{\"ms\": 30000}}\nkey ctrl+s\nwait-for 15000 /active/dirty == false",
+        open_cmd(&f),
+        e.root.join("stalled.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["toasts"]);
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("stalled.json")).unwrap()).unwrap();
+    let toast = st["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "remote.saveIncomplete").expect("toast");
+    assert!(toast["message"].as_str().unwrap().contains("The file was not changed; your changes are kept."), "{toast}");
+    // Typing latency while the server was stopped (bench-type measures keypress to frame).
+    let p95 = st["benchType"]["p95_ms"].as_f64().expect("bench-type stats");
+    assert!(p95 < 50.0, "typing p95 {p95} ms while the server was stalled");
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.starts_with("a needle\nb changed\n") && text.ends_with("more"), "{text}");
+}
+
+fn journal_files(e: &Env) -> Vec<PathBuf> {
+    let root = e.cfg.join("state").join("journals");
+    let mut v = Vec::new();
+    for d in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+            v.push(f.path());
+        }
+    }
+    v.sort();
+    v
+}
+
+/// Crash recovery of a remote document: the client is killed mid-typing; the journal (on
+/// the client, keyed `test+Ubuntu:<path>`) survives; a start whose host cannot be reached
+/// leaves it untouched; the next start that connects reopens the document and restores the
+/// unsaved text against the bytes the server sends ("undecided" restored state, Keep /
+/// Discard as for a local file).
+#[test]
+fn remote_document_journal_survives_a_client_crash_and_is_restored_after_connect() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!("{}key ctrl+end\ntype UNSAVED\ncmd workbench.test.journalFlush\ncrash", open_cmd(&f));
+    let r = run(&e, &script);
+    assert_eq!(r.code, 99, "{}", tail(&r.err));
+    let files = journal_files(&e);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let dir_name = files[0].parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let key = format!("test+Ubuntu:{}", f.display());
+    assert_eq!(dir_name, format!("{:032x}", ferrum_text::hash::hash128(key.as_bytes())), "keyed by the remote identity");
+    let before = std::fs::read(&files[0]).unwrap();
+    // The host cannot be reached: nothing is opened, the journal is untouched.
+    let r = run_full(&e, "wait-for 30000 /remote/state contains \"failed\"\nsettle\nassert-state /docs []", &[], None, &[("FERRUM_TEST_SERVER", "/nonexistent/ferrum-server")], false);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["remote"]);
+    assert_eq!(journal_files(&e), files);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), before, "a journal of an unreachable host was touched");
+    // Connected: reopened and restored (the document is dirty with the unsaved text).
+    let r = run(&e, "wait-for 10000 /toasts contains \"Restored unsaved changes to 'notes.txt'\"\nwait-for 10000 /active/loaded == true");
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["toasts"]);
+    assert_eq!(r.state["active"]["remote"], true);
+    assert_eq!(r.state["active"]["dirty"], true);
+    assert_eq!(r.state["active"]["text"], "a needle\nb changed\nUNSAVED");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\n", "recovery never writes the file");
+}
+
+/// Save-protocol crash points of a remote save (the client is killed): before the saved
+/// record (disk unchanged: everything restored), after the saved record but before the
+/// server's rename (the prepared temp file is removed when the pipe closes; disk unchanged:
+/// restored), after the commit (disk = the saved text: nothing to restore, journal gone).
+#[test]
+fn remote_save_crash_points() {
+    for (point, want_restored, want_disk) in [
+        ("save.beforeSavedRecord", true, "a needle\nb changed\n"),
+        ("save.beforeCommit", true, "a needle\nb changed\n"),
+        ("save.afterRename", false, "a needle\nb changed\nX"),
+    ] {
+        let e = env();
+        record_remote_trust(&e, false);
+        let f = e.ws.join("notes.txt");
+        let script = format!("{}key ctrl+end\ntype X\ncmd workbench.test.journalFlush\ncmd workbench.test.crashAt {{\"point\": \"{point}\"}}\nkey ctrl+s\nwait 20000", open_cmd(&f));
+        let r = run(&e, &script);
+        assert_eq!(r.code, 99, "{point}: {}", tail(&r.err));
+        // The server (its pipe closed) aborts a prepared save: no temp file stays.
+        let t0 = std::time::Instant::now();
+        while !save_temps(&e.ws).is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(save_temps(&e.ws).is_empty(), "{point}: {:?}", save_temps(&e.ws));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), want_disk, "{point}");
+        let r = run(&e, "wait 300\nsettle\nwait 300\nsettle");
+        assert_eq!(r.code, 0, "{point}: {}", tail(&r.err));
+        let restored = r.state["toasts"].as_array().unwrap().iter().any(|t| t["message"].as_str().unwrap_or("").contains("Restored unsaved changes"));
+        assert_eq!(restored, want_restored, "{point}: {}", r.state["toasts"]);
+        if want_restored {
+            assert_eq!(r.state["active"]["text"], "a needle\nb changed\nX", "{point}");
+        } else {
+            assert!(journal_files(&e).is_empty(), "{point}: {:?}", journal_files(&e));
+        }
+    }
+}
+
+/// Sessions of a remote folder: open tabs and cursors come back on the next connect
+/// (keyed by `test+Ubuntu:<folder>`, tabs by remote keys).
+#[test]
+fn remote_session_restores_tabs_and_cursors() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let a = e.ws.join("notes.txt");
+    let b = e.ws.join("src/main.rs");
+    let r = run(&e, &format!("{}key down\n{}key down\nkey down\nkey end", open_cmd(&a), open_cmd(&b)));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let st = std::fs::read_to_string(e.cfg.join("state.json")).unwrap();
+    assert!(st.contains(&format!("test+Ubuntu:{}", b.display())), "{st}");
+    let r = run(&e, "wait-for 10000 /tabs/1 != null\nwait-for 10000 /active/loaded == true");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let titles: Vec<&str> = r.state["tabs"].as_array().unwrap().iter().filter_map(|t| t["title"].as_str()).collect();
+    assert_eq!(titles, vec!["notes.txt", "main.rs"]);
+    assert_eq!(r.state["active"]["title"], "main.rs");
+    assert_eq!(r.state["active"]["cursors"][0]["line"], 3);
+    assert_eq!(r.state["active"]["remote"], true);
+}
+
+/// Autosave modes on remote documents: afterDelay writes through the server; while the host
+/// is disconnected autosave skips silently (status hint, no dialog, no toast).
+#[test]
+fn remote_autosave_after_delay_and_while_disconnected() {
+    let e = env();
+    record_remote_trust(&e, false);
+    std::fs::write(e.cfg.join("settings.json"), r#"{ "files.autoSave": "afterDelay", "files.autoSaveDelay": 50 }"#).unwrap();
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype AUTO\nadvance 100\nwait-for 10000 /active/dirty == false\n\
+         cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\ntype LATER\nadvance 200\nwait 200\nsettle\n\
+         assert-state /active/dirty true\nassert-state /modal null\nassert-state /statusById/status.editor.autosaveSkipped \"Not auto-saved\"",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["statusById"]);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nAUTO");
+    assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.saveOffline"));
+}
+
+// ------------------------------------------------------------------------ remote LSP
+
+const FAKE_LSP: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
+
+/// The fake language server (runs INSIDE the "distro": a child of the server) configured by
+/// `fake`, as the user's Rust server; plus extra user `settings`. Returns (fake config,
+/// server copies dir, message log).
+fn with_fake_lsp(e: &Env, fake: Value, settings: Value) -> (PathBuf, PathBuf, PathBuf) {
+    let docs = e.root.join("lspdocs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let log = e.root.join("fake.jsonl");
+    let mut fake = fake;
+    fake["doc_dir"] = serde_json::json!(docs.to_string_lossy());
+    fake["log"] = serde_json::json!(log.to_string_lossy());
+    let cfg = e.root.join("fake.json");
+    std::fs::write(&cfg, fake.to_string()).unwrap();
+    let mut s = serde_json::json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE_LSP, "args": [] } } });
+    if let Value::Object(extra) = settings {
+        for (k, v) in extra {
+            s[k] = v;
+        }
+    }
+    std::fs::write(e.cfg.join("settings.json"), s.to_string()).unwrap();
+    (cfg, docs, log)
+}
+
+fn lsp_received(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+const LSP_READY: &str = "wait-for 20000 /lsp/servers/0/status == \"Ready\"";
+
+/// Language servers run inside the distro (through the server), see the REMOTE file URIs,
+/// stay in sync through incremental didChange, format on save (bounded wait) and answer
+/// go-to-definition into a file outside the workspace, which opens as a remote document.
+#[test]
+fn remote_language_server_sync_format_on_save_and_definition_outside_the_workspace() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let outside = e.root.join("registry").join("dep.rs");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, "// dependency\npub fn dep() {}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    let ins = serde_json::json!([ { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// formatted\n" } ]);
+    let (cfg, docs, log) = with_fake_lsp(
+        &e,
+        serde_json::json!({ "responses": {
+            "textDocument/formatting": { "result": ins },
+            "textDocument/definition": { "result": [ { "uri": format!("file://{}", outside.display()), "range": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 10}} } ] }
+        } }),
+        serde_json::json!({ "editor.formatOnSave": true }),
+    );
+    let script = format!(
+        "{}{LSP_READY}\nkey ctrl+end\ntype // é 😀 more\nkey ctrl+home\nkey down\ntype x\nkey backspace\nkey ctrl+s\nwait-for 10000 /active/dirty == false\nsettle\n\
+         wait-for 5000 /lsp/pendingRequests == 0\ndump-state {}\nkey f12\nwait-for 10000 /active/path == \"{}\"\nwait-for 5000 /active/cursors/0/line == 2",
+        open_cmd(&f),
+        e.root.join("synced.json").display(),
+        outside.display()
+    );
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), serde_json::to_string_pretty(&r.state["lsp"]["log"]).unwrap_or_default());
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("synced.json")).unwrap()).unwrap();
+    let d = &st["lsp"]["docs"][0];
+    assert_eq!(d["uri"], format!("file://{}", f.display()), "the server sees the remote file URI");
+    let server_copy = std::fs::read_to_string(docs.join("main.rs")).unwrap();
+    assert_eq!(server_copy, d["text"].as_str().unwrap(), "the server's copy diverged");
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(disk.starts_with("// formatted\nfn main()"), "format on save: {disk}");
+    assert_eq!(disk, server_copy);
+    let msgs = lsp_received(&log);
+    assert!(msgs.iter().all(|m| m.get("fake_error").is_none()));
+    assert!(msgs.iter().any(|m| m["method"] == "textDocument/didSave"));
+    // The definition outside the workspace opened as a REMOTE document (never a local path).
+    assert_eq!(r.state["active"]["remote"], true);
+    assert_eq!(r.state["active"]["text"], "// dependency\npub fn dep() {}\n");
+}
+
+/// No language server for an untrusted remote folder: the client does not ask, and the
+/// server would refuse anyway (tested on the protocol level in `ferrum-server`).
+#[test]
+fn untrusted_remote_folder_gets_no_language_server() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("src/main.rs");
+    let (cfg, _docs, log) = with_fake_lsp(&e, serde_json::json!({}), serde_json::json!({}));
+    let script = format!("{}wait 500\nsettle\nassert-state /lsp/docs []\nassert-state /lsp/servers []", open_cmd(&f));
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["lsp"]);
+    assert!(lsp_received(&log).is_empty(), "a language server ran for an untrusted folder");
+}
+
+/// The SCM gutter of a remote document: HEAD's text comes from the server (`GitHead`), the
+/// diff follows every edit; search sees the unsaved text of remote buffers and replaces a
+/// single match in a remote file (in its document).
+#[test]
+fn remote_gutter_search_in_unsaved_buffers_and_single_match_replace() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}wait-for 10000 /scm/gutter/0/hunks/0/kind == \"Modified\"\nkey ctrl+end\ntype zebra unsaved\nwait-for 10000 /scm/gutter/0/hunks/0/newLines == 2\n\
+         key ctrl+shift+f\ntype zebra\nwait-state 10000 {SEARCH}/results 1\nwait-state {SEARCH}/status \"done\"\nkey escape\n\
+         cmd workbench.action.closeAllEditors\nkey tab\nkey enter\nsettle\n\
+         key ctrl+shift+h\nkey ctrl+a\ntype needle\nwait-state 10000 {SEARCH}/results 3\nwait-state {SEARCH}/status \"done\"\nkey tab\ntype pin\nkey down\nkey down\n\
+         cmd search.action.replaceSelected\nwait-state 10000 {SEARCH}/replacing 0\nsettle",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["scm"], r.state["sidebarViews"][1]["state"]);
+    // The single match was replaced in the (now open) remote document, unsaved.
+    let docs = r.state["docs"].as_array().unwrap();
+    let edited: Vec<&Value> = docs.iter().filter(|d| d["dirty"] == true).collect();
+    assert_eq!(edited.len(), 1, "{docs:?}");
+    assert_eq!(edited[0]["remote"], true);
+    assert!(edited[0]["text"].as_str().unwrap().contains("pin"), "{}", edited[0]["text"]);
+}
+
+fn open_close_pairing(msgs: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut open = std::collections::BTreeSet::new();
+    for m in msgs {
+        let u = m["params"]["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        match m["method"].as_str() {
+            Some("textDocument/didOpen") => assert!(open.insert(u.clone()), "second didOpen without didClose for {u}"),
+            Some("textDocument/didClose") => assert!(open.remove(&u), "didClose without didOpen for {u}"),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// The LSP mirror invariant on the REMOTE host (the random-operations script of
+/// `tests/lsp.rs`, adapted: Save As through the host-aware dialog): typing, multi-cursor,
+/// undo / redo, format, rename, code actions, search replace, revert, explorer renames,
+/// Save As, close / reopen — the language server inside the distro holds exactly every
+/// buffer, URIs open / close in strict pairs, and the remote gutter equals a fresh diff.
+#[test]
+fn remote_random_operations_keep_every_mirror_exact() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let ins = |t: &str| serde_json::json!([ { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": t } ]);
+    let (cfg, docs_dir, log) = with_fake_lsp(
+        &e,
+        serde_json::json!({ "responses": {
+            "textDocument/formatting": { "result": ins("// f\n") },
+            "textDocument/prepareRename": { "result": { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "placeholder": "nm" } },
+            "textDocument/rename": { "result": { "documentChanges": [ { "textDocument": { "uri": "$URI", "version": "$VERSION" }, "edits": ins("r") } ] } },
+            "textDocument/codeAction": { "result": [ { "title": "Insert", "kind": "quickfix", "edit": { "changes": { "$URI": ins("// ca\n") } } } ] }
+        } }),
+        serde_json::json!({ "editor.formatOnSave": true, "files.trimTrailingWhitespace": true, "files.insertFinalNewline": true }),
+    );
+    let main = e.ws.join("main.rs");
+    std::fs::write(&main, "fn main() {\n    let alpha = 1;   \n    let beta = alpha + 2;\n}\n// é ü 😀 tail").unwrap();
+    std::fs::write(e.ws.join("a_p1.rs"), "// preview one alpha\n").unwrap();
+    std::fs::write(e.ws.join("b_ren_0.rs"), "fn ren() { alpha }\n").unwrap();
+    std::fs::write(e.ws.join("other.rs"), "pub fn other() -> i32 { alpha() }\n").unwrap();
+    git(&e.ws, &["add", "-A"]);
+    git(&e.ws, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "rs"]);
+    std::fs::write(&main, "fn main() {\n    let alpha = 10;   \n    let beta = alpha + 2;\n    extra();\n}\n// é ü 😀 tail").unwrap();
+    let ws = e.ws.display().to_string();
+    let s_view = "/sidebarViews/1/state";
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let words = ["x", "foo", "é", "😀", "ab cd", "{", "(", ";", "alpha", "日本", "  "];
+    let back = "key escape\ncmd workbench.action.focusActiveEditorGroup";
+    let tracked = "wait-for 5000 /lsp/activeTracked == true\nwait-for 5000 /lsp/pendingRequests == 0";
+    let mut script = vec![
+        format!("{}{}{}", open_cmd(&e.ws.join("other.rs")), open_cmd(&e.ws.join("b_ren_0.rs")), open_cmd(&main)),
+        LSP_READY.to_string(),
+    ];
+    let (mut ren, mut saved) = (0u32, 0u32);
+    for _ in 0..160 {
+        let step = match rnd(30) {
+            0..=6 => format!("text {}", words[rnd(words.len() as u64) as usize]),
+            7 => "key enter".into(),
+            8 => "key backspace".into(),
+            9 => "key ctrl+d".into(),
+            10 => "key ctrl+z".into(),
+            11 => "key ctrl+y".into(),
+            12 => "key alt+down".into(),
+            13 => ["key up", "key down", "key home", "key end", "key ctrl+end", "key ctrl+home"][rnd(6) as usize].to_string(),
+            14 => format!("{tracked}\ncmd editor.action.formatDocument"),
+            15 => "key ctrl+s\nsettle".into(),
+            16 => format!("{tracked}\nkey ctrl+home\nkey f2\nwait-for 3000 /lsp/rename != null\ntype zz\nkey enter\n{back}"),
+            17 => format!("{tracked}\ncmd editor.action.quickFix\nwait-for 3000 /contextMenu != null\nkey enter\n{back}"),
+            18 => format!(
+                "cmd workbench.action.replaceInFiles\nkey ctrl+a\ntype alpha\nwait-for 5000 {s_view}/status == \"done\"\nkey tab\nkey ctrl+a\ntype alpha2\n\
+                 cmd search.action.replaceAllNoConfirm\nwait-for 5000 {s_view}/replacing == 0\nsettle\n{back}"
+            ),
+            19 => "key ctrl+a\ncmd git.revertSelectedRanges\nkey ctrl+home".into(),
+            21 => {
+                ren += 1;
+                format!("cmd workbench.view.explorer\ncmd renameFile {{\"path\":\"{ws}/b_ren_{}.rs\"}}\nkey ctrl+a\ntype b_ren_{ren}.rs\nkey enter\nsettle\n{back}", ren - 1)
+            }
+            22 => {
+                saved += 1;
+                format!("cmd workbench.action.files.saveAs\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {ws}/zz_saved_{saved}.rs\nkey enter\nsettle\n{back}")
+            }
+            23 => format!("cmd workbench.action.closeActiveEditor\nkey enter\nsettle\ncmd workbench.action.reopenClosedEditor\nsettle\n{back}"),
+            24 => "cmd workbench.action.nextEditor".into(),
+            25 => "key ctrl+shift+k".into(),
+            26 => "key ctrl+/".into(),
+            _ => "type ok".into(),
+        };
+        script.push(step);
+    }
+    script.push("settle\nwait-for 10000 /lsp/pendingRequests == 0\nwait-for 5000 /lsp/pendingSaves == 0\nwait-for 5000 /lsp/editJobs == 0\nsettle".into());
+    script.push("wait-for 10000 /scm/allFresh == true\nsettle".into());
+    let r = run_full(&e, &script.join("\n"), &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), serde_json::to_string_pretty(&r.state["lsp"]["log"]).unwrap_or_default());
+    let msgs = lsp_received(&log);
+    assert!(msgs.iter().all(|m| m.get("fake_error").is_none()), "fake server errors: {:?}", msgs.iter().filter(|m| m.get("fake_error").is_some()).collect::<Vec<_>>());
+    let still_open = open_close_pairing(&msgs);
+    let docs = r.state["lsp"]["docs"].as_array().unwrap();
+    let tracked_uris: std::collections::BTreeSet<String> = docs.iter().map(|d| d["uri"].as_str().unwrap().to_string()).collect();
+    assert_eq!(still_open, tracked_uris, "the server's open documents differ from the editor's");
+    assert!(docs.len() >= 2, "{docs:?}");
+    for d in docs {
+        assert!(d["uri"].as_str().unwrap().starts_with(&format!("file://{}", e.ws.display())), "remote URI: {}", d["uri"]);
+        let name = d["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+        let server = std::fs::read_to_string(docs_dir.join(name)).unwrap_or_else(|_| panic!("no server copy of {name}"));
+        assert_eq!(server, d["text"].as_str().unwrap(), "server copy of {name} diverged from the buffer");
+    }
+    for m in ["textDocument/formatting", "textDocument/rename", "textDocument/codeAction", "textDocument/didSave", "textDocument/didClose"] {
+        assert!(msgs.iter().any(|x| x["method"] == m), "no {m} in the run");
+    }
+    // Remote gutter == a fresh diff against HEAD for every open file.
+    for g in r.state["scm"]["gutter"].as_array().unwrap() {
+        let path = g["path"].as_str().unwrap();
+        let uri = format!("file://{path}");
+        let Some(text) = docs.iter().find(|d| d["uri"] == uri).and_then(|d| d["text"].as_str()) else { continue };
+        let rel = Path::new(path).strip_prefix(&e.ws).unwrap().to_string_lossy().into_owned();
+        let head = Command::new("git").args(["show", &format!("HEAD:{rel}")]).current_dir(&e.ws).output().unwrap();
+        let expect: Vec<Value> = if head.status.success() {
+            ferrum_workspace::git::diff_hunks(&String::from_utf8_lossy(&head.stdout), text)
+                .iter()
+                .map(|h| serde_json::json!({ "kind": format!("{:?}", h.kind), "newStart": h.new_start, "newLines": h.new_lines, "oldStart": h.old_start, "oldLines": h.old_lines }))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(g["hunks"], serde_json::json!(expect), "gutter of {rel} differs from a fresh diff");
+    }
+}
+
+/// The app on the remote test host as a child process the test can kill (stdout / stderr
+/// to files in `e.root`).
+fn spawn_app(e: &Env, script: &str) -> std::process::Child {
+    let sp = e.root.join(format!("script-{}.txt", n()));
+    let prelude = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\n";
+    std::fs::write(&sp, format!("{prelude}{}", deliberate(script))).unwrap();
+    let log = std::fs::File::create(e.root.join(format!("kill-{}.log", n()))).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--no-render")
+        .arg("--script")
+        .arg(&sp)
+        .arg("--remote")
+        .arg("test+direct:Ubuntu")
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_TEST_SERVER", server_bin())
+        .env("HOME", &e.home)
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("FERRUM_LOG", "warn")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .spawn()
+        .expect("spawn ferrum")
+}
+
+/// Kill harness, client side (>= 100 kills): the editor is SIGKILLed at a pseudo-random
+/// moment while typing / journaling / saving a remote document. After every kill: the remote
+/// file is exactly one of the states that were saved (never partial), no save temp file
+/// survives (the server aborts a prepared save when the pipe closes), and the next start
+/// recovers every change that was durable (a marker file written right after the journal
+/// flush proves durability) — nothing beyond what was typed.
+#[test]
+fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    std::fs::write(&f, "start\n").unwrap();
+    let kills: u64 = std::env::var("FERRUM_KILLS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut disk = "start\n".to_string();
+    let mut restored_any = 0;
+    for i in 0..kills {
+        let marker_l = e.root.join(format!("durable-L-{i}"));
+        let marker_u = e.root.join(format!("durable-U-{i}"));
+        let state = e.root.join(format!("kill-state-{i}.json"));
+        // Start: open (a leftover journal is recovered on load), dump what we found, then
+        // type a saved line and an unsaved tail, journaling each durably.
+        let script = format!(
+            "{}wait 50\nsettle\ndump-state {}\nkey ctrl+end\ntype L{i}\\n\ncmd workbench.test.journalFlush\nwrite-file {} x\n\
+             key ctrl+s\nwait-for 10000 /active/saving == false\ntype U{i}\ncmd workbench.test.journalFlush\nwrite-file {} x\nwait 100000",
+            open_cmd(&f),
+            state.display(),
+            marker_l.display(),
+            marker_u.display()
+        );
+        let mut child = spawn_app(&e, &script);
+        // Pseudo-random kill moment (the app reaches the edit phase after ~50-150 ms).
+        let delay = 40 + rnd(400);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(delay) {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // The server notices the closed pipe and exits; it aborts a prepared save.
+        let t0 = std::time::Instant::now();
+        while !save_temps(&e.ws).is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(save_temps(&e.ws).is_empty(), "kill {i}: temp left {:?}", save_temps(&e.ws));
+        // What the start of this run saw (restored from the previous kill's journal).
+        if let Ok(t) = std::fs::read_to_string(&state)
+            && let Ok(v) = serde_json::from_str::<Value>(&t)
+            && let Some(text) = v["active"]["text"].as_str()
+        {
+            if v["active"]["dirty"] == true {
+                restored_any += 1;
+            }
+            // The restored text is the disk text, or the disk text plus what the previous run
+            // typed (both its lines, or just the saved one), nothing else.
+            assert!(text.starts_with(&disk[..disk.len().min(text.len())]) || text == disk, "kill {i}: restored {text:?} vs disk {disk:?}");
+        }
+        let now = std::fs::read_to_string(&f).unwrap();
+        // Never partial: the file is the previous state, or the previous state plus this
+        // run's saved line, plus (only from a restored previous run) that run's tail.
+        let ok = now == disk || now.ends_with(&format!("L{i}\n")) && now.len() > disk.len();
+        assert!(ok, "kill {i}: disk {now:?} (was {disk:?})");
+        disk = now;
+        // Durable work is recoverable: start again (no kill) and look at the document.
+        if marker_l.exists() || marker_u.exists() {
+            let r = run(&e, &format!("{}wait 50\nsettle", open_cmd(&f)));
+            assert_eq!(r.code, 0, "kill {i}: {}", tail(&r.err));
+            let text = r.state["active"]["text"].as_str().unwrap_or("").to_string();
+            if r.state["active"]["dirty"] == true {
+                restored_any += 1;
+            }
+            if marker_u.exists() {
+                assert!(text.contains(&format!("U{i}")), "kill {i}: durable unsaved tail lost: {text:?}");
+            }
+            if marker_l.exists() {
+                assert!(text.contains(&format!("L{i}")), "kill {i}: durable line lost: {text:?}");
+            }
+            // That run ended normally (decided quit: no journal left); keep the disk state as
+            // the base of the next round, and drop the recovered tail: the next run starts
+            // from the disk text.
+            let _ = std::fs::remove_dir_all(e.cfg.join("state").join("journals"));
+        }
+    }
+    eprintln!("{kills} client kills; restored a dirty document {restored_any} times; final disk {} bytes", disk.len());
+    assert!(kills < 50 || restored_any > 0, "no kill ever left durable unsaved work to recover: the harness does not reach the edit phase");
+}
+
+/// Kill harness, server side (>= 100 kills): the server is killed at pseudo-random points
+/// around saves of a remote document (before the save, right after Ctrl+S, after it
+/// completed); each time the window reconnects, the document is re-validated (a save whose
+/// commit landed before the kill is recognised by the bytes' identity), saved again, and in
+/// the end the file equals the buffer exactly; no temp file is ever left behind once a later
+/// save swept it.
+#[test]
+fn kill_harness_server_kills_around_remote_saves() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    std::fs::write(&f, "start\n").unwrap();
+    let kills: u64 = std::env::var("FERRUM_KILLS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut script = open_cmd(&f);
+    for i in 0..kills {
+        script.push_str(&format!("key ctrl+end\ntype k{i}\\n\n"));
+        match rnd(3) {
+            0 => script.push_str("cmd workbench.test.remote.kill\n"),
+            1 => script.push_str("key ctrl+s\ncmd workbench.test.remote.kill\n"),
+            _ => script.push_str("key ctrl+s\nwait-for 10000 /active/saving == false\ncmd workbench.test.remote.kill\n"),
+        }
+        script.push_str(
+            &"wait-for 10000 /remote/state == \"disconnected\"\ncmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nsettle\n\
+             dump-state LAST\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n"
+                .replace("LAST", &e.root.join("last-cycle.json").display().to_string()),
+        );
+    }
+    script.push_str("settle\nassert-state /active/dirty false");
+    let r = run(&e, &script);
+    let last = std::fs::read_to_string(e.root.join("last-cycle.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    assert_eq!(r.code, 0, "{}\nlast cycle before its save: modal {} toasts {} active {}", tail(&r.err), last["modal"], last["toasts"], serde_json::json!({"dirty": last["active"]["dirty"], "saving": last["active"]["saving"], "conflict": last["active"]["conflict"], "loaded": last["active"]["loaded"], "deleted": last["active"]["deleted"]}));
+    let text = r.state["active"]["text"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "the file differs from the buffer");
+    for i in 0..kills {
+        assert!(text.contains(&format!("k{i}\n")), "edit {i} lost");
+    }
+    assert!(save_temps(&e.ws).is_empty(), "temps: {:?}", save_temps(&e.ws));
+    eprintln!("{kills} server kills; final file {} bytes", text.len());
+}
+
+/// Energy: an idle WSL window with remote documents open (one dirty, journaled) and a
+/// language server attached: zero app wakes and redraws, zero server context switches and
+/// zero bytes on the link over 4 s (once the language server's supervision parked: a few
+/// quiet samples after its last message).
+#[test]
+fn idle_remote_window_with_documents_and_a_language_server_does_not_wake() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let (cfg, _docs, _log) = with_fake_lsp(&e, serde_json::json!({}), serde_json::json!({}));
+    let probe = e.root.join("probe.json");
+    let script = format!(
+        "{}{}{LSP_READY}\nkey ctrl+end\ntype unsaved\ncmd workbench.test.journalFlush\nwait 10000\nsettle\ndump-state {}\nwait 4000",
+        open_cmd(&e.ws.join("notes.txt")),
+        open_cmd(&e.ws.join("src/main.rs")),
+        probe.display()
+    );
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&probe).unwrap()).unwrap();
+    let d = |k: &str| r.state[k].as_u64().unwrap() - before[k].as_u64().unwrap();
+    let ctxt = r.state["remote"]["serverCtxt"].as_u64().unwrap() - before["remote"]["serverCtxt"].as_u64().unwrap();
+    let sent = r.state["remote"]["linkBytes"]["sent"].as_u64().unwrap() - before["remote"]["linkBytes"]["sent"].as_u64().unwrap();
+    let recv = r.state["remote"]["linkBytes"]["received"].as_u64().unwrap() - before["remote"]["linkBytes"]["received"].as_u64().unwrap();
+    eprintln!("idle 4 s with documents + language server: app wakes {}, redraws {}, server context switches {ctxt}, link bytes {sent} sent / {recv} received", d("wakes"), d("redraws"));
+    assert_eq!((d("wakes"), d("redraws")), (0, 0), "the idle app woke up");
+    assert_eq!(ctxt, 0, "the idle server switched context {ctxt} times");
+    assert_eq!((sent, recv), (0, 0), "bytes moved on an idle link");
+    assert_eq!(r.state["lsp"]["docs"].as_array().unwrap().len(), 1, "main.rs is open on the language server");
+}
+
+/// Every way to open a terminal in a connected WSL window yields a terminal INSIDE the
+/// distro (toggle, New Terminal, Ctrl+Shift+`, Run Selected Text, the restored panel's
+/// placeholder); only "Create New Local Terminal" gives a local shell, named `(local)`.
+/// Windows shell settings never choose the distro's shell.
+#[test]
+fn every_terminal_entry_point_in_a_wsl_window_is_remote() {
+    let e = env();
+    record_remote_trust(&e, false);
+    std::fs::write(
+        e.cfg.join("settings.json"),
+        r#"{ "terminal.integrated.shell.windows": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "terminal.integrated.defaultProfile.windows": "PowerShell" }"#,
+    )
+    .unwrap();
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "assert-state /terminalDefault/remote true\n\
+         cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         cmd workbench.action.terminal.new\nwait-for 20000 /panelViews/1/state/tabs/1/pid > 0\n\
+         key ctrl+shift+`\nwait-for 20000 /panelViews/1/state/tabs/2/pid > 0\n\
+         {}key ctrl+a\ncmd workbench.action.terminal.runSelectedText\nwait-for 20000 /panelViews/1/state/tabs/2/pid > 0\n\
+         cmd workbench.action.terminal.newLocal\nwait-for 20000 /panelViews/1/state/tabs/3/pid > 0",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["panelViews"][1]["state"]);
+    let tabs = r.state["panelViews"][1]["state"]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 4, "{tabs:?}");
+    for t in &tabs[..3] {
+        assert_eq!(t["remote"], true, "{t}");
+        assert!(!t["title"].as_str().unwrap_or("").contains("local"), "{t}");
+    }
+    assert_eq!(tabs[3]["remote"], false);
+    assert!(tabs[3]["title"].as_str().unwrap().ends_with("(local)"));
 }

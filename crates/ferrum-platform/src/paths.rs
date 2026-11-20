@@ -118,6 +118,39 @@ pub fn io_refusal(p: &Path) -> Option<String> {
     }
 }
 
+/// The network path a mapped drive letter stands for: `Z:\proj` with `Z:` mapped to
+/// `\\wsl.localhost\Ubuntu` -> `\\wsl.localhost\Ubuntu\proj` (`WNetGetConnectionW`).
+/// `None` for anything that is not a path on a mapped drive (and always off Windows).
+pub fn unmap_network_drive(p: &str) -> Option<String> {
+    let b = p.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' || (b.len() > 2 && b[2] != b'\\' && b[2] != b'/') {
+        return None;
+    }
+    let remote = mapped_drive_target(b[0] as char)?;
+    let rest = &p[2..];
+    Some(format!("{}{}", remote.trim_end_matches(['\\', '/']), rest.replace('/', "\\")))
+}
+
+#[cfg(windows)]
+fn mapped_drive_target(drive: char) -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    let local: Vec<u16> = format!("{drive}:").encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `local` is NUL-terminated, `buf` holds `len` u16s.
+    let r = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+    if r != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+#[cfg(not(windows))]
+fn mapped_drive_target(_drive: char) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

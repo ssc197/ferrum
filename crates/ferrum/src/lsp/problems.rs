@@ -1,5 +1,7 @@
 //! Problems panel (`workbench.panel.markers`): diagnostics grouped by file.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{LspState, severity_of};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
@@ -10,15 +12,15 @@ use serde_json::{Value, json};
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use crate::host::HostPath;
 use std::rc::Rc;
 
 pub const ID: &str = "workbench.panel.markers";
 
 #[derive(Clone, Debug)]
 pub enum Row {
-    File { norm: String, path: Option<PathBuf>, label: String, dir: String, count: usize, collapsed: bool },
-    Diag { path: Option<PathBuf>, severity: u8, message: String, source: String, line: u32, col: u32 },
+    File { norm: String, path: Option<HostPath>, label: String, dir: String, count: usize, collapsed: bool },
+    Diag { path: Option<HostPath>, severity: u8, message: String, source: String, line: u32, col: u32 },
 }
 
 pub struct ProblemsView {
@@ -41,7 +43,7 @@ pub struct ProblemsView {
 struct RowsKey {
     problems_version: u64,
     collapsed_rev: u64,
-    root: Option<PathBuf>,
+    root: Option<HostPath>,
     tracked_docs: usize,
 }
 
@@ -53,7 +55,7 @@ impl ProblemsView {
     fn open_row(&mut self, wb: &mut Workbench, cx: &mut Cx, i: usize) {
         match self.rows.get(i).cloned() {
             Some(Row::Diag { path: Some(p), line, col, .. }) => {
-                wb.open_file(cx, &p, OpenOptions { goto: Some((line, col)), ..Default::default() });
+                wb.open_host_file(cx, &p, OpenOptions { goto: Some((line, col)), ..Default::default() });
             }
             Some(Row::File { norm, .. }) => {
                 if !self.collapsed.remove(&norm) {
@@ -77,7 +79,7 @@ impl ProblemsView {
 
 /// Every problem as panel rows (files sorted by path, problems by position).
 pub fn rows(wb: &Workbench, s: &LspState, collapsed: &HashSet<String>) -> Vec<Row> {
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let root = wb.workspace.as_ref().map(|w| w.root.clone());
     let mut files: Vec<(&String, &super::state::FileDiags)> = s.files.iter().collect();
     files.sort_by(|a, b| a.1.path.cmp(&b.1.path));
     let mut out = Vec::new();
@@ -88,10 +90,10 @@ pub fn rows(wb: &Workbench, s: &LspState, collapsed: &HashSet<String>) -> Vec<Ro
         }
         let (label, dir) = match &f.path {
             Some(p) => {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = p.file_name().unwrap_or_default();
                 let parent = p.parent().map(|d| match &root {
-                    Some(r) => d.strip_prefix(r).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| d.to_string_lossy().into_owned()),
-                    None => d.to_string_lossy().into_owned(),
+                    Some(r) => d.relative_to(r).unwrap_or_else(|| d.display()),
+                    None => d.display(),
                 });
                 (name, parent.unwrap_or_default())
             }
@@ -150,7 +152,7 @@ pub fn dump(wb: &Workbench, s: &LspState) -> Value {
         rows.iter()
             .filter_map(|r| match r {
                 Row::Diag { path, severity, message, source, line, col } => Some(json!({
-                    "file": path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
+                    "file": path.as_ref().and_then(|p| p.file_name()),
                     "severity": severity, "message": message, "source": source, "line": line, "col": col,
                 })),
                 _ => None,
@@ -192,7 +194,7 @@ impl PanelView for ProblemsView {
             let key = RowsKey {
                 problems_version: s.problems_version,
                 collapsed_rev: self.collapsed_rev,
-                root: wb.workspace.as_ref().and_then(|w| w.local_root()),
+                root: wb.workspace.as_ref().map(|w| w.root.clone()),
                 tracked_docs: s.docs.len(),
             };
             if self.key.as_ref() != Some(&key) {

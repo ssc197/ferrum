@@ -12,7 +12,7 @@
 use super::{DocId, DocStore};
 use ferrum_text::TextEdit;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use crate::host::HostPath;
 use std::rc::Rc;
 
 /// Who changed a document (diagnostics, un-preview policy, tests).
@@ -54,12 +54,12 @@ pub enum DocEvent {
     Changed(Rc<DocChange>),
     Saved(DocId),
     /// The document was dropped (no views left / merged into another one).
-    Closed { doc: DocId, path: Option<PathBuf> },
+    Closed { doc: DocId, path: Option<HostPath> },
     /// The file behind an open document moved (explorer rename/move, LSP resource op,
     /// Save As). The document is already bound to `new`.
-    Renamed { doc: DocId, old: PathBuf, new: PathBuf },
+    Renamed { doc: DocId, old: HostPath, new: HostPath },
     /// The file behind an open document was deleted; the buffer stays open.
-    Deleted { doc: DocId, path: PathBuf },
+    Deleted { doc: DocId, path: HostPath },
 }
 
 impl DocEvent {

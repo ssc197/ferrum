@@ -21,6 +21,7 @@
 //! Every server-computed edit carries the buffer version it was computed against and is
 //! dropped (or answered `applied: false`) when the document moved on.
 
+pub mod backend;
 pub mod commands;
 pub mod completion;
 pub mod config;
@@ -39,13 +40,17 @@ pub mod symbols;
 mod status;
 mod sync;
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use crate::docs::DocId;
 use crate::notify::Level;
 use crate::workbench::Workbench;
 use ferrum_gfx::{Cx, Event};
 use ferrum_lsp::lsp_types::{MessageType, Uri};
+use backend::{ManagerEvent, Mgr, ServerKey};
+use crate::host::HostPath;
 use ferrum_lsp::uri::{normalize_uri_str, path_to_uri};
-use ferrum_lsp::{LspEvent, LspManager, ManagerEvent, ManagerOptions, ProgressUpdate, ServerKey};
+use ferrum_lsp::{LspEvent, LspManager, ManagerOptions, ProgressUpdate};
 use serde_json::{Value, json};
 use state::{LspState, Pending, Progress, SrvState, SrvStatus, TrackedDoc};
 use std::cell::RefCell;
@@ -83,7 +88,7 @@ pub fn install(wb: &mut Workbench) {
         s.settings_json = config::configuration_for(wb);
         log_workspace_keys(&mut s, None);
         let tables = config::server_tables(wb);
-        s.manager = Some(new_manager(wb, &tables, &s.settings_json));
+        s.manager = new_manager(wb, &tables, &s.settings_json);
         s.limits = Some(compute_limits(wb, &tables));
         s.colors = diagnostics::Colors::from_theme(&wb.theme);
         // One watcher for the whole app: the LSP only adds directories to the workbench's.
@@ -100,8 +105,38 @@ pub fn install(wb: &mut Workbench) {
 /// microseconds (the same seam the `ferrum-lsp` tests use).
 pub(crate) static SIM_CLOCK: std::sync::OnceLock<std::sync::Arc<ferrum_lsp::supervisor::ManualClock>> = std::sync::OnceLock::new();
 
-/// A manager whose every spawn goes through [`check_command`].
-fn new_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config::ConfigTable) -> LspManager {
+/// The manager for the window's host: a local `LspManager` whose every spawn goes through
+/// [`check_command`], or — in a remote window — the server-side manager of the connected
+/// host (`None` while it is not connected). Configs, settings, limits and trust go to it.
+fn new_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config::ConfigTable) -> Option<Mgr> {
+    if wb.host.is_remote() {
+        let conn = wb.host.conn()?;
+        let mut m = Mgr::remote(ferrum_remote::RemoteLsp::new(conn, wb.waker.clone()), wb.host.generation());
+        send_remote_trust(wb, &mut m);
+        m.set_configs_scoped(tables.base.clone(), tables.scoped.clone());
+        m.set_settings_scoped(settings.base.clone(), settings.scoped.clone());
+        apply_limits(&mut m, &compute_limits(wb, tables));
+        return Some(m);
+    }
+    Some(Mgr::Local(new_local_manager(wb, tables, settings)))
+}
+
+/// Trust decisions for the server-side spawn check of a remote manager: the open remote
+/// folder when (and only when) it is trusted. The server refuses to start a language server
+/// for any root not under one of these (in addition to this side's rule).
+fn send_remote_trust(wb: &Workbench, m: &mut Mgr) {
+    let trusted: Vec<ferrum_remote::RemotePath> =
+        wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned()).filter(|_| wb.is_trusted()).into_iter().collect();
+    if let Some(r) = m.remote_mut() {
+        let want = (trusted, Vec::new());
+        if r.trust_sent.as_ref() != Some(&want) {
+            r.lsp.set_trust(&want.0, &want.1);
+            r.trust_sent = Some(want);
+        }
+    }
+}
+
+fn new_local_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config::ConfigTable) -> LspManager {
     let opts = ManagerOptions { shutdown_timeout: Duration::from_millis(1500), ..Default::default() };
     let mut m = match SIM_CLOCK.get() {
         Some(clock) => LspManager::with_clock(
@@ -113,10 +148,14 @@ fn new_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config:
         ),
         None => LspManager::with_options(tables.base.clone(), wb.waker.clone(), opts),
     };
-    m.set_configs_scoped(tables.base.clone(), tables.scoped.clone());
-    m.set_settings_scoped(settings.base.clone(), settings.scoped.clone());
+    m.set_configs_scoped(tables.base.clone(), tables.scoped.iter().filter_map(|(p, c)| Some((p.as_local()?.to_path_buf(), c.clone()))).collect());
+    m.set_settings_scoped(settings.base.clone(), settings.scoped.iter().filter_map(|(p, c)| Some((p.as_local()?.to_path_buf(), c.clone()))).collect());
     m.set_command_check(std::sync::Arc::new(check_command));
-    apply_limits(&mut m, &compute_limits(wb, tables));
+    let l = compute_limits(wb, tables);
+    m.set_default_limits(l.default);
+    for (lang, v) in &l.per_language {
+        m.set_limits(lang, Some(*v));
+    }
     m
 }
 
@@ -151,7 +190,7 @@ fn compute_limits(wb: &Workbench, tables: &config::ServerTables) -> limits::Limi
     set
 }
 
-fn apply_limits(m: &mut LspManager, set: &limits::LimitSet) {
+fn apply_limits(m: &mut Mgr, set: &limits::LimitSet) {
     m.set_default_limits(set.default);
     for (lang, l) in &set.per_language {
         m.set_limits(lang, Some(*l));
@@ -206,7 +245,7 @@ pub fn settings_changed(wb: &mut Workbench) {
         if !enabled {
             // Dropping the manager stops every server on detached threads.
             let settings_json = s.settings_json.clone();
-            s.manager = Some(new_manager(wb, &tables, &settings_json));
+            s.manager = new_manager(wb, &tables, &settings_json);
             s.docs.clear();
             s.servers.clear();
             s.files.clear();
@@ -295,7 +334,11 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     let had = !s.servers.is_empty();
     let tables = config::server_tables(wb);
     let settings_json = s.settings_json.clone();
-    s.manager = Some(new_manager(wb, &tables, &settings_json));
+    if let Some(m) = s.manager.as_mut().filter(|m| m.is_remote()) {
+        // The server stops its language servers (the old channel closes with the manager).
+        m.shutdown_blocking(Duration::ZERO);
+    }
+    s.manager = new_manager(wb, &tables, &settings_json);
     s.docs.clear();
     s.servers.clear();
     s.skipped.clear();
@@ -318,7 +361,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
 
 /// Hand the manager to the caller (application exit shuts it down concurrently with the
 /// shells, see `Workbench::shutdown_services`).
-pub fn take_manager(wb: &Workbench) -> Option<LspManager> {
+pub fn take_manager(wb: &Workbench) -> Option<Mgr> {
     rc(wb).borrow_mut().manager.take()
 }
 
@@ -340,13 +383,22 @@ pub fn shutdown(wb: &mut Workbench) {
 // ---------------------------------------------------------------------------- docs
 
 /// Workspace root used for `path` (the open folder if it contains the file, else its directory).
-pub(crate) fn root_for(wb: &Workbench, path: &Path) -> PathBuf {
-    if let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root())
-        && path.starts_with(&root)
+pub(crate) fn root_for(wb: &Workbench, path: &HostPath) -> HostPath {
+    if let Some(root) = wb.workspace.as_ref().map(|w| &w.root)
+        && path.starts_with(root)
     {
-        return root;
+        return root.clone();
     }
-    path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"))
+    path.parent().unwrap_or_else(|| path.clone())
+}
+
+/// Code from `path` may run (trust): locally `trust::code_allowed`; on a remote host only
+/// inside the open folder when it is trusted (loose remote files never get a server).
+fn host_code_allowed(wb: &Workbench, path: &HostPath) -> bool {
+    match path {
+        HostPath::Local(p) => crate::trust::code_allowed(p),
+        HostPath::Remote(_) => wb.workspace.as_ref().is_some_and(|w| path.starts_with(&w.root)) && wb.is_trusted(),
+    }
 }
 
 /// Open / close / re-open documents so the servers mirror `wb.docs`.
@@ -362,7 +414,7 @@ fn reconcile(wb: &mut Workbench) {
         match wb.docs.get(*id) {
             None => to_close.push(*id),
             Some(d) => {
-                let path_ok = d.path().is_some_and(|p| p == t.path);
+                let path_ok = d.host_path().is_some_and(|p| p == t.path);
                 if !path_ok || d.language.id != t.language_id {
                     to_close.push(*id);
                 }
@@ -385,12 +437,16 @@ fn reconcile(wb: &mut Workbench) {
         if !d.is_ready() || d.is_virtual() {
             continue;
         }
-        let Some(path) = d.path().map(Path::to_path_buf) else { continue };
+        let Some(path) = d.host_path() else { continue };
+        // A document of another host (a local file in a remote window) gets no server here.
+        if path.is_remote() != s.manager.as_ref().is_some_and(Mgr::is_remote) {
+            continue;
+        }
         let lang = d.language.id;
         if s.skipped.get(&id).is_some_and(|(l, p)| l == lang && *p == path) {
             continue;
         }
-        let Ok(uri) = path_to_uri(&path) else { continue };
+        let Some(uri) = backend::uri_of(&path) else { continue };
         let root = root_for(wb, &path);
         // Only languages with a server need a trust decision.
         if s.manager.as_ref().and_then(|m| m.key_for(lang, &root)).is_none() {
@@ -400,12 +456,12 @@ fn reconcile(wb: &mut Workbench) {
         // Trust is a property of the location: both the document's folder and the server
         // root must be trusted (the open folder's cached decision for its own root).
         let root_ok = match &wb.workspace {
-            Some(ws) if ws.root.as_local() == Some(root.as_path()) => wb.is_trusted(),
-            _ => crate::trust::code_allowed(&root),
+            Some(ws) if ws.root == root => wb.is_trusted(),
+            _ => host_code_allowed(wb, &root),
         };
         // Rule 6: a server rooted at a folder that CONTAINS a folder recorded untrusted
         // would read that folder (build scripts, proc macros of its crates): refused.
-        if root_ok && let Some(bad) = crate::trust::untrusted_inside(&root) {
+        if root_ok && let Some(bad) = root.as_local().and_then(crate::trust::untrusted_inside) {
             s.log_line(format!(
                 "no language server for {}: the server root {} contains the untrusted folder {}",
                 path.display(),
@@ -414,11 +470,11 @@ fn reconcile(wb: &mut Workbench) {
             ));
             s.skipped.insert(id, (lang.to_string(), path));
             s.restricted_inside.insert(id, bad.clone());
-            s.restricted.insert(id, bad);
+            s.restricted.insert(id, HostPath::Local(bad));
             continue;
         }
-        if !root_ok || !crate::trust::code_allowed(&path) {
-            let folder = if root_ok { path.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone()) } else { root.clone() };
+        if !root_ok || !host_code_allowed(wb, &path) {
+            let folder = if root_ok { path.parent().unwrap_or_else(|| root.clone()) } else { root.clone() };
             s.log_line(format!("no language server for {}: {} is not trusted", path.display(), folder.display()));
             s.skipped.insert(id, (lang.to_string(), path));
             s.restricted.insert(id, folder);
@@ -446,7 +502,7 @@ fn reconcile(wb: &mut Workbench) {
             t.diags = f.items.iter().map(|x| state::DocDiag::from_lsp(x, &d.buffer)).collect();
         }
         s.docs.insert(id, t);
-        if let Some(dir) = d.path().and_then(Path::parent)
+        if let Some(dir) = d.path().and_then(std::path::Path::parent)
             && !s.watchers.is_empty()
             && s.watched_dirs.insert(dir.to_path_buf())
             && let Some(w) = &s.fs_watcher
@@ -470,9 +526,27 @@ pub fn wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut redraw = false;
     {
         let mut s = rc.borrow_mut();
-        s.root = wb.workspace.as_ref().and_then(|w| w.local_root());
+        s.root = wb.workspace.as_ref().map(|w| w.root.clone());
         if s.colors.theme_name != wb.theme.name {
             s.colors = diagnostics::Colors::from_theme(&wb.theme);
+        }
+    }
+    // A remote window: the manager belongs to one connection. A (re)connect (or the first
+    // connect) makes a new one; the trust roots follow the open folder's decision.
+    if wb.host.is_remote() {
+        let generation = wb.host.generation();
+        let (stale, missing) = {
+            let s = rc.borrow();
+            let gen_of = s.manager.as_ref().and_then(|m| match m {
+                Mgr::Remote(r) => Some(r.generation),
+                Mgr::Local(_) => None,
+            });
+            (gen_of.is_some_and(|g| g != generation) || s.manager.as_ref().is_some_and(|m| !m.is_remote()), s.manager.is_none())
+        };
+        if (stale || missing) && wb.host.conn().is_some() {
+            stop_all(wb, "remote host (re)connected");
+        } else if let Some(m) = rc.borrow_mut().manager.as_mut() {
+            send_remote_trust(wb, m);
         }
     }
     reconcile(wb);
@@ -703,7 +777,7 @@ fn handle_lsp_event(wb: &mut Workbench, cx: &mut Cx, server: ServerKey, event: L
                 .collect();
             let mut s = rc.borrow_mut();
             s.watchers.insert((server.clone(), id), globs);
-            if let (Some(w), Some(root)) = (s.fs_watcher.clone(), wb.workspace.as_ref().and_then(|w| w.local_root()))
+            if let (Some(w), Some(root)) = (s.fs_watcher.clone(), wb.workspace.as_ref().and_then(|w| w.local_root()).filter(|_| !server.root.is_remote()))
                 && s.watched_dirs.insert(root.clone())
             {
                 w.watch_dir(&root);
@@ -797,7 +871,8 @@ pub fn fs_events(wb: &Workbench, events: &[ferrum_workspace::FsEvent]) {
         };
         let Ok(uri) = path_to_uri(&ev.path) else { continue };
         for ((key, _), globs) in &s.watchers {
-            let rel = ev.path.strip_prefix(&key.root).unwrap_or(&ev.path).to_string_lossy().into_owned();
+            let Some(kroot) = key.root.as_local() else { continue };
+            let rel = ev.path.strip_prefix(kroot).unwrap_or(&ev.path).to_string_lossy().into_owned();
             if globs.iter().any(|g| glob_match(g, &rel) || glob_match(g, &ev.path.to_string_lossy())) {
                 by_server.entry(key.clone()).or_default().push((uri.clone(), kind));
             }
@@ -971,13 +1046,13 @@ pub(crate) fn request(
     wb: &Workbench,
     doc: DocId,
     p: Pending,
-    send: impl FnOnce(&ferrum_lsp::LspClient) -> ferrum_lsp::RequestId,
+    send: impl FnOnce(&backend::Client<'_>) -> ferrum_lsp::RequestId,
 ) -> Option<ferrum_lsp::RequestId> {
     let rc = rc(wb);
     let mut s = rc.borrow_mut();
     let id = {
         let c = s.client_for_doc(doc)?;
-        send(c)
+        send(&c)
     };
     s.pending.insert(id, p);
     Some(id)
@@ -1032,9 +1107,9 @@ pub fn dump_state(wb: &Workbench) -> Value {
         })
         .collect();
     let mut restricted: Vec<String> =
-        s.restricted.keys().filter_map(|id| wb.docs.get(*id)).filter_map(|d| d.path().map(|p| p.to_string_lossy().into_owned())).collect();
+        s.restricted.keys().filter_map(|id| wb.docs.get(*id)).filter_map(|d| d.host_path().map(|p| p.display())).collect();
     restricted.sort();
-    let mut server_roots: Vec<String> = s.servers.keys().map(|k| k.root.to_string_lossy().into_owned()).collect();
+    let mut server_roots: Vec<String> = s.servers.keys().map(|k| k.root.display()).collect();
     server_roots.sort();
     let mut perf = s.perf.samples.clone();
     perf.sort_by(|a, b| a.total_cmp(b));

@@ -22,7 +22,7 @@ fn arg_path(wb: &Workbench, a: &Value) -> Option<HostPath> {
         // Selected explorer entry (read without taking the view out).
         return None;
     }
-    wb.active_doc_view().and_then(|(d, _)| d.path().map(|p| HostPath::Local(p.to_path_buf())))
+    wb.active_doc_view().and_then(|(d, _)| d.host_path())
 }
 
 fn explorer_path(wb: &mut Workbench, a: &Value) -> Option<HostPath> {
@@ -273,16 +273,14 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.files.saveAll", "Save All", "File", |wb, cx, _| wb.save_all_dirty(cx, true)));
     r.register(c("workbench.action.files.revert", "Revert File", "File", |wb, _, _| {
         if let Some(id) = wb.active_doc_id()
-            && let Some(p) = wb.docs.get(id).and_then(|d| d.path().map(Path::to_path_buf))
+            && let Some(p) = wb.docs.get(id).and_then(|d| d.host_path())
         {
             // Mark the disk stamp unknown so the reload is applied, then treat as clean.
             if let Some(d) = wb.docs.get_mut(id) {
                 d.disk = None;
-                if let Ok(s) = d.buffer.save_snapshot() {
-                    d.buffer.mark_saved(s.state_id);
-                }
             }
-            wb.docs.check_external(&p);
+            wb.docs.mark_clean(id);
+            wb.docs.check_external_host(&p);
         }
     }));
     r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {

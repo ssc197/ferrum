@@ -1,0 +1,1524 @@
+//! The agent runtime: one [`AgentConnection`] plus the sessions on it, the policy, the
+//! activity log, permission prompts and run control. Lives on the UI thread; the app calls
+//! [`AgentRuntime::poll`] with its [`Host`] after the connection's waker fired (and after a
+//! host event such as a terminal exit), and renders the [`RuntimeEvent`]s.
+//!
+//! Turns: every `session/prompt` is a turn with a fresh [`GroupId`]; everything the agent
+//! changes through the editor during it is attributed `Author::Agent(agent)` in that
+//! group, so the review layer can list, attribute and revert "this run". A turn ends with
+//! the prompt's stop reason, an error, or the agent's exit (its partial edits remain one
+//! coherent, revertable group).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrum_text::oplog::{AgentId, Frontier, GroupId};
+use serde_json::{Value, json};
+
+use crate::activity::{ActivityLog, EntryId, Kind, Location, Provenance, Status, TurnId};
+use crate::connection::{AgentConnection, AgentEvent, ReqId};
+use crate::host::{ApprovedCommand, Host, HostError, HostTerminal, HostWrite, ReadSource};
+use crate::jsonrpc::{Id, RpcError, codes};
+use crate::policy::{Access, Approval, CommandFacts, FsProbe, Grant, Policy, Verdict, display_argv, reveal};
+use crate::protocol::{
+    AgentInit, ContentBlock, FsReadParams, FsWriteParams, NewSession, PermissionKind, PermissionRequest, PlanEntry, SessionUpdate, StopReason,
+    TerminalCreateParams, ToolCallFields, ToolContent, ToolKind, terminal_ref,
+};
+use crate::transport::ExitInfo;
+
+/// Clock for activity timestamps (wall-clock ms; injectable for tests).
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Resolves a bare program name to an absolute path.
+pub type ProgramResolver = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
+
+/// What a session is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The chat view: the agent works on the workspace.
+    Chat,
+    /// An inline edit (Ctrl+I): the agent must only answer with text. Every tool
+    /// permission request is rejected and every write / command refused.
+    InlineEdit,
+}
+
+/// Runtime settings (most come from the agent's registry entry).
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    pub agent: AgentId,
+    /// Display name for prompts ("Claude Code", "Codex").
+    pub agent_name: String,
+    /// Session mode to select after `session/new` when offered (e.g. Claude Code
+    /// "default" = ask before edits; Codex "read-only" = ask before edits / network).
+    pub preferred_mode: Option<String>,
+    /// The agent uses the client file system methods (then the runtime tells it, via the
+    /// session system prompt where supported, that writes land in unsaved buffers).
+    pub uses_client_fs: bool,
+    pub clock: Clock,
+    /// Resolve a bare program name for `terminal/create` (PATH search).
+    pub resolve_program: ProgramResolver,
+    /// Transcript text kept per session (older text is dropped from the front).
+    pub max_transcript_bytes: usize,
+}
+
+impl RuntimeConfig {
+    pub fn new(agent: AgentId, agent_name: &str) -> RuntimeConfig {
+        RuntimeConfig {
+            agent,
+            agent_name: agent_name.into(),
+            preferred_mode: None,
+            uses_client_fs: true,
+            clock: Arc::new(crate::util::now_ms),
+            resolve_program: Arc::new(crate::registry::resolve_on_path),
+            max_transcript_bytes: 4 << 20,
+        }
+    }
+}
+
+/// A permission prompt id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PromptId(pub u64);
+
+/// One choice of a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    AllowOnce,
+    /// Remember for this session (editor-side: exact target only).
+    AllowSession,
+    Deny,
+    /// An option the agent offered (agent-side permission requests). The agent owns
+    /// "always" decisions; the label shows the agent's wording as a claim.
+    Agent { option_id: String, kind: PermissionKind },
+}
+
+impl Choice {
+    pub fn allows(&self) -> bool {
+        match self {
+            Choice::AllowOnce | Choice::AllowSession => true,
+            Choice::Deny => false,
+            Choice::Agent { kind, .. } => kind.allows(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptOption {
+    pub label: String,
+    pub choice: Choice,
+}
+
+/// What the user must decide. `facts` are computed by the editor (real paths, exact
+/// argv); `claims` are the agent's own words, shown as such.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub id: PromptId,
+    pub session: String,
+    pub turn: Option<TurnId>,
+    pub title: String,
+    pub facts: Vec<String>,
+    pub claims: Vec<String>,
+    pub options: Vec<PromptOption>,
+    /// Index of the safe default (a deny / reject option).
+    pub default_option: usize,
+    /// The allow choices need deliberate action (no Enter-to-allow).
+    pub dangerous: bool,
+    /// Agent-side permission (the agent performs the operation itself and is trusted to
+    /// honour the answer) vs editor-side (the editor performs it).
+    pub agent_side: bool,
+}
+
+/// Events for the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuntimeEvent {
+    Ready(AgentInit),
+    Failed(String),
+    SessionReady { session: String },
+    SessionFailed { error: String },
+    TurnStarted { session: String, turn: TurnId, group: GroupId },
+    TurnEnded { session: String, turn: TurnId, stop: Option<StopReason>, error: Option<String> },
+    /// The transcript / tool calls / plan of a session changed.
+    SessionChanged { session: String },
+    PermissionNeeded(PermissionPrompt),
+    PermissionResolved { id: PromptId },
+    ModeChanged { session: String, mode: String },
+    /// A user-facing notice (agent notices, protocol errors).
+    Notice(String),
+    AgentExited { info: ExitInfo, expected: bool },
+}
+
+/// Run control state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    /// Every gated action (mediated read / write / command, agent permission request) is
+    /// held unanswered until resume / step.
+    Paused,
+    /// Exactly one more gated action may pass, then paused.
+    Step,
+}
+
+/// A transcript item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptItem {
+    User(String),
+    Agent { message_id: Option<String>, text: String },
+    Thought { message_id: Option<String>, text: String },
+    /// A tool call (details in [`SessionState::tool_calls`]).
+    Tool(String),
+}
+
+/// Per-file facts of a turn (review / replay inputs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFile {
+    pub version_before: u64,
+    pub frontier_before: Frontier,
+    pub frontier_after: Frontier,
+    pub created: bool,
+    pub edits: u32,
+}
+
+/// One prompt turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnInfo {
+    pub id: TurnId,
+    pub group: GroupId,
+    pub session: String,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub stop: Option<StopReason>,
+    pub error: Option<String>,
+    pub cancelling: bool,
+    pub files: BTreeMap<PathBuf, TurnFile>,
+    req: Option<ReqId>,
+}
+
+impl TurnInfo {
+    pub fn is_running(&self) -> bool {
+        self.ended_ms.is_none()
+    }
+}
+
+/// One session.
+#[derive(Clone, Debug, Default)]
+pub struct SessionState {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub purpose: Option<Purpose>,
+    pub mode: Option<String>,
+    pub modes: Vec<String>,
+    pub transcript: Vec<TranscriptItem>,
+    transcript_bytes: usize,
+    pub tool_calls: HashMap<String, ToolCallFields>,
+    pub plan: Vec<PlanEntry>,
+    pub current_turn: Option<TurnId>,
+    pub usage: Option<(u64, u64)>,
+    /// Document versions the agent knows (last read or own write), for stale-write checks.
+    known_versions: HashMap<PathBuf, u64>,
+    message_entry: Option<(bool, Option<String>, EntryId)>,
+}
+
+/// An agent request waiting for the user (or for resume).
+#[derive(Clone, Debug)]
+enum Gated {
+    Read { id: Id, p: FsReadParams, real: PathBuf },
+    Write { id: Id, p: FsWriteParams, real: PathBuf },
+    Command { id: Id, p: TerminalCreateParams, facts: CommandFacts },
+    AgentPermission { id: Id, req: PermissionRequest },
+}
+
+impl Gated {
+    fn id(&self) -> &Id {
+        match self {
+            Gated::Read { id, .. } | Gated::Write { id, .. } | Gated::Command { id, .. } | Gated::AgentPermission { id, .. } => id,
+        }
+    }
+
+    fn session(&self) -> &str {
+        match self {
+            Gated::Read { p, .. } => &p.session_id,
+            Gated::Write { p, .. } => &p.session_id,
+            Gated::Command { p, .. } => &p.session_id,
+            Gated::AgentPermission { req, .. } => &req.session_id,
+        }
+    }
+}
+
+struct Parked {
+    prompt: PermissionPrompt,
+    gated: Gated,
+    entry: EntryId,
+}
+
+struct Terminal {
+    host: HostTerminal,
+    session: String,
+    entry: EntryId,
+    started_ms: u64,
+    exited: bool,
+}
+
+enum Pending {
+    NewSession { purpose: Purpose, cwd: PathBuf },
+    SetMode { session: String, mode: String },
+    Prompt { turn: TurnId },
+    Config { what: String },
+}
+
+/// See the module docs.
+pub struct AgentRuntime {
+    conn: AgentConnection,
+    cfg: RuntimeConfig,
+    policy: Policy,
+    fs: Box<dyn FsProbe>,
+    init: Option<AgentInit>,
+    sessions: BTreeMap<String, SessionState>,
+    turns: Vec<TurnInfo>,
+    next_turn: u64,
+    pending: HashMap<ReqId, Pending>,
+    parked: BTreeMap<PromptId, Parked>,
+    held: VecDeque<Gated>,
+    next_prompt: u64,
+    terminals: HashMap<String, Terminal>,
+    next_terminal: u64,
+    waits: Vec<(Id, String)>,
+    run: RunState,
+    activity: ActivityLog,
+    out: Vec<RuntimeEvent>,
+    alive: bool,
+}
+
+impl AgentRuntime {
+    pub fn new(conn: AgentConnection, policy: Policy, fs: Box<dyn FsProbe>, cfg: RuntimeConfig) -> AgentRuntime {
+        AgentRuntime {
+            conn,
+            cfg,
+            policy,
+            fs,
+            init: None,
+            sessions: BTreeMap::new(),
+            turns: Vec::new(),
+            next_turn: 1,
+            pending: HashMap::new(),
+            parked: BTreeMap::new(),
+            held: VecDeque::new(),
+            next_prompt: 1,
+            terminals: HashMap::new(),
+            next_terminal: 1,
+            waits: Vec::new(),
+            run: RunState::Running,
+            activity: ActivityLog::default(),
+            out: Vec::new(),
+            alive: true,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        (self.cfg.clock)()
+    }
+
+    pub fn connection(&self) -> &AgentConnection {
+        &self.conn
+    }
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+    pub fn policy_mut(&mut self) -> &mut Policy {
+        &mut self.policy
+    }
+    pub fn fs(&self) -> &dyn FsProbe {
+        &*self.fs
+    }
+    pub fn activity(&self) -> &ActivityLog {
+        &self.activity
+    }
+    pub fn turns(&self) -> &[TurnInfo] {
+        &self.turns
+    }
+    pub fn turn(&self, id: TurnId) -> Option<&TurnInfo> {
+        self.turns.iter().find(|t| t.id == id)
+    }
+    pub fn session(&self, id: &str) -> Option<&SessionState> {
+        self.sessions.get(id)
+    }
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionState> {
+        self.sessions.values()
+    }
+    pub fn pending_prompts(&self) -> impl Iterator<Item = &PermissionPrompt> {
+        self.parked.values().map(|p| &p.prompt)
+    }
+    pub fn run_state(&self) -> RunState {
+        self.run
+    }
+    pub fn agent(&self) -> AgentId {
+        self.cfg.agent
+    }
+    pub fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    /// Create a session rooted at `cwd` (a workspace root). Refused when the workspace is
+    /// not trusted or `cwd` is not one of the policy's roots.
+    pub fn new_session(&mut self, cwd: &Path, purpose: Purpose) -> Result<ReqId, String> {
+        if !self.policy.config().trusted {
+            return Err("Agents are not available in Restricted Mode: trust this folder first.".into());
+        }
+        if !self.policy.config().roots.iter().any(|r| r == cwd) {
+            return Err(format!("`{}` is not a workspace folder", cwd.display()));
+        }
+        let init = self.init.as_ref().ok_or("the agent is not ready yet")?;
+        let mut params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
+        let extra: Vec<String> =
+            self.policy.config().roots.iter().filter(|r| *r != cwd).map(|r| r.to_string_lossy().into_owned()).collect();
+        if init.additional_directories && !extra.is_empty() {
+            params["additionalDirectories"] = json!(extra);
+        }
+        if init.system_prompt {
+            let note = match purpose {
+                Purpose::InlineEdit => Some(crate::inline_edit::SYSTEM_NOTE.to_string()),
+                Purpose::Chat if self.cfg.uses_client_fs => Some(BUFFER_NOTE.to_string()),
+                Purpose::Chat => None,
+            };
+            if let Some(n) = note {
+                params["systemPrompt"] = json!({ "mode": "append", "content": [{ "type": "text", "text": n }] });
+            }
+        }
+        let id = self.conn.request("session/new", params, Some(Duration::from_secs(120)));
+        self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf() });
+        Ok(id)
+    }
+
+    /// Set a session config option the agent offered (`session/set_config_option`, e.g.
+    /// `model` = `haiku` for a fast inline-edit session). Fire and forget: a refusal is
+    /// reported as a notice.
+    pub fn set_config_option(&mut self, session: &str, config_id: &str, value: &str) {
+        let id = self.conn.request(
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": config_id, "value": value }),
+            Some(Duration::from_secs(30)),
+        );
+        self.pending.insert(id, Pending::Config { what: format!("{config_id} = {value}") });
+    }
+
+    /// Send a user prompt. Starts a turn with a fresh group.
+    pub fn prompt(&mut self, session: &str, text: &str) -> Result<TurnId, String> {
+        if !self.policy.config().trusted {
+            return Err("Agents are not available in Restricted Mode.".into());
+        }
+        let s = self.sessions.get(session).ok_or("no such session")?;
+        if let Some(t) = s.current_turn
+            && self.turn(t).is_some_and(TurnInfo::is_running)
+        {
+            return Err("the agent is still working on the previous request".into());
+        }
+        let turn = TurnId(self.next_turn);
+        self.next_turn += 1;
+        let group = GroupId::fresh();
+        let now = self.now();
+        self.policy.begin_turn();
+        let req = self.conn.request(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }),
+            None,
+        );
+        self.pending.insert(req, Pending::Prompt { turn });
+        self.turns.push(TurnInfo {
+            id: turn,
+            group,
+            session: session.into(),
+            started_ms: now,
+            ended_ms: None,
+            stop: None,
+            error: None,
+            cancelling: false,
+            files: BTreeMap::new(),
+            req: Some(req),
+        });
+        self.activity.begin_turn(turn, now, text.chars().count() as u64);
+        let max = self.cfg.max_transcript_bytes;
+        if let Some(s) = self.sessions.get_mut(session) {
+            s.current_turn = Some(turn);
+            s.message_entry = None;
+            push_transcript(s, TranscriptItem::User(text.into()), max);
+        }
+        self.out.push(RuntimeEvent::TurnStarted { session: session.into(), turn, group });
+        Ok(turn)
+    }
+
+    /// Cancel the session's running turn (`session/cancel`): answers every pending
+    /// permission of the session with `cancelled`, refuses held requests, marks running
+    /// tool calls cancelled. The turn ends when the agent answers the prompt.
+    pub fn cancel(&mut self, session: &str) {
+        let Some(t) = self.sessions.get(session).and_then(|s| s.current_turn) else { return };
+        if let Some(ti) = self.turns.iter_mut().find(|x| x.id == t && x.is_running()) {
+            ti.cancelling = true;
+        } else {
+            return;
+        }
+        self.conn.notify("session/cancel", json!({ "sessionId": session }));
+        let ids: Vec<PromptId> = self.parked.iter().filter(|(_, p)| p.prompt.session == session).map(|(k, _)| *k).collect();
+        for id in ids {
+            if let Some(p) = self.parked.remove(&id) {
+                self.reply_cancelled(&p.gated);
+                if let Some(e) = self.activity.get_mut(p.entry) {
+                    e.status = Status::Cancelled;
+                }
+                self.out.push(RuntimeEvent::PermissionResolved { id });
+            }
+        }
+        let held: Vec<Gated> = self.held.iter().filter(|g| g.session() == session).cloned().collect();
+        self.held.retain(|g| g.session() != session);
+        for g in held {
+            self.reply_cancelled(&g);
+        }
+        self.activity.cancel_active(t);
+    }
+
+    fn reply_cancelled(&self, g: &Gated) {
+        match g {
+            Gated::AgentPermission { id, .. } => self.conn.respond(id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
+            other => self.conn.respond(other.id(), Err(RpcError::new(codes::REQUEST_CANCELLED, "the prompt turn was cancelled"))),
+        }
+    }
+
+    /// Pause: hold every gated action until [`resume`](Self::resume) / [`step`](Self::step).
+    pub fn pause(&mut self) {
+        self.run = RunState::Paused;
+    }
+
+    pub fn resume(&mut self, host: &mut dyn Host) {
+        self.run = RunState::Running;
+        while let Some(g) = self.held.pop_front() {
+            self.gate(g, host);
+            if self.run != RunState::Running {
+                break;
+            }
+        }
+    }
+
+    /// Let exactly one gated action through, then pause again.
+    pub fn step(&mut self, host: &mut dyn Host) {
+        self.run = RunState::Step;
+        if let Some(g) = self.held.pop_front() {
+            self.gate(g, host);
+        }
+    }
+
+    /// Answer a permission prompt with option `index`.
+    pub fn answer(&mut self, id: PromptId, index: usize, host: &mut dyn Host) {
+        let Some(p) = self.parked.remove(&id) else { return };
+        let Some(opt) = p.prompt.options.get(index).cloned() else {
+            self.parked.insert(id, p);
+            return;
+        };
+        self.out.push(RuntimeEvent::PermissionResolved { id });
+        let allowed = opt.choice.allows();
+        if let Some(e) = self.activity.get_mut(p.entry) {
+            if let Kind::Permission { answer, allowed: a, .. } = &mut e.kind {
+                *answer = Some(opt.label.clone());
+                *a = Some(allowed);
+            }
+            e.status = if allowed { Status::Done } else { Status::Denied };
+        }
+        match p.gated {
+            Gated::AgentPermission { id, req } => {
+                let option_id = match &opt.choice {
+                    Choice::Agent { option_id, .. } => Some(option_id.clone()),
+                    _ => None,
+                };
+                match option_id {
+                    Some(o) => self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "selected", "optionId": o } }))),
+                    None => self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
+                }
+                let _ = req;
+            }
+            g => {
+                if !allowed {
+                    self.conn.respond(g.id(), Err(RpcError::new(codes::DENIED_BY_USER, "the user declined")));
+                    return;
+                }
+                let session_grant = opt.choice == Choice::AllowSession;
+                match g {
+                    Gated::Read { id, p, real } => {
+                        if session_grant {
+                            self.policy.grant(Grant::Path(Access::Read, real.clone()));
+                        }
+                        self.do_read(id, p, real, host);
+                    }
+                    Gated::Write { id, p, real } => {
+                        if session_grant {
+                            self.policy.grant(Grant::Path(Access::Write, real.clone()));
+                        }
+                        if p.content.len() <= self.policy.config().limits.max_write_bytes {
+                            // a "many files" prompt answered yes covers the rest of the turn
+                            self.policy.grant(Grant::ManyFiles);
+                        }
+                        self.do_write(id, p, real, host);
+                    }
+                    Gated::Command { id, p, facts } => {
+                        if session_grant && !facts.dangerous() {
+                            self.policy.grant(Grant::Command(facts.argv.clone(), facts.cwd.clone()));
+                        }
+                        let ap = if session_grant { Approval::UserForSession } else { Approval::User };
+                        self.do_command(id, p, facts, ap, host);
+                    }
+                    Gated::AgentPermission { .. } => {}
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ polling
+
+    /// Drain the connection and process everything; returns the UI events. Call after the
+    /// waker fired, and after a host event (terminal exited).
+    pub fn poll(&mut self, host: &mut dyn Host) -> Vec<RuntimeEvent> {
+        for ev in self.conn.poll() {
+            self.handle(ev, host);
+        }
+        self.check_waits(host);
+        std::mem::take(&mut self.out)
+    }
+
+    /// Blocking variant for tests and tools: waits up to `d` for at least one connection
+    /// event. Never on the UI thread.
+    pub fn poll_blocking(&mut self, host: &mut dyn Host, d: Duration) -> Vec<RuntimeEvent> {
+        for ev in self.conn.recv_timeout(d) {
+            self.handle(ev, host);
+        }
+        self.check_waits(host);
+        std::mem::take(&mut self.out)
+    }
+
+    fn check_waits(&mut self, host: &mut dyn Host) {
+        // record exits of commands nobody waits for (bounded: a few terminals)
+        let running: Vec<(String, HostTerminal)> = self.terminals.iter().filter(|(_, t)| !t.exited).map(|(k, t)| (k.clone(), t.host)).collect();
+        for (tid, ht) in running {
+            if let Some(x) = host.terminal_exit(ht) {
+                self.note_exit(&tid, x, host);
+            }
+        }
+        let waits = std::mem::take(&mut self.waits);
+        for (id, tid) in waits {
+            let Some(t) = self.terminals.get(&tid) else {
+                self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "unknown terminal")));
+                continue;
+            };
+            match host.terminal_exit(t.host) {
+                Some(x) => {
+                    self.note_exit(&tid, x, host);
+                    self.conn.respond(&id, Ok(json!({ "exitCode": x.code, "signal": x.signal.map(signal_name) })));
+                }
+                None => self.waits.push((id, tid)),
+            }
+        }
+    }
+
+    fn note_exit(&mut self, tid: &str, x: crate::host::TermExit, host: &mut dyn Host) {
+        let now = self.now();
+        let Some(t) = self.terminals.get_mut(tid) else { return };
+        if t.exited {
+            return;
+        }
+        t.exited = true;
+        let (entry, started) = (t.entry, t.started_ms);
+        let out = host.terminal_output(t.host).unwrap_or_default();
+        if let Some(e) = self.activity.get_mut(entry) {
+            e.status = if x.code == Some(0) { Status::Done } else { Status::Failed };
+            if let Kind::Command { exit, duration_ms, output_bytes, truncated, .. } = &mut e.kind {
+                *exit = Some(x);
+                *duration_ms = Some(now.saturating_sub(started));
+                *output_bytes = out.output.len() as u64;
+                *truncated = out.truncated;
+            }
+        }
+    }
+
+    fn handle(&mut self, ev: AgentEvent, host: &mut dyn Host) {
+        match ev {
+            AgentEvent::Ready(init) => {
+                self.init = Some(init.clone());
+                self.out.push(RuntimeEvent::Ready(init));
+            }
+            AgentEvent::Failed(e) => {
+                self.alive = false;
+                self.out.push(RuntimeEvent::Failed(e));
+            }
+            AgentEvent::Response { id, result, .. } => self.on_response(id, result),
+            AgentEvent::Request { id, method, params } => self.on_request(id, &method, params, host),
+            AgentEvent::Update { session_id, update } => self.on_update(&session_id, update),
+            AgentEvent::CancelRequest { id } => {
+                let key = self.parked.iter().find(|(_, p)| *p.gated.id() == id).map(|(k, _)| *k);
+                if let Some(k) = key
+                    && let Some(p) = self.parked.remove(&k)
+                {
+                    self.reply_cancelled(&p.gated);
+                    self.out.push(RuntimeEvent::PermissionResolved { id: k });
+                }
+                if let Some(i) = self.held.iter().position(|g| *g.id() == id)
+                    && let Some(g) = self.held.remove(i)
+                {
+                    self.reply_cancelled(&g);
+                }
+                if let Some(i) = self.waits.iter().position(|(w, _)| *w == id) {
+                    let (w, _) = self.waits.remove(i);
+                    self.conn.respond(&w, Err(RpcError::new(codes::REQUEST_CANCELLED, "cancelled")));
+                }
+            }
+            AgentEvent::Notification { method, .. } => log::debug!("agent notification {method}"),
+            AgentEvent::ProtocolError(e) => self.out.push(RuntimeEvent::Notice(format!("{}: {e}", self.cfg.agent_name))),
+            AgentEvent::Exited { info, expected } => self.on_exit(info, expected, host),
+        }
+    }
+
+    fn on_exit(&mut self, info: ExitInfo, expected: bool, host: &mut dyn Host) {
+        self.alive = false;
+        let now = self.now();
+        for t in self.turns.iter_mut().filter(|t| t.is_running()) {
+            t.ended_ms = Some(now);
+            t.error = Some("the agent exited".into());
+            self.activity.end_turn(t.id, now, "agent exited");
+            self.out.push(RuntimeEvent::TurnEnded { session: t.session.clone(), turn: t.id, stop: None, error: t.error.clone() });
+        }
+        for (id, _) in std::mem::take(&mut self.parked) {
+            self.out.push(RuntimeEvent::PermissionResolved { id });
+        }
+        self.held.clear();
+        self.waits.clear();
+        for (_, t) in self.terminals.drain() {
+            let _ = host.terminal_kill(t.host);
+            let _ = host.terminal_release(t.host);
+        }
+        self.out.push(RuntimeEvent::AgentExited { info, expected });
+    }
+
+    fn on_response(&mut self, id: ReqId, result: Result<Value, RpcError>) {
+        let Some(p) = self.pending.remove(&id) else { return };
+        match p {
+            Pending::NewSession { purpose, cwd } => match result.as_ref().ok().and_then(NewSession::parse) {
+                Some(ns) => {
+                    let sid = ns.session_id.clone();
+                    let mut s = SessionState { id: sid.clone(), cwd, purpose: Some(purpose), mode: ns.current_mode.clone(), modes: ns.modes.clone(), ..Default::default() };
+                    let want = match purpose {
+                        Purpose::InlineEdit => None,
+                        Purpose::Chat => self.cfg.preferred_mode.clone(),
+                    };
+                    let mut waiting = false;
+                    if let Some(m) = want
+                        && ns.modes.contains(&m)
+                        && ns.current_mode.as_ref() != Some(&m)
+                    {
+                        let r = self.conn.request("session/set_mode", json!({ "sessionId": sid, "modeId": m }), Some(Duration::from_secs(30)));
+                        self.pending.insert(r, Pending::SetMode { session: sid.clone(), mode: m });
+                        waiting = true;
+                    }
+                    s.mode = s.mode.take();
+                    self.sessions.insert(sid.clone(), s);
+                    if !waiting {
+                        self.out.push(RuntimeEvent::SessionReady { session: sid });
+                    }
+                }
+                None => {
+                    let error = match result {
+                        Err(e) if e.code == codes::AUTH_REQUIRED => format!(
+                            "{} needs you to sign in. Run its own sign-in command in a terminal, then try again.",
+                            self.cfg.agent_name
+                        ),
+                        Err(e) => e.to_string(),
+                        Ok(_) => "malformed session/new answer".into(),
+                    };
+                    self.out.push(RuntimeEvent::SessionFailed { error });
+                }
+            },
+            Pending::SetMode { session, mode } => {
+                if result.is_ok()
+                    && let Some(s) = self.sessions.get_mut(&session)
+                {
+                    s.mode = Some(mode.clone());
+                    self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
+                } else {
+                    self.out.push(RuntimeEvent::Notice(format!(
+                        "{} did not switch to the mode that asks before changes; it may act without asking",
+                        self.cfg.agent_name
+                    )));
+                }
+                self.out.push(RuntimeEvent::SessionReady { session });
+            }
+            Pending::Config { what } => {
+                if let Err(e) = result {
+                    self.out.push(RuntimeEvent::Notice(format!("{} refused setting {what}: {e}", self.cfg.agent_name)));
+                }
+            }
+            Pending::Prompt { turn } => {
+                let now = self.now();
+                let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) else { return };
+                t.ended_ms = Some(now);
+                t.req = None;
+                match result {
+                    Ok(v) => {
+                        let stop = StopReason::parse(v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn"));
+                        t.stop = Some(stop.clone());
+                    }
+                    Err(e) if t.cancelling && e.code == codes::REQUEST_CANCELLED => t.stop = Some(StopReason::Cancelled),
+                    Err(e) => t.error = Some(e.to_string()),
+                }
+                let label = match (&t.stop, &t.error) {
+                    (Some(StopReason::Cancelled), _) => "cancelled".to_string(),
+                    (Some(s), _) => format!("{s:?}").to_lowercase(),
+                    (None, Some(e)) => format!("error: {e}"),
+                    _ => "done".into(),
+                };
+                let (session, stop, error) = (t.session.clone(), t.stop.clone(), t.error.clone());
+                self.activity.end_turn(turn, now, &label);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.message_entry = None;
+                }
+                self.out.push(RuntimeEvent::TurnEnded { session, turn, stop, error });
+            }
+        }
+    }
+
+    fn turn_of(&self, session: &str) -> Option<TurnId> {
+        let t = self.sessions.get(session)?.current_turn?;
+        self.turn(t).filter(|t| t.is_running()).map(|t| t.id)
+    }
+
+    fn on_chunk(&mut self, session: &str, thought: bool, message_id: Option<String>, content: ContentBlock) {
+        let now = self.now();
+        let turn = self.turn_of(session);
+        let max = self.cfg.max_transcript_bytes;
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        let activity_turn = turn.or(s.current_turn).unwrap_or(TurnId(0));
+        let text = content.text();
+        append_message(s, message_id.clone(), text, thought, max);
+        let chars = text.chars().count() as u64;
+        let same = matches!(&s.message_entry, Some((t, m, _)) if *t == thought && *m == message_id);
+        if same {
+            let eid = s.message_entry.as_ref().map(|m| m.2);
+            if let Some(e) = eid.and_then(|e| self.activity.get_mut(e))
+                && let Kind::Message { chars: c, .. } = &mut e.kind
+            {
+                *c += chars;
+            }
+        } else {
+            let eid = self.activity.push(activity_turn, now, Status::Done, Provenance::Claimed, Kind::Message { thought, chars }, None, None);
+            if let Some(s) = self.sessions.get_mut(session) {
+                s.message_entry = Some((thought, message_id, eid));
+            }
+        }
+        self.out.push(RuntimeEvent::SessionChanged { session: session.into() });
+    }
+
+    fn on_update(&mut self, session: &str, update: SessionUpdate) {
+        let update = match update {
+            SessionUpdate::AgentMessageChunk { message_id, content } if matches!(content, ContentBlock::Text { .. }) => {
+                return self.on_chunk(session, false, message_id, content);
+            }
+            SessionUpdate::AgentThoughtChunk { message_id, content } if matches!(content, ContentBlock::Text { .. }) => {
+                return self.on_chunk(session, true, message_id, content);
+            }
+            u => u,
+        };
+        let now = self.now();
+        let turn = self.turn_of(session);
+        let max = self.cfg.max_transcript_bytes;
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        let activity_turn = turn.or(s.current_turn).unwrap_or(TurnId(0));
+        match update {
+            SessionUpdate::UserMessageChunk { content, .. } => {
+                push_transcript(s, TranscriptItem::User(content.text().into()), max);
+            }
+            SessionUpdate::ToolCall(f) => {
+                let id = f.id.clone();
+                if s.tool_calls.len() < 10_000 || s.tool_calls.contains_key(&id) {
+                    s.tool_calls.insert(id.clone(), f.clone());
+                    push_transcript(s, TranscriptItem::Tool(id), max);
+                }
+                s.message_entry = None;
+                self.activity.on_tool_call(activity_turn, now, &f, true);
+            }
+            SessionUpdate::ToolCallUpdate(f) => {
+                if let Some(t) = s.tool_calls.get_mut(&f.id) {
+                    t.merge(f.clone());
+                } else if s.tool_calls.len() < 10_000 {
+                    s.tool_calls.insert(f.id.clone(), f.clone());
+                    push_transcript(s, TranscriptItem::Tool(f.id.clone()), max);
+                }
+                self.activity.on_tool_call(activity_turn, now, &f, false);
+            }
+            SessionUpdate::Plan(p) => {
+                let done = p.iter().filter(|e| e.status == "completed").count() as u32;
+                let n = p.len() as u32;
+                s.plan = p;
+                self.activity.push(activity_turn, now, Status::Done, Provenance::Claimed, Kind::Plan { entries: n, completed: done }, None, None);
+            }
+            SessionUpdate::CurrentMode(m) => {
+                s.mode = Some(m.clone());
+                self.out.push(RuntimeEvent::ModeChanged { session: session.into(), mode: m });
+            }
+            SessionUpdate::Usage { used, size } => s.usage = Some((used, size)),
+            SessionUpdate::Notice { title, .. } => self.out.push(RuntimeEvent::Notice(reveal(&title))),
+            _ => {}
+        }
+        self.out.push(RuntimeEvent::SessionChanged { session: session.into() });
+    }
+
+    // ------------------------------------------------------------------ agent requests
+
+    fn on_request(&mut self, id: Id, method: &str, params: Value, host: &mut dyn Host) {
+        let bad = |conn: &AgentConnection, what: &str| conn.respond(&id, Err(RpcError::new(codes::INVALID_PARAMS, format!("invalid {what} params"))));
+        let session_ok = |rt: &AgentRuntime, sid: &str| rt.sessions.contains_key(sid);
+        match method {
+            "fs/read_text_file" => {
+                let Some(p) = FsReadParams::parse(&params) else { return bad(&self.conn, method) };
+                if !session_ok(self, &p.session_id) {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "unknown session")));
+                }
+                let real = p.path.clone();
+                self.gate(Gated::Read { id, p, real }, host);
+            }
+            "fs/write_text_file" => {
+                let Some(p) = FsWriteParams::parse(&params) else { return bad(&self.conn, method) };
+                if !session_ok(self, &p.session_id) {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "unknown session")));
+                }
+                let real = p.path.clone();
+                self.gate(Gated::Write { id, p, real }, host);
+            }
+            "terminal/create" => {
+                let Some(p) = TerminalCreateParams::parse(&params) else { return bad(&self.conn, method) };
+                if !session_ok(self, &p.session_id) {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "unknown session")));
+                }
+                let facts = CommandFacts { argv: vec![], cwd: PathBuf::new(), env_names: vec![], risks: vec![], program_in_workspace: false, via_shell: false };
+                self.gate(Gated::Command { id, p, facts }, host);
+            }
+            "terminal/output" | "terminal/wait_for_exit" | "terminal/kill" | "terminal/release" => {
+                let Some((sid, tid)) = terminal_ref(&params) else { return bad(&self.conn, method) };
+                self.terminal_op(id, method, &sid, &tid, host);
+            }
+            "session/request_permission" => {
+                let Some(req) = PermissionRequest::parse(&params) else { return bad(&self.conn, method) };
+                if !session_ok(self, &req.session_id) {
+                    return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
+                }
+                self.gate(Gated::AgentPermission { id, req }, host);
+            }
+            _ => self.conn.respond(&id, Err(RpcError::new(codes::METHOD_NOT_FOUND, "unsupported"))),
+        }
+    }
+
+    /// Run control gate, then policy.
+    fn gate(&mut self, g: Gated, host: &mut dyn Host) {
+        let sid = g.session().to_string();
+        if self.turn_of(&sid).is_some_and(|t| self.turn(t).is_some_and(|x| x.cancelling)) {
+            return self.reply_cancelled(&g);
+        }
+        match self.run {
+            RunState::Paused => {
+                self.held.push_back(g);
+                return;
+            }
+            RunState::Step => self.run = RunState::Paused,
+            RunState::Running => {}
+        }
+        let inline = self.sessions.get(&sid).and_then(|s| s.purpose) == Some(Purpose::InlineEdit);
+        let now = self.now();
+        let turn = self.turn_of(&sid).unwrap_or(TurnId(0));
+        match g {
+            Gated::Read { id, p, .. } => {
+                let (v, facts) = self.policy.check_read(&*self.fs, &p.path);
+                let real = facts.as_ref().map(|f| f.real.clone()).unwrap_or_else(|| p.path.clone());
+                match v {
+                    Verdict::Allow => self.do_read(id, p, real, host),
+                    Verdict::Deny(why) => self.deny(id, turn, now, Kind::Read { path: real, lines: None, total_lines: 0, bytes: 0, source: None, version: None }, &why),
+                    Verdict::Ask { title, facts, dangerous } => {
+                        let loc = Location { path: real.clone(), lines: None };
+                        self.park(turn, &sid, title, facts, vec![], dangerous, Gated::Read { id, p, real }, Some(loc));
+                    }
+                }
+            }
+            Gated::Write { id, p, .. } => {
+                if inline {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::DENIED_BY_EDITOR, "inline edit sessions may not write files")));
+                }
+                if self.turn_of(&sid).is_none() {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::DENIED_BY_EDITOR, "no prompt turn is running")));
+                }
+                let (v, facts) = self.policy.check_write(&*self.fs, &p.path, p.content.len());
+                let real = facts.as_ref().map(|f| f.real.clone()).unwrap_or_else(|| p.path.clone());
+                match v {
+                    Verdict::Allow => self.do_write(id, p, real, host),
+                    Verdict::Deny(why) => self.deny(id, turn, now, Kind::Create { path: real }, &why),
+                    Verdict::Ask { title, facts, dangerous } => {
+                        let loc = Location { path: real.clone(), lines: None };
+                        self.park(turn, &sid, title, facts, vec![], dangerous, Gated::Write { id, p, real }, Some(loc));
+                    }
+                }
+            }
+            Gated::Command { id, p, .. } => {
+                if inline {
+                    return self.conn.respond(&id, Err(RpcError::new(codes::DENIED_BY_EDITOR, "inline edit sessions may not run commands")));
+                }
+                let cwd = p.cwd.clone().or_else(|| self.sessions.get(&sid).map(|s| s.cwd.clone())).unwrap_or_default();
+                let open = self.terminals.values().filter(|t| t.session == sid).count();
+                let resolve = self.cfg.resolve_program.clone();
+                let (v, facts) = self.policy.check_command(&*self.fs, &p.command, &p.args, &p.env, &cwd, open, &*resolve);
+                match (v, facts) {
+                    (Verdict::Allow, Some(f)) => self.do_command(id, p, f, Approval::Allowlisted, host),
+                    (Verdict::Ask { title, mut facts, dangerous }, Some(f)) => {
+                        let unsaved = host.unsaved_agent_documents(self.cfg.agent);
+                        if !unsaved.is_empty() {
+                            facts.push(format!(
+                                "{} file(s) the agent changed are not saved: the command sees the versions on disk",
+                                unsaved.len()
+                            ));
+                        }
+                        self.park(turn, &sid, title, facts, vec![], dangerous, Gated::Command { id, p, facts: f }, None);
+                    }
+                    (v, _) => {
+                        let why = match v {
+                            Verdict::Deny(w) => w,
+                            _ => "refused".to_string(),
+                        };
+                        self.deny(
+                            id,
+                            turn,
+                            now,
+                            Kind::Command {
+                                argv: std::iter::once(p.command.clone()).chain(p.args.iter().cloned()).collect(),
+                                cwd,
+                                approval: None,
+                                exit: None,
+                                started_ms: now,
+                                duration_ms: None,
+                                output_bytes: 0,
+                                truncated: false,
+                                output_fetches: 0,
+                                fetched_after_exit: false,
+                                is_check: false,
+                            },
+                            &why,
+                        )
+                    }
+                }
+            }
+            Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline),
+        }
+    }
+
+    fn deny(&mut self, id: Id, turn: TurnId, now: u64, kind: Kind, why: &str) {
+        let loc = kind.path().map(|p| Location { path: p.clone(), lines: None });
+        self.activity.push(turn, now, Status::Denied, Provenance::Observed, kind, loc, None);
+        self.conn.respond(&id, Err(RpcError::new(codes::DENIED_BY_EDITOR, format!("Ferrum refused: {why}"))));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park(&mut self, turn: TurnId, session: &str, title: String, facts: Vec<String>, claims: Vec<String>, dangerous: bool, gated: Gated, loc: Option<Location>) {
+        let id = PromptId(self.next_prompt);
+        self.next_prompt += 1;
+        let now = self.now();
+        let options = vec![
+            PromptOption { label: "Deny".into(), choice: Choice::Deny },
+            PromptOption { label: "Allow Once".into(), choice: Choice::AllowOnce },
+            PromptOption { label: "Allow for This Session".into(), choice: Choice::AllowSession },
+        ];
+        let entry = self.activity.push(
+            turn,
+            now,
+            Status::Pending,
+            Provenance::Observed,
+            Kind::Permission { what: title.clone(), answer: None, allowed: None },
+            loc,
+            None,
+        );
+        let prompt = PermissionPrompt {
+            id,
+            session: session.into(),
+            turn: Some(turn),
+            title,
+            facts,
+            claims,
+            options,
+            default_option: 0,
+            dangerous,
+            agent_side: false,
+        };
+        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+        self.parked.insert(id, Parked { prompt, gated, entry });
+    }
+
+    fn agent_permission(&mut self, id: Id, req: PermissionRequest, turn: TurnId, inline: bool) {
+        let now = self.now();
+        let reject = req.options.iter().find(|o| matches!(o.kind, PermissionKind::RejectOnce)).or_else(|| req.options.iter().find(|o| !o.kind.allows()));
+        let respond_reject = |conn: &AgentConnection| match reject {
+            Some(o) => conn.respond(&id, Ok(json!({ "outcome": { "outcome": "selected", "optionId": o.id } }))),
+            None => conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
+        };
+        // merge what we know of the tool call with what the request carries
+        let mut tc = self.sessions.get(&req.session_id).and_then(|s| s.tool_calls.get(&req.tool_call.id).cloned()).unwrap_or_default();
+        tc.id = req.tool_call.id.clone();
+        tc.merge(req.tool_call.clone());
+        let (facts, auto_reject) = self.describe_tool(&tc);
+        let what = format!("{} wants to {}", self.cfg.agent_name, tool_verb(tc.kind.as_ref()));
+        let loc = tc.locations.as_ref().and_then(|l| l.first()).map(|l| Location { path: l.path.clone(), lines: l.line.map(|n| n - 1..n) });
+        if inline || !self.policy.config().trusted || auto_reject.is_some() {
+            let why = if inline { "inline edit sessions run no tools".to_string() } else { auto_reject.unwrap_or_else(|| "the workspace is not trusted".into()) };
+            self.activity.push(
+                turn,
+                now,
+                Status::Denied,
+                Provenance::Observed,
+                Kind::Permission { what: format!("{what} (refused: {why})"), answer: Some("auto-rejected".into()), allowed: Some(false) },
+                loc,
+                Some(tc.id.clone()),
+            );
+            return respond_reject(&self.conn);
+        }
+        let mut claims = Vec::new();
+        if let Some(t) = &tc.title {
+            claims.push(format!("Agent says: {}", reveal(t)));
+        }
+        let mut options: Vec<PromptOption> = Vec::new();
+        for o in &req.options {
+            let label = match o.kind {
+                PermissionKind::AllowOnce => "Allow Once".to_string(),
+                PermissionKind::AllowAlways => format!("Always Allow (the agent remembers: \u{201c}{}\u{201d})", reveal(&o.name)),
+                PermissionKind::RejectOnce => "Reject".to_string(),
+                PermissionKind::RejectAlways => format!("Always Reject (\u{201c}{}\u{201d})", reveal(&o.name)),
+                PermissionKind::Other(_) => format!("\u{201c}{}\u{201d} (unknown kind: treated as reject)", reveal(&o.name)),
+            };
+            let kind = match &o.kind {
+                PermissionKind::Other(_) => PermissionKind::RejectOnce,
+                k => k.clone(),
+            };
+            options.push(PromptOption { label, choice: Choice::Agent { option_id: o.id.clone(), kind } });
+        }
+        if options.is_empty() {
+            return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
+        }
+        // safe default: the first reject option; put rejects first
+        options.sort_by_key(|o| o.choice.allows());
+        let dangerous = tc.kind.as_ref().is_some_and(|k| matches!(k, ToolKind::Execute | ToolKind::Delete | ToolKind::Move | ToolKind::Fetch))
+            || facts.iter().any(|f| f.starts_with("Dangerous"));
+        let pid = PromptId(self.next_prompt);
+        self.next_prompt += 1;
+        let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what, answer: None, allowed: None }, loc, Some(tc.id.clone()));
+        let prompt = PermissionPrompt {
+            id: pid,
+            session: req.session_id.clone(),
+            turn: Some(turn),
+            title: format!("Allow {} to {}?", self.cfg.agent_name, tool_verb(tc.kind.as_ref())),
+            facts,
+            claims,
+            options,
+            default_option: 0,
+            dangerous,
+            agent_side: true,
+        };
+        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry });
+    }
+
+    /// Editor-computed facts about an agent-side tool call: real paths and containment of
+    /// its locations / diffs, the reported command classified. Returns a reason to reject
+    /// automatically (a write the policy would deny outright).
+    fn describe_tool(&self, tc: &ToolCallFields) -> (Vec<String>, Option<String>) {
+        let mut facts = Vec::new();
+        let mut auto = None;
+        let writes = tc.kind.as_ref().is_some_and(ToolKind::writes);
+        let mut paths: Vec<PathBuf> = tc.locations.iter().flatten().map(|l| l.path.clone()).collect();
+        for c in tc.content.iter().flatten() {
+            if let ToolContent::Diff { path, old_text, new_text, .. } = c {
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+                let (mut a, mut d) = (0, 0);
+                for h in crate::diff::line_hunks(old_text.as_deref().unwrap_or(""), new_text) {
+                    a += h.new.len();
+                    d += h.old.len();
+                }
+                facts.push(format!("Change to {}: +{a} \u{2212}{d} lines (from the agent's diff)", reveal(&path.to_string_lossy())));
+            }
+        }
+        for p in &paths {
+            match self.policy.resolve(&*self.fs, p) {
+                Ok(f) => {
+                    let inside = f.root.is_some();
+                    facts.push(format!("{}: {}{}", if writes { "Writes" } else { "Uses" }, reveal(&f.real.to_string_lossy()), if inside { "" } else { " (OUTSIDE the workspace)" }));
+                    if writes && let (Verdict::Deny(why), _) = self.policy.check_write(&*self.fs, p, 0) {
+                        auto = Some(why);
+                    }
+                    if !writes && let (Verdict::Deny(why), _) = self.policy.check_read(&*self.fs, p) {
+                        facts.push(format!("Ferrum would refuse to show this file: {why}"));
+                    }
+                }
+                Err(e) => facts.push(format!("Path: {} ({e})", reveal(&p.to_string_lossy()))),
+            }
+        }
+        if let Some(cmd) = tc.raw_input.as_ref().and_then(|r| r.get("command")) {
+            let argv: Vec<String> = match cmd {
+                Value::String(s) => vec![s.clone()],
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                _ => vec![],
+            };
+            if !argv.is_empty() {
+                facts.push(format!("Command (as the agent reports it; the agent runs it itself): {}", display_argv(&argv)));
+                let via_shell = argv.len() == 1 && argv[0].contains(' ');
+                let parts: Vec<String> = if via_shell { argv[0].split_whitespace().map(str::to_string).collect() } else { argv };
+                for r in crate::policy::classify(&parts, false) {
+                    facts.push(match r {
+                        crate::policy::CommandRisk::Dangerous(s) => format!("Dangerous: {s}"),
+                        crate::policy::CommandRisk::Network(s) => format!("Network: {s}"),
+                    });
+                }
+                if via_shell && parts.iter().any(|p| p.contains('|') || p.contains(';') || p.contains("&&")) {
+                    facts.push("Dangerous: a shell command line with pipes or command lists".into());
+                }
+            }
+        }
+        if facts.is_empty() {
+            facts.push(format!("Tool: {} (the agent gave no file or command details)", tc.kind.as_ref().map_or("unknown", ToolKind::as_str)));
+        }
+        (facts, auto)
+    }
+
+    fn do_read(&mut self, id: Id, p: FsReadParams, real: PathBuf, host: &mut dyn Host) {
+        let now = self.now();
+        let turn = self.turn_of(&p.session_id).unwrap_or(TurnId(0));
+        match host.read_text(&real) {
+            Ok(r) => {
+                let total = crate::util::line_count(&r.text) as u32;
+                let start = p.line.map_or(0, |l| l.saturating_sub(1)) as usize;
+                let (a, b, lines) = if p.line.is_some() || p.limit.is_some() {
+                    let a = crate::util::line_start(&r.text, start);
+                    let end_line = p.limit.map_or(usize::MAX, |n| start.saturating_add(n as usize));
+                    let b = if end_line == usize::MAX { r.text.len() } else { crate::util::line_start(&r.text, end_line) };
+                    let shown_end = (crate::util::line_of(&r.text, b.saturating_sub(usize::from(b > a))) + 1).max(start + 1) as u32;
+                    (a, b.max(a), Some(start as u32..shown_end.min(total.max(start as u32 + 1))))
+                } else {
+                    (0, r.text.len(), None)
+                };
+                let content = &r.text[a..b];
+                if content.len() > self.policy.config().limits.max_read_bytes {
+                    return self.deny(
+                        id,
+                        turn,
+                        now,
+                        Kind::Read { path: real, lines, total_lines: total, bytes: 0, source: Some(r.source), version: r.version },
+                        &format!("{} bytes is more than the {} byte read limit; read a line range", content.len(), self.policy.config().limits.max_read_bytes),
+                    );
+                }
+                if let (Some(v), Some(s)) = (r.version, self.sessions.get_mut(&p.session_id)) {
+                    s.known_versions.insert(real.clone(), v);
+                }
+                let loc = Location { path: real.clone(), lines: lines.clone() };
+                let eid = self.activity.push(
+                    turn,
+                    now,
+                    Status::Done,
+                    Provenance::Observed,
+                    Kind::Read { path: real.clone(), lines, total_lines: total, bytes: content.len() as u64, source: Some(r.source), version: r.version },
+                    Some(loc),
+                    None,
+                );
+                if let Some((claimed, _)) = self.activity.active_tool_for(turn, &|k| matches!(k, ToolKind::Read | ToolKind::Search | ToolKind::Other(_) | ToolKind::Edit), Some(&real)) {
+                    self.activity.confirm(claimed, eid);
+                }
+                let mut res = json!({ "content": content });
+                if let ReadSource::Buffer { dirty: true } = r.source {
+                    res["_meta"] = json!({ "ferrum": { "unsavedEditorBuffer": true } });
+                }
+                self.conn.respond(&id, Ok(res));
+            }
+            Err(HostError::NotFound(m)) => self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, m))),
+            Err(e) => self.conn.respond(&id, Err(RpcError::new(codes::INTERNAL_ERROR, e.to_string()))),
+        }
+    }
+
+    fn do_write(&mut self, id: Id, p: FsWriteParams, real: PathBuf, host: &mut dyn Host) {
+        let now = self.now();
+        let Some(turn) = self.turn_of(&p.session_id) else {
+            return self.conn.respond(&id, Err(RpcError::new(codes::DENIED_BY_EDITOR, "no prompt turn is running")));
+        };
+        let Some(group) = self.turn(turn).map(|t| t.group) else { return };
+        // Stale check: the version the agent last saw (read or own write) must still be
+        // the document's version, or the whole-file write would erase someone's edits.
+        let known = self.sessions.get(&p.session_id).and_then(|s| s.known_versions.get(&real).copied());
+        let current = host.doc_version(&real);
+        if let (Some(k), Some(c)) = (known, current)
+            && k != c
+        {
+            let kind = Kind::Edit {
+                path: real.clone(),
+                pieces: vec![],
+                lines_added: 0,
+                lines_removed: 0,
+                group,
+                minimal: true,
+                version_before: k,
+                version_after: c,
+                created: false,
+                frontier_after: Frontier::empty(),
+            };
+            self.activity.push(turn, now, Status::Failed, Provenance::Observed, kind, Some(Location { path: real.clone(), lines: None }), None);
+            return self.conn.respond(
+                &id,
+                Err(RpcError::new(codes::INVALID_PARAMS, HostError::Stale { expected: k, actual: c }.to_string())),
+            );
+        }
+        let w = HostWrite { path: real.clone(), content: p.content, agent: self.cfg.agent, group, expected_version: current };
+        match host.write_text(w) {
+            Ok(o) => {
+                self.policy.note_write(&real);
+                if let Some(s) = self.sessions.get_mut(&p.session_id) {
+                    s.known_versions.insert(real.clone(), o.version_after);
+                }
+                let first_line = o.pieces.first().map(|x| x.lines_after.clone());
+                if let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) {
+                    let tf = t.files.entry(real.clone()).or_insert(crate::runtime::TurnFile {
+                        version_before: o.version_before,
+                        frontier_before: o.frontier_before.clone(),
+                        frontier_after: o.frontier_after.clone(),
+                        created: o.created,
+                        edits: 0,
+                    });
+                    tf.frontier_after = o.frontier_after.clone();
+                    tf.edits += 1;
+                }
+                let kind = Kind::Edit {
+                    path: real.clone(),
+                    pieces: o.pieces,
+                    lines_added: o.lines_added,
+                    lines_removed: o.lines_removed,
+                    group,
+                    minimal: o.minimal,
+                    version_before: o.version_before,
+                    version_after: o.version_after,
+                    created: o.created,
+                    frontier_after: o.frontier_after,
+                };
+                let eid = self.activity.push(turn, now, Status::Done, Provenance::Observed, kind, Some(Location { path: real.clone(), lines: first_line }), None);
+                if let Some((claimed, _)) = self.activity.active_tool_for(turn, &|k| matches!(k, ToolKind::Edit | ToolKind::Other(_) | ToolKind::Move), Some(&real)) {
+                    self.activity.confirm(claimed, eid);
+                }
+                self.conn.respond(
+                    &id,
+                    Ok(json!({ "_meta": { "ferrum": { "savedToDisk": false, "note": "applied to the editor buffer as unsaved changes; the file on disk is unchanged until the user saves" } } })),
+                );
+            }
+            Err(e @ HostError::Stale { .. }) => self.conn.respond(&id, Err(RpcError::new(codes::INVALID_PARAMS, e.to_string()))),
+            Err(e) => self.conn.respond(&id, Err(RpcError::new(codes::INTERNAL_ERROR, e.to_string()))),
+        }
+    }
+
+    fn do_command(&mut self, id: Id, p: TerminalCreateParams, facts: CommandFacts, approval: Approval, host: &mut dyn Host) {
+        let now = self.now();
+        let turn = self.turn_of(&p.session_id).unwrap_or(TurnId(0));
+        let limit = p.output_byte_limit.unwrap_or(1 << 20).min(self.policy.config().limits.max_terminal_output);
+        let cmd = ApprovedCommand { argv: facts.argv.clone(), cwd: facts.cwd.clone(), env: p.env.clone(), output_byte_limit: limit };
+        match host.terminal_create(&cmd) {
+            Ok(ht) => {
+                let tid = format!("ferrum-term-{}", self.next_terminal);
+                self.next_terminal += 1;
+                let kind = Kind::Command {
+                    is_check: is_check_command(&facts.argv),
+                    argv: facts.argv,
+                    cwd: facts.cwd,
+                    approval: Some(approval),
+                    exit: None,
+                    started_ms: now,
+                    duration_ms: None,
+                    output_bytes: 0,
+                    truncated: false,
+                    output_fetches: 0,
+                    fetched_after_exit: false,
+                };
+                let eid = self.activity.push(turn, now, Status::Running, Provenance::Observed, kind, None, None);
+                if let Some((claimed, _)) = self.activity.active_tool_for(turn, &|k| matches!(k, ToolKind::Execute | ToolKind::Other(_)), None) {
+                    self.activity.confirm(claimed, eid);
+                }
+                self.terminals.insert(tid.clone(), Terminal { host: ht, session: p.session_id.clone(), entry: eid, started_ms: now, exited: false });
+                self.conn.respond(&id, Ok(json!({ "terminalId": tid })));
+            }
+            Err(e) => self.conn.respond(&id, Err(RpcError::new(codes::INTERNAL_ERROR, e.to_string()))),
+        }
+    }
+
+    fn terminal_op(&mut self, id: Id, method: &str, sid: &str, tid: &str, host: &mut dyn Host) {
+        let Some(t) = self.terminals.get(tid).filter(|t| t.session == sid) else {
+            return self.conn.respond(&id, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "unknown terminal")));
+        };
+        let (ht, entry) = (t.host, t.entry);
+        match method {
+            "terminal/output" => match host.terminal_output(ht) {
+                Ok(o) => {
+                    if let Some(x) = o.exit {
+                        self.note_exit(tid, x, host);
+                    }
+                    if let Some(e) = self.activity.get_mut(entry)
+                        && let Kind::Command { output_fetches, fetched_after_exit, output_bytes, truncated, .. } = &mut e.kind
+                    {
+                        *output_fetches += 1;
+                        *fetched_after_exit |= o.exit.is_some();
+                        *output_bytes = o.output.len() as u64;
+                        *truncated |= o.truncated;
+                    }
+                    let mut r = json!({ "output": o.output, "truncated": o.truncated });
+                    if let Some(x) = o.exit {
+                        r["exitStatus"] = json!({ "exitCode": x.code, "signal": x.signal.map(signal_name) });
+                    }
+                    self.conn.respond(&id, Ok(r));
+                }
+                Err(e) => self.conn.respond(&id, Err(RpcError::new(codes::INTERNAL_ERROR, e.to_string()))),
+            },
+            "terminal/wait_for_exit" => {
+                if let Some(e) = self.activity.get_mut(entry)
+                    && let Kind::Command { output_fetches, fetched_after_exit, .. } = &mut e.kind
+                {
+                    *output_fetches += 1;
+                    *fetched_after_exit = true;
+                }
+                self.waits.push((id, tid.to_string()));
+                self.check_waits(host);
+            }
+            "terminal/kill" => {
+                let r = host.terminal_kill(ht);
+                self.conn.respond(&id, r.map(|_| json!({})).map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string())));
+            }
+            _ => {
+                // release: kill if running, free, and answer any wait on it
+                if let Some(x) = host.terminal_exit(ht) {
+                    self.note_exit(tid, x, host);
+                } else {
+                    let _ = host.terminal_kill(ht);
+                    if let Some(e) = self.activity.get_mut(entry) {
+                        e.status = Status::Cancelled;
+                    }
+                }
+                let _ = host.terminal_release(ht);
+                self.terminals.remove(tid);
+                let waits: Vec<Id> = self.waits.iter().filter(|(_, t)| t == tid).map(|(i, _)| i.clone()).collect();
+                self.waits.retain(|(_, t)| t != tid);
+                for w in waits {
+                    self.conn.respond(&w, Err(RpcError::new(codes::RESOURCE_NOT_FOUND, "terminal released")));
+                }
+                self.conn.respond(&id, Ok(json!({})));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ disk observation
+
+    /// The app saw `path` change on disk (watcher / reload). If an agent turn is running
+    /// and one of its write-kind tool calls names that path (or names no path), returns
+    /// the context to attribute the reload to (`Author::Agent`, the turn's group) and
+    /// records an [`Provenance::ObservedDisk`] entry; otherwise `None` (an outside change).
+    /// This is how edits of agents that write files themselves (Claude Code, Codex) still
+    /// land in the op log as one revertable group per turn.
+    pub fn attribute_disk_change(&mut self, path: &Path) -> Option<(AgentId, GroupId, Option<String>)> {
+        let now = self.now();
+        let turn = self.turns.iter().rev().find(|t| t.is_running())?;
+        let (tid, group) = (turn.id, turn.group);
+        let (claimed, tool) = self
+            .activity
+            .active_tool_for(tid, &ToolKind::writes, Some(path))
+            .or_else(|| self.activity.claimed_write_of(tid, path))?;
+        let eid = self.activity.push(
+            tid,
+            now,
+            Status::Done,
+            Provenance::ObservedDisk,
+            Kind::DiskChange { path: path.to_path_buf() },
+            Some(Location { path: path.to_path_buf(), lines: None }),
+            None,
+        );
+        self.activity.confirm(claimed, eid);
+        Some((self.cfg.agent, group, Some(tool)))
+    }
+}
+
+/// Told to agents that use the client file system (session system prompt).
+pub const BUFFER_NOTE: &str = "You are running inside the Ferrum editor. Files you write with fs/write_text_file are applied to the user's open editor buffers as unsaved changes for review; they are NOT on disk until the user saves. Commands you run see the files on disk. Read files with fs/read_text_file to see the user's unsaved edits.";
+
+fn tool_verb(k: Option<&ToolKind>) -> &'static str {
+    match k {
+        Some(ToolKind::Read) => "read files",
+        Some(ToolKind::Edit) => "edit files",
+        Some(ToolKind::Delete) => "delete files",
+        Some(ToolKind::Move) => "move files",
+        Some(ToolKind::Search) => "search",
+        Some(ToolKind::Execute) => "run a command",
+        Some(ToolKind::Fetch) => "fetch from the network",
+        Some(ToolKind::SwitchMode) => "switch modes",
+        _ => "use a tool",
+    }
+}
+
+fn signal_name(s: i32) -> String {
+    match s {
+        1 => "SIGHUP".into(),
+        2 => "SIGINT".into(),
+        9 => "SIGKILL".into(),
+        15 => "SIGTERM".into(),
+        n => format!("signal {n}"),
+    }
+}
+
+/// Does an argv look like a test / build / type check?
+pub fn is_check_command(argv: &[String]) -> bool {
+    let prog = argv.first().and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str()).unwrap_or("").trim_end_matches(".exe");
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    let any = |xs: &[&str]| a.iter().any(|x| xs.contains(x));
+    match prog {
+        "cargo" => any(&["test", "build", "check", "clippy", "nextest", "b", "t", "c"]),
+        "npm" | "pnpm" | "yarn" | "bun" => any(&["test", "t", "build", "lint", "typecheck", "check"]) || a.windows(2).any(|w| w[0] == "run" && ["test", "build", "lint", "typecheck", "check"].contains(&w[1])),
+        "go" => any(&["test", "build", "vet"]),
+        "pytest" | "tox" | "nox" | "jest" | "vitest" | "mocha" | "tsc" | "mypy" | "pyright" | "ruff" | "eslint" | "make" | "ninja" | "ctest" | "mvn" | "gradle" | "gradlew" | "rspec" | "phpunit" => true,
+        "python" | "python3" => a.windows(2).any(|w| w[0] == "-m" && ["pytest", "unittest", "mypy", "tox"].contains(&w[1])),
+        "dotnet" => any(&["test", "build"]),
+        "cmake" => any(&["--build"]),
+        _ => false,
+    }
+}
+
+fn push_transcript(s: &mut SessionState, item: TranscriptItem, max: usize) {
+    let n = match &item {
+        TranscriptItem::User(t) => t.len(),
+        TranscriptItem::Agent { text, .. } | TranscriptItem::Thought { text, .. } => text.len(),
+        TranscriptItem::Tool(id) => id.len() + 64,
+    };
+    s.transcript_bytes += n;
+    s.transcript.push(item);
+    while s.transcript_bytes > max && s.transcript.len() > 1 {
+        let r = s.transcript.remove(0);
+        s.transcript_bytes -= match &r {
+            TranscriptItem::User(t) => t.len(),
+            TranscriptItem::Agent { text, .. } | TranscriptItem::Thought { text, .. } => text.len(),
+            TranscriptItem::Tool(id) => id.len() + 64,
+        };
+    }
+}
+
+fn append_message(s: &mut SessionState, message_id: Option<String>, text: &str, thought: bool, max: usize) {
+    if let Some(last) = s.transcript.last_mut() {
+        match last {
+            TranscriptItem::Agent { message_id: m, text: t } if !thought && *m == message_id => {
+                t.push_str(text);
+                s.transcript_bytes += text.len();
+                return;
+            }
+            TranscriptItem::Thought { message_id: m, text: t } if thought && *m == message_id => {
+                t.push_str(text);
+                s.transcript_bytes += text.len();
+                return;
+            }
+            _ => {}
+        }
+    }
+    let item = if thought { TranscriptItem::Thought { message_id, text: text.into() } } else { TranscriptItem::Agent { message_id, text: text.into() } };
+    push_transcript(s, item, max);
+}

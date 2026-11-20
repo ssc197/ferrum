@@ -11,6 +11,8 @@
 //! only inside the workspace folder, deletes go to the trash, renames rebind open
 //! documents, and an edit that deletes or overwrites across several files asks first.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::{LspState, Pending, PendingSave, TIMER_EDIT_JOB, TIMER_FORMAT_SAVE, TIMER_LIGHTBULB};
 use crate::commands::Provenance;
 use crate::docs::DocId;
@@ -27,8 +29,9 @@ use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, Size};
 use ferrum_lsp::lsp_types::{
     Command, DocumentChangeOperation, DocumentChanges, FormattingOptions, OneOf, Range, ResourceOp, TextEdit as LspEdit, WorkspaceEdit,
 };
-use ferrum_lsp::uri::uri_to_path;
-use ferrum_lsp::{ServerKey, ServerRequestId};
+use super::backend::ServerKey;
+use crate::host::HostPath;
+use ferrum_lsp::ServerRequestId;
 use ferrum_workspace::fsops;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -77,8 +80,38 @@ pub fn apply_text_edits(wb: &mut Workbench, doc: DocId, edits: &[LspEdit], expec
 #[derive(Clone, Debug)]
 enum Step {
     /// `version`: from `documentChanges` (must equal the version the server saw).
-    Text { path: PathBuf, edits: Vec<LspEdit>, version: Option<i32> },
-    Res(fsops::ResourceOp),
+    Text { path: HostPath, edits: Vec<LspEdit>, version: Option<i32> },
+    Res(HostOp),
+}
+
+/// A resource operation on the window's host: run locally by `fsops` on a worker, or by the
+/// remote server (`ResourceOpReq`, the same `fsops` there, contained in the same roots).
+#[derive(Clone, Debug)]
+enum HostOp {
+    Local(fsops::ResourceOp),
+    Remote(ferrum_remote::RemoteResourceOp),
+}
+
+impl HostOp {
+    fn paths(&self) -> Vec<HostPath> {
+        use ferrum_remote::RemoteResourceOp as R;
+        match self {
+            HostOp::Local(op) => op.paths().into_iter().map(|p| HostPath::Local(p.to_path_buf())).collect(),
+            HostOp::Remote(R::Create { path, .. } | R::Delete { path, .. }) => vec![HostPath::Remote(path.clone())],
+            HostOp::Remote(R::Rename { from, to, .. }) => vec![HostPath::Remote(from.clone()), HostPath::Remote(to.clone())],
+        }
+    }
+
+    /// Deletes something, or may replace an existing file (remote: an overwrite counts,
+    /// whether or not the target exists: it cannot be checked here without a round trip).
+    fn is_destructive(&self) -> bool {
+        use ferrum_remote::RemoteResourceOp as R;
+        match self {
+            HostOp::Local(op) => op.is_destructive(),
+            HostOp::Remote(R::Delete { .. }) => true,
+            HostOp::Remote(R::Create { overwrite, .. } | R::Rename { overwrite, .. }) => *overwrite,
+        }
+    }
 }
 
 /// Buffer version of every open file document when the request that produced an edit
@@ -88,14 +121,17 @@ pub type Snapshot = HashMap<DocId, u64>;
 
 /// The current versions of every open, loaded file document.
 pub fn snapshot(wb: &Workbench) -> Snapshot {
-    wb.docs.iter().filter(|d| d.is_ready() && !d.is_virtual() && d.path().is_some()).map(|d| (d.id, d.buffer.version())).collect()
+    wb.docs.iter().filter(|d| d.is_ready() && !d.is_virtual() && d.is_file()).map(|d| (d.id, d.buffer.version())).collect()
 }
 
 /// Byte replacements for one document.
 type Replacements = Vec<(std::ops::Range<usize>, String)>;
 
-/// The answer of a resource operation running on a worker.
-type OpReply = Receiver<Result<fsops::Applied, String>>;
+/// The answer of a resource operation: a local worker's channel, or the remote request id.
+enum OpReply {
+    Local(Receiver<Result<fsops::Applied, String>>),
+    Remote(u64),
+}
 
 /// A text edit this job applied (kept for the rollback).
 struct AppliedText {
@@ -119,7 +155,7 @@ struct AppliedText {
 /// the message says exactly what was and was not applied.
 pub struct EditJob {
     pub id: u64,
-    head: Vec<(PathBuf, Vec<LspEdit>, Option<i32>)>,
+    head: Vec<(HostPath, Vec<LspEdit>, Option<i32>)>,
     head_done: bool,
     tail: VecDeque<Step>,
     /// Who to answer (`workspace/applyEdit`).
@@ -131,15 +167,15 @@ pub struct EditJob {
     /// Author and group of every text edit of the job (one group across all its files).
     ctx: ferrum_text::oplog::EditContext,
     /// The workspace (or, without a folder, the server root) edits must stay inside.
-    roots: Vec<PathBuf>,
+    roots: Vec<HostPath>,
     /// Files outside `roots` / outside a trusted folder the user confirmed.
-    allowed_outside: Vec<PathBuf>,
+    allowed_outside: Vec<HostPath>,
     /// Documents this job opened, and their buffer version once loaded.
     opened: Vec<DocId>,
     loaded_at: HashMap<DocId, u64>,
     load_deadline: Instant,
     /// A tail file this job waits to load: (path, deadline).
-    waiting_open: Option<(PathBuf, Instant)>,
+    waiting_open: Option<(HostPath, Instant)>,
     /// A resource operation running on a worker (and its description).
     waiting_op: Option<(OpReply, String, Instant)>,
     applied_texts: Vec<AppliedText>,
@@ -147,8 +183,12 @@ pub struct EditJob {
     errors: Vec<String>,
 }
 
-fn res_op(op: &ResourceOp) -> Option<fsops::ResourceOp> {
-    Some(match op {
+fn res_op(op: &ResourceOp, remote: bool) -> Option<HostOp> {
+    if remote {
+        return remote_res_op(op).map(HostOp::Remote);
+    }
+    let uri_to_path = |u: &ferrum_lsp::lsp_types::Uri| ferrum_lsp::uri::uri_to_path(u);
+    Some(HostOp::Local(match op {
         ResourceOp::Create(c) => {
             let o = c.options.as_ref();
             fsops::ResourceOp::Create {
@@ -174,20 +214,54 @@ fn res_op(op: &ResourceOp) -> Option<fsops::ResourceOp> {
                 ignore_if_not_exists: o.and_then(|o| o.ignore_if_not_exists).unwrap_or(false),
             }
         }
+    }))
+}
+
+/// The same operation on remote paths (the server's file URIs).
+fn remote_res_op(op: &ResourceOp) -> Option<ferrum_remote::RemoteResourceOp> {
+    use ferrum_remote::RemoteResourceOp as R;
+    let rp = |u: &ferrum_lsp::lsp_types::Uri| super::backend::host_path_of(u, true).and_then(|p| p.as_remote().cloned());
+    Some(match op {
+        ResourceOp::Create(c) => {
+            let o = c.options.as_ref();
+            R::Create { path: rp(&c.uri)?, overwrite: o.and_then(|o| o.overwrite).unwrap_or(false), ignore_if_exists: o.and_then(|o| o.ignore_if_exists).unwrap_or(false) }
+        }
+        ResourceOp::Rename(r) => {
+            let o = r.options.as_ref();
+            R::Rename {
+                from: rp(&r.old_uri)?,
+                to: rp(&r.new_uri)?,
+                overwrite: o.and_then(|o| o.overwrite).unwrap_or(false),
+                ignore_if_exists: o.and_then(|o| o.ignore_if_exists).unwrap_or(false),
+            }
+        }
+        ResourceOp::Delete(d) => {
+            let o = d.options.as_ref();
+            R::Delete { path: rp(&d.uri)?, recursive: o.and_then(|o| o.recursive).unwrap_or(false), ignore_if_not_exists: o.and_then(|o| o.ignore_if_not_exists).unwrap_or(false) }
+        }
     })
 }
 
-fn describe_op(op: &fsops::ResourceOp) -> String {
-    let n = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+fn describe_op(op: &HostOp) -> String {
+    let p = op.paths();
+    let n = |i: usize| p.get(i).map(|p| p.file_name().unwrap_or_else(|| p.display())).unwrap_or_default();
+    use ferrum_remote::RemoteResourceOp as R;
     match op {
-        fsops::ResourceOp::Create { path, .. } => format!("create {}", n(path)),
-        fsops::ResourceOp::Rename { from, to, .. } => format!("rename {} to {}", n(from), n(to)),
-        fsops::ResourceOp::Delete { path, .. } => format!("delete {}", n(path)),
+        HostOp::Local(fsops::ResourceOp::Create { .. }) | HostOp::Remote(R::Create { .. }) => format!("create {}", n(0)),
+        HostOp::Local(fsops::ResourceOp::Rename { .. }) | HostOp::Remote(R::Rename { .. }) => format!("rename {} to {}", n(0), n(1)),
+        HostOp::Local(fsops::ResourceOp::Delete { .. }) | HostOp::Remote(R::Delete { .. }) => format!("delete {}", n(0)),
     }
 }
 
-/// Steps of `edit` in order. `documentChanges` wins over `changes`.
-fn steps_of(edit: &WorkspaceEdit) -> Result<Vec<Step>, String> {
+/// Display strings of host paths (dialogs list them).
+fn shown(p: &[HostPath]) -> Vec<String> {
+    p.iter().map(HostPath::display).collect()
+}
+
+/// Steps of `edit` in order. `documentChanges` wins over `changes` (LSP spec). `remote`: the
+/// URIs are the remote host's (see `backend`).
+fn steps_of(edit: &WorkspaceEdit, remote: bool) -> Result<Vec<Step>, String> {
+    let uri_to_path = |u: &ferrum_lsp::lsp_types::Uri| super::backend::host_path_of(u, remote);
     let edits_of = |v: &[OneOf<LspEdit, ferrum_lsp::lsp_types::AnnotatedTextEdit>]| -> Vec<LspEdit> {
         v.iter()
             .map(|x| match x {
@@ -211,7 +285,7 @@ fn steps_of(edit: &WorkspaceEdit) -> Result<Vec<Step>, String> {
             for op in ops {
                 match op {
                     DocumentChangeOperation::Edit(e) => out.push(text(e)?),
-                    DocumentChangeOperation::Op(r) => out.push(Step::Res(res_op(r).ok_or("unsupported URI in a resource operation")?)),
+                    DocumentChangeOperation::Op(r) => out.push(Step::Res(res_op(r, remote).ok_or("unsupported URI in a resource operation")?)),
                 }
             }
         }
@@ -230,8 +304,8 @@ fn steps_of(edit: &WorkspaceEdit) -> Result<Vec<Step>, String> {
 }
 
 /// The open, loaded document for `path`.
-fn open_doc(wb: &Workbench, path: &Path) -> Option<DocId> {
-    wb.docs.by_path(path).filter(|id| wb.docs.get(*id).is_some_and(|d| d.is_ready() && !d.is_virtual()))
+fn open_doc(wb: &Workbench, path: &HostPath) -> Option<DocId> {
+    wb.docs.by_host_path(path).filter(|id| wb.docs.get(*id).is_some_and(|d| d.is_ready() && !d.is_virtual()))
 }
 
 /// Buffer version an edit for `doc` must match for a `documentChanges` entry with a
@@ -252,8 +326,8 @@ fn expected_for(wb: &Workbench, doc: DocId, version: Option<i32>) -> Result<Opti
 
 /// The roots a server's edit must stay inside: the open folder, else the root of the
 /// server that produced it.
-fn edit_roots(wb: &Workbench, primary: Option<(DocId, u64)>, reply: Option<&(ServerKey, ServerRequestId)>) -> Vec<PathBuf> {
-    if let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()) {
+fn edit_roots(wb: &Workbench, primary: Option<(DocId, u64)>, reply: Option<&(ServerKey, ServerRequestId)>) -> Vec<HostPath> {
+    if let Some(root) = wb.workspace.as_ref().map(|w| w.root.clone()) {
         return vec![root];
     }
     if let Some((k, _)) = reply {
@@ -267,7 +341,29 @@ fn edit_roots(wb: &Workbench, primary: Option<(DocId, u64)>, reply: Option<&(Ser
 /// the final one included for text edits: they write through it) at the time of the
 /// operation and must lie inside `roots` and in a trusted location. Returns the resolved
 /// path or why not.
-pub fn contained(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+fn contained(path: &HostPath, roots: &[HostPath]) -> Result<HostPath, String> {
+    match path {
+        HostPath::Local(p) => {
+            let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.as_local().map(Path::to_path_buf)).collect();
+            contained_local(p, &roots).map(HostPath::Local)
+        }
+        // A remote path is decided on its normalized text (the server resolves symlinks when
+        // a document loads: its canonical path is what is checked once open; resource
+        // operations are checked again, resolved, by `fsops` on the server). Remote roots
+        // exist only for a trusted folder (no language server runs otherwise).
+        HostPath::Remote(r) => {
+            let n = HostPath::Remote(crate::host::path::normalize_remote(r));
+            if roots.iter().any(|root| root.is_remote() && n.starts_with(root) && n != *root) {
+                Ok(n)
+            } else {
+                Err(format!("{} is outside the workspace", n.display()))
+            }
+        }
+    }
+}
+
+/// The local containment check (see [`contained`]).
+pub fn contained_local(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     // Windows: decided on the text first: a device / stream path is never a file, and a
     // path on another drive or share is not touched at all (resolving a UNC path would
     // authenticate to that server).
@@ -288,11 +384,11 @@ pub fn contained(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-fn outside_ok(job: &EditJob, path: &Path) -> Result<(), String> {
+fn outside_ok(job: &EditJob, path: &HostPath) -> Result<(), String> {
     match contained(path, &job.roots) {
         Ok(_) => Ok(()),
         Err(e) => {
-            let n = crate::docs::normalize_path(path);
+            let n = path.normalized();
             if job.allowed_outside.contains(&n) { Ok(()) } else { Err(e) }
         }
     }
@@ -330,17 +426,17 @@ pub fn apply_workspace_edit_at(
         wb.notify(Level::Warning, &format!("Could not apply {label}: {why}. Nothing was changed."));
         false
     };
-    let steps = match steps_of(edit) {
+    let steps = match steps_of(edit, wb.host.is_remote()) {
         Ok(s) => s,
         Err(e) => return refuse(wb, reply, e),
     };
     // Up-front checks: resource operations stay inside the workspace (they are checked again
     // at the time they run); text edits outside it need the user's confirmation.
     let roots = edit_roots(wb, primary, reply.as_ref());
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut outside: Vec<PathBuf> = Vec::new();
-    let mut sensitive: Vec<PathBuf> = Vec::new();
-    let mut linked: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<HostPath> = Vec::new();
+    let mut outside: Vec<HostPath> = Vec::new();
+    let mut sensitive: Vec<HostPath> = Vec::new();
+    let mut linked: Vec<HostPath> = Vec::new();
     let mut destructive = false;
     let mut first_res = None;
     for (i, st) in steps.iter().enumerate() {
@@ -350,17 +446,17 @@ pub fn apply_workspace_edit_at(
                 // The same containment check as text edits (fully resolved, trusted, inside
                 // the roots); `fsops::apply` checks again when the operation runs.
                 for p in op.paths() {
-                    if let Err(e) = contained(p, &roots) {
+                    if let Err(e) = contained(&p, &roots) {
                         return refuse(wb, reply, e);
                     }
-                    files.push(p.to_path_buf());
+                    files.push(p);
                 }
                 if let Some(why) = removes_repository(op, &roots) {
                     return refuse(wb, reply, why);
                 }
                 for p in op.paths() {
-                    if in_sensitive_dir(p, &roots) {
-                        sensitive.push(crate::docs::normalize_path(p));
+                    if in_sensitive_dir(&p, &roots) {
+                        sensitive.push(p.normalized());
                     }
                 }
                 destructive |= op.is_destructive();
@@ -368,13 +464,13 @@ pub fn apply_workspace_edit_at(
             Step::Text { path, version, .. } => {
                 files.push(path.clone());
                 if contained(path, &roots).is_err() {
-                    outside.push(crate::docs::normalize_path(path));
+                    outside.push(path.normalized());
                 }
                 if in_sensitive_dir(path, &roots) {
-                    sensitive.push(crate::docs::normalize_path(path));
+                    sensitive.push(path.normalized());
                 }
-                if hard_linked(path) {
-                    linked.push(crate::docs::normalize_path(path));
+                if path.as_local().is_some_and(hard_linked) {
+                    linked.push(path.normalized());
                 }
                 if first_res.is_none() && version.is_some_and(|v| v >= 0) && open_doc(wb, path).is_none() {
                     return refuse(wb, reply, format!("{} is not open (the edit names a version)", path.display()));
@@ -532,7 +628,21 @@ fn extra_sensitive_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// internals, hooks; workspace configuration), the real git directory a `.git` file names,
 /// or a configured hooks directory? Names compare case-insensitively. Compared lexically
 /// AND on the resolved path.
-fn in_sensitive_dir(path: &Path, roots: &[PathBuf]) -> bool {
+fn in_sensitive_dir(path: &HostPath, roots: &[HostPath]) -> bool {
+    match path {
+        HostPath::Local(p) => {
+            let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.as_local().map(Path::to_path_buf)).collect();
+            in_sensitive_dir_local(p, &roots)
+        }
+        // Remote: lexically (names compared case-insensitively, like local).
+        HostPath::Remote(_) => {
+            let n = path.normalized();
+            roots.iter().any(|r| n.relative_to(r).is_some_and(|rel| rel.split('/').any(|c| c.eq_ignore_ascii_case(".git") || c.eq_ignore_ascii_case(".vscode"))))
+        }
+    }
+}
+
+fn in_sensitive_dir_local(path: &Path, roots: &[PathBuf]) -> bool {
     let extra = extra_sensitive_dirs(roots);
     let check = |p: &Path| {
         use ferrum_platform::paths::{starts_with, strip_prefix};
@@ -546,7 +656,13 @@ fn in_sensitive_dir(path: &Path, roots: &[PathBuf]) -> bool {
 /// A resource operation that would delete (or move away) a workspace root's `.git`, or a
 /// folder containing it, or replace it (a Rename / Create with `overwrite` whose target is
 /// `.git`, or a folder containing it): refused outright.
-fn removes_repository(op: &fsops::ResourceOp, roots: &[PathBuf]) -> Option<String> {
+fn removes_repository(op: &HostOp, roots: &[HostPath]) -> Option<String> {
+    let op = match op {
+        HostOp::Local(op) => op,
+        HostOp::Remote(r) => return removes_remote_repository(r, roots),
+    };
+    let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.as_local().map(Path::to_path_buf)).collect();
+    let roots = &roots[..];
     let mut targets: Vec<(&PathBuf, &str)> = Vec::new();
     match op {
         fsops::ResourceOp::Delete { path, .. } => targets.push((path, "remove")),
@@ -576,6 +692,41 @@ fn removes_repository(op: &fsops::ResourceOp, roots: &[PathBuf]) -> Option<Strin
     })
 }
 
+#[cfg(test)]
+fn removes_repository_local(op: &fsops::ResourceOp, roots: &[PathBuf]) -> Option<String> {
+    let roots: Vec<HostPath> = roots.iter().cloned().map(HostPath::Local).collect();
+    removes_repository(&HostOp::Local(op.clone()), &roots)
+}
+
+/// [`removes_repository`] for a remote operation: lexical (the target is `<root>/.git`, in
+/// any letter case, or a folder containing it).
+fn removes_remote_repository(op: &ferrum_remote::RemoteResourceOp, roots: &[HostPath]) -> Option<String> {
+    use ferrum_remote::RemoteResourceOp as R;
+    let mut targets: Vec<(&ferrum_remote::RemotePath, &str)> = Vec::new();
+    match op {
+        R::Delete { path, .. } => targets.push((path, "remove")),
+        R::Rename { from, to, overwrite, .. } => {
+            targets.push((from, "remove"));
+            if *overwrite {
+                targets.push((to, "replace"));
+            }
+        }
+        R::Create { path, overwrite, .. } => {
+            if *overwrite {
+                targets.push((path, "replace"));
+            }
+        }
+    }
+    targets.into_iter().find_map(|(t, verb)| {
+        let t = HostPath::Remote(crate::host::path::normalize_remote(t));
+        roots.iter().find_map(|r| {
+            let git = r.join(".git");
+            let named = t.parent().as_ref() == Some(r) && t.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git"));
+            (git.starts_with(&t) || named).then(|| format!("it would {verb} the repository {} (refused)", crate::pathfmt::escape(&git.display())))
+        })
+    })
+}
+
 /// An existing file with more than one hard link: writing it changes the other names too
 /// (possibly outside the workspace).
 fn hard_linked(path: &Path) -> bool {
@@ -590,13 +741,13 @@ fn sensitive_git_name(n: &std::ffi::OsStr) -> bool {
 /// One confirmation a workspace edit needs before it runs.
 enum Ask {
     /// Text edits outside the workspace.
-    Outside(Vec<PathBuf>),
+    Outside(Vec<HostPath>),
     /// Anything under `.git/**` or `.vscode/**`.
-    Sensitive(Vec<PathBuf>),
+    Sensitive(Vec<HostPath>),
     /// Text edits of files with several hard links.
-    HardLinked(Vec<PathBuf>),
+    HardLinked(Vec<HostPath>),
     /// Deletes / overwrites across several files.
-    Destructive(Vec<PathBuf>),
+    Destructive(Vec<HostPath>),
 }
 
 /// Ask the `asks` one after another (each lists its paths: escaped, middle-truncated,
@@ -613,25 +764,25 @@ fn confirm_job(wb: &mut Workbench, cx: &mut Cx, mut job: EditJob, mut asks: Vec<
     let (message, detail) = match &ask {
         Ask::Outside(p) => (
             format!("'{label}' changes {} file{} outside the workspace. Apply it?", p.len(), plural(p.len())),
-            format!("{}\nThese files are not in a trusted workspace folder.", crate::pathfmt::path_lines(p, 6)),
+            format!("{}\nThese files are not in a trusted workspace folder.", crate::pathfmt::path_lines(&shown(p), 6)),
         ),
         Ask::Sensitive(p) => (
             format!("'{label}' changes {} file{} in .git or .vscode. Apply it?", p.len(), plural(p.len())),
             format!(
                 "{}\nRepository internals (hooks, config) and workspace settings can make programs run.",
-                crate::pathfmt::path_lines(p, 6)
+                crate::pathfmt::path_lines(&shown(p), 6)
             ),
         ),
         Ask::HardLinked(p) => (
             format!("'{label}' changes {} file{} with other hard links. Apply it?", p.len(), plural(p.len())),
             format!(
                 "{}\nThe same file is also reachable under another name (possibly outside the workspace); that copy changes too.",
-                crate::pathfmt::path_lines(p, 6)
+                crate::pathfmt::path_lines(&shown(p), 6)
             ),
         ),
         Ask::Destructive(p) => (
             format!("'{label}' deletes or overwrites files across {} files. Apply it?", p.len()),
-            format!("{}\nDeleted and overwritten files go to the trash.", crate::pathfmt::path_lines(p, 6)),
+            format!("{}\nDeleted and overwritten files go to the trash.", crate::pathfmt::path_lines(&shown(p), 6)),
         ),
     };
     if let Ask::Outside(p) = &ask {
@@ -727,7 +878,7 @@ fn finish(wb: &mut Workbench, job: &mut EditJob) {
     } else {
         let not: Vec<String> = job.tail.iter().map(|s| match s {
             Step::Res(op) => describe_op(op),
-            Step::Text { path, .. } => format!("edits in {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            Step::Text { path, .. } => format!("edits in {}", path.file_name().unwrap_or_default()),
         }).collect();
         partial_message(&job.label, &why, &applied, &not)
     };
@@ -787,10 +938,14 @@ fn fail(wb: &mut Workbench, job: &mut EditJob, why: String) -> bool {
 fn advance_head(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> Option<bool> {
     // 1. Every named document open and loaded.
     let mut waiting = false;
-    let paths: Vec<PathBuf> = job.head.iter().map(|(p, ..)| crate::docs::normalize_path(p)).collect();
+    let paths: Vec<HostPath> = job.head.iter().map(|(p, ..)| p.normalized()).collect();
     for p in &paths {
-        match wb.docs.by_path(p).and_then(|id| wb.docs.get(id).map(|d| (id, d.load.clone()))) {
+        match wb.docs.by_host_path(p).and_then(|id| wb.docs.get(id).map(|d| (id, d.load.clone()))) {
             Some((id, crate::docs::LoadState::Ready)) => {
+                // A remote file opened for the edit that turned out not to exist.
+                if job.opened.contains(&id) && wb.docs.get(id).is_some_and(|d| d.is_remote() && d.disk.is_none() && !d.is_dirty()) {
+                    return Some(fail(wb, job, format!("{} does not exist", p.display())));
+                }
                 if job.opened.contains(&id) && !job.loaded_at.contains_key(&id) {
                     let v = wb.docs.get(id).map(|d| d.buffer.version()).unwrap_or(0);
                     job.loaded_at.insert(id, v);
@@ -802,11 +957,11 @@ fn advance_head(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> Option<bo
                 if let Err(e) = outside_ok(job, p) {
                     return Some(fail(wb, job, e));
                 }
-                if !p.is_file() {
+                if p.as_local().is_some_and(|l| !l.is_file()) {
                     return Some(fail(wb, job, format!("{} does not exist", p.display())));
                 }
                 open_in_background(wb, cx, p);
-                match wb.docs.by_path(p) {
+                match wb.docs.by_host_path(p) {
                     Some(id) => {
                         job.opened.push(id);
                         waiting = true;
@@ -830,7 +985,7 @@ fn advance_head(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> Option<bo
             return Some(fail(wb, job, format!("could not open {}", path.display())));
         };
         let (cur, title, dirty, real) = match wb.docs.get(doc) {
-            Some(d) => (d.buffer.version(), d.title(), d.is_dirty(), d.path().map(Path::to_path_buf).unwrap_or_else(|| norm.clone())),
+            Some(d) => (d.buffer.version(), d.title(), d.is_dirty(), d.host_path().unwrap_or_else(|| norm.clone())),
             None => continue,
         };
         // Containment on the resolved real path, now.
@@ -917,15 +1072,33 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
         }
     }
     // A resource operation in flight.
-    if let Some((rx, what, deadline)) = &job.waiting_op {
-        match rx.try_recv() {
+    if let Some((reply, what, deadline)) = &job.waiting_op {
+        let got = match reply {
+            OpReply::Local(rx) => rx.try_recv().map(|r| {
+                r.map(|a| match a {
+                    fsops::Applied::Renamed { from, to } => Some((HostPath::Local(from), Some(HostPath::Local(to)))),
+                    fsops::Applied::Deleted(p) => Some((HostPath::Local(p), None)),
+                    fsops::Applied::Created(_) | fsops::Applied::Skipped => None,
+                })
+            }),
+            OpReply::Remote(id) => match wb.docs.take_remote_resource_result(*id) {
+                Some(r) => Ok(r.map(|a| match a {
+                    ferrum_remote::ResourceApplied::Renamed { from, to } => Some((HostPath::Remote(from), Some(HostPath::Remote(to)))),
+                    ferrum_remote::ResourceApplied::Deleted(p) => Some((HostPath::Remote(p), None)),
+                    _ => None,
+                })),
+                None if wb.docs.remote_generation().is_none() => Err(crossbeam_channel::TryRecvError::Disconnected),
+                None => Err(crossbeam_channel::TryRecvError::Empty),
+            },
+        };
+        match got {
             Ok(Ok(applied)) => {
                 job.done_ops.push(what.clone());
                 job.waiting_op = None;
                 match applied {
-                    fsops::Applied::Renamed { from, to } => wb.files_moved(&from, &to),
-                    fsops::Applied::Deleted(p) => wb.files_deleted(&p),
-                    fsops::Applied::Created(_) | fsops::Applied::Skipped => {}
+                    Some((from, Some(to))) => wb.host_files_moved(&from, &to),
+                    Some((p, None)) => wb.host_files_deleted(&p),
+                    None => {}
                 }
             }
             Ok(Err(e)) => {
@@ -950,22 +1123,35 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
         match step {
             Step::Res(op) => {
                 job.tail.pop_front();
-                let roots = job.roots.clone();
-                let (tx, rx) = crossbeam_channel::bounded(1);
-                let waker = wb.waker.clone();
                 let what = describe_op(&op);
-                let spawned = std::thread::Builder::new().name("ferrum-lsp-fsop".into()).spawn(move || {
-                    let _ = tx.send(fsops::apply(&op, &roots));
-                    waker();
-                });
-                if spawned.is_err() {
-                    return fail(wb, job, "cannot start a worker thread".into());
+                match op {
+                    HostOp::Local(op) => {
+                        let roots: Vec<PathBuf> = job.roots.iter().filter_map(|r| r.as_local().map(Path::to_path_buf)).collect();
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let waker = wb.waker.clone();
+                        let spawned = std::thread::Builder::new().name("ferrum-lsp-fsop".into()).spawn(move || {
+                            let _ = tx.send(fsops::apply(&op, &roots));
+                            waker();
+                        });
+                        if spawned.is_err() {
+                            return fail(wb, job, "cannot start a worker thread".into());
+                        }
+                        job.waiting_op = Some((OpReply::Local(rx), what, Instant::now() + OP_WAIT));
+                    }
+                    // Executed by the server (contained in the same roots, checked again there
+                    // at the moment of the operation; deletes to the distro's trash).
+                    HostOp::Remote(op) => {
+                        let roots: Vec<ferrum_remote::RemotePath> = job.roots.iter().filter_map(|r| r.as_remote().cloned()).collect();
+                        match wb.docs.remote_resource_op(&op, &roots) {
+                            Some(id) => job.waiting_op = Some((OpReply::Remote(id), what, Instant::now() + OP_WAIT)),
+                            None => return fail(wb, job, format!("not connected to {}", wb.host.label())),
+                        }
+                    }
                 }
-                job.waiting_op = Some((rx, what, Instant::now() + OP_WAIT));
                 return false;
             }
             Step::Text { path, edits, version } => {
-                let norm = crate::docs::normalize_path(&path);
+                let norm = path.normalized();
                 if let Err(e) = outside_ok(job, &norm) {
                     return fail(wb, job, e);
                 }
@@ -991,7 +1177,7 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                     }
                     None => match &job.waiting_open {
                         Some((p, deadline)) if *p == norm => {
-                            if Instant::now() > *deadline || wb.docs.by_path(&norm).and_then(|id| wb.docs.get(id)).is_some_and(|d| !d.is_ready() && d.load != crate::docs::LoadState::Loading) {
+                            if Instant::now() > *deadline || wb.docs.by_host_path(&norm).and_then(|id| wb.docs.get(id)).is_some_and(|d| !d.is_ready() && d.load != crate::docs::LoadState::Loading) {
                                 job.waiting_open = None;
                                 return fail(wb, job, format!("could not open {}", path.display()));
                             }
@@ -1000,7 +1186,7 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                         _ => {
                             open_in_background(wb, cx, &norm);
                             job.waiting_open = Some((norm, Instant::now() + OPEN_WAIT));
-                            if wb.docs.by_path(&path).is_none_or(|id| wb.docs.get(id).is_none_or(|d| !d.is_ready())) {
+                            if wb.docs.by_host_path(&path).is_none_or(|id| wb.docs.get(id).is_none_or(|d| !d.is_ready())) {
                                 return false;
                             }
                         }
@@ -1013,12 +1199,12 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
 }
 
 /// Open `path` in a tab without moving focus or the active editor.
-fn open_in_background(wb: &mut Workbench, cx: &mut Cx, path: &Path) {
+fn open_in_background(wb: &mut Workbench, cx: &mut Cx, path: &HostPath) {
     let g = wb.active_group;
     let prev = wb.active_view().map(|v| v.id);
     let focus = wb.focus;
     wb.lsp.0.borrow_mut().nav.suppress = true;
-    wb.open_file(cx, path, OpenOptions { preview: false, focus: false, ..Default::default() });
+    wb.open_host_file(cx, path, OpenOptions { preview: false, focus: false, ..Default::default() });
     wb.lsp.0.borrow_mut().nav.suppress = false;
     if let Some(v) = prev
         && let Some(i) = wb.groups.get(g).and_then(|gr| gr.index_of_view(v))
@@ -1643,20 +1829,20 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("evil")).unwrap();
         let roots = vec![root.clone()];
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join(".git"), true), &roots).is_some());
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join(".GIT"), true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join(".git"), true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join(".GIT"), true), &roots).is_some());
         let create = |p: PathBuf, overwrite| ResourceOp::Create { path: p, overwrite, ignore_if_exists: false };
-        assert!(removes_repository(&create(root.join(".git"), true), &roots).is_some());
-        assert!(removes_repository(&create(root.join(".Git"), true), &roots).is_some());
+        assert!(removes_repository_local(&create(root.join(".git"), true), &roots).is_some());
+        assert!(removes_repository_local(&create(root.join(".Git"), true), &roots).is_some());
         // Replacing a folder that contains the repository.
-        assert!(removes_repository(&rename(&root.join("evil"), &root, true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root, true), &roots).is_some());
         // Not refused: no overwrite, other targets, a file inside .git (that one is confirmed).
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join("other"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join(".git/hooks/pre-commit"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join("a.rs"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join(".gitignore"), true), &roots).is_none());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join("other"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join(".git/hooks/pre-commit"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join("a.rs"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join(".gitignore"), true), &roots).is_none());
         // Moving the repository away stays refused.
-        assert!(removes_repository(&rename(&root.join(".git"), &root.join("moved"), false), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join(".git"), &root.join("moved"), false), &roots).is_some());
     }
 
     /// Review ce_h: the git directory a `.git` file names and a configured `core.hooksPath`
@@ -1668,26 +1854,26 @@ mod tests {
         let root = ferrum_platform::paths::canonicalize(d.path()).unwrap();
         let roots = vec![root.clone()];
         // Plain directory: any case.
-        assert!(in_sensitive_dir(&root.join(".GIT/hooks/pre-commit"), &roots));
-        assert!(in_sensitive_dir(&root.join(".VsCode/settings.json"), &roots));
-        assert!(!in_sensitive_dir(&root.join("src/.github/x"), &roots));
+        assert!(in_sensitive_dir_local(&root.join(".GIT/hooks/pre-commit"), &roots));
+        assert!(in_sensitive_dir_local(&root.join(".VsCode/settings.json"), &roots));
+        assert!(!in_sensitive_dir_local(&root.join("src/.github/x"), &roots));
         // `.git` is a FILE naming the real directory (worktree / submodule layout).
         std::fs::create_dir_all(root.join("gd/hooks")).unwrap();
         std::fs::write(root.join(".git"), "gitdir: gd\n").unwrap();
-        assert!(in_sensitive_dir(&root.join("gd/hooks/pre-commit"), &roots), "the real git dir");
-        assert!(in_sensitive_dir(&root.join("gd/config"), &roots));
-        assert!(!in_sensitive_dir(&root.join("src/main.rs"), &roots));
+        assert!(in_sensitive_dir_local(&root.join("gd/hooks/pre-commit"), &roots), "the real git dir");
+        assert!(in_sensitive_dir_local(&root.join("gd/config"), &roots));
+        assert!(!in_sensitive_dir_local(&root.join("src/main.rs"), &roots));
         // core.hooksPath inside the workspace (in the real git dir's config).
         std::fs::create_dir_all(root.join("tools/hooks")).unwrap();
         std::fs::write(root.join("gd/config"), "[core]\n\thooksPath = tools/hooks\n").unwrap();
-        assert!(in_sensitive_dir(&root.join("tools/hooks/pre-commit"), &roots), "configured hooks dir");
-        assert!(!in_sensitive_dir(&root.join("tools/other.sh"), &roots));
+        assert!(in_sensitive_dir_local(&root.join("tools/hooks/pre-commit"), &roots), "configured hooks dir");
+        assert!(!in_sensitive_dir_local(&root.join("tools/other.sh"), &roots));
         // Same through a normal `.git` directory's config.
         let d2 = tempfile::tempdir().unwrap();
         let r2 = ferrum_platform::paths::canonicalize(d2.path()).unwrap();
         std::fs::create_dir_all(r2.join(".git")).unwrap();
         std::fs::write(r2.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n[core]\n\thookspath = \"ci/hooks\"\n").unwrap();
-        assert!(in_sensitive_dir(&r2.join("ci/hooks/post-merge"), std::slice::from_ref(&r2)));
+        assert!(in_sensitive_dir_local(&r2.join("ci/hooks/post-merge"), std::slice::from_ref(&r2)));
         assert_eq!(hooks_path_of("[remote \"core\"]\n\thooksPath = x\n"), None);
         assert_eq!(hooks_path_of("[core]\n\thooksPath = a\n"), Some("a".to_string()));
     }

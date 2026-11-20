@@ -27,7 +27,7 @@ use lsp_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use client::LspClient;
+pub use client::{LspClient, Requests};
 pub use program::{ProgramError, resolve_program};
 pub use resource::{Activity, CpuRunaway, MemoryMetric, ResourceLimits, ResourceUsage};
 pub use manager::{

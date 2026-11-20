@@ -99,6 +99,8 @@ struct Inner {
     trace: Mutex<Vec<&'static str>>,
     /// Messages sent plus received (monotonic): the supervisor's "is it busy" signal.
     activity: AtomicU64,
+    /// Called on every message sent or received (the supervisor's `touch`).
+    activity_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Open `$/progress` tokens.
     progress: Mutex<HashSet<String>>,
     /// Process tree seen by the last measurement; used to find leftovers after the kill.
@@ -353,6 +355,7 @@ impl LspClient {
             start_time: ferrum_platform::process::process_start_time(pid),
             trace: Mutex::new(Vec::new()),
             activity: AtomicU64::new(0),
+            activity_hook: Mutex::new(None),
             progress: Mutex::new(HashSet::new()),
             members: Mutex::new(Vec::new()),
         });
@@ -522,164 +525,6 @@ impl LspClient {
         )));
     }
 
-    // ---- convenience requests --------------------------------------------
-    // Decode with `decode_result::<lsp_types::request::X>(&result)`.
-
-    fn doc_pos(uri: &Uri, pos: Position) -> Value {
-        json!({"textDocument": {"uri": uri}, "position": pos})
-    }
-
-    /// `textDocument/completion`. Supersedes an older completion for `uri`.
-    /// Decode as `lsp_types::request::Completion`.
-    pub fn completion(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.completion_with_context(uri, pos, None, None)
-    }
-
-    pub fn completion_with_context(
-        &self,
-        uri: &Uri,
-        pos: Position,
-        trigger_kind: Option<u32>,
-        trigger_character: Option<&str>,
-    ) -> RequestId {
-        let mut p = Self::doc_pos(uri, pos);
-        if let Some(k) = trigger_kind {
-            p["context"] = json!({"triggerKind": k, "triggerCharacter": trigger_character});
-        }
-        self.request_raw_superseding("textDocument/completion", uri.as_str(), p)
-    }
-
-    /// `completionItem/resolve`. Decode as `ResolveCompletionItem`.
-    pub fn completion_resolve(&self, item: &lsp_types::CompletionItem) -> RequestId {
-        self.request_raw("completionItem/resolve", serde_json::to_value(item).unwrap_or_default())
-    }
-
-    /// Decode as `HoverRequest`.
-    pub fn hover(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/hover", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `SignatureHelpRequest`.
-    pub fn signature_help(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/signatureHelp", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `GotoDefinition` (`GotoDefinitionResponse`).
-    pub fn definition(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/definition", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `GotoTypeDefinition`.
-    pub fn type_definition(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/typeDefinition", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `GotoImplementation`.
-    pub fn implementation(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/implementation", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `GotoDeclaration`.
-    pub fn declaration(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/declaration", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `References` (`Option<Vec<Location>>`).
-    pub fn references(&self, uri: &Uri, pos: Position, include_declaration: bool) -> RequestId {
-        let mut p = Self::doc_pos(uri, pos);
-        p["context"] = json!({"includeDeclaration": include_declaration});
-        self.request_raw("textDocument/references", p)
-    }
-
-    /// Decode as `DocumentSymbolRequest`.
-    pub fn document_symbol(&self, uri: &Uri) -> RequestId {
-        self.request_raw_superseding(
-            "textDocument/documentSymbol",
-            uri.as_str(),
-            json!({"textDocument": {"uri": uri}}),
-        )
-    }
-
-    /// Decode as `WorkspaceSymbolRequest`. Supersedes an older query.
-    pub fn workspace_symbol(&self, query: &str) -> RequestId {
-        self.request_raw_superseding("workspace/symbol", "", json!({"query": query}))
-    }
-
-    /// Decode as `CodeActionRequest`.
-    pub fn code_action(
-        &self,
-        uri: &Uri,
-        range: Range,
-        diagnostics: &[Diagnostic],
-        only: Option<&[&str]>,
-    ) -> RequestId {
-        let mut ctx = json!({"diagnostics": diagnostics});
-        if let Some(o) = only {
-            ctx["only"] = json!(o);
-        }
-        self.request_raw_superseding(
-            "textDocument/codeAction",
-            uri.as_str(),
-            json!({"textDocument": {"uri": uri}, "range": range, "context": ctx}),
-        )
-    }
-
-    /// Decode as `CodeActionResolveRequest`.
-    pub fn code_action_resolve(&self, action: &lsp_types::CodeAction) -> RequestId {
-        self.request_raw("codeAction/resolve", serde_json::to_value(action).unwrap_or_default())
-    }
-
-    /// Decode as `PrepareRenameRequest`.
-    pub fn prepare_rename(&self, uri: &Uri, pos: Position) -> RequestId {
-        self.request_raw_superseding("textDocument/prepareRename", uri.as_str(), Self::doc_pos(uri, pos))
-    }
-
-    /// Decode as `Rename` (`Option<WorkspaceEdit>`).
-    pub fn rename(&self, uri: &Uri, pos: Position, new_name: &str) -> RequestId {
-        let mut p = Self::doc_pos(uri, pos);
-        p["newName"] = json!(new_name);
-        self.request_raw("textDocument/rename", p)
-    }
-
-    /// Decode as `Formatting` (`Option<Vec<TextEdit>>`).
-    pub fn formatting(&self, uri: &Uri, options: &FormattingOptions) -> RequestId {
-        self.request_raw(
-            "textDocument/formatting",
-            json!({"textDocument": {"uri": uri}, "options": options}),
-        )
-    }
-
-    /// Decode as `RangeFormatting`.
-    pub fn range_formatting(&self, uri: &Uri, range: Range, options: &FormattingOptions) -> RequestId {
-        self.request_raw(
-            "textDocument/rangeFormatting",
-            json!({"textDocument": {"uri": uri}, "range": range, "options": options}),
-        )
-    }
-
-    /// Decode as `InlayHintRequest`.
-    pub fn inlay_hint(&self, uri: &Uri, range: Range) -> RequestId {
-        self.request_raw_superseding(
-            "textDocument/inlayHint",
-            uri.as_str(),
-            json!({"textDocument": {"uri": uri}, "range": range}),
-        )
-    }
-
-    /// Decode as `SemanticTokensFullRequest`.
-    pub fn semantic_tokens_full(&self, uri: &Uri) -> RequestId {
-        self.request_raw_superseding(
-            "textDocument/semanticTokens/full",
-            uri.as_str(),
-            json!({"textDocument": {"uri": uri}}),
-        )
-    }
-
-    /// Decode as `ExecuteCommand` (`Option<Value>`).
-    pub fn execute_command(&self, command: &str, arguments: Vec<Value>) -> RequestId {
-        self.request_raw("workspace/executeCommand", json!({"command": command, "arguments": arguments}))
-    }
-
     // ---- document sync ----------------------------------------------------
 
     pub fn did_open(&self, uri: &Uri, language_id: &str, version: i32, text: &str) {
@@ -744,12 +589,6 @@ impl LspClient {
         self.notify_raw("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
     }
 
-    /// `workspace/didChangeWatchedFiles`. `kind`: 1 created, 2 changed, 3 deleted.
-    pub fn did_change_watched_files(&self, changes: &[(Uri, u32)]) {
-        let ch: Vec<Value> = changes.iter().map(|(u, t)| json!({"uri": u, "type": t})).collect();
-        self.notify_raw("workspace/didChangeWatchedFiles", json!({"changes": ch}));
-    }
-
     // ---- settings / diagnostics -------------------------------------------
 
     /// Replace the settings returned for `workspace/configuration` and push a
@@ -783,18 +622,6 @@ impl LspClient {
 
     pub fn respond_error(&self, id: &ServerRequestId, code: i64, message: &str) {
         self.inner.write_now(&json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}));
-    }
-
-    pub fn respond_apply_edit(&self, id: &ServerRequestId, applied: bool, failure_reason: Option<&str>) {
-        let mut r = json!({"applied": applied});
-        if let Some(f) = failure_reason {
-            r["failureReason"] = json!(f);
-        }
-        self.respond(id, r);
-    }
-
-    pub fn respond_show_message(&self, id: &ServerRequestId, choice: Option<&MessageActionItem>) {
-        self.respond(id, serde_json::to_value(choice).unwrap_or(Value::Null));
     }
 
     // ---- lifecycle --------------------------------------------------------
@@ -842,6 +669,12 @@ impl LspClient {
     }
 
     /// Messages sent plus received so far.
+    /// Called on every message sent or received (resource supervision wakes up a parked
+    /// server on activity).
+    pub fn set_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.activity_hook) = Some(hook);
+    }
+
     pub fn message_count(&self) -> u64 {
         self.inner.activity.load(Ordering::Relaxed)
     }
@@ -1075,8 +908,16 @@ impl Inner {
         self.write_bytes(encode_message(msg))
     }
 
-    fn write_bytes(&self, bytes: Vec<u8>) -> bool {
+    fn note_activity(&self) {
         self.activity.fetch_add(1, Ordering::Relaxed);
+        let hook = lock(&self.activity_hook).clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    fn write_bytes(&self, bytes: Vec<u8>) -> bool {
+        self.note_activity();
         match lock(&self.tx).as_ref() {
             Some(tx) => tx.send(bytes).is_ok(),
             None => false,
@@ -1158,7 +999,7 @@ impl Inner {
     }
 
     fn handle_incoming(self: &Arc<Self>, msg: Value) {
-        self.activity.fetch_add(1, Ordering::Relaxed);
+        self.note_activity();
         let has_method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
         let id = msg.get("id").cloned().filter(|v| !v.is_null());
         match (has_method, id) {
@@ -1675,4 +1516,234 @@ fn _assert_send() {
     fn is_send<T: Send>() {}
     is_send::<LspClient>();
     let _ = uri_to_path;
+}
+
+fn doc_pos(uri: &Uri, pos: Position) -> Value {
+    json!({"textDocument": {"uri": uri}, "position": pos})
+}
+
+/// The request surface of a language client: the raw sends plus every convenience request
+/// built on them. Implemented by [`LspClient`] (a local server) and by the app's remote
+/// client (the same JSON forwarded to a server-side `LspManager`), so callers build requests
+/// identically for both. Bring it into scope (`use ferrum_lsp::Requests`) to call the
+/// convenience methods.
+pub trait Requests {
+    fn request_raw(&self, method: &str, params: Value) -> RequestId;
+    fn request_raw_superseding(&self, method: &str, key: &str, params: Value) -> RequestId;
+    fn notify_raw(&self, method: &str, params: Value);
+    fn respond(&self, id: &ServerRequestId, result: Value);
+    fn respond_error(&self, id: &ServerRequestId, code: i64, message: &str);
+    fn cancel(&self, id: RequestId) -> bool;
+
+    /// Send a typed request.
+    fn request<R: Request>(&self, params: R::Params) -> RequestId
+    where
+        Self: Sized,
+    {
+        let v = serde_json::to_value(params).unwrap_or(Value::Null);
+        self.request_raw(R::METHOD, v)
+    }
+
+    fn notify<N: Notification>(&self, params: N::Params)
+    where
+        Self: Sized,
+    {
+        let v = serde_json::to_value(params).unwrap_or(Value::Null);
+        self.notify_raw(N::METHOD, v);
+    }
+
+    // ---- convenience requests --------------------------------------------
+    // Decode with `decode_result::<lsp_types::request::X>(&result)`.
+
+
+    /// `textDocument/completion`. Supersedes an older completion for `uri`.
+    /// Decode as `lsp_types::request::Completion`.
+    fn completion(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.completion_with_context(uri, pos, None, None)
+    }
+
+    fn completion_with_context(
+        &self,
+        uri: &Uri,
+        pos: Position,
+        trigger_kind: Option<u32>,
+        trigger_character: Option<&str>,
+    ) -> RequestId {
+        let mut p = doc_pos(uri, pos);
+        if let Some(k) = trigger_kind {
+            p["context"] = json!({"triggerKind": k, "triggerCharacter": trigger_character});
+        }
+        self.request_raw_superseding("textDocument/completion", uri.as_str(), p)
+    }
+
+    /// `completionItem/resolve`. Decode as `ResolveCompletionItem`.
+    fn completion_resolve(&self, item: &lsp_types::CompletionItem) -> RequestId {
+        self.request_raw("completionItem/resolve", serde_json::to_value(item).unwrap_or_default())
+    }
+
+    /// Decode as `HoverRequest`.
+    fn hover(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/hover", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `SignatureHelpRequest`.
+    fn signature_help(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/signatureHelp", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `GotoDefinition` (`GotoDefinitionResponse`).
+    fn definition(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/definition", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `GotoTypeDefinition`.
+    fn type_definition(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/typeDefinition", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `GotoImplementation`.
+    fn implementation(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/implementation", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `GotoDeclaration`.
+    fn declaration(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/declaration", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `References` (`Option<Vec<Location>>`).
+    fn references(&self, uri: &Uri, pos: Position, include_declaration: bool) -> RequestId {
+        let mut p = doc_pos(uri, pos);
+        p["context"] = json!({"includeDeclaration": include_declaration});
+        self.request_raw("textDocument/references", p)
+    }
+
+    /// Decode as `DocumentSymbolRequest`.
+    fn document_symbol(&self, uri: &Uri) -> RequestId {
+        self.request_raw_superseding(
+            "textDocument/documentSymbol",
+            uri.as_str(),
+            json!({"textDocument": {"uri": uri}}),
+        )
+    }
+
+    /// Decode as `WorkspaceSymbolRequest`. Supersedes an older query.
+    fn workspace_symbol(&self, query: &str) -> RequestId {
+        self.request_raw_superseding("workspace/symbol", "", json!({"query": query}))
+    }
+
+    /// Decode as `CodeActionRequest`.
+    fn code_action(
+        &self,
+        uri: &Uri,
+        range: Range,
+        diagnostics: &[Diagnostic],
+        only: Option<&[&str]>,
+    ) -> RequestId {
+        let mut ctx = json!({"diagnostics": diagnostics});
+        if let Some(o) = only {
+            ctx["only"] = json!(o);
+        }
+        self.request_raw_superseding(
+            "textDocument/codeAction",
+            uri.as_str(),
+            json!({"textDocument": {"uri": uri}, "range": range, "context": ctx}),
+        )
+    }
+
+    /// Decode as `CodeActionResolveRequest`.
+    fn code_action_resolve(&self, action: &lsp_types::CodeAction) -> RequestId {
+        self.request_raw("codeAction/resolve", serde_json::to_value(action).unwrap_or_default())
+    }
+
+    /// Decode as `PrepareRenameRequest`.
+    fn prepare_rename(&self, uri: &Uri, pos: Position) -> RequestId {
+        self.request_raw_superseding("textDocument/prepareRename", uri.as_str(), doc_pos(uri, pos))
+    }
+
+    /// Decode as `Rename` (`Option<WorkspaceEdit>`).
+    fn rename(&self, uri: &Uri, pos: Position, new_name: &str) -> RequestId {
+        let mut p = doc_pos(uri, pos);
+        p["newName"] = json!(new_name);
+        self.request_raw("textDocument/rename", p)
+    }
+
+    /// Decode as `Formatting` (`Option<Vec<TextEdit>>`).
+    fn formatting(&self, uri: &Uri, options: &FormattingOptions) -> RequestId {
+        self.request_raw(
+            "textDocument/formatting",
+            json!({"textDocument": {"uri": uri}, "options": options}),
+        )
+    }
+
+    /// Decode as `RangeFormatting`.
+    fn range_formatting(&self, uri: &Uri, range: Range, options: &FormattingOptions) -> RequestId {
+        self.request_raw(
+            "textDocument/rangeFormatting",
+            json!({"textDocument": {"uri": uri}, "range": range, "options": options}),
+        )
+    }
+
+    /// Decode as `InlayHintRequest`.
+    fn inlay_hint(&self, uri: &Uri, range: Range) -> RequestId {
+        self.request_raw_superseding(
+            "textDocument/inlayHint",
+            uri.as_str(),
+            json!({"textDocument": {"uri": uri}, "range": range}),
+        )
+    }
+
+    /// Decode as `SemanticTokensFullRequest`.
+    fn semantic_tokens_full(&self, uri: &Uri) -> RequestId {
+        self.request_raw_superseding(
+            "textDocument/semanticTokens/full",
+            uri.as_str(),
+            json!({"textDocument": {"uri": uri}}),
+        )
+    }
+
+    /// Decode as `ExecuteCommand` (`Option<Value>`).
+    fn execute_command(&self, command: &str, arguments: Vec<Value>) -> RequestId {
+        self.request_raw("workspace/executeCommand", json!({"command": command, "arguments": arguments}))
+    }
+
+    /// `workspace/didChangeWatchedFiles`. `kind`: 1 created, 2 changed, 3 deleted.
+    fn did_change_watched_files(&self, changes: &[(Uri, u32)]) {
+        let ch: Vec<Value> = changes.iter().map(|(u, t)| json!({"uri": u, "type": t})).collect();
+        self.notify_raw("workspace/didChangeWatchedFiles", json!({"changes": ch}));
+    }
+
+    fn respond_apply_edit(&self, id: &ServerRequestId, applied: bool, failure_reason: Option<&str>) {
+        let mut r = json!({"applied": applied});
+        if let Some(f) = failure_reason {
+            r["failureReason"] = json!(f);
+        }
+        self.respond(id, r);
+    }
+
+    fn respond_show_message(&self, id: &ServerRequestId, choice: Option<&MessageActionItem>) {
+        self.respond(id, serde_json::to_value(choice).unwrap_or(Value::Null));
+    }
+
+}
+
+impl Requests for LspClient {
+    fn request_raw(&self, method: &str, params: Value) -> RequestId {
+        LspClient::request_raw(self, method, params)
+    }
+    fn request_raw_superseding(&self, method: &str, key: &str, params: Value) -> RequestId {
+        LspClient::request_raw_superseding(self, method, key, params)
+    }
+    fn notify_raw(&self, method: &str, params: Value) {
+        LspClient::notify_raw(self, method, params)
+    }
+    fn respond(&self, id: &ServerRequestId, result: Value) {
+        LspClient::respond(self, id, result)
+    }
+    fn respond_error(&self, id: &ServerRequestId, code: i64, message: &str) {
+        LspClient::respond_error(self, id, code, message)
+    }
+    fn cancel(&self, id: RequestId) -> bool {
+        LspClient::cancel(self, id)
+    }
 }

@@ -485,7 +485,7 @@ impl SidebarView for ScmView {
             .values()
             .map(|d| {
                 json!({
-                    "path": d.path.to_string_lossy(),
+                    "path": d.path.display(),
                     "hunks": d.hunks.iter().map(|h| json!({
                         "kind": format!("{:?}", h.kind),
                         "newStart": h.new_start, "newLines": h.new_lines,

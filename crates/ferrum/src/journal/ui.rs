@@ -172,10 +172,15 @@ pub fn register(c: &mut CommandRegistry) {
             } else {
                 "Unsaved changes from previous sessions that were not restored will be lost. Other Ferrum windows keep theirs.".to_string()
             };
+            // Remote leftovers whose host is not connected are included (and counted in the
+            // result): say so.
+            let remote = remote_pending_summary(wb);
+            let detail = if remote.is_empty() { detail } else { format!("{detail} {}", remote_delete_note(&remote)) };
             wb.show_modal(
                 Modal::new("Delete all crash recovery data?", &detail, &["Delete", "Cancel"], 1, |wb, _cx, c| {
                     if c == 0 {
                         wb.journal.delete_recovery_data(&mut wb.docs);
+                        wb.pending_remote_recovery.clear(); // (deleted with the rest)
                         wb.toasts.dismiss_key("journal.leftovers");
                     }
                 })
@@ -209,7 +214,7 @@ pub fn register_test(c: &mut CommandRegistry) {
 
 fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<ferrum_text::Rope>) {
     let Some(d) = wb.docs.get(doc) else { return };
-    if d.path().is_none() {
+    if !d.is_file() {
         // A restored untitled document: discarding it closes it (and deletes its journal:
         // this "Discard" press is the proof).
         wb.journal.pressed.insert(doc, Choice::Discard);
@@ -272,6 +277,13 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
             }
             ScanEvent::Untitled(r) => restore_untitled(wb, cx, *r),
+            // Kept untouched until that host is connected (`open_remote_recoveries`).
+            ScanEvent::OpenRemote(key) => {
+                if !wb.pending_remote_recovery.contains(&key) {
+                    wb.pending_remote_recovery.push(key);
+                }
+                open_remote_recoveries(wb, cx);
+            }
             ScanEvent::Listed(v) => {
                 // Listed whether or not a tab for the old path is open (an open document
                 // whose load restores the work holds its journals: they are not listed).
@@ -299,6 +311,28 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     any
 }
 
+/// Leftover journals of remote documents (found by the startup scan) whose host is the
+/// window's CONNECTED host: open those documents — the loader recovers them against the
+/// bytes the server sends, and the usual notification follows. Journals of other hosts
+/// (or while disconnected) are never touched: the deletion invariant holds (only the
+/// user's choice, a durable save or a verified covering journal delete one).
+pub fn open_remote_recoveries(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.pending_remote_recovery.is_empty() || wb.docs.remote_generation().is_none() {
+        return;
+    }
+    let Some(r) = wb.host.remote() else { return };
+    let prefix = format!("{}:", r.key_prefix());
+    let (mine, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut wb.pending_remote_recovery).into_iter().partition(|k| k.starts_with(&prefix));
+    wb.pending_remote_recovery = rest;
+    for key in mine {
+        let Some(p) = crate::host::launch::percent_decoded_path(&key[prefix.len()..]) else { continue };
+        if wb.docs.by_remote(&p).is_none() {
+            log::info!("journal: reopening {key} to recover it");
+            wb.open_host_file(cx, &crate::host::HostPath::Remote(p), OpenOptions { preview: false, ..Default::default() });
+        }
+    }
+}
+
 /// The "Recovery off" status item while some document is not protected.
 fn status(wb: &mut Workbench) {
     let off = wb.journal.unprotected(&wb.docs);
@@ -312,10 +346,41 @@ fn status(wb: &mut Workbench) {
     wb.status.set(StatusItem::new("status.journal", "Recovery off").left(5).icon(crate::icons::Icon::Warning).command("ferrum.journal.retry").tooltip(&tip));
 }
 
+/// Remote leftovers waiting for their host (`wsl+<distro>:<path>` keys): (distro, count).
+fn remote_pending_summary(wb: &Workbench) -> Vec<(String, usize)> {
+    let mut v: Vec<(String, usize)> = Vec::new();
+    for k in &wb.pending_remote_recovery {
+        let distro = k.strip_prefix("wsl+").or_else(|| k.strip_prefix("test+")).and_then(|r| r.split(':').next()).unwrap_or(k).to_string();
+        match v.iter_mut().find(|(d, _)| *d == distro) {
+            Some(e) => e.1 += 1,
+            None => v.push((distro, 1)),
+        }
+    }
+    v
+}
+
+/// The Review list's line for a host's remote leftovers (exact text).
+pub fn remote_pending_line(distro: &str, n: usize) -> String {
+    format!("{n} more in WSL: {distro} — connect to review")
+}
+
+/// What Delete Recovery Data's confirmation adds for remote leftovers (exact text).
+pub fn remote_delete_note(remote: &[(String, usize)]) -> String {
+    let n: usize = remote.iter().map(|r| r.1).sum();
+    let hosts: Vec<String> = remote.iter().map(|r| format!("WSL: {}", r.0)).collect();
+    format!("This includes the recovery data of {n} file{} in {}, which is not connected now.", if n == 1 { "" } else { "s" }, hosts.join(", "))
+}
+
 fn leftovers_toast(wb: &mut Workbench) {
     let n = wb.journal.leftovers.len();
     if n == 0 {
-        wb.toasts.dismiss_key("journal.leftovers");
+        let remote = remote_pending_summary(wb);
+        if remote.is_empty() || wb.docs.remote_generation().is_some() {
+            wb.toasts.dismiss_key("journal.leftovers");
+        } else {
+            let text: Vec<String> = remote.iter().map(|(d, n)| remote_pending_line(d, *n)).collect();
+            wb.toasts.push_keyed("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), Vec::new(), true);
+        }
         return;
     }
     wb.toasts.push_keyed("journal.leftovers", Level::Info, &leftovers_message(n), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
@@ -347,7 +412,15 @@ fn review(wb: &mut Workbench) {
             ..Default::default()
         });
     }
+    // Remote leftovers of a host that is not connected: one line per host, from their keys
+    // only (never read, classified or removed here).
+    for (distro, n) in remote_pending_summary(wb) {
+        items.push(QuickItem { label: remote_pending_line(&distro, n), id: "remote".into(), ..Default::default() });
+    }
     crate::quick_input::open_pick(wb, "Unsaved changes from a previous session", items, |wb, _cx, item| {
+        if item.id == "remote" {
+            return;
+        }
         if item.id == "all" {
             confirm_discard_all(wb);
             return;

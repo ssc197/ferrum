@@ -1,4 +1,4 @@
-//! Every message of protocol version 1.
+//! Every message of the protocol (see `version.rs` for what each version added).
 //!
 //! A message is `type:u16` followed by one [`record!`](crate::record) (`u32` length + fields).
 //! Types with bit `0x8000` set are *requests*: their record's first field is `id: u64`, so a
@@ -53,7 +53,14 @@ code_enum! {
 code_enum! { pub enum EolW { Lf = 0, Crlf = 1 } }
 code_enum! { pub enum SaveFailKind { ReadOnly = 0, Lossy = 1, Other = 2 } }
 code_enum! { pub enum FileOpKind { CreateFile = 0, CreateDir = 1, Rename = 2, Delete = 3, Copy = 4, Move = 5 } }
-code_enum! { pub enum GitOpKind { Stage = 0, Unstage = 1, Discard = 2, Commit = 3, Checkout = 4, CreateBranch = 5 } }
+code_enum! {
+    /// `Init` (protocol 3, capability `git-init`): `git init` in the channel's directory.
+    pub enum GitOpKind { Stage = 0, Unstage = 1, Discard = 2, Commit = 3, Checkout = 4, CreateBranch = 5, Init = 6 }
+}
+code_enum! {
+    /// LSP `WorkspaceEdit` resource operations (protocol 3, `ResourceOpReq`).
+    pub enum ResourceOpKind { Create = 0, Rename = 1, Delete = 2 }
+}
 code_enum! { pub enum UntrackedW { Skip = 0, Trash = 1, Delete = 2 } }
 
 record! { pub struct ListEntry { name: Bytes, kind: EntryKindW, is_dir: bool, ignored: bool } }
@@ -267,9 +274,22 @@ record! {
     /// First reply to [`DocLoad`]: what will follow ([`DocData`] chunks totalling `size`
     /// bytes, then [`DocEnd`]). `encoding` is BOM detection; the client decodes.
     pub struct DocHead { id: u64, stamp: Stamp, size: u64, encoding: EncodingW, readonly: bool }
+    ext {
+        /// The file's canonical path on the server (`realpath`): one path <=> one document
+        /// (protocol 3, capability `doc-identity`).
+        canonical: Option<RemotePath> = None,
+    }
 }
 record! { pub struct DocData { id: u64, bytes: Bytes } }
-record! { pub struct DocEnd { id: u64 } }
+record! {
+    pub struct DocEnd { id: u64 }
+    ext {
+        /// Raw byte length and `ferrum_text::hash::hash128` of every byte sent (`h1`, `h2`):
+        /// the identity a crash-recovery journal's base is matched against (protocol 3).
+        len: u64 = 0,
+        hash: Option<(u64, u64)> = None,
+    }
+}
 record! {
     pub struct DocSaveBegin {
         id: u64,
@@ -281,11 +301,50 @@ record! {
         create_parents: bool,
         total_len: u64,
     }
+    ext {
+        /// Two-step save (protocol 3, capability `save-two-phase`): the server writes and
+        /// fsyncs the temp file, answers [`DocSavePrepared`] with the identity of the bytes
+        /// and renames only after [`DocSaveFinish`] `commit` (the client makes its journal's
+        /// saved record durable in between). Abort, cancel or a lost connection remove the
+        /// temp file; the target is never touched.
+        two_phase: bool = false,
+    }
 }
 record! { pub struct DocSaveData { id: u64, text: Bytes } }
 record! { pub struct DocSaveCommit { id: u64 } }
 record! { pub struct DocSaved { id: u64, stamp: Stamp } }
 record! { pub struct DocSaveFailed { id: u64, kind: SaveFailKind, message: String } }
+record! {
+    /// The temp file of a two-phase save is written and synced: `len` / `hash` (`h1`, `h2` of
+    /// `hash128`) identify exactly the bytes a commit makes the file.
+    pub struct DocSavePrepared { id: u64, len: u64, hash: (u64, u64) }
+    ext {
+        /// The file will be rewritten in place (hard links, ...), not renamed over: the new
+        /// bytes become visible while they are written (the journal keeps a full snapshot).
+        in_place: bool = false,
+    }
+}
+record! { pub struct DocSaveFinish { id: u64, commit: bool } }
+record! {
+    /// One LSP resource operation, executed by the server with `ferrum_workspace::fsops`
+    /// (every path strictly inside one of `roots`, checked again at the moment of the
+    /// operation; deletes go to the trash). Protocol 3, capability `resource-ops`.
+    pub struct ResourceOpReq {
+        id: u64,
+        kind: ResourceOpKind,
+        path: RemotePath,
+        dest: Option<RemotePath>,
+        overwrite: bool,
+        ignore_if_exists: bool,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+        roots: Vec<RemotePath>,
+    }
+}
+record! {
+    /// `applied`: 0 created, 1 renamed, 2 deleted (trashed), 3 skipped; `error` set on failure.
+    pub struct ResourceOpDone { id: u64, applied: u8, path: Option<RemotePath>, dest: Option<RemotePath>, error: Option<String> }
+}
 record! { pub struct Stat { id: u64, path: RemotePath } }
 record! { pub struct StatReply { id: u64, stamp: Option<Stamp> } }
 
@@ -397,6 +456,11 @@ record! {
 }
 record! { pub struct LspRestart { server: ServerKeyW } }
 record! { pub struct LspShutdown {} }
+record! {
+    /// Resource limits of the hosted manager (protocol 3, capability `lsp-limits`): `json` =
+    /// `{"default": {..}, "perLanguage": {"rust": {..}}}` (see `ferrum_remote::lsp::limits_json`).
+    pub struct LspSetLimits { json: String }
+}
 record! {
     /// One `LspEvent` of one server, as a JSON object (see the client's `lspcodec`).
     pub struct LspEventMsg { server: ServerKeyW, event_json: String }
@@ -611,6 +675,10 @@ messages! {
     0x0209 => DocSaveFailed,
     0x820A => Stat,
     0x020B => StatReply,
+    0x020C => DocSavePrepared,
+    0x020D => DocSaveFinish,
+    0x820E => ResourceOpReq,
+    0x020F => ResourceOpDone,
 
     0x8301 => ListDir,
     0x0302 => Listing,
@@ -659,6 +727,7 @@ messages! {
     0x080B => LspRespond,
     0x080C => LspRestart,
     0x080D => LspShutdown,
+    0x080E => LspSetLimits,
     0x0820 => LspEventMsg,
     0x0821 => LspManagerMsg,
     0x0822 => LspStatus,

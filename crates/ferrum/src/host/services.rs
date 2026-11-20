@@ -524,6 +524,8 @@ pub enum HostGitResult {
     Op { op: ferrum_workspace::git::GitOp, result: Result<(), String> },
     Branches(Vec<BranchEntry>),
     HeadContent { path: HostPath, content: Option<String> },
+    /// Remote `git init` finished.
+    Init(Result<(), String>),
 }
 
 pub enum HostGit {
@@ -600,6 +602,7 @@ impl HostGit {
                         ferrum_remote::RemoteGitEvent::Repo(Some(_)) => *no_repo = false,
                         ferrum_remote::RemoteGitEvent::OpDone { op, result } => results.push(HostGitResult::Op { op, result }),
                         ferrum_remote::RemoteGitEvent::Branches(b) => results.push(HostGitResult::Branches(b)),
+                        ferrum_remote::RemoteGitEvent::InitDone { result } => results.push(HostGitResult::Init(result)),
                         ferrum_remote::RemoteGitEvent::HeadContent { path, content } => {
                             results.push(HostGitResult::HeadContent { path: HostPath::Remote(path), content })
                         }

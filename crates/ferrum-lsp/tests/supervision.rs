@@ -403,8 +403,8 @@ fn idle_server_costs_a_bounded_number_of_samples_and_no_ui_wakes() {
     let st = sm.m.supervision_stats();
     let samples = st.samples - samples_before;
     eprintln!("idle server, 1 simulated hour: {samples} samples, {} sampler wakes, passes {}", st.wakes - wakes_before, st.passes);
-    assert!(samples <= 70, "{samples} samples in an hour");
-    assert!(samples >= 50);
+    // Parked after a few quiet samples: an idle server costs no periodic sampling at all.
+    assert!(samples <= 1 + ferrum_lsp::supervisor::PARK_AFTER as u64, "{samples} samples in an hour");
     assert_eq!(st.wakes, wakes_before, "the sampler never wakes the UI for an idle server");
     sm.pump();
     assert!(sm.sup.is_empty());
