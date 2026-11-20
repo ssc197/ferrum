@@ -345,6 +345,28 @@ pub fn remove_dir_if_empty(d: &Path) {
     }
 }
 
+/// A key folder younger than this is never removed by a scan or Delete Recovery Data of
+/// ANOTHER window: the window that created it may be about to create its segment in it
+/// (an empty folder has no file to lock, so its age is the claim).
+pub const YOUNG_DIR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Is the folder `d` younger than [`YOUNG_DIR`] (or its age unknown)? Pure on the metadata
+/// time: `age` None means unknown.
+pub fn is_young(age: Option<std::time::Duration>) -> bool {
+    age.is_none_or(|a| a < YOUNG_DIR)
+}
+
+/// [`remove_dir_if_empty`] for a folder this window did not empty itself (a scan, Delete
+/// Recovery Data): a young one stays (see [`YOUNG_DIR`]).
+pub fn remove_dir_if_empty_and_old(d: &Path) {
+    let age = std::fs::symlink_metadata(d).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+    if is_young(age) {
+        log::debug!("journal: keeping the young folder {}", d.display());
+        return;
+    }
+    remove_dir_if_empty(d);
+}
+
 /// fsync a directory's entries (Unix; NTFS journals metadata itself).
 pub fn sync_dir(d: &Path) {
     ferrum_platform::private::sync_dir(d);
@@ -491,6 +513,14 @@ mod tests {
     #[test]
     fn removal_errors_are_classified() {
         use io::ErrorKind as K;
+        // A scan of another window never removes a young (or undatable) key folder.
+        assert!(is_young(None) && is_young(Some(std::time::Duration::from_secs(1))));
+        assert!(!is_young(Some(YOUNG_DIR)));
+        let t = tempfile::tempdir().unwrap();
+        let young = t.path().join("k");
+        std::fs::create_dir(&young).unwrap();
+        remove_dir_if_empty_and_old(&young);
+        assert!(young.exists(), "a folder created a moment ago stays");
         assert_eq!(classify_removal(K::NotFound, Some(2), true), Removal::Missing);
         assert_eq!(classify_removal(K::PermissionDenied, Some(303), true), Removal::Pending, "delete pending");
         assert_eq!(classify_removal(K::Other, Some(32), true), Removal::Pending, "sharing violation");

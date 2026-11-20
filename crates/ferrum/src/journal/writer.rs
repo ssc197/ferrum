@@ -416,7 +416,13 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     if faults::armed("journal.startError") {
         return Err((Cause::Start, std::io::Error::other("simulated failure")));
     }
-    let rep = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
+    let mut rep = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
+    #[cfg(test)]
+    tests::after_make_dirs(&dir);
+    // Another window's scan may remove the key folder while it is still empty (between
+    // `make_dirs` and the create below): a create that finds no folder creates it again —
+    // bounded, immediately (no timer).
+    let mut folder_retries = 3;
     // The segment is created as `<name>.fjl.part` (scans never look at it), locked,
     // written and fsynced, checked to still be the file at that name, and only then renamed
     // to `<name>.fjl`: no other window ever sees a journal before it is one, so the
@@ -424,12 +430,14 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
     let mut path = dir.join(&name);
     let mut part = part_path(&path);
     let mut file = None;
-    for k in 0..8 {
+    let mut k = 0;
+    while k < 8 {
         if k > 0 {
             path = dir.join(format!("{}-{k}.fjl", name.trim_end_matches(".fjl")));
             part = part_path(&path);
         }
         if std::fs::symlink_metadata(&path).is_ok() {
+            k += 1;
             continue; // the name is taken
         }
         match ferrum_platform::private::create_new_private(&part) {
@@ -437,7 +445,13 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
                 file = Some(f);
                 break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => k += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && folder_retries > 0 => {
+                folder_retries -= 1;
+                let again = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
+                rep.created.extend(again.created);
+                rep.exposed = rep.exposed.or(again.exposed);
+            }
             Err(e) => return Err((Cause::Start, e)),
         }
     }
@@ -692,7 +706,7 @@ pub fn delete_unlocked_failed(root: &Path, mine: &[PathBuf], stats: &Stats) -> (
         in_use += u;
         failed.extend(f);
         if empty {
-            store::remove_dir_if_empty(&d.path());
+            store::remove_dir_if_empty_and_old(&d.path());
         }
     }
     (removed, in_use, failed)
@@ -706,6 +720,41 @@ pub const PART_EXT: &str = "part";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Test hook: what another window's scan does to the key folder right after this
+        /// window created it (it removes it while it is still empty).
+        static AFTER_DIRS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn after_make_dirs(dir: &Path) {
+        AFTER_DIRS.with(|n| {
+            if n.get() > 0 {
+                n.set(n.get() - 1);
+                let _ = std::fs::remove_dir(dir);
+            }
+        });
+    }
+
+    fn seg_start(root: &Path) -> SegStart {
+        let b = ferrum_text::Buffer::new();
+        let header = ferrum_text::oplog::JournalHeader::new(b.document_id(), b.replica(), b.rope(), ferrum_text::oplog::BaseSource::Empty);
+        SegStart { dir: root.join("journals").join("0123"), name: "0000000000000001-0000.fjl".into(), header: Box::new(header), base: None, snapshot: false }
+    }
+
+    /// Another window's startup scan removes this window's key folder while
+    /// it is empty, between creating it and creating the segment in it: the start creates
+    /// the folder again (bounded, immediately) instead of failing with ENOENT.
+    #[test]
+    fn a_start_survives_its_folder_being_removed_by_another_scan() {
+        let t = tempfile::tempdir().unwrap();
+        let stats = Stats::default();
+        AFTER_DIRS.with(|n| n.set(1));
+        let r = start(seg_start(t.path()), &stats);
+        AFTER_DIRS.with(|n| n.set(0));
+        let (o, _) = r.map_err(|(c, e)| format!("{c:?}: {e}")).expect("started");
+        assert!(o.path.exists(), "the segment is in place");
+    }
 
     #[test]
     fn file_identity_is_compared_exactly_and_unknown_means_the_name_resolved() {

@@ -252,6 +252,11 @@ struct DocJ {
     /// The user decided about an undecided restore by saving it explicitly: its held
     /// original goes once a save is DURABLE (`Reason::Saved` in [`Journal::disk_synced`]).
     keep_on_save: bool,
+    /// A start failed: the next edit of this document tries ONE more time by itself
+    /// (no timer, no polling); `auto_used`: that attempt was made (its failure schedules
+    /// none — the manual Retry stays). Both reset when a segment is confirmed.
+    auto_retry: bool,
+    auto_used: bool,
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -941,6 +946,16 @@ impl Journal {
         // segment is on its way (Retry, Delete Recovery Data) or awaited; after a failed
         // rotation the old segment is still live and keeps being written, up to the cap.
         let rotate_off = matches!(j.off, Some((Cause::Rotate, _))) && j.seg.is_some();
+        // The one automatic retry a failed start scheduled, now that the document was
+        // edited again (from its current text, like Retry).
+        if j.off.is_some() && j.auto_retry && j.awaiting.is_none() && j.rotating.is_none() {
+            j.auto_retry = false;
+            j.auto_used = true;
+            if j.seg.is_none() {
+                j.base = None;
+            }
+            j.want = Some(Want::Retry);
+        }
         if j.off.is_some() && j.awaiting.is_none() && !rotate_off && !matches!(j.want, Some(Want::Retry | Want::Fresh)) {
             let _ = d.buffer.take_committed().count();
             return true;
@@ -1150,6 +1165,8 @@ impl Journal {
                     {
                         s.confirmed = true;
                         s.path = path;
+                        j.auto_retry = false;
+                        j.auto_used = false;
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                             j.off = None;
@@ -1169,6 +1186,8 @@ impl Journal {
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                         }
+                        // One automatic retry on the next edit (not after the automatic one).
+                        j.auto_retry = !j.auto_used;
                     }
                     self.set_off(docs, id, cause, &detail);
                     changed = true;
@@ -1410,6 +1429,8 @@ impl Journal {
                     j.base = None; // start from the current text
                 }
                 j.want = Some(Want::Retry);
+                j.auto_retry = false;
+                j.auto_used = false;
             }
             if docs.get(id).is_some_and(Document::is_dirty) {
                 self.note_edit(id);
@@ -2288,7 +2309,8 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
         }
     }
     if !any {
-        store::remove_dir_if_empty(dir); // Reason::Nothing(EmptyDirectory)
+        // (Not one another window created a moment ago: it may be starting a segment in it.)
+        store::remove_dir_if_empty_and_old(dir); // Reason::Nothing(EmptyDirectory)
         let _ = stats;
         return None;
     }
