@@ -128,6 +128,8 @@ pub struct Decor {
     pub loc: Option<(PathBuf, Range<u32>, Doing)>,
     /// Rows of hunks nobody marked reviewed yet (current coordinates).
     pub unread: HashMap<PathBuf, Vec<Range<u32>>>,
+    /// Inline chat: the selection being edited (byte range).
+    pub inline_range: Option<(PathBuf, Range<usize>)>,
 }
 
 /// The selected agent's current (running or last) chat turn.
@@ -430,6 +432,13 @@ impl EditorExtension for AgentDecorations {
 
     fn inline(&self, doc: &Document, range: Range<usize>, out: &mut Vec<InlineDecoration>) {
         let d = self.decor.borrow();
+        if let Some((p, r)) = &d.inline_range
+            && doc.path() == Some(p.as_path())
+            && r.start < range.end
+            && r.end > range.start
+        {
+            out.push(InlineDecoration { range: r.start..r.end.min(doc.buffer.len_bytes()), style: InlineStyle::Background(Color::rgb(0x3794ff).with_alpha(0.10)) });
+        }
         let Some((p, lines, doing)) = &d.loc else { return };
         if doc.path() != Some(p.as_path()) {
             return;

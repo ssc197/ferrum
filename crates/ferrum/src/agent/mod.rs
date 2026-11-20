@@ -1093,14 +1093,6 @@ fn register_commands(wb: &mut Workbench) {
         })
         .test_only(),
     );
-    let km = &mut wb.keymap;
-    km.add("ctrl+alt+i", "workbench.action.chat.open", "", Value::Null, false);
-    km.add("ctrl+alt+b", "workbench.action.toggleAuxiliaryBar", "", Value::Null, false);
-    km.add("ctrl+i", "inlineChat.start", "editorFocus && !editorReadonly && !inlineChatVisible", Value::Null, false);
-    km.add("escape", "inlineChat.discard", "inlineChatVisible", Value::Null, false);
-    km.add("ctrl+enter", "inlineChat.accept", "inlineChatHasProposal", Value::Null, false);
-    km.add("ctrl+n", "workbench.action.chat.newChat", "chatFocus", Value::Null, false);
-    km.add("ctrl+l", "workbench.action.chat.newChat", "chatFocus", Value::Null, false);
 }
 
 // ---------------------------------------------------------------- dump

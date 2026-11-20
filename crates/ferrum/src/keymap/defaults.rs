@@ -199,6 +199,11 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+k ctrl+f", "editor.action.formatSelection", "editorTextFocus && !editorReadonly"),
     ("ctrl+.", "editor.action.quickFix", "editorTextFocus && !editorReadonly"),
     ("shift+alt+o", "editor.action.organizeImports", "editorTextFocus && !editorReadonly"),
+    // ---- AI agents (VS Code's Copilot Chat defaults where they exist)
+    ("ctrl+alt+i", "workbench.action.chat.open", ""),
+    ("ctrl+alt+b", "workbench.action.toggleAuxiliaryBar", ""),
+    ("ctrl+l", "workbench.action.chat.newChat", "chatFocus"),
+    ("ctrl+i", "inlineChat.start", "editorFocus && inlineChatHasProvider && !editorReadonly && !inlineChatVisible"),
 ];
 
 /// VS Code's Windows keymap where it differs from the Linux one (added after

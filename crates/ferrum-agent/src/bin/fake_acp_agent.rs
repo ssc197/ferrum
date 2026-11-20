@@ -129,6 +129,7 @@ pub fn main() {
     };
     let turns: Vec<Value> = script.get("turns").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut turn_ix = 0;
+    let mut sessions = 0u32;
     while let Some(m) = a.recv() {
         let method = m.get("method").and_then(Value::as_str).unwrap_or("").to_string();
         let id = m.get("id").cloned();
@@ -165,6 +166,9 @@ pub fn main() {
                     "codex" => json!({"currentModeId": "agent", "availableModes": [{"id":"read-only","name":"Read-only"},{"id":"workspace-write","name":"Workspace"},{"id":"agent","name":"Auto review"},{"id":"agent-full-access","name":"Full access"}]}),
                     _ => Value::Null,
                 };
+                // Each session/new gets its own id (sess-1, sess-2, ...).
+                sessions += 1;
+                a.session = format!("sess-{sessions}");
                 let mut r = json!({"sessionId": a.session});
                 if !modes.is_null() {
                     r["modes"] = modes;
@@ -185,6 +189,9 @@ pub fn main() {
             }
             ("session/prompt", Some(id)) => {
                 a.cancelled = false;
+                if let Some(sid) = m.pointer("/params/sessionId").and_then(Value::as_str) {
+                    a.session = sid.to_string();
+                }
                 let steps = turns.get(turn_ix).and_then(Value::as_array).cloned().unwrap_or_default();
                 turn_ix += 1;
                 let mut stop = "end_turn".to_string();

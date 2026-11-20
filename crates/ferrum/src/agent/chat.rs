@@ -145,6 +145,14 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    /// Put `t` into the input (Inline Chat: Open in Chat).
+    pub fn set_input(&mut self, t: &str) {
+        self.input.set_text(t);
+        self.focus = None;
+    }
+}
+
 impl Default for ChatView {
     fn default() -> Self {
         Self::new()

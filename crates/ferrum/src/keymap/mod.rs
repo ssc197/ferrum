@@ -331,11 +331,14 @@ mod self_check {
         ("parameterHintsVisible", "editorFocus"),
         ("renameInputVisible", "editorFocus"),
         ("inSnippetMode", "editorFocus"),
+        ("chatFocus", "auxiliaryBarFocus"),
+        ("chatInputFocus", "chatFocus"),
+        ("inlineChatVisible", "editorFocus"),
     ];
 
     /// At most one of each group is true at a time (focus lives in one place).
     const EXCLUSIVE: &[&[&str]] = &[
-        &["editorFocus", "sideBarFocus", "panelFocus", "inQuickOpen", "modalOpen", "menuOpen"],
+        &["editorFocus", "sideBarFocus", "panelFocus", "auxiliaryBarFocus", "inQuickOpen", "modalOpen", "menuOpen"],
         &["editorTextFocus", "findInputFocussed", "replaceInputFocussed"],
         &["listFocus", "inputFocus"],
         &["filesExplorerFocus", "searchViewletFocus", "scmListFocus", "scmInputFocus"],
@@ -363,6 +366,7 @@ mod self_check {
         ("ctrl+shift+down", &["editor.action.insertCursorBelow", "workbench.action.terminal.scrollDown"], "terminal entry wins under terminalFocus"),
         ("ctrl+pageup", &["workbench.action.previousEditor", "workbench.action.terminal.focusPrevious"], "terminal entry wins under terminalFocus"),
         ("ctrl+pagedown", &["workbench.action.nextEditor", "workbench.action.terminal.focusNext"], "terminal entry wins under terminalFocus"),
+        ("ctrl+i", &["editor.action.triggerSuggest", "inlineChat.start"], "VS Code: with a chat provider Ctrl+I starts inline chat (the later entry wins); Ctrl+Space still triggers suggestions"),
     ];
 
     fn atoms(w: &When, out: &mut BTreeSet<String>) {
