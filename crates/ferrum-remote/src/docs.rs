@@ -116,7 +116,8 @@ pub enum DocEvent {
     /// the server may or may not have renamed; the prepared identity says what the file
     /// would be if it did.
     SaveFailed { id: u64, failure: SaveFailure, committed: bool, prepared: Option<WrittenBytes> },
-    Stat { id: u64, stamp: Option<DiskStamp> },
+    /// `failed`: the request failed (timeout, lost connection): `stamp` says nothing.
+    Stat { id: u64, stamp: Option<DiskStamp>, failed: bool },
     ResourceOpDone { id: u64, result: Result<ResourceApplied, String> },
 }
 
@@ -289,7 +290,7 @@ impl Sink for DocsSink {
                 } else if s.resource_ops.remove(&e.id) {
                     s.ready.push(DocEvent::ResourceOpDone { id: e.id, result: Err(e.message) });
                 } else if s.stats.remove(&e.id) {
-                    s.ready.push(DocEvent::Stat { id: e.id, stamp: None });
+                    s.ready.push(DocEvent::Stat { id: e.id, stamp: None, failed: true });
                 } else if !s.fail_save(e.id, save_failure(e.code, e.message.clone())) {
                     wake = false;
                 }
@@ -327,7 +328,7 @@ impl Sink for DocsSink {
             Msg::StatReply(r) => {
                 self.conn.clear_deadline(r.id);
                 s.stats.remove(&r.id);
-                s.ready.push(DocEvent::Stat { id: r.id, stamp: r.stamp.as_ref().map(stamp_in) });
+                s.ready.push(DocEvent::Stat { id: r.id, stamp: r.stamp.as_ref().map(stamp_in), failed: false });
             }
             Msg::ResourceOpDone(d) => {
                 self.conn.clear_deadline(d.id);
@@ -368,7 +369,7 @@ impl Sink for DocsSink {
             s.ready.push(DocEvent::ResourceOpDone { id, result: Err(format!("the connection to WSL was lost ({reason})")) });
         }
         for id in std::mem::take(&mut s.stats) {
-            s.ready.push(DocEvent::Stat { id, stamp: None });
+            s.ready.push(DocEvent::Stat { id, stamp: None, failed: true });
         }
         let w = s.waker.clone();
         drop(s);
@@ -542,15 +543,15 @@ impl RemoteDocs {
         id
     }
 
-    /// Current stamp of `path` (result: [`DocEvent::Stat`]; `None` when missing or the
-    /// request failed).
+    /// Current stamp of `path` (result: [`DocEvent::Stat`]; `None` when missing, or with
+    /// `failed` when the request failed).
     pub fn stat(&self, path: &RemotePath) -> u64 {
         let id = self.chan.conn.next_id();
         lock(&self.s).stats.insert(id);
         if !self.chan.request(id, msg::Stat { id, path: path.clone() }) {
             let mut s = lock(&self.s);
             s.stats.remove(&id);
-            s.ready.push(DocEvent::Stat { id, stamp: None });
+            s.ready.push(DocEvent::Stat { id, stamp: None, failed: true });
         }
         id
     }

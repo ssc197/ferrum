@@ -1187,13 +1187,15 @@ fn kill_harness_server_kills_around_remote_saves() {
             _ => script.push_str("key ctrl+s\nwait-for 10000 /active/saving == false\ncmd workbench.test.remote.kill\n"),
         }
         script.push_str(
-            "wait-for 10000 /remote/state == \"disconnected\"\ncmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nsettle\n\
-             key ctrl+s\nwait-for 10000 /active/dirty == false\n",
+            &"wait-for 10000 /remote/state == \"disconnected\"\ncmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\nsettle\n\
+             dump-state LAST\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n"
+                .replace("LAST", &e.root.join("last-cycle.json").display().to_string()),
         );
     }
     script.push_str("settle\nassert-state /active/dirty false");
     let r = run(&e, &script);
-    assert_eq!(r.code, 0, "{}\n{}\n{}", tail(&r.err), r.state["modal"], r.state["toasts"]);
+    let last = std::fs::read_to_string(e.root.join("last-cycle.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    assert_eq!(r.code, 0, "{}\nlast cycle before its save: modal {} toasts {} active {}", tail(&r.err), last["modal"], last["toasts"], serde_json::json!({"dirty": last["active"]["dirty"], "saving": last["active"]["saving"], "conflict": last["active"]["conflict"], "loaded": last["active"]["loaded"], "deleted": last["active"]["deleted"]}));
     let text = r.state["active"]["text"].as_str().unwrap().to_string();
     assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "the file differs from the buffer");
     for i in 0..kills {

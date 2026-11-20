@@ -1421,7 +1421,12 @@ impl DocStore {
                 (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {
                     self.resource_results.insert(id, result);
                 }
-                (RemoteOp::Stat { doc, why }, ferrum_remote::DocEvent::Stat { stamp, .. }) => {
+                (RemoteOp::Stat { doc, why }, ferrum_remote::DocEvent::Stat { stamp, failed, .. }) => {
+                    // A stat that could not be answered (timeout, lost link) says nothing about
+                    // the file: never "deleted". A reconnect re-validates everything anyway.
+                    if failed {
+                        continue;
+                    }
                     let Some(d) = self.docs.get(&doc) else { continue };
                     let now = stamp.map(stamp_from_remote);
                     match now {

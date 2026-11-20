@@ -181,7 +181,7 @@ impl RemoteReplaceJob {
     /// Advance; the outcomes once finished.
     fn poll(&mut self, waker: &crate::workbench::Waker) -> Option<Vec<(HostPath, Result<usize, String>)>> {
         for ev in self.docs.poll() {
-            if let ferrum_remote::DocEvent::Stat { id, stamp } = ev
+            if let ferrum_remote::DocEvent::Stat { id, stamp, .. } = ev
                 && let Some((p, want)) = self.stats.remove(&id)
             {
                 if want.is_some() && stamp == want {
