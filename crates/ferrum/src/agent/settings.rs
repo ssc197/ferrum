@@ -21,6 +21,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.follow",
     "ferrum.agent.inlineChat.agent",
     "ferrum.agent.claude",
+    "ferrum.agent.claude.allowPersistentRules",
     "ferrum.agent.codex.transport",
 ];
 
@@ -50,11 +51,14 @@ pub struct AgentSettings {
     /// `ferrum.agent.claude.projectSettings`: load the folder's own Claude Code settings,
     /// `.mcp.json` and hooks (off by default).
     pub claude_project_settings: bool,
+    /// `ferrum.agent.claude.allowPersistentRules` (user layer only, default false): keep an
+    /// "Always allow" rule the CLI would save beyond the session.
+    pub claude_allow_persistent_rules: bool,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false }
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false }
     }
 }
 
@@ -79,6 +83,7 @@ impl AgentSettings {
         out.codex_transport = get("ferrum.agent.codex.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_transport = get("ferrum.agent.claude.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_project_settings = get("ferrum.agent.claude.projectSettings").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.claude_allow_persistent_rules = get("ferrum.agent.claude.allowPersistentRules").and_then(|v| v.as_bool()).unwrap_or(false);
         out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
         out
     }
@@ -113,7 +118,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, ..Default::default() }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, allow_persistent_rules: self.claude_allow_persistent_rules }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

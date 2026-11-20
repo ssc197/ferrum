@@ -222,6 +222,8 @@ pub enum RuntimeEvent {
     /// before changes: the session stays in the mode the agent reports; nothing queued may be
     /// sent before the user chooses.
     ModeRefused { session: String, wanted: String, error: String },
+    /// The agent refused (or failed) a mode the user picked.
+    UserModeFailed { session: String, mode: String, error: String },
     /// A user-facing notice (agent notices, protocol errors).
     Notice(String),
     AgentExited { info: ExitInfo, expected: bool },
@@ -336,7 +338,12 @@ struct Parked {
     prompt: PermissionPrompt,
     gated: Gated,
     entry: EntryId,
+    /// What the recomputed diff was computed from (document version / file size and
+    /// mtime per diff path): a change recomputes it (`recheck_prompts`).
+    sources: Vec<SourceStamp>,
 }
+
+type SourceStamp = (PathBuf, Option<u64>, Option<(u64, Option<std::time::SystemTime>)>);
 
 struct Terminal {
     host: HostTerminal,
@@ -377,6 +384,8 @@ pub struct AgentRuntime {
     activity: ActivityLog,
     out: Vec<RuntimeEvent>,
     alive: bool,
+    /// Connection events handled by `poll_max` (per-wake bounds in tests).
+    polled: u64,
 }
 
 impl AgentRuntime {
@@ -401,6 +410,7 @@ impl AgentRuntime {
             activity: ActivityLog::default(),
             out: Vec::new(),
             alive: true,
+            polled: 0,
         }
     }
 
@@ -716,11 +726,22 @@ impl AgentRuntime {
     /// the UI events and whether more connection events wait (poll again soon).
     pub fn poll_max(&mut self, host: &mut dyn Host, max: usize) -> (Vec<RuntimeEvent>, bool) {
         let (evs, more) = self.conn.poll_max(max);
+        self.polled += evs.len() as u64;
         for ev in evs {
             self.handle(ev, host);
         }
         self.check_waits(host);
         (std::mem::take(&mut self.out), more)
+    }
+
+    /// Connection events handled by [`poll_max`](Self::poll_max) so far.
+    pub fn polled(&self) -> u64 {
+        self.polled
+    }
+
+    /// The UI events produced by direct calls (e.g. [`recheck_prompts`](Self::recheck_prompts)).
+    pub fn take_events(&mut self) -> Vec<RuntimeEvent> {
+        std::mem::take(&mut self.out)
     }
 
     /// Blocking variant for tests and tools: waits up to `d` for at least one connection
@@ -931,7 +952,10 @@ impl AgentRuntime {
                     self.out.push(RuntimeEvent::ModeChanged { session: session.clone(), mode });
                     self.out.push(RuntimeEvent::SessionChanged { session });
                 }
-                Err(e) => self.out.push(RuntimeEvent::Notice(format!("{} did not switch to mode {mode}: {e}", self.cfg.agent_name))),
+                Err(e) => {
+                    self.out.push(RuntimeEvent::Notice(format!("{} did not switch to mode {}: {e}", self.cfg.agent_name, reveal(&mode))));
+                    self.out.push(RuntimeEvent::UserModeFailed { session, mode, error: e.to_string() });
+                }
             },
             Pending::ConfigSet { session, id, value } => match result {
                 Ok(v) => {
@@ -1029,12 +1053,21 @@ impl AgentRuntime {
             }
             SessionUpdate::ToolCall(f) => {
                 let id = f.id.clone();
-                if s.tool_calls.len() < 10_000 || s.tool_calls.contains_key(&id) {
+                // A re-sent `tool_call` with the same id replaces what a pending request is
+                // about exactly like an update does: the shown card must not stay live.
+                let changed = s.tool_calls.get(&id).is_some_and(|t| t.content != f.content || t.kind != f.kind || t.title != f.title || t.locations != f.locations || t.raw_input != f.raw_input);
+                let known = s.tool_calls.contains_key(&id);
+                if s.tool_calls.len() < 10_000 || known {
                     s.tool_calls.insert(id.clone(), f.clone());
-                    push_transcript(s, TranscriptItem::Tool(id), max);
+                    if !known {
+                        push_transcript(s, TranscriptItem::Tool(id.clone()), max);
+                    }
                 }
                 s.message_entry = None;
                 self.activity.on_tool_call(activity_turn, now, &f, true);
+                if changed && self.parked.values().any(|p| p.prompt.session == session && p.prompt.tool_call.as_deref() == Some(id.as_str())) {
+                    self.reprompt_changed(session, &id, host);
+                }
             }
             SessionUpdate::ToolCallUpdate(f) => {
                 // Did the agent change what a pending request of it is about?
@@ -1269,7 +1302,7 @@ impl AgentRuntime {
         }
         .seal();
         self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
-        self.parked.insert(id, Parked { prompt, gated, entry });
+        self.parked.insert(id, Parked { prompt, gated, entry, sources: Vec::new() });
     }
 
     fn agent_permission(&mut self, id: Id, req: PermissionRequest, turn: TurnId, inline: bool, host: &mut dyn Host) {
@@ -1331,7 +1364,8 @@ impl AgentRuntime {
             }
         }
         self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
-        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry });
+        let sources = source_stamps(&tc, host);
+        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry, sources });
     }
 
     /// Build the prompt of an agent-side request: options placed by KIND (Deny first, always
@@ -1366,7 +1400,7 @@ impl AgentRuntime {
             }
         }
         let dangerous = tc.kind.as_ref().is_some_and(|k| matches!(k, ToolKind::Execute | ToolKind::Delete | ToolKind::Move | ToolKind::Fetch))
-            || d.facts.iter().any(|f| f.starts_with("Dangerous"));
+            || d.facts.iter().any(|f| f.starts_with("Dangerous") || f.starts_with("Unknown") || f.contains("OUTSIDE the workspace"));
         let pid = PromptId(self.next_prompt);
         self.next_prompt += 1;
         PermissionPrompt {
@@ -1392,6 +1426,34 @@ impl AgentRuntime {
     /// kind, title, locations or input): the shown prompt no longer describes the request.
     /// It becomes inert and a new prompt with the changed content replaces it.
     fn reprompt_changed(&mut self, session: &str, tool: &str, host: &mut dyn Host) {
+        self.reprompt(session, tool, "the agent changed the request after asking", false, host);
+    }
+
+    /// The files a pending request's diff was recomputed from changed (an edit in the editor,
+    /// a write on disk): recompute; a different content re-prompts (new signature, the
+    /// card's guard re-arms). Cheap when nothing changed (a version / stat per diff path).
+    pub fn recheck_prompts(&mut self, host: &mut dyn Host) {
+        let mut todo = Vec::new();
+        for p in self.parked.values() {
+            if p.sources.is_empty() || !matches!(p.gated, Gated::AgentPermission { .. }) {
+                continue;
+            }
+            let now: Vec<SourceStamp> = p.sources.iter().map(|(path, _, _)| stamp_path(path, host)).collect();
+            if now != p.sources
+                && let Some(t) = p.prompt.tool_call.clone()
+            {
+                todo.push((p.prompt.session.clone(), t));
+            }
+        }
+        todo.dedup();
+        for (session, tool) in todo {
+            self.reprompt(&session, &tool, "the file changed after the request was shown: the diff was recomputed", true, host);
+        }
+    }
+
+    /// Replace the pending prompts of `tool` by freshly described ones. `only_if_changed`:
+    /// keep a prompt whose content is the same (just record the new sources).
+    fn reprompt(&mut self, session: &str, tool: &str, why: &str, only_if_changed: bool, host: &mut dyn Host) {
         let ids: Vec<PromptId> = self
             .parked
             .iter()
@@ -1399,16 +1461,22 @@ impl AgentRuntime {
             .map(|(k, _)| *k)
             .collect();
         for old in ids {
+            let Some(tc) = self.sessions.get(session).and_then(|s| s.tool_calls.get(tool)).cloned() else { continue };
+            let sources = source_stamps(&tc, host);
             let Some(p) = self.parked.remove(&old) else { continue };
             let Gated::AgentPermission { id, req } = p.gated else { continue };
-            let Some(tc) = self.sessions.get(session).and_then(|s| s.tool_calls.get(tool)).cloned() else { continue };
             let d = self.describe_tool(&tc, host);
             let turn = p.prompt.turn.unwrap_or(TurnId(0));
             let prompt = self.agent_prompt(&req, &tc, turn, d);
+            if only_if_changed && prompt.sig == p.prompt.sig {
+                // the same content: the shown card stays valid
+                self.parked.insert(old, Parked { prompt: p.prompt, gated: Gated::AgentPermission { id, req }, entry: p.entry, sources });
+                continue;
+            }
             let new = prompt.id;
-            self.out.push(RuntimeEvent::PermissionSuperseded { old, new: Some(new), why: "the agent changed the request after asking".into() });
+            self.out.push(RuntimeEvent::PermissionSuperseded { old, new: Some(new), why: why.into() });
             self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
-            self.parked.insert(new, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry: p.entry });
+            self.parked.insert(new, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry: p.entry, sources });
         }
     }
 
@@ -1434,7 +1502,8 @@ impl AgentRuntime {
             }
         }
         let writes = tc.kind.as_ref().is_some_and(ToolKind::writes) || !diffs.is_empty();
-        for p in paths.iter().take(32) {
+        // EVERY path goes through the policy (the card may show fewer; it says so).
+        for p in paths.iter() {
             match self.policy.resolve(&*self.fs, p) {
                 Ok(f) => {
                     let place = if f.root.is_some() { "inside the workspace" } else { "OUTSIDE the workspace" };
@@ -1448,12 +1517,19 @@ impl AgentRuntime {
                         d.facts.push(format!("Ferrum's policy would refuse to show this file: {why}"));
                     }
                 }
-                Err(e) => d.facts.push(format!("Path: {} ({e})", reveal(&p.to_string_lossy()))),
+                Err(e) if writes => {
+                    // An unresolvable path in a writing call (e.g. `/ws/../x`) is treated
+                    // like one outside the folder: refused, never offered.
+                    d.facts.push(format!("Writes: {} \u{2014} OUTSIDE the workspace or unresolvable ({e})", reveal(&p.to_string_lossy())));
+                    d.auto_reject.get_or_insert_with(|| format!("Ferrum could not resolve {} inside the workspace ({e})", reveal(&p.to_string_lossy())));
+                }
+                Err(e) => d.facts.push(format!("Uses: {} \u{2014} OUTSIDE the workspace or unresolvable ({e})", reveal(&p.to_string_lossy()))),
             }
         }
         // The diff: recomputed by Ferrum from the current text when the agent's old text is
         // found in it (exactly once), else the agent's own diff, labelled as its claim.
-        for (path, old, new) in diffs.iter().take(8) {
+        let many = diffs.len() > 1;
+        for (path, old, new) in diffs.iter() {
             let shown = reveal(&path.to_string_lossy());
             let (mut a, mut r) = (0, 0);
             for h in crate::diff::line_hunks(old.as_deref().unwrap_or(""), new) {
@@ -1487,11 +1563,14 @@ impl AgentRuntime {
             };
             match recomputed {
                 Some((before, after)) => {
-                    let lines = diff_lines(&before, &after, 4);
+                    let lines = diff_lines(&before, &after, usize::MAX);
                     let (add, del) = (lines.iter().filter(|l| l.1 == '+').count(), lines.iter().filter(|l| l.1 == '-').count());
                     d.facts.push(format!("Diff recomputed by Ferrum against the current {shown}: +{add} \u{2212}{del} lines"));
                     if d.diff_source != DiffSource::Agent {
                         d.diff_source = DiffSource::Ferrum;
+                        if many {
+                            d.diff.push((format!("\u{2500}\u{2500} {shown}"), 'f'));
+                        }
                         d.diff.extend(lines);
                     }
                 }
@@ -1500,28 +1579,40 @@ impl AgentRuntime {
                         d.diff.clear();
                     }
                     d.diff_source = DiffSource::Agent;
-                    d.diff.extend(diff_lines(old_s, new, 4));
+                    if many {
+                        d.diff.push((format!("\u{2500}\u{2500} {shown}"), 'f'));
+                    }
+                    d.diff.extend(diff_lines(old_s, new, usize::MAX));
                 }
             }
         }
         if diffs.is_empty() {
             d.facts.push("Diff: no diff reported".into());
         }
+        let cctx = crate::command_class::Ctx {
+            roots: self.policy.config().roots.clone(),
+            home: self.policy.config().home.clone(),
+            cwd: tc.raw_input.as_ref().and_then(|r| r.get("cwd")).and_then(Value::as_str).map(PathBuf::from).or_else(|| self.policy.config().roots.first().cloned()),
+        };
+        // The FULL command text: classified as a whole (the card may show less; it says so).
         if let Some(cmd) = tc.raw_input.as_ref().and_then(|r| r.get("command")) {
             match cmd {
                 Value::String(line) => {
                     d.reported.push(format!("Command: {}", reveal(line)));
-                    d.facts.extend(crate::policy::classify_command_line(line));
+                    d.facts.extend(crate::policy::classify_command_line_in(line, &cctx));
                 }
                 Value::Array(a) => {
                     let argv: Vec<String> = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
                     if !argv.is_empty() {
                         d.reported.push(format!("Command: {}", display_argv(&argv)));
-                        d.facts.extend(crate::policy::classify_reported_argv(&argv));
+                        d.facts.extend(crate::policy::classify_reported_argv_in(&argv, &cctx));
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(o) = tc.raw_input.as_ref().and_then(Value::as_object) {
+            d.facts.extend(other_inputs(o));
         }
         d
     }
@@ -1861,6 +1952,60 @@ struct Described {
     diff: Vec<(String, char)>,
     diff_source: DiffSource,
     auto_reject: Option<String>,
+}
+
+/// The stamps of the files a tool call's diffs are recomputed from.
+fn source_stamps(tc: &ToolCallFields, host: &mut dyn Host) -> Vec<SourceStamp> {
+    tc.content
+        .iter()
+        .flatten()
+        .filter_map(|c| match c {
+            ToolContent::Diff { path, .. } => Some(stamp_path(path, host)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stamp_path(path: &Path, host: &mut dyn Host) -> SourceStamp {
+    let disk = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    (path.to_path_buf(), host.doc_version(path), disk)
+}
+
+/// Input fields of a tool call the card shows in its own way (command, paths, the diff).
+const SHOWN_INPUTS: &[&str] = &["command", "cwd", "file_path", "path", "notebook_path", "old_string", "new_string", "content", "new_source", "edits", "description"];
+
+/// Facts about the input fields the card does not show: their names, and the ones that
+/// change how the action runs as dangerous facts.
+fn other_inputs(o: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for (k, v) in o {
+        if SHOWN_INPUTS.contains(&k.as_str()) {
+            continue;
+        }
+        let set = !matches!(v, Value::Null | Value::Bool(false));
+        let lk = k.to_ascii_lowercase();
+        if set && (lk.contains("sandbox") || lk.contains("dangerous") || lk.contains("bypass") || lk.contains("unsafe") || lk.contains("escalat") || lk.contains("sudo")) {
+            out.push(format!("Dangerous: the agent sent `{}: {}`: it asks to run with fewer protections", reveal(k), reveal(&v.to_string()).chars().take(80).collect::<String>()));
+        } else if set && (lk.contains("background") || lk.contains("detach") || lk.contains("nohup")) {
+            out.push(format!("Dangerous: the agent sent `{}: {}`: the action keeps running in the background after it is answered", reveal(k), reveal(&v.to_string()).chars().take(80).collect::<String>()));
+        } else if set && (lk == "replace_all" || lk == "replaceall") {
+            out.push(format!("Dangerous: the agent sent `{}: true`: the edit replaces EVERY occurrence of its old text, not only the one the diff shows", reveal(k)));
+        }
+        let shown = match v {
+            Value::Bool(_) | Value::Number(_) => format!("{}: {v}", reveal(k)),
+            Value::String(t) if t.chars().count() <= 60 => format!("{}: \"{}\"", reveal(k), reveal(t)),
+            Value::String(t) => format!("{} ({} chars)", reveal(k), t.chars().count()),
+            Value::Array(a) => format!("{} ({} items)", reveal(k), a.len()),
+            Value::Object(m) => format!("{} ({} fields)", reveal(k), m.len()),
+            Value::Null => format!("{}: null", reveal(k)),
+        };
+        names.push(shown);
+    }
+    if !names.is_empty() {
+        out.push(format!("Other inputs the agent sent (not shown above): {}", names.join(", ")));
+    }
+    out
 }
 
 /// Removed / added lines of the first `max` hunks of `old` -> `new`.

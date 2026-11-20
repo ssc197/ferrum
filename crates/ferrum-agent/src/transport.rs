@@ -158,15 +158,25 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
     };
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // A cgroup v2 scope for the reaper's tree when the session delegates one (`contain`).
+    let cgroup = if reaper.is_some() { crate::contain::Cgroup::create() } else { None };
+    let procs = cgroup.as_ref().and_then(crate::contain::Cgroup::procs_file);
     #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsRawFd;
+        let procs_fd = procs.as_ref().map(|f| f.as_raw_fd());
         // Dies with the editor (thread that spawns: the UI thread, which lives as long as
         // the process); refuses to start when the editor is already gone.
         let parent = std::process::id() as libc::pid_t;
         let sig = if reaper.is_some() { libc::SIGTERM } else { libc::SIGKILL };
-        // SAFETY: prctl / getppid are async-signal-safe; nothing is allocated.
+        // SAFETY: prctl / getppid / write are async-signal-safe; nothing is allocated.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if let Some(fd) = procs_fd {
+                    // into the agent's own cgroup before anything runs (best effort: the
+                    // sampled tree still applies when the kernel refuses)
+                    let _ = libc::write(fd, b"0".as_ptr().cast(), 1);
+                }
                 if libc::prctl(libc::PR_SET_PDEATHSIG, sig as libc::c_ulong, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -194,7 +204,9 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
     cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd)
         .with_context(|| format!("failed to start agent `{}`", spec.program.display()))?;
+    drop(procs);
     let pid = child.id();
+    let sampled = crate::contain::Sampled::new(pid);
     let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         tree.kill();
         let _ = child.kill();
@@ -202,6 +214,7 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
         return Err(anyhow!("agent stdio unavailable"));
     };
     let exit_wait = ExitWait::new(&child);
+    let reader: Box<dyn Read + Send> = Box::new(ActivityReader { inner: stdout, sampled: sampled.clone() });
     let sup = Arc::new(LocalChild {
         start_time: ferrum_platform::process::process_start_time(pid),
         child: Mutex::new(Some(child)),
@@ -212,8 +225,27 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
         exit_wait,
         status: Mutex::new(None),
         trace: Mutex::new(Vec::new()),
+        sampled,
+        cgroup,
     });
-    Ok(Transport { reader: Box::new(stdout), writer: Box::new(stdin), stderr: Some(Box::new(stderr)), supervisor: Some(sup) })
+    Ok(Transport { reader, writer: Box::new(stdin), stderr: Some(Box::new(stderr)), supervisor: Some(sup) })
+}
+
+/// The agent's stdout: every read that returns data asks for a sample of its tree (on the
+/// shared sampler thread; nothing while the agent is silent).
+struct ActivityReader<R> {
+    inner: R,
+    sampled: Arc<crate::contain::Sampled>,
+}
+
+impl<R: Read> Read for ActivityReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.sampled.note_activity();
+        }
+        Ok(n)
+    }
 }
 
 /// A local agent child process.
@@ -228,6 +260,10 @@ pub struct LocalChild {
     status: Mutex<Option<ExitInfo>>,
     /// Order of the exit steps ("group-kill", "reaped"), for tests.
     trace: Mutex<Vec<&'static str>>,
+    /// The tree as sampled while the agent wrote (killed when the reaper dies).
+    sampled: Arc<crate::contain::Sampled>,
+    /// The tree's cgroup, when the session delegates one.
+    cgroup: Option<crate::contain::Cgroup>,
 }
 
 impl LocalChild {
@@ -237,14 +273,33 @@ impl LocalChild {
     }
 
     fn refresh_members(&self) {
+        let mut m = lock(&self.members);
         if let Some(s) = ferrum_platform::process::sample_tree(self.pid) {
-            let mut m = lock(&self.members);
             for p in s.members {
                 if !m.contains(&p) {
                     m.push(p);
                 }
             }
         }
+        for p in lock(&self.sampled.members).iter() {
+            if !m.contains(p) {
+                m.push(*p);
+            }
+        }
+    }
+
+    /// Everything of the tree that can still be reached: the cgroup (no escape), the
+    /// sampled members and what is below them.
+    fn kill_contained(&self) {
+        if let Some(c) = &self.cgroup {
+            c.kill();
+        }
+        self.sampled.kill_all();
+    }
+
+    /// Whether the tree runs in its own cgroup (tests, diagnostics).
+    pub fn in_cgroup(&self) -> bool {
+        self.cgroup.is_some()
     }
 
     /// Kill the group while the exited child is still an unreaped zombie (caller holds
@@ -261,6 +316,9 @@ impl LocalChild {
         }
         self.refresh_members();
         ferrum_platform::process::kill_members(&lock(&self.members));
+        // the reaper may have died first (killed by a descendant): its re-parented
+        // descendants are reached through the cgroup / the sampled tree
+        self.kill_contained();
     }
 }
 
@@ -325,6 +383,7 @@ impl Supervisor for LocalChild {
         }
         // Descendants that outlived it: identity-checked only (the group id may be free now).
         ferrum_platform::process::kill_members(&lock(&self.members));
+        self.kill_contained();
         *lock(&self.status) = Some(info);
         info
     }
@@ -342,6 +401,7 @@ impl Supervisor for LocalChild {
             drop(g);
             ferrum_platform::process::kill_members(&lock(&self.members));
         }
+        self.kill_contained();
     }
 
     fn pid(&self) -> Option<u32> {

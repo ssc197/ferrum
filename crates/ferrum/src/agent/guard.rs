@@ -1,16 +1,21 @@
 //! Two guards around agent work that do not depend on what the agent reports:
 //!
-//! * **Project agent configuration**: before the first agent
-//!   start in a folder, `ferrum_agent::project_config::scan` runs on a background thread;
-//!   when the folder has configuration a blocking dialog summarises what it would do
-//!   ("Cancel" is the default, "Start Agent" needs a deliberate move). The decision is
-//!   remembered per folder for exactly that content (a hash) in
-//!   `<config>/agent-project-config.json`; a change asks again.
+//! * **Project agent configuration**: before EVERY start of an
+//!   agent process in a folder (first start, restart after an exit or a crash, after a
+//!   mode / transport change, inline sessions), `ferrum_agent::project_config::scan_with`
+//!   runs on a background thread (bounded in entries, bytes and time); when the folder has
+//!   configuration a blocking dialog summarises what it would do, and what the agent about
+//!   to start does with it ("Cancel" is the default, "Start Agent" needs a deliberate
+//!   move). The decision is remembered per folder for exactly that content (a SHA-256 key)
+//!   in `<config>/agent-project-config.json`; a scan that could not check everything is
+//!   never remembered. Processes the Claude bridge starts itself (one per session, resume)
+//!   pass the same check on its writer thread (`project_config::SpawnGate`).
 //! * **What changed during a turn**: a bounded snapshot of the folder is taken
 //!   (background thread) BEFORE a chat prompt is sent, and another after the turn's grace
 //!   period; every difference not attributed to the agent is listed in the turn's Review as
 //!   "unannounced during this turn — not attributed", control files first and flagged
-//!   dangerous. Nothing runs while no turn does.
+//!   dangerous; what Ferrum's own save pipeline wrote is attributed as such. Nothing runs
+//!   while no turn does.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +24,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, unbounded};
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::manifest::{self, Diff, Manifest};
-use ferrum_agent::project_config::{self, ProjectConfig};
+use ferrum_agent::project_config::{self, Family, LaunchProfile, ProjectConfig, SpawnGate};
 use serde_json::{Value, json};
 
 use super::attribution::Verdict;
@@ -33,34 +38,45 @@ pub const GATE_PENDING: &str = "Waiting for your decision about this folder's ag
 pub struct ProjectGate {
     /// The folder the scan / decision belong to.
     root: Option<PathBuf>,
-    job: Option<Receiver<ProjectConfig>>,
-    cfg: Option<Arc<ProjectConfig>>,
-    /// Start allowed for this (folder, content hash).
-    accepted: Option<(PathBuf, u64)>,
+    /// The scan of the start attempt in progress: (agent, its launch profile, the result).
+    job: Option<(String, LaunchProfile, Receiver<ProjectConfig>)>,
+    /// A finished scan not yet used by a start (each start uses one fresh scan).
+    cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>)>,
     asking: bool,
+    /// The user accepted the dialog for this agent: its next start passes once (the scan
+    /// the user just read; also one whose decision cannot be remembered).
+    pass_once: Option<(String, Option<[u8; 32]>)>,
     /// The chat message that waits for the decision.
     pub queued: Option<(String, Vec<Value>)>,
+    /// Scans started (tests, diagnostics).
+    pub scans: u64,
+}
+
+impl ProjectGate {
+    /// Is a scan or a dialog of the gate pending?
+    pub fn busy(&self) -> bool {
+        self.job.is_some() || self.asking
+    }
 }
 
 fn decisions_file() -> PathBuf {
     ferrum_workspace::settings::config_dir().join("agent-project-config.json")
 }
 
-fn load_decision(root: &Path) -> Option<u64> {
+fn load_decision(root: &Path) -> Option<String> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let text = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    let h = v.get("decisions")?.get(root.to_string_lossy().as_ref())?.as_str()?;
-    u64::from_str_radix(h, 16).ok()
+    Some(v.get("decisions")?.get(root.to_string_lossy().as_ref())?.as_str()?.to_string())
 }
 
-fn store_decision(root: &Path, hash: u64) -> std::io::Result<()> {
+fn store_decision(root: &Path, key: &str) -> std::io::Result<()> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let mut v: Value = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     if !v.get("decisions").is_some_and(Value::is_object) {
         v["decisions"] = json!({});
     }
-    v["decisions"][root.to_string_lossy().as_ref()] = json!(format!("{hash:016x}"));
+    v["decisions"][root.to_string_lossy().as_ref()] = json!(key);
     let f = decisions_file();
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
@@ -70,63 +86,203 @@ fn store_decision(root: &Path, hash: u64) -> std::io::Result<()> {
     std::fs::rename(&tmp, &f)
 }
 
-/// May an agent start in this folder now? `Err(GATE_PENDING…)` while the scan runs or the
-/// dialog waits; the caller keeps what it wanted to send and retries after the decision.
-pub fn project_gate(wb: &mut Workbench) -> Result<(), String> {
-    let Some(root) = super::root(wb) else { return Ok(()) };
-    let g = &mut wb.agent.project;
-    if g.root.as_ref() != Some(&root) {
-        *g = ProjectGate { queued: g.queued.take(), ..Default::default() };
-        g.root = Some(root.clone());
-    }
-    if let Some(cfg) = g.cfg.clone() {
-        if cfg.is_empty() || g.accepted == Some((root.clone(), cfg.hash)) {
-            return Ok(());
+/// Which agent family the dialog speaks about, and the launch profile that is part of the
+/// decision key (a change of the launch limits asks again).
+pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
+    let e = wb.agent.entry(id);
+    let (family, how) = match e.map(|e| &e.kind) {
+        Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) => {
+            let l = wb.agent.settings.claude_options(id).limits;
+            let limits = l.user_settings_only && l.no_hooks;
+            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}", l.user_settings_only, l.no_hooks))
         }
-        if load_decision(&root) == Some(cfg.hash) {
-            g.accepted = Some((root, cfg.hash));
-            return Ok(());
+        Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. }) => (Family::CodexBridge, "codex-bridge".to_string()),
+        _ if id == "claude-code" => (Family::ClaudeAdapter, "claude-adapter".to_string()),
+        _ if id == "codex" => (Family::CodexAdapter, "codex-adapter".to_string()),
+        _ => (Family::Other, "acp".to_string()),
+    };
+    (family, LaunchProfile { tag: format!("{id} {how}") })
+}
+
+/// The gate a bridge checks before the processes it starts itself.
+pub fn spawn_gate(wb: &Workbench, id: &str) -> Option<Arc<SpawnGate>> {
+    let root = super::root(wb)?;
+    let (_, profile) = family_and_profile(wb, id);
+    Some(Arc::new(SpawnGate::new(root, profile)))
+}
+
+/// May agent `id` start a process in this folder now? Each call that passes uses one fresh
+/// scan (or the user's decision about the scan just shown). `Err(GATE_PENDING…)` while the
+/// scan runs or the dialog waits; the caller keeps what it wanted to send and retries after
+/// the decision. `Ok(key)`: the key the start was allowed for (None: nothing to remember).
+pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, String> {
+    let Some(root) = super::root(wb) else { return Ok(None) };
+    if wb.agent.project.root.as_ref() != Some(&root) {
+        // Another folder: nothing of the old one is carried over.
+        wb.agent.project = ProjectGate { root: Some(root.clone()), ..Default::default() };
+    }
+    if wb.agent.project.pass_once.as_ref().is_some_and(|(a, _)| a == id)
+        && let Some((_, key)) = wb.agent.project.pass_once.take()
+    {
+        return Ok(key);
+    }
+    let (_, profile) = family_and_profile(wb, id);
+    let probe = claude_probe_input(wb, id);
+    let g = &mut wb.agent.project;
+    let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
+    if fresh {
+        let (_, _, cfg) = g.cfg.take().expect("cfg");
+        if cfg.is_empty() {
+            return Ok(cfg.key);
+        }
+        if let Some(k) = cfg.key_hex()
+            && load_decision(&root).as_deref() == Some(k.as_str())
+        {
+            return Ok(cfg.key);
         }
         if !g.asking {
             g.asking = true;
-            show_dialog(wb, root, cfg);
+            show_dialog(wb, root, id.to_string(), cfg);
         }
+        return Err(format!("{GATE_PENDING}."));
+    }
+    if g.asking {
         return Err(format!("{GATE_PENDING}."));
     }
     if g.job.is_none() {
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
         let r = root.clone();
+        let p = profile.clone();
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
             .spawn(move || {
-                let _ = tx.send(project_config::scan(&r));
+                // the Claude bridge: whether the installed claude applies the launch limits
+                // (cached for the dialog and the bridge; bounded, never on the UI thread)
+                if let Some((program, limits)) = probe {
+                    let _ = ferrum_agent::bridge::claude::limits_probe_blocking(&program, &limits);
+                }
+                let _ = tx.send(project_config::scan_with(&r, &p, project_config::MAX_WALK, project_config::MAX_TIME));
                 waker();
             })
             .is_ok()
         {
-            g.job = Some(rx);
+            g.scans += 1;
+            g.job = Some((id.to_string(), profile, rx));
         }
     }
     Err(format!("{GATE_PENDING} (checking it)."))
 }
 
-fn show_dialog(wb: &mut Workbench, root: PathBuf, cfg: Arc<ProjectConfig>) {
-    let mapping: Vec<String> = wb
-        .agent
-        .entry(&wb.agent.selected.clone())
-        .map(ferrum_agent::registry::launch_limits_mapping)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| m.mapped.is_none())
-        .map(|m| m.limit.to_string())
-        .collect();
+/// The installed `claude` and the limits to check, for the Claude bridge.
+fn claude_probe_input(wb: &Workbench, id: &str) -> Option<(PathBuf, ferrum_agent::registry::LaunchLimits)> {
+    let e = wb.agent.entry(id)?;
+    if !matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) {
+        return None;
+    }
+    let program = match wb.agent.avail.get(id) {
+        Some(super::Avail::Ready { program, .. }) => program.clone(),
+        _ => return None,
+    };
+    Some((program, wb.agent.settings.claude_options(id).limits))
+}
+
+/// The paragraph of the dialog about what the agent about to start does with the found
+/// items. `verified`: the probe of the installed claude (Some(true): it lists every limit).
+fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig, verified: Option<bool>) -> String {
+    let a = cfg.applies(family);
+    let list = |v: &[String]| v.join(", ");
+    let mut out = Vec::new();
+    match family {
+        Family::ClaudeBridge { limits: true } => {
+            out.push(match verified {
+                Some(true) => format!("{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off): the installed claude lists all of them."),
+                _ => format!("{name} is started with Ferrum's launch limits (--setting-sources user, --strict-mcp-config, hooks off); Ferrum has not checked the installed claude yet (the bridge refuses to start one that lacks them)."),
+            });
+            if !a.not_loaded.is_empty() {
+                out.push(format!("Not loaded because of these limits: {} (permissions, hooks, environment, MCP servers of this folder).", list(&a.not_loaded)));
+            }
+            if !a.may.is_empty() {
+                out.push(format!("May still be read by {name} (not verified with these limits): {}. Instruction files become part of its prompt and can ask it to do anything it is allowed to.", list(&a.may)));
+            }
+        }
+        Family::ClaudeBridge { limits: false } => {
+            out.push(format!("{name} loads this folder's settings, MCP servers and hooks (your user setting ferrum.agent.claude.projectSettings is on)."));
+            if !a.applies.is_empty() {
+                out.push(format!("Applies: {}.", list(&a.applies)));
+            }
+            if !a.may.is_empty() {
+                out.push(format!("May also be read: {}.", list(&a.may)));
+            }
+        }
+        Family::ClaudeAdapter | Family::CodexAdapter | Family::Other => {
+            out.push(format!("{name} follows this configuration when it starts here: it can pre-approve actions, run hooks and start tools with your permissions. Ferrum has no launch switch to turn it off for this agent."));
+            if !a.applies.is_empty() {
+                out.push(format!("Applies: {}.", list(&a.applies)));
+            }
+            if !a.may.is_empty() {
+                out.push(format!("May also be read: {}.", list(&a.may)));
+            }
+        }
+        Family::CodexBridge => {
+            out.push(format!(
+                "Ferrum's Codex bridge sends its own approval and sandbox policy with every turn (the mode you pick): a project .codex/config.toml cannot widen them. Project configuration can still define MCP servers, model providers and base URLs, notification commands and the shell environment (once Codex trusts the project), and instruction files become part of {name}'s prompt."
+            ));
+            if !a.applies.is_empty() {
+                out.push(format!("Read by {name}: {}.", list(&a.applies)));
+            }
+            if !a.may.is_empty() {
+                out.push(format!("May also be read: {}.", list(&a.may)));
+            }
+        }
+    }
+    if !a.other_agent.is_empty() {
+        out.push(format!("For another agent (not read by {name}): {}.", list(&a.other_agent)));
+    }
+    out.join(" ")
+}
+
+fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
+    let name = wb.agent.display_name(&id);
+    let (family, _) = family_and_profile(wb, &id);
+    let probe = claude_probe_input(wb, &id).and_then(|(program, limits)| ferrum_agent::bridge::claude::limits_probe_cached(&program, &limits));
+    if let Some(Err(text)) = probe {
+        // The bridge will refuse to start this claude: say so instead of offering a start.
+        let detail = format!("{}\n\n{}", cfg.summary(30), ferrum_agent::policy::reveal_text(&text));
+        let r2 = root.clone();
+        let sel = id.clone();
+        let m = crate::modal::Modal::new(&format!("{name} cannot be started with Ferrum's launch limits"), &detail, &["OK"], 0, move |wb, _cx, _| {
+            wb.agent.project.asking = false;
+            if super::root(wb).as_ref() != Some(&r2) {
+                return;
+            }
+            if let Some((text, _)) = wb.agent.project.queued.take() {
+                crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.set_input(&text));
+            }
+            if wb.agent.inline.pending {
+                wb.agent.inline.pending = false;
+                super::inline::failed(wb, &sel, "Not started: the installed claude does not support Ferrum's launch limits.");
+            }
+            super::push_extra(wb, &sel, super::Extra::Notice("Not started: the installed claude does not support Ferrum's launch limits. Your message was not sent.".into()));
+            wb.agent.chat_dirty = true;
+        })
+        .for_folder(root);
+        wb.show_modal(m);
+        return;
+    }
+    let verified = probe.map(|r| r.is_ok());
+    let closed = cfg.key.is_none();
+    let tail = if closed {
+        "Ferrum could not check everything (see \u{201c}Not checked\u{201d}): this decision is not remembered, Ferrum asks again before the next start."
+    } else {
+        "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
+    };
     let detail = format!(
-        "{}\n\nThe agent follows this configuration when it starts here: it can pre-approve actions, run hooks and start tools with your permissions. Ferrum cannot switch these off for the installed agents (no launch switch for: {}). Start the agent only if you have read these files and trust them. Ferrum asks again when any of them changes.",
+        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}",
         cfg.summary(40),
-        if mapping.is_empty() { "none".to_string() } else { mapping.join(", ") }
+        agent_paragraph(&name, family, &cfg, verified)
     );
-    let hash = cfg.hash;
+    let key = cfg.key;
     let r2 = root.clone();
     let m = crate::modal::Modal::new(
         "This folder has its own agent configuration",
@@ -138,19 +294,20 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, cfg: Arc<ProjectConfig>) {
             if super::root(wb).as_ref() != Some(&r2) {
                 return;
             }
+            let sel = id.clone();
             if choice == 0 {
-                if let Err(e) = store_decision(&r2, hash) {
+                if let Some(k) = key
+                    && let Err(e) = store_decision(&r2, &ferrum_agent::sha256::hex(&k))
+                {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
-                wb.agent.project.accepted = Some((r2.clone(), hash));
+                allow_next(wb, &id, key);
                 if let Some((text, blocks)) = wb.agent.project.queued.take()
                     && let Err(e) = super::submit(wb, &text, blocks)
                 {
-                    let sel = wb.agent.selected.clone();
                     super::push_extra(wb, &sel, super::Extra::Error(e));
                 }
             } else {
-                let sel = wb.agent.selected.clone();
                 if let Some((text, _)) = wb.agent.project.queued.take() {
                     crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.set_input(&text));
                 }
@@ -168,23 +325,47 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, cfg: Arc<ProjectConfig>) {
     wb.show_modal(m);
 }
 
+/// A bridge refused to start a process because the configuration changed since the user
+/// accepted it (`project_config::GATE_CHANGED`): scan again and ask; `queued` is sent after
+/// the user's decision.
+pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>) {
+    if queued.is_some() {
+        wb.agent.project.queued = queued;
+    }
+    wb.agent.project.cfg = None;
+    let _ = project_gate(wb, id);
+}
+
+/// The start (or, for a live connection, the bridge's next process) the user's decision /
+/// the fresh scan was for may go ahead once.
+fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>) {
+    if wb.agent.conns.get(id).is_some_and(|c| c.exited.is_none()) {
+        if let Some(g) = wb.agent.gates.get(id) {
+            g.accept(key, true);
+        }
+    } else {
+        wb.agent.project.pass_once = Some((id.to_string(), key));
+    }
+}
+
 /// Poll the scan job (called on every agent wake).
 pub fn poll_gate(wb: &mut Workbench) {
-    let Some(rx) = &wb.agent.project.job else { return };
+    let Some((_, _, rx)) = &wb.agent.project.job else { return };
     let Ok(cfg) = rx.try_recv() else { return };
-    wb.agent.project.job = None;
-    wb.agent.project.cfg = Some(Arc::new(cfg));
-    // continue what waited: the queued chat message, or a pending inline request
-    if let Some((text, blocks)) = wb.agent.project.queued.clone()
-        && project_gate(wb).is_ok()
+    let (id, profile, _) = wb.agent.project.job.take().expect("job");
+    wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg)));
+    // continue what waited: the queued chat message, a connection whose bridge asked again
+    // (the inline request retries itself on this wake, see `inline::poll`)
+    let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
+    if (wb.agent.project.queued.is_some() || (live && !wb.agent.inline.pending))
+        && let Ok(key) = project_gate(wb, &id)
     {
-        wb.agent.project.queued = None;
-        if let Err(e) = super::submit(wb, &text, blocks) {
-            let sel = wb.agent.selected.clone();
-            super::push_extra(wb, &sel, super::Extra::Error(e));
+        allow_next(wb, &id, key);
+        if let Some((text, blocks)) = wb.agent.project.queued.take()
+            && let Err(e) = super::submit(wb, &text, blocks)
+        {
+            super::push_extra(wb, &id, super::Extra::Error(e));
         }
-    } else if wb.agent.inline.pending {
-        let _ = project_gate(wb);
     }
     wb.agent.chat_dirty = true;
 }
@@ -204,6 +385,9 @@ pub struct TurnScans {
     before: BTreeMap<(String, TurnId), Arc<Manifest>>,
     /// Turns that ended: (conn, turn, when the after-snapshot is due).
     due: Vec<(String, TurnId, u64)>,
+    /// Claude bridge: the project-configuration check before the pending prompt (a prompt
+    /// can start a `claude` process: resume after an exit or an eviction).
+    gate: Option<Receiver<Result<(), String>>>,
     /// Raw differences per turn (filtered against attribution when read).
     pub results: BTreeMap<(String, TurnId), (Vec<Diff>, bool)>,
 }
@@ -240,6 +424,21 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         return Err("the agent is still preparing the previous request".into());
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
+    let claude = wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
+    if claude && let Some(g) = wb.agent.gates.get(id).cloned() {
+        let (tx, rx) = unbounded();
+        let waker = wb.waker.clone();
+        if std::thread::Builder::new()
+            .name("ferrum-agent-projcfg".into())
+            .spawn(move || {
+                let _ = tx.send(g.check());
+                waker();
+            })
+            .is_ok()
+        {
+            wb.agent.scans.gate = Some(rx);
+        }
+    }
     if wb.agent.scans.job.is_none() {
         // an after-snapshot still due serves as this prompt's before-snapshot too
         match wb.agent.scans.due.first().cloned() {
@@ -265,7 +464,26 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
 /// Poll the snapshot job, start due after-snapshots. Returns the delay until the next due
 /// one (for a timer), if any.
 pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
-    if let Some((_, rx)) = &wb.agent.scans.job
+    let mut gate_failed = None;
+    if let Some(rx) = &wb.agent.scans.gate {
+        match rx.try_recv() {
+            Ok(r) => {
+                wb.agent.scans.gate = None;
+                gate_failed = r.err();
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(_) => wb.agent.scans.gate = None,
+        }
+    }
+    if let Some(e) = gate_failed
+        && let Some((id, _, text, blocks)) = wb.agent.scans.pending.take()
+    {
+        // never a prompt that may start a process for a configuration the user did not accept
+        super::push_extra(wb, &id, super::Extra::Notice(format!("{e} Your message was not sent yet: Ferrum shows the configuration again.")));
+        regate(wb, &id, Some((text, blocks)));
+    }
+    if wb.agent.scans.gate.is_none()
+        && let Some((_, rx)) = &wb.agent.scans.job
         && let Ok(m) = rx.try_recv()
     {
         let (job, _) = wb.agent.scans.job.take().expect("job");
@@ -312,17 +530,31 @@ pub struct Unannounced {
     pub path: PathBuf,
     pub change: &'static str,
     pub dangerous: Option<&'static str>,
+    /// Written by Ferrum's own save pipeline during the turn ("saved by you" / "saved by
+    /// format on save" / "saved by auto save"): the file still has exactly the stamp the save
+    /// left, so nothing else wrote it after.
+    pub saved: Option<&'static str>,
 }
 
 /// The unattributed changes of `turn` (None: not compared yet), and whether the folder was
 /// larger than the snapshot bound.
 pub fn unannounced(wb: &Workbench, conn: &str, turn: TurnId) -> Option<(Vec<Unannounced>, bool)> {
     let (diffs, truncated) = wb.agent.scans.results.get(&(conn.to_string(), turn))?;
-    let files = wb.agent.rt(conn).and_then(|rt| rt.turn(turn)).map(|t| t.files.clone()).unwrap_or_default();
+    let t = wb.agent.rt(conn).and_then(|rt| rt.turn(turn));
+    let files = t.map(|t| t.files.clone()).unwrap_or_default();
+    let started = t.map(|t| t.started_ms).unwrap_or(0);
     let attributed = |p: &Path| {
         files.contains_key(p) || wb.agent.attribution.records.iter().any(|r| r.conn == conn && r.turn == turn && r.path == p && matches!(r.verdict, Verdict::Agent { .. }))
     };
+    let saved = |d: &Diff| -> Option<&'static str> {
+        let after = d.after?;
+        wb.agent.saves.iter().rev().find(|s| s.path == d.path && s.ms >= started).filter(|s| s.stamp == after).map(|s| s.how)
+    };
     // A dangerous file is listed even when attributed: its change matters by itself.
-    let v = diffs.iter().filter(|d| d.dangerous.is_some() || !attributed(&d.path)).map(|d| Unannounced { path: d.path.clone(), change: d.change.as_str(), dangerous: d.dangerous }).collect();
+    let v = diffs
+        .iter()
+        .filter(|d| d.dangerous.is_some() || !attributed(&d.path))
+        .map(|d| Unannounced { path: d.path.clone(), change: d.change.as_str(), dangerous: d.dangerous, saved: saved(d) })
+        .collect();
     Some((v, *truncated))
 }

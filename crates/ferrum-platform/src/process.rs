@@ -20,6 +20,22 @@ use std::process::{Child, Command};
 mod usage;
 pub use usage::*;
 
+/// CPU time the calling thread has used, in nanoseconds (Unix: `CLOCK_THREAD_CPUTIME_ID`;
+/// None elsewhere). For load-independent latency measurements.
+pub fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime only writes the timespec we pass.
+        let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        (r == 0).then(|| ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Spawn-time hardening (see the module docs).
 pub fn harden(cmd: &mut Command) {
     #[cfg(windows)]

@@ -86,14 +86,41 @@ pub struct Conn {
     pub held: Option<(String, Vec<Value>)>,
     /// The asking mode the agent refused (why the next prompt is held).
     pub mode_refused: Option<String>,
-    /// The user picked a mode while a prompt was held: send it once the agent confirms.
-    pub release_held: bool,
+    /// The mode the user picked while a prompt was held: the prompt is sent once the agent
+    /// reports exactly this mode (and only in it); a refusal clears it.
+    pub release_held: Option<String>,
+    /// The mode the held-message notice named ("send it in mode X"): Send Held Message
+    /// sends only while the agent still reports it.
+    pub held_mode: Option<String>,
     pub inline_session: Option<String>,
     pub creating_inline: bool,
     /// The newest activity entry already looked at (preloading of announced files). An id,
     /// not an index: whole old turns are evicted from the log.
     pub scanned: u64,
     pub started_ms: u64,
+    /// Number of this connection in the window (card identities).
+    pub seq: u64,
+}
+
+/// Identity of a card: the connection (its number in this window) and the runtime's prompt
+/// id (per connection). Two connected agents' prompts never collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CardId {
+    pub conn: u64,
+    pub prompt: PromptId,
+}
+
+impl CardId {
+    /// The toast key of the card.
+    pub fn toast_key(&self) -> String {
+        format!("agent.permission.{}.{}", self.conn, self.prompt.0)
+    }
+}
+
+/// The key of a session's extra rows: connection and session (session ids of two agents
+/// can collide).
+pub fn extras_key(conn: &str, session: &str) -> String {
+    format!("{conn}/{session}")
 }
 
 /// A permission request shown as a card (and a toast while the chat is hidden).
@@ -107,6 +134,8 @@ pub struct Card {
     /// Index into the transcript when it arrived (rendering position).
     pub at_item: usize,
     pub session: String,
+    /// Everything shown (the card says what it hides until expanded).
+    pub expanded: bool,
 }
 
 /// An extra transcript row the runtime does not keep (stop reasons, errors, notices).
@@ -115,7 +144,7 @@ pub enum Extra {
     Stop { turn: TurnId, reason: String, ok: bool },
     Error(String),
     Notice(String),
-    Card(PromptId),
+    Card(CardId),
 }
 
 /// Context-audit results and flags per finished turn.
@@ -136,7 +165,7 @@ pub struct AgentService {
     pub conns: BTreeMap<String, Conn>,
     /// The agent picked in the chat.
     pub selected: String,
-    pub cards: BTreeMap<PromptId, Card>,
+    pub cards: BTreeMap<CardId, Card>,
     pub extras: BTreeMap<String, Vec<(usize, Extra)>>,
     pub audits: BTreeMap<(String, TurnId), TurnAudit>,
     pub attribution: attribution::Tracker,
@@ -162,7 +191,7 @@ pub struct AgentService {
     pub chat_frames: u64,
     pub chat_skipped: u64,
     /// The chat view requested focus of a card (from the toast / command).
-    pub focus_card: Option<PromptId>,
+    pub focus_card: Option<CardId>,
     pub focus_input: bool,
     pub last_error: Option<String>,
     pub turns_started: u64,
@@ -174,6 +203,25 @@ pub struct AgentService {
     pub project: guard::ProjectGate,
     /// Folder snapshots around chat turns (what changed, attributed or not).
     pub scans: guard::TurnScans,
+    /// Per connection: the project-configuration gate its bridge checks before every
+    /// process it starts itself.
+    pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
+    pub next_conn_seq: u64,
+    /// Most connection messages one wake handled (tests: bounded by [`POLL_BATCH`]).
+    pub wake_events_max: usize,
+    /// Files Ferrum's own save pipeline wrote (path, the file's stamp right after the write,
+    /// when, how): a turn's Review attributes such a change with certainty when the file
+    /// still has exactly that stamp.
+    pub saves: std::collections::VecDeque<SavedByFerrum>,
+}
+
+/// One write of Ferrum's save pipeline.
+#[derive(Clone, Debug)]
+pub struct SavedByFerrum {
+    pub path: PathBuf,
+    pub stamp: ferrum_agent::manifest::Stamp,
+    pub ms: u64,
+    pub how: &'static str,
 }
 
 impl Default for AgentService {
@@ -215,6 +263,10 @@ impl Default for AgentService {
             open_attach: false,
             project: Default::default(),
             scans: Default::default(),
+            gates: BTreeMap::new(),
+            next_conn_seq: 1,
+            wake_events_max: 0,
+            saves: std::collections::VecDeque::new(),
         }
     }
 }
@@ -381,8 +433,15 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         }
     };
     let root = root(wb).ok_or("no folder")?;
-    // The folder's own agent configuration is shown (and must be accepted) first.
-    guard::project_gate(wb)?;
+    // The folder's own agent configuration is checked (a fresh scan) and shown (and must
+    // be accepted) before EVERY start of a process: first start, restart after an exit.
+    let key = guard::project_gate(wb, id)?;
+    let gate = guard::spawn_gate(wb, id);
+    if let Some(g) = &gate {
+        // the first process of this connection is the one just decided for
+        g.accept(key, true);
+        wb.agent.gates.insert(id.to_string(), g.clone());
+    }
     let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
         .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
     // Linux: through the reaper (this binary), so every descendant dies with the agent and
@@ -392,7 +451,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
         registry::AgentKind::Native { bridge, .. } => {
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), ..Default::default() };
+            // Old text for card diffs is read through Ferrum's own policy (never a
+            // sensitive file, never outside the folder, regular files, bounded).
+            let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) });
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view) };
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
         }
         registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
@@ -406,6 +468,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), Box::new(StdFs), rc);
+    let seq = wb.agent.next_conn_seq;
+    wb.agent.next_conn_seq += 1;
     wb.agent.conns.insert(
         id.to_string(),
         Conn {
@@ -421,26 +485,49 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             queued: None,
             held: None,
             mode_refused: None,
-            release_held: false,
+            release_held: None,
+            held_mode: None,
             inline_session: None,
             creating_inline: false,
             scanned: 0,
             started_ms: ferrum_agent::util::now_ms(),
+            seq,
         },
     );
     wb.agent.chat_dirty = true;
     Ok(())
 }
 
-/// Stop every agent (folder switch, host switch, trust revoked): each connection's stdin is
-/// closed, and at most `connection::STOP_BOUND` (1 s) later its process group and every
-/// descendant are killed (a background thread per connection; never waits here). Its
-/// requests, cards and inline state go with it.
-pub fn stop_all(wb: &mut Workbench, why: &str) {
-    if wb.agent.conns.is_empty() && wb.agent.detect_rx.is_none() {
-        return;
+/// The bridges' file reads (old text for card diffs) through Ferrum's policy: only what
+/// the policy may show without asking (inside the folder, not denied, not a sensitive path),
+/// then the bridge's own checks (regular file, size bound, UTF-8).
+pub struct PolicyFileView {
+    pub cfg: PolicyConfig,
+}
+
+impl ferrum_agent::bridge::paths::FileView for PolicyFileView {
+    fn read(&self, roots: &[PathBuf], path: &Path, max: u64) -> Result<String, ferrum_agent::bridge::paths::NotRead> {
+        use ferrum_agent::bridge::paths::NotRead;
+        let p = Policy::new(self.cfg.clone());
+        if !p.may_show(&StdFs, path) {
+            return Err(NotRead::Refused("Ferrum's policy does not show this file".into()));
+        }
+        if !matches!(p.check_read(&StdFs, path).0, ferrum_agent::policy::Verdict::Allow) {
+            return Err(NotRead::Refused("Ferrum's policy asks before this file is read (sensitive)".into()));
+        }
+        ferrum_agent::bridge::paths::FileView::read(&ferrum_agent::bridge::paths::RootsFileView, roots, path, max)
     }
-    log::info!("stopping agents: {why}");
+}
+
+/// Stop every agent (folder switch, host switch, trust change): each connection's stdin is
+/// closed, and at most `connection::STOP_BOUND` (1 s) later its process group and every
+/// descendant are killed (a background thread per connection; never waits here). ALL
+/// per-folder agent state goes with it, also when no agent is connected: queued and held
+/// messages, the project-configuration gate (scans, decisions in memory, the message
+/// waiting for it), turn snapshots, inline state, availability: nothing typed for one
+/// folder is ever sent in another.
+pub fn stop_all(wb: &mut Workbench, why: &str) {
+    log::info!("stopping agents / resetting agent state: {why}");
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
         drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }
@@ -453,6 +540,14 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.kept.clear();
     wb.agent.scans = Default::default();
     wb.agent.project = Default::default();
+    wb.agent.gates.clear();
+    wb.agent.saves.clear();
+    wb.agent.extras.clear();
+    wb.agent.audits.clear();
+    wb.agent.focus_card = None;
+    wb.agent.catchup = None;
+    wb.agent.away_since = None;
+    wb.agent.review.invalidate();
     // What was detected belongs to the old folder / trust state.
     wb.agent.avail.clear();
     wb.agent.detect_rx = None;
@@ -483,10 +578,9 @@ pub fn finish_shutdown(rts: Vec<AgentRuntime>, deadline: std::time::Instant) {
 /// Trust of the open folder changed: the runtime policies never keep a stale trust flag,
 /// and revoking trust stops every agent at once.
 pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
-    if !trusted {
-        stop_all(wb, "workspace trust revoked");
-        return;
-    }
+    // Either way the per-folder agent state starts over (nothing decided or queued under
+    // the other trust state carries over).
+    stop_all(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
     sync_trust(wb);
 }
 
@@ -549,6 +643,26 @@ pub fn live_turn(wb: &Workbench, now: u64) -> Option<(String, TurnId)> {
         }
     }
     best.map(|(c, t, _)| (c, t))
+}
+
+/// Ferrum's save pipeline wrote document `doc` (`silent`: auto save). Recorded only while
+/// an agent is connected (cheap: one `lstat`), bounded.
+pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
+    if wb.agent.conns.is_empty() {
+        return;
+    }
+    let Some(path) = wb.docs.get(doc).and_then(|d| d.path().map(Path::to_path_buf)) else { return };
+    let Some(stamp) = ferrum_agent::manifest::stamp_of(&path) else { return };
+    let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
+    let how = match (silent, formatted) {
+        (_, true) => "saved by format on save",
+        (true, false) => "saved by auto save",
+        (false, false) => "saved by you",
+    };
+    wb.agent.saves.push_back(SavedByFerrum { path, stamp, ms: ferrum_agent::util::now_ms(), how });
+    while wb.agent.saves.len() > 512 {
+        wb.agent.saves.pop_front();
+    }
 }
 
 /// Attach an editor-side note to a turn (shown in the activity and the turn summary).
@@ -665,23 +779,42 @@ pub fn cancel(wb: &mut Workbench) -> bool {
 /// Answer permission card `id` with `choice` (an identity; the view enforced the input
 /// rules). The answer carries the signature of the content the card showed: the runtime
 /// refuses it for any other content. Deny is always accepted.
-pub fn answer(wb: &mut Workbench, id: PromptId, choice: &Choice) {
+pub fn answer(wb: &mut Workbench, id: CardId, choice: &Choice) {
     let Some(card) = wb.agent.cards.get(&id).cloned() else { return };
+    // identity: (connection, session, prompt id, content signature)
+    if wb.agent.conns.get(&card.conn).map(|c| c.seq) != Some(id.conn) || card.prompt.session != card.session {
+        return;
+    }
     if card.answer.is_some() {
         return;
     }
     let name = wb.agent.display_name(&card.conn);
     let Some(label) = chat::card_options(&card.prompt, &name).into_iter().find(|o| o.1 == *choice).map(|o| o.0) else { return };
     let sig = card.prompt.sig;
-    let ok = with_rt(wb, &card.conn, |rt, wb| rt.answer(id, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false);
+    let ok = with_rt(wb, &card.conn, |rt, wb| rt.answer(id.prompt, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false);
     if !ok {
         return;
     }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
     }
-    wb.toasts.dismiss_key(&format!("agent.permission.{}", id.0));
+    wb.toasts.dismiss_key(&id.toast_key());
     wb.agent.chat_dirty = true;
+}
+
+/// The card of connection `conn`'s prompt `p`.
+pub fn card_id(wb: &Workbench, conn: &str, p: PromptId) -> CardId {
+    CardId { conn: wb.agent.conns.get(conn).map(|c| c.seq).unwrap_or(0), prompt: p }
+}
+
+/// A card named by a command's arguments (`conn` = connection number, `id` = prompt id;
+/// without `conn`: the newest card with that prompt id).
+fn card_from_args(wb: &Workbench, a: &Value) -> Option<CardId> {
+    let p = PromptId(a.get("id").and_then(Value::as_u64)?);
+    match a.get("conn").and_then(Value::as_u64) {
+        Some(c) => Some(CardId { conn: c, prompt: p }),
+        None => wb.agent.cards.keys().filter(|k| k.prompt == p).max_by_key(|k| k.conn).copied(),
+    }
 }
 
 /// Run control (Pause / Step / Resume): only where gating works (see `Caps`).
@@ -698,7 +831,7 @@ pub fn run_control(wb: &mut Workbench, what: &str) {
 pub fn push_extra(wb: &mut Workbench, conn: &str, e: Extra) {
     let sid = wb.agent.conns.get(conn).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{conn}"));
     let at = wb.agent.rt(conn).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
-    wb.agent.extras.entry(sid).or_default().push((at, e));
+    wb.agent.extras.entry(extras_key(conn, &sid)).or_default().push((at, e));
     wb.agent.chat_dirty = true;
 }
 
@@ -758,7 +891,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: m == "plan",
             can_edit: m != "plan",
-            summary: format!("Claude Code in mode \u{201c}{m}\u{201d} may act without asking: Ferrum can only observe its writes on disk and stop the turn."),
+            summary: format!("Claude Code in mode \u{201c}{}\u{201d} may act without asking: Ferrum can only observe its writes on disk and stop the turn.", ferrum_agent::policy::reveal(m)),
         },
         ("codex", Some("read-only")) | ("codex", None) => Caps {
             reads_observed: false,
@@ -772,7 +905,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: m.starts_with("permission-profile"),
             can_edit: true,
-            summary: format!("Codex in mode \u{201c}{m}\u{201d} edits and runs commands without asking Ferrum: its writes are observed on disk and attributed to the turn; only Stop can interrupt it."),
+            summary: format!("Codex in mode \u{201c}{}\u{201d} edits and runs commands without asking Ferrum: its writes are observed on disk and attributed to the turn; only Stop can interrupt it.", ferrum_agent::policy::reveal(m)),
         },
         _ => Caps {
             reads_observed: false,
@@ -838,12 +971,27 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
     for id in ids {
         // Bounded work per frame: a flood is drained in batches, input is handled between them.
+        let before = wb.agent.rt(&id).map(AgentRuntime::polled).unwrap_or(0);
         let (events, more) = with_rt(wb, &id, |rt, wb| rt.poll_max(&mut host::AppHost { wb }, POLL_BATCH)).unwrap_or_default();
+        let handled = wb.agent.rt(&id).map(AgentRuntime::polled).unwrap_or(0).saturating_sub(before);
+        wb.agent.wake_events_max = wb.agent.wake_events_max.max(handled as usize);
         if more {
             (wb.waker)();
         }
         if !events.is_empty() {
             handle_events(wb, &id, events);
+        }
+        // a file a pending card's diff was recomputed from changed: recompute (cheap: a
+        // version / stat per diff path, only while a card waits)
+        if wb.agent.cards.values().any(|c| c.conn == id && c.answer.is_none()) {
+            let ev = with_rt(wb, &id, |rt, wb| {
+                rt.recheck_prompts(&mut host::AppHost { wb });
+                rt.take_events()
+            })
+            .unwrap_or_default();
+            if !ev.is_empty() {
+                handle_events(wb, &id, ev);
+            }
         }
         scan_activity(wb, &id);
     }
@@ -1091,9 +1239,12 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         // Never a prompt in a mode the user did not confirm.
                         let mode = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.mode.clone()).unwrap_or_else(|| "its own default".into());
                         let name = wb.agent.display_name(id);
+                        let reported = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.mode.clone());
                         if let Some(c) = wb.agent.conns.get_mut(id) {
                             c.held = Some((text, blocks));
+                            c.held_mode = reported;
                         }
+                        let (wanted, mode) = (ferrum_agent::policy::reveal(&wanted), ferrum_agent::policy::reveal(&mode));
                         push_extra(
                             wb,
                             id,
@@ -1107,10 +1258,21 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
             }
             RuntimeEvent::SessionFailed { error } => {
+                let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
-                    c.queued = None;
+                    queued = c.queued.take();
                     c.creating_inline = false;
+                }
+                if error.contains(ferrum_agent::project_config::GATE_CHANGED) {
+                    // The bridge refused to start a process: ask again; the message is
+                    // sent after the decision.
+                    push_extra(wb, id, Extra::Notice(format!("{} Ferrum shows it again before anything starts.", ferrum_agent::project_config::GATE_CHANGED)));
+                    if wb.agent.inline.pending && queued.is_none() {
+                        inline::failed(wb, id, "Not started: this folder's agent configuration changed. Send again to review it.");
+                    }
+                    guard::regate(wb, id, queued);
+                    continue;
                 }
                 inline::failed(wb, id, &error);
                 push_extra(wb, id, Extra::Error(error));
@@ -1136,7 +1298,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     (Some(ferrum_agent::protocol::StopReason::Other(o)), _) => (format!("Stopped: {o}"), false),
                     (None, None) => ("Done".to_string(), true),
                 };
-                wb.agent.extras.entry(session.clone()).or_default().push((at, Extra::Stop { turn, reason, ok }));
+                if error.as_deref().is_some_and(|e| e.contains(ferrum_agent::project_config::GATE_CHANGED)) {
+                    guard::regate(wb, id, None);
+                }
+                wb.agent.extras.entry(extras_key(id, &session)).or_default().push((at, Extra::Stop { turn, reason, ok }));
                 for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none() && c.prompt.turn == Some(turn)) {
                     c.answer = Some("Withdrawn (the turn ended)".into());
                 }
@@ -1149,15 +1314,34 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     c.mode_refused = Some(wanted);
                 }
             }
-            RuntimeEvent::ModeChanged { session, .. } => {
-                // A mode the user picked, confirmed by the agent, releases a held prompt.
-                let release = wb.agent.conns.get(id).is_some_and(|c| c.release_held && c.held.is_some() && c.session.as_deref() == Some(session.as_str()));
+            RuntimeEvent::ModeChanged { session, mode } => {
+                // Only the mode the user picked, reported by the agent for this session,
+                // releases a held prompt (a mode the agent reports by itself never does);
+                // it is sent in that mode or not at all.
+                let reported = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.mode.clone());
+                let release = wb.agent.conns.get(id).is_some_and(|c| {
+                    c.held.is_some() && c.session.as_deref() == Some(session.as_str()) && c.release_held.as_deref() == Some(mode.as_str()) && reported.as_deref() == Some(mode.as_str())
+                });
                 if release && let Some(c) = wb.agent.conns.get_mut(id) {
-                    c.release_held = false;
+                    c.release_held = None;
                     c.mode_refused = None;
+                    c.held_mode = None;
                     if let Some((text, blocks)) = c.held.take() {
                         send_queued(wb, id, &session, text, blocks);
                     }
+                }
+                wb.agent.chat_dirty = true;
+            }
+            RuntimeEvent::UserModeFailed { session, mode, .. } => {
+                if let Some(c) = wb.agent.conns.get_mut(id)
+                    && c.session.as_deref() == Some(session.as_str())
+                    && c.release_held.as_deref() == Some(mode.as_str())
+                {
+                    c.release_held = None;
+                }
+                if wb.agent.conns.get(id).is_some_and(|c| c.held.is_some()) {
+                    let name = wb.agent.display_name(id);
+                    push_extra(wb, id, Extra::Error(format!("{name} did not switch to mode `{}`: your message is still held (not sent).", ferrum_agent::policy::reveal(&mode))));
                 }
                 wb.agent.chat_dirty = true;
             }
@@ -1166,19 +1350,19 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 preload_announced(wb, id, &p.session);
                 let sid = p.session.clone();
                 let at = wb.agent.rt(id).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
-                let pid = p.id;
+                let pid = card_id(wb, id, p.id);
                 let title = p.title.clone();
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone() });
-                wb.agent.extras.entry(sid).or_default().push((at, Extra::Card(pid)));
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone(), expanded: false });
+                wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 if !chat_visible(wb) || !wb.window_focused {
                     let name = wb.agent.display_name(id);
                     wb.toasts.push_keyed(
-                        &format!("agent.permission.{}", pid.0),
+                        &pid.toast_key(),
                         Level::Warning,
                         &format!("{name} is waiting for you: {title}"),
                         vec![
-                            ToastAction::new("Show Request", "agent.showPermission", json!({ "id": pid.0 })),
-                            ToastAction::new("Deny", "agent.denyPermission", json!({ "id": pid.0 })),
+                            ToastAction::new("Show Request", "agent.showPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 })),
+                            ToastAction::new("Deny", "agent.denyPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 })),
                         ],
                         true,
                     );
@@ -1186,22 +1370,24 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::PermissionSuperseded { old, new, why } => {
+                let old = card_id(wb, id, old);
                 // The old card is inert: its content is no longer what the agent asks.
                 if let Some(c) = wb.agent.cards.get_mut(&old)
                     && c.answer.is_none()
                 {
                     c.answer = Some(format!("Superseded: {why}{}", if new.is_some() { " (see the new request below)" } else { "" }));
                 }
-                wb.toasts.dismiss_key(&format!("agent.permission.{}", old.0));
+                wb.toasts.dismiss_key(&old.toast_key());
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::PermissionResolved { id: pid } => {
+                let pid = card_id(wb, id, pid);
                 if let Some(c) = wb.agent.cards.get_mut(&pid)
                     && c.answer.is_none()
                 {
                     c.answer = Some("Withdrawn by the agent".into());
                 }
-                wb.toasts.dismiss_key(&format!("agent.permission.{}", pid.0));
+                wb.toasts.dismiss_key(&pid.toast_key());
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::Notice(n) => push_extra(wb, id, Extra::Notice(n)),
@@ -1260,13 +1446,32 @@ pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str
     }
 }
 
-/// Agent: Send Held Message (the user's explicit choice to send it in the current mode).
+/// Agent: Send Held Message (the user's explicit choice to send it in the mode the notice
+/// named): re-validated like a release: only while the agent still reports that mode.
 pub fn send_held(wb: &mut Workbench) {
     let id = wb.agent.selected.clone();
+    let Some(c) = wb.agent.conns.get(&id) else { return };
+    let (Some(sid), true) = (c.session.clone(), c.held.is_some()) else { return };
+    let named = c.held_mode.clone();
+    let now = wb.agent.rt(&id).and_then(|rt| rt.session(&sid)).and_then(|s| s.mode.clone());
+    if now != named {
+        let name = wb.agent.display_name(&id);
+        let show = |m: &Option<String>| m.as_deref().map(ferrum_agent::policy::reveal).unwrap_or_else(|| "its own default".into());
+        push_extra(
+            wb,
+            &id,
+            Extra::Error(format!("Not sent: {name} is now in mode `{}`, not `{}` as the notice said. Choose a mode in the mode picker, or run Send Held Message again to send it in mode `{}`.", show(&now), show(&named), show(&now))),
+        );
+        if let Some(c) = wb.agent.conns.get_mut(&id) {
+            c.held_mode = now;
+        }
+        return;
+    }
     let Some(c) = wb.agent.conns.get_mut(&id) else { return };
-    let (Some(sid), Some((text, blocks))) = (c.session.clone(), c.held.take()) else { return };
+    let Some((text, blocks)) = c.held.take() else { return };
     c.mode_refused = None;
-    c.release_held = false;
+    c.release_held = None;
+    c.held_mode = None;
     send_queued(wb, &id, &sid, text, blocks);
 }
 
@@ -1358,7 +1563,8 @@ fn register_commands(wb: &mut Workbench) {
         let id = wb.agent.selected.clone();
         if let Some(c) = wb.agent.conns.get_mut(&id) {
             c.held = None;
-            c.release_held = false;
+            c.release_held = None;
+            c.held_mode = None;
         }
         wb.agent.chat_dirty = true;
     })
@@ -1387,10 +1593,10 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("inlineChat.regenerate", "Regenerate", |wb, cx, _| inline::regenerate(wb, cx)).category("Inline Chat"));
     c.register(
         Command::new("agent.showPermission", "Show Permission Request", |wb, cx, a| {
-            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
+            let id = card_from_args(wb, a);
             open_chat(wb, cx);
             wb.agent.focus_input = false;
-            wb.agent.focus_card = Some(id);
+            wb.agent.focus_card = id;
         })
         .hidden(),
     );
@@ -1398,8 +1604,9 @@ fn register_commands(wb: &mut Workbench) {
         Command::new("agent.denyPermission", "Deny Permission Request", |wb, _cx, a| {
             // Deny always answers Deny (the agent's reject-once option, else `cancelled`),
             // never an option chosen by position.
-            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
-            answer(wb, id, &Choice::Deny);
+            if let Some(id) = card_from_args(wb, a) {
+                answer(wb, id, &Choice::Deny);
+            }
         })
         .hidden(),
     );
@@ -1412,10 +1619,21 @@ fn register_commands(wb: &mut Workbench) {
         .hidden(),
     );
     c.register(
+        Command::new("agent.test.expandCard", "Expand Permission Card (test)", |wb, _cx, a| {
+            if let Some(id) = card_from_args(wb, a)
+                && let Some(c) = wb.agent.cards.get_mut(&id)
+            {
+                c.expanded = !c.expanded;
+                wb.agent.chat_dirty = true;
+            }
+        })
+        .test_only(),
+    );
+    c.register(
         Command::new("agent.test.answer", "Answer Permission (test)", |wb, _cx, a| {
             // Scripted tests only: bypasses the card's input guard on purpose to test the runtime path.
-            let id = PromptId(a.get("id").and_then(Value::as_u64).unwrap_or(0));
             let idx = a.get("option").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let Some(id) = card_from_args(wb, a) else { return };
             if let Some(ch) = wb.agent.cards.get(&id).and_then(|c| c.prompt.options.get(idx)).map(|o| o.choice.clone()) {
                 answer(wb, id, &ch);
             }
@@ -1492,7 +1710,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "detectRuns": a.detect_runs,
         "conns": conns,
         "cards": a.cards.values().map(|c| json!({
-            "id": c.prompt.id.0, "title": c.prompt.title, "facts": c.prompt.facts, "claims": c.prompt.claims,
+            "id": c.prompt.id.0, "conn": c.conn, "session": c.session, "expanded": c.expanded, "title": c.prompt.title, "facts": c.prompt.facts, "claims": c.prompt.claims,
             "options": c.prompt.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
             "kinds": c.prompt.options.iter().map(|o| o.choice.key()).collect::<Vec<_>>(),
             "checked": c.prompt.facts, "reported": c.prompt.claims,
@@ -1500,6 +1718,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "diffSource": match c.prompt.diff_source { ferrum_agent::runtime::DiffSource::Ferrum => "ferrum", ferrum_agent::runtime::DiffSource::Agent => "agent", ferrum_agent::runtime::DiffSource::None => "none" },
             "default": c.prompt.default_option, "dangerous": c.prompt.dangerous, "agentSide": c.prompt.agent_side,
             "answer": c.answer, "shown": c.shown_at.is_some(),
+            "notShown": chat::card_shown(wb, c).0, "diffLinesShown": chat::card_shown(wb, c).1,
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),

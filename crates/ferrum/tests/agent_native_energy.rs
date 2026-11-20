@@ -45,10 +45,14 @@ fn measure(agent: &str, fake: &str, name: &str, turn: Value) {
     let (pq, pf) = (q["benchType"]["p95_ms"].as_f64().unwrap_or(-1.0), f["benchType"]["p95_ms"].as_f64().unwrap_or(-1.0));
     let msgs_in = end["agent"]["conns"][0]["stats"]["in"].as_u64().unwrap_or(0);
     let flood_wakes = f["benchType"]["wakes"].as_u64().unwrap_or(0);
+    let (cq, cf) = (q["benchType"]["cpu_p95_ms"].as_f64().unwrap_or(-1.0), f["benchType"]["cpu_p95_ms"].as_f64().unwrap_or(-1.0));
+    let per_wake = f["benchType"]["max_events_per_wake"].as_u64().unwrap_or(0);
+    let wake_cpu = f["benchType"]["wake_cpu_p95_ms"].as_f64().unwrap_or(-1.0);
     eprintln!(
-        "NATIVE {agent}: idle 3 s wakes {idle_wakes}; typing key->paint p95 quiet {pq:.2} ms, during the flood {pf:.2} ms (wall clock, load-dependent); flood wakes {flood_wakes}; agent messages in {msgs_in}; run {:?}",
+        "NATIVE {agent}: idle 3 s wakes {idle_wakes}; typing key->paint p95 quiet {pq:.2} ms, during the flood {pf:.2} ms (wall clock, load-dependent); UI-thread CPU p95 quiet {cq:.3} ms, flood {cf:.3} ms (of it in the wake: p95 {wake_cpu:.3} ms); at most {per_wake} messages per wake; flood wakes {flood_wakes}; agent messages in {msgs_in}; run {:?}",
         t0.elapsed()
     );
+    assert!(per_wake <= 150, "a wake handles at most POLL_BATCH messages ({agent}): {per_wake}");
     assert_eq!(idle_wakes, 0, "a connected idle native session wakes nothing ({agent}): {}", i1["wakes"]);
     assert!(end["agent"]["conns"][0]["transcript"].to_string().contains("9 "), "the flood arrived");
     assert!(msgs_in > 1000 && flood_wakes < msgs_in / 10, "UI wakes are coalesced: {flood_wakes} wakes for {msgs_in} messages");
