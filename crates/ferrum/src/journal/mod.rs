@@ -2311,7 +2311,11 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     {
         return None; // a renamed / planted directory: not opened
     }
-    Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk: h.disk.map(|d| (d.len, d.hash)) })
+    // The identity of a file AT `path` the journal started from: a rebind successor (Save As /
+    // rename) started from the document's text under its OLD name — that identity was never
+    // the identity of a file at this path, so it never matches a "moved" file.
+    let disk = h.disk.filter(|_| h.link != LinkKind::Rebind).map(|d| (d.len, d.hash));
+    Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk })
 }
 
 /// The scan (its own thread).
