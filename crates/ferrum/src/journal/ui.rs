@@ -1,20 +1,25 @@
 //! What the user sees of crash recovery: restore notifications (VS Code "hot exit" style,
-//! non-modal), their buttons, the commands. Recovery restores TEXT only: it never runs a
-//! command, opens a folder, changes trust or applies settings from a journal.
+//! non-modal), their buttons, the leftover list, the commands, the "Recovery off" status
+//! item. Recovery restores TEXT only: it never runs a command, opens a folder, changes trust
+//! or applies settings from a journal.
 
-use super::restore::Restored;
-use super::{Action, ScanEvent};
+use super::restore::{CopyWhy, KeptWhy, Restored};
+use super::store::{Choice, Reason};
+use super::{Action, Leftover, ScanEvent};
 use crate::commands::{Command, CommandRegistry};
 use crate::docs::bus::EditOrigin;
 use crate::docs::{DocId, LoadState};
+use crate::modal::Modal;
 use crate::notify::{Level, ToastAction};
+use crate::quick_input::QuickItem;
+use crate::statusbar::StatusItem;
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_gfx::Cx;
-use ferrum_text::oplog::{LossKind, RecoveryStatus};
+use ferrum_text::oplog::RecoveryStatus;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 
-/// The notification texts (exact; tests and docs quote them).
+// ---------------------------------------------------------------- texts (exact; tests and docs quote them)
+
 pub fn restored_message(title: &str, lost: u64, partial: bool) -> String {
     if partial {
         format!(
@@ -26,12 +31,31 @@ pub fn restored_message(title: &str, lost: u64, partial: bool) -> String {
     }
 }
 
-pub fn stale_message(title: &str, copy: bool) -> String {
-    if copy {
-        format!("Unsaved changes to '{title}' from a previous session were not restored because the file changed on disk since.")
+/// A copy is offered (the text may not be applied to the file).
+pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
+    let base = match why {
+        CopyWhy::Changed => format!("Unsaved changes to '{title}' from a previous session were not restored because the file changed on disk since. You can open them as a copy."),
+        CopyWhy::Missing => format!("'{title}' no longer exists. Its unsaved changes from a previous session can be opened as a copy."),
+        CopyWhy::OtherSession => format!("Another Ferrum session also had unsaved changes to '{title}'. They were not applied to the file; you can open them as a copy."),
+        CopyWhy::Moved(p) => format!(
+            "Unsaved changes from a previous session belong to '{}' (it was renamed or saved under that name). You can open them as a copy.",
+            p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+        ),
+    };
+    if damaged { format!("{base} The recovery data was damaged: the last changes may be missing.") } else { base }
+}
+
+/// Journals kept untouched because their text cannot be rebuilt now.
+pub fn kept_message(title: &str, missing: bool) -> String {
+    if missing {
+        format!("Unsaved changes for '{title}' exist but cannot be applied because the original file is missing; they will be restored if the file reappears.")
     } else {
-        format!("Unsaved changes to '{title}' from a previous session could not be restored: the file changed on disk since and the recovery data holds no copy of the text.")
+        format!("Unsaved changes for '{title}' exist but cannot be applied because the file changed on disk since and the recovery data holds no copy of the text; they are kept and will be restored if the file returns to that version.")
     }
+}
+
+pub fn unreachable_message(title: &str, why: &str) -> String {
+    format!("Unsaved changes for '{title}' from a previous session were kept untouched: the file cannot be reached ({why}). They will be offered when it can be reached again (reopen it, or run 'Check for Recoverable Files').")
 }
 
 pub fn untitled_message(title: &str) -> String {
@@ -42,21 +66,44 @@ pub fn newer_message(title: &str) -> String {
     format!("Recovery data for '{title}' was written by a newer version of Ferrum and was left untouched.")
 }
 
+pub fn live_elsewhere_message(title: &str) -> String {
+    format!("'{title}': This file has unsaved changes in another Ferrum window. This window shows the version on disk.")
+}
+
+pub fn unavailable_message(title: &str, why: &str) -> String {
+    format!("Crash recovery is not available for '{title}': {why}.")
+}
+
+pub fn deleted_message(removed: usize, in_use: usize) -> String {
+    let mut s = format!("Deleted {removed} recovery data file{}.", if removed == 1 { "" } else { "s" });
+    if in_use > 0 {
+        s.push_str(&format!(" {in_use} file{} in use by another Ferrum window {} kept.", if in_use == 1 { "" } else { "s" }, if in_use == 1 { "was" } else { "were" }));
+    }
+    s
+}
+
+pub fn leftovers_message(n: usize) -> String {
+    if n == 1 { "1 file has unsaved changes from a previous session.".into() } else { format!("{n} files have unsaved changes from a previous session.") }
+}
+
 fn token_arg(args: &Value) -> Option<u64> {
     args.get("token").and_then(Value::as_u64)
 }
 
 pub fn register(c: &mut CommandRegistry) {
     c.register(Command::new("ferrum.journal.keep", "Keep Restored Changes", |wb, _cx, args| {
-        if let Some(t) = token_arg(args) {
-            let _ = wb.journal.take_action(t);
+        if let Some(t) = token_arg(args)
+            && let Some(Action::Restored { doc, .. }) = wb.journal.take_action(t)
+        {
+            wb.journal.decide(doc);
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.discard", "Discard Restored Changes", |wb, cx, args| {
         let Some(a) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
         match a {
             Action::Restored { doc, disk } => discard_restored(wb, cx, doc, disk),
-            Action::Copy { files, .. } => wb.journal.delete_files(files),
+            Action::Copy { files, .. } => wb.journal.remove(files, Reason::User(Choice::Discard)),
+            Action::Kept { files } => wb.journal.remove_unlocked(files, Reason::User(Choice::Discard)),
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.compare", "Compare Restored Changes with Saved", |wb, cx, args| {
@@ -65,13 +112,35 @@ pub fn register(c: &mut CommandRegistry) {
         }
     }).hidden());
     c.register(Command::new("ferrum.journal.openCopy", "Open Recovered Copy", |wb, cx, args| {
-        let Some(Action::Copy { text, files, title }) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
-        open_copy(wb, cx, text, files, &title);
+        let Some(Action::Copy { text, files, title, untitled }) = token_arg(args).and_then(|t| wb.journal.take_action(t)) else { return };
+        open_copy(wb, cx, text, files, 0, &title, untitled);
+    }).hidden());
+    c.register(Command::new("ferrum.journal.review", "Review Recoverable Files", |wb, _cx, _args| review(wb)).category("File"));
+    c.register(Command::new("ferrum.journal.checkRecoverable", "Check for Recoverable Files", |wb, _cx, _args| {
+        wb.journal.check_now();
+        wb.toasts.dismiss_key("journal.leftovers");
+    }).category("File"));
+    c.register(Command::new("ferrum.journal.retry", "Retry Crash Recovery", |wb, _cx, _args| {
+        wb.journal.retry(&wb.docs);
     }).hidden());
     c.register(
-        Command::new("ferrum.journal.deleteRecoveryData", "Delete Recovery Data", |wb, _cx, _args| {
-            let n = wb.journal.delete_all(&wb.docs);
-            wb.notify(Level::Info, &format!("Deleted {n} recovery data file{}.", if n == 1 { "" } else { "s" }));
+        Command::new("ferrum.journal.deleteRecoveryData", "Delete Recovery Data", |wb, cx, _args| {
+            let live = wb.journal.live_count();
+            let detail = if live > 0 {
+                format!("Unsaved changes from previous sessions that were not restored will be lost. Other Ferrum windows keep theirs. The {live} document{} with unsaved changes in this window stay{} protected: {} recovery data is rewritten from {} current text.", if live == 1 { "" } else { "s" }, if live == 1 { "s" } else { "" }, if live == 1 { "its" } else { "their" }, if live == 1 { "its" } else { "their" })
+            } else {
+                "Unsaved changes from previous sessions that were not restored will be lost. Other Ferrum windows keep theirs.".to_string()
+            };
+            wb.show_modal(
+                Modal::new("Delete all crash recovery data?", &detail, &["Delete", "Cancel"], 1, |wb, _cx, c| {
+                    if c == 0 {
+                        wb.journal.delete_recovery_data(&mut wb.docs);
+                        wb.toasts.dismiss_key("journal.leftovers");
+                    }
+                })
+                .irreversible(0),
+            );
+            cx.request_redraw();
         })
         .category("Developer"),
     );
@@ -85,12 +154,21 @@ pub fn register_test(c: &mut CommandRegistry) {
     c.register(Command::new("workbench.test.crashAt", "Journal: Crash At", |_wb, _cx, args| {
         super::faults::arm(args.get("point").and_then(Value::as_str));
     }).test_only());
+    // Act on the leftover list without the picker: {"index": i, "action": "restore" | "copy" | "discard" | "discardAll"}.
+    c.register(Command::new("workbench.test.leftover", "Journal: Leftover Action", |wb, cx, args| {
+        let i = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        match args.get("action").and_then(Value::as_str).unwrap_or("") {
+            "discardAll" => discard_all(wb),
+            a => leftover_action(wb, cx, i, a),
+        }
+    }).test_only());
 }
 
 fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<ferrum_text::Rope>) {
     let Some(d) = wb.docs.get(doc) else { return };
     if d.path().is_none() {
         // A restored untitled document: discarding it closes it (and deletes its journal).
+        wb.journal.decide(doc);
         wb.close_doc_views(doc);
         return;
     }
@@ -100,24 +178,45 @@ fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<f
         return;
     }
     wb.docs.mark_clean(doc);
-    wb.journal.disk_synced(&mut wb.docs, doc);
+    wb.journal.discarded(&mut wb.docs, doc);
 }
 
-fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<PathBuf>, title: &str) {
-    let id = wb.docs.new_untitled();
+fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<super::store::Target>, tail_salt: u64, title: &str, untitled: u32) {
+    let id = if untitled > 0 { wb.docs.new_untitled_numbered(untitled) } else { wb.docs.new_untitled() };
     wb.journal.loaded(&mut wb.docs, id);
     if let Err(e) = wb.apply_edits(id, &[(0..0, text)], EditOrigin::Command, None, crate::workbench::UndoGroup::Separate) {
         log::warn!("recovered copy of {title}: {e}");
     }
-    wb.journal.adopt(&mut wb.docs, id, files, Some(ferrum_text::Rope::new()));
+    let _ = wb.journal.adopt(&mut wb.docs, id, files, tail_salt, Some(ferrum_text::Rope::new()), false);
+    // A copy the user asked for: it is theirs (an untitled buffer is never auto-saved).
+    wb.journal.decide(id);
     wb.open_doc(cx, id, OpenOptions { preview: false, ..Default::default() });
 }
 
-/// Scan results (on wake). Returns whether something visible changed.
+/// Background results (on wake). Returns whether something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut any = wb.journal.on_events(&wb.docs);
+    for n in wb.journal.take_notices() {
+        any = true;
+        let mut actions = Vec::new();
+        if n.retry {
+            actions.push(ToastAction::new("Retry", "ferrum.journal.retry", json!({})));
+        }
+        if n.check {
+            actions.push(ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({})));
+        }
+        let level = if n.warning { Level::Warning } else { Level::Info };
+        if actions.is_empty() {
+            wb.notify(level, &n.text);
+        } else {
+            log::warn!("{}", n.text);
+            wb.toasts.push_keyed(&format!("journal.notice.{}", n.text), level, &n.text, actions, true);
+        }
+    }
     let evs = wb.journal.take_scan_events();
-    let any = !evs.is_empty();
+    let mut listed = false;
     for ev in evs {
+        any = true;
         match ev {
             ScanEvent::OpenFile(p) => {
                 if wb.docs.by_path(&p).is_none() {
@@ -126,34 +225,188 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
             }
             ScanEvent::Untitled(r) => restore_untitled(wb, cx, *r),
+            ScanEvent::Listed(v) => {
+                for l in v {
+                    // Open in this window already (session restore, the user): its load handles it.
+                    if l.path.as_ref().is_some_and(|p| wb.docs.by_path(p).is_some()) {
+                        continue;
+                    }
+                    wb.journal.leftovers.push(l);
+                }
+                listed = true;
+            }
+            ScanEvent::Copy { r, title } => copy_from_list(wb, cx, *r, &title),
+            ScanEvent::Done { more } => {
+                wb.journal.scan_done = true;
+                if more {
+                    log::info!("journal: more leftover folders than one scan looks at; run 'Check for Recoverable Files' again later");
+                }
+                listed = true;
+            }
         }
     }
+    if listed {
+        leftovers_toast(wb);
+    }
+    status(wb);
     any
 }
 
-fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
-    let Some(mut buffer) = r.buffer.take() else {
-        if !r.kept.is_empty() {
-            wb.notify(Level::Info, &newer_message("Untitled"));
+/// The "Recovery off" status item while some document is not protected.
+fn status(wb: &mut Workbench) {
+    let off = wb.journal.unprotected(&wb.docs);
+    if off.is_empty() {
+        if wb.status.get("status.journal").is_some() {
+            wb.status.remove("status.journal");
         }
-        wb.journal.delete_files(r.old_files);
+        return;
+    }
+    let tip = format!("Crash recovery is off for: {}. Click to retry.", crate::pathfmt::path_list(&off, 10));
+    wb.status.set(StatusItem::new("status.journal", "Recovery off").left(5).icon(crate::icons::Icon::Warning).command("ferrum.journal.retry").tooltip(&tip));
+}
+
+fn leftovers_toast(wb: &mut Workbench) {
+    let n = wb.journal.leftovers.len();
+    if n == 0 {
+        wb.toasts.dismiss_key("journal.leftovers");
+        return;
+    }
+    wb.toasts.push_keyed("journal.leftovers", Level::Info, &leftovers_message(n), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
+}
+
+fn when(ms: u64) -> String {
+    let now = super::now_ms();
+    let s = now.saturating_sub(ms) / 1000;
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// "Review…": the leftover list (file, when, status); then the actions of the one picked.
+fn review(wb: &mut Workbench) {
+    let mut items = Vec::new();
+    if !wb.journal.leftovers.is_empty() {
+        items.push(QuickItem { label: "Discard All…".into(), detail: format!("Delete the unsaved changes of all {} files", wb.journal.leftovers.len()), id: "all".into(), ..Default::default() });
+    }
+    for (i, l) in wb.journal.leftovers.iter().enumerate() {
+        items.push(QuickItem {
+            label: l.title.clone(),
+            description: format!("{} · {}", when(l.when_ms), l.status.label()),
+            detail: l.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            id: i.to_string(),
+            ..Default::default()
+        });
+    }
+    crate::quick_input::open_pick(wb, "Unsaved changes from a previous session", items, |wb, _cx, item| {
+        if item.id == "all" {
+            confirm_discard_all(wb);
+            return;
+        }
+        let Ok(i) = item.id.parse::<usize>() else { return };
+        let Some(l) = wb.journal.leftovers.get(i) else { return };
+        let mut acts = Vec::new();
+        if l.status.can_restore() {
+            acts.push(QuickItem { label: "Restore".into(), id: "restore".into(), ..Default::default() });
+        }
+        if l.status.can_copy() {
+            acts.push(QuickItem { label: "Open Recovered Copy".into(), id: "copy".into(), ..Default::default() });
+        }
+        acts.push(QuickItem { label: "Discard".into(), detail: "Delete these unsaved changes".into(), id: "discard".into(), ..Default::default() });
+        let title = l.title.clone();
+        crate::quick_input::open_pick(wb, &title, acts, move |wb, cx, a| leftover_action(wb, cx, i, &a.id));
+    });
+}
+
+fn confirm_discard_all(wb: &mut Workbench) {
+    let n = wb.journal.leftovers.len();
+    wb.show_modal(
+        Modal::new(
+            &format!("Discard the unsaved changes of {n} file{} from a previous session?", if n == 1 { "" } else { "s" }),
+            "Their recovery data is deleted. This cannot be undone.",
+            &["Discard All", "Cancel"],
+            1,
+            |wb, _cx, c| {
+                if c == 0 {
+                    discard_all(wb);
+                }
+            },
+        )
+        .irreversible(0),
+    );
+}
+
+fn discard_all(wb: &mut Workbench) {
+    let files: Vec<std::path::PathBuf> = wb.journal.leftovers.drain(..).flat_map(|l| l.files).collect();
+    wb.journal.remove_unlocked(files, Reason::User(Choice::DiscardAll));
+    leftovers_toast(wb);
+}
+
+fn leftover_action(wb: &mut Workbench, cx: &mut Cx, i: usize, action: &str) {
+    if i >= wb.journal.leftovers.len() {
+        return;
+    }
+    let l: Leftover = wb.journal.leftovers.remove(i);
+    match action {
+        "restore" if l.status.can_restore() => match &l.path {
+            Some(p) => {
+                wb.open_file(cx, p, OpenOptions { preview: false, ..Default::default() });
+            }
+            None => wb.journal.recover_leftover(&l, false),
+        },
+        "copy" if l.status.can_copy() => wb.journal.recover_leftover(&l, true),
+        "discard" => wb.journal.remove_unlocked(l.files.clone(), Reason::User(Choice::Discard)),
+        _ => wb.journal.leftovers.insert(i, l),
+    }
+    leftovers_toast(wb);
+}
+
+/// "Open Recovered Copy" from the list: the recovered text (in place or not) as a copy.
+fn copy_from_list(wb: &mut Workbench, cx: &mut Cx, mut r: Restored, title: &str) {
+    let (text, files, tail) = if let Some(b) = r.buffer.take() {
+        (b.text(), std::mem::take(&mut r.old_files), r.tail_salt)
+    } else if !r.copies.is_empty() {
+        let c = r.copies.remove(0);
+        (c.text, c.files, c.tail_salt)
+    } else {
+        wb.notify(Level::Warning, &format!("The unsaved changes of '{title}' could not be read any more."));
         return;
     };
-    let id = wb.docs.new_untitled();
+    let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
+    open_copy(wb, cx, text, files, tail, title, untitled);
+    drop_empty(wb, &mut r);
+}
+
+fn drop_empty(wb: &mut Workbench, r: &mut Restored) {
+    for (t, n) in std::mem::take(&mut r.empty) {
+        wb.journal.remove(vec![t], Reason::Nothing(n));
+    }
+}
+
+fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
+    drop_empty(wb, &mut r);
+    offer_rest(wb, &mut r, "Untitled");
+    let Some(mut buffer) = r.buffer.take() else { return };
+    let n = r.header.as_ref().map_or(0, |h| h.untitled);
+    // The number it had, when it is free.
+    let id = if n > 0 { wb.docs.new_untitled_numbered(n) } else { wb.docs.new_untitled() };
     buffer.tab_width = wb.docs.tab_width;
     let Some(d) = wb.docs.get_mut(id) else { return };
     d.buffer = buffer;
     d.load = LoadState::Ready;
     let title = d.title();
-    let token = wb.journal.adopt(&mut wb.docs, id, std::mem::take(&mut r.old_files), r.start_rope.take());
+    let partial = r.status == RecoveryStatus::Partial;
+    let token = wb.journal.adopt(&mut wb.docs, id, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);
     wb.open_doc(cx, id, OpenOptions { preview: false, ..Default::default() });
     let lost = r.lost_records;
-    let msg = if r.status == RecoveryStatus::Partial { restored_message(&title, lost, true) } else { untitled_message(&title) };
+    let msg = if partial { restored_message(&title, lost, true) } else { untitled_message(&title) };
     record(wb, &title, &r, &msg);
     let key = format!("journal.restore.{id}");
     wb.toasts.push_keyed(
         &key,
-        if r.status == RecoveryStatus::Partial { Level::Warning } else { Level::Info },
+        if partial { Level::Warning } else { Level::Info },
         &msg,
         vec![ToastAction::new("Keep", "ferrum.journal.keep", json!({"token": token})), ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token}))],
         true,
@@ -174,63 +427,67 @@ fn record(wb: &mut Workbench, title: &str, r: &Restored, msg: &str) {
     }));
 }
 
+/// Copies and kept journals of a recovery: one notification each (copies wait for the
+/// user; kept journals stay untouched until Discard).
+fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
+    for c in std::mem::take(&mut r.copies) {
+        let ctitle = if c.untitled > 0 && title == "Untitled" { format!("Untitled-{}", c.untitled) } else { title.to_string() };
+        let msg = copy_message(&ctitle, &c.why, c.damaged);
+        record(wb, &ctitle, r, &msg);
+        let token = wb.journal.hold_copy(c.text, c.files, ctitle, c.untitled);
+        wb.toasts.push_keyed(
+            &format!("journal.copy.{token}"),
+            Level::Warning,
+            &msg,
+            vec![ToastAction::new("Open Recovered Copy", "ferrum.journal.openCopy", json!({"token": token})), ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token}))],
+            true,
+        );
+        log::warn!("{msg}");
+    }
+    for k in std::mem::take(&mut r.kept) {
+        let msg = match k.why {
+            KeptWhy::NewerVersion => newer_message(title),
+            KeptWhy::BaseGone { missing } => kept_message(title, missing),
+        };
+        record(wb, title, r, &msg);
+        let token = wb.journal.hold_kept(k.files);
+        wb.toasts.push_keyed(&format!("journal.kept.{token}"), Level::Warning, &msg, vec![ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token}))], true);
+        log::warn!("{msg}");
+    }
+}
+
 /// A file whose leftover journals were recovered by the loader (`StoreEvent::Recovered`).
 pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) {
-    let title = wb.docs.get(doc).map(|d| d.title()).unwrap_or_default();
+    let title = wb.docs.get(doc).map(|d| d.title()).unwrap_or_else(|| r.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let key = format!("journal.restore.{doc}");
-    if !r.kept.is_empty() {
-        wb.notify(Level::Info, &newer_message(&title));
+    if r.live_elsewhere > 0 && r.buffer.is_none() {
+        wb.toasts.push_keyed(&format!("journal.live.{doc}"), Level::Info, &live_elsewhere_message(&title), Vec::new(), false);
     }
-    match r.status {
-        RecoveryStatus::Exact | RecoveryStatus::Partial if r.recovery.is_some() => {
-            let partial = r.status == RecoveryStatus::Partial;
-            let msg = restored_message(&title, r.lost_records, partial);
-            record(wb, &title, &r, &msg);
-            let token = wb.journal.adopt(&mut wb.docs, doc, std::mem::take(&mut r.old_files), r.start_rope.take());
-            wb.toasts.push_keyed(
-                &key,
-                if partial { Level::Warning } else { Level::Info },
-                &msg,
-                vec![
-                    ToastAction::new("Keep", "ferrum.journal.keep", json!({"token": token})),
-                    ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token})),
-                    ToastAction::new("Compare with Saved", "ferrum.journal.compare", json!({"token": token})),
-                ],
-                true,
-            );
-            log::info!("{msg}");
-        }
-        RecoveryStatus::StaleOrForeign => {
-            let copy = r.copy.take();
-            let msg = stale_message(&title, copy.is_some());
-            record(wb, &title, &r, &msg);
-            match copy {
-                Some(text) => {
-                    let token = wb.journal.hold_copy(text, std::mem::take(&mut r.old_files), title.clone());
-                    wb.toasts.push_keyed(
-                        &key,
-                        Level::Warning,
-                        &msg,
-                        vec![
-                            ToastAction::new("Open Recovered Copy", "ferrum.journal.openCopy", json!({"token": token})),
-                            ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token})),
-                        ],
-                        true,
-                    );
-                }
-                None => {
-                    wb.journal.delete_files(std::mem::take(&mut r.old_files));
-                    wb.toasts.push_keyed(&key, Level::Warning, &msg, Vec::new(), true);
-                }
-            }
-            log::warn!("{msg}");
-        }
-        _ => {
-            // Nothing to restore (closed cleanly, or the text equals the file).
-            if r.recovery.as_ref().and_then(|x| x.lost.as_ref()).is_some_and(|l| !matches!(l.kind, LossKind::TornTail { .. } | LossKind::IncompleteBatch { .. })) {
-                log::warn!("journal of '{title}': nothing restorable ({:?})", r.recovery.as_ref().and_then(|x| x.lost.clone()));
-            }
-            wb.journal.delete_files(std::mem::take(&mut r.old_files));
-        }
+    if let Some(why) = r.unreachable.take() {
+        let msg = unreachable_message(&title, &why);
+        record(wb, &title, &r, &msg);
+        wb.toasts.push_keyed(&key, Level::Warning, &msg, vec![ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({}))], true);
+        log::warn!("{msg}");
+        return;
     }
+    drop_empty(wb, &mut r);
+    if matches!(r.status, RecoveryStatus::Exact | RecoveryStatus::Partial) && r.recovery.is_some() {
+        let partial = r.status == RecoveryStatus::Partial;
+        let msg = restored_message(&title, r.lost_records, partial);
+        record(wb, &title, &r, &msg);
+        let token = wb.journal.adopt(&mut wb.docs, doc, std::mem::take(&mut r.old_files), r.tail_salt, r.start_rope.take(), partial);
+        wb.toasts.push_keyed(
+            &key,
+            if partial { Level::Warning } else { Level::Info },
+            &msg,
+            vec![
+                ToastAction::new("Keep", "ferrum.journal.keep", json!({"token": token})),
+                ToastAction::new("Discard", "ferrum.journal.discard", json!({"token": token})),
+                ToastAction::new("Compare with Saved", "ferrum.journal.compare", json!({"token": token})),
+            ],
+            true,
+        );
+        log::info!("{msg}");
+    }
+    offer_rest(wb, &mut r, &title);
 }

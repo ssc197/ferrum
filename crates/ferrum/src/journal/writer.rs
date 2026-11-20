@@ -1,13 +1,22 @@
 //! The journal writer thread: one thread for every document, fed by a channel. It blocks
 //! on the channel (no timer, no polling); each message burst is written, then every
 //! touched journal is fsynced once. All file IO, CRCs and hashing of large data happen
-//! here, never on the UI thread.
+//! here, never on the UI thread. Everything that matters to the user — a journal that
+//! could not be started, locked or written, a rotation that failed, a panic — goes back to
+//! the UI as an [`Event`] (and a wake), so it is shown.
+//!
+//! **Rotation** (a new segment replaces a live one: size, Save As / rename, Delete Recovery
+//! Data): the new segment is created, its header and base snapshot written, the file and
+//! its directory entry fsynced; only THEN does the old one get its `close(superseded)`
+//! naming the successor, and only then is it removed (`Reason::Covered`). If the new one
+//! cannot be started the old one stays live and keeps being written.
 
 use super::faults;
+use super::store::{self, CoverProof, Nothing, Reason, Target};
 use crossbeam_channel::{Receiver, Sender};
 use ferrum_text::Rope;
 use ferrum_text::hash::hash_rope;
-use ferrum_text::oplog::{CloseReason, Frontier, JournalHeader, JournalWriter, SavedRecord};
+use ferrum_text::oplog::{Frontier, JournalHeader, JournalWriter, PathRecord, SavedRecord, Successor};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -28,6 +37,8 @@ pub struct Stats {
     pub errors: AtomicU64,
     pub segments_started: AtomicU64,
     pub segments_deleted: AtomicU64,
+    pub rotations: AtomicU64,
+    pub rotation_failures: AtomicU64,
     /// Largest batch payload handed to the thread (bytes).
     pub peak_batch: AtomicU64,
 }
@@ -40,47 +51,127 @@ pub struct BatchEnd {
     pub rope: Option<Rope>,
 }
 
+/// A new segment: its directory and file name, header, base text (length and hash go into
+/// the header here, off the UI thread) and whether the base is written as a SNAPSHOT.
+pub struct SegStart {
+    pub dir: PathBuf,
+    pub name: String,
+    pub header: Box<JournalHeader>,
+    pub base: Option<Rope>,
+    pub snapshot: bool,
+}
+
+/// Why a document is not protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cause {
+    /// Its journal could not be created (folder, disk full, too many files...).
+    Start,
+    /// Its journal could not be locked (another program holds it, or the file system has
+    /// no locks): it is not journaled here at all.
+    Lock,
+    /// Writing or syncing its journal failed.
+    Write,
+    /// The total size limit of recovery data is reached.
+    Limit,
+    /// The writer thread stopped unexpectedly.
+    Writer,
+}
+
 pub enum Msg {
-    /// Create a new journal file for `key` and write its
-    /// header (and snapshot); `supersede`: journals to close + delete once it is durable.
-    /// `base`: the text the journal starts from (its length and hash go into the header
-    /// here, off the UI thread); `snapshot`: also write it as the SNAPSHOT record.
-    Start { key: u64, dir: PathBuf, name: String, header: Box<JournalHeader>, base: Option<Rope>, snapshot: bool, supersede: Vec<PathBuf> },
-    /// Op payloads (`u32le len` + payload, repeated) and the checkpoint ending the batch.
-    Batch { key: u64, payloads: Vec<u8>, end: Option<BatchEnd> },
-    /// A save of `key`'s document: written and synced before `ack` answers.
-    Saved { key: u64, record: Box<SavedRecord>, ack: Sender<bool> },
-    /// Close `key`'s journal (close record) and delete it.
-    Close { key: u64, reason: CloseReason },
-    /// Delete leftover journals once `key`'s journal is durable (now if `key` is None).
-    Delete { after: Option<u64>, paths: Vec<PathBuf> },
+    /// The first segment of `key`'s document (create-new, owner-only, locked).
+    Start { key: u64, seg: Box<SegStart> },
+    /// Replace `key`'s live segment with a new self-contained one (see the module docs).
+    /// `rebind`: the document moved to another path; written to the old segment first, so
+    /// a crash before the switch never restores it under the old name.
+    Rotate { key: u64, seg: Box<SegStart>, rebind: Option<PathRecord> },
+    /// Op payloads (`u32le len` + payload, repeated), encoded for the segment with this salt
+    /// (during a rotation the UI encodes for both: the writer uses the one that is live),
+    /// and the checkpoint ending batch number `batch`.
+    Batch { key: u64, parts: Vec<(u64, Vec<u8>)>, end: Option<BatchEnd>, batch: u64 },
+    /// A save of `key`'s document: written and synced before `ack` answers. `snapshot`: the
+    /// saved text, written first (an in-place save destroys the old file as it writes).
+    Saved { key: u64, record: Box<SavedRecord>, snapshot: Option<Rope>, ack: Sender<bool> },
+    /// Close `key`'s journal (close record) and remove it for `reason`.
+    Close { key: u64, reason: Reason },
+    /// Leftover journal files a restored document's journal now holds: removed once `key`'s
+    /// batch `through` is durable (`Reason::Covered`); with the close reason if `key` is
+    /// closed first; never if `key`'s journal fails.
+    Adopt { key: u64, through: u64, files: Vec<Target> },
+    /// Remove these files now (the user decided / they hold nothing).
+    Remove { files: Vec<Target>, reason: Reason },
+    /// Remove these leftovers unless another process holds them; answers with `Event::Removed`.
+    RemoveUnlocked { files: Vec<PathBuf>, reason: Reason, tag: u64 },
     /// Everything written so far made durable; then `ack`.
     Sync { ack: Option<Sender<()>> },
-    /// Delete every journal file under `root` not locked by a live session (and this
-    /// session's own: they are closed first). Answers the number deleted.
-    DeleteAll { root: PathBuf, ack: Sender<usize> },
+    /// Delete every journal file under `root` that no live session holds (this session's
+    /// live ones are rotated by the UI instead). Answers with `Event::Removed`.
+    DeleteUnlocked { root: PathBuf, tag: u64 },
     /// Sync and stop.
     Stop { ack: Sender<()> },
 }
+
+/// What the writer tells the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The segment with this salt is durable (header + base fsynced, its folder too).
+    Started { key: u64, salt: u64 },
+    /// It could not be started: the document is not protected.
+    StartFailed { key: u64, salt: u64, cause: Cause, detail: String },
+    /// Writing `key`'s live journal failed: no more is written (what is durable stays).
+    WriteFailed { key: u64, detail: String },
+    /// The rotation to `salt` is done (the old segment is closed and removed).
+    Rotated { key: u64, salt: u64 },
+    /// The rotation to `salt` failed: the old segment stays live.
+    RotationFailed { key: u64, salt: u64, detail: String },
+    /// A removal the UI asked for finished: files removed, files skipped (in use).
+    Removed { tag: u64, removed: usize, in_use: usize },
+    /// A folder of ours that others can read (never changed by us).
+    Exposed { path: PathBuf },
+    /// The writer thread panicked.
+    Panicked { detail: String },
+}
+
+type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct Open {
     file: BufWriter<File>,
     path: PathBuf,
     dir: PathBuf,
     w: JournalWriter,
+    salt: u64,
     unsynced: bool,
-    batches: u64,
-    /// Deleted once this journal is durable.
-    supersede: Vec<PathBuf>,
+    /// Checkpoints written (hash cadence).
+    checkpoints: u64,
+    /// The last batch written / the last one durable.
+    last_batch: u64,
+    durable_batch: u64,
+    /// Writing failed: nothing more is written to it (its durable part stays on disk).
+    failed: bool,
 }
 
-pub fn spawn(rx: Receiver<Msg>, stats: Arc<Stats>) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().name("ferrum-journal".into()).spawn(move || run(rx, stats))
+pub fn spawn(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("ferrum-journal".into()).spawn(move || {
+        let ev = events.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(rx, stats, events)));
+        if let Err(p) = r {
+            let detail = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            ev(Event::Panicked { detail });
+        }
+    })
 }
 
-fn run(rx: Receiver<Msg>, stats: Arc<Stats>) {
+fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
     let mut open: HashMap<u64, Open> = HashMap::new();
-    let mut after: Vec<(Option<u64>, Vec<PathBuf>)> = Vec::new();
+    let mut adopt: Vec<(u64, u64, Vec<Target>)> = Vec::new();
+    let mut exposed_told = false;
+    let mut expose = |rep: &store::DirReport| {
+        if let Some(p) = &rep.exposed
+            && !exposed_told
+        {
+            exposed_told = true;
+            events(Event::Exposed { path: p.clone() });
+        }
+    };
     while let Ok(first) = rx.recv() {
         stats.wakes.fetch_add(1, Ordering::Relaxed);
         let mut msg = Some(first);
@@ -89,72 +180,132 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>) {
         // One burst: everything already queued, then one fsync per touched journal.
         while let Some(m) = msg.take() {
             match m {
-                Msg::Start { key, dir, name, mut header, base, snapshot, supersede } => {
-                    if let Some(old) = open.remove(&key) {
-                        close(old, CloseReason::Superseded, &stats, false);
-                    }
-                    if let Some(r) = &base {
-                        header.base_chars = r.len_chars() as u64;
-                        header.base_hash = hash_rope(r);
-                    }
-                    match start(&dir, &name, &header, base.as_ref().filter(|_| snapshot)) {
-                        Ok((file, path, w)) => {
-                            stats.segments_started.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes.fetch_add(w.bytes_written(), Ordering::Relaxed);
-                            open.insert(key, Open { file, path, dir, w, unsynced: true, batches: 0, supersede });
+                Msg::Start { key, seg } => {
+                    let salt = seg.header.salt;
+                    match start(*seg, &stats) {
+                        Ok((o, rep)) => {
+                            expose(&rep);
+                            open.insert(key, o);
+                            events(Event::Started { key, salt });
                         }
-                        Err(e) => {
+                        Err((cause, e)) => {
                             stats.errors.fetch_add(1, Ordering::Relaxed);
-                            log::warn!("journal: cannot start {}: {e}", dir.join(&name).display());
+                            log::warn!("journal: cannot start a journal: {e}");
+                            events(Event::StartFailed { key, salt, cause, detail: e.to_string() });
                         }
                     }
                 }
-                Msg::Batch { key, payloads, end } => {
-                    stats.peak_batch.fetch_max(payloads.len() as u64, Ordering::Relaxed);
-                    if let Some(o) = open.get_mut(&key) {
+                Msg::Rotate { key, seg, rebind } => {
+                    let salt = seg.header.salt;
+                    let mut old = open.remove(&key);
+                    if let (Some(o), Some(p)) = (old.as_mut(), &rebind) {
+                        // The move is recorded (durably) before anything else.
+                        if !o.failed && o.w.write_path(p, &mut o.file).and_then(|_| sync(o, &stats)).is_err() {
+                            o.failed = true;
+                        }
+                    }
+                    match start(*seg, &stats) {
+                        Ok((new, rep)) => {
+                            expose(&rep);
+                            stats.rotations.fetch_add(1, Ordering::Relaxed);
+                            if let Some(mut o) = old {
+                                // The successor is durable: the old one is closed as superseded
+                                // (naming it) and goes — the successor holds its whole text.
+                                let dir_key = new.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let file_name = new.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let next = Successor { salt: new.salt, name: format!("{dir_key}/{file_name}") };
+                                if !o.failed {
+                                    let _ = o.w.write_close_superseded(&next, &mut o.file);
+                                    let _ = o.file.flush();
+                                }
+                                faults::hit("journal.rotateBeforeRemove");
+                                let Open { file, path, .. } = o;
+                                let file = file.into_inner().ok();
+                                store::remove(vec![Target { path, handle: file }], &Reason::Covered(CoverProof::durable_successor(&new.path)), &stats);
+                            }
+                            open.insert(key, new);
+                            events(Event::Rotated { key, salt });
+                        }
+                        Err((cause, e)) => {
+                            stats.rotation_failures.fetch_add(1, Ordering::Relaxed);
+                            log::warn!("journal: rotation failed: {e}");
+                            match old {
+                                Some(o) => {
+                                    open.insert(key, o);
+                                    events(Event::RotationFailed { key, salt, detail: e.to_string() });
+                                }
+                                None => events(Event::StartFailed { key, salt, cause, detail: e.to_string() }),
+                            }
+                        }
+                    }
+                }
+                Msg::Batch { key, parts, end, batch } => {
+                    let size: usize = parts.iter().map(|p| p.1.len()).max().unwrap_or(0);
+                    stats.peak_batch.fetch_max(size as u64, Ordering::Relaxed);
+                    if let Some(o) = open.get_mut(&key)
+                        && !o.failed
+                        && let Some((_, payloads)) = parts.iter().find(|p| p.0 == o.salt)
+                    {
                         let before = o.w.bytes_written();
-                        let r = write_batch(o, &payloads, end);
+                        let r = write_batch(o, payloads, end);
                         stats.bytes.fetch_add(o.w.bytes_written() - before, Ordering::Relaxed);
                         match r {
                             Ok(()) => {
                                 o.unsynced = true;
+                                o.last_batch = batch;
                                 stats.batches.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(e) => {
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
-                                log::warn!("journal: write failed for {}: {e}", o.path.display());
-                            }
+                            Err(e) => fail(o, key, &e, &stats, &*events),
                         }
                     }
                 }
-                Msg::Saved { key, record, ack } => {
+                Msg::Saved { key, record, snapshot, ack } => {
                     let ok = match open.get_mut(&key) {
-                        Some(o) => {
+                        Some(o) if !o.failed => {
                             let before = o.w.bytes_written();
-                            let r = o.w.write_saved(&record, &mut o.file).and_then(|_| sync(o, &stats));
+                            let mut r = Ok(());
+                            if let Some(rope) = &snapshot {
+                                r = o.w.write_snapshot(&record.frontier, rope, &mut o.file);
+                            }
+                            let r = r.and_then(|_| o.w.write_saved(&record, &mut o.file)).and_then(|_| sync(o, &stats));
                             stats.bytes.fetch_add(o.w.bytes_written() - before, Ordering::Relaxed);
                             if let Err(e) = &r {
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
-                                log::warn!("journal: saved record for {}: {e}", o.path.display());
+                                fail(o, key, e, &stats, &*events);
                             }
                             r.is_ok()
                         }
-                        None => false,
+                        _ => false,
                     };
                     let _ = ack.send(ok);
                 }
                 Msg::Close { key, reason } => {
                     if let Some(o) = open.remove(&key) {
-                        close(o, reason, &stats, true);
+                        retire(o, &reason, &stats);
                     }
+                    // Leftovers it had adopted go with it, for the same reason (the user
+                    // discarded / saved the restored document).
+                    adopt.retain_mut(|(k, _, files)| {
+                        if *k == key {
+                            store::remove(std::mem::take(files), &reason, &stats);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
-                Msg::Delete { after: k, paths } => after.push((k, paths)),
+                Msg::Adopt { key, through, files } => adopt.push((key, through, files)),
+                Msg::Remove { files, reason } => {
+                    store::remove(files, &reason, &stats);
+                }
+                Msg::RemoveUnlocked { files, reason, tag } => {
+                    let (removed, in_use) = remove_unlocked(files, &reason, &stats);
+                    events(Event::Removed { tag, removed, in_use });
+                }
                 Msg::Sync { ack } => acks.extend(ack),
-                Msg::DeleteAll { root, ack } => {
-                    for (_, o) in open.drain() {
-                        close(o, CloseReason::Discarded, &stats, true);
-                    }
-                    let _ = ack.send(delete_all(&root, &stats));
+                Msg::DeleteUnlocked { root, tag } => {
+                    let mine: Vec<PathBuf> = open.values().map(|o| o.path.clone()).collect();
+                    let (removed, in_use) = delete_unlocked(&root, &mine, &stats);
+                    events(Event::Removed { tag, removed, in_use });
                 }
                 Msg::Stop { ack } => stop = Some(ack),
             }
@@ -162,25 +313,19 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>) {
                 msg = rx.try_recv().ok();
             }
         }
-        for o in open.values_mut() {
+        for (key, o) in open.iter_mut() {
             if o.unsynced
+                && !o.failed
                 && let Err(e) = sync(o, &stats)
             {
-                stats.errors.fetch_add(1, Ordering::Relaxed);
-                log::warn!("journal: fsync of {} failed: {e}", o.path.display());
+                fail(o, *key, &e, &stats, &*events);
             }
         }
-        // Superseded journals go only after their successor is durable.
-        for o in open.values_mut() {
-            if !o.unsynced && !o.supersede.is_empty() {
-                remove_files(std::mem::take(&mut o.supersede), &stats);
-            }
-        }
-        after.retain_mut(|(k, paths)| {
-            // Once the successor is durable (or it was closed: the user decided).
-            let ready = k.is_none_or(|k| open.get(&k).is_none_or(|o| !o.unsynced && o.batches > 0));
-            if ready {
-                remove_files(std::mem::take(paths), &stats);
+        // Adopted leftovers go once the journal holding their work is durable.
+        adopt.retain_mut(|(k, through, files)| {
+            let ready = open.get(k).is_some_and(|o| !o.failed && o.durable_batch >= *through);
+            if ready && let Some(o) = open.get(k) {
+                store::remove(std::mem::take(files), &Reason::Covered(CoverProof::durable_successor(&o.path)), &stats);
             }
             !ready
         });
@@ -194,34 +339,75 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>) {
     }
 }
 
-fn start(dir: &Path, name: &str, header: &JournalHeader, snapshot: Option<&Rope>) -> std::io::Result<(BufWriter<File>, PathBuf, JournalWriter)> {
-    // <state> (Ferrum's own state folder), <state>/journals, <state>/journals/<key>: each
-    // Above <state>: the user's folders.
-    let root = dir.parent();
-    let state = root.and_then(Path::parent);
-    if let Some(s) = state {
-        if let Some(above) = s.parent() {
-            std::fs::create_dir_all(above)?;
+fn fail(o: &mut Open, key: u64, e: &std::io::Error, stats: &Stats, events: &(dyn Fn(Event) + Send + Sync)) {
+    stats.errors.fetch_add(1, Ordering::Relaxed);
+    log::warn!("journal: writing {} failed: {e}", o.path.display());
+    o.failed = true;
+    events(Event::WriteFailed { key, detail: e.to_string() });
+}
+
+/// Create a segment: directories (each new one 0700, its parent fsynced), the file
+/// (create-new, never through a link), its lock (a failed lock means: not journaled
+/// here), header and base, all fsynced together with the directory entry.
+fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Cause, std::io::Error)> {
+    let SegStart { dir, name, mut header, base, snapshot } = seg;
+    if let Some(r) = &base {
+        header.base_chars = r.len_chars() as u64;
+        header.base_hash = hash_rope(r);
+    }
+    // <state>/journals/<key>: <state> is Ferrum's own from here down.
+    let state = dir.parent().and_then(Path::parent).unwrap_or(&dir).to_path_buf();
+    let rep = store::make_dirs(&dir, &state).map_err(|e| (Cause::Start, e))?;
+    let mut path = dir.join(&name);
+    let mut file = None;
+    for k in 0..8 {
+        if k > 0 {
+            path = dir.join(format!("{}-{k}.fjl", name.trim_end_matches(".fjl")));
         }
-        ferrum_platform::private::ensure_private_dir(s)?;
+        match ferrum_platform::private::create_new_private(&path) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err((Cause::Start, e)),
+        }
     }
-    if let Some(r) = root {
-        ferrum_platform::private::ensure_private_dir(r)?;
+    let Some(file) = file else { return Err((Cause::Start, std::io::Error::other("no free journal file name"))) };
+    // A live journal is locked: other Ferrum windows skip it. Without the lock it is not
+    // used at all (Windows: an unlocked journal could be recovered or deleted by another
+    // window while this one writes it).
+    if let Err(e) = file.try_lock().map_err(std::io::Error::from) {
+        store::remove(vec![Target { path, handle: Some(file) }], &Reason::Nothing(Nothing::NotAJournal), stats);
+        return Err((Cause::Lock, e));
     }
-    ferrum_platform::private::ensure_private_dir(dir)?;
-    let path = dir.join(name);
-    let file = ferrum_platform::private::create_new_private(&path)?;
-    // A live journal is locked: another Ferrum scanning for leftovers skips it.
-    if let Err(e) = file.try_lock() {
-        log::debug!("journal: lock {}: {e}", path.display());
+    let created = (|| {
+        let mut file = BufWriter::with_capacity(64 << 10, file);
+        let mut w = JournalWriter::create(&header, &mut file)?;
+        if snapshot && let Some(r) = &base {
+            w.write_snapshot(&header.base_frontier, r, &mut file)?;
+        }
+        file.flush()?;
+        if faults::armed("journal.startBeforeFsync") {
+            faults::crash("journal.startBeforeFsync");
+        }
+        file.get_ref().sync_data()?;
+        stats.fsyncs.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, std::io::Error>((file, w))
+    })();
+    match created {
+        Ok((file, w)) => {
+            store::sync_dir(&dir);
+            stats.segments_started.fetch_add(1, Ordering::Relaxed);
+            stats.bytes.fetch_add(w.bytes_written(), Ordering::Relaxed);
+            Ok((Open { file, path, dir, w, salt: header.salt, unsynced: false, checkpoints: 0, last_batch: 0, durable_batch: 0, failed: false }, rep))
+        }
+        Err(e) => {
+            // Never acknowledged and it holds no op: it is not a journal of any work.
+            store::remove(vec![Target::path(&path)], &Reason::Nothing(Nothing::NotAJournal), stats);
+            Err((Cause::Start, e))
+        }
     }
-    let mut file = BufWriter::with_capacity(64 << 10, file);
-    let mut w = JournalWriter::create(header, &mut file)?;
-    if let Some(r) = snapshot {
-        w.write_snapshot(&header.base_frontier, r, &mut file)?;
-    }
-    ferrum_platform::private::sync_dir(dir);
-    Ok((file, path, w))
 }
 
 /// Writes until the fault budget (tests: a crash in the middle of a batch).
@@ -251,6 +437,9 @@ impl Write for Faulty<'_> {
 }
 
 fn write_batch(o: &mut Open, payloads: &[u8], end: Option<BatchEnd>) -> std::io::Result<()> {
+    if faults::armed("journal.writeError") {
+        return Err(std::io::Error::other("simulated write error"));
+    }
     let budget = faults::armed("journal.midBatch").then_some(payloads.len() / 2 + 20);
     let mut out = Faulty { inner: &mut o.file, budget };
     let mut at = 0usize;
@@ -262,9 +451,9 @@ fn write_batch(o: &mut Open, payloads: &[u8], end: Option<BatchEnd>) -> std::io:
     }
     // Hash the text when it is cheap (small documents) or every 32nd batch.
     if let Some(end) = end {
-        let hash = end.rope.as_ref().filter(|r| r.len_bytes() <= (1 << 20) || o.batches.is_multiple_of(32)).map(hash_rope);
+        let hash = end.rope.as_ref().filter(|r| r.len_bytes() <= (1 << 20) || o.checkpoints.is_multiple_of(32)).map(hash_rope);
         o.w.write_checkpoint(&end.frontier, end.chars, hash, &mut out)?;
-        o.batches += 1;
+        o.checkpoints += 1;
     }
     Ok(())
 }
@@ -280,72 +469,57 @@ fn sync(o: &mut Open, stats: &Stats) -> std::io::Result<()> {
         stats.durable.fetch_add(1, Ordering::Relaxed);
     }
     o.unsynced = false;
+    o.durable_batch = o.last_batch;
     Ok(())
 }
 
-fn close(mut o: Open, reason: CloseReason, stats: &Stats, delete: bool) {
-    let before = o.w.bytes_written();
-    let _ = o.w.write_close(reason, &mut o.file);
-    let _ = o.file.flush();
-    stats.bytes.fetch_add(o.w.bytes_written() - before, Ordering::Relaxed);
-    let path = o.path.clone();
-    let dir = o.dir.clone();
-    drop(o);
-    if delete {
-        remove_files(vec![path], stats);
-        // An empty document directory goes too.
-        let _ = std::fs::remove_dir(&dir);
+/// Close a live journal for `reason` (its close record says which) and remove it.
+fn retire(mut o: Open, reason: &Reason, stats: &Stats) {
+    if !o.failed {
+        let before = o.w.bytes_written();
+        let _ = o.w.write_close(reason.close_reason(), &mut o.file);
+        let _ = o.file.flush();
+        stats.bytes.fetch_add(o.w.bytes_written() - before, Ordering::Relaxed);
     }
+    let Open { file, path, .. } = o;
+    store::remove(vec![Target { path, handle: file.into_inner().ok() }], reason, stats);
 }
 
-fn remove_files(paths: Vec<PathBuf>, stats: &Stats) {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for p in paths {
-        match std::fs::remove_file(&p) {
-            Ok(()) => {
-                stats.segments_deleted.fetch_add(1, Ordering::Relaxed);
-            }
+/// Lock each file (skipping what another process holds) and remove the rest.
+pub fn remove_unlocked(files: Vec<PathBuf>, reason: &Reason, stats: &Stats) -> (usize, usize) {
+    let mut targets = Vec::new();
+    let mut in_use = 0;
+    for p in files {
+        match ferrum_platform::private::open_private_read(&p) {
+            Ok(f) if f.try_lock().is_ok() => targets.push(Target { path: p, handle: Some(f) }),
+            Ok(_) => in_use += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("journal: cannot delete {}: {e}", p.display()),
-        }
-        if let Some(d) = p.parent()
-            && !dirs.iter().any(|x| x == d)
-        {
-            dirs.push(d.to_path_buf());
+            Err(_) => in_use += 1,
         }
     }
-    for d in dirs {
-        ferrum_platform::private::sync_dir(&d);
-        let _ = std::fs::remove_dir(&d);
-    }
+    let removed = store::remove(targets, reason, stats).iter().filter(|r| r.1 == store::Removal::Gone).count();
+    (removed, in_use)
 }
 
-/// Every journal file below `root` that no live session holds (bounded: 10k entries).
-fn delete_all(root: &Path, stats: &Stats) -> usize {
-    let mut n = 0;
-    let Ok(dirs) = std::fs::read_dir(root) else { return 0 };
-    for d in dirs.flatten().take(10_000) {
+/// Every journal file below `root` that no live session holds (bounded: 20k folders);
+/// `mine`: this session's live journals (skipped: rotated by the UI instead).
+pub fn delete_unlocked(root: &Path, mine: &[PathBuf], stats: &Stats) -> (usize, usize) {
+    let (mut removed, mut in_use) = (0, 0);
+    let Ok(dirs) = std::fs::read_dir(root) else { return (0, 0) };
+    for d in dirs.flatten().take(20_000) {
         let Ok(ft) = d.file_type() else { continue };
         if !ft.is_dir() {
             continue;
         }
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
-        let mut gone = Vec::new();
-        for f in files.flatten().take(10_000) {
-            let p = f.path();
-            if p.extension().is_none_or(|e| e != "fjl") {
-                continue;
-            }
-            match ferrum_platform::private::open_private_read(&p) {
-                Ok(file) if file.try_lock().is_ok() => {
-                    drop(file);
-                    gone.push(p);
-                }
-                _ => {}
-            }
+        let ps: Vec<PathBuf> = files.flatten().take(10_000).map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "fjl") && !mine.contains(p)).collect();
+        let empty = ps.is_empty();
+        let (r, u) = remove_unlocked(ps, &Reason::User(store::Choice::DeleteRecoveryData), stats);
+        removed += r;
+        in_use += u;
+        if empty {
+            store::remove_dir_if_empty(&d.path());
         }
-        n += gone.len();
-        remove_files(gone, stats);
     }
-    n
+    (removed, in_use)
 }

@@ -439,7 +439,7 @@ impl Workbench {
 
     /// Close every editor through the unsaved-changes prompt, then run `then`.
     pub fn close_all_then(&mut self, cx: &mut Cx, then: AfterCloseAll) {
-        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.title()).collect();
+        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| self.dirty_label(d)).collect();
         if dirty.is_empty() {
             self.force_close_all(cx);
             self.run_after_close_all(cx, then);
@@ -531,6 +531,7 @@ impl Workbench {
             }
             let ext_changed = old.extension() != new.extension() || old.file_name() != new.file_name();
             self.docs.rebind(id, &new);
+            self.journal.rebound(&mut self.docs, id);
             if let Some(w) = &self.watcher {
                 w.unwatch_file(&old);
                 w.watch_file(&new);
@@ -569,6 +570,7 @@ impl Workbench {
                 d.deleted_on_disk = true;
                 d.disk = None;
             }
+            self.journal.base_at_risk(&mut self.docs, id);
             self.publish(DocEvent::Deleted { doc: id, path: p });
         }
     }
@@ -609,10 +611,14 @@ impl Workbench {
         if kind.silent() {
             let p = doc.path().map(Path::to_path_buf);
             let read_only_file = p.as_deref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.permissions().readonly());
-            let skip = !doc.is_dirty() || doc.saving.is_some() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk;
+            // A document restored from a crash journal is never written before the user keeps it.
+            let undecided = self.journal.is_undecided(doc_id);
+            let skip = !doc.is_dirty() || doc.saving.is_some() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk || undecided;
             // One quiet hint (status bar) instead of silently staying dirty or a recurring toast.
             let why = if !doc.is_dirty() || doc.saving.is_some() {
                 None
+            } else if undecided {
+                Some("it was restored from a previous session (choose Keep first)")
             } else if read_only_file {
                 Some("the file is read-only")
             } else if doc.buffer.was_lossy() {
@@ -678,6 +684,9 @@ impl Workbench {
             self.bind_save_as(doc_id, &p);
         }
         self.save_kinds.insert(doc_id, req.kind);
+        // A save the user asked for decides a restored document (auto-save never gets here
+        // for one; Save All asks first).
+        self.journal.decide(doc_id);
         // The journal gets the ops up to the saved state now; the save worker records the
         // save in it (durably) before the rename.
         let hook = self.journal.before_save(&mut self.docs, doc_id);
@@ -705,6 +714,7 @@ impl Workbench {
             self.close_doc_views(other);
         }
         self.docs.rebind(doc_id, &new);
+        self.journal.rebound(&mut self.docs, doc_id);
         if let Some(d) = self.docs.get_mut(doc_id) {
             d.conflict = false;
             d.disk = None;
@@ -1028,8 +1038,28 @@ impl Workbench {
             .filter(|d| d.is_dirty() && d.saving.is_none() && !d.is_virtual() && d.path().is_some())
             .map(|d| d.id)
             .collect();
+        // Documents restored from a crash and not kept yet are saved only when confirmed.
+        let (restored, ids): (Vec<DocId>, Vec<DocId>) = ids.into_iter().partition(|id| self.journal.is_undecided(*id));
         for id in ids {
             self.save_doc(cx, id, SaveKind::SaveAll);
+        }
+        if !restored.is_empty() {
+            let names: Vec<String> = restored.iter().filter_map(|id| self.docs.get(*id).map(|d| d.title())).collect();
+            let n = names.len();
+            self.show_modal(Modal::new(
+                &format!("Also save {n} document{} restored from a previous session?", if n == 1 { "" } else { "s" }),
+                &format!("{}. Their restored text has not been kept yet; saving writes it over the file{}.", crate::pathfmt::path_list(&names, 10), if n == 1 { "" } else { "s" }),
+                &["Save Them Too", "Skip Them"],
+                1,
+                move |wb, cx, c| {
+                    if c == 0 {
+                        for id in restored {
+                            wb.journal.decide(id);
+                            wb.save_doc(cx, id, SaveKind::SaveAll);
+                        }
+                    }
+                },
+            ));
         }
         let untitled = self.docs.iter().find(|d| d.is_dirty() && d.path().is_none()).map(|d| d.id);
         if prompt && let Some(id) = untitled {
@@ -1047,11 +1077,16 @@ impl Workbench {
 
     // ------------------------------------------------------------------ quit
 
+    /// A dirty document's name in the save prompts (a restored, undecided one says so).
+    fn dirty_label(&self, d: &crate::docs::Document) -> String {
+        if self.journal.is_undecided(d.id) { format!("{} (restored from a previous session)", d.title()) } else { d.title() }
+    }
+
     pub fn request_quit(&mut self, cx: &mut Cx) {
         // A system file dialog open: close it first (its purpose is cancelled, a Save As
         // stops), then the usual flow.
         crate::dialogs::cancel_open(self);
-        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.title()).collect();
+        let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| self.dirty_label(d)).collect();
         if dirty.is_empty() {
             self.quit_now(cx);
             return;

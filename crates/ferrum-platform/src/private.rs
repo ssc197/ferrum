@@ -57,6 +57,29 @@ pub fn hard_exit(code: i32) -> ! {
     imp::hard_exit(code)
 }
 
+/// Is the file / directory `m` describes owned by this process's user? (Unix: the
+/// effective uid; Windows: always true — owner-only access comes from the profile ACL.)
+pub fn owned_by_me(m: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and never fails.
+        m.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        true
+    }
+}
+
+/// Set the process umask, returning the previous one (tests of umask-independent modes).
+#[cfg(unix)]
+pub fn set_umask(mask: u32) -> u32 {
+    // SAFETY: umask has no preconditions and never fails.
+    unsafe { libc::umask(mask as libc::mode_t) as u32 }
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
