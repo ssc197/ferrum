@@ -174,6 +174,9 @@ pub struct AgentService {
     pub project: guard::ProjectGate,
     /// Folder snapshots around chat turns (what changed, attributed or not).
     pub scans: guard::TurnScans,
+    /// Per connection: the project-configuration gate its bridge checks before every
+    /// process it starts itself.
+    pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
 }
 
 impl Default for AgentService {
@@ -215,6 +218,7 @@ impl Default for AgentService {
             open_attach: false,
             project: Default::default(),
             scans: Default::default(),
+            gates: BTreeMap::new(),
         }
     }
 }
@@ -381,8 +385,15 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         }
     };
     let root = root(wb).ok_or("no folder")?;
-    // The folder's own agent configuration is shown (and must be accepted) first.
-    guard::project_gate(wb)?;
+    // The folder's own agent configuration is checked (a fresh scan) and shown (and must
+    // be accepted) before EVERY start of a process: first start, restart after an exit.
+    let key = guard::project_gate(wb, id)?;
+    let gate = guard::spawn_gate(wb, id);
+    if let Some(g) = &gate {
+        // the first process of this connection is the one just decided for
+        g.accept(key, true);
+        wb.agent.gates.insert(id.to_string(), g.clone());
+    }
     let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
         .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
     // Linux: through the reaper (this binary), so every descendant dies with the agent and
@@ -432,15 +443,15 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop every agent (folder switch, host switch, trust revoked): each connection's stdin is
+/// Stop every agent (folder switch, host switch, trust change): each connection's stdin is
 /// closed, and at most `connection::STOP_BOUND` (1 s) later its process group and every
-/// descendant are killed (a background thread per connection; never waits here). Its
-/// requests, cards and inline state go with it.
+/// descendant are killed (a background thread per connection; never waits here). ALL
+/// per-folder agent state goes with it, also when no agent is connected: queued and held
+/// messages, the project-configuration gate (scans, decisions in memory, the message
+/// waiting for it), turn snapshots, inline state, availability: nothing typed for one
+/// folder is ever sent in another.
 pub fn stop_all(wb: &mut Workbench, why: &str) {
-    if wb.agent.conns.is_empty() && wb.agent.detect_rx.is_none() {
-        return;
-    }
-    log::info!("stopping agents: {why}");
+    log::info!("stopping agents / resetting agent state: {why}");
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
         drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }
@@ -453,6 +464,13 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.kept.clear();
     wb.agent.scans = Default::default();
     wb.agent.project = Default::default();
+    wb.agent.gates.clear();
+    wb.agent.extras.clear();
+    wb.agent.audits.clear();
+    wb.agent.focus_card = None;
+    wb.agent.catchup = None;
+    wb.agent.away_since = None;
+    wb.agent.review.invalidate();
     // What was detected belongs to the old folder / trust state.
     wb.agent.avail.clear();
     wb.agent.detect_rx = None;
@@ -483,10 +501,9 @@ pub fn finish_shutdown(rts: Vec<AgentRuntime>, deadline: std::time::Instant) {
 /// Trust of the open folder changed: the runtime policies never keep a stale trust flag,
 /// and revoking trust stops every agent at once.
 pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
-    if !trusted {
-        stop_all(wb, "workspace trust revoked");
-        return;
-    }
+    // Either way the per-folder agent state starts over (nothing decided or queued under
+    // the other trust state carries over).
+    stop_all(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
     sync_trust(wb);
 }
 
@@ -1107,10 +1124,21 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
             }
             RuntimeEvent::SessionFailed { error } => {
+                let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
-                    c.queued = None;
+                    queued = c.queued.take();
                     c.creating_inline = false;
+                }
+                if error.contains(ferrum_agent::project_config::GATE_CHANGED) {
+                    // The bridge refused to start a process: ask again; the message is
+                    // sent after the decision.
+                    push_extra(wb, id, Extra::Notice(format!("{} Ferrum shows it again before anything starts.", ferrum_agent::project_config::GATE_CHANGED)));
+                    if wb.agent.inline.pending && queued.is_none() {
+                        inline::failed(wb, id, "Not started: this folder's agent configuration changed. Send again to review it.");
+                    }
+                    guard::regate(wb, id, queued);
+                    continue;
                 }
                 inline::failed(wb, id, &error);
                 push_extra(wb, id, Extra::Error(error));
@@ -1136,6 +1164,9 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     (Some(ferrum_agent::protocol::StopReason::Other(o)), _) => (format!("Stopped: {o}"), false),
                     (None, None) => ("Done".to_string(), true),
                 };
+                if error.as_deref().is_some_and(|e| e.contains(ferrum_agent::project_config::GATE_CHANGED)) {
+                    guard::regate(wb, id, None);
+                }
                 wb.agent.extras.entry(session.clone()).or_default().push((at, Extra::Stop { turn, reason, ok }));
                 for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none() && c.prompt.turn == Some(turn)) {
                     c.answer = Some("Withdrawn (the turn ended)".into());
