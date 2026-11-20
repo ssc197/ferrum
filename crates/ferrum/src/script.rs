@@ -283,10 +283,15 @@ impl Runner {
                 let n: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(100);
                 let gap: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(16);
                 let mut lat = Vec::with_capacity(n);
+                // the UI thread's own CPU time per key: what the key costs, whatever else
+                // runs on the machine (wall-clock includes waiting for a CPU)
+                let mut cpu = Vec::with_capacity(n);
                 let mut wakes = 0u64;
+                self.wb.agent.wake_events_max = 0;
                 for i in 0..n {
                     std::thread::sleep(Duration::from_millis(gap));
                     let ch = (b'a' + (i % 26) as u8) as char;
+                    let c0 = ferrum_platform::process::thread_cpu_ns();
                     let t0 = Instant::now();
                     let woke = {
                         let mut g = self.signal.flag.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,11 +304,23 @@ impl Runner {
                     }
                     self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
                     lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                        cpu.push(b.saturating_sub(a) as f64 / 1e6);
+                    }
                 }
                 lat.sort_by(|a, b| a.total_cmp(b));
-                let q = |f: f64| if lat.is_empty() { 0.0 } else { lat[((lat.len() - 1) as f64 * f).round() as usize] };
-                println!("bench-type-busy {n} keys ({wakes} wakes): median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), q(1.0));
-                self.wb.bench_type = Some(json!({"keys": n, "wakes": wakes, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": q(1.0)}));
+                cpu.sort_by(|a, b| a.total_cmp(b));
+                let q = |v: &Vec<f64>, f: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * f).round() as usize] };
+                println!(
+                    "bench-type-busy {n} keys ({wakes} wakes): wall median {:.3} ms, p95 {:.3} ms, max {:.3} ms; UI-thread CPU median {:.3} ms, p95 {:.3} ms",
+                    q(&lat, 0.5),
+                    q(&lat, 0.95),
+                    q(&lat, 1.0),
+                    q(&cpu, 0.5),
+                    q(&cpu, 0.95)
+                );
+                self.wb.bench_type = Some(json!({"keys": n, "wakes": wakes, "median_ms": q(&lat, 0.5), "p95_ms": q(&lat, 0.95), "max_ms": q(&lat, 1.0),
+                    "cpu_median_ms": q(&cpu, 0.5), "cpu_p95_ms": q(&cpu, 0.95), "max_events_per_wake": self.wb.agent.wake_events_max}));
             }
             "click" | "rclick" | "mclick" | "dblclick" | "tripleclick" | "altclick" | "shiftclick" | "ctrlclick" => {
                 let v = nums(2)?;

@@ -384,6 +384,8 @@ pub struct AgentRuntime {
     activity: ActivityLog,
     out: Vec<RuntimeEvent>,
     alive: bool,
+    /// Connection events handled by `poll_max` (per-wake bounds in tests).
+    polled: u64,
 }
 
 impl AgentRuntime {
@@ -408,6 +410,7 @@ impl AgentRuntime {
             activity: ActivityLog::default(),
             out: Vec::new(),
             alive: true,
+            polled: 0,
         }
     }
 
@@ -723,11 +726,17 @@ impl AgentRuntime {
     /// the UI events and whether more connection events wait (poll again soon).
     pub fn poll_max(&mut self, host: &mut dyn Host, max: usize) -> (Vec<RuntimeEvent>, bool) {
         let (evs, more) = self.conn.poll_max(max);
+        self.polled += evs.len() as u64;
         for ev in evs {
             self.handle(ev, host);
         }
         self.check_waits(host);
         (std::mem::take(&mut self.out), more)
+    }
+
+    /// Connection events handled by [`poll_max`](Self::poll_max) so far.
+    pub fn polled(&self) -> u64 {
+        self.polled
     }
 
     /// The UI events produced by direct calls (e.g. [`recheck_prompts`](Self::recheck_prompts)).

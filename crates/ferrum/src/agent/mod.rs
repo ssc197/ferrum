@@ -207,6 +207,8 @@ pub struct AgentService {
     /// process it starts itself.
     pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
     pub next_conn_seq: u64,
+    /// Most connection messages one wake handled (tests: bounded by [`POLL_BATCH`]).
+    pub wake_events_max: usize,
     /// Files Ferrum's own save pipeline wrote (path, the file's stamp right after the write,
     /// when, how): a turn's Review attributes such a change with certainty when the file
     /// still has exactly that stamp.
@@ -263,6 +265,7 @@ impl Default for AgentService {
             scans: Default::default(),
             gates: BTreeMap::new(),
             next_conn_seq: 1,
+            wake_events_max: 0,
             saves: std::collections::VecDeque::new(),
         }
     }
@@ -944,7 +947,10 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
     for id in ids {
         // Bounded work per frame: a flood is drained in batches, input is handled between them.
+        let before = wb.agent.rt(&id).map(AgentRuntime::polled).unwrap_or(0);
         let (events, more) = with_rt(wb, &id, |rt, wb| rt.poll_max(&mut host::AppHost { wb }, POLL_BATCH)).unwrap_or_default();
+        let handled = wb.agent.rt(&id).map(AgentRuntime::polled).unwrap_or(0).saturating_sub(before);
+        wb.agent.wake_events_max = wb.agent.wake_events_max.max(handled as usize);
         if more {
             (wb.waker)();
         }
