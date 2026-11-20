@@ -706,51 +706,90 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
 pub const GATE_CHANGED: &str = "The folder's agent configuration changed since you accepted it";
 
 /// The project-configuration gate at a spawn the app does not perform itself (the Claude
-/// bridge starts one `claude` per session, on the connection's writer thread): a fresh
-/// scan, compared with the key the user accepted for this connection.
+/// bridge starts one `claude` per session: [`crate::bridge::BridgeOptions::gate`]): a fresh
+/// scan right before the spawn, compared with the key the user accepted for this
+/// connection. Never "spawn first, ask later": a refused spawn does not happen, and the
+/// operation that wanted it fails with an error containing [`GATE_CHANGED`] (the app asks
+/// again).
 #[derive(Debug)]
 pub struct SpawnGate {
     root: PathBuf,
     profile: LaunchProfile,
     accepted: std::sync::Mutex<Option<[u8; 32]>>,
-    /// The next spawn passes without a scan: the app scanned and the user decided for it
-    /// just now (also a decision that could not be remembered).
+    /// The user accepted a scan that could not be remembered (it failed closed: no key):
+    /// the next spawn whose scan also fails closed passes once.
     once: std::sync::atomic::AtomicBool,
-    /// Scans made by [`SpawnGate::check`] (tests, diagnostics).
+    /// Scans made by [`SpawnGate::check`] / [`SpawnGate::peek`] (tests, diagnostics).
     pub checks: std::sync::atomic::AtomicU64,
+    /// Spawns refused (tests, diagnostics).
+    pub refused: std::sync::atomic::AtomicU64,
+    /// Thread CPU time of the last scan, microseconds (where measurable), and its wall time.
+    pub last_scan_cpu_us: std::sync::atomic::AtomicU64,
+    pub last_scan_wall_us: std::sync::atomic::AtomicU64,
 }
 
 impl SpawnGate {
     pub fn new(root: PathBuf, profile: LaunchProfile) -> SpawnGate {
-        SpawnGate { root, profile, accepted: std::sync::Mutex::new(None), once: std::sync::atomic::AtomicBool::new(false), checks: std::sync::atomic::AtomicU64::new(0) }
+        SpawnGate {
+            root,
+            profile,
+            accepted: std::sync::Mutex::new(None),
+            once: std::sync::atomic::AtomicBool::new(false),
+            checks: std::sync::atomic::AtomicU64::new(0),
+            refused: std::sync::atomic::AtomicU64::new(0),
+            last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
+            last_scan_wall_us: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     pub fn profile(&self) -> &LaunchProfile {
         &self.profile
     }
 
-    /// The user accepted (or there was nothing to show for) `key`; `once`: the next spawn
-    /// is the one this decision was made for.
+    /// The user accepted (or there was nothing to show for) `key`. `once` matters only for
+    /// a decision that cannot be remembered (`key` None, the scan failed closed): the next
+    /// spawn is the one this decision was made for. A remembered key is never "once": every
+    /// spawn compares a fresh scan with it.
     pub fn accept(&self, key: Option<[u8; 32]>, once: bool) {
         *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = key;
-        self.once.store(once, std::sync::atomic::Ordering::SeqCst);
+        self.once.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// May a process start now? Blocking and bounded (a scan): never on the UI thread.
+    /// May a process start now? Called right before EVERY spawn. Blocking and bounded (one
+    /// scan: [`MAX_WALK`] entries / [`MAX_TIME`]): never on the UI thread.
     pub fn check(&self) -> Result<(), String> {
-        if self.once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
+        self.verdict(true)
+    }
+
+    /// [`Self::check`] that does not use up a once-only decision (the app's check before a
+    /// chat prompt: whether that prompt starts a process is decided by the bridge, which
+    /// calls [`Self::check`] then).
+    pub fn peek(&self) -> Result<(), String> {
+        self.verdict(false)
+    }
+
+    fn verdict(&self, consume: bool) -> Result<(), String> {
         self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (cpu0, wall0) = (ferrum_platform::process::thread_cpu_ns(), Instant::now());
         let c = scan_with(&self.root, &self.profile, MAX_WALK, MAX_TIME);
+        let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
+        self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);
+        self.last_scan_wall_us.store(wall0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         if c.is_empty() {
             return Ok(());
         }
         let accepted = *self.accepted.lock().unwrap_or_else(|e| e.into_inner());
-        match (c.key, accepted) {
-            (Some(k), Some(a)) if k == a => Ok(()),
-            _ => Err(format!("{GATE_CHANGED} (or it could not be checked): nothing was started.")),
+        let ok = match (c.key, accepted) {
+            (Some(k), Some(a)) => k == a,
+            (None, _) if consume => self.once.swap(false, std::sync::atomic::Ordering::SeqCst),
+            (None, _) => self.once.load(std::sync::atomic::Ordering::SeqCst),
+            (Some(_), None) => false,
+        };
+        if ok {
+            return Ok(());
         }
+        self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(format!("{GATE_CHANGED} (or it could not be checked): nothing was started."))
     }
 }
 

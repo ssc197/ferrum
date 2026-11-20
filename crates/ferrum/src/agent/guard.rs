@@ -50,6 +50,8 @@ pub struct ProjectGate {
     pub queued: Option<(String, Vec<Value>)>,
     /// Scans started (tests, diagnostics).
     pub scans: u64,
+    /// Project-configuration dialogs shown (tests, diagnostics).
+    pub dialogs: u64,
 }
 
 impl ProjectGate {
@@ -243,6 +245,7 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig, verified: Op
 }
 
 fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
+    wb.agent.project.dialogs += 1;
     let name = wb.agent.display_name(&id);
     let (family, _) = family_and_profile(wb, &id);
     let probe = claude_probe_input(wb, &id).and_then(|(program, limits)| ferrum_agent::bridge::claude::limits_probe_cached(&program, &limits));
@@ -388,6 +391,10 @@ pub struct TurnScans {
     /// Claude bridge: the project-configuration check before the pending prompt (a prompt
     /// can start a `claude` process: resume after an exit or an eviction).
     gate: Option<Receiver<Result<(), String>>>,
+    /// The Claude Code ACP adapter: the project-configuration check before a `session/new`
+    /// (the adapter starts one `claude` per session, out of Ferrum's sight):
+    /// (agent, purpose, the check's result).
+    session_gate: Option<(String, ferrum_agent::runtime::Purpose, Receiver<Result<(), String>>)>,
     /// Raw differences per turn (filtered against attribution when read).
     pub results: BTreeMap<(String, TurnId), (Vec<Diff>, bool)>,
 }
@@ -396,6 +403,84 @@ impl TurnScans {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+/// Does a `session/new` of agent `id` start a process Ferrum does not see? The Claude Code
+/// ACP adapter (the hidden fallback, `ferrum.agent.claude.transport: "acp-adapter"`) starts
+/// one `claude` per session itself. (Ferrum's Claude bridge checks the gate right before each
+/// of its own spawns; Codex, bridge or adapter, runs one process per connection.)
+pub fn sessions_start_processes(wb: &Workbench, id: &str) -> bool {
+    matches!(family_and_profile(wb, id).0, Family::ClaudeAdapter)
+}
+
+/// Open a session of `id` for `purpose`: for an agent whose sessions start processes
+/// ([`sessions_start_processes`]) after a fresh project-configuration check (a background
+/// thread; the session is opened on the wake that brings the result, or the user is asked
+/// again). `Ok(())`: opened or on its way (the caller marks it as being created).
+pub fn new_session(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose) -> Result<(), String> {
+    let Some(root) = super::root(wb) else { return Err("no folder".into()) };
+    if sessions_start_processes(wb, id)
+        && let Some(g) = wb.agent.gates.get(id).cloned()
+    {
+        if wb.agent.scans.session_gate.is_some() {
+            return Err("the agent is still preparing the previous session".into());
+        }
+        let (tx, rx) = unbounded();
+        let waker = wb.waker.clone();
+        std::thread::Builder::new()
+            .name("ferrum-agent-projcfg".into())
+            .spawn(move || {
+                let _ = tx.send(g.check());
+                waker();
+            })
+            .map_err(|e| e.to_string())?;
+        wb.agent.scans.session_gate = Some((id.to_string(), purpose, rx));
+        return Ok(());
+    }
+    super::with_rt(wb, id, |rt, _| rt.new_session(&root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()))
+}
+
+/// The check before an adapter's `session/new` finished: open the session, or ask again.
+fn poll_session_gate(wb: &mut Workbench) {
+    let Some((_, _, rx)) = &wb.agent.scans.session_gate else { return };
+    let r = match rx.try_recv() {
+        Ok(r) => r,
+        Err(crossbeam_channel::TryRecvError::Empty) => return,
+        Err(_) => Err("the project-configuration check did not finish".into()),
+    };
+    let (id, purpose, _) = wb.agent.scans.session_gate.take().expect("session gate");
+    let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
+    let opened = match r {
+        Ok(()) => match super::root(wb) {
+            Some(root) => super::with_rt(wb, &id, |rt, _| rt.new_session(&root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into())),
+            None => Err("no folder".into()),
+        },
+        Err(e) => {
+            // never a session (a process) for a configuration the user did not accept
+            let queued = wb.agent.conns.get_mut(&id).and_then(|c| {
+                c.creating_session = false;
+                c.creating_inline = false;
+                c.queued.take()
+            });
+            super::push_extra(wb, &id, super::Extra::Notice(format!("{e} Ferrum shows the configuration again before anything starts.")));
+            if inline {
+                super::inline::failed(wb, &id, "Not started: this folder's agent configuration changed. Send again to review it.");
+            }
+            regate(wb, &id, queued);
+            return;
+        }
+    };
+    if let Err(e) = opened
+        && let Some(c) = wb.agent.conns.get_mut(&id)
+    {
+        c.creating_session = false;
+        c.creating_inline = false;
+        if inline {
+            super::inline::failed(wb, &id, &e);
+        }
+        super::push_extra(wb, &id, super::Extra::Error(e));
+    }
+    wb.agent.chat_dirty = true;
 }
 
 fn spawn_snapshot(wb: &mut Workbench, job: Job) {
@@ -424,14 +509,17 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         return Err("the agent is still preparing the previous request".into());
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
-    let claude = wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
+    // Claude Code (bridge or adapter): a prompt can start a `claude` process (a resume)
+    let claude = sessions_start_processes(wb, id) || wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
     if claude && let Some(g) = wb.agent.gates.get(id).cloned() {
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
             .spawn(move || {
-                let _ = tx.send(g.check());
+                // `peek`: whether this prompt starts a process is the bridge's call, which
+                // checks again right before the spawn (a once-only decision is kept for it)
+                let _ = tx.send(g.peek());
                 waker();
             })
             .is_ok()
@@ -464,6 +552,7 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
 /// Poll the snapshot job, start due after-snapshots. Returns the delay until the next due
 /// one (for a timer), if any.
 pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
+    poll_session_gate(wb);
     let mut gate_failed = None;
     if let Some(rx) = &wb.agent.scans.gate {
         match rx.try_recv() {

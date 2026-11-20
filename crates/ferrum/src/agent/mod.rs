@@ -396,7 +396,7 @@ fn avail_of(d: Detection) -> Avail {
 
 // ---------------------------------------------------------------- connections
 
-fn root(wb: &Workbench) -> Option<PathBuf> {
+pub(crate) fn root(wb: &Workbench) -> Option<PathBuf> {
     let r = wb.workspace.as_ref()?.local_root()?;
     Some(ferrum_platform::paths::canonicalize(&r).unwrap_or(r))
 }
@@ -454,7 +454,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             // Old text for card diffs is read through Ferrum's own policy (never a
             // sensitive file, never outside the folder, regular files, bounded).
             let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) });
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view) };
+            // The bridge checks the project-configuration gate right before EVERY process
+            // it starts itself (Claude Code: one per session, resumes).
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone() };
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
         }
         registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
@@ -747,16 +749,16 @@ pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), 
 }
 
 fn create_session(wb: &mut Workbench, id: &str) {
-    let Some(root) = root(wb) else { return };
-    let r = with_rt(wb, id, |rt, _| rt.new_session(&root, Purpose::Chat));
-    match r {
-        Some(Ok(_)) => {
+    if root(wb).is_none() || wb.agent.rt(id).is_none() {
+        return;
+    }
+    match guard::new_session(wb, id, Purpose::Chat) {
+        Ok(()) => {
             if let Some(c) = wb.agent.conns.get_mut(id) {
                 c.creating_session = true;
             }
         }
-        Some(Err(e)) => push_extra(wb, id, Extra::Error(e)),
-        None => {}
+        Err(e) => push_extra(wb, id, Extra::Error(e)),
     }
 }
 
@@ -1739,6 +1741,12 @@ pub fn dump(wb: &Workbench) -> Value {
         "caps": a.entries.iter().map(|e| (e.id.clone(), Value::from(caps(wb, &e.id).summary))).collect::<serde_json::Map<String, Value>>(),
         "status": wb.status.get(status::ID).map(|s| s.text.clone()),
         "lastError": a.last_error,
+        "gate": json!({
+            "dialogs": a.project.dialogs,
+            "scans": a.project.scans,
+            "spawnChecks": a.gates.values().map(|g| g.checks.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
+            "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
+        }),
         "turnsStarted": a.turns_started,
         "threadsAlive": a.conns.len(),
         // Threads of this process that belong to agents (Linux; read only when dumped).

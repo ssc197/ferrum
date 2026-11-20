@@ -163,8 +163,11 @@ fn ensure_session(wb: &mut Workbench, id: &str) {
     if c.inline_session.is_some() || c.creating_inline || !c.ready {
         return;
     }
-    let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| ferrum_platform::paths::canonicalize(&r).unwrap_or(r)) else { return };
-    if let Some(Ok(_)) = super::with_rt(wb, id, |rt, _| rt.new_session(&root, Purpose::InlineEdit))
+    if super::root(wb).is_none() {
+        return;
+    }
+    // (the Claude Code adapter: after a project-configuration check, see `guard::new_session`)
+    if super::guard::new_session(wb, id, Purpose::InlineEdit).is_ok()
         && let Some(c) = wb.agent.conns.get_mut(id)
     {
         c.creating_inline = true;

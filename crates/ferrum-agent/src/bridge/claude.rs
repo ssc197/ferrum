@@ -106,6 +106,9 @@ pub struct ClaudeConfig {
     pub allow_persistent_rules: bool,
     /// How old text is read for diffs (default: the session's workspace roots).
     pub file_view: Arc<dyn FileView>,
+    /// The project-configuration gate the seam checks right before EVERY `claude` it starts
+    /// (`None`: no gate, tests and tools only; the app always passes one).
+    pub gate: Option<Arc<crate::project_config::SpawnGate>>,
 }
 
 impl ClaudeConfig {
@@ -120,6 +123,7 @@ impl ClaudeConfig {
             max_live_children: 3,
             allow_persistent_rules: false,
             file_view: Arc::new(paths::RootsFileView),
+            gate: None,
         }
     }
 }
@@ -140,7 +144,13 @@ pub struct ClaudeOptions {
 /// `claude` (`spec.program`): the returned transport speaks ACP; one `claude` child per
 /// session is started from `spec` (environment, cwd, reaper); the CLI's features are read
 /// from `claude --help` on the connection's writer thread first (or the probe cache).
-pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, view: Option<Arc<dyn FileView>>, max_line: usize) -> anyhow::Result<crate::transport::Transport> {
+pub fn spawn(
+    spec: &crate::transport::SpawnSpec,
+    opts: &ClaudeOptions,
+    view: Option<Arc<dyn FileView>>,
+    gate: Option<Arc<crate::project_config::SpawnGate>>,
+    max_line: usize,
+) -> anyhow::Result<crate::transport::Transport> {
     if !spec.program.is_absolute() {
         anyhow::bail!("the claude program must be an absolute path: {}", spec.program.display());
     }
@@ -152,6 +162,7 @@ pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, view: Opt
     if let Some(v) = view {
         cfg.file_view = v;
     }
+    cfg.gate = gate;
     let (t, _) = seam::transport(spec.clone(), cfg, true, max_line.max(seam::MAX_CHILD_LINE))?;
     Ok(t)
 }

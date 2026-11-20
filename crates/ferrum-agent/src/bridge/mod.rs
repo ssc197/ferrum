@@ -109,11 +109,17 @@ pub struct BridgeOptions {
     /// (the session's workspace roots, regular files, size-bounded). The app plugs
     /// Ferrum's policy in here.
     pub file_view: Option<Arc<dyn paths::FileView>>,
+    /// The project-configuration gate for the processes a
+    /// bridge starts by itself: the Claude bridge checks it right before EVERY `claude` it
+    /// starts (a second chat, the inline session, a resume after an exit or an eviction).
+    /// The Codex bridge starts its one process when the connection starts (the app gates
+    /// that start) and never restarts it.
+    pub gate: Option<Arc<crate::project_config::SpawnGate>>,
 }
 
 impl std::fmt::Debug for BridgeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BridgeOptions").field("client_version", &self.client_version).field("claude", &self.claude).field("file_view", &self.file_view.is_some()).finish()
+        f.debug_struct("BridgeOptions").field("client_version", &self.client_version).field("claude", &self.claude).field("file_view", &self.file_view.is_some()).field("gate", &self.gate.is_some()).finish()
     }
 }
 
@@ -575,7 +581,7 @@ pub fn bridge_transport_with_stats(
 /// [`crate::registry::spawn_spec`]; the bridge's launch args are applied here).
 pub fn spawn_native(kind: BridgeKind, spec: &SpawnSpec, opts: &BridgeOptions, max_line: usize) -> anyhow::Result<Transport> {
     if kind == BridgeKind::Claude {
-        return claude::spawn(spec, &opts.claude, opts.file_view.clone(), max_line);
+        return claude::spawn(spec, &opts.claude, opts.file_view.clone(), opts.gate.clone(), max_line);
     }
     let spec = native_spawn_spec(kind, spec.clone());
     let t = crate::transport::spawn_local(&spec)?;

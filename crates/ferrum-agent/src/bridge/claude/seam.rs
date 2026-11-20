@@ -16,12 +16,19 @@
 //!   queue = that child stopped reading: its session fails ("Claude Code stopped
 //!   responding") and its tree is killed, the other sessions carry on. Kill / close take
 //!   only locks that no I/O holds.
-//! * Children are started ONLY from the connection's writer thread (`acp-write`, which
-//!   lives as long as the connection): on Linux `PR_SET_PDEATHSIG` fires when the
-//!   SPAWNING THREAD exits, so a child started from a short-lived thread would be killed
-//!   with it. For the same reason the `claude --help` feature probe runs on that thread,
-//!   before the first client message is handled (never on the UI thread), unless the probe
-//!   result is already in [`probe_cached`]'s cache.
+//! * Children are started ONLY on the seam's `claude-spawn` thread, which lives until the
+//!   client closed and every child is gone: on Linux `PR_SET_PDEATHSIG` fires when the
+//!   SPAWNING THREAD exits, so a child started from a short-lived thread (a closed child's
+//!   reader, which used to start the session that waited for its slot) is killed with it.
+//!   Lines for a child that is not started yet wait in order and are written first.
+//! * **The project-configuration gate before EVERY spawn**:
+//!   7): [`crate::project_config::SpawnGate::check`] runs on `claude-spawn` right before
+//!   each `spawn_local` (a fresh bounded scan, no lock held: the other sessions carry on).
+//!   A refused spawn does not happen; the session's `session/new` / prompt fails with an
+//!   error that contains [`crate::project_config::GATE_CHANGED`], and the app asks again.
+//! * The `claude --help` feature probe runs on the connection's writer thread before the
+//!   first client message is handled (never on the UI thread), unless the probe result is
+//!   already in [`probe_cached`]'s cache.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -37,6 +44,7 @@ use super::launch::CliFeatures;
 use super::{ChildId, ClaudeBridge, ClaudeConfig, ClaudeOut, LaunchSpec};
 use crate::bridge::{ChildWriter, NATIVE_QUEUE, Push, child_writer, drain_stderr};
 use crate::jsonrpc::{self, Line, LineReader};
+use crate::project_config::SpawnGate;
 use crate::registry::{ProbeRunner, StdRunner};
 use crate::transport::{EnvSpec, ExitInfo, SpawnSpec, Supervisor, Transport, spawn_local};
 use crate::util::lock;
@@ -62,6 +70,9 @@ pub struct SeamStats {
     pub stalled: AtomicU64,
     /// Closed children that had to be killed after the grace period.
     pub close_kills: AtomicU64,
+    /// Project-configuration checks right before a spawn, and the spawns they refused.
+    pub gate_checks: AtomicU64,
+    pub gate_refused: AtomicU64,
 }
 
 /// Set when a child's `claude-read` thread saw its exit.
@@ -95,7 +106,15 @@ struct Kid {
     stdin: Option<ChildWriter>,
     sup: Option<Arc<dyn Supervisor>>,
     exited: Arc<Exited>,
+    /// Not started yet (the spawner has it): lines for it wait here, in order.
+    pending: Option<Vec<String>>,
+    /// Closed or killed before it was started: the spawner does not start it.
+    cancelled: bool,
 }
+
+/// Lines kept for a child that is not started yet (the `initialize` control request, a
+/// queued prompt): more means something is wrong; it is treated like a full input queue.
+const PENDING_CAP: usize = 64;
 
 #[derive(Default)]
 struct Life {
@@ -118,6 +137,11 @@ struct Inner {
     capture: Option<Mutex<std::fs::File>>,
     /// The feature probe still to run (program, its leading args).
     probe: Mutex<Option<(PathBuf, Vec<String>)>>,
+    /// The project-configuration gate checked right before every spawn.
+    gate: Option<Arc<SpawnGate>>,
+    /// To the `claude-spawn` thread: the children to start, in order. Dropped (the thread
+    /// ends) once the client closed and every child is gone.
+    spawn_tx: Mutex<Option<Sender<(ChildId, LaunchSpec)>>>,
 }
 
 impl Inner {
@@ -138,13 +162,24 @@ impl Inner {
                     }
                 }
                 ClaudeOut::Spawn { child, spec } => {
-                    if let Err(e) = self.start_child(child, spec) {
+                    if let Err(e) = self.request_spawn(child, spec) {
                         queue.extend(b.on_child_spawn_failed(child, e));
                     }
                 }
                 ClaudeOut::ToChild { child, line } => {
                     self.record(child, "in", &line);
-                    let pushed = lock(&self.kids).get(&child).and_then(|k| k.stdin.as_ref()).map(|w| w.push(line));
+                    let pushed = {
+                        let mut kids = lock(&self.kids);
+                        match kids.get_mut(&child) {
+                            Some(Kid { pending: Some(p), .. }) if p.len() >= PENDING_CAP => Some(Push::Full),
+                            Some(Kid { pending: Some(p), .. }) => {
+                                p.push(line);
+                                Some(Push::Queued)
+                            }
+                            Some(k) => k.stdin.as_ref().map(|w| w.push(line)),
+                            None => None,
+                        }
+                    };
                     if pushed == Some(Push::Full) {
                         self.stats.stalled.fetch_add(1, Ordering::Relaxed);
                         log::warn!("claude bridge: child {child} stopped reading its input; stopping it");
@@ -157,11 +192,78 @@ impl Inner {
         }
     }
 
-    /// Start one child (called with the bridge lock held; takes the kids lock briefly).
-    fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec) -> Result<(), String> {
-        if lock(&self.life).closed {
+    /// Hand a child to the `claude-spawn` thread (never blocks; called with the bridge
+    /// lock held). Its slot counts as live from now on, so the connection does not end
+    /// while a start is pending.
+    fn request_spawn(&self, child: ChildId, l: LaunchSpec) -> Result<(), String> {
+        {
+            let mut life = lock(&self.life);
+            if life.closed {
+                return Err("the connection is closing".into());
+            }
+            life.live += 1;
+        }
+        lock(&self.kids).insert(child, Kid { stdin: None, sup: None, exited: Arc::new(Exited::default()), pending: Some(Vec::new()), cancelled: false });
+        let sent = lock(&self.spawn_tx).as_ref().is_some_and(|tx| tx.send((child, l)).is_ok());
+        if !sent {
+            lock(&self.kids).remove(&child);
+            self.release_slot();
             return Err("the connection is closing".into());
         }
+        Ok(())
+    }
+
+    /// A reserved or live slot is free again.
+    fn release_slot(&self) {
+        let mut life = lock(&self.life);
+        life.live = life.live.saturating_sub(1);
+        if life.closed && life.live == 0 {
+            *lock(&self.to_client) = None;
+            *lock(&self.spawn_tx) = None;
+        }
+        self.life_cv.notify_all();
+    }
+
+    /// On the `claude-spawn` thread: the project-configuration gate, then the spawn. No
+    /// lock is held during the gate's scan or the spawn (other sessions carry on).
+    fn spawn_one(self: &Arc<Self>, child: ChildId, l: LaunchSpec) {
+        let cancelled = lock(&self.kids).get(&child).is_none_or(|k| k.cancelled);
+        let closed = lock(&self.life).closed;
+        let r = if cancelled {
+            Err(None)
+        } else if closed {
+            Err(Some("the connection is closing".to_string()))
+        } else {
+            let verdict = self.gate.as_ref().map(|g| {
+                self.stats.gate_checks.fetch_add(1, Ordering::Relaxed);
+                g.check()
+            });
+            match verdict {
+                Some(Err(e)) => {
+                    self.stats.gate_refused.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("claude bridge: not starting claude: {e}");
+                    Err(Some(e))
+                }
+                // closed / killed during the scan: not started
+                _ if lock(&self.kids).get(&child).is_none_or(|k| k.cancelled) => Err(None),
+                _ if lock(&self.life).closed => Err(Some("the connection is closing".to_string())),
+                _ => self.start_child(child, l).map_err(Some),
+            }
+        };
+        if let Err(why) = r {
+            lock(&self.kids).remove(&child);
+            self.release_slot();
+            match why {
+                // closed before it started: for the bridge it is a closed child that is gone
+                None => self.drive(|b| b.on_child_exit(child, None)),
+                Some(e) => self.drive(|b| b.on_child_spawn_failed(child, e)),
+            }
+        }
+    }
+
+    /// Start one child whose slot is reserved (on the `claude-spawn` thread, no lock held
+    /// across the spawn): then the lines that waited for it, then its reader thread.
+    fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec) -> Result<(), String> {
         let mut env = self.template.env.clone();
         env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
@@ -187,9 +289,30 @@ impl Inner {
                 return Err(e.to_string());
             }
         };
-        let exited = Arc::new(Exited::default());
-        lock(&self.kids).insert(child, Kid { stdin: Some(stdin), sup: supervisor.clone(), exited: exited.clone() });
-        lock(&self.life).live += 1;
+        // The lines that waited go first (in order); a child closed meanwhile gets EOF at
+        // once (after them) and the close grace applies; the connection closed meanwhile:
+        // EOF too (it exits like its siblings).
+        let (exited, close_now) = {
+            // the same lock order as `close` (life, then kids)
+            let life = lock(&self.life);
+            let closed = life.closed;
+            let mut kids = lock(&self.kids);
+            let Some(k) = kids.get_mut(&child) else {
+                drop(kids);
+                drop(life);
+                if let Some(s) = &supervisor {
+                    s.kill();
+                }
+                return Err("the child was dropped before it started".into());
+            };
+            for line in k.pending.take().unwrap_or_default() {
+                let _ = stdin.push(line);
+            }
+            let close_now = k.cancelled;
+            k.stdin = (!close_now && !closed).then_some(stdin);
+            k.sup = supervisor.clone();
+            (k.exited.clone(), close_now)
+        };
         if let Some(err) = stderr {
             drain_stderr("claude-err", "claude", err);
         }
@@ -222,21 +345,16 @@ impl Inner {
             exited.set();
             me.drive(|b| b.on_child_exit(child, code));
             lock(&me.kids).remove(&child);
-            let mut life = lock(&me.life);
-            life.live = life.live.saturating_sub(1);
-            if life.closed && life.live == 0 {
-                *lock(&me.to_client) = None;
-            }
-            me.life_cv.notify_all();
+            me.release_slot();
         });
         if let Err(e) = spawned {
             if let Some(s) = supervisor {
                 s.kill();
             }
-            lock(&self.kids).remove(&child);
-            let mut life = lock(&self.life);
-            life.live = life.live.saturating_sub(1);
             return Err(e.to_string());
+        }
+        if close_now {
+            self.close_child(child);
         }
         Ok(())
     }
@@ -256,6 +374,11 @@ impl Inner {
         let (sup, exited) = {
             let mut kids = lock(&self.kids);
             let Some(k) = kids.get_mut(&child) else { return };
+            if k.pending.is_some() {
+                // not started yet: the spawner does not start it (and reports it gone)
+                k.cancelled = true;
+                return;
+            }
             k.stdin = None;
             (k.sup.clone(), k.exited.clone())
         };
@@ -280,6 +403,7 @@ impl Inner {
         let sup = {
             let mut kids = lock(&self.kids);
             let Some(k) = kids.get_mut(&child) else { return };
+            k.cancelled = true;
             k.stdin = None;
             k.sup.clone()
         };
@@ -297,6 +421,7 @@ impl Inner {
         }
         if life.live == 0 {
             *lock(&self.to_client) = None;
+            *lock(&self.spawn_tx) = None;
         }
         self.life_cv.notify_all();
     }
@@ -306,6 +431,7 @@ impl Inner {
             .values_mut()
             .filter_map(|k| {
                 k.stdin = None;
+                k.cancelled = true;
                 k.sup.clone()
             })
             .collect();
@@ -482,9 +608,11 @@ pub fn transport_with_capture(
     capture: Option<std::fs::File>,
 ) -> std::io::Result<(Transport, Arc<SeamStats>)> {
     let program = cfg.program.clone();
+    let gate = cfg.gate.clone();
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
+    let (spawn_tx, spawn_rx) = crossbeam_channel::unbounded::<(ChildId, LaunchSpec)>();
     let stats = Arc::new(SeamStats::default());
     let inner = Arc::new(Inner {
         bridge: Mutex::new(bridge),
@@ -497,7 +625,18 @@ pub fn transport_with_capture(
         stats: stats.clone(),
         capture: capture.map(Mutex::new),
         probe: Mutex::new(probe.then_some((program, pre))),
+        gate,
+        spawn_tx: Mutex::new(Some(spawn_tx)),
     });
+    // Every `claude` is started on this thread: it lives until the client closed and every
+    // child is gone (on Linux a child dies with the thread that spawned it), blocks on its
+    // queue when idle (no wakeups), and the gate's scan here holds no lock.
+    let me = inner.clone();
+    std::thread::Builder::new().name("claude-spawn".into()).spawn(move || {
+        while let Ok((child, spec)) = spawn_rx.recv() {
+            me.spawn_one(child, spec);
+        }
+    })?;
     let sup: Arc<dyn Supervisor> = Arc::new(ChildrenSupervisor { inner: inner.clone() });
     Ok((
         Transport {
