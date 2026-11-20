@@ -783,3 +783,94 @@ fn remote_autosave_after_delay_and_while_disconnected() {
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nAUTO");
     assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.saveOffline"));
 }
+
+// ------------------------------------------------------------------------ remote LSP
+
+const FAKE_LSP: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
+
+/// The fake language server (runs INSIDE the "distro": a child of the server) configured by
+/// `fake`, as the user's Rust server; plus extra user `settings`. Returns (fake config,
+/// server copies dir, message log).
+fn with_fake_lsp(e: &Env, fake: Value, settings: Value) -> (PathBuf, PathBuf, PathBuf) {
+    let docs = e.root.join("lspdocs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let log = e.root.join("fake.jsonl");
+    let mut fake = fake;
+    fake["doc_dir"] = serde_json::json!(docs.to_string_lossy());
+    fake["log"] = serde_json::json!(log.to_string_lossy());
+    let cfg = e.root.join("fake.json");
+    std::fs::write(&cfg, fake.to_string()).unwrap();
+    let mut s = serde_json::json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE_LSP, "args": [] } } });
+    if let Value::Object(extra) = settings {
+        for (k, v) in extra {
+            s[k] = v;
+        }
+    }
+    std::fs::write(e.cfg.join("settings.json"), s.to_string()).unwrap();
+    (cfg, docs, log)
+}
+
+fn lsp_received(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+const LSP_READY: &str = "wait-for 20000 /lsp/servers/0/status == \"Ready\"";
+
+/// Language servers run inside the distro (through the server), see the REMOTE file URIs,
+/// stay in sync through incremental didChange, format on save (bounded wait) and answer
+/// go-to-definition into a file outside the workspace, which opens as a remote document.
+#[test]
+fn remote_language_server_sync_format_on_save_and_definition_outside_the_workspace() {
+    let e = env();
+    record_remote_trust(&e, true);
+    let outside = e.root.join("registry").join("dep.rs");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, "// dependency\npub fn dep() {}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    let ins = serde_json::json!([ { "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// formatted\n" } ]);
+    let (cfg, docs, log) = with_fake_lsp(
+        &e,
+        serde_json::json!({ "responses": {
+            "textDocument/formatting": { "result": ins },
+            "textDocument/definition": { "result": [ { "uri": format!("file://{}", outside.display()), "range": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 10}} } ] }
+        } }),
+        serde_json::json!({ "editor.formatOnSave": true }),
+    );
+    let script = format!(
+        "{}{LSP_READY}\nkey ctrl+end\ntype // é 😀 more\nkey ctrl+home\nkey down\ntype x\nkey backspace\nkey ctrl+s\nwait-for 10000 /active/dirty == false\nsettle\n\
+         wait-for 5000 /lsp/pendingRequests == 0\ndump-state {}\nkey f12\nwait-for 10000 /active/path == \"{}\"\nwait-for 5000 /active/cursors/0/line == 2",
+        open_cmd(&f),
+        e.root.join("synced.json").display(),
+        outside.display()
+    );
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), serde_json::to_string_pretty(&r.state["lsp"]["log"]).unwrap_or_default());
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("synced.json")).unwrap()).unwrap();
+    let d = &st["lsp"]["docs"][0];
+    assert_eq!(d["uri"], format!("file://{}", f.display()), "the server sees the remote file URI");
+    let server_copy = std::fs::read_to_string(docs.join("main.rs")).unwrap();
+    assert_eq!(server_copy, d["text"].as_str().unwrap(), "the server's copy diverged");
+    let disk = std::fs::read_to_string(&f).unwrap();
+    assert!(disk.starts_with("// formatted\nfn main()"), "format on save: {disk}");
+    assert_eq!(disk, server_copy);
+    let msgs = lsp_received(&log);
+    assert!(msgs.iter().all(|m| m.get("fake_error").is_none()));
+    assert!(msgs.iter().any(|m| m["method"] == "textDocument/didSave"));
+    // The definition outside the workspace opened as a REMOTE document (never a local path).
+    assert_eq!(r.state["active"]["remote"], true);
+    assert_eq!(r.state["active"]["text"], "// dependency\npub fn dep() {}\n");
+}
+
+/// No language server for an untrusted remote folder: the client does not ask, and the
+/// server would refuse anyway (tested on the protocol level in `ferrum-server`).
+#[test]
+fn untrusted_remote_folder_gets_no_language_server() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("src/main.rs");
+    let (cfg, _docs, log) = with_fake_lsp(&e, serde_json::json!({}), serde_json::json!({}));
+    let script = format!("{}wait 500\nsettle\nassert-state /lsp/docs []\nassert-state /lsp/servers []", open_cmd(&f));
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["lsp"]);
+    assert!(lsp_received(&log).is_empty(), "a language server ran for an untrusted folder");
+}

@@ -7,8 +7,8 @@ use ferrum_lsp::ServerConfig;
 use ferrum_syntax::LanguageRegistry;
 use ferrum_workspace::Settings;
 use serde_json::{Map, Value};
+use crate::host::HostPath;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 /// `ferrum.lsp.enabled` (default true).
 pub fn enabled(settings: &Settings) -> bool {
@@ -40,29 +40,31 @@ pub fn server_configs(settings: &Settings, registry: &LanguageRegistry) -> Vec<S
 #[derive(Clone, Debug, Default)]
 pub struct ServerTables {
     pub base: Vec<ServerConfig>,
-    pub scoped: Vec<(PathBuf, Vec<ServerConfig>)>,
+    pub scoped: Vec<(HostPath, Vec<ServerConfig>)>,
 }
 
 /// The trusted open folder (`None` while it is untrusted / undecided or no folder is open).
-fn trusted_folder(wb: &crate::workbench::Workbench) -> Option<PathBuf> {
-    wb.workspace
-        .as_ref()
-        .and_then(|w| w.local_root())
-        .filter(|r| wb.trust.trusted && crate::trust::decide_open_folder(r) == crate::trust::Decision::Trusted)
+/// A remote folder's decision was made when it opened (`trust::decide_remote_folder`).
+fn trusted_folder(wb: &crate::workbench::Workbench) -> Option<HostPath> {
+    let ws = wb.workspace.as_ref()?;
+    match &ws.root {
+        HostPath::Local(r) => (wb.trust.trusted && crate::trust::decide_open_folder(r) == crate::trust::Decision::Trusted).then(|| ws.root.clone()),
+        HostPath::Remote(_) => wb.trust.trusted.then(|| ws.root.clone()),
+    }
 }
 
 /// [`ServerTables`] for `settings` and the (already trust-checked) `trusted_folder`.
-pub fn tables(settings: &Settings, trusted_folder: Option<&Path>, registry: &LanguageRegistry) -> ServerTables {
+pub fn tables(settings: &Settings, trusted_folder: Option<&HostPath>, registry: &LanguageRegistry) -> ServerTables {
     let user = ferrum_workspace::settings::lookup(settings.user_layer(), "ferrum.lsp.servers").unwrap_or(Value::Null);
     ServerTables {
         base: build_configs(user, registry),
-        scoped: trusted_folder.map(|r| (r.to_path_buf(), server_configs(settings, registry))).into_iter().collect(),
+        scoped: trusted_folder.map(|r| (r.clone(), server_configs(settings, registry))).into_iter().collect(),
     }
 }
 
 /// [`tables`] for the workbench's current state.
 pub fn server_tables(wb: &crate::workbench::Workbench) -> ServerTables {
-    tables(&wb.settings, trusted_folder(wb).as_deref(), &wb.docs.registry)
+    tables(&wb.settings, trusted_folder(wb).as_ref(), &wb.docs.registry)
 }
 
 fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfig> {
@@ -154,7 +156,7 @@ fn build_configs(servers: Value, registry: &LanguageRegistry) -> Vec<ServerConfi
 pub struct ConfigTable {
     pub base: Value,
     /// `(trusted folder, user + that folder's workspace layer)`.
-    pub scoped: Vec<(PathBuf, Value)>,
+    pub scoped: Vec<(HostPath, Value)>,
     /// Fully flattened workspace-layer key paths included in a scoped answer, for the log
     /// and the status tooltip (a trusted workspace may still point a server at code outside
     /// every trusted root; we cannot know every server's schema, so we show what was sent).
@@ -199,9 +201,9 @@ fn merge(dst: &mut Value, src: Value) {
 }
 
 /// Absolute paths inside `v` (strings, also inside arrays / objects).
-fn abs_paths(v: &Value, out: &mut Vec<PathBuf>) {
+fn abs_paths(v: &Value, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if s.starts_with('/') || s.starts_with("~/") => out.push(PathBuf::from(s)),
+        Value::String(s) if s.starts_with('/') || s.starts_with("~/") => out.push(s.clone()),
         Value::Array(a) => a.iter().for_each(|x| abs_paths(x, out)),
         Value::Object(m) => m.values().for_each(|x| abs_paths(x, out)),
         _ => {}
@@ -210,16 +212,21 @@ fn abs_paths(v: &Value, out: &mut Vec<PathBuf>) {
 
 /// Build the [`ConfigTable`]. `trusted_folder`: the open folder, passed ONLY when the
 /// trust decision for it is `Trusted` (callers use [`configuration_for`]).
-pub fn configuration(settings: &Settings, trusted_folder: Option<&Path>) -> ConfigTable {
+pub fn configuration(settings: &Settings, trusted_folder: Option<&HostPath>) -> ConfigTable {
     let user = settings.user_layer();
     let mut t = ConfigTable { base: answer(&[user]), ..Default::default() };
     if let Some(root) = trusted_folder {
         let ws = settings.workspace_layer();
-        t.scoped.push((root.to_path_buf(), answer(&[user, ws])));
+        t.scoped.push((root.clone(), answer(&[user, ws])));
+        // A path value inside the folder, on the folder's host (text only: no file access).
+        let inside = |p: &str| match root {
+            HostPath::Local(r) => std::path::Path::new(p).starts_with(r),
+            HostPath::Remote(r) => ferrum_remote::RemotePath::parse(p).is_ok_and(|x| x.starts_with(r)),
+        };
         for (k, v) in ferrum_workspace::settings::flatten_layer(ws) {
             let mut paths = Vec::new();
             abs_paths(&v, &mut paths);
-            if paths.iter().any(|p| !p.starts_with(root)) {
+            if paths.iter().any(|p| !inside(p)) {
                 t.outside_paths.push(k.clone());
             }
             t.workspace_keys.push(k);
@@ -231,7 +238,7 @@ pub fn configuration(settings: &Settings, trusted_folder: Option<&Path>) -> Conf
 /// The table for the workbench's current state: the open folder's workspace layer is
 /// included (for servers rooted inside it) only when `trust::decide` trusts the folder.
 pub fn configuration_for(wb: &crate::workbench::Workbench) -> ConfigTable {
-    configuration(&wb.settings, trusted_folder(wb).as_deref())
+    configuration(&wb.settings, trusted_folder(wb).as_ref())
 }
 
 #[cfg(test)]
@@ -272,7 +279,7 @@ mod tests {
         s.set_workspace_restriction(None);
         let rust = server_configs(&s, &reg).into_iter().find(|c| c.language_ids.iter().any(|l| l == "rust")).unwrap();
         assert_eq!(rust.command, "/bin/sh");
-        let t = configuration(&s, Some(&ws));
+        let t = configuration(&s, Some(&HostPath::Local(ws.clone())));
         assert_eq!(t.scoped.len(), 1);
         assert_eq!(t.scoped[0].1["editor"]["tabSize"], 3);
         assert!(t.base.get("editor").is_none(), "servers outside the folder never get its layer");
@@ -309,7 +316,7 @@ mod tests {
         assert_eq!(rust(&t.base).command, "user-ra");
         assert_eq!(rust(&t.base).initialization_options, Some(json!({"u": 1})));
         // Trusted: the folder's table, for roots inside it only.
-        let t = tables(&s, Some(&ws), &reg);
+        let t = tables(&s, Some(&HostPath::Local(ws.clone())), &reg);
         assert_eq!(rust(&t.base).command, "user-ra", "servers outside the folder keep the user's table");
         assert!(rust(&t.base).env.is_empty() && rust(&t.base).args.is_empty());
         assert_eq!(t.scoped.len(), 1);
@@ -397,7 +404,7 @@ mod tests {
                 assert!(t.scoped.is_empty());
                 assert!(has_tag(&t.base, "USER"), "round {round}: user values arrive");
                 // Trusted folder: only servers inside it see its values.
-                let t = configuration(&s, Some(&ws));
+                let t = configuration(&s, Some(&HostPath::Local(ws.clone())));
                 assert!(!has_tag(&t.base, "WS"), "round {round}: servers outside the folder");
                 let mgr_root_inside = ws.join("crate");
                 let scoped = t.scoped.iter().find(|(p, _)| mgr_root_inside.starts_with(p)).map(|(_, v)| v.clone()).unwrap();

@@ -1,5 +1,7 @@
 //! Status bar items: problem counts (left) and the language server state (right).
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::state::SrvStatus;
 use crate::icons::Icon;
 use crate::statusbar::StatusItem;
@@ -69,11 +71,7 @@ pub fn update(wb: &mut Workbench) {
         } else if !v.command.is_empty() {
             v.command.clone()
         } else {
-            s.manager
-                .as_ref()
-                .and_then(|m| m.client(k))
-                .map(|c| c.name().to_string())
-                .unwrap_or_else(|| k.language_id.clone())
+            k.language_id.clone()
         };
         let progress = v.progress.values().next().map(|p| {
             let mut t = p.title.clone();

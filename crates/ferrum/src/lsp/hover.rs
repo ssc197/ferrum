@@ -1,6 +1,8 @@
 //! Hover: on mouse rest (~300 ms) or ctrl+k ctrl+i. Shows diagnostics at the position
 //! plus the server's Markdown, positioned above (or below) the word, scrollable.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::markdown::{self, Block, Laid, Span};
 use super::state::{DocDiag, LspState, Pending, TIMER_HOVER};
 use crate::docs::DocId;
@@ -13,7 +15,6 @@ use ferrum_lsp::lsp_types::Hover;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -174,7 +175,7 @@ pub fn show_diagnostics_at(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, off: us
     show(wb, doc, range, blocks, true);
 }
 
-pub fn show_diagnostics_when_ready(wb: &mut Workbench, path: PathBuf, pos: (u32, u32)) {
+pub fn show_diagnostics_when_ready(wb: &mut Workbench, path: crate::host::HostPath, pos: (u32, u32)) {
     wb.lsp.0.borrow_mut().marker_pending = Some((path, pos, Instant::now() + Duration::from_secs(5)));
 }
 
@@ -192,7 +193,7 @@ pub fn run_due(wb: &mut Workbench, _cx: &mut Cx, now: Instant) -> bool {
     if let Some((path, pos, deadline)) = marker {
         if now > deadline {
             wb.lsp.0.borrow_mut().marker_pending = None;
-        } else if let Some(id) = wb.docs.by_path(&crate::docs::normalize_path(&path))
+        } else if let Some(id) = wb.docs.by_host_path(&path.normalized())
             && wb.docs.get(id).is_some_and(|d| d.is_ready())
             && wb.active_doc_id() == Some(id)
             && wb.lsp.0.borrow().docs.contains_key(&id)

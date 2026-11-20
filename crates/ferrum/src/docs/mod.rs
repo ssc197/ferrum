@@ -338,6 +338,8 @@ pub enum StoreEvent {
 /// What the remote backend is doing for a request id.
 enum RemoteOp {
     Load { doc: DocId, reload: bool },
+    /// An LSP resource operation (result kept for `take_remote_resource_result`).
+    Resource,
     Save { doc: DocId, state_id: u64, allowed_lossy: bool, written: Arc<Mutex<Option<ferrum_text::WrittenBytes>>>, encoding: ferrum_text::Encoding, line_ending: ferrum_text::LineEnding },
     Stat { doc: DocId, why: StatWhy },
 }
@@ -418,6 +420,8 @@ pub struct DocStore {
     /// Remote documents with their first load still running: a leftover journal is looked
     /// for once the bytes arrive.
     first_load: HashSet<DocId>,
+    /// Finished remote resource operations (by request id).
+    resource_results: HashMap<u64, Result<ferrum_remote::ResourceApplied, String>>,
 }
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
@@ -579,6 +583,7 @@ impl DocStore {
             remote_ident: None,
             retry_load: HashSet::new(),
             first_load: HashSet::new(),
+            resource_results: HashMap::new(),
         }
     }
 
@@ -1144,6 +1149,9 @@ impl DocStore {
             match op {
                 RemoteOp::Load { doc, reload: false } => self.remote_load_failed(doc, ferrum_remote::code::DISCONNECTED, why),
                 RemoteOp::Load { .. } | RemoteOp::Stat { .. } => {}
+                RemoteOp::Resource => {
+                    // (its id is no longer known here: the edit job sees a dead backend)
+                }
                 RemoteOp::Save { doc, state_id, allowed_lossy, .. } => {
                     let _ = self.save_tx.send(SaveDone {
                         doc,
@@ -1410,6 +1418,9 @@ impl DocStore {
                     let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident });
                     self.in_flight += 1;
                 }
+                (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {
+                    self.resource_results.insert(id, result);
+                }
                 (RemoteOp::Stat { doc, why }, ferrum_remote::DocEvent::Stat { stamp, .. }) => {
                     let Some(d) = self.docs.get(&doc) else { continue };
                     let now = stamp.map(stamp_from_remote);
@@ -1471,7 +1482,15 @@ impl DocStore {
     /// [`DocStore::take_remote_resource_results`]).
     pub fn remote_resource_op(&mut self, op: &ferrum_remote::RemoteResourceOp, roots: &[RemotePath]) -> Option<u64> {
         let b = self.remote.as_mut().filter(|b| b.docs.dead().is_none())?;
-        Some(b.docs.resource_op(op, roots))
+        let id = b.docs.resource_op(op, roots);
+        b.ops.insert(id, RemoteOp::Resource);
+        self.in_flight += 1;
+        Some(id)
+    }
+
+    /// The result of a remote resource operation, once it arrived.
+    pub fn take_remote_resource_result(&mut self, id: u64) -> Option<Result<ferrum_remote::ResourceApplied, String>> {
+        self.resource_results.remove(&id)
     }
 }
 

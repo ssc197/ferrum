@@ -3,6 +3,8 @@
 //! accept (`textEdit` insert/replace, `additionalTextEdits`, snippets, commit
 //! characters, `command`), stale-response rejection and the suggest widget overlay.
 
+#[allow(unused_imports)]
+use ferrum_lsp::Requests as _;
 use super::markdown::{self, Laid};
 use super::state::{LspState, Pending, TIMER_COMPLETION};
 use super::symbols;
