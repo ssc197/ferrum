@@ -362,6 +362,13 @@ impl SaveSnapshot {
         crate::save::write_file_hooked(&self.path, opts, &|w| self.encode_into(w), Some(hook))
     }
 
+    /// [`SaveSnapshot::write_with_hook`] whose `gate` can stop the save before the new
+    /// bytes become the file (`false`: [`SaveError::Aborted`](crate::SaveError::Aborted), the
+    /// temp file removed, the target untouched).
+    pub fn write_with_gate(&self, opts: &SaveOptions, gate: crate::save::CommitGate<'_>) -> anyhow::Result<()> {
+        crate::save::write_file_gated(&self.path, opts, &|w| self.encode_into(w), Some(gate))
+    }
+
     /// Encode the text into `w` (BOM, line endings, encoding).
     pub fn write_to(&self, w: &mut dyn Write) -> anyhow::Result<()> {
         Ok(self.encode_into(w)?)

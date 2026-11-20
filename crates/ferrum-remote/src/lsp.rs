@@ -188,8 +188,9 @@ pub struct RemoteLsp {
     status: HashMap<RemoteServerKey, ServerStatus>,
     caps: HashMap<RemoteServerKey, Arc<lsp_types::ServerCapabilities>>,
     doc_server: HashMap<String, RemoteServerKey>,
-    /// Outstanding requests: id -> method (to answer timeouts / disconnects).
-    pending: HashMap<u64, (RemoteServerKey, String)>,
+    /// Outstanding requests: id -> method (to answer timeouts / disconnects). Behind a lock
+    /// so requests can be sent through `&self` (like `LspClient`).
+    pending: std::sync::Mutex<HashMap<u64, (RemoteServerKey, String)>>,
     supervision: Vec<RemoteSupervisionEvent>,
 }
 
@@ -214,7 +215,7 @@ impl RemoteLsp {
             status: HashMap::new(),
             caps: HashMap::new(),
             doc_server: HashMap::new(),
-            pending: HashMap::new(),
+            pending: Default::default(),
             supervision: Vec::new(),
         }
     }
@@ -314,9 +315,13 @@ impl RemoteLsp {
         self.status.iter().map(|(k, s)| (k, *s))
     }
 
-    fn request_inner(&mut self, key: &RemoteServerKey, method: &str, params: Value, supersede: Option<&str>) -> RequestId {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (RemoteServerKey, String)>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request_inner(&self, key: &RemoteServerKey, method: &str, params: Value, supersede: Option<&str>) -> RequestId {
         let id = self.chan.conn.next_id();
-        self.pending.insert(id, (key.clone(), method.to_string()));
+        self.pending().insert(id, (key.clone(), method.to_string()));
         self.chan.request(
             id,
             msg::LspRequest { server: key_out(key), req: id, method: method.to_string(), params_json: params.to_string(), supersede: supersede.map(str::to_string) },
@@ -325,12 +330,12 @@ impl RemoteLsp {
     }
 
     /// Answer: `RemoteManagerEvent::Lsp { event: LspEvent::Response { id, .. } }`.
-    pub fn request_raw(&mut self, key: &RemoteServerKey, method: &str, params: Value) -> RequestId {
+    pub fn request_raw(&self, key: &RemoteServerKey, method: &str, params: Value) -> RequestId {
         self.request_inner(key, method, params, None)
     }
 
     /// Typed request (what `LspClient::request::<R>` does locally).
-    pub fn request<R: lsp_types::request::Request>(&mut self, key: &RemoteServerKey, params: R::Params) -> RequestId {
+    pub fn request<R: lsp_types::request::Request>(&self, key: &RemoteServerKey, params: R::Params) -> RequestId {
         let p = serde_json::to_value(params).unwrap_or(Value::Null);
         self.request_inner(key, R::METHOD, p, None)
     }
@@ -340,12 +345,12 @@ impl RemoteLsp {
         self.notify_raw(key, N::METHOD, serde_json::to_value(params).unwrap_or(Value::Null));
     }
 
-    pub fn request_raw_superseding(&mut self, key: &RemoteServerKey, method: &str, supersede_key: &str, params: Value) -> RequestId {
+    pub fn request_raw_superseding(&self, key: &RemoteServerKey, method: &str, supersede_key: &str, params: Value) -> RequestId {
         self.request_inner(key, method, params, Some(supersede_key))
     }
 
-    pub fn cancel(&mut self, id: RequestId) -> bool {
-        let known = self.pending.contains_key(&(id.0 as u64));
+    pub fn cancel(&self, id: RequestId) -> bool {
+        let known = self.pending().contains_key(&(id.0 as u64));
         if known {
             self.chan.send(msg::LspCancel { req: id.0 as u64 });
         }
@@ -353,7 +358,20 @@ impl RemoteLsp {
     }
 
     pub fn is_pending(&self, id: RequestId) -> bool {
-        self.pending.contains_key(&(id.0 as u64))
+        self.pending().contains_key(&(id.0 as u64))
+    }
+
+    /// Requests waiting for an answer.
+    pub fn pending_requests(&self) -> usize {
+        self.pending().len()
+    }
+
+    /// Resource limits for the hosted manager (`LspSetLimits`; a server without the
+    /// `lsp-limits` capability ignores the message).
+    pub fn set_limits(&self, default: &ferrum_lsp::ResourceLimits, per_language: &[(String, Option<ferrum_lsp::ResourceLimits>)]) {
+        let per: serde_json::Map<String, Value> = per_language.iter().map(|(l, v)| (l.clone(), v.map_or(Value::Null, |x| x.to_json()))).collect();
+        let json = serde_json::json!({"default": default.to_json(), "perLanguage": per});
+        self.chan.send(msg::LspSetLimits { json: json.to_string() });
     }
 
     pub fn notify_raw(&self, key: &RemoteServerKey, method: &str, params: Value) {
@@ -406,7 +424,7 @@ impl RemoteLsp {
                             self.caps.insert(server.clone(), Arc::new((**capabilities).clone()));
                         }
                         LspEvent::Response { id, .. } | LspEvent::Cancelled { id, .. } => {
-                            self.pending.remove(&(id.0 as u64));
+                            self.pending().remove(&(id.0 as u64));
                             self.chan.done(id.0 as u64);
                         }
                         LspEvent::ServerExited { .. } => {
@@ -442,7 +460,8 @@ impl RemoteLsp {
                 }
                 Msg::Error(e) => {
                     // A timed-out (or refused) request: answer it like a failed response.
-                    if let Some((server, method)) = self.pending.remove(&e.id) {
+                    let p = self.pending().remove(&e.id);
+                    if let Some((server, method)) = p {
                         out.push(RemoteManagerEvent::Lsp {
                             server,
                             event: LspEvent::Response {
@@ -457,7 +476,8 @@ impl RemoteLsp {
             }
         }
         if let Some(reason) = self.chan.dead() {
-            for (id, (server, method)) in std::mem::take(&mut self.pending) {
+            let all = std::mem::take(&mut *self.pending());
+            for (id, (server, method)) in all {
                 out.push(RemoteManagerEvent::Lsp {
                     server,
                     event: LspEvent::Response {

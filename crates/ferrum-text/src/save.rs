@@ -40,6 +40,8 @@ pub enum SaveError {
     LossyEncoding { path: PathBuf },
     /// Any other IO failure. `op` names the failing step.
     Io { path: PathBuf, op: &'static str, source: io::Error },
+    /// A [`CommitGate`] said no: the target was not touched (the temp file is removed).
+    Aborted { path: PathBuf },
 }
 
 impl fmt::Display for SaveError {
@@ -52,6 +54,7 @@ impl fmt::Display for SaveError {
                 path.display()
             ),
             SaveError::Io { path, op, source } => write!(f, "{op} {}: {source}", path.display()),
+            SaveError::Aborted { path } => write!(f, "saving {} was aborted before the file was replaced", path.display()),
         }
     }
 }
@@ -139,6 +142,11 @@ pub struct WrittenBytes {
 /// truncated). The crash journal makes its `saved` record durable here.
 pub type CommitHook<'a> = &'a dyn Fn(&WrittenBytes);
 
+/// Like [`CommitHook`], but may stop the save: returning `false` removes the temp file and
+/// leaves the target untouched ([`SaveError::Aborted`]). The two-phase remote save waits
+/// here for the client's commit.
+pub type CommitGate<'a> = &'a dyn Fn(&WrittenBytes) -> bool;
+
 /// Counts and hashes everything written through it.
 struct Tee<'a> {
     inner: &'a mut dyn Write,
@@ -171,6 +179,22 @@ pub(crate) fn write_file_hooked(
     opts: &SaveOptions,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
     hook: Option<CommitHook<'_>>,
+) -> anyhow::Result<()> {
+    match hook {
+        Some(h) => write_file_gated(path, opts, body, Some(&|w: &WrittenBytes| {
+            h(w);
+            true
+        })),
+        None => write_file_gated(path, opts, body, None),
+    }
+}
+
+/// [`write_file`] calling `gate` right before the new bytes become visible; `false` aborts.
+pub(crate) fn write_file_gated(
+    path: &Path,
+    opts: &SaveOptions,
+    body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+    hook: Option<CommitGate<'_>>,
 ) -> anyhow::Result<()> {
     let target = resolve_target(path)?;
     let meta = match fs::metadata(&target) {
@@ -238,17 +262,24 @@ impl Drop for TempGuard {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn temp_name(base: &str) -> String {
+/// The name prefix of the temp files a save of a file named `base` creates next to it
+/// (`.<base>.ferrum-save-`, followed by `<pid>-<n>-<nanos>`): lets a process sweep the
+/// leftovers of a saver that was killed between writing and renaming.
+pub fn save_temp_prefix(base: &str) -> String {
     // Keep the name well under NAME_MAX (255) whatever the original length.
     let mut short: String = base.chars().take(64).collect();
     while short.len() > 128 {
         short.pop();
     }
+    format!(".{short}.ferrum-save-")
+}
+
+fn temp_name(base: &str) -> String {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos() as u64 ^ d.as_secs().rotate_left(32));
-    format!(".{short}.ferrum-save-{}-{n}-{nanos:x}", std::process::id())
+    format!("{}{}-{n}-{nanos:x}", save_temp_prefix(base), std::process::id())
 }
 
 fn create_temp(dir: &Path, base: &str, mode: Option<u32>) -> Result<(File, PathBuf), Atomic> {
@@ -283,7 +314,7 @@ fn write_atomic(
     target: &Path,
     meta: Option<&fs::Metadata>,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
-    hook: Option<CommitHook<'_>>,
+    hook: Option<CommitGate<'_>>,
 ) -> Result<(), Atomic> {
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -325,8 +356,11 @@ fn write_atomic(
     let file = w.into_inner().map_err(|e| fatal("writing", e.into_error()))?;
     sync(&file).map_err(|e| fatal("syncing", e))?;
     drop(file);
-    if let Some(h) = hook {
-        h(&written);
+    if let Some(h) = hook
+        && !h(&written)
+    {
+        // The guard removes the temp file; the target was never touched.
+        return Err(Atomic::Fatal(SaveError::Aborted { path: target.to_path_buf() }.into()));
     }
     replace(&tmp, target)?;
     guard.0 = None;
@@ -358,14 +392,16 @@ fn write_in_place(
     target: &Path,
     meta: &fs::Metadata,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
-    hook: Option<CommitHook<'_>>,
+    hook: Option<CommitGate<'_>>,
 ) -> anyhow::Result<()> {
     if let Some(h) = hook {
         // The bytes become visible as they are written: identify them first (one extra
         // encoding pass, on the saving thread).
         let mut sink = crate::hash::Hasher128::new();
         body(&mut sink).map_err(|e| io_err(target, "encoding", e))?;
-        h(&WrittenBytes { len: sink.len(), hash: sink.finish() });
+        if !h(&WrittenBytes { len: sink.len(), hash: sink.finish() }) {
+            return Err(SaveError::Aborted { path: target.to_path_buf() }.into());
+        }
     }
     // Forced overwrite of a read-only file: temporarily grant ourselves write access.
     let mut restore = None;

@@ -44,6 +44,12 @@ pub fn check_command(trust: &RwLock<Trust>, cfg: &ServerConfig, root: &Path) -> 
     let real = std::fs::canonicalize(&program).map_err(|e| Refused(format!("{}: {e}", program.display())))?;
     let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root_trusted = t.trusted.iter().any(|tr| under(root, tr) || under(&root_real, tr));
+    // No language server for a root the client has not marked trusted in this connection
+    // (enforced here as well as in the client: a confused client cannot be talked into it
+    // by workspace content).
+    if !root_trusted {
+        return Err(Refused(format!("the folder {} is not trusted", root.display())));
+    }
     for p in [program.as_path(), real.as_path()] {
         let dir = p.parent().unwrap_or(p);
         if t.untrusted.iter().any(|u| under(dir, u)) {
@@ -64,6 +70,8 @@ pub struct LspSvc {
     back: HashMap<(ServerKey, i64), u64>,
     out: Outbox,
     status: Vec<LspServerStatusW>,
+    /// Servers refused for an untrusted root (reported once per trust state).
+    refused: std::collections::HashSet<ServerKey>,
 }
 
 /// Low-value events dropped while this many messages wait for the client.
@@ -76,7 +84,27 @@ impl LspSvc {
         let trust = Arc::new(RwLock::new(Trust::default()));
         let t2 = trust.clone();
         m.set_command_check(Arc::new(move |cfg: &ServerConfig, root: &Path| check_command(&t2, cfg, root)));
-        LspSvc { m, trust, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new() }
+        LspSvc { m, trust, reqs: HashMap::new(), back: HashMap::new(), out: Outbox::default(), status: Vec::new(), refused: Default::default() }
+    }
+
+    /// The client marked a folder containing `root` trusted (and none inside it untrusted).
+    fn root_trusted(&self, root: &Path) -> bool {
+        let t = self.trust.read().unwrap_or_else(|e| e.into_inner());
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        t.trusted.iter().any(|tr| under(root, tr) || under(&real, tr)) && !t.untrusted.iter().any(|u| under(u, root) || under(root, u))
+    }
+
+    /// `LspSetLimits`: `{"default": {..}, "perLanguage": {"rust": {..}}}`.
+    fn set_limits(&mut self, json: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(json) else { return };
+        if let Some(d) = v.get("default").and_then(ferrum_lsp::ResourceLimits::from_json) {
+            self.m.set_default_limits(d);
+        }
+        if let Some(per) = v.get("perLanguage").and_then(Value::as_object) {
+            for (lang, l) in per {
+                self.m.set_limits(lang, ferrum_lsp::ResourceLimits::from_json(l));
+            }
+        }
     }
 
     fn emit(&mut self, server: &ServerKey, v: Value) {
@@ -261,12 +289,34 @@ impl Service for LspSvc {
                 let mut g = self.trust.write().unwrap_or_else(|e| e.into_inner());
                 g.trusted = t.trusted.iter().map(np).collect();
                 g.untrusted = t.untrusted.iter().map(np).collect();
+                drop(g);
+                self.refused.clear();
             }
             Msg::LspDidOpen(o) => {
-                if let Some(uri) = parse_uri(&o.uri) {
-                    self.m.did_open(&np(&o.root), &uri, &o.language_id, o.version, &o.text);
+                let root = np(&o.root);
+                if !self.root_trusted(&root) {
+                    // Refused before anything starts (the spawn check refuses too).
+                    if let Some(key) = self.m.key_for(&o.language_id, &root) {
+                        let command = self.m.configs_for(&root).iter().find(|c| c.language_ids.iter().any(|l| *l == o.language_id)).map(|c| c.command.clone()).unwrap_or_default();
+                        let refused = msg::LspManagerMsg {
+                            kind: 4,
+                            server: server_key(&key),
+                            text: command,
+                            text2: format!("the folder {} is not trusted", root.display()),
+                            num: 0,
+                            num2: 0,
+                            flag: false,
+                            docs: Vec::new(),
+                        };
+                        if self.refused.insert(key) {
+                            self.out.push(refused);
+                        }
+                    }
+                } else if let Some(uri) = parse_uri(&o.uri) {
+                    self.m.did_open(&root, &uri, &o.language_id, o.version, &o.text);
                 }
             }
+            Msg::LspSetLimits(l) => self.set_limits(&l.json),
             Msg::LspDidChange(c) => {
                 if let Some(uri) = parse_uri(&c.uri) {
                     let changes: Vec<TextDocumentContentChangeEvent> = serde_json::from_str(&c.changes_json).unwrap_or_default();

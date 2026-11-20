@@ -124,9 +124,7 @@ impl Env {
         let mut stash: Vec<DocEvent> = Vec::new();
         self.wait("document event", 120, || {
             stash.extend(docs.poll());
-            let i = stash.iter().position(|e| match e {
-                DocEvent::Loaded { id: x, .. } | DocEvent::LoadFailed { id: x, .. } | DocEvent::Saved { id: x, .. } | DocEvent::SaveFailed { id: x, .. } | DocEvent::Stat { id: x, .. } => *x == id,
-            })?;
+            let i = stash.iter().position(|e| e.id() == id)?;
             Some(stash.remove(i))
         })
     }
@@ -338,6 +336,88 @@ pub fn documents(env: &Env) {
     }
 }
 
+/// Protocol 3 documents: canonical path + server-side identity on load, the two-phase save
+/// (commit and abort), LSP resource operations contained in their roots.
+pub fn documents_two_phase(env: &Env) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for cap in ["doc-identity", "save-two-phase", "resource-ops", "git-init", "lsp-limits", "lsp-trust-roots"] {
+        assert!(env.conn.server_has(cap), "capability {cap}");
+    }
+    let mut docs = RemoteDocs::new(&env.conn, env.waker.clone());
+    env.sh("mkdir -p t2/real && printf 'one\\r\\ntwo\\r\\n' > t2/real/a.txt && ln -s real t2/link");
+    let raw = b"one\r\ntwo\r\n";
+    let id = docs.load_raw(&env.path("t2/link/a.txt"));
+    match env.doc_event(&mut docs, id) {
+        DocEvent::LoadedRaw { bytes, canonical, ident, .. } => {
+            assert_eq!(bytes, raw);
+            assert!(canonical.as_ref().is_some_and(|c| c.as_bytes().ends_with(b"t2/real/a.txt")), "{canonical:?}");
+            assert_eq!(ident, Some((raw.len() as u64, ferrum_text::hash::hash128(raw))));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Two-phase commit: the gate sees exactly the identity of the bytes that become the file.
+    let rope = ferrum_text::Rope::from_str("uno\ndos\n");
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let s2 = seen.clone();
+    let id = docs.save_gated(
+        &env.path("t2/real/a.txt"),
+        &rope,
+        ferrum_text::LineEnding::Crlf,
+        ferrum_text::Encoding::Utf8,
+        ferrum_text::SaveOptions::new(),
+        false,
+        Box::new(move |w| {
+            *s2.lock().unwrap() = Some(*w);
+            true
+        }),
+    );
+    assert!(matches!(env.doc_event(&mut docs, id), DocEvent::Saved { .. }));
+    let want = b"uno\r\ndos\r\n";
+    let w = seen.lock().unwrap().expect("gate called");
+    assert_eq!((w.len, w.hash), (want.len() as u64, ferrum_text::hash::hash128(want)));
+    let id = docs.load_raw(&env.path("t2/real/a.txt"));
+    match env.doc_event(&mut docs, id) {
+        DocEvent::LoadedRaw { bytes, .. } => assert_eq!(bytes, want),
+        other => panic!("{other:?}"),
+    }
+    // Abort: the file is untouched and no temp file stays behind.
+    let called = Arc::new(AtomicBool::new(false));
+    let c2 = called.clone();
+    let id = docs.save_gated(
+        &env.path("t2/real/a.txt"),
+        &ferrum_text::Rope::from_str("never\n"),
+        ferrum_text::LineEnding::Lf,
+        ferrum_text::Encoding::Utf8,
+        ferrum_text::SaveOptions::new(),
+        false,
+        Box::new(move |_| {
+            c2.store(true, Ordering::SeqCst);
+            false
+        }),
+    );
+    match env.doc_event(&mut docs, id) {
+        DocEvent::SaveFailed { committed: false, .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(called.load(Ordering::SeqCst));
+    env.sh("test \"$(cat t2/real/a.txt)\" = \"$(printf 'uno\\r\\ndos\\r')\" && test -z \"$(ls -A t2/real | grep ferrum-save)\"");
+    // Resource operations: contained in their roots, deletes to the trash.
+    let root = env.path("t2");
+    let id = docs.resource_op(&RemoteResourceOp::Create { path: env.path("t2/new.txt"), overwrite: false, ignore_if_exists: false }, std::slice::from_ref(&root));
+    assert!(matches!(env.doc_event(&mut docs, id), DocEvent::ResourceOpDone { result: Ok(ResourceApplied::Created(_)), .. }));
+    let id = docs.resource_op(
+        &RemoteResourceOp::Rename { from: env.path("t2/new.txt"), to: env.path("t2/renamed.txt"), overwrite: false, ignore_if_exists: false },
+        std::slice::from_ref(&root),
+    );
+    assert!(matches!(env.doc_event(&mut docs, id), DocEvent::ResourceOpDone { result: Ok(ResourceApplied::Renamed { .. }), .. }));
+    let id = docs.resource_op(&RemoteResourceOp::Create { path: env.path("outside.txt"), overwrite: false, ignore_if_exists: false }, std::slice::from_ref(&root));
+    match env.doc_event(&mut docs, id) {
+        DocEvent::ResourceOpDone { result: Err(e), .. } => assert!(!e.is_empty()),
+        other => panic!("an operation outside the roots ran: {other:?}"),
+    }
+    env.sh("test -f t2/renamed.txt && test ! -e t2/new.txt && test ! -e outside.txt");
+}
+
 pub fn git(env: &Env) {
     let has_git = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.sh("command -v git >/dev/null"))).is_ok();
     if !has_git {
@@ -407,7 +487,21 @@ pub fn lsp(env: &Env) {
     let cfg = ferrum_lsp::ServerConfig { command: fake, language_ids: vec!["fake".into()], ..Default::default() };
     l.set_configs(vec![cfg]);
     let root = env.path("");
+    // Server-side trust gate: a root the client did not mark trusted gets no server, even
+    // when the client asks for one (a confused client cannot be talked into it).
     l.set_trust(&[], &[]);
+    let uri0: ferrum_lsp::lsp_types::Uri = env.path("untrusted.fake").to_file_uri().parse().unwrap();
+    l.did_open(&root, &uri0, "fake", 1, "x").expect("configured");
+    let why = env.wait("refused for an untrusted root", 30, || {
+        l.poll().into_iter().find_map(|e| match e {
+            RemoteManagerEvent::ServerRefused { reason, .. } => Some(reason),
+            RemoteManagerEvent::Lsp { event: ferrum_lsp::LspEvent::Initialized { .. }, .. } => panic!("started for an untrusted root"),
+            _ => None,
+        })
+    });
+    assert!(why.contains("not trusted"), "{why}");
+    l.did_close(&uri0);
+    l.set_trust(std::slice::from_ref(&root), &[]);
     let uri: ferrum_lsp::lsp_types::Uri = env.path("x.fake").to_file_uri().parse().unwrap();
     let key = l.did_open(&root, &uri, "fake", 1, "hello").expect("configured");
     env.wait("initialized", 30, || {

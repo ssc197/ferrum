@@ -189,6 +189,7 @@ fn login_shell_environment_is_the_base_for_tools() {
     // A language server named by a bare command resolves through that PATH.
     let mut l = RemoteLsp::new(&e.conn, e.waker.clone());
     l.set_configs(vec![ferrum_lsp::ServerConfig { command: "my-lang-server".into(), language_ids: vec!["fake".into()], ..Default::default() }]);
+    l.set_trust(std::slice::from_ref(&e.tmp), &[]);
     let uri: ferrum_lsp::lsp_types::Uri = e.path("a.fake").to_file_uri().parse().unwrap();
     l.did_open(&e.tmp, &uri, "fake", 1, "x");
     e.wait("lsp via login PATH", 30, || {
@@ -249,6 +250,7 @@ fn clean_shutdown_leaves_no_processes_and_no_temp_dirs() {
     });
     let mut l = RemoteLsp::new(&e.conn, e.waker.clone());
     l.set_configs(vec![ferrum_lsp::ServerConfig { command: fake_lsp(), language_ids: vec!["fake".into()], ..Default::default() }]);
+    l.set_trust(std::slice::from_ref(&e.tmp), &[]);
     let uri: ferrum_lsp::lsp_types::Uri = e.path("a.fake").to_file_uri().parse().unwrap();
     l.did_open(&e.tmp, &uri, "fake", 1, "x");
     e.wait("lsp up", 30, || {
@@ -704,4 +706,112 @@ fn bootstrap_installs_atomically_and_cleans_old_versions() {
     // A hostile build id cannot escape (the script refuses it).
     let o = runner.run("Local", &["sh", "-c", "exit 0"], None, Duration::from_secs(5)).unwrap();
     assert!(o.status.success());
+}
+
+#[test]
+fn documents_protocol_3_identity_two_phase_and_resource_ops() {
+    let (e, _x) = env();
+    documents_two_phase(&e);
+    e.finish();
+}
+
+/// Temp files of the save protocol left in `dir` (none may survive an abort).
+fn save_temps(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".ferrum-save-")).collect()
+}
+
+/// A two-phase save whose gate blocks until the test lets it go (or never).
+fn blocked_save(docs: &RemoteDocs, path: &RemotePath, text: &str) -> (u64, crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<bool>) {
+    let (prep_tx, prep_rx) = crossbeam_channel::unbounded();
+    let (go_tx, go_rx) = crossbeam_channel::unbounded::<bool>();
+    let id = docs.save_gated(
+        path,
+        &ferrum_text::Rope::from_str(text),
+        ferrum_text::LineEnding::Lf,
+        ferrum_text::Encoding::Utf8,
+        ferrum_text::SaveOptions::new(),
+        false,
+        Box::new(move |_| {
+            let _ = prep_tx.send(());
+            go_rx.recv().unwrap_or(false)
+        }),
+    );
+    (id, prep_rx, go_tx)
+}
+
+/// Crash point "client gone between prepare and commit": the server sees its stdin close,
+/// aborts the prepared save (temp file removed) and exits; the file is untouched.
+#[test]
+fn two_phase_save_client_gone_between_prepare_and_commit_leaves_the_file() {
+    let (e, _x) = env();
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, "original\n").unwrap();
+    let docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    let (_id, prepared, _go) = blocked_save(&docs, &RemotePath::from_native(&f), "new text\n");
+    prepared.recv_timeout(Duration::from_secs(30)).expect("prepared");
+    assert_eq!(save_temps(dir.path()).len(), 1, "the prepared temp file exists");
+    e.conn.shutdown();
+    assert!(e.conn.wait_exit(Duration::from_secs(15)), "server did not exit");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "original\n");
+    assert!(save_temps(dir.path()).is_empty(), "temp left: {:?}", save_temps(dir.path()));
+}
+
+/// Crash point "server killed between prepare and commit": the temp file stays (nobody can
+/// remove it), the file is untouched, and the next save of the file (new server) sweeps it.
+#[test]
+fn two_phase_save_server_killed_between_prepare_and_commit_is_swept_by_the_next_save() {
+    let (e, _x) = env();
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, "original\n").unwrap();
+    let mut docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    let (id, prepared, go) = blocked_save(&docs, &RemotePath::from_native(&f), "new text\n");
+    prepared.recv_timeout(Duration::from_secs(30)).expect("prepared");
+    e.conn.kill();
+    let ev = e.doc_event(&mut docs, id);
+    assert!(matches!(ev, DocEvent::SaveFailed { failure: SaveFailure::Disconnected(_), committed: false, .. }), "{ev:?}");
+    let _ = go.send(true); // too late: nobody is listening
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "original\n");
+    assert_eq!(save_temps(dir.path()).len(), 1);
+    let (e2, _x2) = env();
+    let mut docs2 = RemoteDocs::new(&e2.conn, e2.waker.clone());
+    let id = docs2.save_gated(
+        &RemotePath::from_native(&f),
+        &ferrum_text::Rope::from_str("second\n"),
+        ferrum_text::LineEnding::Lf,
+        ferrum_text::Encoding::Utf8,
+        ferrum_text::SaveOptions::new(),
+        false,
+        Box::new(|_| true),
+    );
+    assert!(matches!(e2.doc_event(&mut docs2, id), DocEvent::Saved { .. }));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "second\n");
+    assert!(save_temps(dir.path()).is_empty(), "temp left: {:?}", save_temps(dir.path()));
+    e2.finish();
+}
+
+/// The client gives up on a prepared save (its deadline passed): the server is told to
+/// cancel, aborts (temp removed) and the file is untouched.
+#[test]
+fn two_phase_save_timeout_before_commit_aborts_on_the_server() {
+    let (e, _x) = env();
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, "original\n").unwrap();
+    let mut docs = RemoteDocs::new(&e.conn, e.waker.clone());
+    e.conn.set_request_timeout(Duration::from_millis(400));
+    let (id, prepared, go) = blocked_save(&docs, &RemotePath::from_native(&f), "new text\n");
+    prepared.recv_timeout(Duration::from_secs(30)).expect("prepared");
+    let ev = e.doc_event(&mut docs, id);
+    assert!(matches!(ev, DocEvent::SaveFailed { failure: SaveFailure::Timeout, committed: false, .. }), "{ev:?}");
+    let _ = go.send(true); // the gate answers late: the commit must not happen
+    let t0 = Instant::now();
+    while !save_temps(dir.path()).is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "temp left: {:?}", save_temps(dir.path()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "original\n");
+    e.conn.set_request_timeout(Duration::from_secs(30));
+    e.finish();
 }

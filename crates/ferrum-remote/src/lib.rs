@@ -35,7 +35,7 @@ pub mod tree;
 pub mod watch;
 
 pub use conn::{ConnEvent, ConnState, Connection, ServerInfo, SpawnSpec, wsl_args};
-pub use docs::{DiskStamp, DocEvent, RemoteDocs, SaveFailure};
+pub use docs::{DiskStamp, DocEvent, RemoteDocs, RemoteResourceOp, ResourceApplied, SaveFailure, SaveGate};
 pub use ferrum_remote_proto::{RemotePath, msg::code, path};
 /// The wire message types (control requests such as `EnvQuery`, `PathQuery`, `MkTemp`).
 pub use ferrum_remote_proto::msg as msg_types;
