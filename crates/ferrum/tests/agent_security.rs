@@ -786,3 +786,109 @@ fn a20_escape_cancels_only_from_the_input() {
     let b = state(&e, "b.json");
     assert_eq!(b["agent"]["conns"][0]["turns"][0]["stop"], "Cancelled", "{}", b["agent"]["conns"][0]["turns"]);
 }
+
+// ------------------------------------------------------------------ process cleanup table
+
+/// Every way an agent session can end, for the agent, a child in its process group and a
+/// child that left the group (`setpgid`, like Node's `detached`): what is still alive
+/// afterwards. Stop and closing the chat end no process by design (the session stays).
+#[test]
+fn a9_process_cleanup_table() {
+    let mut table = Vec::new();
+    for (name, keeps) in [
+        ("Stop", true),
+        ("close chat", true),
+        ("agent crash", false),
+        ("quit, hung agent", false),
+        ("Ferrum crash, hung agent", false),
+        ("folder switch", false),
+        ("trust revoked", false),
+    ] {
+        let last = match name {
+            "Stop" | "close chat" => json!({"wait_cancel": true}),
+            "agent crash" => json!({"crash": 3}),
+            _ => json!({"hang": true}),
+        };
+        let e = env(true, "claude", json!([[{"pid": true}, {"spawn_child": true}, {"spawn_detached": true}, {"sleep_ms": 200}, last]]));
+        let other = e.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &other, true).unwrap();
+        let action = match name {
+            "Stop" => "cmd agent.stop\n".to_string(),
+            "close chat" => "cmd workbench.action.toggleAuxiliaryBar\n".to_string(),
+            "agent crash" => "wait-for 15000 /agent/conns/0/exited != null\n".to_string(),
+            "quit, hung agent" => String::new(),
+            "Ferrum crash, hung agent" => "crash\n".to_string(),
+            "folder switch" => format!("drop {}\n", other.display()),
+            _ => "cmd workbench.trust.set {\"trusted\": false}\n".to_string(),
+        };
+        let s = format!("{OPEN}{SUBMIT}wait-for 15000 /agent/conns/0/transcript contains \"detached\"\n{}{action}wait 300\n{}", dump(&e, "pids.json"), dump(&e, "after.json"));
+        let script_path = e.root.join("script.txt");
+        std::fs::write(&script_path, format!("{s}wait 4000\n")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+            .arg("--no-render")
+            .arg("--script")
+            .arg(&script_path)
+            .arg(&e.ws)
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // while Ferrum still runs (the script waits 1.5 s after the action): who is alive?
+        let end = Instant::now() + Duration::from_secs(30);
+        let crashed = name.starts_with("Ferrum crash");
+        while Instant::now() < end && !e.root.join(if crashed { "pids.json" } else { "after.json" }).exists() {
+            std::thread::yield_now();
+        }
+        if crashed || name.starts_with("quit") {
+            let _ = child.wait();
+        }
+        let tr = transcript(&state(&e, "pids.json"));
+        let pids = [pid_after(&tr, "agentpid:").unwrap(), pid_after(&tr, "child:").unwrap(), pid_after(&tr, "detached:").unwrap()];
+        // dead within 1.5 s, or (Stop / close chat) still alive 1 s later
+        let alive_after: Vec<bool> = if keeps { stays_alive(&pids, 800) } else { alive_after_deadline(&pids, 1500) };
+        let _ = child.wait();
+        let after_quit: Vec<bool> = pids.iter().map(|p| !gone_within(*p, 3000)).collect();
+        for p in pids {
+            kill(p);
+        }
+        table.push(format!("| {name} | {} | {} | {} | all gone after quit: {} |", yn(alive_after[0]), yn(alive_after[1]), yn(alive_after[2]), !after_quit.iter().any(|a| *a)));
+        if keeps {
+            assert!(alive_after.iter().all(|a| *a), "{name}: the session's processes stay by design: {alive_after:?}");
+        } else {
+            assert!(alive_after.iter().all(|a| !*a), "{name}: agent / same-group / detached alive: {alive_after:?}");
+        }
+        assert!(after_quit.iter().all(|a| !*a), "{name}: alive after Ferrum exited: {after_quit:?}");
+    }
+    eprintln!("| case | agent alive | same-group child alive | detached child alive | after quit |\n|---|---|---|---|---|\n{}", table.join("\n"));
+}
+
+/// Spin until every pid is gone or `ms` passed (one deadline for all); which are alive.
+fn alive_after_deadline(pids: &[u32], ms: u64) -> Vec<bool> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end && pids.iter().any(|p| alive(*p)) {
+        std::thread::yield_now();
+    }
+    pids.iter().map(|p| alive(*p)).collect()
+}
+
+/// Spin for `ms`: which pids stayed alive the whole time.
+fn stays_alive(pids: &[u32], ms: u64) -> Vec<bool> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    let mut ok = vec![true; pids.len()];
+    while Instant::now() < end {
+        for (i, p) in pids.iter().enumerate() {
+            ok[i] &= alive(*p);
+        }
+        std::thread::yield_now();
+    }
+    ok
+}
+
+fn yn(alive: bool) -> &'static str {
+    if alive { "alive" } else { "gone" }
+}
