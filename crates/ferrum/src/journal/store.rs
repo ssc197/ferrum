@@ -579,4 +579,28 @@ mod proof_tests {
         assert!(SavedProof::of_save(docs.get(id).unwrap(), Some((1, 2))).is_none(), "another identity");
         assert!(SavedProof::of_save(docs.get(id).unwrap(), w).is_some());
     }
+
+    /// A `.fjl.part` is recovery data until proven otherwise: only a blank one or one
+    /// with a header and NO other intact record may go as "unfinished".
+    #[test]
+    fn a_part_is_textless_only_without_records() {
+        use ferrum_text::oplog::*;
+        let t = tempfile::tempdir().unwrap();
+        let rope = ferrum_text::Rope::from("ONLY COPY\n");
+        let h = JournalHeader::new(DocumentId(1), ReplicaId(2), &rope, BaseSource::Snapshot);
+        let mut header_only = Vec::new();
+        let mut w = JournalWriter::create(&h, &mut header_only).unwrap();
+        let mut with_snapshot = header_only.clone();
+        w.write_snapshot(&Frontier::empty(), &rope, &mut with_snapshot).unwrap();
+        let check = |name: &str, bytes: &[u8]| {
+            let p = t.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            Nothing::part_without_text(&mut File::open(&p).unwrap(), 1 << 30).is_some()
+        };
+        assert!(check("blank.fjl.part", b""));
+        assert!(check("zeros.fjl.part", &[0u8; 64]));
+        assert!(check("header.fjl.part", &header_only), "a header alone holds no text");
+        assert!(!check("snapshot.fjl.part", &with_snapshot), "a snapshot is recovery data");
+        assert!(!check("garbage.fjl.part", b"not a journal but not blank"), "unknown content is kept");
+    }
 }

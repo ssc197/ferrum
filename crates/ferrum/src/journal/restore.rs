@@ -119,13 +119,23 @@ pub fn segments(dir: &Path) -> (Vec<SegFile>, usize) {
     let mut locked = 0;
     for e in rd.flatten().take(MAX_FILES_PER_DIR) {
         let p = e.path();
-        if p.extension().is_none_or(|x| x != "fjl") {
+        let part = p.extension().is_some_and(|x| x == super::writer::PART_EXT);
+        if !part && p.extension().is_none_or(|x| x != "fjl") {
             continue;
         }
-        let Ok(f) = ferrum_platform::private::open_private_read(&p) else { continue };
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&p) else { continue };
         if f.try_lock().is_err() {
             locked += 1;
             continue; // a live session (this process or another) holds it
+        }
+        // An unlocked `.fjl.part` (a start killed before its rename) holding a header and
+        // text is recovery data like any journal; one holding no text is left to the scan's
+        // cleanup (never classified or removed here).
+        if part && Nothing::part_without_text(&mut f, super::READ_CAP).is_some() {
+            continue;
+        }
+        if part && f.seek(SeekFrom::Start(0)).is_err() {
+            continue;
         }
         let h = JournalReader::new(std::io::BufReader::new(journal_read(&f)), 1 << 20).header().cloned();
         let mtime_ms = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);

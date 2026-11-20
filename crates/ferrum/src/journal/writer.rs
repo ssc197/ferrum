@@ -125,14 +125,15 @@ pub enum Msg {
 /// What the writer tells the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The segment with this salt is durable (header + base fsynced, its folder too).
-    Started { key: u64, salt: u64 },
+    /// The segment with this salt is durable (header + base fsynced, its folder too), under
+    /// `path` (a name taken meanwhile gets another one).
+    Started { key: u64, salt: u64, path: PathBuf },
     /// It could not be started: the document is not protected.
     StartFailed { key: u64, salt: u64, cause: Cause, detail: String },
     /// Writing `key`'s live journal failed: no more is written (what is durable stays).
     WriteFailed { key: u64, detail: String },
-    /// The rotation to `salt` is done (the old segment is closed and removed).
-    Rotated { key: u64, salt: u64 },
+    /// The rotation to `salt` is done (the old segment is closed and removed); its file.
+    Rotated { key: u64, salt: u64, path: PathBuf },
     /// The rotation to `salt` failed: the old segment stays live.
     RotationFailed { key: u64, salt: u64, detail: String },
     /// A removal the UI asked for finished: files removed, files skipped (in use), files
@@ -203,8 +204,9 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                     match start(*seg, &stats) {
                         Ok((o, rep)) => {
                             expose(&rep);
+                            let path = o.path.clone();
                             open.insert(key, o);
-                            events(Event::Started { key, salt });
+                            events(Event::Started { key, salt, path });
                         }
                         Err((cause, e)) => {
                             stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -247,8 +249,9 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
                                 let gone = matches!(res, store::Removal::Gone | store::Removal::Missing);
                                 events(Event::Superseded { key, salt, gone, detail: if gone { String::new() } else { format!("the old recovery file could not be deleted ({res:?})") } });
                             }
+                            let path = new.path.clone();
                             open.insert(key, new);
-                            events(Event::Rotated { key, salt });
+                            events(Event::Rotated { key, salt, path });
                         }
                         Err((cause, e)) => {
                             stats.rotation_failures.fetch_add(1, Ordering::Relaxed);
@@ -461,12 +464,24 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         stats.fsyncs.fetch_add(1, Ordering::Relaxed);
         Ok::<_, std::io::Error>((file, w))
     })();
-    // Durable: it becomes a journal (renamed under its final name, still locked).
+    // Durable: it becomes a journal (renamed under its final name, still locked). The rename
+    // never replaces a file: a name taken meanwhile gets the next free one.
     let created = created.and_then(|(file, w)| {
         if !still_named(file.get_ref(), &part) {
             return Err(std::io::Error::other("the new recovery file was removed while it was being written"));
         }
-        std::fs::rename(&part, &path)?;
+        let stem = path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".fjl").to_string()).unwrap_or_default();
+        let mut k = 0;
+        loop {
+            match ferrum_platform::fsx::rename_noreplace(&part, &path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 8 => {
+                    k += 1;
+                    path = dir.join(format!("{stem}-n{k}.fjl"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if !still_named(file.get_ref(), &path) {
             return Err(std::io::Error::other("the new recovery file was replaced while it was being renamed"));
         }
@@ -506,22 +521,22 @@ pub fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Is `f` (still) the file named `p`? Unix: same device and inode. Elsewhere: the name
-/// still exists
-fn still_named(f: &File, p: &Path) -> bool {
-    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
-    same_file_identity(file_id(&a), file_id(&b))
-}
-
+/// Is `f` (still) the file named `p`? Unix: same device and inode (the name not followed
+/// through a link). Windows: same volume serial number and file id
+/// (`ferrum_platform::fsid`, `GetFileInformationByHandleEx(FileIdInfo)`; unverified
+/// natively).
 #[cfg(unix)]
-fn file_id(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn still_named(f: &File, p: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    Some((m.dev(), m.ino()))
+    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
+    same_file_identity(Some((a.dev(), a.ino())), Some((b.dev(), b.ino())))
 }
 
 #[cfg(not(unix))]
-fn file_id(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
+fn still_named(f: &File, p: &Path) -> bool {
+    use ferrum_platform::fsid;
+    let (Ok(a), Ok(b)) = (fsid::file_id(f), fsid::path_id(p)) else { return false };
+    same_file_identity(Some((a.dev, a.ino)), Some((b.dev, b.ino)))
 }
 
 /// Pure: identities (device, inode) compare equal; unknown identities (a platform without

@@ -1074,11 +1074,12 @@ impl Journal {
             match ev {
                 // Protection is a POSITIVE confirmation of the current segment (Started /
                 // Rotated); every failure event turns it off (and tells the user once).
-                E::Started { key, salt } => {
+                E::Started { key, salt, path } => {
                     if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
                         && let Some(s) = j.seg.as_mut().filter(|s| s.salt == salt)
                     {
                         s.confirmed = true;
+                        s.path = path;
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                             j.off = None;
@@ -1110,13 +1111,14 @@ impl Journal {
                     self.set_off(docs, id, Cause::Write, &detail);
                     changed = true;
                 }
-                E::Rotated { key, salt } => {
+                E::Rotated { key, salt, path } => {
                     if let Some(j) = self.keys.get(&key).and_then(|d| self.docs.get_mut(d))
                         && j.rotating.as_ref().is_some_and(|s| s.salt == salt)
                     {
                         let mut s = j.rotating.take();
                         if let Some(s) = s.as_mut() {
                             s.confirmed = true;
+                            s.path = path;
                         }
                         j.seg = s;
                         // Protected again only by the segment started AFTER the protection
@@ -2102,16 +2104,24 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     for e in rd.flatten().take(restore::MAX_FILES_PER_DIR) {
         let p = e.path();
         any = true;
-        if p.extension().is_some_and(|x| x == writer::PART_EXT) {
+        let part = p.extension().is_some_and(|x| x == writer::PART_EXT);
+        if !part && p.extension().is_none_or(|x| x != "fjl") {
+            continue;
+        }
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&p) else { continue };
+        if f.try_lock_shared().is_err() {
+            return None; // a live session holds a journal (or a segment it is starting)
+        }
+        // A `.fjl.part` is recovery data until proven otherwise: one holding no text goes
+        // when it is old and unlocked; one with a header and a snapshot is a journal here.
+        if part && Nothing::part_without_text(&mut f, READ_CAP).is_some() {
+            let _ = f.unlock();
+            drop(f);
             clean_stale_part(&p, stats);
             continue;
         }
-        if p.extension().is_none_or(|x| x != "fjl") {
+        if part && std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).is_err() {
             continue;
-        }
-        let Ok(f) = ferrum_platform::private::open_private_read(&p) else { continue };
-        if f.try_lock_shared().is_err() {
-            return None; // a live session holds a journal of this document
         }
         let mtime = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
         let h = ferrum_text::oplog::JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
@@ -2261,7 +2271,7 @@ fn classify_leftover(i: &DirInfo, stats: &Stats) -> Option<Leftover> {
         },
         None => None,
     };
-    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl")).collect();
+    let files: Vec<PathBuf> = std::fs::read_dir(&i.dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "fjl" || x == writer::PART_EXT)).collect();
     if let Some(s) = status {
         return Some(Leftover { dir: i.dir.clone(), title, path: i.path.clone(), untitled: i.untitled, when_ms: i.mtime, status: s, files, remote: None });
     }
