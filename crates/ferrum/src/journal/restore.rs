@@ -64,7 +64,7 @@ pub fn recover_dir(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base: impl F
     for (p, h) in &segs {
         // A journal must live in the directory its own header names (a file copied or
         // planted into another document's directory is foreign: never used, removed).
-        let home = h.as_ref().map(|h| if h.untitled != 0 || h.path.is_empty() { super::dir_key_untitled(h.document) } else { super::dir_key_for_path(Path::new(&h.path)) });
+        let home = h.as_ref().map(|h| super::home_dir_key(h));
         if home.is_some_and(|k| k != dir_name) {
             out.old_files.push(p.clone());
             continue;

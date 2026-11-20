@@ -23,6 +23,11 @@ cmd workbench.action.focusActiveEditorGroup
 cmd workbench.test.open {"path": "/tmp/ferrum-win-e2e/proj/src/main.rs", "line": 4}
 wait-for 20000 /active/loaded == true
 wait-for 180000 /lsp/servers/0/status == "Ready"
+wait-for 300000 /lsp/servers/0/progress == []
+wait 5000
+wait-for 300000 /lsp/servers/0/progress == []
+wait 3000
+wait-for 300000 /lsp/servers/0/progress == []
 dump-state OUT\remote-cargo-lsp-ready.json
 advance 500
 key end

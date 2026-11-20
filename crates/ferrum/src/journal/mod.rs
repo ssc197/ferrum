@@ -88,6 +88,20 @@ pub fn is_remote_key(path: &str) -> bool {
     (path.starts_with("wsl+") || path.starts_with("test+")) && path.contains(":/")
 }
 
+/// The directory a journal must live in, from its own header: untitled documents by
+/// document id, remote files by their remote key (never interpreted as a local path: on
+/// Windows that key would be case-folded and the journal mistaken for a foreign one),
+/// local files by path.
+pub fn home_dir_key(h: &ferrum_text::oplog::JournalHeader) -> String {
+    if h.untitled != 0 || h.path.is_empty() {
+        dir_key_untitled(h.document)
+    } else if is_remote_key(&h.path) {
+        dir_key_for_remote(&h.path)
+    } else {
+        dir_key_for_path(Path::new(&h.path))
+    }
+}
+
 /// Directory name of an untitled document's journals.
 pub fn dir_key_untitled(d: DocumentId) -> String {
     format!("u-{:032x}", d.0)
@@ -875,4 +889,24 @@ fn scan(root: &Path, tx: &Sender<ScanEvent>) -> bool {
         sent = true;
     }
     sent
+}
+
+#[cfg(test)]
+mod remote_key_tests {
+    use super::*;
+
+    /// A remote journal's home directory is the hash of its remote key exactly as written
+    /// (found by the Windows cross-boundary run: interpreting the key as a local path
+    /// case-folds it there, which made the journal look foreign and removed it).
+    #[test]
+    fn remote_journals_live_under_their_exact_key() {
+        let key = "wsl+Ubuntu:/Tmp/Proj/Main.rs";
+        assert!(is_remote_key(key) && is_remote_key("test+x:/a") && !is_remote_key("/home/me/a.rs") && !is_remote_key(r"C:\x"));
+        let mut h = JournalHeader::new(DocumentId(7), ReplicaId(1), &Rope::from("x"), BaseSource::Snapshot);
+        h.path = key.to_string();
+        assert_eq!(home_dir_key(&h), dir_key_for_remote(key));
+        assert_eq!(dir_key_for_remote(key), format!("{:032x}", hash128(key.as_bytes())));
+        h.path = String::new();
+        assert_eq!(home_dir_key(&h), dir_key_untitled(DocumentId(7)));
+    }
 }
