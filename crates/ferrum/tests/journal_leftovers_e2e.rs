@@ -429,8 +429,12 @@ fn damaged_restore_survives_a_second_crash_undecided() {
     assert!(original.iter().all(|p| p.exists()), "still kept");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "base\n");
     // Keep: the original goes, and after one more crash the restore is no longer "damaged".
-    let (_, err, _) = run(&e, &format!("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nclick-toast Keep\nsettle\ntype K\n{FLUSH}\nsettle\nwait-for 5000 /journal/rotations >= 1\n{FLUSH}\nsettle\nwait 300\ncrash\n"), &[&fs]);
-    assert!(original.iter().all(|p| !p.exists()), "Keep removed the damaged original: {err}");
+    // (the original also shows text the restore does not — the fragments after
+    // the damage, offered as a copy that holds it: it goes once THAT copy is decided too.)
+    let frag = d2["toasts"].as_array().into_iter().flatten().find(|t| t["message"].as_str().is_some_and(|m| m.contains("fragments"))).and_then(|t| t["key"].as_str()?.trim_start_matches("journal.copy.").parse::<u64>().ok());
+    let discard = frag.map(|t| format!("cmd ferrum.journal.discard {{\"token\": {t}}}\nsettle\n")).unwrap_or_default();
+    let (_, err, _) = run(&e, &format!("settle\nwait-for 10000 /journal/restored >= 1\nsettle\nclick-toast Keep\nsettle\n{discard}type K\n{FLUSH}\nsettle\nwait-for 5000 /journal/rotations >= 1\n{FLUSH}\nsettle\nwait 300\ncrash\n"), &[&fs]);
+    assert!(original.iter().all(|p| !p.exists()), "Keep (and the Discard of the copy derived from it) removed the damaged original: {err}");
     let (_, _, d4) = run(&e, "settle\nwait-for 10000 /journal/restored >= 1\nsettle\nDUMP\ncrash\n", &[&fs]);
     assert!(!toasts(&d4).iter().any(|t| t.contains("damaged")), "decided: {:?}", toasts(&d4));
 }

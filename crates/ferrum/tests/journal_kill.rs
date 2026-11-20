@@ -8,7 +8,14 @@
 //!
 //! `cargo test --release -p ferrum --test journal_kill -- --ignored --nocapture --test-threads=1`
 //! Env: `R3_ITERS` (per scenario, default 20), `R3_SCENARIOS` (comma list), `R3_PAR`
-//! (parallel workers, default 3), `R3_OUT` (CSV of every iteration).
+//! (parallel workers, default 3), `R3_OUT` (CSV of every iteration), `R6_SEED` (seed base),
+//! `R5_LIGHT` (mix without write / start faults), `R5_KEEP` (copy failing runs there).
+//! A strict harness: bucket fractions are printed per
+//! scenario and `mix` fails when fewer than 40% of its runs exercise "protected durable work
+//! while its read is in flight, a kill anywhere in that window: the pre-revert work or the
+//! reverted state is recovered, never neither) and `rename_during_save` (explorer renames of
+//! a document while it is being saved: never a clean document whose file does not hold it,
+//! durable work offered under one of its names).
 //! (The sleeps here ARE the experiment: random kill moments.)
 
 use serde_json::{Value, json};
@@ -186,7 +193,7 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     if scenario == "two_window" {
         return two_window(iter, seed);
     }
-    if scenario == "twoproc" || scenario == "mix" {
+    if matches!(scenario, "twoproc" | "mix" | "revert_type_crash" | "rename_during_save") {
         return r5::run(scenario, iter, seed);
     }
     let mut rng = Rng(seed | 1);
@@ -341,7 +348,14 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
         (Some(a), _) => a.duration_since(st.get(1).and_then(|s| s.1).unwrap_or(a)).map_or(0, |d| d.as_millis() as i64),
         _ => 0,
     };
-    let _ = killed;
+        // The first state AFTER the recovered one was typed long enough
+    // before the kill to be durable -> durable work lost (not flagged by the original oracle).
+    let flush_ms: u64 = if matches!(scenario, "typing" | "save" | "recovery_crash" | "double_recovery_crash") { 1000 } else { 100 };
+    let strict_lost = !scenario.starts_with("power") && scenario != "discard_crash" && scenario != "keep_type_crash" && idx < typed_n
+        && st.get(idx + 1).and_then(|s| s.1).is_some_and(|t1| killed.duration_since(t1).is_ok_and(|d| d.as_millis() as u64 > flush_ms + 1200));
+    if strict_lost {
+        out.note = format!("{} STRICT idx={idx} typed_n={typed_n}", out.note);
+    }
     out.category = if !other.is_empty() {
         out.note = format!("{other:?}");
         "declined".into()
@@ -357,15 +371,24 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     if scenario == "discard_crash" && text == disk {
         out.category = format!("{} (after discard)", out.category);
     }
+    if strict_lost && out.category != "declined" {
+        out.category = format!("LOST-strict:{}", out.category);
+        if let Ok(keep) = std::env::var("R5_KEEP") {
+            let _ = Command::new("cp").arg("-a").arg(&e.root).arg(format!("{keep}/{scenario}-strict-{iter}")).status();
+        }
+    }
     out
 }
 
+/// The least share of `mix` runs that must end in "protected durable work is offered".
+const MIX_CLAIM_MIN: f64 = 0.40;
+
 #[test]
 #[ignore]
-fn kill_matrix_3() {
+fn kill_matrix() {
     let iters: u64 = std::env::var("R3_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let par: usize = std::env::var("R3_PAR").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-    let scen = std::env::var("R3_SCENARIOS").unwrap_or_else(|_| "typing,fast,save,save_fast,rotate,recovery_crash,double_recovery_crash,discard_crash,keep_type_crash,power,power_save,twoproc,mix".into());
+    let scen = std::env::var("R3_SCENARIOS").unwrap_or_else(|_| "typing,fast,save,save_fast,rotate,recovery_crash,double_recovery_crash,discard_crash,keep_type_crash,power,power_save,twoproc,mix,revert_type_crash,rename_during_save".into());
     let mut jobs: Vec<(String, u64)> = Vec::new();
     for s in scen.split(',') {
         for i in 0..iters {
@@ -381,7 +404,7 @@ fn kill_matrix_3() {
         hs.push(std::thread::spawn(move || {
             loop {
                 let Some((s, i)) = jobs.lock().unwrap().pop() else { break };
-                let seed = 0x5EED_0000 ^ (i * 7919) ^ (s.len() as u64 * 104_729) ^ (s.bytes().map(u64::from).sum::<u64>() << 20);
+                let seed = std::env::var("R6_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0x6A6A_1234_0000) ^ 0x5EED_0000 ^ (i * 7919) ^ (s.len() as u64 * 104_729) ^ (s.bytes().map(u64::from).sum::<u64>() << 20);
                 let o = one(&s, i, seed);
                 eprintln!("{} #{} -> {} lost_chunks={} lost_ms={} {}", o.scenario, o.iter, o.category, o.lost_chunks, o.lost_ms, o.note);
                 results.lock().unwrap().push(o);
@@ -399,8 +422,29 @@ fn kill_matrix_3() {
     if let Ok(p) = std::env::var("R3_OUT") {
         std::fs::write(p, &csv).unwrap();
     }
+    // Bucket fractions per scenario (the share of runs that exercise the main
+    // claim — protected durable work is offered — is printed and enforced for `mix`).
+    let mut buckets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> = Default::default();
+    for o in r.iter() {
+        let cat = o.category.split('(').next().unwrap_or("").trim().to_string();
+        *buckets.entry(o.scenario.clone()).or_default().entry(cat).or_default() += 1;
+    }
+    let mut share_fail = Vec::new();
+    for (s, b) in &buckets {
+        let n: usize = b.values().sum();
+        let line: Vec<String> = b.iter().map(|(c, k)| format!("{c} {k} ({:.0}%)", 100.0 * *k as f64 / n as f64)).collect();
+        eprintln!("BUCKETS {s} ({n} runs): {}", line.join(", "));
+        let claim = ["ok:durable-work-offered", "restored-latest", "restored-older", "both-survived"].iter().map(|c| b.get(*c).copied().unwrap_or(0)).sum::<usize>()
+            + b.iter().filter(|(c, _)| c.starts_with("ok:offered=") && !c.ends_with("=0")).map(|x| *x.1).sum::<usize>();
+        let share = claim as f64 / n as f64;
+        eprintln!("CLAIM {s}: {claim} of {n} runs exercise 'protected durable work is offered' ({:.0}%)", share * 100.0);
+        if s == "mix" && n >= 20 && share < MIX_CLAIM_MIN {
+            share_fail.push(format!("mix: only {:.0}% of runs exercise the main claim (minimum {:.0}%)", share * 100.0, MIX_CLAIM_MIN * 100.0));
+        }
+    }
     let bad: Vec<_> = r.iter().filter(|o| o.category.starts_with("CRITICAL") || o.category.starts_with("LOST")).collect();
     assert!(bad.is_empty(), "{bad:#?}");
+    assert!(share_fail.is_empty(), "{share_fail:?}");
 }
 
 /// Two windows typing into the same file, each killed at its own random moment. Every text
@@ -501,7 +545,12 @@ mod r5 {
     use std::time::SystemTime;
 
     pub fn run(scen: &str, iter: u64, seed: u64) -> Outcome {
-        let o = if scen == "mix" { mix(iter, seed) } else { twoproc(iter, seed) };
+        let o = match scen {
+            "mix" => mix(iter, seed),
+            "revert_type_crash" => revert_type_crash(iter, seed),
+            "rename_during_save" => rename_during_save(iter, seed),
+            _ => twoproc(iter, seed),
+        };
         Outcome { scenario: o.scen, iter: o.iter, category: o.cat, lost_ms: 0, lost_chunks: 0, note: o.note }
     }
 
@@ -561,6 +610,229 @@ mod r5 {
 
     const DURABLE_AFTER: Duration = Duration::from_millis(900);
 
+
+    /// What recovery offers for these files (the app's decision code, deleting nothing):
+    /// in-place texts and whole copies (not fragments).
+    fn offered_for(e: &Env, names: &[String]) -> Vec<String> {
+        let jroot = e.cfg.join("state").join("journals");
+        let mut offered = Vec::new();
+        for n in names {
+            let p = e.ws.join(n);
+            let dir = jroot.join(ferrum::journal::dir_key_for_path(&p));
+            let disk = std::fs::read(&p).ok();
+            let d2 = disk.clone();
+            let Some(r) = ferrum::journal::restore::recover_dir(&dir, disk.as_deref(), 1 << 30, move || ferrum_text::Buffer::from_loaded(ferrum_text::decode_bytes(d2.unwrap_or_default()))) else { continue };
+            offered.extend(r.buffer.iter().map(|b| b.text()));
+            offered.extend(r.copies.iter().filter(|c| !matches!(c.why, ferrum::journal::restore::CopyWhy::Salvaged { whole: false, .. })).map(|c| c.text.clone()));
+        }
+        offered
+    }
+
+    /// The common oracle of these scenarios: every file on disk and everything offered
+    /// is a state the session had; the last durable dirty state is offered (or a newer one, or
+    /// it is on disk under one of the names, or a later state was saved); a check run writes
+    /// no file and restores only states.
+    ///
+    /// `extra`: states the session had that a dump may have missed (typed right before the
+    /// kill). `excused(i)`: the work of dump `i` may legitimately be gone (the user's press).
+    #[allow(clippy::too_many_arguments)]
+    fn judge(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool) {
+        let mut states: Vec<String> = rec.iter().map(|r| r.0.clone()).collect();
+        states.push(base.to_string());
+        states.extend(extra.iter().cloned());
+        for n in names {
+            if let Ok(t) = std::fs::read_to_string(e.ws.join(n))
+                && !states.contains(&t)
+            {
+                o.cat = "CRITICAL:disk-not-a-state".into();
+                o.note = format!("{n}: {:?}", t.chars().take(60).collect::<String>());
+                return;
+            }
+        }
+        let offered = offered_for(e, names);
+        if let Some(t) = offered.iter().find(|t| !states.contains(t)) {
+            o.cat = "CRITICAL:wrong-text".into();
+            o.note = t.chars().take(60).collect();
+            return;
+        }
+        // (A planned state no dump shows — typed, maybe saved, right before the kill — counts
+        // as at least the newest dumped state whose typed text it continues.)
+        let continues = |t: &str, s: &str| extra.iter().any(|x| x == t) && s.ends_with(base) && t.ends_with(base) && t.len() >= s.len() && t.starts_with(&s[..s.len() - base.len()]);
+        let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t).or_else(|| (0..rec.len()).rev().find(|&i| continues(t, &rec[i].0)));
+        let best = offered.iter().filter_map(|t| pos_of(t)).chain(names.iter().filter_map(|n| std::fs::read_to_string(e.ws.join(n)).ok()).filter_map(|t| pos_of(&t))).max();
+        let durable = rec.iter().rposition(|r| killed.duration_since(r.2).unwrap_or_default() > DURABLE_AFTER);
+        o.cat = match durable {
+            None => "ok:nothing-durable-yet".into(),
+            Some(i) if !rec[i].1 => "ok:clean".into(),
+            Some(i) => {
+                let dpos = pos_of(&rec[i].0).unwrap_or(i);
+                if best.is_some_and(|b| b >= dpos) {
+                    "ok:durable-work-offered".into()
+                } else if rec.iter().skip(i + 1).any(|r| !r.1) {
+                    "ok:saved-later".into()
+                } else if excused(i) {
+                    "ok:reverted-by-user".into()
+                } else {
+                    "LOST:durable-work-not-offered".into()
+                }
+            }
+        };
+        let before: Vec<Option<Vec<u8>>> = names.iter().map(|n| std::fs::read(e.ws.join(n)).ok()).collect();
+        let paths: Vec<String> = names.iter().map(|n| e.ws.join(n).to_string_lossy().into_owned()).filter(|p| Path::new(p).exists()).collect();
+        let pr: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let d = check(e, &pr);
+        let after: Vec<Option<Vec<u8>>> = names.iter().map(|n| std::fs::read(e.ws.join(n)).ok()).collect();
+        if before != after {
+            o.cat = "CRITICAL:check-run-wrote-a-file".into();
+        }
+        for x in d["docs"].as_array().into_iter().flatten() {
+            if x["dirty"].as_bool() == Some(true)
+                && let Some(t) = x["text"].as_str()
+                && !states.iter().any(|s| s == t)
+            {
+                o.cat = "CRITICAL:wrong-text-in-place".into();
+                o.note = t.chars().take(60).collect();
+            }
+        }
+        if o.cat.starts_with("LOST") {
+            let tail: Vec<String> = rec.iter().rev().take(5).map(|r| format!("{}{} {:?} {}ms", if r.1 { "*" } else { "" }, Path::new(&r.3).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), r.0.chars().take(50).collect::<String>(), killed.duration_since(r.2).unwrap_or_default().as_millis())).collect();
+            eprintln!("{} LOST #{}: tail {tail:?}\n  offered {offered:?}", o.scen, o.iter);
+            if let Ok(keep) = std::env::var("R5_KEEP") {
+                let _ = Command::new("cp").arg("-a").arg(&e.root).arg(format!("{keep}/{}-lost-{}", o.scen, o.iter)).status();
+            }
+        }
+    }
+
+    /// "Revert File", typing while its re-read is in flight (invalidates it),
+    /// saves, and a kill anywhere in that window. Never neither: the pre-revert work (when the
+    /// revert did not land) or the reverted state is recovered.
+    fn revert_type_crash(iter: u64, seed: u64) -> Out {
+        let mut rng = Rng(seed | 1);
+        let e = env();
+        let base: String = (0..600).map(|i| format!("line {i:04} of a file that is reverted now and then\n")).collect();
+        let f = e.ws.join("a.txt");
+        std::fs::write(&f, &base).unwrap();
+        let mut o = Out { scen: "revert_type_crash".into(), iter, ..Default::default() };
+        let dd = e.root.join("dumps");
+        std::fs::create_dir_all(&dd).unwrap();
+        let mut s = format!("settle\ndump-state {}\n", dd.join("d000.json").display());
+        let mut reverts: Vec<usize> = Vec::new();
+        let mut typed_steps: Vec<usize> = Vec::new();
+        for k in 1..24usize {
+            let roll = rng.below(100);
+            if roll >= 55 && !(88..95).contains(&roll) {
+                reverts.push(k);
+            }
+            if roll < 80 {
+                typed_steps.push(k);
+            }
+            match roll {
+                0..55 => s.push_str(&format!("type t{k:02}_\n")),
+                55..80 => s.push_str(&format!("cmd workbench.action.files.revert\ntype v{k:02}_\n")),
+                80..88 => s.push_str(&format!("cmd workbench.action.files.revert\nwait {}\n", rng.below(30))),
+                88..95 => s.push_str("cmd workbench.action.files.save\nsettle\n"),
+                _ => s.push_str("cmd workbench.action.files.revert\ncmd workbench.action.files.save\n"),
+            }
+            s.push_str(&format!("dump-state {}\nwait {}\n", dd.join(format!("d{k:03}.json")).display(), 40 + rng.below(220)));
+        }
+        s.push_str("wait 30000\n");
+        let fs = f.to_string_lossy().into_owned();
+        let mut c = spawn5(&e, &s, &[&fs]);
+        if !wait_file(&dd.join("d000.json"), Duration::from_secs(60)) {
+            kill(&mut c);
+            o.cat = "harness:no-start".into();
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(600 + rng.below(4500)));
+        kill(&mut c);
+        let killed = SystemTime::now();
+        let rec = record(&dd, "a.txt");
+        if rec.is_empty() {
+            o.cat = "harness:no-dump".into();
+            return o;
+        }
+        // The work of dump i may go only with a Revert the user pressed after it that LANDED:
+        // a later dump no longer holds that work (only a revert removes text here), or the
+        // last Revert at or after it has no later typing step whose dump would show whether it
+        // was applied (outcome unknown). (Dump index == step: one document.)
+        let tokens = |t: &str| t.split('_').filter(|w| w.len() == 3 && (w.starts_with('t') || w.starts_with('v'))).map(str::to_string).collect::<Vec<_>>();
+        let holds = |j: usize, i: usize| tokens(&rec[i].0).iter().all(|w| rec[j].0.contains(&format!("{w}_")));
+        let excused = |i: usize| {
+            if (i + 1..rec.len()).any(|j| !holds(j, i)) {
+                return true;
+            }
+            match reverts.iter().copied().filter(|&r| r >= i).max() {
+                Some(r) => !typed_steps.iter().any(|&k| k > r && k < rec.len()),
+                None => false,
+            }
+        };
+        judge(&e, &mut o, &rec, &["a.txt".to_string()], &base, killed, &[], &excused);
+        o
+    }
+
+    /// Typing, saves, and explorer renames of the document — some right after
+    /// a save started (the rename lands while the save is in flight) — then a kill.
+    fn rename_during_save(iter: u64, seed: u64) -> Out {
+        let mut rng = Rng(seed | 1);
+        let e = env();
+        let base = "base of a file renamed while it is saved\n".repeat(200);
+        let mut names = vec!["r0.txt".to_string()];
+        std::fs::write(e.ws.join(&names[0]), &base).unwrap();
+        let mut o = Out { scen: "rename_during_save".into(), iter, ..Default::default() };
+        let dd = e.root.join("dumps");
+        std::fs::create_dir_all(&dd).unwrap();
+        let mut s = format!("settle\ndump-state {}\n", dd.join("d000.json").display());
+        // Every state the session has (typing at the caret, nothing else edits): a kill
+        // between a typed chunk and its dump still leaves a state.
+        let mut typed = String::new();
+        let mut planned: Vec<String> = Vec::new();
+        for k in 1..24usize {
+            let cur = e.ws.join(names.last().unwrap());
+            let roll = rng.below(100);
+            if roll < 50 {
+                typed.push_str(&format!("n{k:02}_"));
+            } else if (62..82).contains(&roll) {
+                typed.push_str(&format!("s{k:02}_"));
+            }
+            planned.push(format!("{typed}{base}"));
+            match roll {
+                0..50 => s.push_str(&format!("type n{k:02}_\n")),
+                50..62 => s.push_str("cmd workbench.action.files.save\nsettle\n"),
+                62..82 => {
+                    let nm = format!("r{}.txt", names.len());
+                    s.push_str(&format!("type s{k:02}_\ncmd workbench.action.files.save\nexplorer-move {} {}\nsettle\n", cur.display(), e.ws.join(&nm).display()));
+                    names.push(nm);
+                }
+                82..90 => {
+                    let nm = format!("r{}.txt", names.len());
+                    s.push_str(&format!("explorer-move {} {}\nsettle\n", cur.display(), e.ws.join(&nm).display()));
+                    names.push(nm);
+                }
+                _ => s.push_str("blur\nwait 50\nfocus\n"),
+            }
+            s.push_str(&format!("dump-state {}\nwait {}\n", dd.join(format!("d{k:03}.json")).display(), 40 + rng.below(220)));
+        }
+        s.push_str("wait 30000\n");
+        let fs = e.ws.join(&names[0]).to_string_lossy().into_owned();
+        let mut c = spawn5(&e, &s, &[&fs]);
+        if !wait_file(&dd.join("d000.json"), Duration::from_secs(60)) {
+            kill(&mut c);
+            o.cat = "harness:no-start".into();
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(600 + rng.below(4500)));
+        kill(&mut c);
+        let killed = SystemTime::now();
+        let rec = record(&dd, ".txt");
+        if rec.is_empty() {
+            o.cat = "harness:no-dump".into();
+            return o;
+        }
+        // (A script step can fail once the kill landed between a move and its dump: only the
+        // names that exist are looked at; a missing old name is a rename, not a loss.)
+        judge(&e, &mut o, &rec, &names, &base, killed, &planned, &|_| false);
+        o
+    }
 
     fn twoproc(iter: u64, seed: u64) -> Out {
         let mut rng = Rng(seed | 1);
@@ -657,7 +929,24 @@ mod r5 {
                 }
             }
         }
-        o.cat = if lost.is_empty() { format!("ok:offered={}", offered.len()) } else { "LOST:durable-work-not-offered".into() };
+        // Ordinary two-window use never turns protection off (another window's scan must
+        // not remove a key folder this window is starting a journal in).
+        let off: Vec<String> = dirs
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()))
+            .filter_map(|p| read_json(&p))
+            .flat_map(|d| d["toasts"].as_array().cloned().unwrap_or_default())
+            .filter_map(|t| t["message"].as_str().map(str::to_string))
+            .filter(|m| m.starts_with("Crash recovery is not available"))
+            .collect();
+        o.cat = if !lost.is_empty() {
+            "LOST:durable-work-not-offered".into()
+        } else if let Some(m) = off.first() {
+            o.note = m.chars().take(160).collect();
+            return Out { cat: "LOST-protection-off".into(), ..o };
+        } else {
+            format!("ok:offered={}", offered.len())
+        };
         o.note = format!("ext={} lost={lost:?}", ext.len() - 1);
         o
     }
@@ -669,6 +958,8 @@ mod r5 {
         when: SystemTime,
         path: String,
         protected: bool,
+        told: bool,
+        segs: bool,
         step: usize,
     }
 
@@ -688,11 +979,31 @@ mod r5 {
                     continue;
                 }
                 if let Some(t) = doc["text"].as_str() {
-                    v.push(MixRec { text: t.to_string(), dirty: doc["dirty"].as_bool().unwrap_or(false), when: m.modified().unwrap(), path: p, protected: !off && segs && !inv, step });
+                    v.push(MixRec { text: t.to_string(), dirty: doc["dirty"].as_bool().unwrap_or(false), when: m.modified().unwrap(), path: p, protected: !off && segs && !inv, told: off, segs, step });
                 }
             }
         }
         v
+    }
+
+    /// Protection is read this long after the dump of the work (the writer confirmed its
+    /// segment: one flush interval, 100 ms here, plus margin).
+    const FLUSH_ACK: Duration = Duration::from_millis(300);
+
+    struct MixTold {
+        segs: bool,
+    }
+
+    /// `t` is `s` with crash-point tokens (`c<k>_`, typed right before an armed crash point)
+    /// inserted: the newer state that died before its dump.
+    fn extends_by_crash_token(t: &str, s: &str) -> bool {
+        if t.len() <= s.len() {
+            return false;
+        }
+        let p = t.bytes().zip(s.bytes()).take_while(|(a, b)| a == b).count();
+        let q = t.bytes().rev().zip(s.bytes().rev()).take_while(|(a, b)| a == b).count().min(s.len() - p);
+        let mid = &t.as_bytes()[p..t.len() - q];
+        !mid.is_empty() && mid.chunks(4).all(|c| c.len() == 4 && c[0] == b'c' && c[1].is_ascii_digit() && c[2].is_ascii_digit() && c[3] == b'_')
     }
 
     /// `t` is a state, or a state with the next state's inserted text partly inserted.
@@ -754,6 +1065,8 @@ mod r5 {
         let mut ext: Vec<String> = vec!["base\n".into()];
         let mut s = String::from("settle\n");
         let mut faulty_steps: Vec<usize> = Vec::new();
+        let mut wfault_steps: Vec<usize> = Vec::new();
+        let mut warmed = false;
         let mut armed = false;
         let crash_points = ["journal.midBatch", "journal.beforeFsync", "journal.startBeforeFsync", "journal.rotateBeforeRemove", "save.beforeSavedRecord", "save.afterSavedRecord", "save.afterRename"];
         for k in 0..30usize {
@@ -761,38 +1074,46 @@ mod r5 {
             let light = std::env::var_os("R5_LIGHT").is_some();
             let roll = rng.below(100);
             // R5_LIGHT: no write / start faults (more steps where durability is claimed).
-            let roll = if light && (70..86).contains(&roll) { 0 } else { roll };
+            // Fewer faults and saves, more typing (more runs end with
+            // durable, protected, unsaved work: the claim this scenario exists to check).
+            let roll = if light && (71..83).contains(&roll) { 0 } else { roll };
             match roll {
-                0..45 => s.push_str(&format!("type x{k:02}_\n")),
-                45..55 => s.push_str("cmd workbench.action.files.save\nsettle\n"),
-                55..63 => {
+                0..58 => s.push_str(&format!("type x{k:02}_\n")),
+                58..63 => s.push_str("cmd workbench.action.files.save\nsettle\n"),
+                63..67 => {
                     let nm = format!("m{}.txt", names.len());
                     s.push_str(&format!("cmd workbench.action.files.saveAs\nadvance 2000\ndialog pick {}\nsettle\n", e.ws.join(&nm).display()));
                     names.push(nm);
                 }
-                63..70 => {
+                67..71 => {
                     let n = ext.len();
                     s.push_str(&format!("write-file {} external{n}\\n\nwait 400\nsettle\nadvance 600\nkey escape\nsettle\n", cur.display()));
                     ext.push(format!("external{n}\n"));
                 }
-                70..73 => {
+                71..73 => {
                     s.push_str("cmd workbench.test.crashAt {\"point\": \"journal.writeError\"}\n");
                     armed = true;
+                    warmed = true;
                 }
-                73..76 => {
+                73..75 => {
                     let nm = format!("m{}.txt", names.len());
                     s.push_str(&format!("cmd workbench.test.crashAt {{\"point\": \"journal.startError\"}}\ncmd workbench.action.files.saveAs\nadvance 2000\ndialog pick {}\nsettle\ntype r{k:02}_\ncmd workbench.test.journalFlush\n", e.ws.join(&nm).display()));
                     names.push(nm);
                     armed = true;
+                    warmed = true;
                 }
-                76..86 => {
+                75..83 => {
                     s.push_str("cmd workbench.test.crashAt {\"point\": null}\ncmd ferrum.journal.retry\nsettle\n");
                     if armed {
                         faulty_steps.push(k);
                     }
+                    if warmed {
+                        wfault_steps.push(k);
+                    }
                     armed = false;
+                    warmed = false;
                 }
-                86..89 => {
+                83..85 => {
                     let p = crash_points[rng.below(crash_points.len() as u64) as usize];
                     s.push_str(&format!("cmd workbench.test.crashAt {{\"point\": \"{p}\"}}\ntype c{k:02}_\ncmd workbench.test.journalFlush\ncmd workbench.action.files.save\nsettle\n"));
                     armed = true;
@@ -801,6 +1122,9 @@ mod r5 {
             }
             if armed {
                 faulty_steps.push(k);
+            }
+            if warmed {
+                wfault_steps.push(k);
             }
             s.push_str(&format!("dump-state {}\nwait {}\n", dd.join(format!("d{k:03}.json")).display(), 40 + rng.below(220)));
         }
@@ -812,7 +1136,17 @@ mod r5 {
             o.cat = "harness:no-start".into();
             return o;
         }
-        std::thread::sleep(Duration::from_millis(rng.below(7000)));
+        // The moment the process really died (an armed crash point exits early).
+        // (Not in the first second and a half: most of those runs have nothing durable yet.)
+        let until = Instant::now() + Duration::from_millis(1500 + rng.below(5500));
+        let mut died_early = false;
+        while Instant::now() < until {
+            if let Ok(Some(_)) = c.try_wait() {
+                died_early = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         kill(&mut c);
         let killed = SystemTime::now();
         let rec = record_mix(&dd);
@@ -888,27 +1222,65 @@ mod r5 {
             }
         }
         // 3. Durable, protected, fault-free work is offered (or saved), unless damage was injected.
-        let durable = rec.iter().rev().find(|r| killed.duration_since(r.when).unwrap_or_default() > DURABLE_AFTER).map(|r| (r.text.clone(), r.dirty, r.protected, r.step));
-        let pos_of = |t: &str| rec.iter().rposition(|r| r.text == t);
+        // "durable" is measured from the moment the process really died (an
+        // armed crash point exits early).
+        let death_ref = if died_early { rec.iter().map(|r| r.when).max().unwrap_or(killed) } else { killed };
+        let durable_i = rec.iter().rposition(|r| death_ref.duration_since(r.when).unwrap_or_default() > DURABLE_AFTER);
+        // Protection is read AFTER the flush acknowledgement, not at the instant of typing: the
+        // first dump at least FLUSH_ACK later (still before the death) says whether that work
+        // was protected (a dump right after typing shows "not yet started").
+        // (Only while the document is still dirty: a save in between makes it clean — no journal
+        // to protect — and the saved-later rule decides.)
+        let after_ack = |i: usize| rec.iter().skip(i).take_while(|r| r.dirty).find(|r| r.when.duration_since(rec[i].when).unwrap_or_default() >= FLUSH_ACK && r.when <= death_ref);
+        // No dump that late (the last dump came right after typing): the work is more than
+        // DURABLE_AFTER old, so it must have been protected — unless it was already told
+        // unprotected (the strict reading: never excused for lack of a later dump).
+        let prot = |i: usize| match after_ack(i) {
+            Some(r) => (r.protected, r.told, r.segs),
+            None => (!rec[i].told, rec[i].told, rec[i].segs),
+        };
+        let durable = durable_i.map(|i| (rec[i].text.clone(), rec[i].dirty, prot(i).0, rec[i].step, prot(i).1, prot(i).2));
+        // Positions by text; an offered text may also be a state plus text typed right before
+        // an armed crash point that killed the process before its dump (`c<k>_`): it then
+        // counts as at least the state it extends.
+        let pos_of = |t: &str| rec.iter().rposition(|r| r.text == t).or_else(|| (0..rec.len()).rev().find(|&i| is_state(t, &[rec[i].text.clone()]) || extends_by_crash_token(t, &rec[i].text)));
         let best = offered.iter().filter_map(|t| pos_of(t)).max();
         let disks: Vec<Option<usize>> = names.iter().map(|n| std::fs::read_to_string(e.ws.join(n)).ok().and_then(|t| pos_of(&t))).collect();
         let best = best.max(disks.iter().copied().flatten().max());
-        let faulted_after = |step: usize| faulty_steps.iter().any(|&k| k + 1 >= step);
-        o.cat = match durable {
+        // Tightened: only a write / start fault ACTIVE at the durable step excuses
+        // it (one armed later never loses work made durable before; crash points are an
+        // earlier death, measured by `died_early`).
+        let faulted_at = |step: usize| wfault_steps.contains(&step);
+        // A LATER saved state (a clean dump after the durable one, its text
+        // at least as new) also holds that work.
+        let saved_later = |i: usize| rec.iter().skip(i + 1).any(|r| !r.dirty);
+        o.cat = match durable.clone() {
             None => "ok:nothing-durable-yet".into(),
-            Some((_, false, _, _)) => "ok:clean".into(),
-            Some((_, true, false, _)) => "ok:unprotected-told".into(),
-            Some((_, true, true, step)) if faulted_after(step) => format!("ok:fault-armed{}", if best.is_some() { "" } else { "-none-offered" }),
-            Some((t, true, true, _)) => {
+            Some((_, false, _, _, _, _)) => "ok:clean".into(),
+            Some((_, true, _, _, _, _)) if durable_i.is_some_and(saved_later) && !best.is_some_and(|b| durable_i.is_some_and(|i| pos_of(&rec[i].text).is_some_and(|d| b >= d))) => "ok:saved-later".into(),
+            Some((_, true, false, _, _, _)) => "ok:unprotected-told".into(),
+            Some((_, true, true, step, _, _)) if faulted_at(step) => format!("ok:fault-armed{}", if best.is_some() { "" } else { "-none-offered" }),
+            Some((t, true, true, _, _, _)) => {
                 let dpos = pos_of(&t).unwrap_or(0);
                 match best {
                     Some(b) if b >= dpos => "ok:durable-work-offered".into(),
+                    _ if durable_i.is_some_and(saved_later) => "ok:saved-later".into(),
                     _ if damaged.is_some() => "ok:damaged-loss".into(),
                     _ => "LOST:durable-work-not-offered".into(),
                 }
             }
         };
-        o.note = format!("names {} ext {} damaged {} offered {}", names.len(), ext.len() - 1, damaged.is_some(), offered.len());
+        if o.cat == "ok:unprotected-told"
+            && let Some((_, _, _, _, told, segs)) = &durable
+            && !told
+        {
+            let r = MixTold { segs: *segs };
+            o.cat = format!("LOST-untold:unprotected-untold(segs={})", r.segs);
+            if let Ok(keep) = std::env::var("R5_KEEP") {
+                let _ = std::process::Command::new("cp").arg("-a").arg(&e.root).arg(format!("{keep}/mix-untold-{iter}")).status();
+            }
+        }
+        o.note = format!("names {} ext {} damaged {} offered {} died_early {died_early} wf {:?}", names.len(), ext.len() - 1, damaged.is_some(), offered.len(), wfault_steps);
         if o.cat.starts_with("LOST") {
             let tail: Vec<String> = rec.iter().rev().take(5).map(|r| format!("{}{}{} {:?} {}ms", if r.dirty { "*" } else { "" }, if r.protected { "P" } else { "-" }, Path::new(&r.path).file_name().unwrap().to_string_lossy(), r.text.trim_end().chars().take(60).collect::<String>(), killed.duration_since(r.when).unwrap_or_default().as_millis())).collect();
             if let Ok(keep) = std::env::var("R5_KEEP") {

@@ -56,7 +56,9 @@ impl Workbench {
                     // the input guard starts over.
                     m.became_front(self.clock.now());
                 }
-                if !*f && self.editor.auto_save == "onFocusChange" {
+                // VS Code: `onFocusChange` saves when the editor loses focus (the window
+                // losing focus included), `onWindowChange` when the window does.
+                if !*f && matches!(self.editor.auto_save.as_str(), "onFocusChange" | "onWindowChange") {
                     self.autosave(cx);
                 }
                 if !*f {

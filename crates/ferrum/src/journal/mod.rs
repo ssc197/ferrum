@@ -55,8 +55,9 @@ pub enum ReloadWhy {
     /// "Reload" in the "changed on disk" prompt: the press registered by
     /// [`Journal::reload_pressed`] (consumed here) lets the discarded changes go.
     ReloadPressed,
-    /// "Revert File" of this document (the user's command for exactly it).
-    Revert,
+    /// "Revert File" of this document (the user's command for exactly it), pressed when the
+    /// document had version `at` (the press counts only for that version).
+    Revert { at: u64 },
 }
 
 /// Files up to this size get a full copy (snapshot) at the start of their journal, so the
@@ -252,6 +253,33 @@ struct DocJ {
     /// The user decided about an undecided restore by saving it explicitly: its held
     /// original goes once a save is DURABLE (`Reason::Saved` in [`Journal::disk_synced`]).
     keep_on_save: bool,
+    /// A start failed: the next edit of this document tries ONE more time by itself
+    /// (no timer, no polling); `auto_used`: that attempt was made (its failure schedules
+    /// none — the manual Retry stays). Both reset when a segment is confirmed.
+    auto_retry: bool,
+    auto_used: bool,
+    /// This document is a recovered copy the user opened: its identity (original id,
+    /// kind; written into every segment header: `copy_of` / `copy_kind`), and the shared
+    /// original it holds (an id of [`Journal::originals`]) until it is decided.
+    copy_key: (u64, u8),
+    copy_hold: Vec<u64>,
+}
+
+/// Recovery data that several copies are derived from: it goes only when EVERY copy
+/// derived from it is decided (Discard, or a durable save of the opened copy, or Don't Save
+/// of it). A holder that goes undecided (closed / quit keeping its work, a crash) leaves it.
+struct Original {
+    files: Vec<Target>,
+    holders: HashSet<Holder>,
+    /// A holder went away without a decision: the files stay (offered again next time).
+    left_undecided: bool,
+}
+
+/// Who holds an [`Original`]: a copy notification (its token) or an opened copy (document).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Holder {
+    Token(u64),
+    Doc(DocId),
 }
 
 /// The result of one "Delete Recovery Data", reported once every part of it answered.
@@ -281,7 +309,7 @@ fn live_cap(cfg: Config, doc_len: u64) -> u64 {
 /// What the user decides about a recovery (toast buttons, by token).
 enum Pending {
     Restored { doc: DocId, disk: Option<Rope> },
-    Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
+    Copy { text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8) },
     Kept { files: Vec<PathBuf> },
     Leftover(Box<Leftover>),
 }
@@ -490,6 +518,10 @@ pub struct Journal {
     edits_since_drain: u64,
     pub scans: u64,
     pub scan_done: bool,
+    /// The "more than one scan looks at" notice was shown (once per session).
+    pub scan_limit_told: bool,
+    /// UI-thread time spent handling scan results (dump-state `/journal/scanUiNanos`).
+    pub scan_ui_nanos: u64,
     /// This run is not an interactive window (a script, a headless run, a timed exit).
     unattended: bool,
     /// The state folder was named explicitly (`FERRUM_STATE_DIR` / `FERRUM_CONFIG_DIR`, or a
@@ -503,11 +535,21 @@ pub struct Journal {
     /// once by the action it authorises, and expired by the caller right after that action
     /// ([`Journal::expire_presses`]) — a press never outlives its dialog.
     pressed: HashMap<DocId, Press>,
+    /// "Revert File" presses (document -> its version at the press), kept apart from the
+    /// close-prompt presses so a pending revert never authorises a close; consumed by the
+    /// revert that lands for that version, expired when it fails or goes stale.
+    revert_press: HashMap<DocId, u64>,
     /// Segment sizes the invariant check saw last (a protected segment never shrinks).
     inv_seen: Mutex<HashMap<PathBuf, u64>>,
     /// Retry tokens of Delete Recovery Data results: the files / documents that failed in
     /// that confirmed operation (consumed by the Retry press, once).
     retry_scopes: HashMap<u64, (Vec<PathBuf>, Vec<DocId>)>,
+    /// Shared originals of copies, by id; the open copies by their identity; the copy
+    /// notifications by the identity of what they offer (the same work is offered once).
+    originals: HashMap<u64, Original>,
+    next_gid: u64,
+    copy_docs: HashMap<(u64, u8), DocId>,
+    offered: HashMap<(u64, u8), u64>,
 }
 
 /// A registered press: what was chosen, for the document at which version.
@@ -615,12 +657,19 @@ impl Journal {
             edits_since_drain: 0,
             scans: 0,
             scan_done: false,
+            scan_limit_told: false,
+            scan_ui_nanos: 0,
             unattended: false,
             private_state: true,
             forced_off: false,
             pressed: HashMap::new(),
+            revert_press: HashMap::new(),
             inv_seen: Mutex::new(HashMap::new()),
             retry_scopes: HashMap::new(),
+            originals: HashMap::new(),
+            next_gid: 1,
+            copy_docs: HashMap::new(),
+            offered: HashMap::new(),
         };
         if cfg.enabled {
             j.start_thread();
@@ -795,6 +844,18 @@ impl Journal {
         }
     }
 
+    /// "Revert File" pressed for `id` (at its current version).
+    pub fn revert_pressed(&mut self, docs: &DocStore, id: DocId) {
+        if let Some(d) = docs.get(id) {
+            self.revert_press.insert(id, d.buffer.version());
+        }
+    }
+
+    /// The revert of `id` failed or went stale: its press is over.
+    pub fn expire_revert(&mut self, id: DocId) {
+        self.revert_press.remove(&id);
+    }
+
     /// "Discard" of a restored untitled document (its notification): closing it deletes its
     /// journal.
     pub fn discard_pressed(&mut self, docs: &DocStore, id: DocId) {
@@ -881,6 +942,14 @@ impl Journal {
             if !self.drain(docs, id) {
                 keep.push(id);
             }
+            // An Untitled document emptied again holds no work: its journal goes (the
+            // same as before a crash: nothing is offered for it after one).
+            if !self.undecided.contains_key(&id)
+                && self.docs.get(&id).is_some_and(|j| j.seg.is_some() && j.copy_key.0 == 0 && j.held_original.is_empty())
+                && let Some(n) = docs.get(id).filter(|d| d.untitled.is_some() && d.buffer.is_empty()).and_then(Nothing::clean_document)
+            {
+                self.retire_clean(docs, id, Some(Reason::Nothing(n)));
+            }
         }
         self.pending = keep;
         self.ui_nanos += t0.elapsed().as_nanos() as u64;
@@ -941,6 +1010,16 @@ impl Journal {
         // segment is on its way (Retry, Delete Recovery Data) or awaited; after a failed
         // rotation the old segment is still live and keeps being written, up to the cap.
         let rotate_off = matches!(j.off, Some((Cause::Rotate, _))) && j.seg.is_some();
+        // The one automatic retry a failed start scheduled, now that the document was
+        // edited again (from its current text, like Retry).
+        if j.off.is_some() && j.auto_retry && j.awaiting.is_none() && j.rotating.is_none() {
+            j.auto_retry = false;
+            j.auto_used = true;
+            if j.seg.is_none() {
+                j.base = None;
+            }
+            j.want = Some(Want::Retry);
+        }
         if j.off.is_some() && j.awaiting.is_none() && !rotate_off && !matches!(j.want, Some(Want::Retry | Want::Fresh)) {
             let _ = d.buffer.take_committed().count();
             return true;
@@ -1150,6 +1229,8 @@ impl Journal {
                     {
                         s.confirmed = true;
                         s.path = path;
+                        j.auto_retry = false;
+                        j.auto_used = false;
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                             j.off = None;
@@ -1169,6 +1250,8 @@ impl Journal {
                         if j.awaiting == Some(salt) {
                             j.awaiting = None;
                         }
+                        // One automatic retry on the next edit (not after the automatic one).
+                        j.auto_retry = !j.auto_used;
                     }
                     self.set_off(docs, id, cause, &detail);
                     changed = true;
@@ -1410,6 +1493,8 @@ impl Journal {
                     j.base = None; // start from the current text
                 }
                 j.want = Some(Want::Retry);
+                j.auto_retry = false;
+                j.auto_used = false;
             }
             if docs.get(id).is_some_and(Document::is_dirty) {
                 self.note_edit(id);
@@ -1497,7 +1582,8 @@ impl Journal {
         let reason = match why {
             ReloadWhy::External => docs.get(id).and_then(Nothing::clean_document).map(Reason::Nothing),
             ReloadWhy::ReloadPressed => (self.pressed.get(&id).map(|p| p.choice) == Some(Choice::Discard)).then(|| Reason::User(UserProof::pressed(Choice::Discard))),
-            ReloadWhy::Revert => Some(Reason::User(UserProof::pressed(Choice::Revert))),
+            // Only the press for exactly the version the revert read was taken at.
+            ReloadWhy::Revert { at } => (self.revert_press.remove(&id) == Some(at)).then(|| Reason::User(UserProof::pressed(Choice::Revert))),
         };
         // Whatever press there was is used up by this reload (never by a later close).
         self.pressed.remove(&id);
@@ -1519,6 +1605,13 @@ impl Journal {
         j.damaged_origin = 0;
         // (An explicit save was the user's Keep: the original goes now that it is durable.)
         let keep = std::mem::take(&mut j.keep_on_save);
+        // An opened copy decided by a durable save / the user's press: its shared
+        // original loses this holder (it goes when no copy of it is undecided).
+        let copy_hold = std::mem::take(&mut j.copy_hold);
+        let copy_reason = reason.clone().filter(|r| matches!(r, Reason::Saved(_) | Reason::User(_)));
+        if j.copy_key.0 != 0 && copy_reason.is_some() {
+            j.copy_key = (0, 0);
+        }
         let held_reason = match &reason {
             Some(r @ Reason::User(_)) => Some(r.clone()),
             Some(Reason::Saved(_)) if keep => Some(Reason::User(UserProof::pressed(Choice::Keep))),
@@ -1556,6 +1649,12 @@ impl Journal {
         if let Some(r) = fresh {
             self.fresh_result(id, r);
         }
+        for g in copy_hold {
+            self.release(g, Holder::Doc(id), copy_reason.clone());
+            if copy_reason.is_some() {
+                self.copy_docs.retain(|_, d| *d != id);
+            }
+        }
     }
 
     /// A document is being closed (still in `docs`). Clean AS A FACT ([`Nothing::clean_document`]:
@@ -1571,8 +1670,16 @@ impl Journal {
         // A press counts only for the document as it was when it was pressed (typed since:
         // stale, ignored); it is consumed here either way.
         let pressed = self.pressed.remove(&id).filter(|p| docs.get(id).is_some_and(|d| d.buffer.version() == p.version)).map(|p| p.choice);
+        self.revert_press.remove(&id);
+        self.copy_docs.retain(|_, d| *d != id);
         if let Some(mut j) = self.docs.remove(&id) {
             self.keys.remove(&j.key);
+            // An opened copy closed: decided only by "Don't Save" of it (dirty); closed
+            // otherwise, its shared original stays (offered again).
+            for g in std::mem::take(&mut j.copy_hold) {
+                let r = pressed.filter(|_| was_dirty).map(|c| Reason::User(UserProof::pressed(c)));
+                self.release(g, Holder::Doc(id), r);
+            }
             // The damaged original of an undecided restore: only with the press (otherwise its
             // handles close here and it stays, offered again).
             if let (Some(c), Some(tx)) = (pressed.filter(|_| was_dirty), &self.tx)
@@ -1766,12 +1873,154 @@ impl Journal {
     }
 
     /// A copy that may not be applied: kept (and its files locked) until the user opens or
-    /// discards it.
-    pub fn hold_copy(&mut self, text: String, files: Vec<Target>, title: String, untitled: u32) -> u64 {
+    /// discards it. `origin`: the shared original it holds ([`Journal::share_original`]);
+    /// `key`: what it is (the same work is offered once).
+    pub fn hold_copy(&mut self, text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8)) -> u64 {
         let t = self.next_token;
         self.next_token += 1;
-        self.actions.insert(t, Pending::Copy { text, files, title, untitled });
+        if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+            o.holders.insert(Holder::Token(t));
+        }
+        if key.0 != 0 {
+            self.offered.insert(key, t);
+        }
+        self.actions.insert(t, Pending::Copy { text, files, title, untitled, origin, key });
         t
+    }
+
+    /// Recovery data several copies are derived from; each copy then holds it
+    /// (`hold_copy(.., Some(id), ..)`). Returns its id.
+    pub fn share_original(&mut self, files: Vec<Target>) -> u64 {
+        let g = self.next_gid;
+        self.next_gid += 1;
+        self.originals.insert(g, Original { files, holders: HashSet::new(), left_undecided: false });
+        g
+    }
+
+    /// `holder` of the shared original `g` is decided (`reason`: why the original may
+    /// go as far as this holder is concerned; None: it went undecided). The original's files
+    /// are removed only when no holder is left and none of them went undecided.
+    fn release(&mut self, g: u64, holder: Holder, reason: Option<Reason>) {
+        let Some(o) = self.originals.get_mut(&g) else { return };
+        o.holders.remove(&holder);
+        if reason.is_none() {
+            o.left_undecided = true;
+        }
+        if !o.holders.is_empty() {
+            return;
+        }
+        let Some(o) = self.originals.remove(&g) else { return };
+        match reason.filter(|_| !o.left_undecided) {
+            Some(r) => self.remove(o.files, r),
+            None => drop(o.files), // unlocked; the files stay (offered again next time)
+        }
+    }
+
+    /// The copy notification `token` (of the shared original `origin`) was discarded.
+    pub fn copy_discarded(&mut self, token: u64, origin: Option<u64>, files: Vec<Target>, key: (u64, u8)) {
+        let r = Reason::User(UserProof::pressed(Choice::Discard));
+        self.offered.remove(&key);
+        if !files.is_empty() {
+            self.remove(files, r.clone());
+        }
+        if let Some(g) = origin {
+            self.release(g, Holder::Token(token), Some(r));
+        }
+    }
+
+    /// The copy `token` was opened as document `doc`: the document holds what the
+    /// notification held, carries the copy's identity in its journal, and is the open copy
+    /// of that identity.
+    pub fn copy_opened(&mut self, token: Option<u64>, origin: Option<u64>, doc: DocId, key: (u64, u8)) {
+        if let Some(t) = token {
+            self.offered.remove(&key);
+            if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+                o.holders.remove(&Holder::Token(t));
+            }
+        }
+        if let Some(o) = origin.and_then(|g| self.originals.get_mut(&g)) {
+            o.holders.insert(Holder::Doc(doc));
+        }
+        let j = self.entry(doc);
+        if key.0 != 0 {
+            j.copy_key = key;
+        }
+        if origin.is_some() {
+            j.copy_hold.extend(origin);
+        }
+        if key.0 != 0 {
+            self.copy_docs.insert(key, doc);
+        }
+    }
+
+    /// The open copy of `key`, if any (the same work is never opened / offered twice).
+    pub fn open_copy_of(&self, key: (u64, u8), docs: &DocStore) -> Option<DocId> {
+        self.copy_docs.get(&key).copied().filter(|d| docs.get(*d).is_some())
+    }
+
+    /// The copy notification offering `key`, if one is waiting.
+    pub fn offered_copy(&self, key: (u64, u8)) -> Option<u64> {
+        self.offered.get(&key).copied()
+    }
+
+    /// What an open copy document is (its journal's `copy_of` / `copy_kind`).
+    pub fn copy_key_of(&self, doc: DocId) -> Option<(u64, u8)> {
+        self.docs.get(&doc).map(|j| j.copy_key).filter(|k| k.0 != 0)
+    }
+
+    /// An open copy document `doc` holds `files` (recovery data whose copy it is, found
+    /// after it was opened — another start, a connect): they stay until it is decided.
+    pub fn copy_holds(&mut self, doc: DocId, files: Vec<Target>) {
+        let existing = self.docs.get(&doc).and_then(|j| j.copy_hold.first().copied());
+        let g = match existing {
+            Some(g) if self.originals.contains_key(&g) => g,
+            _ => {
+                let g = self.share_original(Vec::new());
+                self.entry(doc).copy_hold.push(g);
+                g
+            }
+        };
+        if let Some(o) = self.originals.get_mut(&g) {
+            o.files.extend(files);
+            o.holders.insert(Holder::Doc(doc));
+        }
+    }
+
+    /// The copy notification `token` gives way to the already-open copy `doc`: whatever
+    /// it held, the document holds now. Returns whether there was one.
+    pub fn copy_superseded_by(&mut self, token: u64, doc: DocId) -> bool {
+        let Some(Pending::Copy { files, origin, key, .. }) = self.actions.remove(&token) else { return false };
+        self.offered.remove(&key);
+        if let Some(g) = origin {
+            if let Some(o) = self.originals.get_mut(&g) {
+                o.holders.remove(&Holder::Token(token));
+                o.holders.insert(Holder::Doc(doc));
+            }
+            self.entry(doc).copy_hold.push(g);
+        }
+        if !files.is_empty() {
+            self.copy_holds(doc, files);
+        }
+        true
+    }
+
+    /// A copy offer (shared original `origin` and / or its own `files`) whose work is
+    /// already open as the copy `doc`: the document holds them instead of a notification.
+    pub fn copy_attach(&mut self, doc: DocId, origin: Option<u64>, files: Vec<Target>) {
+        if let Some(g) = origin
+            && let Some(o) = self.originals.get_mut(&g)
+        {
+            o.holders.insert(Holder::Doc(doc));
+            self.entry(doc).copy_hold.push(g);
+        }
+        if !files.is_empty() {
+            self.copy_holds(doc, files);
+        }
+    }
+
+    /// Holders of shared originals (dump / tests).
+    pub fn shared_originals(&self) -> usize {
+        self.originals.len()
     }
 
     /// A leftover whose file cannot be reached now: "Open Recovered Copy" reads its journal
@@ -1874,7 +2123,10 @@ impl Journal {
         let tokens: Vec<u64> = self.actions.iter().filter(|(_, p)| !matches!(p, Pending::Restored { .. })).map(|(t, _)| *t).collect();
         for t in tokens {
             match self.actions.remove(&t) {
-                Some(Pending::Copy { files, .. }) => held.extend(files),
+                Some(Pending::Copy { files, key, .. }) => {
+                    self.offered.remove(&key);
+                    held.extend(files)
+                }
                 Some(Pending::Kept { files }) => paths.extend(files),
                 _ => {}
             }
@@ -1882,6 +2134,10 @@ impl Journal {
         for j in self.docs.values_mut() {
             held.extend(std::mem::take(&mut j.held_original));
             j.damaged_origin = 0;
+            j.copy_hold.clear();
+        }
+        for (_, o) in self.originals.drain() {
+            held.extend(o.files);
         }
         for l in self.leftovers.drain(..) {
             paths.extend(l.files);
@@ -1990,7 +2246,7 @@ impl Journal {
     pub fn take_action(&mut self, token: u64) -> Option<Action> {
         match self.actions.remove(&token)? {
             Pending::Restored { doc, disk } => Some(Action::Restored { doc, disk }),
-            Pending::Copy { text, files, title, untitled } => Some(Action::Copy { text, files, title, untitled }),
+            Pending::Copy { text, files, title, untitled, origin, key } => Some(Action::Copy { token, text, files, title, untitled, origin, key }),
             Pending::Kept { files } => Some(Action::Kept { files }),
             Pending::Leftover(l) => Some(Action::Leftover(l)),
         }
@@ -2019,6 +2275,7 @@ impl Journal {
             "segments": segs,
             "invariant": self.invariant_violations(),
             "heldOriginals": self.docs.values().map(|j| j.held_original.len()).sum::<usize>(),
+            "sharedOriginals": self.originals.values().map(|o| json!({"files": o.files.len(), "holders": o.holders.len()})).collect::<Vec<_>>(),
             "protectionOff": off,
             "undecided": undecided,
             "leftovers": self.leftovers.len(),
@@ -2036,6 +2293,7 @@ impl Journal {
             "rotationFailures": s.rotation_failures.load(Ordering::Relaxed),
             "peakBatch": s.peak_batch.load(Ordering::Relaxed),
             "uiNanos": self.ui_nanos,
+            "scanUiNanos": self.scan_ui_nanos,
             "uiEdits": self.ui_edits,
             "restored": self.restored,
             "pendingActions": self.actions.len(),
@@ -2053,7 +2311,7 @@ impl Drop for Journal {
 /// What a recovery toast button asks for.
 pub enum Action {
     Restored { doc: DocId, disk: Option<Rope> },
-    Copy { text: String, files: Vec<Target>, title: String, untitled: u32 },
+    Copy { token: u64, text: String, files: Vec<Target>, title: String, untitled: u32, origin: Option<u64>, key: (u64, u8) },
     Kept { files: Vec<PathBuf> },
     /// "Open Recovered Copy" of a leftover (read on a worker).
     Leftover(Box<Leftover>),
@@ -2100,6 +2358,8 @@ fn start_segment(root: &Path, j: &mut DocJ, d: &Document, base: Base, predecesso
         link,
         path_raw: raw,
         damaged_origin: j.damaged_origin,
+        copy_of: j.copy_key.0,
+        copy_kind: j.copy_key.1,
     };
     let enc = OpEncoder::new(&header);
     let dir = root.join(dir_key);
@@ -2288,7 +2548,8 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
         }
     }
     if !any {
-        store::remove_dir_if_empty(dir); // Reason::Nothing(EmptyDirectory)
+        // (Not one another window created a moment ago: it may be starting a segment in it.)
+        store::remove_dir_if_empty_and_old(dir); // Reason::Nothing(EmptyDirectory)
         let _ = stats;
         return None;
     }

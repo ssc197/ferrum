@@ -23,7 +23,7 @@ use crate::workbench::{Focus, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
 use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -581,6 +581,14 @@ impl Runner {
             // Another program removes a file (tests: a file vanishing under an open document).
             "remove-file" => std::fs::remove_file(rest).with_context(|| format!("remove {rest}"))?,
             "mkdir" => std::fs::create_dir_all(rest).with_context(|| format!("mkdir {rest}"))?,
+            // An explorer rename / move that succeeded: the file is renamed on disk and open
+            // documents are rebound as the explorer's completion does (tests: a rename while a
+            // save is in flight).
+            "explorer-move" => {
+                let (from, to) = rest.split_once(char::is_whitespace).context("explorer-move <from> <to>")?;
+                std::fs::rename(from, to.trim()).with_context(|| format!("rename {from}"))?;
+                self.wb.files_moved(Path::new(from), Path::new(to.trim()));
+            }
             "wait-term" | "assert-term-text" | "assert-no-term-text" => {
                 let (ms, want) = if op == "wait-term" {
                     let (ms, w) = rest.split_once(char::is_whitespace).context("wait-term <timeout_ms> <text>")?;

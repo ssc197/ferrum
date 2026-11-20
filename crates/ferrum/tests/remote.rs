@@ -1084,6 +1084,8 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
     };
     let mut disk = "start\n".to_string();
     let mut restored_any = 0;
+    // How many kills left durable unsaved work to restore (the share is reported).
+    let mut dirty_at_kill = 0;
     for i in 0..kills {
         let marker_l = e.root.join(format!("durable-L-{i}"));
         let marker_u = e.root.join(format!("durable-U-{i}"));
@@ -1099,8 +1101,8 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
             marker_u.display()
         );
         let mut child = spawn_app(&e, &script);
-        // Pseudo-random kill moment (the app reaches the edit phase after ~50-150 ms).
-        let delay = 40 + rnd(400);
+        // Pseudo-random kill moment
+        let delay = 60 + rnd(900);
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_millis(delay) {
             if child.try_wait().ok().flatten().is_some() {
@@ -1110,6 +1112,9 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
         }
         let _ = child.kill();
         let _ = child.wait();
+        if marker_u.exists() {
+            dirty_at_kill += 1;
+        }
         // The server notices the closed pipe and exits; it aborts a prepared save.
         let t0 = std::time::Instant::now();
         while !save_temps(&e.ws).is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -1154,7 +1159,7 @@ fn kill_harness_client_kills_while_editing_and_saving_remote_documents() {
             let _ = std::fs::remove_dir_all(e.cfg.join("state").join("journals"));
         }
     }
-    eprintln!("{kills} client kills; restored a dirty document {restored_any} times; final disk {} bytes", disk.len());
+    eprintln!("{kills} client kills; durable unsaved work at the kill {dirty_at_kill} times ({:.0}%); restored a dirty document {restored_any} times; final disk {} bytes", 100.0 * dirty_at_kill as f64 / kills.max(1) as f64, disk.len());
     assert!(kills < 50 || restored_any > 0, "no kill ever left durable unsaved work to recover: the harness does not reach the edit phase");
 }
 
@@ -1179,10 +1184,14 @@ fn kill_harness_server_kills_around_remote_saves() {
         seed % n
     };
     let mut script = open_cmd(&f);
+    let mut unsaved_at_kill = 0;
     for i in 0..kills {
         script.push_str(&format!("key ctrl+end\ntype k{i}\\n\n"));
         match rnd(3) {
-            0 => script.push_str("cmd workbench.test.remote.kill\n"),
+            0 => {
+                unsaved_at_kill += 1;
+                script.push_str("cmd workbench.test.remote.kill\n");
+            }
             1 => script.push_str("key ctrl+s\ncmd workbench.test.remote.kill\n"),
             _ => script.push_str("key ctrl+s\nwait-for 10000 /active/saving == false\ncmd workbench.test.remote.kill\n"),
         }
@@ -1202,7 +1211,7 @@ fn kill_harness_server_kills_around_remote_saves() {
         assert!(text.contains(&format!("k{i}\n")), "edit {i} lost");
     }
     assert!(save_temps(&e.ws).is_empty(), "temps: {:?}", save_temps(&e.ws));
-    eprintln!("{kills} server kills; final file {} bytes", text.len());
+    eprintln!("{kills} server kills; {unsaved_at_kill} of them ({:.0}%) with unsaved work at the kill, more with a save in flight; final file {} bytes", 100.0 * unsaved_at_kill as f64 / kills.max(1) as f64, text.len());
 }
 
 /// Energy: an idle WSL window with remote documents open (one dirty, journaled) and a

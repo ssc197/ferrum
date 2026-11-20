@@ -126,6 +126,8 @@ struct Tally {
     kept_damaged: u64,
     torn_like: u64,
     removed_ok: u64,
+    /// Cases where several copies share the original.
+    shared: u64,
 }
 
 fn one(seed: u64, t: &mut Tally) -> Result<(), String> {
@@ -197,6 +199,37 @@ fn one(seed: u64, t: &mut Tally) -> Result<(), String> {
         t.torn_like += 1;
     } else if !says_damaged(&r) {
         return Err(format!("NOT SHOWN AS DAMAGED (status {:?}, copies {:?}, kept {:?}): {}", r.status, r.copies.iter().map(|c| &c.why).collect::<Vec<_>>(), r.kept.iter().map(|k| &k.why).collect::<Vec<_>>(), ctx()));
+    }
+    // 4. The best available version is offered first: the first whole-version copy
+    // is the latest state any copy shows, and whole versions come before fragments.
+    let idx_of = |s: &str| g.states.iter().rposition(|x| x == s);
+    let wholes: Vec<usize> = r.copies.iter().filter(|c| !matches!(c.why, CopyWhy::Salvaged { whole: false, .. })).filter_map(|c| idx_of(&c.text)).collect();
+    if let (Some(first), Some(best)) = (wholes.first(), wholes.iter().max())
+        && first != best
+    {
+        return Err(format!("BEST NOT FIRST: copies show states {wholes:?}: {}", ctx()));
+    }
+    if let Some(f) = r.copies.iter().position(|c| matches!(c.why, CopyWhy::Salvaged { whole: false, .. }))
+        && r.copies.iter().skip(f).any(|c| matches!(c.why, CopyWhy::Salvaged { whole: true, .. }))
+    {
+        return Err(format!("FRAGMENTS BEFORE A WHOLE VERSION: {}", ctx()));
+    }
+    // 5. The original stays while ANY copy derived from it is undecided: with
+    // two or more copies (all derived from this one journal) every one of them holds it, as
+    // one shared original — never a single copy alone, never nobody.
+    let holds = |c: &ferrum::journal::restore::CopyOffer| c.files.iter().any(|t| t.path == p) || c.origin.is_some_and(|o| r.originals[o].iter().any(|t| t.path == p));
+    if r.copies.len() >= 2 {
+        let o = r.copies[0].origin;
+        if o.is_none() || !r.copies.iter().all(|c| c.origin == o && c.files.is_empty()) || !r.copies.iter().all(holds) {
+            return Err(format!("ORIGINAL NOT HELD BY EVERY COPY ({} copies, origins {:?}): {}", r.copies.len(), r.copies.iter().map(|c| c.origin).collect::<Vec<_>>(), ctx()));
+        }
+        t.shared += 1;
+    } else if let Some(c) = r.copies.first()
+        && !holds(c)
+        && !r.held_original.iter().chain(r.old_files.iter()).any(|x| x.path == p)
+        && !r.kept.iter().any(|k| k.files.contains(&p))
+    {
+        return Err(format!("ORIGINAL HELD BY NOBODY: {}", ctx()));
     }
     t.partial += u64::from(r.status == RecoveryStatus::Partial);
     t.salvaged += u64::from(r.copies.iter().any(|c| matches!(c.why, CopyWhy::Salvaged { .. })));

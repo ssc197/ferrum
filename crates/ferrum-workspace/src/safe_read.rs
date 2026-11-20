@@ -168,6 +168,13 @@ fn within_roots(real: &Path, roots: &[PathBuf]) -> bool {
 /// Read `path` under `policy` (see the module docs). Blocking only for as long as reading
 /// at most `max_bytes` of a regular file takes.
 pub fn read_file(path: &Path, policy: &ReadPolicy) -> Result<Vec<u8>, ReadError> {
+    read_file_stamped(path, policy).map(|r| r.0)
+}
+
+/// [`read_file`], with the metadata of the OPENED file taken through the same handle right
+/// before and right after the read: when they differ, the file changed while
+/// it was read and the bytes may not be the file at either moment.
+pub fn read_file_stamped(path: &Path, policy: &ReadPolicy) -> Result<(Vec<u8>, Metadata, Metadata), ReadError> {
     check_regular(path, policy)?;
     // O_NONBLOCK: a FIFO swapped in after the check does not block the open;
     // O_NOFOLLOW (Windows: FILE_FLAG_OPEN_REPARSE_POINT): a symlink swapped in after the
@@ -195,11 +202,12 @@ pub fn read_file(path: &Path, policy: &ReadPolicy) -> Result<Vec<u8>, ReadError>
         return Err(ReadError::TooLarge { len: md.len(), max: policy.max_bytes });
     }
     let mut out = Vec::with_capacity(md.len().min(policy.max_bytes) as usize);
-    f.take(policy.max_bytes.saturating_add(1)).read_to_end(&mut out).map_err(io_err)?;
+    (&f).take(policy.max_bytes.saturating_add(1)).read_to_end(&mut out).map_err(io_err)?;
     if out.len() as u64 > policy.max_bytes {
         return Err(ReadError::TooLarge { len: out.len() as u64, max: policy.max_bytes });
     }
-    Ok(out)
+    let after = f.metadata().map_err(io_err)?;
+    Ok((out, md, after))
 }
 
 /// [`read_file`] as UTF-8 text.

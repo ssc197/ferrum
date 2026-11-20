@@ -254,9 +254,12 @@ pub enum Removal {
     Gone,
     /// Already gone (somebody else removed it).
     Missing,
-    /// Windows: delete pending (another handle is open) or a sharing violation: it goes when
-    /// the last handle closes; its folder is removed by a later scan.
+    /// Windows: delete pending (another handle is open): it goes when the last handle
+    /// closes; its folder is removed by a later scan.
     Pending,
+    /// Windows: a sharing / lock violation — another window has it open.
+    /// Nothing is pending: it was KEPT, in use by another window (counted as such).
+    InUse,
     Failed,
 }
 
@@ -271,7 +274,10 @@ pub fn classify_removal(kind: io::ErrorKind, raw: Option<i32>, windows: bool) ->
     if kind == io::ErrorKind::NotFound {
         return Removal::Missing;
     }
-    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY)) {
+    if windows && matches!(raw, Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) {
+        return Removal::InUse;
+    }
+    if windows && matches!(raw, Some(ERROR_DELETE_PENDING | ERROR_DIR_NOT_EMPTY)) {
         return Removal::Pending;
     }
     // ACCESS_DENIED (a read-only attribute, an ACL...) never goes by itself: a failure, and
@@ -343,6 +349,28 @@ pub fn remove_dir_if_empty(d: &Path) {
         // Not empty (another segment, a delete-pending file): it stays.
         Err(e) => log::debug!("journal: keeping {}: {e} ({:?})", d.display(), classify(&e)),
     }
+}
+
+/// A key folder younger than this is never removed by a scan or Delete Recovery Data of
+/// ANOTHER window: the window that created it may be about to create its segment in it
+/// (an empty folder has no file to lock, so its age is the claim).
+pub const YOUNG_DIR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Is the folder `d` younger than [`YOUNG_DIR`] (or its age unknown)? Pure on the metadata
+/// time: `age` None means unknown.
+pub fn is_young(age: Option<std::time::Duration>) -> bool {
+    age.is_none_or(|a| a < YOUNG_DIR)
+}
+
+/// [`remove_dir_if_empty`] for a folder this window did not empty itself (a scan, Delete
+/// Recovery Data): a young one stays (see [`YOUNG_DIR`]).
+pub fn remove_dir_if_empty_and_old(d: &Path) {
+    let age = std::fs::symlink_metadata(d).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+    if is_young(age) {
+        log::debug!("journal: keeping the young folder {}", d.display());
+        return;
+    }
+    remove_dir_if_empty(d);
 }
 
 /// fsync a directory's entries (Unix; NTFS journals metadata itself).
@@ -491,13 +519,22 @@ mod tests {
     #[test]
     fn removal_errors_are_classified() {
         use io::ErrorKind as K;
+        // A scan of another window never removes a young (or undatable) key folder.
+        assert!(is_young(None) && is_young(Some(std::time::Duration::from_secs(1))));
+        assert!(!is_young(Some(YOUNG_DIR)));
+        let t = tempfile::tempdir().unwrap();
+        let young = t.path().join("k");
+        std::fs::create_dir(&young).unwrap();
+        remove_dir_if_empty_and_old(&young);
+        assert!(young.exists(), "a folder created a moment ago stays");
         assert_eq!(classify_removal(K::NotFound, Some(2), true), Removal::Missing);
         assert_eq!(classify_removal(K::PermissionDenied, Some(303), true), Removal::Pending, "delete pending");
-        assert_eq!(classify_removal(K::Other, Some(32), true), Removal::Pending, "sharing violation");
+        assert_eq!(classify_removal(K::Other, Some(32), true), Removal::InUse, "sharing violation: kept, in use by another window (nothing is pending)");
         assert_eq!(classify_removal(K::Other, Some(145), true), Removal::Pending, "folder not empty");
         assert_eq!(classify_removal(K::PermissionDenied, Some(13), false), Removal::Failed);
         assert_eq!(classify_removal(K::PermissionDenied, Some(5), true), Removal::Failed, "ACCESS_DENIED is a reported failure, never 'pending'");
-        assert_eq!(classify_removal(K::Other, Some(33), true), Removal::Pending, "lock violation");
+        assert_eq!(classify_removal(K::Other, Some(33), true), Removal::InUse, "lock violation");
+        assert_eq!(classify_removal(K::Other, Some(32), false), Removal::Failed, "not the Windows table");
         assert_eq!(classify_removal(K::DirectoryNotEmpty, Some(39), false), Removal::Pending);
     }
 

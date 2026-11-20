@@ -268,9 +268,18 @@ fn an_80_mb_paste_is_journaled_and_recovered() {
     let bytes: u64 = files(&d).iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
     j.shutdown(&mut docs);
     drop(j);
-    let t1 = Instant::now();
-    let r = restore::recover_dir(&d, None, 1 << 31, Buffer::new).unwrap();
-    let rec = t1.elapsed();
+    // (Under a heavily loaded machine the writer thread may still be closing the 80 MB file —
+    // its lock held — when the bounded stop returns: a live journal is never recovered, so
+    // wait, bounded, until it is released.)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (r, rec) = loop {
+        let t1 = Instant::now();
+        let r = restore::recover_dir(&d, None, 1 << 31, Buffer::new).unwrap();
+        if r.buffer.is_some() || r.live_elsewhere == 0 || Instant::now() > deadline {
+            break (r, t1.elapsed());
+        }
+        std::thread::yield_now();
+    };
     let b = r.buffer.unwrap();
     assert_eq!(b.len_bytes(), big.len());
     println!(

@@ -720,17 +720,15 @@ impl Workbench {
                 log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
                 continue;
             }
-            let ext_changed = old.extension() != new.extension() || old.file_name() != new.file_name();
-            self.docs.rebind(id, &new);
-            self.journal.rebound(&mut self.docs, id);
-            if let Some(w) = &self.watcher {
-                w.unwatch_file(&old);
-                w.watch_file(&new);
-            }
-            if ext_changed {
-                self.docs.detect_language(id);
-            }
             let (old_h, new_h) = (crate::host::HostPath::Local(old.clone()), crate::host::HostPath::Local(new.clone()));
+            // A document being saved is rebound when its save lands (the save writes the
+            // old path): never "clean" at a path that does not hold its text.
+            if self.docs.defer_rebind(id, new_h.clone()) {
+                log::info!("{} moved while it is being saved: rebound when the save lands", old.display());
+                continue;
+            }
+            self.docs.rebind(id, &new);
+            self.finish_local_move(id, &old, &new);
             for c in &mut self.closed_stack {
                 if c.path == old_h {
                     c.path = new_h.clone();
@@ -742,6 +740,99 @@ impl Workbench {
                 }
             }
             self.publish(DocEvent::Renamed { doc: id, old: old_h, new: new_h });
+        }
+    }
+
+    /// The rest of a local move once `id` is bound to `new` (journal, watcher, language).
+    fn finish_local_move(&mut self, id: DocId, old: &Path, new: &Path) {
+        let ext_changed = old.extension() != new.extension() || old.file_name() != new.file_name();
+        self.journal.rebound(&mut self.docs, id);
+        if let Some(w) = &self.watcher {
+            w.unwatch_file(old);
+            w.watch_file(new);
+        }
+        if ext_changed {
+            self.docs.detect_language(id);
+        }
+    }
+
+    /// A move that waited for the save of `doc` was applied by the store (the document is
+    /// bound to its new path now): journal, watcher, language, lists, `Renamed`.
+    pub(crate) fn finish_deferred_move(&mut self, doc: DocId, old: crate::host::HostPath) {
+        let Some(new) = self.docs.get(doc).and_then(|d| d.host_path()) else { return };
+        match (&old, &new) {
+            (crate::host::HostPath::Local(o), crate::host::HostPath::Local(n)) => {
+                let (o, n) = (o.clone(), n.clone());
+                self.finish_local_move(doc, &o, &n);
+                for r in &mut self.recent_files {
+                    if *r == o {
+                        *r = n.clone();
+                    }
+                }
+            }
+            _ => {
+                self.journal.rebound(&mut self.docs, doc);
+                if old.file_name() != new.file_name() {
+                    self.docs.detect_language(doc);
+                }
+            }
+        }
+        for c in &mut self.closed_stack {
+            if c.path == old {
+                c.path = new.clone();
+            }
+        }
+        self.publish(DocEvent::Renamed { doc, old, new });
+    }
+
+    /// A save of `doc` completed for a path it is no longer bound to (it was renamed /
+    /// moved / rebound while being written): it is NOT clean, its journal stays, and the
+    /// file written (`saved_to`) is left as it is — never deleted automatically. Told once;
+    /// the follow-ups queued on that save (close, quit) stop like after a failed save.
+    pub(crate) fn saved_elsewhere(&mut self, cx: &mut Cx, doc: DocId, saved_to: Option<crate::host::HostPath>) {
+        self.save_kinds.remove(&doc);
+        self.after_save.retain(|(d, _)| *d != doc);
+        self.pending_quit = false;
+        self.pending_close_all = None;
+        let now = self.docs.get(doc).map(|d| d.title()).unwrap_or_default();
+        let name = |p: &crate::host::HostPath| p.file_name().unwrap_or_default();
+        let to = saved_to.as_ref().map(name).unwrap_or_default();
+        let moved = saved_to.as_ref().is_some_and(|p| Some(p) != self.docs.get(doc).and_then(|d| d.host_path()).as_ref());
+        let msg = super::saved_elsewhere_message(&to, &now, moved && to != now);
+        log::warn!("{msg}");
+        self.toasts.push_keyed(&format!("save.elsewhere.{doc}"), Level::Warning, &msg, Vec::new(), true);
+        cx.request_redraw();
+    }
+
+    /// "Revert File" of `doc` (the command; "Revert Again"): registered as the user's press
+    /// for the document AT THIS VERSION (the only one its recovery data may go for), then
+    /// the asynchronous re-read (`DocStore::revert`).
+    pub fn revert_doc(&mut self, doc: DocId) {
+        if !self.docs.get(doc).is_some_and(|d| d.is_file()) {
+            return;
+        }
+        self.toasts.dismiss_key(&format!("revert.stale.{doc}"));
+        self.journal.revert_pressed(&self.docs, doc);
+        if let Err(why) = self.docs.revert(doc) {
+            self.journal.expire_revert(doc);
+            self.revert_failed(doc, &why);
+        }
+    }
+
+    /// Writes that waited for a re-read / revert of their document: run once it landed
+    /// (conflict check first, as after a save hook).
+    pub(crate) fn run_queued_writes(&mut self, cx: &mut Cx) {
+        let ready: Vec<DocId> = self.queued_writes.keys().copied().filter(|d| !self.docs.reload_pending(*d)).collect();
+        for id in ready {
+            let Some(req) = self.queued_writes.remove(&id) else { continue };
+            if self.docs.get(id).is_none() {
+                continue;
+            }
+            if self.docs.get(id).is_some_and(|d| d.conflict) && req.target.is_none() {
+                self.ask_conflict(cx, id, req.kind, None, req.opts);
+                continue;
+            }
+            self.write_doc(cx, id, req);
         }
     }
 
@@ -782,6 +873,10 @@ impl Workbench {
                 && other != id
             {
                 log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
+                continue;
+            }
+            // Rebound when its save lands (see `files_moved`).
+            if self.docs.defer_rebind(id, new.clone()) {
                 continue;
             }
             let ext_changed = old.file_name() != new.file_name();
@@ -953,6 +1048,17 @@ impl Workbench {
     }
 
     fn write_doc(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
+        // A re-read or Revert of this document is outstanding: the write
+        // WAITS for it to land (then runs, `run_queued_writes`): command order is kept (Revert
+        // then Save saves the reverted text) and a revert never lands over a save. Auto-save
+        // simply skips (it runs again on the next trigger).
+        if self.docs.reload_pending(doc_id) {
+            if req.kind.silent() {
+                return false;
+            }
+            self.queued_writes.insert(doc_id, req);
+            return true;
+        }
         // The Save As target's editor is checked again NOW (it may have become dirty
         // while the save waited after the confirmation, e.g. for format-on-save): a dirty
         // editor there is never closed without asking.
@@ -1324,6 +1430,7 @@ impl Workbench {
     /// and stop pending quit / close-all flows.
     pub fn save_cancelled(&mut self, doc_id: DocId) {
         self.save_requests.remove(&doc_id);
+        self.queued_writes.remove(&doc_id);
         self.after_save.retain(|(d, _)| *d != doc_id);
         self.pending_quit = false;
         self.pending_close_all = None;
@@ -1387,7 +1494,7 @@ impl Workbench {
         if !self.pending_quit && self.pending_close_all.is_none() {
             return;
         }
-        let busy = self.docs.iter().any(|d| d.saving.is_some()) || !self.save_requests.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
+        let busy = self.docs.iter().any(|d| d.saving.is_some()) || !self.save_requests.is_empty() || !self.queued_writes.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
         if busy {
             return;
         }
