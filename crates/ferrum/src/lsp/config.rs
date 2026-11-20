@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(scoped.initialization_options, Some(json!({"w": 1})));
         // The manager picks by root.
         let mut m = ferrum_lsp::LspManager::new(t.base.clone(), std::sync::Arc::new(|| {}));
-        m.set_configs_scoped(t.base.clone(), t.scoped.clone());
+        m.set_configs_scoped(t.base.clone(), t.scoped.iter().filter_map(|(p, c)| Some((p.as_local()?.to_path_buf(), c.clone()))).collect());
         assert_eq!(rust(m.configs_for(&ws.join("crate"))).command, "ws-ra");
         assert_eq!(rust(m.configs_for(d.path())).command, "user-ra");
         assert_eq!(rust(m.configs_for(&d.path().join("elsewhere"))).command, "user-ra");
@@ -407,7 +407,7 @@ mod tests {
                 let t = configuration(&s, Some(&HostPath::Local(ws.clone())));
                 assert!(!has_tag(&t.base, "WS"), "round {round}: servers outside the folder");
                 let mgr_root_inside = ws.join("crate");
-                let scoped = t.scoped.iter().find(|(p, _)| mgr_root_inside.starts_with(p)).map(|(_, v)| v.clone()).unwrap();
+                let scoped = t.scoped.iter().find(|(p, _)| p.as_local().is_some_and(|p| mgr_root_inside.starts_with(p))).map(|(_, v)| v.clone()).unwrap();
                 assert!(has_tag(&scoped, "USER") || has_tag(&scoped, "WS"));
             }
         }

@@ -692,6 +692,12 @@ fn removes_repository(op: &HostOp, roots: &[HostPath]) -> Option<String> {
     })
 }
 
+#[cfg(test)]
+fn removes_repository_local(op: &fsops::ResourceOp, roots: &[PathBuf]) -> Option<String> {
+    let roots: Vec<HostPath> = roots.iter().cloned().map(HostPath::Local).collect();
+    removes_repository(&HostOp::Local(op.clone()), &roots)
+}
+
 /// [`removes_repository`] for a remote operation: lexical (the target is `<root>/.git`, in
 /// any letter case, or a folder containing it).
 fn removes_remote_repository(op: &ferrum_remote::RemoteResourceOp, roots: &[HostPath]) -> Option<String> {
@@ -1823,20 +1829,20 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("evil")).unwrap();
         let roots = vec![root.clone()];
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join(".git"), true), &roots).is_some());
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join(".GIT"), true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join(".git"), true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join(".GIT"), true), &roots).is_some());
         let create = |p: PathBuf, overwrite| ResourceOp::Create { path: p, overwrite, ignore_if_exists: false };
-        assert!(removes_repository(&create(root.join(".git"), true), &roots).is_some());
-        assert!(removes_repository(&create(root.join(".Git"), true), &roots).is_some());
+        assert!(removes_repository_local(&create(root.join(".git"), true), &roots).is_some());
+        assert!(removes_repository_local(&create(root.join(".Git"), true), &roots).is_some());
         // Replacing a folder that contains the repository.
-        assert!(removes_repository(&rename(&root.join("evil"), &root, true), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root, true), &roots).is_some());
         // Not refused: no overwrite, other targets, a file inside .git (that one is confirmed).
-        assert!(removes_repository(&rename(&root.join("evil"), &root.join("other"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join(".git/hooks/pre-commit"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join("a.rs"), true), &roots).is_none());
-        assert!(removes_repository(&create(root.join(".gitignore"), true), &roots).is_none());
+        assert!(removes_repository_local(&rename(&root.join("evil"), &root.join("other"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join(".git/hooks/pre-commit"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join("a.rs"), true), &roots).is_none());
+        assert!(removes_repository_local(&create(root.join(".gitignore"), true), &roots).is_none());
         // Moving the repository away stays refused.
-        assert!(removes_repository(&rename(&root.join(".git"), &root.join("moved"), false), &roots).is_some());
+        assert!(removes_repository_local(&rename(&root.join(".git"), &root.join("moved"), false), &roots).is_some());
     }
 
     /// Review ce_h: the git directory a `.git` file names and a configured `core.hooksPath`
@@ -1848,26 +1854,26 @@ mod tests {
         let root = ferrum_platform::paths::canonicalize(d.path()).unwrap();
         let roots = vec![root.clone()];
         // Plain directory: any case.
-        assert!(in_sensitive_dir(&root.join(".GIT/hooks/pre-commit"), &roots));
-        assert!(in_sensitive_dir(&root.join(".VsCode/settings.json"), &roots));
-        assert!(!in_sensitive_dir(&root.join("src/.github/x"), &roots));
+        assert!(in_sensitive_dir_local(&root.join(".GIT/hooks/pre-commit"), &roots));
+        assert!(in_sensitive_dir_local(&root.join(".VsCode/settings.json"), &roots));
+        assert!(!in_sensitive_dir_local(&root.join("src/.github/x"), &roots));
         // `.git` is a FILE naming the real directory (worktree / submodule layout).
         std::fs::create_dir_all(root.join("gd/hooks")).unwrap();
         std::fs::write(root.join(".git"), "gitdir: gd\n").unwrap();
-        assert!(in_sensitive_dir(&root.join("gd/hooks/pre-commit"), &roots), "the real git dir");
-        assert!(in_sensitive_dir(&root.join("gd/config"), &roots));
-        assert!(!in_sensitive_dir(&root.join("src/main.rs"), &roots));
+        assert!(in_sensitive_dir_local(&root.join("gd/hooks/pre-commit"), &roots), "the real git dir");
+        assert!(in_sensitive_dir_local(&root.join("gd/config"), &roots));
+        assert!(!in_sensitive_dir_local(&root.join("src/main.rs"), &roots));
         // core.hooksPath inside the workspace (in the real git dir's config).
         std::fs::create_dir_all(root.join("tools/hooks")).unwrap();
         std::fs::write(root.join("gd/config"), "[core]\n\thooksPath = tools/hooks\n").unwrap();
-        assert!(in_sensitive_dir(&root.join("tools/hooks/pre-commit"), &roots), "configured hooks dir");
-        assert!(!in_sensitive_dir(&root.join("tools/other.sh"), &roots));
+        assert!(in_sensitive_dir_local(&root.join("tools/hooks/pre-commit"), &roots), "configured hooks dir");
+        assert!(!in_sensitive_dir_local(&root.join("tools/other.sh"), &roots));
         // Same through a normal `.git` directory's config.
         let d2 = tempfile::tempdir().unwrap();
         let r2 = ferrum_platform::paths::canonicalize(d2.path()).unwrap();
         std::fs::create_dir_all(r2.join(".git")).unwrap();
         std::fs::write(r2.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n[core]\n\thookspath = \"ci/hooks\"\n").unwrap();
-        assert!(in_sensitive_dir(&r2.join("ci/hooks/post-merge"), std::slice::from_ref(&r2)));
+        assert!(in_sensitive_dir_local(&r2.join("ci/hooks/post-merge"), std::slice::from_ref(&r2)));
         assert_eq!(hooks_path_of("[remote \"core\"]\n\thooksPath = x\n"), None);
         assert_eq!(hooks_path_of("[core]\n\thooksPath = a\n"), Some("a".to_string()));
     }
