@@ -1192,8 +1192,9 @@ impl ClaudeBridge {
             tool_call["locations"] = json!(locs);
         }
         let suppress = req.get("suppress_always_allow_rule").and_then(Value::as_bool).unwrap_or(false);
+        let _ = request_kind;
         let ctx = RememberCtx {
-            request_kind,
+            request_tool: &tool_name,
             cwd: &s.cwd,
             roots: &roots,
             project_settings: !self.cfg.limits.user_settings_only,

@@ -51,12 +51,27 @@ pub fn tool_kind(name: &str) -> &'static str {
         "Read" => "read",
         "LS" | "Glob" | "Grep" => "search",
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
-        "Bash" | "BashOutput" | "KillShell" | "KillBash" => "execute",
+        // every tool of the installed CLI that runs commands or code (2.1.329)
+        "Bash" | "BashOutput" | "KillShell" | "KillBash" | "PowerShell" | "Monitor" | "REPL" | "Workflow" | "Skill" | "TaskOutput" | "SlashCommand" => "execute",
         "WebFetch" | "WebSearch" => "fetch",
         "Task" | "Agent" => "think",
         "ExitPlanMode" | "EnterPlanMode" => "switch_mode",
         _ => "other",
     }
+}
+
+/// Tools Ferrum knows NOT to run commands or code (an allow-list: exact names only). For
+/// "Always allow" every other tool (an unknown one, an MCP tool, a case or spacing variant
+/// of a known name) counts as executing: no tool-wide rule, no mode or directory grant.
+pub fn known_non_executing(name: &str) -> bool {
+    matches!(name, "Read" | "LS" | "Glob" | "Grep" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "WebFetch" | "WebSearch")
+}
+
+/// A tool name as Claude Code spells its tools (`Bash`, `mcp__server__tool`): letters,
+/// digits, `_`, `-`. Anything else (`Bash `, `Bash(*)`) is not a name Ferrum can show
+/// truthfully as one tool.
+pub fn plain_tool_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `Some(reason)` when a permission request's input cannot be passed to the client in full
@@ -379,7 +394,7 @@ pub fn map_tool_use_with(id: &str, name: &str, input: &Value, cwd: &Path, parent
             notes.push(format!("Notebook cell {cell} ({mode}{}): the diff is of that cell only, not the notebook file.", s(input, "cell_type").map(|t| format!(", {}", cap(t, 20))).unwrap_or_default()));
             ("edit", format!("Edit notebook {} cell {cell} ({mode})", p.display()))
         }
-        "Bash" => {
+        "Bash" | "PowerShell" => {
             let cmd = s(input, "command").unwrap_or("");
             if let Some(d) = s(input, "description").filter(|d| !d.is_empty()) {
                 content.push(text_content(&cap(d, 4096)));

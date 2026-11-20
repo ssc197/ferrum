@@ -182,6 +182,8 @@ impl Cgroup {
                 unsafe {
                     libc::kill(p, libc::SIGKILL);
                 }
+                #[cfg(not(unix))]
+                let _ = p;
             }
         }
         let end = Instant::now() + Duration::from_millis(500);
