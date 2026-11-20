@@ -158,8 +158,19 @@ impl H {
         std::fs::read_to_string(&self.log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
+    /// The fake CLI received a line matching `pred` (lines reach it through its own writer
+    /// thread: waits, spinning without a sleep, up to 5 s).
     fn cli_got(&self, pred: impl Fn(&Value) -> bool) -> bool {
-        self.cli_log().iter().filter_map(|l| l.get("in")).any(pred)
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.cli_log().iter().filter_map(|l| l.get("in")).any(&pred) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::yield_now();
+        }
     }
 
     fn launches(&self) -> Vec<Vec<String>> {
@@ -227,10 +238,10 @@ fn edit_with_permission_allow() {
     let facts = p.facts.join("\n");
     assert!(facts.contains("a.txt"), "{facts}");
     let labels: Vec<&str> = p.options.iter().map(|o| o.label.as_str()).collect();
-    assert!(labels.iter().any(|l| l.contains("Always allow Edit for this session")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.contains("Always allow every Edit call for this session")), "{labels:?}");
     // the card belongs to the tool call the transcript shows, with its diff
     let tc = h.rt.session(&sid).unwrap().tool_calls.get("toolu_e1").cloned().expect("tool call row");
-    assert!(matches!(&tc.content.as_ref().unwrap()[0], ferrum_agent::protocol::ToolContent::Diff { new_text, .. } if new_text == "goodbye"));
+    assert!(matches!(&tc.content.as_ref().unwrap()[0], ferrum_agent::protocol::ToolContent::Diff { new_text, .. } if new_text == "goodbye world\n"), "the whole file, read by Ferrum: {:?}", tc.content);
     assert_eq!(std::fs::read_to_string(h.root.join("a.txt")).unwrap(), "hello world\n", "nothing happens before the answer");
     h.answer(&p, "allow");
     let (stop, err) = h.turn_end();

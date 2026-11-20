@@ -113,7 +113,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, ..Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

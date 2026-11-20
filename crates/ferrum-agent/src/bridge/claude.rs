@@ -24,6 +24,8 @@
 
 pub mod launch;
 pub mod prompt;
+pub mod raw;
+pub mod remember;
 pub mod seam;
 pub mod tools;
 
@@ -32,8 +34,11 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
+
+use crate::bridge::paths::{self, FileView};
 
 pub use super::LaunchSpec;
 use self::launch::{CliFeatures, LaunchFor, LaunchLimits, Mode, offered_modes, plan_launch, sign_in_hint};
@@ -55,6 +60,7 @@ pub enum ClaudeOut {
     /// connection ends.
     CloseChild { child: ChildId },
 }
+use self::remember::{RememberCtx, remembered};
 use self::tools::{Mapped, cap, map_tool_result, map_tool_use, one_line, result_text, strip_ansi};
 
 /// JSON-RPC error codes (same values as `crate::jsonrpc::codes`).
@@ -92,13 +98,29 @@ pub struct ClaudeConfig {
     /// Seed for session ids (the caller passes something unpredictable, e.g. time ^ pid).
     pub seed: u64,
     /// Live `claude` processes kept per connection (idle ones beyond this are closed and
-    /// resumed on their next prompt).
+    /// resumed on their next prompt; closing ones count until they are gone).
     pub max_live_children: usize,
+    /// Keep the CLI's destination of an "Always allow" suggestion that persists beyond the
+    /// session (user setting `ferrum.agent.claude.allowPersistentRules`, default false:
+    /// such suggestions are kept for the session only).
+    pub allow_persistent_rules: bool,
+    /// How old text is read for diffs (default: the session's workspace roots).
+    pub file_view: Arc<dyn FileView>,
 }
 
 impl ClaudeConfig {
     pub fn new(program: PathBuf, features: CliFeatures, seed: u64) -> ClaudeConfig {
-        ClaudeConfig { program, features, limits: LaunchLimits::default(), initial_mode: Mode::Ask, model: None, seed, max_live_children: 3 }
+        ClaudeConfig {
+            program,
+            features,
+            limits: LaunchLimits::default(),
+            initial_mode: Mode::Ask,
+            model: None,
+            seed,
+            max_live_children: 3,
+            allow_persistent_rules: false,
+            file_view: Arc::new(paths::RootsFileView),
+        }
     }
 }
 
@@ -110,13 +132,15 @@ pub struct ClaudeOptions {
     pub mode: Option<String>,
     /// Model of new sessions (`None` = Claude Code's default).
     pub model: Option<String>,
+    /// USER setting `ferrum.agent.claude.allowPersistentRules` (default false).
+    pub allow_persistent_rules: bool,
 }
 
 /// Start a Claude Code connection from the registry's spawn spec for the user's own
 /// `claude` (`spec.program`): the returned transport speaks ACP; one `claude` child per
 /// session is started from `spec` (environment, cwd, reaper); the CLI's features are read
-/// from `claude --help` on a short-lived thread first.
-pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, max_line: usize) -> anyhow::Result<crate::transport::Transport> {
+/// from `claude --help` on the connection's writer thread first (or the probe cache).
+pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, view: Option<Arc<dyn FileView>>, max_line: usize) -> anyhow::Result<crate::transport::Transport> {
     if !spec.program.is_absolute() {
         anyhow::bail!("the claude program must be an absolute path: {}", spec.program.display());
     }
@@ -124,6 +148,10 @@ pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, max_line:
     cfg.limits = opts.limits.clone();
     cfg.initial_mode = opts.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Ask);
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
+    cfg.allow_persistent_rules = opts.allow_persistent_rules;
+    if let Some(v) = view {
+        cfg.file_view = v;
+    }
     let (t, _) = seam::transport(spec.clone(), cfg, true, max_line.max(seam::MAX_CHILD_LINE))?;
     Ok(t)
 }
@@ -140,6 +168,10 @@ pub struct Counters {
     pub stray_lines: u64,
     pub ignored_client: u64,
     pub unknown_control_responses: u64,
+    /// Unknown messages that looked like requests (answered with an error).
+    pub unknown_requests: u64,
+    /// Permission requests the bridge denied itself (too large, needs an interaction).
+    pub denied_by_bridge: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,8 +181,6 @@ enum Proc {
     /// Spawned; waiting for the answer to our `initialize` control request.
     Starting,
     Ready,
-    /// Closed by the bridge; its exit is expected.
-    Closing,
 }
 
 #[derive(Debug)]
@@ -174,9 +204,14 @@ enum Ctl {
 struct Perm {
     client_id: String,
     tool_use_id: String,
-    input: Value,
-    /// Filtered `permission_suggestions` (echoed back as `updatedPermissions`).
+    /// The `input` exactly as received (echoed byte for byte as `updatedInput`).
+    input_raw: String,
+    /// Rebuilt from exactly what the "Always" label shows (echoed as `updatedPermissions`).
     remember: Vec<Value>,
+    /// The mode an allowed `remember` switches the CLI to.
+    remember_mode: Option<Mode>,
+    /// The mode an allow-once leads to (ExitPlanMode: leaving plan mode).
+    allow_mode: Option<Mode>,
 }
 
 #[derive(Debug)]
@@ -210,6 +245,12 @@ struct Sess {
     commands: Vec<String>,
     notes: Vec<String>,
     last_used: u64,
+    /// Waiting for a process slot or for its previous process to be gone before it starts.
+    waiting_spawn: bool,
+    /// The CLI reported an unattended mode (`bypassPermissions`, `dontAsk`, `auto`).
+    unattended: Option<String>,
+    /// An unknown request from the CLI was noted to the user.
+    noted_unknown: bool,
 }
 
 /// The bridge.
@@ -230,6 +271,12 @@ pub struct ClaudeBridge {
     /// `session/new` requests wait for it.
     features_known: bool,
     waiting_new: Vec<(Value, Value)>,
+    /// Children still alive after the bridge closed them (session close, eviction, a
+    /// stalled child being killed): child -> session. They count toward the live cap and a
+    /// session never resumes while its previous process is here.
+    closing: HashMap<ChildId, String>,
+    /// The tested-version notice was shown on this connection.
+    version_noted: bool,
 }
 
 fn rpc_result(id: &Value, result: Value) -> ClaudeOut {
@@ -269,6 +316,23 @@ fn control_answer(request_id: &str, response: Value) -> String {
     json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } }).to_string()
 }
 
+/// A success control response whose `response` is the given JSON text, used verbatim.
+fn control_answer_raw(request_id: &str, response_json: &str) -> String {
+    format!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{response_json}}}}}"#, json!(request_id))
+}
+
+fn untested_note(v: &str) -> String {
+    format!(
+        "Claude Code {} has not been tested with this Ferrum (tested: {}.{}.{} to {}.{}.x). Ferrum checks the options it needs and continues.",
+        one_line(v, 40),
+        launch::TESTED_MIN.0,
+        launch::TESTED_MIN.1,
+        launch::TESTED_MIN.2,
+        launch::TESTED_MAX.0,
+        launch::TESTED_MAX.1
+    )
+}
+
 fn control_error(request_id: &str, error: &str) -> String {
     json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request_id, "error": error } }).to_string()
 }
@@ -294,6 +358,8 @@ impl ClaudeBridge {
             counters: Counters::default(),
             features_known: true,
             waiting_new: Vec::new(),
+            closing: HashMap::new(),
+            version_noted: false,
         }
     }
 
@@ -379,9 +445,31 @@ impl ClaudeBridge {
 
     // ------------------------------------------------------------------ processes
 
-    /// Start (or restart) the session's process.
+    /// Live children that are not closing.
+    fn running(&self) -> usize {
+        self.sessions.values().filter(|s| s.child.is_some()).count()
+    }
+
+    /// Start (or restart) the session's process: never while its previous process is still
+    /// alive (a resume would race the old process writing its transcript), and while
+    /// closing processes fill the cap, after one of them is gone.
     fn spawn(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
-        self.evict_idle(sid, out);
+        let own_old = self.closing.values().any(|s| s == sid);
+        if !own_old {
+            self.evict_idle(sid, out);
+        }
+        let cap = self.cfg.max_live_children.max(1);
+        let full = self.running() + self.closing.len() >= cap && !self.closing.is_empty();
+        if own_old || full {
+            if let Some(s) = self.sessions.get_mut(sid) {
+                s.waiting_spawn = true;
+                s.proc = Proc::Down;
+            }
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.waiting_spawn = false;
+        }
         let child = self.next_child;
         self.next_child = self.next_child.wrapping_add(1).max(1);
         let ctl = self.ctl_id();
@@ -416,11 +504,12 @@ impl ClaudeBridge {
         out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "initialize" })) });
     }
 
-    /// Close least-recently-used idle processes so at most `max_live_children` run.
+    /// Close least-recently-used idle processes so at most `max_live_children` run
+    /// (closing ones count until they are gone: [`Self::spawn`] waits for them; evicting
+    /// more would not free a slot sooner).
     fn evict_idle(&mut self, keep: &str, out: &mut Vec<ClaudeOut>) {
         loop {
-            let live = self.sessions.values().filter(|s| s.child.is_some() && s.proc != Proc::Closing).count();
-            if live < self.cfg.max_live_children.max(1) {
+            if self.running() < self.cfg.max_live_children.max(1) {
                 return;
             }
             let victim = self
@@ -438,12 +527,28 @@ impl ClaudeBridge {
                 .min_by_key(|s| s.last_used)
                 .map(|s| s.id.clone());
             let Some(v) = victim else { return };
-            if let Some(s) = self.sessions.get_mut(&v)
-                && let Some(c) = s.child
-            {
-                s.proc = Proc::Closing;
-                out.push(ClaudeOut::CloseChild { child: c });
-            }
+            self.close_session_child(&v, out);
+        }
+    }
+
+    /// Close the session's process (it is resumed on the next prompt): it stays in
+    /// `closing` until its exit arrives (the seam kills it after the grace period).
+    fn close_session_child(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
+        if let Some(s) = self.sessions.get_mut(sid)
+            && let Some(c) = s.child.take()
+        {
+            s.proc = Proc::Down;
+            self.closing.insert(c, sid.to_string());
+            out.push(ClaudeOut::CloseChild { child: c });
+        }
+    }
+
+    /// A closing process is gone: start the sessions that waited for a slot or for it.
+    fn start_waiting(&mut self, out: &mut Vec<ClaudeOut>) {
+        let mut waiting: Vec<(u64, String)> = self.sessions.values().filter(|s| s.waiting_spawn && s.child.is_none()).map(|s| (s.last_used, s.id.clone())).collect();
+        waiting.sort();
+        for (_, sid) in waiting {
+            self.spawn(&sid, out);
         }
     }
 
@@ -518,7 +623,18 @@ impl ClaudeBridge {
             let text: String = sp.get("content").and_then(Value::as_array)?.iter().filter_map(|b| str_of(b, "text")).collect::<Vec<_>>().join("\n");
             (!text.trim().is_empty()).then(|| cap(&text, 64 * 1024))
         });
+        // Limits on, or the agent does not start: never spawn without them.
+        if let Some(why) = launch::limits_refusal(&self.cfg.features, &self.cfg.limits) {
+            return out.push(rpc_error(&id, code::INTERNAL_ERROR, why));
+        }
         let mut notes = Vec::new();
+        if let Some(v) = self.cfg.features.version.clone()
+            && !launch::version_tested(&v)
+            && !self.version_noted
+        {
+            self.version_noted = true;
+            notes.push(untested_note(&v));
+        }
         if !self.cfg.features.detected {
             notes.push("Ferrum could not read `claude --help`; it assumed the options of Claude Code 2.1.329. If this Claude Code is much older, some launch limits may not apply.".to_string());
         }
@@ -552,6 +668,9 @@ impl ClaudeBridge {
                 commands: Vec::new(),
                 notes,
                 last_used: self.tick,
+                waiting_spawn: false,
+                unattended: None,
+                noted_unknown: false,
             },
         );
         self.spawn(&sid, out);
@@ -571,18 +690,21 @@ impl ClaudeBridge {
         if s.turn.is_some() || s.queued.is_some() {
             return out.push(rpc_error(&id, code::INVALID_REQUEST, "Claude Code is still working on the previous prompt"));
         }
+        if let Some(m) = &s.unattended {
+            return out.push(rpc_error(
+                &id,
+                code::INTERNAL_ERROR,
+                format!("Claude Code is in the unattended mode `{m}` (it acts without asking); Ferrum asked it to return to Ask and holds the prompt. Send it again when the mode shows Ask."),
+            ));
+        }
         match s.proc {
             Proc::Ready => self.send_prompt(&sid, id, blocks, out),
             Proc::Starting => s.queued = Some((id, blocks)),
-            Proc::Down | Proc::Closing => {
-                // A Closing child is replaced: its exit is expected and ignored.
-                if s.proc == Proc::Closing
-                    && let Some(c) = s.child.take()
-                {
-                    self.children.remove(&c);
-                }
+            Proc::Down => {
                 s.queued = Some((id, blocks));
-                self.spawn(&sid, out);
+                if !s.waiting_spawn {
+                    self.spawn(&sid, out);
+                }
             }
         }
     }
@@ -600,7 +722,7 @@ impl ClaudeBridge {
                 s.controls.insert(ctl.clone(), Ctl::SetMode { req: Some(id), mode });
                 out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": mode.id() })) });
             }
-            (false, _) if s.proc == Proc::Down || s.proc == Proc::Closing => {
+            (false, _) if s.proc == Proc::Down => {
                 // Applies at the next launch (a launch argument).
                 s.mode = mode;
                 out.push(rpc_result(&id, json!({})));
@@ -634,11 +756,9 @@ impl ClaudeBridge {
     fn session_close(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
         self.cancel_turn(&sid, out);
+        self.close_session_child(&sid, out);
         if let Some(mut s) = self.sessions.remove(&sid) {
             self.end_session_waits(&mut s, "the session was closed", out);
-            if let Some(c) = s.child {
-                out.push(ClaudeOut::CloseChild { child: c });
-            }
         }
         out.push(rpc_result(&id, json!({})));
     }
@@ -682,19 +802,37 @@ impl ClaudeBridge {
         let Some(child) = s.child else { return out };
         let outcome = result.and_then(|r| r.get("outcome"));
         let selected = outcome.filter(|o| str_of(o, "outcome") == Some("selected")).and_then(|o| str_of(o, "optionId"));
-        let answer = match selected {
-            Some("allow") => json!({ "behavior": "allow", "updatedInput": perm.input, "toolUseID": perm.tool_use_id, "decisionClassification": "user_temporary" }),
-            Some("allow_always") if !perm.remember.is_empty() => json!({
-                "behavior": "allow",
-                "updatedInput": perm.input,
-                "updatedPermissions": perm.remember,
-                "toolUseID": perm.tool_use_id,
-                "decisionClassification": "user_permanent"
-            }),
-            Some("reject") => deny("The user denied this in the editor.", false, &perm.tool_use_id),
-            _ => deny("The request was not approved.", false, &perm.tool_use_id),
+        // `updatedInput` is the input EXACTLY as received (raw text, byte for byte): what
+        // runs is what was shown. Claude Code requires no field changed.
+        let tuid = json!(perm.tool_use_id).to_string();
+        let (line, new_mode) = match selected {
+            Some("allow") => (
+                control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{},"toolUseID":{tuid},"decisionClassification":"user_temporary"}}"#, perm.input_raw)),
+                perm.allow_mode,
+            ),
+            Some("allow_always") if !perm.remember.is_empty() => (
+                control_answer_raw(
+                    &rid,
+                    &format!(
+                        r#"{{"behavior":"allow","updatedInput":{},"updatedPermissions":{},"toolUseID":{tuid},"decisionClassification":"user_permanent"}}"#,
+                        perm.input_raw,
+                        Value::Array(perm.remember.clone())
+                    ),
+                ),
+                perm.remember_mode.or(perm.allow_mode),
+            ),
+            Some("reject") => (control_answer(&rid, deny("The user denied this in the editor.", false, &perm.tool_use_id)), None),
+            _ => (control_answer(&rid, deny("The request was not approved.", false, &perm.tool_use_id)), None),
         };
-        out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, answer) });
+        out.push(ClaudeOut::ToChild { child, line });
+        // the CLI switches its mode with this allow (a `setMode` suggestion, leaving plan
+        // mode): Ferrum shows the mode it switches to at once
+        if let Some(m) = new_mode
+            && m != s.mode
+        {
+            s.mode = m;
+            out.push(update(&sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": m.id() })));
+        }
         out
     }
 
@@ -707,12 +845,10 @@ impl ClaudeBridge {
             if s.pending_new.as_ref() == Some(target) {
                 // The client gave up waiting for the session: drop it.
                 out.push(rpc_error(target, code::REQUEST_CANCELLED, "cancelled"));
+                self.close_session_child(&sid, &mut out);
                 if let Some(mut s) = self.sessions.remove(&sid) {
                     s.pending_new = None;
                     self.end_session_waits(&mut s, "cancelled", &mut out);
-                    if let Some(c) = s.child {
-                        out.push(ClaudeOut::CloseChild { child: c });
-                    }
                 }
                 return out;
             }
@@ -750,7 +886,7 @@ impl ClaudeBridge {
         };
         match str_of(&v, "type").unwrap_or("") {
             "control_response" => self.cli_control_response(sid, &v, &mut out),
-            "control_request" => self.cli_control_request(sid, &v, &mut out),
+            "control_request" => self.cli_control_request(sid, &v, line, &mut out),
             "control_cancel_request" => self.cli_control_cancel(sid, &v, &mut out),
             "system" => self.cli_system(sid, &v, &mut out),
             "stream_event" => self.cli_stream_event(sid, &v, &mut out),
@@ -759,9 +895,34 @@ impl ClaudeBridge {
             "result" => self.cli_result(sid, &v, &mut out),
             // Known and deliberately ignored (auth_status can carry account details).
             "keep_alive" | "auth_status" | "rate_limit_event" | "tool_progress" | "tool_use_summary" | "prompt_suggestion" => {}
-            _ => self.counters.unknown_messages += 1,
+            other => {
+                // A message that expects a reply is never silently dropped: it is refused
+                // (the CLI does not wait forever) and noted once to the user.
+                let rid = str_of(&v, "request_id").or_else(|| str_of(&v, "id")).filter(|r| !r.is_empty() && r.len() <= 256).map(str::to_string);
+                match rid {
+                    Some(rid) => {
+                        self.counters.unknown_requests += 1;
+                        let what = one_line(other, 60);
+                        if let Some(child) = self.sessions.get(sid).and_then(|s| s.child) {
+                            out.push(ClaudeOut::ToChild { child, line: control_error(&rid, &format!("Ferrum does not support the request `{what}`")) });
+                        }
+                        self.note_unknown(sid, &what, &mut out);
+                    }
+                    None => self.counters.unknown_messages += 1,
+                }
+            }
         }
         out
+    }
+
+    /// Once per session: Claude Code asked for something this Ferrum does not support.
+    fn note_unknown(&mut self, sid: &str, what: &str, out: &mut Vec<ClaudeOut>) {
+        if let Some(s) = self.sessions.get_mut(sid)
+            && !s.noted_unknown
+        {
+            s.noted_unknown = true;
+            out.push(notice(sid, &format!("Claude Code sent a request this Ferrum does not support (`{what}`); Ferrum refused it. Further ones are refused without a notice.")));
+        }
     }
 
     fn cli_control_response(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
@@ -807,14 +968,17 @@ impl ClaudeBridge {
             Ctl::Interrupt => {}
             Ctl::SetMode { req, mode } => {
                 if ok {
+                    // every mode the CLI confirms is shown as the current mode
                     s.mode = mode;
-                    match req {
-                        Some(id) => out.push(rpc_result(&id, json!({}))),
-                        // the client gave up waiting; keep it in sync anyway
-                        None => out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode.id() }))),
+                    s.unattended = None;
+                    if let Some(id) = req {
+                        out.push(rpc_result(&id, json!({})));
                     }
+                    out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode.id() })));
                 } else if let Some(id) = req {
                     out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not switch to {}: {}", mode.name(), err())));
+                } else if s.unattended.is_some() {
+                    out.push(notice(sid, &format!("DANGER: Claude Code refused to leave its unattended mode ({}). Stop the chat (close it) if that is not what you want.", err())));
                 }
             }
             Ctl::SetModel { req, model } => {
@@ -854,7 +1018,14 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_control_request(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
+    /// Deny a permission request without asking (it cannot be shown truthfully), say why.
+    fn bridge_deny(&mut self, sid: &str, child: ChildId, rid: &str, tool_use_id: &str, tool: &str, why: &str, out: &mut Vec<ClaudeOut>) {
+        self.counters.denied_by_bridge += 1;
+        out.push(ClaudeOut::ToChild { child, line: control_answer(rid, deny(&format!("Ferrum denied this without asking the user: {why}."), false, tool_use_id)) });
+        out.push(notice(sid, &format!("Ferrum denied Claude Code's {} request without asking: {why}.", one_line(tool, 80))));
+    }
+
+    fn cli_control_request(&mut self, sid: &str, v: &Value, line: &str, out: &mut Vec<ClaudeOut>) {
         let Some(rid) = str_of(v, "request_id").filter(|r| !r.is_empty() && r.len() <= 256).map(str::to_string) else {
             self.counters.invalid_lines += 1;
             return;
@@ -865,6 +1036,7 @@ impl ClaudeBridge {
             self.counters.unknown_control_requests += 1;
             let what = one_line(str_of(&req, "subtype").unwrap_or("?"), 60);
             out.push(ClaudeOut::ToChild { child, line: control_error(&rid, &format!("Ferrum does not support the control request `{what}`")) });
+            self.note_unknown(sid, &what, out);
             return;
         }
         let tool_name = str_of(&req, "tool_name").unwrap_or("").to_string();
@@ -879,23 +1051,100 @@ impl ClaudeBridge {
             out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("The user stopped the turn.", true, &tool_use_id)) });
             return;
         }
-        // The tool call the card belongs to (announced first so the transcript has it).
-        let parent = None;
-        self.announce_tool(sid, &tool_use_id, &tool_name, &input, parent, out);
-        let Some(s) = self.sessions.get_mut(sid) else { return };
-        let mut tool_call = match map_tool_use(&tool_use_id, &tool_name, &input, &s.cwd, parent) {
-            Mapped::Call { fields, .. } => fields,
+        if let Some(m) = s.unattended.clone() {
+            return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, &format!("Claude Code is in the unattended mode `{m}`, which Ferrum did not choose"), out);
+        }
+        // What is allowed is exactly what was shown: the input travels back byte for byte,
+        // and only an input the client can show in full is ever asked about.
+        let input_raw = match raw::raw_member(line, &["request", "input"]).filter(|r| r.starts_with('{')) {
+            Some(r) => r.to_string(),
+            None => {
+                return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, "its input is missing, not an object, or repeats a key (it cannot be shown unambiguously)", out);
+            }
+        };
+        if let Some(why) = tools::input_too_large(&tool_name, &input) {
+            return self.bridge_deny(sid, child, &rid, &tool_use_id, &tool_name, &why, out);
+        }
+        if req.get("requires_user_interaction").and_then(Value::as_bool) == Some(true) {
+            // the approval card IS the interaction (e.g. a question to answer): Ferrum
+            // cannot present it, and never answers it by itself
+            return self.bridge_deny(
+                sid,
+                child,
+                &rid,
+                &tool_use_id,
+                &tool_name,
+                "it needs an interaction Ferrum cannot present (answer it in Claude Code itself, in a terminal)",
+                out,
+            );
+        }
+        let agent = str_of(&req, "agent_id").map(|a| one_line(a, 80));
+        let mcp = req.get("mcp_server").map(|m| (one_line(str_of(m, "name").unwrap_or("?"), 80), one_line(str_of(m, "source").unwrap_or("unknown source"), 40)));
+        let roots: Vec<PathBuf> = std::iter::once(s.cwd.clone()).chain(s.add_dirs.iter().cloned()).collect();
+        let view = self.cfg.file_view.clone();
+        let reader = tools::Reader { view: &*view, roots: &roots };
+        let mapped = tools::map_tool_use_with(&tool_use_id, &tool_name, &input, &s.cwd, None, Some(&reader));
+        let mut tool_call = match &mapped {
+            Mapped::Call { fields, .. } => fields.clone(),
             Mapped::Plan(_) => json!({ "toolCallId": tool_use_id, "title": "Update the plan", "kind": "other", "rawInput": input }),
         };
+        let request_kind = match &mapped {
+            Mapped::Call { kind, .. } => *kind,
+            Mapped::Plan(_) => "other",
+        };
+        // The tool call the card belongs to (announced first so the transcript has it).
+        self.announce_mapped(sid, &tool_use_id, &tool_name, mapped, out);
+        let Some(s) = self.sessions.get_mut(sid) else { return };
         let mut said: Vec<String> = Vec::new();
         for k in ["title", "decision_reason"] {
             if let Some(t) = str_of(&req, k).map(|t| one_line(&strip_ansi(t), 400)).filter(|t| !t.is_empty()) {
                 said.push(t);
             }
         }
+        let mut texts: Vec<String> = Vec::new();
         if !said.is_empty() {
+            texts.push(format!("Claude Code: {}", said.join(" — ")));
+        }
+        if let Some(r) = req.get("matched_ask_rule") {
+            let rule = match str_of(r, "rule_content") {
+                Some(c) => format!("{}({})", one_line(str_of(r, "tool_name").unwrap_or("?"), 80), one_line(&strip_ansi(c), 200)),
+                None => one_line(str_of(r, "tool_name").unwrap_or("?"), 80),
+            };
+            texts.push(format!("Asked because of the ask rule {rule} (from {}).", one_line(&strip_ansi(str_of(r, "source").unwrap_or("?")), 60)));
+        }
+        if req.get("default_to_no").and_then(Value::as_bool) == Some(true) {
+            texts.push("Claude Code marks this as decline-by-default: do not approve it by a stray keystroke.".into());
+        }
+        let mut title = str_of(&tool_call, "title").unwrap_or("").to_string();
+        let exit_plan = tool_name == "ExitPlanMode";
+        if exit_plan {
+            title = format!("Leave plan mode: Claude Code continues in {} ({})", Mode::Ask.name(), Mode::Ask.description());
+        }
+        if let Some(a) = &agent {
+            title = format!("Subagent {a}: {title}");
+        }
+        if let Some((name, source)) = &mcp {
+            title = format!("{title} (MCP server {name}, configured by: {source})");
+        }
+        tool_call["title"] = json!(title);
+        let mut meta = json!({});
+        if let Some(a) = &agent {
+            meta["agentId"] = json!(a);
+        }
+        if let Some((name, source)) = &mcp {
+            meta["mcpServer"] = json!({ "name": name, "source": source });
+        }
+        if req.get("default_to_no").and_then(Value::as_bool) == Some(true) {
+            meta["defaultToNo"] = json!(true);
+        }
+        if meta.as_object().is_some_and(|m| !m.is_empty()) {
+            tool_call["_meta"] = json!({ "claudeCode": meta });
+        }
+        if !texts.is_empty() {
             let mut content = tool_call.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
-            content.push(json!({ "type": "content", "content": { "type": "text", "text": format!("Claude Code: {}", said.join(" — ")) } }));
+            for t in texts {
+                content.push(json!({ "type": "content", "content": { "type": "text", "text": t } }));
+            }
             tool_call["content"] = json!(content);
         }
         if let Some(bp) = str_of(&req, "blocked_path") {
@@ -907,12 +1156,19 @@ impl ClaudeBridge {
             tool_call["locations"] = json!(locs);
         }
         let suppress = req.get("suppress_always_allow_rule").and_then(Value::as_bool).unwrap_or(false);
-        let (remember, label) = if suppress {
-            (Vec::new(), None)
-        } else {
-            remembered(req.get("permission_suggestions"), !self.cfg.limits.user_settings_only)
+        let ctx = RememberCtx {
+            request_kind,
+            cwd: &s.cwd,
+            roots: &roots,
+            project_settings: !self.cfg.limits.user_settings_only,
+            allow_persistent: self.cfg.allow_persistent_rules,
         };
+        let remembered = if suppress { None } else { remembered(req.get("permission_suggestions"), &ctx) };
         let mut options = vec![json!({ "optionId": "allow", "name": "Allow once", "kind": "allow_once" })];
+        let (remember, label, remember_mode) = match remembered {
+            Some(r) => (r.echo, Some(r.label), r.mode),
+            None => (Vec::new(), None, None),
+        };
         if let Some(l) = label {
             options.push(json!({ "optionId": "allow_always", "name": l, "kind": "allow_always" }));
         }
@@ -920,7 +1176,8 @@ impl ClaudeBridge {
         let n = self.next_req;
         self.next_req += 1;
         let client_id = format!("claude-perm-{n}");
-        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input, remember });
+        let allow_mode = exit_plan.then_some(Mode::Ask);
+        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input_raw, remember, remember_mode, allow_mode });
         self.client_reqs.insert(client_id.clone(), (sid.to_string(), rid));
         out.push(ClaudeOut::ToClient(json!({
             "jsonrpc": "2.0",
@@ -939,6 +1196,49 @@ impl ClaudeBridge {
         }
     }
 
+    /// The CLI reports its permission mode: shown as the current mode. An unattended mode
+    /// (`bypassPermissions`, `dontAsk`, `auto`) is shown AS the mode, with a danger notice;
+    /// the bridge asks for Ask back at once, stops the running turn and holds new prompts
+    /// until the CLI confirms. It cannot stop tool calls the CLI runs without asking before
+    /// that (no permission request reaches Ferrum for them).
+    fn cli_reports_mode(&mut self, sid: &str, pm: &str, out: &mut Vec<ClaudeOut>) {
+        let ctl = self.ctl_id();
+        let ctl2 = self.ctl_id();
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        match Mode::parse(pm) {
+            Some(m) => {
+                if m != s.mode || s.unattended.is_some() {
+                    s.mode = m;
+                    s.unattended = None;
+                    out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": m.id() })));
+                }
+            }
+            None => {
+                let pm = one_line(pm, 40);
+                if s.unattended.as_deref() == Some(pm.as_str()) {
+                    return;
+                }
+                s.unattended = Some(pm.clone());
+                out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": pm })));
+                out.push(notice(
+                    sid,
+                    &format!(
+                        "DANGER: Claude Code reports the permission mode `{pm}`, which acts WITHOUT asking. Ferrum did not choose it: it asked Claude Code to return to Ask, stopped the running turn and holds new prompts until Ask is confirmed. Tool calls Claude Code ran without asking before that cannot be undone by Ferrum: check Review."
+                    ),
+                ));
+                if let (Some(child), true) = (s.child, s.proc == Proc::Ready) {
+                    s.controls.insert(ctl.clone(), Ctl::SetMode { req: None, mode: Mode::Ask });
+                    out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": Mode::Ask.id() })) });
+                    if let Some(t) = s.turn.as_mut() {
+                        t.cancelling = true;
+                        s.controls.insert(ctl2.clone(), Ctl::Interrupt);
+                        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl2, json!({ "subtype": "interrupt" })) });
+                    }
+                }
+            }
+        }
+    }
+
     fn cli_system(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         match str_of(v, "subtype").unwrap_or("") {
@@ -947,19 +1247,17 @@ impl ClaudeBridge {
                     // A CLI that did not answer `initialize`: init means it runs.
                     self.became_ready(sid, out);
                 }
-                let Some(s) = self.sessions.get_mut(sid) else { return };
+                if let Some(v) = str_of(v, "claude_code_version").map(|x| one_line(x, 40))
+                    && self.cfg.features.version.is_none()
+                    && !self.version_noted
+                    && crate::bridge::codex::parse_version(&v).is_some()
+                    && !launch::version_tested(&v)
+                {
+                    self.version_noted = true;
+                    out.push(notice(sid, &untested_note(&v)));
+                }
                 if let Some(pm) = str_of(v, "permissionMode") {
-                    match Mode::parse(pm) {
-                        Some(m) if m != s.mode => {
-                            s.mode = m;
-                            out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": m.id() })));
-                        }
-                        Some(_) => {}
-                        None => out.push(notice(
-                            sid,
-                            &format!("Claude Code reports permission mode `{}`, which can act without asking. Ferrum did not choose it; stop the turn if that is not what you want.", one_line(pm, 40)),
-                        )),
-                    }
+                    self.cli_reports_mode(sid, pm, out);
                 }
             }
             "permission_denied" => {
@@ -1012,6 +1310,13 @@ impl ClaudeBridge {
     }
 
     fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<ClaudeOut>) {
+        let Some(s) = self.sessions.get(sid) else { return };
+        let m = map_tool_use(id, name, input, &s.cwd, parent);
+        self.announce_mapped(sid, id, name, m, out);
+    }
+
+    /// Announce a tool call (once) from its mapping.
+    fn announce_mapped(&mut self, sid: &str, id: &str, name: &str, m: Mapped, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.tools.contains_key(id) {
             return;
@@ -1019,7 +1324,7 @@ impl ClaudeBridge {
         if s.tools.len() >= MAX_TOOLS {
             s.tools.clear();
         }
-        match map_tool_use(id, name, input, &s.cwd, parent) {
+        match m {
             Mapped::Plan(entries) => {
                 s.tools.insert(id.to_string(), ToolMeta { kind: "other", name: name.into(), plan: true });
                 out.push(update(sid, json!({ "sessionUpdate": "plan", "entries": entries })));
@@ -1188,87 +1493,42 @@ impl ClaudeBridge {
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
+        if self.closing.remove(&child).is_some() {
+            // a closed process is gone (expected): its slot is free, its session may resume
+            self.start_waiting(&mut out);
+            return out;
+        }
         let Some(mut s) = self.sessions.remove(&sid) else { return out };
         if s.child == Some(child) {
             s.child = None;
-            let expected = s.proc == Proc::Closing;
             s.proc = Proc::Down;
-            if !expected {
-                self.end_session_waits(&mut s, &why, &mut out);
-            }
+            self.end_session_waits(&mut s, &why, &mut out);
+        }
+        self.sessions.insert(sid, s);
+        self.start_waiting(&mut out);
+        out
+    }
+
+    /// The seam found the child's input queue full (it stopped reading): it is being
+    /// killed. Its session fails visibly; the others carry on. The session resumes on its
+    /// next prompt once the old process is gone.
+    pub fn on_child_stalled(&mut self, child: ChildId) -> Vec<ClaudeOut> {
+        let mut out = Vec::new();
+        let Some(sid) = self.children.get(&child).cloned() else { return out };
+        if self.closing.contains_key(&child) {
+            return out;
+        }
+        self.closing.insert(child, sid.clone());
+        let Some(mut s) = self.sessions.remove(&sid) else { return out };
+        if s.child == Some(child) {
+            s.child = None;
+            s.proc = Proc::Down;
+            self.end_session_waits(&mut s, "Claude Code stopped responding (it stopped reading its input); Ferrum stopped it. Send the message again to resume the conversation.", &mut out);
+            out.push(notice(&sid, "Claude Code stopped responding (it stopped reading its input); Ferrum stopped its process."));
         }
         self.sessions.insert(sid, s);
         out
     }
-}
-
-/// Filter the CLI's `permission_suggestions` to what Ferrum lets the user remember, and
-/// say in plain words what is remembered and for how long. With project settings off,
-/// rules Claude Code would save into the repository are kept for the session instead
-/// (the repository's settings are not loaded, so a saved rule would be dead weight in
-/// the user's checkout).
-fn remembered(suggestions: Option<&Value>, project_settings: bool) -> (Vec<Value>, Option<String>) {
-    let Some(list) = suggestions.and_then(Value::as_array) else { return (Vec::new(), None) };
-    let mut keep = Vec::new();
-    let mut what: Vec<String> = Vec::new();
-    let mut wheres: Vec<&'static str> = Vec::new();
-    for sug in list.iter().take(16) {
-        let mut sug = sug.clone();
-        let dest = str_of(&sug, "destination").unwrap_or("session").to_string();
-        let dest = match dest.as_str() {
-            "localSettings" | "projectSettings" if !project_settings => "session".to_string(),
-            "session" | "cliArg" | "localSettings" | "projectSettings" | "userSettings" => dest,
-            _ => continue,
-        };
-        sug["destination"] = json!(dest);
-        match str_of(&sug, "type") {
-            Some("addRules") if str_of(&sug, "behavior") == Some("allow") => {
-                let rules: Vec<String> = sug
-                    .get("rules")
-                    .and_then(Value::as_array)
-                    .map(|r| {
-                        r.iter()
-                            .take(16)
-                            .filter_map(|x| {
-                                let t = str_of(x, "toolName")?;
-                                Some(match str_of(x, "ruleContent") {
-                                    Some(c) => format!("{}({})", one_line(t, 60), one_line(c, 120)),
-                                    None => one_line(t, 60),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if rules.is_empty() {
-                    continue;
-                }
-                what.push(rules.join(", "));
-            }
-            Some("setMode") if str_of(&sug, "mode") == Some("acceptEdits") => what.push("edits without asking (Auto-edit)".into()),
-            Some("addDirectories") => {
-                let dirs: Vec<String> = sug.get("directories").and_then(Value::as_array).map(|d| d.iter().take(8).filter_map(Value::as_str).map(|d| one_line(d, 200)).collect()).unwrap_or_default();
-                if dirs.is_empty() {
-                    continue;
-                }
-                what.push(format!("access to {}", dirs.join(", ")));
-            }
-            _ => continue,
-        }
-        let w = match str_of(&sug, "destination") {
-            Some("userSettings") => "in all your projects (saved in your Claude Code user settings)",
-            Some("localSettings") => "in this project (saved in .claude/settings.local.json)",
-            Some("projectSettings") => "in this project (saved in .claude/settings.json, shared with the repository)",
-            _ => "for this session",
-        };
-        if !wheres.contains(&w) {
-            wheres.push(w);
-        }
-        keep.push(sug);
-    }
-    if keep.is_empty() {
-        return (keep, None);
-    }
-    (keep, Some(format!("Always allow {} {}", what.join("; "), wheres.join(" and "))))
 }
 
 impl ClaudeBridge {
