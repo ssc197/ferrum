@@ -1387,7 +1387,10 @@ impl DocStore {
                     let w = *written.lock().unwrap_or_else(|e| e.into_inner());
                     let ident = w.map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, encoding, line_ending, false, false));
                     let result = match ev {
-                        ferrum_remote::DocEvent::Saved { stamp, .. } => Ok(stamp_from_remote(stamp)),
+                        ferrum_remote::DocEvent::Saved { stamp, .. } => {
+                            crate::journal::faults::hit("save.afterRename");
+                            Ok(stamp_from_remote(stamp))
+                        }
                         ferrum_remote::DocEvent::SaveFailed { failure, committed, prepared, .. } => {
                             if committed
                                 && let (Some(p), Some(d)) = (prepared, self.docs.get_mut(&doc))

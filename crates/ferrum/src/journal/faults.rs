@@ -4,6 +4,7 @@
 //!
 //! Points: `save.beforeSavedRecord`, `save.afterSavedRecord` (durable, before the rename),
 //! `save.afterRename` (before the UI hears of the save, so before any rotation),
+//! `save.beforeCommit` (remote: the saved record is durable, the server has NOT renamed),
 //! `journal.midBatch` (half of the next batch is written), `journal.beforeFsync`.
 
 use std::sync::Mutex;

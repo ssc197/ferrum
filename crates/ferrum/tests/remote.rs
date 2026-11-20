@@ -106,9 +106,14 @@ struct Run {
 }
 
 fn run_with(e: &Env, script: &str, extra: &[&str], render: Option<&Path>) -> Run {
+    run_full(e, script, extra, render, &[], true)
+}
+
+/// `env`: extra / overriding environment; `connect`: wait for the connection first.
+fn run_full(e: &Env, script: &str, extra: &[&str], render: Option<&Path>, env: &[(&str, &str)], connect: bool) -> Run {
     let state = e.root.join(format!("state-{}.json", n()));
     let sp = e.root.join(format!("script-{}.txt", n()));
-    let prelude = "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n";
+    let prelude = if connect { "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n" } else { "" };
     std::fs::write(&sp, format!("{prelude}{}\ndump-state {}\n", deliberate(script), state.display())).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     match render {
@@ -129,6 +134,9 @@ fn run_with(e: &Env, script: &str, extra: &[&str], render: Option<&Path>) -> Run
         .env("XDG_DATA_HOME", e.root.join("xdg"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("FERRUM_LOG", std::env::var("FERRUM_TEST_LOG").unwrap_or_else(|_| "info".into()));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let out = common::output(&mut cmd);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
@@ -652,4 +660,126 @@ fn typing_never_waits_for_a_stalled_server_and_saves_recover() {
     assert!(p95 < 50.0, "typing p95 {p95} ms while the server was stalled");
     let text = std::fs::read_to_string(&f).unwrap();
     assert!(text.starts_with("a needle\nb changed\n") && text.ends_with("more"), "{text}");
+}
+
+fn journal_files(e: &Env) -> Vec<PathBuf> {
+    let root = e.cfg.join("state").join("journals");
+    let mut v = Vec::new();
+    for d in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+            v.push(f.path());
+        }
+    }
+    v.sort();
+    v
+}
+
+/// Crash recovery of a remote document: the client is killed mid-typing; the journal (on
+/// the client, keyed `test+Ubuntu:<path>`) survives; a start whose host cannot be reached
+/// leaves it untouched; the next start that connects reopens the document and restores the
+/// unsaved text against the bytes the server sends ("undecided" restored state, Keep /
+/// Discard as for a local file).
+#[test]
+fn remote_document_journal_survives_a_client_crash_and_is_restored_after_connect() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!("{}key ctrl+end\ntype UNSAVED\ncmd workbench.test.journalFlush\ncrash", open_cmd(&f));
+    let r = run(&e, &script);
+    assert_eq!(r.code, 99, "{}", tail(&r.err));
+    let files = journal_files(&e);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let dir_name = files[0].parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let key = format!("test+Ubuntu:{}", f.display());
+    assert_eq!(dir_name, format!("{:032x}", ferrum_text::hash::hash128(key.as_bytes())), "keyed by the remote identity");
+    let before = std::fs::read(&files[0]).unwrap();
+    // The host cannot be reached: nothing is opened, the journal is untouched.
+    let r = run_full(&e, "wait-for 30000 /remote/state contains \"failed\"\nsettle\nassert-state /docs []", &[], None, &[("FERRUM_TEST_SERVER", "/nonexistent/ferrum-server")], false);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["remote"]);
+    assert_eq!(journal_files(&e), files);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), before, "a journal of an unreachable host was touched");
+    // Connected: reopened and restored (the document is dirty with the unsaved text).
+    let r = run(&e, "wait-for 10000 /toasts contains \"Restored unsaved changes to 'notes.txt'\"\nwait-for 10000 /active/loaded == true");
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["toasts"]);
+    assert_eq!(r.state["active"]["remote"], true);
+    assert_eq!(r.state["active"]["dirty"], true);
+    assert_eq!(r.state["active"]["text"], "a needle\nb changed\nUNSAVED");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\n", "recovery never writes the file");
+}
+
+/// Save-protocol crash points of a remote save (the client is killed): before the saved
+/// record (disk unchanged: everything restored), after the saved record but before the
+/// server's rename (the prepared temp file is removed when the pipe closes; disk unchanged:
+/// restored), after the commit (disk = the saved text: nothing to restore, journal gone).
+#[test]
+fn remote_save_crash_points() {
+    for (point, want_restored, want_disk) in [
+        ("save.beforeSavedRecord", true, "a needle\nb changed\n"),
+        ("save.beforeCommit", true, "a needle\nb changed\n"),
+        ("save.afterRename", false, "a needle\nb changed\nX"),
+    ] {
+        let e = env();
+        record_remote_trust(&e, false);
+        let f = e.ws.join("notes.txt");
+        let script = format!("{}key ctrl+end\ntype X\ncmd workbench.test.journalFlush\ncmd workbench.test.crashAt {{\"point\": \"{point}\"}}\nkey ctrl+s\nwait 20000", open_cmd(&f));
+        let r = run(&e, &script);
+        assert_eq!(r.code, 99, "{point}: {}", tail(&r.err));
+        // The server (its pipe closed) aborts a prepared save: no temp file stays.
+        let t0 = std::time::Instant::now();
+        while !save_temps(&e.ws).is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(save_temps(&e.ws).is_empty(), "{point}: {:?}", save_temps(&e.ws));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), want_disk, "{point}");
+        let r = run(&e, "wait 300\nsettle\nwait 300\nsettle");
+        assert_eq!(r.code, 0, "{point}: {}", tail(&r.err));
+        let restored = r.state["toasts"].as_array().unwrap().iter().any(|t| t["message"].as_str().unwrap_or("").contains("Restored unsaved changes"));
+        assert_eq!(restored, want_restored, "{point}: {}", r.state["toasts"]);
+        if want_restored {
+            assert_eq!(r.state["active"]["text"], "a needle\nb changed\nX", "{point}");
+        } else {
+            assert!(journal_files(&e).is_empty(), "{point}: {:?}", journal_files(&e));
+        }
+    }
+}
+
+/// Sessions of a remote folder: open tabs and cursors come back on the next connect
+/// (keyed by `test+Ubuntu:<folder>`, tabs by remote keys).
+#[test]
+fn remote_session_restores_tabs_and_cursors() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let a = e.ws.join("notes.txt");
+    let b = e.ws.join("src/main.rs");
+    let r = run(&e, &format!("{}key down\n{}key down\nkey down\nkey end", open_cmd(&a), open_cmd(&b)));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let st = std::fs::read_to_string(e.cfg.join("state.json")).unwrap();
+    assert!(st.contains(&format!("test+Ubuntu:{}", b.display())), "{st}");
+    let r = run(&e, "wait-for 10000 /tabs/1 != null\nwait-for 10000 /active/loaded == true");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let titles: Vec<&str> = r.state["tabs"].as_array().unwrap().iter().filter_map(|t| t["title"].as_str()).collect();
+    assert_eq!(titles, vec!["notes.txt", "main.rs"]);
+    assert_eq!(r.state["active"]["title"], "main.rs");
+    assert_eq!(r.state["active"]["cursors"][0]["line"], 3);
+    assert_eq!(r.state["active"]["remote"], true);
+}
+
+/// Autosave modes on remote documents: afterDelay writes through the server; while the host
+/// is disconnected autosave skips silently (status hint, no dialog, no toast).
+#[test]
+fn remote_autosave_after_delay_and_while_disconnected() {
+    let e = env();
+    record_remote_trust(&e, false);
+    std::fs::write(e.cfg.join("settings.json"), r#"{ "files.autoSave": "afterDelay", "files.autoSaveDelay": 50 }"#).unwrap();
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype AUTO\nadvance 100\nwait-for 10000 /active/dirty == false\n\
+         cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\ntype LATER\nadvance 200\nwait 200\nsettle\n\
+         assert-state /active/dirty true\nassert-state /modal null\nassert-state /statusById/status.editor.autosaveSkipped \"Not auto-saved\"",
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["statusById"]);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nAUTO");
+    assert!(r.state["toasts"].as_array().unwrap().iter().all(|t| t["key"] != "remote.saveOffline"));
 }
