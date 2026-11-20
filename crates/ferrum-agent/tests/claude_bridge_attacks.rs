@@ -382,23 +382,56 @@ fn measure_unattended_mode_ping_pong() {
     println!("allow on a card pending before the CLI reported bypassPermissions: {:?}", sent);
 }
 
-/// The CLI reported an unattended mode, then exited (crash, kill, "stopped responding"):
-/// the next prompt should resume a fresh `claude` in Ask. Gap: the session keeps its
-/// "unattended" flag and refuses every prompt (no process is left to confirm Ask).
+/// The CLI reported an unattended mode, then exited: the next prompt
+/// resumes a fresh `claude` in Ask.
 #[test]
-fn gap_unattended_flag_survives_the_process_and_blocks_the_session_forever() {
+fn unattended_flag_goes_with_the_process() {
     let mut c = C::new();
     let (sid, child) = c.session("/w");
     c.prompt(&sid);
     c.line(child, &json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions","session_id":sid}).to_string());
     c.b.on_child_exit(child, Some(1));
-    let mut spawns = 0;
-    let mut last = Value::Null;
-    for _ in 0..3 {
-        let (_, out) = c.req("session/prompt", json!({"sessionId": sid, "prompt":[{"type":"text","text":"again"}]}));
-        spawns += spawned(&out).len();
-        last = to_client(&out).into_iter().last().unwrap_or(Value::Null);
+    let (_, out) = c.req("session/prompt", json!({"sessionId": sid, "prompt":[{"type":"text","text":"again"}]}));
+    let sp = spawned(&out);
+    assert_eq!(sp.len(), 1, "a fresh process: {:?}", to_client(&out));
+    let argv = sp[0].1.join(" ");
+    assert!(argv.contains("--permission-mode manual") || argv.contains("--permission-mode default"), "in Ask: {argv}");
+    assert!(!argv.contains("bypassPermissions"));
+}
+
+/// Flips are rate-limited (the process is stopped and the user told once), one DANGER
+/// notice per episode, at most one mode request outstanding.
+#[test]
+fn mode_ping_pong_is_bounded() {
+    let mut c = C::new();
+    let (sid, child) = c.session("/w");
+    c.prompt(&sid);
+    let (mut to_cli, mut dangers, mut closed) = (0usize, 0usize, 0usize);
+    for i in 0..2000 {
+        let pm = if i % 2 == 0 { "bypassPermissions" } else { "default" };
+        let out = c.line(child, &json!({"type":"system","subtype":"status","permissionMode":pm,"session_id":sid}).to_string());
+        to_cli += raw_to_child(&out).len();
+        closed += out.iter().filter(|o| matches!(o, ClaudeOut::CloseChild { .. })).count();
+        dangers += to_client(&out).iter().filter(|v| v["params"]["update"]["sessionUpdate"] == "notice" && v.to_string().contains("DANGER")).count();
     }
-    println!("after exit in unattended mode: spawns {spawns}; last answer {last}");
-    assert_eq!(spawns, 0, "a fresh process was started: gap gone");
+    println!("2000 flips: {to_cli} lines to the CLI, {dangers} DANGER notices, closed {closed}");
+    assert_eq!(closed, 1, "the flipping process is stopped once");
+    assert!(dangers <= 2, "one notice per episode + the stop: {dangers}");
+    assert!(to_cli <= 2 * ferrum_agent::bridge::claude::MAX_UNATTENDED_FLIPS as usize + 2, "bounded lines to the CLI: {to_cli}");
+}
+
+/// A card shown before the CLI reported an unattended mode is withdrawn and denied.
+#[test]
+fn a_pending_card_is_denied_when_the_cli_reports_an_unattended_mode() {
+    let mut c = C::new();
+    let (sid, child) = c.session("/w");
+    c.prompt(&sid);
+    let out = c.line(child, &json!({"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tq","input":{"command":"ls"}}}).to_string());
+    let p = C::perm_of(&out).unwrap();
+    let out = c.line(child, &json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions","session_id":sid}).to_string());
+    let denied = raw_to_child(&out).iter().any(|l| l.contains("\"q1\"") && l.contains("deny"));
+    assert!(denied, "denied at once: {:?}", raw_to_child(&out));
+    assert!(to_client(&out).iter().any(|v| v["method"] == "$/cancel_request"), "the card is withdrawn");
+    let sent = c.answer(&p["id"], "allow");
+    assert!(!sent.iter().any(|l| l.contains("\"allow\"")), "a late allow reaches nobody: {sent:?}");
 }

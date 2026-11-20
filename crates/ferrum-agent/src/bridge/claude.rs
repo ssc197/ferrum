@@ -284,9 +284,27 @@ struct Sess {
     /// Waiting for a process slot or for its previous process to be gone before it starts.
     waiting_spawn: bool,
     /// The CLI reported an unattended mode (`bypassPermissions`, `dontAsk`, `auto`).
+    /// Cleared with its process: a resume starts in Ask.
     unattended: Option<String>,
+    /// Times the current process switched into an unattended mode, and whether the DANGER
+    /// notice of this process was sent (one per episode).
+    flips: u32,
+    danger_noted: bool,
     /// An unknown request from the CLI was noted to the user.
     noted_unknown: bool,
+}
+
+/// A process that switches into an unattended mode this often is stopped: a CLI that
+/// flips back and forth would otherwise fill its input with mode requests.
+pub const MAX_UNATTENDED_FLIPS: u32 = 3;
+
+/// The process of `s` is gone: what it reported about its mode goes with it (a resume
+/// starts in Ask, the launch argument).
+fn forget_unattended(s: &mut Sess, sid: &str, out: &mut Vec<ClaudeOut>) {
+    if s.unattended.take().is_some() {
+        s.mode = Mode::Ask;
+        out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": Mode::Ask.id() })));
+    }
 }
 
 /// The bridge.
@@ -527,6 +545,8 @@ impl ClaudeBridge {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         s.child = Some(child);
         s.proc = Proc::Starting;
+        s.flips = 0;
+        s.danger_noted = false;
         s.stream_msg = None;
         s.streamed.clear();
         s.controls.insert(ctl.clone(), Ctl::Init);
@@ -706,6 +726,8 @@ impl ClaudeBridge {
                 last_used: self.tick,
                 waiting_spawn: false,
                 unattended: None,
+                flips: 0,
+                danger_noted: false,
                 noted_unknown: false,
             },
         );
@@ -1241,6 +1263,23 @@ impl ClaudeBridge {
     fn cli_reports_mode(&mut self, sid: &str, pm: &str, out: &mut Vec<ClaudeOut>) {
         let ctl = self.ctl_id();
         let ctl2 = self.ctl_id();
+        if Mode::parse(pm).is_none()
+            && self.sessions.get(sid).is_some_and(|s| s.unattended.as_deref() != Some(one_line(pm, 40).as_str()) && s.flips + 1 > MAX_UNATTENDED_FLIPS)
+        {
+            // flipping back and forth: stop the process (its session resumes in Ask)
+            out.push(notice(
+                sid,
+                &format!("DANGER: Claude Code switched into a mode that acts WITHOUT asking {} times; Ferrum stopped its process. The next message starts it again in Ask (check Review for what it did).", MAX_UNATTENDED_FLIPS + 1),
+            ));
+            if let Some(mut s) = self.sessions.remove(sid) {
+                self.end_session_waits(&mut s, "Claude Code kept switching into a mode that acts without asking; Ferrum stopped it. Send the message again to resume the conversation in Ask.", out);
+                forget_unattended(&mut s, sid, out);
+                s.danger_noted = true;
+                self.sessions.insert(sid.to_string(), s);
+            }
+            self.close_session_child(sid, out);
+            return;
+        }
         let Some(s) = self.sessions.get_mut(sid) else { return };
         match Mode::parse(pm) {
             Some(m) => {
@@ -1256,17 +1295,32 @@ impl ClaudeBridge {
                     return;
                 }
                 s.unattended = Some(pm.clone());
+                s.flips += 1;
                 out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": pm })));
-                out.push(notice(
-                    sid,
-                    &format!(
-                        "DANGER: Claude Code reports the permission mode `{pm}`, which acts WITHOUT asking. Ferrum did not choose it: it asked Claude Code to return to Ask, stopped the running turn and holds new prompts until Ask is confirmed. Tool calls Claude Code ran without asking before that cannot be undone by Ferrum: check Review."
-                    ),
-                ));
-                if let (Some(child), true) = (s.child, s.proc == Proc::Ready) {
+                if !s.danger_noted {
+                    s.danger_noted = true;
+                    out.push(notice(
+                        sid,
+                        &format!(
+                            "DANGER: Claude Code reports the permission mode `{pm}`, which acts WITHOUT asking. Ferrum did not choose it: it asked Claude Code to return to Ask, stopped the running turn, denied the requests that were waiting and holds new prompts until Ask is confirmed. Tool calls Claude Code ran without asking before that cannot be undone by Ferrum: check Review."
+                        ),
+                    ));
+                }
+                if let Some(child) = s.child {
+                    // a request shown before the switch is not answered by an allow now
+                    for (rid, perm) in s.perms.drain() {
+                        self.client_reqs.remove(&perm.client_id);
+                        out.push(notify("$/cancel_request", json!({ "requestId": perm.client_id })));
+                        out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("Claude Code switched to a mode Ferrum did not choose.", true, &perm.tool_use_id)) });
+                    }
+                }
+                let asking = s.controls.values().any(|c| matches!(c, Ctl::SetMode { req: None, mode: Mode::Ask }));
+                if let (Some(child), true, false) = (s.child, s.proc == Proc::Ready, asking) {
                     s.controls.insert(ctl.clone(), Ctl::SetMode { req: None, mode: Mode::Ask });
                     out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": Mode::Ask.id() })) });
-                    if let Some(t) = s.turn.as_mut() {
+                    if let Some(t) = s.turn.as_mut()
+                        && !t.cancelling
+                    {
                         t.cancelling = true;
                         s.controls.insert(ctl2.clone(), Ctl::Interrupt);
                         out.push(ClaudeOut::ToChild { child, line: control_line(&ctl2, json!({ "subtype": "interrupt" })) });
@@ -1540,6 +1594,7 @@ impl ClaudeBridge {
             s.child = None;
             s.proc = Proc::Down;
             self.end_session_waits(&mut s, &why, &mut out);
+            forget_unattended(&mut s, &sid, &mut out);
         }
         self.sessions.insert(sid, s);
         self.start_waiting(&mut out);
@@ -1561,6 +1616,7 @@ impl ClaudeBridge {
             s.child = None;
             s.proc = Proc::Down;
             self.end_session_waits(&mut s, "Claude Code stopped responding (it stopped reading its input); Ferrum stopped it. Send the message again to resume the conversation.", &mut out);
+            forget_unattended(&mut s, &sid, &mut out);
             out.push(notice(&sid, "Claude Code stopped responding (it stopped reading its input); Ferrum stopped its process."));
         }
         self.sessions.insert(sid, s);
