@@ -582,10 +582,7 @@ impl TerminalCreateParams {
             command: exact(p.get("command"), "command").ok()??,
             args,
             env,
-            cwd: match exact(p.get("cwd"), "cwd").ok()? {
-                Some(c) => Some(PathBuf::from(c)),
-                None => None,
-            },
+            cwd: exact(p.get("cwd"), "cwd").ok()?.map(PathBuf::from),
             output_byte_limit: p.get("outputByteLimit").and_then(Value::as_u64),
         })
     }

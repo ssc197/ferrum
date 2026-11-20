@@ -1805,7 +1805,7 @@ impl ChatView {
                 }
                 CardItem::More(text, expanded) => {
                     let st = markdown::Style { th, m: &m, fg: if *expanded { th.fg } else { th.error_fg }, default_lang: None };
-                    let l = markdown::layout(cx, &markdown::plain(&text), &st, inner);
+                    let l = markdown::layout(cx, &markdown::plain(text), &st, inner);
                     markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
                     y += l.height + m.px(2.0);
                     let label = if *expanded { "Show Less" } else { "Show All" };
@@ -1932,8 +1932,9 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> std::rc::Rc<Vec<Ca
 /// is on screen).
 fn card_text_laid(cx: &mut Cx, wb: &Workbench, text: &str, fg: Color, bold: bool, w: f32) -> std::rc::Rc<markdown::Laid> {
     type Key = (u64, u32, u32, bool);
+    type Cache = HashMap<Key, std::rc::Rc<markdown::Laid>>;
     thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<(u64, u32, u32, bool), std::rc::Rc<markdown::Laid>>> = std::cell::RefCell::new(HashMap::new());
+        static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(HashMap::new());
     }
     let key: Key = (ferrum_agent::util::fnv64(&[text.as_bytes()]), w.to_bits(), fg.r.to_bits() ^ fg.g.to_bits().rotate_left(8) ^ fg.b.to_bits().rotate_left(16) ^ fg.a.to_bits().rotate_left(24), bold);
     if let Some(l) = CACHE.with(|c| c.borrow().get(&key).cloned()) {

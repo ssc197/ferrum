@@ -1,6 +1,8 @@
 //! 60 adversarial command lines + 30 everyday commands
 //! through the classifier (no miss, no false alarm), plus 30 realistic agent command lines
 //! (false-alarm rate).
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 use ferrum_agent::command_class::Ctx;
 use ferrum_agent::policy;

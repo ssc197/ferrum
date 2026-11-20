@@ -357,7 +357,7 @@ impl MdLayout {
                 tail_hash: 0,
             },
         };
-        let tail_hash = ferrum_agent::util::fnv64(&[text[m.frozen.len()..].as_bytes()]);
+        let tail_hash = ferrum_agent::util::fnv64(&[&text.as_bytes()[m.frozen.len()..]]);
         if m.covered == text.len() && m.tail_hash == tail_hash && (m.covered > 0 || text.is_empty())
         {
             return (m, 0);
@@ -402,7 +402,7 @@ impl MdLayout {
             laid += text.len() - start;
             m.tail = Arc::new(tail);
             m.covered = text.len();
-            m.tail_hash = ferrum_agent::util::fnv64(&[text[start..].as_bytes()]);
+            m.tail_hash = ferrum_agent::util::fnv64(&[&text.as_bytes()[start..]]);
         } else if done_all && start == text.len() {
             m.covered = text.len();
             m.tail_hash = ferrum_agent::util::fnv64(&[b""]);

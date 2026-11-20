@@ -2,6 +2,8 @@
 //! allow table, unattended-mode response). Tests that PASS while a defect exists are named
 //! `gap_*`; `ok_*` assert correct behaviour.
 #![allow(dead_code)]
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 use ferrum_agent::bridge::claude::launch::CliFeatures;
 use ferrum_agent::bridge::claude::raw::raw_member;

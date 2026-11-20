@@ -380,6 +380,9 @@ enum Job {
     After(String, TurnId),
 }
 
+/// (agent, purpose, the check's result) of a `session/new` waiting for the gate.
+type SessionGate = (String, ferrum_agent::runtime::Purpose, Receiver<Result<(), String>>);
+
 #[derive(Default)]
 pub struct TurnScans {
     job: Option<(Job, Receiver<Manifest>)>,
@@ -394,7 +397,7 @@ pub struct TurnScans {
     /// The Claude Code ACP adapter: the project-configuration check before a `session/new`
     /// (the adapter starts one `claude` per session, out of Ferrum's sight):
     /// (agent, purpose, the check's result).
-    session_gate: Option<(String, ferrum_agent::runtime::Purpose, Receiver<Result<(), String>>)>,
+    session_gate: Option<SessionGate>,
     /// Raw differences per turn (filtered against attribution when read).
     pub results: BTreeMap<(String, TurnId), (Vec<Diff>, bool)>,
 }

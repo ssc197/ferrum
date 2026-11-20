@@ -2,6 +2,8 @@
 //! logs / state / dump after an `initialize` answer with an `account` block at trace level;
 //! (b) a CLI that flips between bypassPermissions and default 2000 times in one turn: what
 //! the user sees, what Ferrum sends, typing cost afterwards.
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 mod agent_env;
 

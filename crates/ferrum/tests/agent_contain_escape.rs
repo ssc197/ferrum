@@ -1,6 +1,8 @@
 //! The stated containment escape on the sampled path (no cgroup): a
 //! descendant created after the last sample double-forks, setsids and kills the reaper.
 //! Repeated N times; reports how often a process survives Ferrum.
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 mod agent_env;
 

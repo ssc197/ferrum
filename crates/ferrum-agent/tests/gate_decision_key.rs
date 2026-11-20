@@ -1,6 +1,8 @@
 //! Project-configuration gate decision-key coverage. Each case
 //! changes one thing after a first scan and reports whether the key changed (a re-ask) and
 //! whether the summary mentions it.
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 use ferrum_agent::project_config;
 use std::path::Path;

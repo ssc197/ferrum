@@ -19,8 +19,6 @@ use std::process::Command;
 const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
 const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
 
-#[path = "common/mod.rs"]
-mod common2;
 
 /// Like `agent_env::run`, with rendering on (software renderer, one raster thread).
 fn run_rendered(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
@@ -39,7 +37,7 @@ fn run_rendered(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
             "PATH",
             format!("{}:/usr/bin:/bin", e.root.join("bin").display()),
         );
-    let out = common2::output(&mut cmd);
+    let out = agent_env::common::output(&mut cmd);
     (
         out.status.code().unwrap_or(-1),
         format!(

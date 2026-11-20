@@ -1,6 +1,8 @@
 //! Extreme permission requests through the fake ACP agent: card build /
 //! paint cost before and after Show All, what is hidden while Allow is available, and the
 //! UI-thread CPU per key while such a card is on screen.
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 mod agent_env;
 

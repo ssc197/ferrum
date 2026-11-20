@@ -1,6 +1,8 @@
 //! Cost of the descendant sampler (no cgroup on this machine) while an
 //! ACP agent streams (a chunk every 20 ms, with 40 child processes) and while it prints a
 //! heartbeat every second; Ferrum's per-thread CPU from /proc.
+// Probes kept as written (style lints do not apply).
+#![allow(clippy::all)]
 
 mod agent_env;
 
