@@ -8,7 +8,7 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${1:-/mnt/c/Users/me/ferrum-win}"
 mkdir -p "$DEST"
 # tools/, nuget/, dist/ exist only on the Windows side (local WiX install, packages).
-EXCL=(--exclude=/target --exclude=/.work --exclude=/.git --exclude=/ferrum-preview --exclude=screenshots --exclude=/tools --exclude=/nuget --exclude=/dist)
+EXCL=(--exclude=/target --exclude=/.work --exclude=/.claude --exclude=/.git --exclude=/ferrum-preview --exclude=screenshots --exclude=/tools --exclude=/nuget --exclude=/dist)
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete --checksum "${EXCL[@]}" "$SRC"/ "$DEST"/
   exit 0
@@ -17,7 +17,7 @@ fi
 python3 -I - "$SRC" "$DEST" <<'PY'
 import os, sys, shutil, filecmp
 src, dst = sys.argv[1], sys.argv[2]
-skip_top = {"target", ".work", ".git", "ferrum-preview", "tools", "nuget", "dist"}
+skip_top = {"target", ".work", ".claude", ".git", "ferrum-preview", "tools", "nuget", "dist"}
 def skipped(rel):
     parts = rel.split(os.sep)
     return parts[0] in skip_top or "screenshots" in parts
