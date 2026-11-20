@@ -40,12 +40,13 @@ pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
         CopyWhy::Changed => format!("Unsaved changes to '{title}' from a previous session were not restored because the file changed on disk since. You can open them as a copy."),
         CopyWhy::Missing => format!("'{title}' no longer exists. Its unsaved changes from a previous session can be opened as a copy."),
         CopyWhy::OtherSession => format!("Another Ferrum session also had unsaved changes to '{title}'. They were not applied to the file; you can open them as a copy."),
+        CopyWhy::EditedHere => format!("Unsaved changes from a previous session were found for '{title}' (made to a file with the same contents), but you had already edited it here, so they were not applied. You can open them as a copy."),
         CopyWhy::Moved(p) => format!(
             "Unsaved changes from a previous session belong to '{}' (it was renamed or saved under that name). You can open them as a copy.",
             p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
         ),
         CopyWhy::Salvaged { records, whole: true } => format!(
-            "Part of the recovery data of '{title}' is damaged. A later version of its text was found after the damage ({records} intact record{}); it can be opened as a copy (changes made after that version are missing).",
+            "Part of the recovery data of '{title}' is damaged. A later complete version of its text was found after the damage ({records} intact record{}); it can be opened as a copy. Changes made after that version, if any, are offered separately.",
             if *records == 1 { "" } else { "s" }
         ),
         CopyWhy::Salvaged { records, whole: false } => format!(
@@ -160,9 +161,12 @@ pub fn register(c: &mut CommandRegistry) {
         wb.journal.retry(&wb.docs);
     }).hidden());
     // "Retry" on the result of a Delete Recovery Data that partly failed: the user's press
-    // repeats the deletion they confirmed.
-    c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, _args| {
-        wb.journal.delete_recovery_data(&mut wb.docs);
+    // repeats exactly what failed in the deletion they confirmed (the token's scope), once.
+    c.register(Command::new("ferrum.journal.deleteRecoveryDataRetry", "Retry Delete Recovery Data", |wb, _cx, args| {
+        // (Without a token — the palette / a script — the latest failed result's scope.)
+        if let Some(t) = token_arg(args).or_else(|| wb.journal.latest_retry_delete()) {
+            wb.journal.retry_delete_recovery_data(&mut wb.docs, t);
+        }
     }).hidden());
     c.register(
         Command::new("ferrum.journal.deleteRecoveryData", "Delete Recovery Data", |wb, cx, _args| {
@@ -199,6 +203,16 @@ pub fn register_test(c: &mut CommandRegistry) {
         // What the writer answered is handled as the event loop would (a wake).
         on_wake(wb, cx);
     }).test_only());
+    c.register(Command::new("workbench.test.holdSaves", "Hold Saves After Their Hooks", |wb, _cx, _args| {
+        wb.test_hold_saves = true;
+    }).test_only());
+    c.register(Command::new("workbench.test.resumeSaves", "Resume Held Saves", |wb, cx, _args| {
+        wb.test_hold_saves = false;
+        let ids: Vec<DocId> = wb.save_requests.keys().copied().collect();
+        for id in ids {
+            wb.resume_save(cx, id);
+        }
+    }).test_only());
     c.register(Command::new("workbench.test.crashAt", "Journal: Crash At", |_wb, _cx, args| {
         super::faults::arm(args.get("point").and_then(Value::as_str));
     }).test_only());
@@ -217,17 +231,29 @@ fn discard_restored(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, disk: Option<f
     if !d.is_file() {
         // A restored untitled document: discarding it closes it (and deletes its journal:
         // this "Discard" press is the proof).
-        wb.journal.pressed.insert(doc, Choice::Discard);
+        wb.journal.discard_pressed(&wb.docs, doc);
         wb.close_doc_views(doc);
+        wb.journal.expire_presses(&[doc]);
         return;
     }
     let Some(disk) = disk else { return };
     if let Err(e) = wb.replace_text(doc, &disk, EditOrigin::Reload) {
         log::warn!("discard restored changes: {e}");
+        let t = d_title(wb, doc);
+        wb.notify(Level::Warning, &format!("The restored changes of '{t}' could not be discarded ({e}); they are kept."));
         return;
     }
-    wb.docs.mark_clean(doc);
+    // Clean only when the text now IS the file's as loaded (a fact, never an assertion).
+    if !wb.docs.mark_clean(doc) {
+        let t = d_title(wb, doc);
+        wb.notify(Level::Warning, &format!("'{t}' was put back to the text it was opened with, which is not the file's text on disk any more: it stays unsaved, and its recovery data is kept."));
+        return;
+    }
     wb.journal.discarded(&mut wb.docs, doc);
+}
+
+fn d_title(wb: &Workbench, doc: DocId) -> String {
+    wb.docs.get(doc).map(|d| d.title()).unwrap_or_default()
 }
 
 fn open_copy(wb: &mut Workbench, cx: &mut Cx, text: String, files: Vec<super::store::Target>, tail_salt: u64, title: &str, untitled: u32) {
@@ -254,8 +280,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         if n.check {
             actions.push(ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({})));
         }
-        if n.retry_delete {
-            actions.push(ToastAction::new("Retry", "ferrum.journal.deleteRecoveryDataRetry", json!({})));
+        if let Some(t) = n.retry_delete {
+            actions.push(ToastAction::new("Retry", "ferrum.journal.deleteRecoveryDataRetry", json!({"token": t})));
         }
         let level = if n.warning { Level::Warning } else { Level::Info };
         if actions.is_empty() {
@@ -287,10 +313,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             ScanEvent::Listed(v) => {
                 // Listed whether or not a tab for the old path is open (an open document
                 // whose load restores the work holds its journals: they are not listed).
-                wb.journal.leftovers.extend(v);
+                // Remote leftovers of THIS window's host, connected now, are opened instead
+                // (`open_remote_recoveries`; it also drops them from the list when the host
+                // connects later). A host that cannot connect: they stay listed.
+                let own = wb.host.remote().map(|r| r.key_prefix()).filter(|_| wb.docs.remote_generation().is_some());
+                wb.journal.leftovers.extend(v.into_iter().filter(|l| !l.remote.as_deref().zip(own.as_deref()).is_some_and(|(k, p)| super::remote_key_matches(k, p))));
                 listed = true;
             }
-            ScanEvent::Copy { r, title } => copy_from_list(wb, cx, *r, &title),
+            ScanEvent::Copy { r, title, keep } => copy_from_list(wb, cx, *r, &title, keep),
             ScanEvent::Moved { doc, r } => moved_restore(wb, cx, doc, *r),
             ScanEvent::Done { more } => {
                 wb.journal.scan_done = true;
@@ -321,11 +351,20 @@ pub fn open_remote_recoveries(wb: &mut Workbench, cx: &mut Cx) {
         return;
     }
     let Some(r) = wb.host.remote() else { return };
-    let prefix = format!("{}:", r.key_prefix());
-    let (mine, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut wb.pending_remote_recovery).into_iter().partition(|k| k.starts_with(&prefix));
+    let prefix = r.key_prefix();
+    // The distribution name compares case-insensitively (an older key spelt `wsl+ubuntu`
+    // is the same distribution): its journals are found by lookup, never renamed.
+    let (mine, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut wb.pending_remote_recovery).into_iter().partition(|k| super::remote_key_matches(k, &prefix));
     wb.pending_remote_recovery = rest;
+    wb.journal.leftovers.retain(|l| !l.remote.as_ref().is_some_and(|k| mine.contains(k)));
     for key in mine {
-        let Some(p) = crate::host::launch::percent_decoded_path(&key[prefix.len()..]) else { continue };
+        let Some(p) = crate::host::launch::percent_decoded_path(&key[prefix.len() + 1..]) else { continue };
+        if let Some(i) = wb.docs.remote_ident.clone() {
+            let now = i.key_of(&p);
+            if now != key {
+                wb.docs.remote_key_alias.insert(now, key.clone());
+            }
+        }
         if wb.docs.by_remote(&p).is_none() {
             log::info!("journal: reopening {key} to recover it");
             wb.open_host_file(cx, &crate::host::HostPath::Remote(p), OpenOptions { preview: false, ..Default::default() });
@@ -412,15 +451,9 @@ fn review(wb: &mut Workbench) {
             ..Default::default()
         });
     }
-    // Remote leftovers of a host that is not connected: one line per host, from their keys
-    // only (never read, classified or removed here).
-    for (distro, n) in remote_pending_summary(wb) {
-        items.push(QuickItem { label: remote_pending_line(&distro, n), id: "remote".into(), ..Default::default() });
-    }
+    // (Remote leftovers of a host that is not connected are entries of their own: "WSL: X —
+    // not connected", Open Recovered Copy / Discard.)
     crate::quick_input::open_pick(wb, "Unsaved changes from a previous session", items, |wb, _cx, item| {
-        if item.id == "remote" {
-            return;
-        }
         if item.id == "all" {
             confirm_discard_all(wb);
             return;
@@ -441,7 +474,15 @@ fn review(wb: &mut Workbench) {
         }
         acts.push(QuickItem { label: "Discard".into(), detail: "Delete these unsaved changes".into(), id: "discard".into(), ..Default::default() });
         let title = l.title.clone();
-        crate::quick_input::open_pick(wb, &title, acts, move |wb, cx, a| leftover_action(wb, cx, i, &a.id));
+        // A remote leftover's Discard is confirmed (its host cannot be asked).
+        let confirm = l.remote.is_some();
+        crate::quick_input::open_pick(wb, &title, acts, move |wb, cx, a| {
+            if confirm && a.id == "discard" {
+                confirm_discard_one(wb, i);
+            } else {
+                leftover_action(wb, cx, i, &a.id)
+            }
+        });
     });
 }
 
@@ -517,7 +558,9 @@ fn leftover_action(wb: &mut Workbench, cx: &mut Cx, i: usize, action: &str) {
 }
 
 /// "Open Recovered Copy" from the list: the recovered text (in place or not) as a copy.
-fn copy_from_list(wb: &mut Workbench, cx: &mut Cx, mut r: Restored, title: &str) {
+/// `keep`: the journal stays exactly as it is (a remote leftover: nothing adopted or removed;
+/// its handles close here).
+fn copy_from_list(wb: &mut Workbench, cx: &mut Cx, mut r: Restored, title: &str, keep: bool) {
     let (text, files, tail) = if let Some(b) = r.buffer.take() {
         (b.text(), std::mem::take(&mut r.old_files), r.tail_salt)
     } else if !r.copies.is_empty() {
@@ -528,6 +571,11 @@ fn copy_from_list(wb: &mut Workbench, cx: &mut Cx, mut r: Restored, title: &str)
         return;
     };
     let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
+    if keep {
+        drop(files);
+        open_copy(wb, cx, text, Vec::new(), 0, title, untitled);
+        return;
+    }
     open_copy(wb, cx, text, files, tail, title, untitled);
     drop_empty(wb, &mut r);
 }
@@ -614,9 +662,10 @@ fn offer_rest(wb: &mut Workbench, r: &mut Restored, title: &str) {
     }
 }
 
-/// Appended to the restore notification of a file that moved: where the work was made.
+/// Appended to the restore notification of a file that moved: where the work was made
+/// (only what is known: the bytes are the same; Discard puts this file back as it is).
 pub fn moved_note(old: &std::path::Path) -> String {
-    format!(" They were made to '{}', which is not there any more; this file is the one they were made to.", old.display())
+    format!(" This file has the same contents as the one the changes were made to ({}).", old.display())
 }
 
 /// A leftover whose file moved to where the open, unedited document `doc` is: its text is
@@ -632,7 +681,7 @@ fn moved_restore(wb: &mut Workbench, cx: &mut Cx, doc: DocId, mut r: Restored) {
         // Edited meanwhile: offered as a copy instead (never mixed into the user's edits).
         let untitled = r.header.as_ref().map_or(0, |h| h.untitled);
         let files: Vec<super::store::Target> = std::mem::take(&mut r.old_files).into_iter().chain(std::mem::take(&mut r.held_original)).collect();
-        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::Changed, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
+        r.copies.insert(0, super::restore::CopyOffer { text: text.to_string(), why: CopyWhy::EditedHere, damaged: r.status == RecoveryStatus::Partial, when_ms: super::now_ms(), files, tail_salt: r.tail_salt, untitled });
         r.status = RecoveryStatus::StaleOrForeign;
         r.recovery = None;
     }
@@ -653,7 +702,7 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
         // The work stays reachable: its journal (snapshot) can be opened as a copy now.
         if let Some(p) = r.path.clone() {
             let dir = wb.journal.root().join(super::dir_key_for_path(&p));
-            let l = Leftover { dir, title: title.clone(), path: Some(p), untitled: 0, when_ms: super::now_ms(), status: super::LeftoverStatus::Unreachable(why.clone()), files: Vec::new() };
+            let l = Leftover { dir, title: title.clone(), path: Some(p), untitled: 0, when_ms: super::now_ms(), status: super::LeftoverStatus::Unreachable(why.clone()), files: Vec::new(), remote: None };
             let token = wb.journal.hold_leftover(l);
             actions.insert(0, ToastAction::new("Open Recovered Copy", "ferrum.journal.openCopy", json!({"token": token})));
         }
@@ -673,6 +722,11 @@ pub fn recovered(wb: &mut Workbench, _cx: &mut Cx, doc: DocId, mut r: Restored) 
             && old != now
         {
             msg.push_str(&moved_note(&old));
+            // The original journal (of the old path) stays until the user decides about this
+            // restore (Keep / an explicit save / Discard / Don't Save): never covered away.
+            let orig = std::mem::take(&mut r.old_files);
+            r.held_original.extend(orig);
+            r.tail_salt = 0;
         }
         record(wb, &title, &r, &msg);
         wb.journal.hold_damaged(doc, r.damaged_origin, std::mem::take(&mut r.held_original));

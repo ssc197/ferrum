@@ -513,6 +513,9 @@ impl Runner {
                 let (p, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 std::fs::write(p, unescape(text)).with_context(|| format!("write {p}"))?;
             }
+            // Another program removes a file (tests: a file vanishing under an open document).
+            "remove-file" => std::fs::remove_file(rest).with_context(|| format!("remove {rest}"))?,
+            "mkdir" => std::fs::create_dir_all(rest).with_context(|| format!("mkdir {rest}"))?,
             "wait-term" | "assert-term-text" | "assert-no-term-text" => {
                 let (ms, want) = if op == "wait-term" {
                     let (ms, w) = rest.split_once(char::is_whitespace).context("wait-term <timeout_ms> <text>")?;

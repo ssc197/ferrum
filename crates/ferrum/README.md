@@ -358,10 +358,15 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
   an in-place save). A save drains the ops, the save worker writes + fsyncs the `saved` record
   (preceded by a snapshot for an in-place write) from the `SaveSnapshot::write_with_hook` hook
   (after the temp file is synced, BEFORE the rename), then renames; once the document is clean
-  the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`; `reloaded`; Discard:
-  the user's press). Closing a document (clean, or "Don't Save" PRESSED for it: a dirty one closed
-  without that press keeps its journal) and a quit after the user
-  decided write `close` and remove. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
+  the journal gets `close` and is removed (`disk_synced`: `Reason::Saved`, only when the bytes
+  written are the ones of the saved record the writer acknowledged — `SavedProof::of_save`;
+  `reloaded(ReloadWhy)`; Discard: the user's press). "Clean" is a fact: `Document::disk_text`
+  is the identity of the text a completed load / save / reload confirmed, `DocStore::mark_clean`
+  refuses otherwise, and Revert File (`DocStore::revert`) is clean only when its reload lands
+  (else `StoreEvent::RevertFailed`, told). Closing a document (clean as a fact —
+  `Nothing::clean_document` — or "Don't Save" PRESSED for it at its current version: a dirty
+  one closed without that press keeps its journal) and a quit after the user decided write
+  `close` and remove; presses expire right after the action they authorise. Rotation: past `ferrum.journal.maxSizeMB` (default 64;
   and past 2× the document size) or 200k ops, on a rebind (`Journal::rebound`: Save As,
   explorer / LSP rename — into the new path's directory, the old one gets a PATH record first),
   on Delete Recovery Data and on Retry: a new segment from a snapshot, chained to the old one,

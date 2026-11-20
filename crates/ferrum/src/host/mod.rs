@@ -303,7 +303,12 @@ fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker)
     let runner = WslExe;
     let t0 = Instant::now();
     let distro = match distro {
-        Some(d) => d,
+        // The canonical name is the one `wsl.exe -l -v` reports (a name typed in another case
+        // is the same distribution: journal keys must not depend on how it was typed).
+        Some(d) => match Installer::new(&runner, "").distros() {
+            Ok(list) => list.iter().find(|x| x.name.eq_ignore_ascii_case(&d)).map_or(d, |x| x.name.clone()),
+            Err(_) => d,
+        },
         None => match Installer::new(&runner, "").distros() {
             Ok(list) => match list.iter().find(|d| d.default).or(list.first()) {
                 Some(d) => d.name.clone(),

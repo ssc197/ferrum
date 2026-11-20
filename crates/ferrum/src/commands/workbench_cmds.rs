@@ -272,15 +272,13 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.files.saveAs", "Save As...", "File", |wb, cx, _| wb.save_active(cx, true)));
     r.register(c("workbench.action.files.saveAll", "Save All", "File", |wb, cx, _| wb.save_all_dirty(cx, true)));
     r.register(c("workbench.action.files.revert", "Revert File", "File", |wb, _, _| {
+        // The file is re-read; the document becomes the file's text (and clean) only when
+        // that read lands. A read that cannot happen leaves it dirty, and says so.
         if let Some(id) = wb.active_doc_id()
-            && let Some(p) = wb.docs.get(id).and_then(|d| d.host_path())
+            && wb.docs.get(id).is_some_and(|d| d.is_file())
+            && let Err(why) = wb.docs.revert(id)
         {
-            // Mark the disk stamp unknown so the reload is applied, then treat as clean.
-            if let Some(d) = wb.docs.get_mut(id) {
-                d.disk = None;
-            }
-            wb.docs.mark_clean(id);
-            wb.docs.check_external_host(&p);
+            wb.revert_failed(id, &why);
         }
     }));
     r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {

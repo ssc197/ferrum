@@ -5,7 +5,7 @@
 //! or kept — never declared void or scheduled for deletion.
 
 use ferrum::journal::restore::{Restored, rebuild, recover_dir};
-use ferrum::journal::store::Nothing;
+use ferrum::journal::store::NothingKind;
 use ferrum_text::oplog::*;
 use ferrum_text::*;
 use std::path::{Path, PathBuf};
@@ -137,7 +137,7 @@ fn superseded_segment_with_unwritten_successor_is_recovered() {
     assert_eq!(r.buffer.as_ref().unwrap().text(), "DURABLE UNSAVED WORK base\n");
     assert_eq!(r.old_paths(), vec![pa], "the superseded segment is the restore's (removed only once its new journal is durable)");
     assert_eq!(empty_paths(&r), vec![pb]);
-    assert_eq!(r.empty[0].1, Nothing::NotAJournal);
+    assert_eq!(r.empty[0].1.kind(), NothingKind::NotAJournal);
     // The same with a legacy close(superseded) that names no successor.
     let (_t, dir) = setup(Path::new(PATH));
     let mut a = disk_session(DISK, PATH, 1_000, BaseSource::Disk);
