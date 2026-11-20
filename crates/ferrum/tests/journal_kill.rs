@@ -217,6 +217,11 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     let killed = std::time::SystemTime::now();
     let st = states(&base, &p, &d1, churn);
     let typed_n = st.iter().rposition(|s| s.1.is_some()).unwrap_or(0);
+    if churn && typed_n > 0 {
+        // How many rotations the session had done by its last dump before the kill.
+        let r = read_json(&d1.join(format!("d{:04}.json", typed_n - 1))).map(|d| d["journal"]["rotations"].as_u64().unwrap_or(0));
+        out.note = format!("rotations={}", r.unwrap_or(0));
+    }
     // The file on disk must be the base or a state the session had (atomic save).
     let disk = std::fs::read_to_string(&file).unwrap_or_else(|_| "<missing>".into());
     if !st.iter().any(|s| s.0 == disk) {
