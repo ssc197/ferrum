@@ -13,7 +13,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::seam_local::LaunchSpec;
+use super::LaunchSpec;
+pub use crate::registry::LaunchLimits;
 
 /// A permission mode Ferrum offers for Claude Code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,26 +152,9 @@ impl CliFeatures {
     }
 }
 
-/// Launch limits, as data (mirror of the runtime's coming `LaunchLimits`). The default
-/// is the safe one for repositories the user did not write: project settings OFF.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct LaunchLimits {
-    /// Load the repository's `.claude/settings*.json` (allow rules, hooks, env) and
-    /// `.mcp.json`. Off by default; turned on only by a USER-layer setting.
-    pub project_settings: bool,
-    /// Run no hooks at all (also the user's own).
-    pub disable_hooks: bool,
-    /// Built-in tools to switch off (`--disallowedTools`).
-    pub disallowed_tools: Vec<String>,
-    /// Restrictive: only Plan and Ask are offered, hooks are disabled.
-    pub restrictive: bool,
-}
-
-impl LaunchLimits {
-    /// The modes offered under these limits.
-    pub fn modes(&self) -> Vec<Mode> {
-        if self.restrictive { vec![Mode::Ask, Mode::Plan] } else { Mode::ALL.to_vec() }
-    }
+/// The modes Ferrum offers for Claude Code (never an unattended one).
+pub fn offered_modes() -> Vec<Mode> {
+    Mode::ALL.to_vec()
 }
 
 /// What one launch is for.
@@ -212,7 +196,7 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
     if features.include_partial_messages {
         a.push("--include-partial-messages".into());
     }
-    let mode = if limits.modes().contains(&l.mode) { l.mode } else { Mode::Ask };
+    let mode = l.mode;
     let mode_value = match mode {
         Mode::Ask => features.ask_mode_value.clone(),
         m => m.id().to_string(),
@@ -223,7 +207,9 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
     } else {
         a.extend(["--session-id".into(), l.session_id.into()]);
     }
-    if limits.project_settings {
+    // `LaunchLimits` (registry): project settings and the project's MCP servers are
+    // loaded only when the user turned `user_settings_only` off in USER settings.
+    if !limits.user_settings_only {
         if features.setting_sources {
             a.extend(["--setting-sources".into(), "user,project,local".into()]);
         }
@@ -242,14 +228,14 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
             notes.push("This Claude Code version cannot be told to skip the repository's .mcp.json: its MCP servers may start.".into());
         }
     }
-    if limits.disable_hooks || limits.restrictive {
+    if limits.no_hooks {
         if features.settings {
             a.extend(["--settings".into(), r#"{"disableAllHooks":true}"#.into()]);
         } else {
             notes.push("This Claude Code version cannot be told to run no hooks: your own hooks still run.".into());
         }
     }
-    let tools: Vec<&str> = limits.disallowed_tools.iter().map(String::as_str).filter(|t| !t.is_empty() && t.len() <= 200).collect();
+    let tools: Vec<&str> = limits.disabled_tools.iter().map(String::as_str).filter(|t| !t.is_empty() && t.len() <= 200).collect();
     if !tools.is_empty() {
         if features.disallowed_tools {
             a.push("--disallowedTools".into());
@@ -347,7 +333,8 @@ Commands:
             [
                 "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio",
                 "--permission-prompts", "host", "--include-partial-messages", "--permission-mode", "manual", "--session-id",
-                "11111111-2222-4333-8444-555555555555", "--setting-sources", "user", "--strict-mcp-config"
+                "11111111-2222-4333-8444-555555555555", "--setting-sources", "user", "--strict-mcp-config", "--settings",
+                "{\"disableAllHooks\":true}"
             ]
         );
         assert!(p.notes.is_empty());
@@ -358,14 +345,14 @@ Commands:
     #[test]
     fn limits_and_degradation_are_visible() {
         let f = CliFeatures::from_help("--permission-mode <m> (choices: \"default\", \"plan\")\n", None);
-        let limits = LaunchLimits { disable_hooks: true, disallowed_tools: vec!["WebFetch".into()], ..Default::default() };
+        let limits = LaunchLimits { disabled_tools: vec!["WebFetch".into()], ..Default::default() };
         let p = plan_launch(Path::new("/c"), &f, &limits, &lf(Mode::Ask, Path::new("/w")));
         let a = args(&p);
         assert!(a.contains(&"default".to_string()));
         assert!(!a.contains(&"--setting-sources".to_string()));
         assert_eq!(p.notes.len(), 4, "{:?}", p.notes);
         let f = CliFeatures::from_help(HELP, None);
-        let limits = LaunchLimits { project_settings: true, disable_hooks: true, disallowed_tools: vec!["WebFetch".into(), "Bash".into()], ..Default::default() };
+        let limits = LaunchLimits { user_settings_only: false, disabled_tools: vec!["WebFetch".into(), "Bash".into()], ..Default::default() };
         let p = plan_launch(Path::new("/c"), &f, &limits, &LaunchFor { resume: true, model: Some("haiku"), ..lf(Mode::AutoEdit, Path::new("/w")) });
         let a = args(&p).join(" ");
         assert!(a.contains("--setting-sources user,project,local"));
@@ -383,8 +370,8 @@ Commands:
             assert_eq!(Mode::parse(m), None);
         }
         let f = CliFeatures::from_help(HELP, None);
-        let restrictive = LaunchLimits { restrictive: true, ..Default::default() };
-        for limits in [LaunchLimits::default(), restrictive.clone()] {
+        let open = LaunchLimits { user_settings_only: false, no_hooks: false, ..Default::default() };
+        for limits in [LaunchLimits::default(), open] {
             for mode in Mode::ALL {
                 let p = plan_launch(Path::new("/c"), &f, &limits, &LaunchFor { model: Some("--dangerously-skip-permissions"), ..lf(mode, Path::new("/w")) });
                 for a in args(&p) {
@@ -392,8 +379,6 @@ Commands:
                 }
             }
         }
-        // restrictive: Auto-edit is not offered and falls back to Ask
-        let p = plan_launch(Path::new("/c"), &f, &restrictive, &lf(Mode::AutoEdit, Path::new("/w")));
-        assert!(args(&p).join(" ").contains("--permission-mode manual"));
+        assert_eq!(offered_modes(), [Mode::Ask, Mode::AutoEdit, Mode::Plan]);
     }
 }

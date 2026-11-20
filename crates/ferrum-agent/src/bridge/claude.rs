@@ -7,7 +7,7 @@
 //! model and setting sources as LAUNCH arguments, while one ACP connection holds several
 //! sessions (each chat plus the warm inline-edit session). So the bridge is the agent of
 //! one connection and asks the seam for one child per session: `session/new` →
-//! [`BridgeOut::Spawn`] with a fresh `--session-id`; lines are keyed by [`ChildId`]. A
+//! [`ClaudeOut::Spawn`] with a fresh `--session-id`; lines are keyed by [`ChildId`]. A
 //! child that exits (or that the bridge closes to bound memory: at most
 //! [`ClaudeConfig::max_live_children`] live, least recently used idle one first) is
 //! started again with `--resume <id>` on the session's next prompt.
@@ -22,19 +22,12 @@
 //! The wire shapes were taken from the Agent SDK's type definitions (0.3.328) and checked
 //! against the installed CLI (2.1.329).
 
-// Explicit paths: the same file is also compiled by `tests/claude_bridge.rs` through a
-// `#[path]` include (until the seam's `bridge/mod.rs` exists).
-#[path = "claude/launch.rs"]
 pub mod launch;
-#[path = "claude/prompt.rs"]
 pub mod prompt;
-#[path = "claude/seam_local.rs"]
-pub mod seam_local;
-#[path = "claude/tools.rs"]
+pub mod seam;
 pub mod tools;
 
 #[cfg(test)]
-#[path = "claude/tests.rs"]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
@@ -42,8 +35,26 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use self::launch::{CliFeatures, LaunchFor, LaunchLimits, Mode, plan_launch, sign_in_hint};
-pub use self::seam_local::{Bridge, BridgeOut, ChildId, LaunchSpec};
+pub use super::LaunchSpec;
+use self::launch::{CliFeatures, LaunchFor, LaunchLimits, Mode, offered_modes, plan_launch, sign_in_hint};
+
+/// A `claude` process of the bridge (one per session), named by the bridge.
+pub type ChildId = u32;
+
+/// What the Claude bridge wants done: the seam's `ClaudeOut` for a bridge with one child
+/// per session ([`seam`] carries it out).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaudeOut {
+    /// A complete ACP JSON-RPC message for Ferrum's client.
+    ToClient(Value),
+    /// Start a `claude` process.
+    Spawn { child: ChildId, spec: LaunchSpec },
+    /// One stream-json line (no newline) for a child's stdin.
+    ToChild { child: ChildId, line: String },
+    /// Close a child's stdin (Claude Code exits on EOF); its tree is killed when the
+    /// connection ends.
+    CloseChild { child: ChildId },
+}
 use self::tools::{Mapped, cap, map_tool_result, map_tool_use, one_line, result_text, strip_ansi};
 
 /// JSON-RPC error codes (same values as `crate::jsonrpc::codes`).
@@ -89,6 +100,32 @@ impl ClaudeConfig {
     pub fn new(program: PathBuf, features: CliFeatures, seed: u64) -> ClaudeConfig {
         ClaudeConfig { program, features, limits: LaunchLimits::default(), initial_mode: Mode::Ask, model: None, seed, max_live_children: 3 }
     }
+}
+
+/// What the app chooses for Claude Code connections (USER settings only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeOptions {
+    pub limits: LaunchLimits,
+    /// Mode of new chat sessions (`default` / `acceptEdits` / `plan`; anything else = Ask).
+    pub mode: Option<String>,
+    /// Model of new sessions (`None` = Claude Code's default).
+    pub model: Option<String>,
+}
+
+/// Start a Claude Code connection from the registry's spawn spec for the user's own
+/// `claude` (`spec.program`): the returned transport speaks ACP; one `claude` child per
+/// session is started from `spec` (environment, cwd, reaper); the CLI's features are read
+/// from `claude --help` on a short-lived thread first.
+pub fn spawn(spec: &crate::transport::SpawnSpec, opts: &ClaudeOptions, max_line: usize) -> anyhow::Result<crate::transport::Transport> {
+    if !spec.program.is_absolute() {
+        anyhow::bail!("the claude program must be an absolute path: {}", spec.program.display());
+    }
+    let mut cfg = ClaudeConfig::new(spec.program.clone(), CliFeatures::default(), seam::seed());
+    cfg.limits = opts.limits.clone();
+    cfg.initial_mode = opts.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Ask);
+    cfg.model = opts.model.clone().filter(|m| !m.is_empty());
+    let (t, _) = seam::transport(spec.clone(), cfg, true, max_line.max(seam::MAX_CHILD_LINE))?;
+    Ok(t)
 }
 
 /// Things the bridge ignored, counted (for tests and diagnostics).
@@ -189,25 +226,29 @@ pub struct ClaudeBridge {
     /// Our requests to the client: id → (session, CLI request id).
     client_reqs: HashMap<String, (String, String)>,
     pub counters: Counters,
+    /// `false` until the seam's `claude --help` probe answered ([`Self::set_features`]);
+    /// `session/new` requests wait for it.
+    features_known: bool,
+    waiting_new: Vec<(Value, Value)>,
 }
 
-fn rpc_result(id: &Value, result: Value) -> BridgeOut {
-    BridgeOut::ToClient(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+fn rpc_result(id: &Value, result: Value) -> ClaudeOut {
+    ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> BridgeOut {
-    BridgeOut::ToClient(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } }))
+fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> ClaudeOut {
+    ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } }))
 }
 
-fn notify(method: &str, params: Value) -> BridgeOut {
-    BridgeOut::ToClient(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+fn notify(method: &str, params: Value) -> ClaudeOut {
+    ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
 }
 
-fn update(sid: &str, u: Value) -> BridgeOut {
+fn update(sid: &str, u: Value) -> ClaudeOut {
     notify("session/update", json!({ "sessionId": sid, "update": u }))
 }
 
-fn notice(sid: &str, text: &str) -> BridgeOut {
+fn notice(sid: &str, text: &str) -> ClaudeOut {
     update(sid, json!({ "sessionUpdate": "notice", "severity": "warning", "title": text }))
 }
 
@@ -251,10 +292,34 @@ impl ClaudeBridge {
             children: HashMap::new(),
             client_reqs: HashMap::new(),
             counters: Counters::default(),
+            features_known: true,
+            waiting_new: Vec::new(),
         }
     }
 
     /// Live (spawned, not yet exited) children.
+    /// A bridge whose CLI features are still being detected (`session/new` waits).
+    pub fn awaiting_features(cfg: ClaudeConfig) -> ClaudeBridge {
+        let mut b = ClaudeBridge::new(cfg);
+        b.features_known = false;
+        b
+    }
+
+    /// The features read from `claude --help` (`None`: could not be read; the assumed
+    /// defaults are used and every session shows a note saying so).
+    pub fn set_features(&mut self, f: Option<CliFeatures>) -> Vec<ClaudeOut> {
+        match f {
+            Some(f) => self.cfg.features = f,
+            None => self.cfg.features.detected = false,
+        }
+        self.features_known = true;
+        let mut out = Vec::new();
+        for (id, p) in std::mem::take(&mut self.waiting_new) {
+            self.session_new(id, &p, &mut out);
+        }
+        out
+    }
+
     pub fn live_children(&self) -> usize {
         self.children.len()
     }
@@ -293,7 +358,7 @@ impl ClaudeBridge {
 
     fn modes_value(&self, current: Mode) -> Value {
         let modes: Vec<Value> =
-            self.cfg.limits.modes().into_iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
+            offered_modes().into_iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
         json!({ "currentModeId": current.id(), "availableModes": modes })
     }
 
@@ -315,7 +380,7 @@ impl ClaudeBridge {
     // ------------------------------------------------------------------ processes
 
     /// Start (or restart) the session's process.
-    fn spawn(&mut self, sid: &str, out: &mut Vec<BridgeOut>) {
+    fn spawn(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
         self.evict_idle(sid, out);
         let child = self.next_child;
         self.next_child = self.next_child.wrapping_add(1).max(1);
@@ -347,12 +412,12 @@ impl ClaudeBridge {
             }
         }
         self.children.insert(child, sid.to_string());
-        out.push(BridgeOut::Spawn { child, spec: plan.spec });
-        out.push(BridgeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "initialize" })) });
+        out.push(ClaudeOut::Spawn { child, spec: plan.spec });
+        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "initialize" })) });
     }
 
     /// Close least-recently-used idle processes so at most `max_live_children` run.
-    fn evict_idle(&mut self, keep: &str, out: &mut Vec<BridgeOut>) {
+    fn evict_idle(&mut self, keep: &str, out: &mut Vec<ClaudeOut>) {
         loop {
             let live = self.sessions.values().filter(|s| s.child.is_some() && s.proc != Proc::Closing).count();
             if live < self.cfg.max_live_children.max(1) {
@@ -377,12 +442,12 @@ impl ClaudeBridge {
                 && let Some(c) = s.child
             {
                 s.proc = Proc::Closing;
-                out.push(BridgeOut::CloseChild { child: c });
+                out.push(ClaudeOut::CloseChild { child: c });
             }
         }
     }
 
-    fn send_prompt(&mut self, sid: &str, req: Value, content: Vec<Value>, out: &mut Vec<BridgeOut>) {
+    fn send_prompt(&mut self, sid: &str, req: Value, content: Vec<Value>, out: &mut Vec<ClaudeOut>) {
         self.tick += 1;
         let tick = self.tick;
         let Some(s) = self.sessions.get_mut(sid) else { return };
@@ -390,12 +455,12 @@ impl ClaudeBridge {
         s.turn = Some(Turn { req, cancelling: false, auth_failed: false, used: None });
         s.has_conversation = true;
         s.last_used = tick;
-        out.push(BridgeOut::ToChild { child, line: prompt::user_line(content) });
+        out.push(ClaudeOut::ToChild { child, line: prompt::user_line(content) });
     }
 
     // ------------------------------------------------------------------ client side
 
-    fn on_client_request(&mut self, id: Value, method: &str, params: Value) -> Vec<BridgeOut> {
+    fn on_client_request(&mut self, id: Value, method: &str, params: Value) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         if method != "initialize" && !self.initialized {
             out.push(rpc_error(&id, code::INVALID_REQUEST, "initialize first"));
@@ -429,7 +494,15 @@ impl ClaudeBridge {
         out
     }
 
-    fn session_new(&mut self, id: Value, p: &Value, out: &mut Vec<BridgeOut>) {
+    fn session_new(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
+        if !self.features_known {
+            if self.waiting_new.len() < MAX_SESSIONS {
+                self.waiting_new.push((id, p.clone()));
+            } else {
+                out.push(rpc_error(&id, code::INTERNAL_ERROR, "too many Claude Code sessions on this connection"));
+            }
+            return;
+        }
         let Some(cwd) = str_of(p, "cwd").map(PathBuf::from).filter(|c| c.is_absolute()) else {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "session/new needs an absolute cwd"));
         };
@@ -446,12 +519,15 @@ impl ClaudeBridge {
             (!text.trim().is_empty()).then(|| cap(&text, 64 * 1024))
         });
         let mut notes = Vec::new();
+        if !self.cfg.features.detected {
+            notes.push("Ferrum could not read `claude --help`; it assumed the options of Claude Code 2.1.329. If this Claude Code is much older, some launch limits may not apply.".to_string());
+        }
         if p.get("mcpServers").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
             notes.push("MCP servers passed by the editor are not forwarded to Claude Code yet.".to_string());
         }
         let sid = self.uuid_v4();
         self.tick += 1;
-        let mode = if self.cfg.limits.modes().contains(&self.cfg.initial_mode) { self.cfg.initial_mode } else { Mode::Ask };
+        let mode = if offered_modes().contains(&self.cfg.initial_mode) { self.cfg.initial_mode } else { Mode::Ask };
         self.sessions.insert(
             sid.clone(),
             Sess {
@@ -485,7 +561,7 @@ impl ClaudeBridge {
         str_of(p, "sessionId").filter(|s| self.sessions.contains_key(*s)).map(str::to_string)
     }
 
-    fn session_prompt(&mut self, id: Value, p: &Value, out: &mut Vec<BridgeOut>) {
+    fn session_prompt(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
         let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
         if blocks.is_empty() {
@@ -511,9 +587,9 @@ impl ClaudeBridge {
         }
     }
 
-    fn session_set_mode(&mut self, id: Value, p: &Value, out: &mut Vec<BridgeOut>) {
+    fn session_set_mode(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
-        let modes = self.cfg.limits.modes();
+        let modes = offered_modes();
         let Some(mode) = str_of(p, "modeId").and_then(Mode::parse).filter(|m| modes.contains(m)) else {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "Ferrum offers only the modes Plan, Ask and Auto-edit for Claude Code"));
         };
@@ -522,7 +598,7 @@ impl ClaudeBridge {
         match (s.proc == Proc::Ready, s.child) {
             (true, Some(child)) => {
                 s.controls.insert(ctl.clone(), Ctl::SetMode { req: Some(id), mode });
-                out.push(BridgeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": mode.id() })) });
+                out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": mode.id() })) });
             }
             (false, _) if s.proc == Proc::Down || s.proc == Proc::Closing => {
                 // Applies at the next launch (a launch argument).
@@ -533,7 +609,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn session_set_config(&mut self, id: Value, p: &Value, out: &mut Vec<BridgeOut>) {
+    fn session_set_config(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
         if str_of(p, "configId") != Some("model") {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "unknown config option"));
@@ -546,7 +622,7 @@ impl ClaudeBridge {
         match (s.proc == Proc::Ready, s.child) {
             (true, Some(child)) => {
                 s.controls.insert(ctl.clone(), Ctl::SetModel { req: Some(id), model: model.clone() });
-                out.push(BridgeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_model", "model": model })) });
+                out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_model", "model": model })) });
             }
             _ => {
                 s.model = Some(model);
@@ -555,20 +631,20 @@ impl ClaudeBridge {
         }
     }
 
-    fn session_close(&mut self, id: Value, p: &Value, out: &mut Vec<BridgeOut>) {
+    fn session_close(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
         self.cancel_turn(&sid, out);
         if let Some(mut s) = self.sessions.remove(&sid) {
             self.end_session_waits(&mut s, "the session was closed", out);
             if let Some(c) = s.child {
-                out.push(BridgeOut::CloseChild { child: c });
+                out.push(ClaudeOut::CloseChild { child: c });
             }
         }
         out.push(rpc_result(&id, json!({})));
     }
 
     /// `session/cancel`: deny pending permissions with interrupt, interrupt the CLI.
-    fn cancel_turn(&mut self, sid: &str, out: &mut Vec<BridgeOut>) {
+    fn cancel_turn(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
         let ctl = self.ctl_id();
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if let Some((req, _)) = s.queued.take() {
@@ -583,15 +659,15 @@ impl ClaudeBridge {
         let Some(child) = s.child else { return };
         for (rid, perm) in s.perms.drain() {
             self.client_reqs.remove(&perm.client_id);
-            out.push(BridgeOut::ToChild { child, line: control_answer(&rid, deny("The user stopped the turn.", true, &perm.tool_use_id)) });
+            out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("The user stopped the turn.", true, &perm.tool_use_id)) });
         }
         if s.proc == Proc::Ready {
             s.controls.insert(ctl.clone(), Ctl::Interrupt);
-            out.push(BridgeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "interrupt" })) });
+            out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "interrupt" })) });
         }
     }
 
-    fn on_client_response(&mut self, id: &Value, result: Option<&Value>) -> Vec<BridgeOut> {
+    fn on_client_response(&mut self, id: &Value, result: Option<&Value>) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let key = match id {
             Value::String(s) => s.clone(),
@@ -618,11 +694,11 @@ impl ClaudeBridge {
             Some("reject") => deny("The user denied this in the editor.", false, &perm.tool_use_id),
             _ => deny("The request was not approved.", false, &perm.tool_use_id),
         };
-        out.push(BridgeOut::ToChild { child, line: control_answer(&rid, answer) });
+        out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, answer) });
         out
     }
 
-    fn on_client_cancel_request(&mut self, p: &Value) -> Vec<BridgeOut> {
+    fn on_client_cancel_request(&mut self, p: &Value) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(target) = p.get("requestId") else { return out };
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
@@ -635,7 +711,7 @@ impl ClaudeBridge {
                     s.pending_new = None;
                     self.end_session_waits(&mut s, "cancelled", &mut out);
                     if let Some(c) = s.child {
-                        out.push(BridgeOut::CloseChild { child: c });
+                        out.push(ClaudeOut::CloseChild { child: c });
                     }
                 }
                 return out;
@@ -659,7 +735,7 @@ impl ClaudeBridge {
 
     // ------------------------------------------------------------------ CLI side
 
-    fn on_line(&mut self, sid: &str, line: &str) -> Vec<BridgeOut> {
+    fn on_line(&mut self, sid: &str, line: &str) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
@@ -688,7 +764,7 @@ impl ClaudeBridge {
         out
     }
 
-    fn cli_control_response(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_control_response(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let r = v.get("response").cloned().unwrap_or(Value::Null);
         let Some(rid) = str_of(&r, "request_id") else {
             self.counters.unknown_control_responses += 1;
@@ -756,7 +832,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn became_ready(&mut self, sid: &str, out: &mut Vec<BridgeOut>) {
+    fn became_ready(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
         let modes = {
             let Some(s) = self.sessions.get(sid) else { return };
             self.modes_value(s.mode)
@@ -778,7 +854,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_control_request(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_control_request(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(rid) = str_of(v, "request_id").filter(|r| !r.is_empty() && r.len() <= 256).map(str::to_string) else {
             self.counters.invalid_lines += 1;
             return;
@@ -788,7 +864,7 @@ impl ClaudeBridge {
         if str_of(&req, "subtype") != Some("can_use_tool") {
             self.counters.unknown_control_requests += 1;
             let what = one_line(str_of(&req, "subtype").unwrap_or("?"), 60);
-            out.push(BridgeOut::ToChild { child, line: control_error(&rid, &format!("Ferrum does not support the control request `{what}`")) });
+            out.push(ClaudeOut::ToChild { child, line: control_error(&rid, &format!("Ferrum does not support the control request `{what}`")) });
             return;
         }
         let tool_name = str_of(&req, "tool_name").unwrap_or("").to_string();
@@ -800,7 +876,7 @@ impl ClaudeBridge {
             return;
         }
         if s.perms.len() >= MAX_PENDING_PERMS || s.turn.as_ref().is_some_and(|t| t.cancelling) {
-            out.push(BridgeOut::ToChild { child, line: control_answer(&rid, deny("The user stopped the turn.", true, &tool_use_id)) });
+            out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("The user stopped the turn.", true, &tool_use_id)) });
             return;
         }
         // The tool call the card belongs to (announced first so the transcript has it).
@@ -834,7 +910,7 @@ impl ClaudeBridge {
         let (remember, label) = if suppress {
             (Vec::new(), None)
         } else {
-            remembered(req.get("permission_suggestions"), self.cfg.limits.project_settings)
+            remembered(req.get("permission_suggestions"), !self.cfg.limits.user_settings_only)
         };
         let mut options = vec![json!({ "optionId": "allow", "name": "Allow once", "kind": "allow_once" })];
         if let Some(l) = label {
@@ -846,7 +922,7 @@ impl ClaudeBridge {
         let client_id = format!("claude-perm-{n}");
         s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input, remember });
         self.client_reqs.insert(client_id.clone(), (sid.to_string(), rid));
-        out.push(BridgeOut::ToClient(json!({
+        out.push(ClaudeOut::ToClient(json!({
             "jsonrpc": "2.0",
             "id": client_id,
             "method": "session/request_permission",
@@ -854,7 +930,7 @@ impl ClaudeBridge {
         })));
     }
 
-    fn cli_control_cancel(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_control_cancel(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(rid) = str_of(v, "request_id") else { return };
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if let Some(perm) = s.perms.remove(rid) {
@@ -863,7 +939,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_system(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_system(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         match str_of(v, "subtype").unwrap_or("") {
             "init" | "status" => {
@@ -900,7 +976,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn chunk(sid: &str, thought: bool, msg: Option<&str>, text: &str) -> BridgeOut {
+    fn chunk(sid: &str, thought: bool, msg: Option<&str>, text: &str) -> ClaudeOut {
         let mut u = json!({
             "sessionUpdate": if thought { "agent_thought_chunk" } else { "agent_message_chunk" },
             "content": { "type": "text", "text": cap(text, 1 << 20) }
@@ -911,7 +987,7 @@ impl ClaudeBridge {
         update(sid, u)
     }
 
-    fn cli_stream_event(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_stream_event(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let ev = v.get("event").cloned().unwrap_or(Value::Null);
         let sub = str_of(v, "parent_tool_use_id").is_some();
@@ -935,7 +1011,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<BridgeOut>) {
+    fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.tools.contains_key(id) {
             return;
@@ -956,7 +1032,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_assistant(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_assistant(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let msg = v.get("message").cloned().unwrap_or(Value::Null);
         let mid = str_of(&msg, "id").map(|m| cap(m, 200));
         let parent = str_of(v, "parent_tool_use_id").map(|p| cap(p, 256));
@@ -1005,7 +1081,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_user(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_user(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(blocks) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return };
         let results = blocks.iter().filter(|b| str_of(b, "type") == Some("tool_result")).count();
         let structured = if results == 1 { v.get("tool_use_result").filter(|x| x.is_object()) } else { None };
@@ -1027,7 +1103,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn cli_result(&mut self, sid: &str, v: &Value, out: &mut Vec<BridgeOut>) {
+    fn cli_result(&mut self, sid: &str, v: &Value, out: &mut Vec<ClaudeOut>) {
         let hint = sign_in_hint(&self.cfg.features);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let Some(t) = s.turn.take() else {
@@ -1084,7 +1160,7 @@ impl ClaudeBridge {
     }
 
     /// Answer everything a session waits on (its process is gone).
-    fn end_session_waits(&mut self, s: &mut Sess, why: &str, out: &mut Vec<BridgeOut>) {
+    fn end_session_waits(&mut self, s: &mut Sess, why: &str, out: &mut Vec<ClaudeOut>) {
         if let Some(id) = s.pending_new.take() {
             out.push(rpc_error(&id, code::AGENT_EXITED, why.to_string()));
         }
@@ -1109,7 +1185,7 @@ impl ClaudeBridge {
         }
     }
 
-    fn child_gone(&mut self, child: ChildId, why: String) -> Vec<BridgeOut> {
+    fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
         let Some(mut s) = self.sessions.remove(&sid) else { return out };
@@ -1195,13 +1271,9 @@ fn remembered(suggestions: Option<&Value>, project_settings: bool) -> (Vec<Value
     (keep, Some(format!("Always allow {} {}", what.join("; "), wheres.join(" and "))))
 }
 
-impl Bridge for ClaudeBridge {
-    fn on_start(&mut self) -> Vec<BridgeOut> {
-        // No process yet: one is started per session.
-        Vec::new()
-    }
-
-    fn on_client(&mut self, msg: Value) -> Vec<BridgeOut> {
+impl ClaudeBridge {
+    /// One ACP JSON-RPC message from Ferrum's client.
+    pub fn on_client(&mut self, msg: Value) -> Vec<ClaudeOut> {
         let method = str_of(&msg, "method").map(str::to_string);
         let id = msg.get("id").filter(|i| i.is_string() || i.is_number()).cloned();
         match (method, id) {
@@ -1237,17 +1309,8 @@ impl Bridge for ClaudeBridge {
         }
     }
 
-    fn on_agent_line(&mut self, _line: &str) -> Vec<BridgeOut> {
-        // This bridge only talks to keyed children.
-        self.counters.stray_lines += 1;
-        Vec::new()
-    }
-
-    fn on_agent_exit(&mut self, _code: Option<i32>) -> Vec<BridgeOut> {
-        Vec::new()
-    }
-
-    fn on_child_line(&mut self, child: ChildId, line: &str) -> Vec<BridgeOut> {
+    /// One stdout line of a child.
+    pub fn on_child_line(&mut self, child: ChildId, line: &str) -> Vec<ClaudeOut> {
         let Some(sid) = self.children.get(&child).cloned() else {
             self.counters.stray_lines += 1;
             return Vec::new();
@@ -1259,7 +1322,8 @@ impl Bridge for ClaudeBridge {
         self.on_line(&sid, line)
     }
 
-    fn on_child_exit(&mut self, child: ChildId, code: Option<i32>) -> Vec<BridgeOut> {
+    /// A child exited.
+    pub fn on_child_exit(&mut self, child: ChildId, code: Option<i32>) -> Vec<ClaudeOut> {
         let hint = sign_in_hint(&self.cfg.features);
         let starting = self.children.get(&child).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.proc == Proc::Starting);
         let code = code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed".into());
@@ -1271,7 +1335,8 @@ impl Bridge for ClaudeBridge {
         self.child_gone(child, why)
     }
 
-    fn on_child_spawn_failed(&mut self, child: ChildId, error: String) -> Vec<BridgeOut> {
+    /// The seam could not start a child.
+    pub fn on_child_spawn_failed(&mut self, child: ChildId, error: String) -> Vec<ClaudeOut> {
         self.child_gone(child, format!("Claude Code could not be started: {}", one_line(&error, 500)))
     }
 }

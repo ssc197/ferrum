@@ -38,6 +38,7 @@ use crate::jsonrpc::{self, Line, LineReader};
 use crate::transport::{ExitInfo, SpawnSpec, Supervisor, Transport};
 use crate::util::lock;
 
+pub mod claude;
 pub mod codex;
 
 /// What a bridge wants done.
@@ -80,8 +81,9 @@ pub trait Bridge: Send {
 pub enum BridgeKind {
     /// `codex app-server` (JSON-RPC over stdio, see [`codex`]).
     Codex,
-    /// Claude Code (stream-json). Provided by the Claude bridge; until it lands, the
-    /// connection fails with a clear message.
+    /// Claude Code (stream-json, see [`claude`]): one `claude` process PER SESSION, so it
+    /// is not a [`Bridge`] over one child; [`spawn_native`] starts it through
+    /// [`claude::seam`].
     Claude,
 }
 
@@ -90,6 +92,8 @@ pub enum BridgeKind {
 pub struct BridgeOptions {
     /// Ferrum's version (sent as `clientInfo.version`).
     pub client_version: String,
+    /// Launch options of the Claude bridge (limits, mode, model).
+    pub claude: claude::ClaudeOptions,
 }
 
 impl BridgeKind {
@@ -112,7 +116,7 @@ impl BridgeKind {
     pub fn create(&self, opts: &BridgeOptions) -> Box<dyn Bridge> {
         match self {
             BridgeKind::Codex => Box::new(codex::CodexBridge::new(opts)),
-            BridgeKind::Claude => Box::new(Unavailable("the built-in Claude Code bridge is not part of this build".into())),
+            BridgeKind::Claude => Box::new(Unavailable("Claude Code runs one process per session: start it with `bridge::spawn_native`".into())),
         }
     }
 }
@@ -459,6 +463,9 @@ pub fn bridge_transport_with_stats(
 /// Spawn a native agent locally and bridge it (`spec` from
 /// [`crate::registry::spawn_spec`]; the bridge's launch args are applied here).
 pub fn spawn_native(kind: BridgeKind, spec: &SpawnSpec, opts: &BridgeOptions, max_line: usize) -> anyhow::Result<Transport> {
+    if kind == BridgeKind::Claude {
+        return claude::spawn(spec, &opts.claude, max_line);
+    }
     let spec = native_spawn_spec(kind, spec.clone());
     let t = crate::transport::spawn_local(&spec)?;
     Ok(bridge_transport(t, kind.create(opts), max_line)?)

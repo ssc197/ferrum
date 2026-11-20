@@ -10,25 +10,25 @@ fn cfg() -> ClaudeConfig {
     ClaudeConfig::new("/opt/bin/claude".into(), f, 42)
 }
 
-fn values(out: &[BridgeOut]) -> Vec<Value> {
-    out.iter().filter_map(|o| if let BridgeOut::ToClient(v) = o { Some(v.clone()) } else { None }).collect()
+fn values(out: &[ClaudeOut]) -> Vec<Value> {
+    out.iter().filter_map(|o| if let ClaudeOut::ToClient(v) = o { Some(v.clone()) } else { None }).collect()
 }
 
-fn lines(out: &[BridgeOut]) -> Vec<(ChildId, Value)> {
+fn lines(out: &[ClaudeOut]) -> Vec<(ChildId, Value)> {
     out.iter()
-        .filter_map(|o| if let BridgeOut::ToChild { child, line } = o { Some((*child, serde_json::from_str(line).unwrap())) } else { None })
+        .filter_map(|o| if let ClaudeOut::ToChild { child, line } = o { Some((*child, serde_json::from_str(line).unwrap())) } else { None })
         .collect()
 }
 
-fn spawns(out: &[BridgeOut]) -> Vec<(ChildId, LaunchSpec)> {
-    out.iter().filter_map(|o| if let BridgeOut::Spawn { child, spec } = o { Some((*child, spec.clone())) } else { None }).collect()
+fn spawns(out: &[ClaudeOut]) -> Vec<(ChildId, LaunchSpec)> {
+    out.iter().filter_map(|o| if let ClaudeOut::Spawn { child, spec } = o { Some((*child, spec.clone())) } else { None }).collect()
 }
 
-fn updates(out: &[BridgeOut]) -> Vec<Value> {
+fn updates(out: &[ClaudeOut]) -> Vec<Value> {
     values(out).into_iter().filter(|v| v["method"] == "session/update").map(|v| v["params"]["update"].clone()).collect()
 }
 
-fn response(out: &[BridgeOut], id: i64) -> Value {
+fn response(out: &[ClaudeOut], id: i64) -> Value {
     values(out).into_iter().find(|v| v["id"] == json!(id) && v.get("method").is_none()).unwrap_or_else(|| panic!("no response {id} in {out:?}"))
 }
 
@@ -44,19 +44,19 @@ struct T {
 }
 
 impl T {
-    fn client(&mut self, v: Value) -> Vec<BridgeOut> {
+    fn client(&mut self, v: Value) -> Vec<ClaudeOut> {
         self.b.on_client(v)
     }
-    fn req(&mut self, method: &str, params: Value) -> (i64, Vec<BridgeOut>) {
+    fn req(&mut self, method: &str, params: Value) -> (i64, Vec<ClaudeOut>) {
         self.next += 1;
         let id = self.next;
         (id, self.b.on_client(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})))
     }
-    fn cli(&mut self, v: Value) -> Vec<BridgeOut> {
+    fn cli(&mut self, v: Value) -> Vec<ClaudeOut> {
         let c = self.child;
         self.b.on_child_line(c, &v.to_string())
     }
-    fn prompt(&mut self, text: &str) -> (i64, Vec<BridgeOut>) {
+    fn prompt(&mut self, text: &str) -> (i64, Vec<ClaudeOut>) {
         let sid = self.sid.clone();
         self.req("session/prompt", json!({"sessionId": sid, "prompt": [{"type":"text","text":text}]}))
     }
@@ -65,9 +65,8 @@ impl T {
 const MODELS: &str = r#"[{"value":"default","displayName":"Default (recommended)"},{"value":"haiku","displayName":"Haiku"}]"#;
 
 /// initialize + session/new + the CLI's initialize answer.
-fn ready_with(cfg: ClaudeConfig) -> (T, Vec<BridgeOut>) {
+fn ready_with(cfg: ClaudeConfig) -> (T, Vec<ClaudeOut>) {
     let mut b = ClaudeBridge::new(cfg);
-    assert!(b.on_start().is_empty(), "no process at connect time");
     let init = b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
     assert_eq!(response(&init, 1)["result"]["protocolVersion"], 1);
     let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}));
@@ -210,7 +209,7 @@ fn complete_messages_without_partial_streaming() {
     assert!(e["message"].as_str().unwrap().contains("API Error: 500"), "{e}");
 }
 
-fn edit_turn(t: &mut T) -> (i64, Vec<BridgeOut>) {
+fn edit_turn(t: &mut T) -> (i64, Vec<ClaudeOut>) {
     let (pid, _) = t.prompt("Change hello to goodbye in a.txt");
     let out = t.cli(json!({"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"toolu_1","name":"Edit",
         "input":{"file_path":"/w/a.txt","old_string":"hello","new_string":"goodbye"}}]},"parent_tool_use_id":null}));
@@ -228,7 +227,7 @@ fn can_use(rid: &str, extra: Value) -> Value {
     json!({"type":"control_request","request_id":rid,"request":r})
 }
 
-fn perm_request(out: &[BridgeOut]) -> Value {
+fn perm_request(out: &[ClaudeOut]) -> Value {
     values(out).into_iter().find(|v| v["method"] == "session/request_permission").unwrap_or_else(|| panic!("no permission request in {out:?}"))
 }
 
@@ -324,7 +323,7 @@ fn allow_always_only_with_suggestions_and_echoed() {
 
     // with project settings on, the destination is kept and named
     let mut c = cfg();
-    c.limits.project_settings = true;
+    c.limits.user_settings_only = false;
     let (mut t, _) = ready_with(c);
     edit_turn(&mut t);
     let out = t.cli(can_use("r1", json!({"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Edit"}],"behavior":"allow","destination":"localSettings"}]})));
@@ -568,7 +567,6 @@ fn robustness_unknowns_and_garbage() {
     assert!(t.client(json!({"jsonrpc":"2.0","method":"brand/new"})).is_empty());
     // lines from a child nobody spawned
     assert!(t.b.on_child_line(999, "{}").is_empty());
-    assert!(t.b.on_agent_line("{}").is_empty());
 }
 
 fn edit_turn_tool(t: &mut T) {
@@ -619,7 +617,7 @@ fn several_sessions_several_processes_bounded() {
         kids.push(child);
         if i == 1 {
             // the third session closes the least recently used idle one (the first)
-            assert!(out.iter().any(|o| matches!(o, BridgeOut::CloseChild { child } if *child == first.1)), "{out:?}");
+            assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { child } if *child == first.1)), "{out:?}");
         }
     }
     assert_eq!(sids.iter().collect::<HashSet<_>>().len(), 3, "distinct session ids");
@@ -635,7 +633,7 @@ fn several_sessions_several_processes_bounded() {
     let s2 = sids[1].clone();
     let (id, out) = t.req("session/close", json!({"sessionId": s2}));
     assert_eq!(response(&out, id)["result"], json!({}));
-    assert!(out.iter().any(|o| matches!(o, BridgeOut::CloseChild { .. })));
+    assert!(out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { .. })));
 }
 
 #[test]
@@ -698,9 +696,9 @@ fn random_input_never_panics_and_never_allows_unasked() {
     let mut sids: Vec<String> = Vec::new();
     let mut children: Vec<ChildId> = Vec::new();
     let mut perm_ids: Vec<Value> = vec![json!("claude-perm-1"), json!(1)];
-    let check = |out: &[BridgeOut], allowed: bool| {
+    let check = |out: &[ClaudeOut], allowed: bool| {
         for o in out {
-            if let BridgeOut::ToChild { line, .. } = o {
+            if let ClaudeOut::ToChild { line, .. } = o {
                 let v: Value = serde_json::from_str(line).unwrap();
                 if v["response"]["response"]["behavior"] == "allow" {
                     assert!(allowed, "allow without the client choosing it: {line}");
@@ -710,7 +708,7 @@ fn random_input_never_panics_and_never_allows_unasked() {
                     assert!(!(m == "bypassPermissions" || m == "dontAsk" || m == "auto"), "{line}");
                 }
             }
-            if let BridgeOut::Spawn { spec, .. } = o {
+            if let ClaudeOut::Spawn { spec, .. } = o {
                 for a in &spec.args {
                     let a = a.to_string_lossy();
                     assert!(!launch::FORBIDDEN_FLAGS.contains(&&*a) && !launch::FORBIDDEN_MODES.contains(&&*a), "{a}");
@@ -777,8 +775,8 @@ fn random_input_never_panics_and_never_allows_unasked() {
         };
         for o in &out {
             match o {
-                BridgeOut::Spawn { child, .. } => children.push(*child),
-                BridgeOut::ToClient(v) => {
+                ClaudeOut::Spawn { child, .. } => children.push(*child),
+                ClaudeOut::ToClient(v) => {
                     if let Some(s) = v["result"]["sessionId"].as_str() {
                         sids.push(s.to_string());
                     }

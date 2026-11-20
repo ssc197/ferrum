@@ -1,153 +1,26 @@
-//! The native Claude Code bridge: state-machine unit tests (compiled from the module
-//! itself) and end-to-end runs: Ferrum's real ACP client + runtime → the bridge → the fake
-//! `claude` (`src/bin/fake_claude.rs`) as real child processes, through a small in-test
-//! stand-in for the bridge seam (`MiniSeam`).
-//!
-//! Until the seam's `bridge/mod.rs` exists the module is compiled here through `#[path]`.
+//! The native Claude Code bridge end to end: Ferrum's real ACP client + runtime → the
+//! Claude seam (`bridge::claude::seam`, one supervised child per session) → the fake
+//! `claude` (`src/bin/fake_claude.rs`, stream-json driven by a script).
 #![allow(dead_code)]
 
-#[path = "../src/bridge/claude.rs"]
-mod claude;
 mod common;
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use claude::launch::CliFeatures;
-use claude::{Bridge, BridgeOut, ChildId, ClaudeBridge, ClaudeConfig};
 use common::MemHost;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use ferrum_agent::bridge::claude::launch::CliFeatures;
+use ferrum_agent::bridge::claude::seam::{self, SeamStats};
+use ferrum_agent::bridge::claude::ClaudeConfig;
 use ferrum_agent::connection::{AgentConnection, ConnectionConfig, Waker};
 use ferrum_agent::policy::{Policy, PolicyConfig, StdFs};
 use ferrum_agent::protocol::StopReason;
 use ferrum_agent::runtime::{AgentRuntime, Choice, PermissionPrompt, Purpose, RuntimeConfig, RuntimeEvent};
-use ferrum_agent::transport::memory_pair;
+use ferrum_agent::transport::{EnvSpec, SpawnSpec, SpawnTarget};
 use ferrum_text::oplog::AgentId;
 use serde_json::{Value, json};
-
-// ---------------------------------------------------------------------- mini seam
-
-enum Ev {
-    Client(Value),
-    Line(ChildId, String),
-    Exit(ChildId, Option<i32>),
-    ClientGone,
-}
-
-/// What the stand-in seam observed.
-#[derive(Default)]
-struct SeamStats {
-    /// Bridge calls that produced output (each would wake the UI).
-    busy_calls: AtomicU64,
-    /// Lines from children.
-    child_lines: AtomicU64,
-    spawns: AtomicU64,
-}
-
-/// A test-only seam: one thread owns the bridge; one reader thread for the client side
-/// and one per child; children are plain processes (the real seam supervises them).
-fn mini_seam(bridge: ClaudeBridge, extra_env: Vec<(String, String)>) -> (ferrum_agent::transport::Transport, Arc<SeamStats>) {
-    let (transport, (agent_read, mut agent_write)) = memory_pair().unwrap();
-    let (tx, rx): (Sender<Ev>, Receiver<Ev>) = unbounded();
-    let stats = Arc::new(SeamStats::default());
-    let t = tx.clone();
-    std::thread::spawn(move || {
-        let r = BufReader::new(agent_read);
-        for line in r.lines() {
-            let Ok(line) = line else { break };
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                let _ = t.send(Ev::Client(v));
-            }
-        }
-        let _ = t.send(Ev::ClientGone);
-    });
-    let st = stats.clone();
-    std::thread::spawn(move || {
-        let mut bridge = bridge;
-        let mut kids: HashMap<ChildId, (Option<ChildStdin>, Arc<Mutex<Child>>)> = HashMap::new();
-        let mut pending = bridge.on_start();
-        loop {
-            if !pending.is_empty() {
-                st.busy_calls.fetch_add(1, Ordering::SeqCst);
-            }
-            for o in std::mem::take(&mut pending) {
-                match o {
-                    BridgeOut::ToClient(v) => {
-                        let _ = writeln!(agent_write, "{v}");
-                        let _ = agent_write.flush();
-                    }
-                    BridgeOut::ToAgent(_) => {}
-                    BridgeOut::Fatal(e) => panic!("fatal: {e}"),
-                    BridgeOut::Spawn { child, spec } => {
-                        st.spawns.fetch_add(1, Ordering::SeqCst);
-                        let mut cmd = Command::new(&spec.program);
-                        cmd.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).envs(extra_env.iter().map(|(k, v)| (k, v)));
-                        if let Some(c) = &spec.cwd {
-                            cmd.current_dir(c);
-                        }
-                        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-                        match cmd.spawn() {
-                            Ok(mut c) => {
-                                let stdin = c.stdin.take();
-                                let stdout = c.stdout.take().unwrap();
-                                let c = Arc::new(Mutex::new(c));
-                                kids.insert(child, (stdin, c.clone()));
-                                let t = tx.clone();
-                                let st2 = st.clone();
-                                std::thread::spawn(move || {
-                                    for line in BufReader::new(stdout).lines() {
-                                        let Ok(line) = line else { break };
-                                        st2.child_lines.fetch_add(1, Ordering::SeqCst);
-                                        let _ = t.send(Ev::Line(child, line));
-                                    }
-                                    let code = c.lock().unwrap().wait().ok().and_then(|s| s.code());
-                                    let _ = t.send(Ev::Exit(child, code));
-                                });
-                            }
-                            Err(e) => pending.extend(bridge.on_child_spawn_failed(child, e.to_string())),
-                        }
-                    }
-                    BridgeOut::ToChild { child, line } => {
-                        if let Some((Some(stdin), _)) = kids.get_mut(&child) {
-                            let _ = writeln!(stdin, "{line}");
-                            let _ = stdin.flush();
-                        }
-                    }
-                    BridgeOut::CloseChild { child } => {
-                        if let Some((stdin, _)) = kids.get_mut(&child) {
-                            stdin.take();
-                        }
-                    }
-                }
-            }
-            if !pending.is_empty() {
-                continue;
-            }
-            let Ok(ev) = rx.recv() else { break };
-            pending = match ev {
-                Ev::Client(v) => bridge.on_client(v),
-                Ev::Line(c, l) => bridge.on_child_line(c, &l),
-                Ev::Exit(c, code) => {
-                    kids.remove(&c);
-                    bridge.on_child_exit(c, code)
-                }
-                Ev::ClientGone => {
-                    for (_, (stdin, c)) in kids.drain() {
-                        drop(stdin);
-                        let _ = c.lock().unwrap().kill();
-                    }
-                    break;
-                }
-            };
-        }
-    });
-    (transport, stats)
-}
 
 // ---------------------------------------------------------------------- harness
 
@@ -177,10 +50,19 @@ fn start(script: Value, tweak: impl FnOnce(&mut ClaudeConfig)) -> H {
     let help = "--permission-mode <m> (choices: \"acceptEdits\", \"manual\", \"plan\")\n--setting-sources\n--strict-mcp-config\n--include-partial-messages\n--disallowedTools\n--settings\n--model\n--append-system-prompt\n--add-dir\n  auth   Manage\n";
     let mut cfg = ClaudeConfig::new(fake_claude(), CliFeatures::from_help(help, None), 7);
     tweak(&mut cfg);
-    let (transport, stats) = mini_seam(
-        ClaudeBridge::new(cfg),
-        vec![("FAKE_CLAUDE_SCRIPT".into(), script_path.to_string_lossy().into_owned()), ("FAKE_CLAUDE_LOG".into(), log.to_string_lossy().into_owned())],
-    );
+    let template = SpawnSpec {
+        program: fake_claude(),
+        args: vec![],
+        env: EnvSpec {
+            inherit: true,
+            set: vec![("FAKE_CLAUDE_SCRIPT".into(), script_path.clone().into_os_string()), ("FAKE_CLAUDE_LOG".into(), log.clone().into_os_string())],
+            remove: vec![],
+        },
+        cwd: root.clone(),
+        target: SpawnTarget::Local,
+        reaper: None,
+    };
+    let (transport, stats) = seam::transport(template, cfg, false, seam::MAX_CHILD_LINE).unwrap();
     let wakes = Arc::new(AtomicU64::new(0));
     let w = wakes.clone();
     let waker: Waker = Arc::new(move || {
@@ -196,6 +78,7 @@ fn start(script: Value, tweak: impl FnOnce(&mut ClaudeConfig)) -> H {
     };
     let mut rc = RuntimeConfig::new(AgentId(7), "Claude Code");
     rc.preferred_mode = Some("default".into());
+    rc.restrictive_modes = vec!["plan".into(), "default".into()];
     let rt = AgentRuntime::new(conn, Policy::new(pc), Box::new(StdFs), rc);
     H { dir, root, rt, host: MemHost::default(), wakes, events: vec![], stats, log }
 }
@@ -247,8 +130,9 @@ impl H {
     }
 
     fn answer(&mut self, p: &PermissionPrompt, option_id: &str) {
-        let i = p.options.iter().position(|o| matches!(&o.choice, Choice::Agent { option_id: x, .. } if x == option_id)).unwrap_or_else(|| panic!("{option_id} not in {:?}", p.options));
-        self.rt.answer(p.id, i, &mut self.host);
+        // the runtime shows the agent's reject option as its own Deny
+        let i = p.options.iter().position(|o| matches!(&o.choice, Choice::Agent { option_id: x, .. } if x == option_id) || (option_id == "reject" && o.choice == Choice::Deny)).unwrap_or_else(|| panic!("{option_id} not in {:?}", p.options));
+        assert!(self.rt.answer(p.id, &p.options[i].choice.clone(), Some(p.sig), &mut self.host));
     }
 
     fn agent_text(&self, sid: &str) -> String {
