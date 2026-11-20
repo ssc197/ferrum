@@ -149,6 +149,30 @@ struct SaveTrack {
     prepared: Option<Sender<WrittenBytes>>,
     seen: Option<WrittenBytes>,
     committed: Arc<AtomicBool>,
+    /// A two-phase save: `DocSaved` is proof only after OUR commit of the prepared identity.
+    gated: bool,
+}
+
+/// What a `DocSaved` reply amounts to (pure: unit-tested).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedReply {
+    /// The save it answers is ours, and (two-phase) we committed the identity the server
+    /// prepared — after checking it is the identity of what we sent: the file holds it.
+    Proof,
+    /// It answers a two-phase save we never committed (a buggy or replaying server): the
+    /// save FAILED, whatever the server says (the journal is kept, the user told).
+    NotCommitted,
+    /// No save of ours is waiting for it (a replayed or late reply): ignored.
+    Unknown,
+}
+
+/// Classify a `DocSaved` reply for a tracked save: `(gated, committed)`, or None.
+pub fn saved_reply(track: Option<(bool, bool)>) -> SavedReply {
+    match track {
+        None => SavedReply::Unknown,
+        Some((true, false)) => SavedReply::NotCommitted,
+        Some(_) => SavedReply::Proof,
+    }
 }
 
 struct DocsShared {
@@ -309,8 +333,15 @@ impl Sink for DocsSink {
             }
             Msg::DocSaved(d) => {
                 self.conn.clear_deadline(d.id);
-                s.saves.remove(&d.id);
-                s.ready.push(DocEvent::Saved { id: d.id, stamp: stamp_in(&d.stamp) });
+                let t = s.saves.remove(&d.id);
+                match saved_reply(t.as_ref().map(|t| (t.gated, t.committed.load(Ordering::SeqCst)))) {
+                    SavedReply::Proof => s.ready.push(DocEvent::Saved { id: d.id, stamp: stamp_in(&d.stamp) }),
+                    SavedReply::NotCommitted => {
+                        log::warn!("remote: the server answered 'saved' for a save that was never committed");
+                        s.ready.push(DocEvent::SaveFailed { id: d.id, failure: SaveFailure::Other("the WSL server reported a save that was never committed".into()), committed: false, prepared: None });
+                    }
+                    SavedReply::Unknown => wake = false,
+                }
             }
             Msg::DocSaveFailed(f) => {
                 self.conn.clear_deadline(f.id);
@@ -511,7 +542,8 @@ impl RemoteDocs {
                 return id;
             }
         };
-        lock(&self.s).saves.insert(id, SaveTrack { prepared: ptx, seen: None, committed: committed.clone() });
+        let gated = gate.is_some();
+        lock(&self.s).saves.insert(id, SaveTrack { prepared: ptx, seen: None, committed: committed.clone(), gated });
         let (rope, chan, conn) = (rope.clone(), self.chan.id, self.chan.conn.clone());
         conn.add_deadline(id, chan, conn.request_timeout() * 2);
         let spawned = std::thread::Builder::new().name("ferrum-remote-save".into()).spawn(move || {
@@ -586,5 +618,20 @@ impl RemoteDocs {
     pub fn has_pending(&self) -> bool {
         let s = lock(&self.s);
         !s.loads.is_empty() || !s.saves.is_empty() || !s.resource_ops.is_empty() || !s.stats.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod saved_reply_tests {
+    use super::*;
+
+    /// `DocSaved` is proof only for a save of ours that we committed (two-phase) —
+    /// a reply for a save never committed is a failed save; a replayed one is ignored.
+    #[test]
+    fn doc_saved_is_proof_only_after_our_commit() {
+        assert_eq!(saved_reply(Some((true, true))), SavedReply::Proof);
+        assert_eq!(saved_reply(Some((true, false))), SavedReply::NotCommitted);
+        assert_eq!(saved_reply(Some((false, false))), SavedReply::Proof, "a one-phase save has no commit step");
+        assert_eq!(saved_reply(None), SavedReply::Unknown, "replayed / late");
     }
 }

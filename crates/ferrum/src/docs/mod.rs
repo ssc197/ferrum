@@ -371,7 +371,16 @@ enum RemoteOp {
     Load { doc: DocId, reload: bool },
     /// An LSP resource operation (result kept for `take_remote_resource_result`).
     Resource,
-    Save { doc: DocId, state_id: u64, allowed_lossy: bool, written: Arc<Mutex<Option<(ferrum_text::WrittenBytes, TextIdent)>>>, encoding: ferrum_text::Encoding, line_ending: ferrum_text::LineEnding },
+    Save {
+        doc: DocId,
+        state_id: u64,
+        allowed_lossy: bool,
+        written: Arc<Mutex<Option<(ferrum_text::WrittenBytes, TextIdent)>>>,
+        encoding: ferrum_text::Encoding,
+        line_ending: ferrum_text::LineEnding,
+        /// The server's prepared identity was not the text sent (the save was aborted).
+        mismatch: Arc<std::sync::atomic::AtomicBool>,
+    },
     Stat { doc: DocId, why: StatWhy },
 }
 
@@ -410,6 +419,13 @@ impl RemoteIdent {
         let k = ferrum_remote::path::remote_key("x", p);
         format!("{}:{}", self.prefix, k.split_once(':').map(|x| x.1).unwrap_or(""))
     }
+}
+
+/// Are `w` (what a remote server prepared) exactly the bytes `snap` encodes to (BOM, line
+/// endings, encoding — the local save's own encoder)? One encoding pass on the save thread.
+pub fn prepared_matches(snap: &ferrum_text::SaveSnapshot, w: &ferrum_text::WrittenBytes) -> bool {
+    let mut h = ferrum_text::hash::Hasher128::new();
+    snap.write_to(&mut h).is_ok() && h.len() == w.len && h.finish() == w.hash
 }
 
 /// Server refusal messages that mean "the remote file does not exist".
@@ -1496,7 +1512,16 @@ impl DocStore {
         let rope = snap.rope.clone();
         // The saved record is durable in the journal BEFORE the server renames (the gate runs
         // on the save thread, between the server's prepare and our commit).
+        let mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let m2 = mismatch.clone();
         let gate: ferrum_remote::SaveGate = Box::new(move |w| {
+            // The server's prepared bytes must be exactly the encoding of what we sent
+            // (computed here, on the save thread) before anything is recorded or committed.
+            if !prepared_matches(&snap, w) {
+                log::warn!("remote save: the server prepared {} bytes that are not the text sent; the save is aborted", w.len);
+                m2.store(true, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
             *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some((*w, TextIdent::of(&snap.rope)));
             if let Some(j) = &journal {
                 j.record(w, &snap);
@@ -1505,7 +1530,7 @@ impl DocStore {
             true
         });
         let rid = b.docs.save_gated(&path, &rope, line_ending, encoding, opts, true, gate);
-        b.ops.insert(rid, RemoteOp::Save { doc: id, state_id, allowed_lossy, written, encoding, line_ending });
+        b.ops.insert(rid, RemoteOp::Save { doc: id, state_id, allowed_lossy, written, encoding, line_ending, mismatch });
         self.in_flight += 1;
         Ok(())
     }
@@ -1561,7 +1586,7 @@ impl DocStore {
                         self.remote_load_failed(doc, code, &message);
                     }
                 }
-                (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending }, ev) => {
+                (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending, mismatch }, ev) => {
                     let wt = *written.lock().unwrap_or_else(|e| e.into_inner());
                     let (w, text) = (wt.map(|x| x.0), wt.map(|x| x.1));
                     let ident = w.map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, encoding, line_ending, false, false));
@@ -1585,6 +1610,11 @@ impl DocStore {
                             })
                         }
                         _ => Err(SaveFailure::Other("unexpected answer".into())),
+                    };
+                    let result = if mismatch.load(std::sync::atomic::Ordering::SeqCst) {
+                        Err(SaveFailure::Other("the WSL server prepared different bytes than the text sent; nothing was saved".into()))
+                    } else {
+                        result
                     };
                     let text = if result.is_ok() { text } else { None };
                     let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text });
@@ -1727,6 +1757,33 @@ mod tests {
             assert!(Instant::now() < deadline, "the external write was never noticed");
             wait_wake(&rx);
             events = store.poll();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    /// What a remote server prepared is checked against the encoding of the text sent
+    /// (the same encoder the local save writes with: BOM, CRLF, UTF-16), so a server that
+    /// prepared anything else never makes the saved record durable.
+    #[test]
+    fn prepared_identity_is_the_encoding_of_the_text_sent() {
+        let t = tempfile::tempdir().unwrap();
+        for (enc, le) in [(ferrum_text::Encoding::Utf8, ferrum_text::LineEnding::Lf), (ferrum_text::Encoding::Utf8Bom, ferrum_text::LineEnding::Crlf), (ferrum_text::Encoding::Utf16Le, ferrum_text::LineEnding::Crlf)] {
+            let p = t.path().join(format!("{enc:?}.txt"));
+            let mut b = ferrum_text::Buffer::new();
+            b.set_path(Some(p.clone()));
+            b.edit(&[(0..0, "line one\nline two é\n")]);
+            b.set_encoding(enc);
+            b.set_line_ending(le);
+            let snap = b.save_snapshot().unwrap();
+            let seen = std::cell::Cell::new(None);
+            snap.write_with_hook(&ferrum_text::SaveOptions::new(), &|w: &ferrum_text::WrittenBytes| seen.set(Some(*w))).unwrap();
+            let w = seen.get().unwrap();
+            assert!(super::prepared_matches(&snap, &w), "{enc:?}: what a correct server prepares matches");
+            assert_eq!(w.len, std::fs::metadata(&p).unwrap().len());
+            assert!(!super::prepared_matches(&snap, &ferrum_text::WrittenBytes { len: w.len, hash: w.hash ^ 1, in_place: false }), "another hash");
+            assert!(!super::prepared_matches(&snap, &ferrum_text::WrittenBytes { len: w.len + 1, hash: w.hash, in_place: false }), "another length");
         }
     }
 }
