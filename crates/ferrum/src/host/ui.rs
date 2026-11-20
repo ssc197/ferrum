@@ -79,6 +79,22 @@ pub fn window_title(folder: Option<&str>, host: &Host) -> String {
 }
 
 /// The non-modal "Disconnected" banner (VS Code: a notification with Reconnect / Close).
+pub const TOAST_SAVE_OFFLINE: &str = "remote.saveOffline";
+pub const TOAST_SAVE_INCOMPLETE: &str = "remote.saveIncomplete";
+
+/// A remote document was saved while its host is disconnected: fail fast, no dialog.
+pub fn save_offline(wb: &mut Workbench, title: &str, label: &str) {
+    let msg = format!("Not connected to {label}: '{title}' was not saved. Your changes are kept (and protected by the recovery journal).");
+    log::warn!("{msg}");
+    wb.toasts.push_keyed(TOAST_SAVE_OFFLINE, Level::Warning, &msg, vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)], true);
+}
+
+/// A remote save that timed out / lost the link (non-blocking: typing goes on).
+pub fn save_incomplete(wb: &mut Workbench, msg: &str) {
+    let actions = if wb.host.conn().is_none() { vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)] } else { Vec::new() };
+    wb.toasts.push_keyed(TOAST_SAVE_INCOMPLETE, Level::Error, msg, actions, true);
+}
+
 pub fn show_disconnected(wb: &mut Workbench, label: &str) {
     wb.toasts.push_keyed(
         TOAST_DISCONNECTED,
@@ -354,6 +370,35 @@ pub fn register(wb: &mut Workbench) {
         Command::new("workbench.test.remote.kill", "Kill Remote Server (test)", |wb, _cx, _| {
             if let Some(c) = wb.host.remote().and_then(|r| r.conn.as_ref()) {
                 c.kill();
+            }
+        })
+        .test_only(),
+    );    // Scripted tests: open a host path (`{"path": "/linux/path", "line": n}`).
+    r.register(
+        Command::new("workbench.test.open", "Open Host File (test)", |wb, cx, a| {
+            if let Some(p) = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p)) {
+                let goto = a.get("line").and_then(Value::as_u64).map(|l| (l as u32, 1));
+                wb.open_host_file(cx, &p, crate::workbench::OpenOptions { goto, ..Default::default() });
+            }
+        })
+        .test_only(),
+    );
+    // Scripted tests: stall / resume the server (SIGSTOP / SIGCONT of the direct child) and
+    // shorten the request deadline (`{"ms": n}`), to test that typing never waits for it.
+    for (id, sig) in [("workbench.test.remote.stop", "-STOP"), ("workbench.test.remote.cont", "-CONT")] {
+        r.register(
+            Command::new(id, "Signal Remote Server (test)", move |wb, _cx, _| {
+                if let Some(pid) = wb.host.remote().and_then(|r| r.conn.as_ref()).and_then(|c| c.child_pid()) {
+                    let _ = std::process::Command::new("kill").arg(sig).arg(pid.to_string()).status();
+                }
+            })
+            .test_only(),
+        );
+    }
+    r.register(
+        Command::new("workbench.test.remote.timeout", "Remote Request Timeout (test)", |wb, _cx, a| {
+            if let (Some(c), Some(ms)) = (wb.host.remote().and_then(|r| r.conn.as_ref()), a.get("ms").and_then(Value::as_u64)) {
+                c.set_request_timeout(std::time::Duration::from_millis(ms));
             }
         })
         .test_only(),

@@ -559,6 +559,23 @@ impl Buffer {
         })
     }
 
+    /// [`Buffer::save_snapshot_with`] for a buffer whose file lives elsewhere (a remote
+    /// document: the text is written by another process). The snapshot's `path` is EMPTY:
+    /// writing it locally fails; only its text, encoding, line ending and state id are meant
+    /// to be used. The lossy refusal applies as usual (reported against `label`).
+    pub fn content_snapshot_with(&self, opts: &SaveOptions, label: &str) -> anyhow::Result<SaveSnapshot> {
+        if self.lossy && !opts.allow_lossy {
+            return Err(SaveError::LossyEncoding { path: PathBuf::from(label) }.into());
+        }
+        Ok(SaveSnapshot {
+            rope: self.rope.clone(),
+            line_ending: self.line_ending,
+            encoding: self.encoding,
+            path: PathBuf::new(),
+            state_id: self.state_id,
+        })
+    }
+
     /// Mark the state captured by a snapshot as saved. Does not clear
     /// [`Buffer::was_lossy`] (use [`Buffer::clear_lossy`] after an override save).
     pub fn mark_saved(&mut self, state_id: u64) {

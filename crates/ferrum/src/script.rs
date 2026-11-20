@@ -834,7 +834,10 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
     let waited = r.wb.shutdown_services();
     // The end of a script is not a crash (that is the `crash` step): like a quit after the
     // user decided, no journal of this session is left behind, so runs stay independent.
-    r.wb.journal.remove_session_files();
+    // ... unless the user quit with "Quit and Keep Changes" (journals stay on purpose).
+    if !r.wb.keep_journals_at_exit {
+        r.wb.journal.remove_session_files();
+    }
     if let Ok(p) = std::env::var("FERRUM_REPORT_QUIT_MS_TO") {
         let _ = std::fs::write(p, waited.as_millis().to_string());
     }
@@ -915,7 +918,9 @@ impl Workbench {
                 .map(|s| b.slice(s.range()).into_owned())
                 .collect();
             json!({
-                "path": d.path().map(|p| p.to_string_lossy().into_owned()),
+                "path": d.host_path().map(|p| p.display()),
+                "remote": d.is_remote(),
+                "saving": d.saving.is_some(),
                 "title": d.title(),
                 "dirty": d.is_dirty(),
                 "language": d.language.id,
@@ -959,7 +964,7 @@ impl Workbench {
                 json!({
                     "group": gi,
                     "title": d.map(|d| d.title()),
-                    "path": d.and_then(|d| d.path().map(|p| p.to_string_lossy().into_owned())),
+                    "path": d.and_then(|d| d.host_path().map(|p| p.display())),
                     "dirty": d.is_some_and(|d| d.is_dirty()),
                     "deleted": d.is_some_and(|d| d.deleted_on_disk),
                     "preview": t.preview,
@@ -1031,7 +1036,7 @@ impl Workbench {
             "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided },
             "pendingQuit": self.pending_quit,
             "docCount": self.docs.iter().count(),
-            "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.path().map(|p| p.to_string_lossy().into_owned()), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer) })).collect::<Vec<_>>(),
+            "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.host_path().map(|p| p.display()), "remote": d.is_remote(), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer) })).collect::<Vec<_>>(),
             "history": history,
             "docEvents": self.bus.log.iter().cloned().collect::<Vec<_>>(),
             "contextMenu": self.context_menu.as_ref().map(|m| m.entries.iter().filter_map(|e| match e {

@@ -160,8 +160,9 @@ impl PathDialog {
 
 /// Open the simple dialog for `purpose`, starting in `start`.
 pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Path>) {
-    // A remote host: Linux rules, the distro user's home, listings through the server.
-    if wb.host.is_remote() && !matches!(purpose, Purpose::SaveAs(_)) {
+    // A remote host: Linux rules, the distro user's home, listings through the server
+    // (also Save As of a remote / untitled document: into the distro).
+    if super::remote_dialog(wb, purpose) {
         open_remote(wb, cx, purpose);
         return;
     }
@@ -205,21 +206,38 @@ fn open_remote(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         return;
     };
     let home = wb.host.remote().and_then(|r| r.env.as_ref()).map(|e| e.home.display().into_owned());
-    let start = wb
-        .workspace
-        .as_ref()
-        .and_then(|w| w.root.as_remote().map(|p| p.display().into_owned()))
+    // Save As starts in the document's own folder.
+    let doc_dir = match purpose {
+        Purpose::SaveAs(d) => wb.docs.get(d).and_then(|d| d.remote.as_ref()).and_then(|r| r.parent()).map(|p| p.display().into_owned()),
+        _ => None,
+    };
+    let start = doc_dir
+        .or_else(|| wb.workspace.as_ref().and_then(|w| w.root.as_remote().map(|p| p.display().into_owned())))
         .or_else(|| home.clone())
         .unwrap_or_else(|| "/".into());
-    let initial = if start.ends_with('/') { start } else { format!("{start}/") };
+    let mut initial = if start.ends_with('/') { start } else { format!("{start}/") };
+    let mut select = None;
+    if let Purpose::SaveAs(doc) = purpose {
+        let name = super::suggested_name(wb, doc);
+        let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+        select = Some(initial.len()..initial.len() + stem_end);
+        initial = format!("{initial}{name}");
+    }
     let style = PathStyle::Unix;
     let remote = Some(RemoteLister { conn, waker: wb.waker.clone(), tree: None });
     let dialog = PathDialog { purpose, style, lister: Lister::new(wb.waker.clone(), style), listing: None, requested: None, moved: false, home, remote };
     let mut q = QuickInput::new(QuickMode::Path(Box::new(dialog)), "", &initial);
     q.title = match purpose {
         Purpose::OpenFolder => format!("Open Folder ({})", wb.host.label()),
+        Purpose::SaveAs(_) => format!("Save As ({})", wb.host.label()),
         _ => format!("Open File ({})", wb.host.label()),
     };
+    if let Some(r) = select {
+        q.input.set_selection(r.start, r.end);
+    }
+    if let Purpose::SaveAs(doc) = purpose {
+        q.hooks.on_cancel = Some(std::rc::Rc::new(move |wb: &mut Workbench| wb.save_cancelled(doc)));
+    }
     wb.quick = Some(q);
     crate::quick_input::refresh(wb);
     cx.request_redraw();
@@ -438,6 +456,48 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
 fn accept_remote(wb: &mut Workbench, cx: &mut Cx, q: QuickInput, item: Option<QuickItem>, typed: Option<PathBuf>, up: Option<String>) {
     let QuickMode::Path(d) = &q.mode else { return };
     let purpose = d.purpose;
+    if let Purpose::SaveAs(doc) = purpose {
+        // The typed name (or a listed file the selection was moved onto); listed folders are
+        // entered. Whether the target exists comes from the listing.
+        let text = q.text().to_string();
+        let (_, seg, _) = d.parts(&text);
+        let listed_file = |name: &str| q.items.iter().any(|it| it.id.starts_with('f') && it.label == name);
+        let target = match &item {
+            Some(it) if it.id == UP_ID => None,
+            Some(it) if it.id.starts_with('d') && (d.moved || it.label.trim_end_matches('/') == seg) => {
+                let t = it.id[1..].to_string();
+                wb.quick = Some(q);
+                set_text(wb, &t);
+                return;
+            }
+            Some(it) if it.id.starts_with('f') && d.moved => Some((it.id[1..].to_string(), true)),
+            _ if !seg.is_empty() => typed.as_ref().map(|p| (p.to_string_lossy().into_owned(), listed_file(&seg))),
+            _ => None,
+        };
+        let Some((t, exists)) = target else {
+            wb.quick = Some(q);
+            if let (Some(it), Some(u)) = (&item, up)
+                && it.id == UP_ID
+            {
+                set_text(wb, &u);
+            } else {
+                set_message(wb, "Type a file name.");
+            }
+            return;
+        };
+        let Some(p) = ferrum_remote::RemotePath::parse(&t).ok().filter(|p| p.is_absolute()) else {
+            wb.quick = Some(q);
+            set_message(wb, "Type an absolute Linux path.");
+            return;
+        };
+        // An answer, not a cancel.
+        let mut q = q;
+        q.hooks.on_cancel = None;
+        drop(q);
+        wb.save_as_to_remote(cx, doc, p, exists);
+        cx.request_redraw();
+        return;
+    }
     let as_remote = |s: &str| {
         let t = s.trim_end_matches('/');
         ferrum_remote::RemotePath::parse(if t.is_empty() { "/" } else { t }).ok().filter(|p| p.is_absolute())

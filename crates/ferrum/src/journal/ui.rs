@@ -126,9 +126,38 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
             }
             ScanEvent::Untitled(r) => restore_untitled(wb, cx, *r),
+            // Kept untouched until that host is connected (`remote_recoveries`).
+            ScanEvent::OpenRemote(key) => {
+                if !wb.pending_remote_recovery.contains(&key) {
+                    wb.pending_remote_recovery.push(key);
+                }
+                open_remote_recoveries(wb, cx);
+            }
         }
     }
     any
+}
+
+/// Leftover journals of remote documents (found by the startup scan) whose host is the
+/// window's CONNECTED host: open those documents — the loader recovers them against the
+/// bytes the server sends, and the usual notification follows. Journals of other hosts
+/// (or while disconnected) are never touched: the deletion invariant holds (only the
+/// user's choice, a durable save or a verified covering journal delete one).
+pub fn open_remote_recoveries(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.pending_remote_recovery.is_empty() || wb.docs.remote_generation().is_none() {
+        return;
+    }
+    let Some(r) = wb.host.remote() else { return };
+    let prefix = format!("{}:", r.key_prefix());
+    let (mine, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut wb.pending_remote_recovery).into_iter().partition(|k| k.starts_with(&prefix));
+    wb.pending_remote_recovery = rest;
+    for key in mine {
+        let Some(p) = crate::host::launch::percent_decoded_path(&key[prefix.len()..]) else { continue };
+        if wb.docs.by_remote(&p).is_none() {
+            log::info!("journal: reopening {key} to recover it");
+            wb.open_host_file(cx, &crate::host::HostPath::Remote(p), OpenOptions { preview: false, ..Default::default() });
+        }
+    }
 }
 
 fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {

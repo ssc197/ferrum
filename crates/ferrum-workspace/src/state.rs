@@ -82,6 +82,16 @@ impl AppState {
     pub fn workspace_mut(&mut self, root: &Path) -> &mut WorkspaceState {
         self.workspaces.entry(root.to_string_lossy().into_owned()).or_default()
     }
+
+    /// The session of a remote folder, keyed by its remote key (`wsl+<distro>:<path>`; such a
+    /// key never equals a local path). Its tab / folder paths are remote keys too.
+    pub fn remote_workspace(&self, key: &str) -> Option<&WorkspaceState> {
+        self.workspaces.get(key)
+    }
+
+    pub fn remote_workspace_mut(&mut self, key: &str) -> &mut WorkspaceState {
+        self.workspaces.entry(key.to_string()).or_default()
+    }
 }
 
 pub struct StateStore {

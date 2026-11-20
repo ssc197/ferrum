@@ -101,6 +101,8 @@ pub struct SaveRequest {
     pub opts: SaveOptions,
     /// Save As target.
     pub target: Option<PathBuf>,
+    /// Save As target on the window's remote host.
+    pub remote_target: Option<ferrum_remote::RemotePath>,
 }
 
 /// `file:line:col` -> (path, Some((line, col))).
@@ -259,6 +261,8 @@ impl Workbench {
         }
         self.workspace = None;
         crate::host::shutdown(&mut self.host);
+        self.docs.detach_remote("the window left the remote host");
+        self.docs.remote_ident = None;
         self.toasts.dismiss_key(crate::host::ui::TOAST_DISCONNECTED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_FAILED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_MNT);
@@ -327,6 +331,10 @@ impl Workbench {
         }
         crate::host::request_settings(self);
         self.apply_settings(cx);
+        if !reopen {
+            self.load_ui_state_workspace();
+            self.restore_remote_session(cx);
+        }
         let title = root.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "/".into());
         self.set_window_title(cx, Some(&title));
         log::info!("opened remote folder {} on {} ({})", root.display(), self.host.label(), if trusted { "trusted" } else { "restricted" });
@@ -457,11 +465,11 @@ impl Workbench {
         // Only file documents can be reopened (virtual documents have no path).
         if let Some(d) = self.docs.get(doc_id)
             && !d.is_virtual()
-            && let Some(p) = d.path()
+            && let Some(p) = d.host_path()
         {
             let pos = d.buffer.offset_to_point(view.sels.primary().head);
             self.closed_stack.push(ClosedEditor {
-                path: p.to_path_buf(),
+                path: p,
                 line: pos.row + 1,
                 col: pos.col + 1,
             });
@@ -480,8 +488,8 @@ impl Workbench {
 
     /// Forget a document nobody shows any more (publishes `Closed`).
     fn drop_doc(&mut self, doc_id: DocId) {
-        let path = self.docs.get(doc_id).and_then(|d| d.path().map(Path::to_path_buf));
-        if let Some(p) = &path
+        let path = self.docs.get(doc_id).and_then(|d| d.host_path());
+        if let Some(p) = path.as_ref().and_then(|p| p.as_local())
             && let Some(w) = &self.watcher
         {
             w.unwatch_file(p);
@@ -616,17 +624,17 @@ impl Workbench {
 
     pub fn reopen_closed(&mut self, cx: &mut Cx) {
         while let Some(c) = self.closed_stack.pop() {
-            if self.docs.by_path(&c.path).is_some() || !c.path.exists() {
+            if self.docs.by_host_path(&c.path).is_some() {
                 continue;
             }
-            self.open_file(
-                cx,
-                &c.path,
-                OpenOptions {
-                    goto: Some((c.line, c.col)),
-                    ..Default::default()
-                },
-            );
+            match &c.path {
+                crate::host::HostPath::Local(p) if !p.exists() => continue,
+                // A remote file of another host (the window switched) is not reopened here.
+                crate::host::HostPath::Remote(_) if !self.host.is_remote() => continue,
+                _ => {}
+            }
+            let p = c.path.clone();
+            self.open_host_file(cx, &p, OpenOptions { goto: Some((c.line, c.col)), ..Default::default() });
             return;
         }
     }
@@ -666,9 +674,10 @@ impl Workbench {
             if ext_changed {
                 self.docs.detect_language(id);
             }
+            let (old_h, new_h) = (crate::host::HostPath::Local(old.clone()), crate::host::HostPath::Local(new.clone()));
             for c in &mut self.closed_stack {
-                if c.path == old {
-                    c.path = new.clone();
+                if c.path == old_h {
+                    c.path = new_h.clone();
                 }
             }
             for r in &mut self.recent_files {
@@ -676,7 +685,82 @@ impl Workbench {
                     *r = new.clone();
                 }
             }
+            self.publish(DocEvent::Renamed { doc: id, old: old_h, new: new_h });
+        }
+    }
+
+    /// [`Workbench::files_moved`] / [`Workbench::files_deleted`] for a host path.
+    pub fn host_files_moved(&mut self, from: &crate::host::HostPath, to: &crate::host::HostPath) {
+        match (from, to) {
+            (crate::host::HostPath::Local(f), crate::host::HostPath::Local(t)) => self.files_moved(f, t),
+            (crate::host::HostPath::Remote(f), crate::host::HostPath::Remote(t)) => self.remote_files_moved(f, t),
+            _ => log::warn!("a move between hosts has no documents to rebind"),
+        }
+    }
+
+    pub fn host_files_deleted(&mut self, path: &crate::host::HostPath) {
+        match path {
+            crate::host::HostPath::Local(p) => self.files_deleted(p),
+            crate::host::HostPath::Remote(r) => self.remote_files_deleted(r),
+        }
+    }
+
+    /// Remote files moved (explorer rename / move, LSP rename op on the server): rebind every
+    /// open remote document under `from` (lookup, watcher, language) and publish `Renamed`.
+    pub fn remote_files_moved(&mut self, from: &ferrum_remote::RemotePath, to: &ferrum_remote::RemotePath) {
+        use crate::host::HostPath;
+        let (from_h, to_h) = (HostPath::Remote(crate::host::path::normalize_remote(from)), HostPath::Remote(crate::host::path::normalize_remote(to)));
+        let moved: Vec<(DocId, HostPath, HostPath)> = self
+            .docs
+            .iter()
+            .filter(|d| d.remote.is_some())
+            .filter_map(|d| {
+                let p = d.host_path()?;
+                let new = p.rebase(&from_h, &to_h)?;
+                Some((d.id, p, new))
+            })
+            .collect();
+        for (id, old, new) in moved {
+            let Some(nr) = new.as_remote().cloned() else { continue };
+            if let Some(other) = self.docs.by_remote(&nr)
+                && other != id
+            {
+                log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
+                continue;
+            }
+            let ext_changed = old.file_name() != new.file_name();
+            self.docs.rebind_remote(id, &nr);
+            if ext_changed {
+                self.docs.detect_language(id);
+            }
+            for c in &mut self.closed_stack {
+                if c.path == old {
+                    c.path = new.clone();
+                }
+            }
             self.publish(DocEvent::Renamed { doc: id, old, new });
+        }
+    }
+
+    /// Remote files under `path` were deleted (explorer, LSP delete op): open documents stay
+    /// open marked deleted.
+    pub fn remote_files_deleted(&mut self, path: &ferrum_remote::RemotePath) {
+        let base = crate::host::HostPath::Remote(crate::host::path::normalize_remote(path));
+        let ids: Vec<(DocId, crate::host::HostPath)> = self
+            .docs
+            .iter()
+            .filter(|d| !d.deleted_on_disk && d.remote.is_some())
+            .filter_map(|d| {
+                let p = d.host_path()?;
+                p.starts_with(&base).then_some((d.id, p))
+            })
+            .collect();
+        for (id, p) in ids {
+            if let Some(d) = self.docs.get_mut(id) {
+                d.deleted_on_disk = true;
+                d.disk = None;
+            }
+            self.publish(DocEvent::Deleted { doc: id, path: p });
         }
     }
 
@@ -697,7 +781,7 @@ impl Workbench {
                 d.deleted_on_disk = true;
                 d.disk = None;
             }
-            self.publish(DocEvent::Deleted { doc: id, path: p });
+            self.publish(DocEvent::Deleted { doc: id, path: crate::host::HostPath::Local(p) });
         }
     }
 
@@ -727,7 +811,7 @@ impl Workbench {
         if self.save_requests.contains_key(&doc_id) {
             return true; // already in the pipeline (format on save in flight)
         }
-        if kind == SaveKind::SaveAs || doc.path().is_none() {
+        if kind == SaveKind::SaveAs || !doc.is_file() {
             if kind.silent() {
                 return false;
             }
@@ -736,11 +820,15 @@ impl Workbench {
         }
         if kind.silent() {
             let p = doc.path().map(Path::to_path_buf);
-            let read_only_file = p.as_deref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.permissions().readonly());
-            let skip = !doc.is_dirty() || doc.saving.is_some() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk;
+            let read_only_file = doc.disk_readonly || p.as_deref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.permissions().readonly());
+            // A remote document while its host is unreachable: autosave waits (silently).
+            let offline = doc.is_remote() && self.docs.remote_generation().is_none();
+            let skip = !doc.is_dirty() || doc.saving.is_some() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk || offline;
             // One quiet hint (status bar) instead of silently staying dirty or a recurring toast.
             let why = if !doc.is_dirty() || doc.saving.is_some() {
                 None
+            } else if offline {
+                Some("the remote host is not connected")
             } else if read_only_file {
                 Some("the file is read-only")
             } else if doc.buffer.was_lossy() {
@@ -772,7 +860,7 @@ impl Workbench {
             self.ask_conflict(cx, doc_id, kind, None, SaveOptions::new());
             return true;
         }
-        self.begin_save(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new(), target: None })
+        self.begin_save(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new(), target: None, remote_target: None })
     }
 
     /// `will_save` hooks: format on save (deferred: the LSP calls [`Workbench::resume_save`]
@@ -802,6 +890,9 @@ impl Workbench {
     }
 
     fn write_doc(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
+        if let Some(p) = req.remote_target.clone() {
+            self.bind_save_as_remote(doc_id, &p);
+        }
         if let Some(p) = req.target.clone() {
             self.bind_save_as(doc_id, &p);
         }
@@ -849,9 +940,94 @@ impl Workbench {
             w.watch_file(&new);
         }
         match old {
-            Some(o) => self.publish(DocEvent::Renamed { doc: doc_id, old: o, new }),
+            Some(o) => self.publish(DocEvent::Renamed { doc: doc_id, old: crate::host::HostPath::Local(o), new: crate::host::HostPath::Local(new) }),
             None => self.publish(DocEvent::Opened(doc_id)),
         }
+    }
+
+    /// Save As into the remote host: rebind `doc_id` to the remote path `p` (an untitled or
+    /// remote document; a local file document never becomes a remote one: refused earlier).
+    fn bind_save_as_remote(&mut self, doc_id: DocId, p: &ferrum_remote::RemotePath) {
+        use crate::host::HostPath;
+        let new = crate::host::path::normalize_remote(p);
+        let old = self.docs.get(doc_id).and_then(|d| d.host_path());
+        if old.as_ref().and_then(HostPath::as_remote) == Some(&new) {
+            return;
+        }
+        if let Some(other) = self.docs.by_remote(&new)
+            && other != doc_id
+        {
+            self.close_doc_views(other);
+        }
+        self.docs.bind_remote_new(doc_id, &new);
+        if let Some(d) = self.docs.get_mut(doc_id) {
+            d.conflict = false;
+            d.disk = None;
+            d.disk_readonly = false;
+            d.save_uncertain = None;
+        }
+        let _ = self.docs.resolve_conflict(doc_id, false);
+        if let Some(d) = self.docs.get(doc_id) {
+            let name = new.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+            let lang = self.docs.registry.detect(Some(Path::new(&name)), Some(&d.buffer.line(0)));
+            self.docs.set_language(doc_id, lang);
+        }
+        match old {
+            Some(o) => self.publish(DocEvent::Renamed { doc: doc_id, old: o, new: HostPath::Remote(new) }),
+            None => self.publish(DocEvent::Opened(doc_id)),
+        }
+    }
+
+    /// Save As to the remote path `p` (the host-aware dialog of a remote window): the same
+    /// confirmations as a local Save As. The target must be on the document's own host: a
+    /// local file document cannot be saved into the distro (and vice versa) — a clear
+    /// message instead.
+    pub fn save_as_to_remote(&mut self, cx: &mut Cx, doc_id: DocId, p: ferrum_remote::RemotePath, exists: bool) {
+        let target = crate::host::path::normalize_remote(&p);
+        let Some(d) = self.docs.get(doc_id) else { return };
+        if d.path().is_some() {
+            let t = d.title();
+            self.notify(Level::Warning, &format!("'{t}' is a Windows file: Save As cannot move it into {}. Copy it in the Explorer, or save it to a Windows folder.", self.host.label()));
+            self.save_cancelled(doc_id);
+            return;
+        }
+        if d.remote.as_ref() == Some(&target) {
+            self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::Manual, opts: SaveOptions::new(), target: None, remote_target: None });
+            return;
+        }
+        let other = self.docs.by_remote(&target).filter(|o| *o != doc_id);
+        let other_dirty = other.and_then(|o| self.docs.get(o)).is_some_and(|d| d.is_dirty());
+        let name = target.file_name().map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&String::from_utf8_lossy(n)), 80)).unwrap_or_default();
+        use crate::dialogs::SaveAsConfirm;
+        let ask = crate::dialogs::save_as_confirmation(exists, other.is_some(), other_dirty, false);
+        let req = SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: None, remote_target: Some(target.clone()) };
+        if ask != SaveAsConfirm::None {
+            let detail = match ask {
+                SaveAsConfirm::DirtyOpen => format!("'{name}' is open with unsaved changes. Replacing it discards those changes and closes that editor."),
+                SaveAsConfirm::OpenElsewhere => format!("'{name}' is open in another editor, which will be closed."),
+                _ => "Replacing it will overwrite its current contents.".to_string(),
+            };
+            let message = if ask == SaveAsConfirm::DirtyOpen {
+                format!("'{name}' is open with unsaved changes. Replace it and discard those changes?")
+            } else {
+                format!("'{name}' already exists. Do you want to replace it?")
+            };
+            self.show_modal(Modal::new(&message, &detail, &["Replace", "Cancel"], 1, move |wb, cx, c| {
+                if c != 0 {
+                    wb.save_cancelled(doc_id);
+                    return;
+                }
+                if let Some(o) = wb.docs.by_remote(&target).filter(|o| *o != doc_id) {
+                    wb.close_doc_views(o);
+                }
+                wb.begin_save(cx, doc_id, req.clone());
+            })
+            .irreversible(0)
+            .for_doc(doc_id));
+            cx.request_redraw();
+            return;
+        }
+        self.begin_save(cx, doc_id, req);
     }
 
     /// Close every view of `doc` without asking (its file is being replaced by another
@@ -891,6 +1067,15 @@ impl Workbench {
     /// already asked (`native_confirmed`) — and merge with (close) a document already open at
     /// that path. A target open with unsaved changes is always confirmed here (only we know).
     pub fn save_as_to_confirmed(&mut self, cx: &mut Cx, doc_id: DocId, p: PathBuf, native_confirmed: bool) {
+        if let Some(d) = self.docs.get(doc_id)
+            && d.is_remote()
+        {
+            let (t, label) = (d.title(), self.host.label());
+            let label = if label.is_empty() { "WSL".to_string() } else { label };
+            self.notify(Level::Warning, &format!("'{t}' is a file in {label}: Save As can only save it inside {label}. Use the Explorer to copy it to Windows."));
+            self.save_cancelled(doc_id);
+            return;
+        }
         if p.is_dir() {
             self.notify(Level::Error, &format!("'{}' is a folder", p.display()));
             self.save_cancelled(doc_id);
@@ -899,7 +1084,7 @@ impl Workbench {
         let target = crate::docs::normalize_path(&p);
         let own = self.docs.get(doc_id).and_then(|d| d.path().map(Path::to_path_buf));
         if own.as_deref() == Some(target.as_path()) {
-            self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::Manual, opts: SaveOptions::new(), target: None });
+            self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::Manual, opts: SaveOptions::new(), target: None, remote_target: None });
             return;
         }
         let other = self.docs.by_path(&target).filter(|o| *o != doc_id);
@@ -932,7 +1117,7 @@ impl Workbench {
                     if let Some(o) = wb.docs.by_path(&target).filter(|o| *o != doc_id) {
                         wb.close_doc_views(o);
                     }
-                    wb.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target) });
+                    wb.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target), remote_target: None });
                 },
             )
             .irreversible(0)
@@ -942,7 +1127,7 @@ impl Workbench {
         }
         // Confirmed by the system dialog (or nothing to replace): a clean editor open at the
         // target is closed by `bind_save_as` (one path <=> one document).
-        self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target) });
+        self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target), remote_target: None });
     }
 
     /// Manual save of a document whose file changed on disk: Overwrite / Compare / Cancel.
@@ -956,7 +1141,7 @@ impl Workbench {
             move |wb, cx, c| match c {
                 0 => {
                     let _ = wb.docs.resolve_conflict(doc_id, false);
-                    wb.begin_save(cx, doc_id, SaveRequest { kind, opts, target });
+                    wb.begin_save(cx, doc_id, SaveRequest { kind, opts, target, remote_target: None });
                 }
                 1 => {
                     wb.compare_with_disk(cx, doc_id);
@@ -974,6 +1159,15 @@ impl Workbench {
     /// Open a read-only virtual document showing the disk version against the buffer.
     pub fn compare_with_disk(&mut self, cx: &mut Cx, doc_id: DocId) {
         let Some(d) = self.docs.get(doc_id) else { return };
+        if let Some(r) = d.remote.clone() {
+            // The disk text comes from the server; the view opens when it arrives.
+            if d.buffer.len_bytes() > crate::scm::jobs::GUTTER_MAX_BYTES {
+                self.notify(Level::Info, "The file is too large to compare.");
+                return;
+            }
+            crate::host::preview::load_for_compare(self, doc_id, &r);
+            return;
+        }
         let Some(path) = d.path().map(Path::to_path_buf) else { return };
         let mine = d.buffer.text();
         let lang = d.language;
@@ -992,9 +1186,14 @@ impl Workbench {
                 return;
             }
         };
-        let (text, _marks) = crate::scm::diffdoc::build(&disk, &mine);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let id = self.docs.open_virtual(&format!("compare:{}", path.display()), &format!("{name} (Disk \u{2194} Editor)"), "Comparison");
+        self.show_compare(cx, &format!("compare:{}", path.display()), &name, &disk, &mine, lang);
+    }
+
+    /// Open the "Disk <-> Editor" comparison view of `disk` and `mine`.
+    pub(crate) fn show_compare(&mut self, cx: &mut Cx, key: &str, name: &str, disk: &str, mine: &str, lang: &'static ferrum_syntax::Language) {
+        let (text, _marks) = crate::scm::diffdoc::build(disk, mine);
+        let id = self.docs.open_virtual(key, &format!("{name} (Disk \u{2194} Editor)"), "Comparison");
         let new = ferrum_text::Rope::from(text.as_str());
         if let Err(e) = self.replace_text(id, &new, EditOrigin::Virtual) {
             log::warn!("compare view: {e}");
@@ -1072,7 +1271,7 @@ impl Workbench {
         if busy {
             return;
         }
-        let mut dirty: Vec<(bool, DocId)> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| (d.path().is_none(), d.id)).collect();
+        let mut dirty: Vec<(bool, DocId)> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| (!d.is_file(), d.id)).collect();
         dirty.sort();
         match dirty.first() {
             Some(&(_, id)) => {
@@ -1115,7 +1314,7 @@ impl Workbench {
                     1,
                     move |wb, cx, c| {
                         if c == 0 {
-                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_overwrite_readonly(true), target: None });
+                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_overwrite_readonly(true), target: None, remote_target: None });
                         } else {
                             wb.save_cancelled(doc_id);
                         }
@@ -1132,7 +1331,7 @@ impl Workbench {
                     1,
                     move |wb, cx, c| {
                         if c == 0 {
-                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_allow_lossy(true), target: None });
+                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_allow_lossy(true), target: None, remote_target: None });
                         } else {
                             wb.save_cancelled(doc_id);
                         }
@@ -1144,6 +1343,21 @@ impl Workbench {
                 self.after_save.retain(|(d, _)| *d != doc_id);
                 self.notify(Level::Error, &format!("Failed to save '{title}': {msg}"));
             }
+            // Remote: never a dialog — a toast that does not block typing, with Reconnect.
+            SaveFailure::NotConnected(label) => {
+                self.after_save.retain(|(d, _)| *d != doc_id);
+                crate::host::ui::save_offline(self, &title, &label);
+            }
+            SaveFailure::RemoteIncomplete { why, maybe_written } => {
+                self.after_save.retain(|(d, _)| *d != doc_id);
+                let msg = if maybe_written {
+                    format!("Saving '{title}' did not complete: {why}. The file may already hold your changes; the editor keeps them and checks the file again when the server answers.")
+                } else {
+                    format!("Saving '{title}' did not complete: {why}. The file was not changed; your changes are kept.")
+                };
+                log::warn!("{msg}");
+                crate::host::ui::save_incomplete(self, &msg);
+            }
         }
         cx.request_redraw();
     }
@@ -1153,13 +1367,13 @@ impl Workbench {
         let ids: Vec<DocId> = self
             .docs
             .iter()
-            .filter(|d| d.is_dirty() && d.saving.is_none() && !d.is_virtual() && d.path().is_some())
+            .filter(|d| d.is_dirty() && d.saving.is_none() && !d.is_virtual() && d.is_file())
             .map(|d| d.id)
             .collect();
         for id in ids {
             self.save_doc(cx, id, SaveKind::SaveAll);
         }
-        let untitled = self.docs.iter().find(|d| d.is_dirty() && d.path().is_none()).map(|d| d.id);
+        let untitled = self.docs.iter().find(|d| d.is_dirty() && !d.is_file()).map(|d| d.id);
         if prompt && let Some(id) = untitled {
             self.save_doc(cx, id, SaveKind::SaveAs);
         }
@@ -1167,7 +1381,7 @@ impl Workbench {
 
     /// `files.autoSave` (afterDelay timer, focus change): silent, skips what it must not touch.
     pub fn autosave(&mut self, cx: &mut Cx) {
-        let ids: Vec<DocId> = self.docs.iter().filter(|d| d.is_dirty() && d.path().is_some()).map(|d| d.id).collect();
+        let ids: Vec<DocId> = self.docs.iter().filter(|d| d.is_dirty() && d.is_file()).map(|d| d.id).collect();
         for id in ids {
             self.save_doc(cx, id, SaveKind::AutoSave);
         }
@@ -1182,6 +1396,32 @@ impl Workbench {
         let dirty: Vec<String> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| d.title()).collect();
         if dirty.is_empty() {
             self.quit_now(cx);
+            return;
+        }
+        // Unsaved remote documents while their host is unreachable cannot be saved: offer to
+        // quit KEEPING their recovery journals (offered again at the next connect).
+        let offline_remote = self.docs.remote_generation().is_none() && self.docs.iter().any(|d| d.is_dirty() && d.is_remote());
+        if offline_remote {
+            let label = self.docs.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
+            self.show_modal(
+                Modal::new(
+                    &format!("Do you want to save the changes to {} file(s)?", dirty.len()),
+                    &format!(
+                        "{}. Not connected to {label}: its files cannot be saved now. Quit and keep the changes as recovery data (they are offered again the next time you connect), or discard them.",
+                        crate::pathfmt::path_list(&dirty, 10)
+                    ),
+                    &["Quit and Keep Changes", "Don't Save", "Cancel"],
+                    2,
+                    |wb, cx, c| match c {
+                        0 => wb.quit_keep_journals(cx),
+                        1 => wb.quit_now(cx),
+                        _ => wb.pending_quit = false,
+                    },
+                )
+                .safe_default(0)
+                .irreversible(1),
+            );
+            cx.request_redraw();
             return;
         }
         self.show_modal(Modal::new(
@@ -1201,6 +1441,21 @@ impl Workbench {
         .safe_default(0)
         .irreversible(1));
         cx.request_redraw();
+    }
+
+    /// Quit without deciding about unsaved documents: their journals are flushed and KEPT
+    /// (made durable by `shutdown_services`), so the next start (and, for remote documents,
+    /// the next connect) offers them again.
+    pub fn quit_keep_journals(&mut self, cx: &mut Cx) {
+        self.journal.flush(&mut self.docs, true);
+        self.save_session();
+        if let Err(e) = self.store.save() {
+            log::warn!("saving state: {e:#}");
+        }
+        self.shutdown_services();
+        self.quit_requested = true;
+        self.keep_journals_at_exit = true;
+        cx.quit();
     }
 
     pub fn quit_now(&mut self, cx: &mut Cx) {
@@ -1311,6 +1566,11 @@ impl Workbench {
 
     /// Persist open tabs / layout for the current workspace.
     pub fn save_session(&mut self) {
+        if self.workspace.as_ref().is_some_and(|w| w.root.is_remote()) {
+            self.save_remote_session();
+            self.save_ui_state();
+            return;
+        }
         let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()) else {
             self.save_ui_state();
             return;
@@ -1362,6 +1622,77 @@ impl Workbench {
         }
         self.store.save_in_background();
         self.save_ui_state();
+    }
+
+    /// Sessions of a remote folder: the same `TabState`s, keyed in `state.json` by the
+    /// folder's remote key (`wsl+Ubuntu:/home/me/proj`); tab paths are the remote keys of the
+    /// files (never a local path).
+    fn save_remote_session(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else { return };
+        let Some(r) = self.host.remote() else { return };
+        let Some(root) = ws.root.as_remote() else { return };
+        let root_key = r.key_of(root);
+        let mut tabs = Vec::new();
+        let mut active = None;
+        for (gi, g) in self.groups.iter().enumerate() {
+            for (ti, t) in g.tabs.iter().enumerate() {
+                let Some(d) = self.docs.get(t.view.doc) else { continue };
+                let Some(rp) = d.remote.as_ref() else { continue };
+                let head = t.view.sels.primary().head;
+                let (line, column) = if d.is_ready() {
+                    let pt = d.buffer.offset_to_point(head);
+                    (pt.row, d.buffer.slice(d.buffer.line_start(pt.row)..head).chars().count() as u32)
+                } else {
+                    (0, 0)
+                };
+                if gi == self.active_group && ti == g.active {
+                    active = Some(tabs.len());
+                }
+                tabs.push(TabState { path: PathBuf::from(r.key_of(rp)), line, column, scroll_top: t.view.scroll.value(), pinned: !t.preview });
+            }
+        }
+        let expanded: Vec<PathBuf> = ws.tree.expanded_paths().into_iter().filter_map(|p| p.as_remote().map(|x| PathBuf::from(r.key_of(x)))).collect();
+        let st = self.store.state.remote_workspace_mut(&root_key);
+        st.open_tabs = tabs;
+        st.active_tab = active;
+        st.expanded_dirs = expanded;
+        self.store.save_in_background();
+    }
+
+    /// Reopen the tabs of the remote folder's last session (after the folder opened on a
+    /// connected host; the documents load through the server).
+    pub(crate) fn restore_remote_session(&mut self, cx: &mut Cx) {
+        let Some(r) = self.host.remote() else { return };
+        let Some(root) = self.workspace.as_ref().and_then(|w| w.root.as_remote().cloned()) else { return };
+        let root_key = r.key_of(&root);
+        let prefix = format!("{}:", r.key_prefix());
+        let Some(st) = self.store.state.remote_workspace(&root_key).cloned() else { return };
+        let parse = |k: &std::path::Path| -> Option<ferrum_remote::RemotePath> {
+            let k = k.to_str()?.strip_prefix(&prefix)?;
+            crate::host::launch::percent_decoded_path(k)
+        };
+        for d in &st.expanded_dirs {
+            if let (Some(p), Some(w)) = (parse(d), self.workspace.as_mut()) {
+                w.pending_expand.push(crate::host::HostPath::Remote(p));
+            }
+        }
+        let mut active_vid = None;
+        for (i, t) in st.open_tabs.iter().enumerate() {
+            let Some(p) = parse(&t.path) else { continue };
+            if self.docs.by_remote(&p).is_some() {
+                continue;
+            }
+            let doc = self.docs.open_remote(&p);
+            let vid = self.open_doc(cx, doc, OpenOptions { preview: !t.pinned, goto: Some((t.line + 1, t.column + 1)), scroll_top: Some(t.scroll_top), focus: true, group: Some(0) });
+            if st.active_tab == Some(i) {
+                active_vid = vid;
+            }
+        }
+        if let Some(v) = active_vid
+            && let Some(i) = self.groups[0].index_of_view(v)
+        {
+            self.groups[0].activate(i);
+        }
     }
 
     fn restore_session(&mut self, cx: &mut Cx) {
@@ -1431,7 +1762,7 @@ impl Workbench {
                         key,
                         json!({
                             "layout": layout,
-                            "recentFiles": self.recent_files.iter().take(20).map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+                            "recentFiles": if ws.root.is_remote() { Vec::new() } else { self.recent_files.iter().take(20).map(|p| p.to_string_lossy()).collect::<Vec<_>>() },
                         }),
                     );
                 }
@@ -1457,8 +1788,9 @@ impl Workbench {
         }
     }
 
-    fn load_ui_state_workspace(&mut self) {
-        let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()).map(|r| r.to_string_lossy().into_owned()) else { return };
+    pub(crate) fn load_ui_state_workspace(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else { return };
+        let root = crate::host::ui::trust_key(&self.host, &ws.root);
         let v = Self::read_ui_state();
         let Some(w) = v.get("workspaces").and_then(|w| w.get(&root)).cloned() else { return };
         if let Some(l) = w.get("layout") {

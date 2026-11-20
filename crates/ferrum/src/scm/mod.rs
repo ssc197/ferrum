@@ -533,6 +533,34 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 }
                 results.push(JobResult::Branches(Ok(b)));
             }
+            HostGitResult::Init(result) => {
+                {
+                    let mut sh = shared.borrow_mut();
+                    sh.jobs.in_flight = sh.jobs.in_flight.saturating_sub(1);
+                }
+                match &result {
+                    // Discover the new repository with a fresh git channel (as a local init
+                    // reopens the folder's services).
+                    Ok(()) => {
+                        let conn = wb.host.conn().cloned();
+                        let waker = wb.waker.clone();
+                        let trusted = wb.is_trusted();
+                        if let (Some(conn), Some(ws)) = (conn, wb.workspace.as_mut())
+                            && let Some(root) = ws.root.as_remote().cloned()
+                        {
+                            let mut g = crate::host::services::HostGit::remote(crate::host::services::remote_git(&conn, &root, &waker));
+                            g.set_trusted(trusted);
+                            ws.git = g;
+                        }
+                        wb.notify(Level::Info, "Initialized a Git repository.");
+                    }
+                    Err(e) => {
+                        let msg = e.trim().to_string();
+                        shared.borrow_mut().error = Some(msg.clone());
+                        wb.notify(Level::Error, &format!("Git: {msg}"));
+                    }
+                }
+            }
             HostGitResult::HeadContent { path, content } => {
                 let mut sh = shared.borrow_mut();
                 if let Some(d) = sh.remote_diff.as_mut()
@@ -856,9 +884,12 @@ pub fn run_op(wb: &mut Workbench, shared: &Shared, op: Op) {
                 return;
             }
             Op::Init => {
-                drop(s);
-                wb.notify(Level::Info, "Initialize Repository is not available for a folder in WSL yet: run `git init` in the terminal.");
-                return;
+                if !wb.host.conn().is_some_and(|c| c.server_has("git-init")) {
+                    drop(s);
+                    wb.notify(Level::Info, "The Ferrum server in WSL is too old to initialize a repository: reconnect to update it, or run `git init` in the terminal.");
+                    return;
+                }
+                g.init();
             }
             _ => return,
         }

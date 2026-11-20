@@ -232,7 +232,7 @@ pub struct Blink {
 /// A closed editor, for "Reopen Closed Editor" (file documents only).
 #[derive(Clone, Debug)]
 pub struct ClosedEditor {
-    pub path: PathBuf,
+    pub path: crate::host::HostPath,
     pub line: u32,
     pub col: u32,
 }
@@ -323,11 +323,16 @@ pub struct Workbench {
     pub blink: Blink,
     pub headless: bool,
     pub quit_requested: bool,
+    /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
+    pub keep_journals_at_exit: bool,
     pub window_focused: bool,
     pub started: Instant,
     pub first_frame_done: bool,
     pub after_save: Vec<(DocId, AfterSave)>,
     pub pending_open_after_create: Option<crate::host::HostPath>,
+    /// Remote keys (`wsl+Ubuntu:/..`) with leftover crash-recovery journals, offered when
+    /// that host is connected (kept untouched until then).
+    pub pending_remote_recovery: Vec<String>,
     /// Clipboard text we last copied and whether it was a whole-line copy.
     pub last_copy: Option<(String, bool)>,
     /// Key press time awaiting the paint that shows it (typing latency probe).
@@ -455,11 +460,13 @@ impl Workbench {
             },
             headless: start.headless,
             quit_requested: false,
+            keep_journals_at_exit: false,
             window_focused: true,
             started: Instant::now(),
             first_frame_done: false,
             after_save: Vec::new(),
             pending_open_after_create: None,
+            pending_remote_recovery: Vec::new(),
             last_copy: None,
             key_probe: None,
             latency_samples: Vec::new(),
@@ -1115,17 +1122,15 @@ impl Workbench {
                             let p = o.path.clone();
                             self.open_host_file(cx, &p, OpenOptions::default());
                         }
-                        // A remote move / delete has no
-                        // open document to rebind.
                         FileOp::Rename | FileOp::Move => {
-                            if let (Some(from), Some(to)) = (o.path.as_local(), o.dest.as_ref().and_then(|d| d.as_local())) {
-                                self.files_moved(from, to);
+                            if let Some(to) = o.dest.as_ref() {
+                                let from = o.path.clone();
+                                self.host_files_moved(&from, to);
                             }
                         }
                         FileOp::Delete => {
-                            if let Some(p) = o.path.as_local() {
-                                self.files_deleted(p);
-                            }
+                            let p = o.path.clone();
+                            self.host_files_deleted(&p);
                         }
                         _ => {}
                     }
@@ -1150,7 +1155,7 @@ impl Workbench {
             self.handle_doc_event(ev, cx);
         }
         // Read-only views of remote files (until documents load through the server).
-        redraw |= crate::host::preview::on_wake(self);
+        redraw |= crate::host::preview::on_wake(self, cx);
         // Syntax parses: only a finished parse of a document on screen changes pixels.
         redraw |= self.syntax_changed_visible();
         // Leftover crash-recovery journals found at startup.
@@ -1289,6 +1294,24 @@ impl Workbench {
                     d.disk_ident = ident;
                 }
                 self.apply_disk_text(doc, &new);
+            }
+            StoreEvent::Duplicate { doc, existing } => {
+                // The same file under another spelling (symlink): show the open document.
+                let groups: Vec<usize> = (0..self.groups.len()).filter(|&g| self.groups[g].index_of_doc(doc).is_some()).collect();
+                self.close_doc_views(doc);
+                for g in groups {
+                    self.open_doc(cx, existing, OpenOptions { group: Some(g.min(self.groups.len() - 1)), ..Default::default() });
+                }
+            }
+            StoreEvent::Rebound { doc, old } => {
+                if let Some(new) = self.docs.get(doc).and_then(|d| d.host_path()) {
+                    self.publish(DocEvent::Renamed { doc, old: crate::host::HostPath::Remote(old), new });
+                }
+            }
+            StoreEvent::RemoteDeleted(id) => {
+                if let Some(p) = self.docs.get(id).and_then(|d| d.host_path()) {
+                    self.publish(DocEvent::Deleted { doc: id, path: p });
+                }
             }
             StoreEvent::ExternalConflict(id) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();

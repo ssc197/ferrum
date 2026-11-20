@@ -199,9 +199,10 @@ fn explorer_expand_create_rename_delete_and_quick_open() {
     assert!(t.contains(&"src/made.rs".to_string()), "{t:?}");
     assert!(!t.contains(&"new.txt".to_string()), "deleted: {t:?}");
     assert!(e.ws.join("renamed.txt").is_file() && e.ws.join("src/made.rs").is_file() && !e.ws.join("new.txt").exists());
-    // The file opened read-only.
-    assert_eq!(r.state["active"]["virtual"], true);
-    assert!(r.state["active"]["readOnly"].as_str().unwrap().contains("read-only"));
+    // The file opened as a real (editable) remote document.
+    assert_eq!(r.state["active"]["virtual"], false);
+    assert_eq!(r.state["active"]["remote"], true);
+    assert!(r.state["active"]["readOnly"].is_null(), "{}", r.state["active"]["readOnly"]);
     assert_eq!(r.state["active"]["language"], "rust");
 }
 
@@ -442,4 +443,139 @@ fn screenshots() {
     );
     let r = run_with(&e, &script, &[], Some(&dir.join("final.png")));
     assert_eq!(r.code, 0, "{}", tail(&r.err));
+}
+
+// ------------------------------------------------------------------------ remote documents
+
+fn open_cmd(p: &Path) -> String {
+    format!("cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/loaded == true\n", p.display())
+}
+
+fn save_temps(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|x| x.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("ferrum-save")).collect()
+}
+
+/// Edit and save a remote document: the bytes on disk are written by the server (two-phase
+/// save), the document is clean afterwards and stays one document per file.
+#[test]
+fn remote_document_edits_and_saves_through_the_server() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}assert-state /active/remote true\nassert-state /active/virtual false\nkey ctrl+end\ntype MINE\nassert-state /active/dirty true\n\
+         key ctrl+s\nwait-for 10000 /active/dirty == false\n{}assert-state /tabs/1 null",
+        open_cmd(&f),
+        open_cmd(&f)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nMINE");
+    assert!(save_temps(&e.ws).is_empty());
+}
+
+/// Encodings and line endings survive an edit + save through the server (UTF-16 LE with
+/// BOM + CRLF, UTF-8 with BOM); a lossy file asks "Save Anyway"; a read-only file asks
+/// "Overwrite" (typed failures end to end).
+#[test]
+fn remote_document_encodings_lossy_and_read_only() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let u16f = e.ws.join("u16.txt");
+    let mut b = vec![0xFF, 0xFE];
+    for u in "héllo\r\nwörld\r\n".encode_utf16() {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&u16f, &b).unwrap();
+    let bom = e.ws.join("bom.txt");
+    std::fs::write(&bom, b"\xEF\xBB\xBFone\n").unwrap();
+    let lossy = e.ws.join("lossy.txt");
+    std::fs::write(&lossy, b"ok \xff bytes\n").unwrap();
+    let ro = e.ws.join("ro.txt");
+    std::fs::write(&ro, "ro\n").unwrap();
+    let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o444);
+    std::fs::set_permissions(&ro, perm).unwrap();
+    let script = format!(
+        "{}assert-state /active/encoding \"Utf16Le\"\nassert-state /active/eol \"Crlf\"\nkey ctrl+end\ntype X\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n\
+         {}assert-state /active/encoding \"Utf8Bom\"\nkey ctrl+end\ntype Y\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n\
+         {}key ctrl+end\ntype Z\nkey ctrl+s\nwait-for 10000 /modal/buttons == [\"Save Anyway\",\"Cancel\"]\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false\n\
+         {}key ctrl+end\ntype W\nkey ctrl+s\nwait-for 10000 /modal/buttons == [\"Overwrite\",\"Cancel\"]\nassert-state /modal/message \"Failed to save 'ro.txt': the file is read-only.\"\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false",
+        open_cmd(&u16f),
+        open_cmd(&bom),
+        open_cmd(&lossy),
+        open_cmd(&ro)
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["modal"]);
+    let mut want = vec![0xFF, 0xFE];
+    for u in "héllo\r\nwörld\r\nX".encode_utf16() {
+        want.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(std::fs::read(&u16f).unwrap(), want);
+    assert_eq!(std::fs::read(&bom).unwrap(), b"\xEF\xBB\xBFone\nY");
+    assert_eq!(std::fs::read_to_string(&lossy).unwrap(), "ok \u{FFFD} bytes\nZ");
+    if !is_root() {
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "ro\nW");
+    }
+}
+
+fn is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).map(|l| l.split_whitespace().nth(1) == Some("0"))).unwrap_or(false)
+}
+
+/// External changes come from the remote watcher + stamps (no polling): a clean document
+/// reloads silently, a dirty one asks (Reload / Keep My Changes) and a manual save then asks
+/// Overwrite / Compare / Cancel; a deleted file keeps the buffer, marked deleted, and saving
+/// recreates it.
+#[test]
+fn remote_document_external_change_conflict_and_delete() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let fp = f.display();
+    let script = format!(
+        "{open}write-file {fp} external one\\n\nwait-for 10000 /active/text == \"external one\\n\"\nassert-state /active/dirty false\n\
+         key ctrl+end\ntype MINE\nwrite-file {fp} external two, longer\\n\nwait-for 10000 /modal/message contains \"has changed on disk\"\n\
+         assert-state /modal/default \"Keep My Changes\"\nkey enter\nassert-state /active/conflict true\n\
+         key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey left\nkey enter\n\
+         wait-for 10000 /active/title == \"notes.txt (Disk \u{2194} Editor)\"\ncmd workbench.action.closeActiveEditor\n\
+         key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false\n\
+         dump-state {mid}\n\
+         cmd deleteFile {{\"path\": \"{fp}\"}}\nwait-for 5000 /modal/buttons contains \"Move to Trash\"\nkey enter\nwait-for 10000 /active/deleted == true\n\
+         key ctrl+s\nwait-for 10000 /active/deleted == false",
+        open = open_cmd(&f),
+        mid = e.root.join("mid.json").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["modal"]);
+    let mid: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("mid.json")).unwrap()).unwrap();
+    assert_eq!(mid["active"]["text"], "external one\nMINE");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "external one\nMINE");
+}
+
+/// Save As inside the distro (the host-aware dialog lists the distro), and the refusal of
+/// a cross-host Save As.
+#[test]
+fn remote_save_as_into_the_distro() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let target = e.ws.join("src").join("copy.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype MINE\nkey ctrl+shift+s\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}\nkey enter\n\
+         wait-for 10000 /active/dirty == false\nassert-state /active/path \"{}\"\n\
+         cmd workbench.action.files.newUntitledFile\ntype fresh\nkey ctrl+s\nwait-for 5000 /quickInput/mode != null\nkey ctrl+a\ntype {}\nkey enter\n\
+         wait-for 10000 /active/dirty == false",
+        open_cmd(&f),
+        target.display(),
+        target.display(),
+        e.ws.join("fresh.txt").display()
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["quickInput"]);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "a needle\nb changed\nMINE");
+    assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb changed\n", "the original is untouched");
+    assert_eq!(std::fs::read_to_string(e.ws.join("fresh.txt")).unwrap(), "fresh");
+    assert_eq!(r.state["active"]["remote"], true);
 }
