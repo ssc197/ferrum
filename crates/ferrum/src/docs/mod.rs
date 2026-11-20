@@ -35,6 +35,8 @@ pub type DocId = u32;
 
 /// Files above this size get no syntax highlighting (like VS Code's large file mode).
 pub const LARGE_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// A file that changes while it is read is read again at most this often.
+const LOAD_STABLE_TRIES: u32 = 3;
 /// Files above this size are refused.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -200,11 +202,13 @@ impl Document {
         }
     }
 
-    /// Unsaved changes (virtual documents never have any: they are not files).
+    /// Unsaved changes (virtual documents never have any: they are not files). An Untitled
+    /// document has them exactly while it is not empty (VS Code: one typed into and emptied
+    /// again is not dirty — no prompt, no recovery data, before or after a crash).
     pub fn is_dirty(&self) -> bool {
         self.load == LoadState::Ready
             && self.virtual_name.is_none()
-            && (self.buffer.is_dirty() || (self.untitled.is_some() && !self.buffer.is_empty()))
+            && if self.untitled.is_some() { !self.buffer.is_empty() } else { self.buffer.is_dirty() }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -629,7 +633,7 @@ fn load_journal_only(jdir: &Path, path: Option<&Path>) -> Loaded {
 /// With `journal`: the file's leftover crash-recovery journals are recovered against the
 /// bytes just read (on this thread).
 fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
-    use ferrum_workspace::safe_read::{ReadError, ReadPolicy, Symlinks, read_file};
+    use ferrum_workspace::safe_read::{ReadError, ReadPolicy, Symlinks, read_file_stamped};
     let jdir = journal_dir(journal, path);
     if let Some(d) = &jdir {
         // Unreachable is not deleted is not changed: each is recovered (or not) differently.
@@ -655,14 +659,22 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
         }
     }
     let policy = ReadPolicy { max_bytes: MAX_FILE_BYTES, symlinks: Symlinks::Follow };
-    let bytes = match read_file(path, &policy) {
-        Ok(b) => b,
-        Err(ReadError::TooLarge { len, .. }) => {
-            return Err(format!("The file is too large to open ({} MB).", len / (1024 * 1024)));
+    // The stamp comes from the handle the bytes were read through, taken before AND
+    // after the read: a file changed while it was read is read again (bounded), so a
+    // document is never "clean" with text older than its stamp says. After the bound the
+    // stamp from before the read is kept (a later save then sees a change: conflict prompt).
+    let mut tries = 0;
+    let (bytes, meta) = loop {
+        tries += 1;
+        match read_file_stamped(path, &policy) {
+            Ok((b, before, after)) if stamp_of(&before) == stamp_of(&after) || tries >= LOAD_STABLE_TRIES => break (b, before),
+            Ok(_) => continue,
+            Err(ReadError::TooLarge { len, .. }) => {
+                return Err(format!("The file is too large to open ({} MB).", len / (1024 * 1024)));
+            }
+            Err(e) => return Err(format!("The file cannot be opened: {e}.")),
         }
-        Err(e) => return Err(format!("The file cannot be opened: {e}.")),
     };
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     // No journal at this LOCAL path: one whose local file moved here (same bytes) is restored
     // here (the index holds local leftovers only, never a remote journal's base).
     let jdir = match jdir {

@@ -518,6 +518,10 @@ pub struct Journal {
     edits_since_drain: u64,
     pub scans: u64,
     pub scan_done: bool,
+    /// The "more than one scan looks at" notice was shown (once per session).
+    pub scan_limit_told: bool,
+    /// UI-thread time spent handling scan results (dump-state `/journal/scanUiNanos`).
+    pub scan_ui_nanos: u64,
     /// This run is not an interactive window (a script, a headless run, a timed exit).
     unattended: bool,
     /// The state folder was named explicitly (`FERRUM_STATE_DIR` / `FERRUM_CONFIG_DIR`, or a
@@ -653,6 +657,8 @@ impl Journal {
             edits_since_drain: 0,
             scans: 0,
             scan_done: false,
+            scan_limit_told: false,
+            scan_ui_nanos: 0,
             unattended: false,
             private_state: true,
             forced_off: false,
@@ -935,6 +941,14 @@ impl Journal {
         for id in ids {
             if !self.drain(docs, id) {
                 keep.push(id);
+            }
+            // An Untitled document emptied again holds no work: its journal goes (the
+            // same as before a crash: nothing is offered for it after one).
+            if !self.undecided.contains_key(&id)
+                && self.docs.get(&id).is_some_and(|j| j.seg.is_some() && j.copy_key.0 == 0 && j.held_original.is_empty())
+                && let Some(n) = docs.get(id).filter(|d| d.untitled.is_some() && d.buffer.is_empty()).and_then(Nothing::clean_document)
+            {
+                self.retire_clean(docs, id, Some(Reason::Nothing(n)));
             }
         }
         self.pending = keep;
@@ -2279,6 +2293,7 @@ impl Journal {
             "rotationFailures": s.rotation_failures.load(Ordering::Relaxed),
             "peakBatch": s.peak_batch.load(Ordering::Relaxed),
             "uiNanos": self.ui_nanos,
+            "scanUiNanos": self.scan_ui_nanos,
             "uiEdits": self.ui_edits,
             "restored": self.restored,
             "pendingActions": self.actions.len(),

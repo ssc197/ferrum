@@ -319,6 +319,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         }
     }
     let evs = wb.journal.take_scan_events();
+    let t0 = (!evs.is_empty()).then(std::time::Instant::now);
     let mut listed = false;
     for ev in evs {
         any = true;
@@ -351,8 +352,12 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             ScanEvent::Moved { doc, r } => moved_restore(wb, cx, doc, *r),
             ScanEvent::Done { more } => {
                 wb.journal.scan_done = true;
-                if more {
-                    log::info!("journal: more leftover folders than one scan looks at; run 'Check for Recoverable Files' again later");
+                // Told once per session (not only logged).
+                if more && !wb.journal.scan_limit_told {
+                    wb.journal.scan_limit_told = true;
+                    let msg = scan_limit_message(super::SCAN_MAX_DIRS);
+                    log::warn!("{msg}");
+                    wb.toasts.push_keyed("journal.scanLimit", Level::Warning, &msg, vec![ToastAction::new("Check for Recoverable Files", "ferrum.journal.checkRecoverable", json!({}))], true);
                 }
                 // A file opened before the scan finished may be where a leftover's file
                 // moved to.
@@ -363,6 +368,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     if listed {
         leftovers_toast(wb);
+    }
+    if let Some(t0) = t0 {
+        wb.journal.scan_ui_nanos += t0.elapsed().as_nanos() as u64;
     }
     status(wb);
     any
@@ -427,7 +435,13 @@ fn remote_pending_summary(wb: &Workbench) -> Vec<(String, usize)> {
 
 /// The Review list's line for a host's remote leftovers (exact text).
 pub fn remote_pending_line(distro: &str, n: usize) -> String {
-    format!("{n} more in WSL: {distro} — connect to review")
+    // (they can be opened as a copy without connecting; connecting restores them.)
+    format!("{n} file{} in WSL: {distro} (not connected: Review… opens a copy now; connecting restores {})", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" })
+}
+
+/// More leftover folders than one scan looks at (exact text).
+pub fn scan_limit_message(max: usize) -> String {
+    format!("More recovery data was found than one check looks at ({max} folders). Review these, then run 'Check for Recoverable Files' again for the rest.")
 }
 
 /// What Delete Recovery Data's confirmation adds for remote leftovers (exact text).
@@ -445,7 +459,7 @@ fn leftovers_toast(wb: &mut Workbench) {
             wb.toasts.dismiss_key("journal.leftovers");
         } else {
             let text: Vec<String> = remote.iter().map(|(d, n)| remote_pending_line(d, *n)).collect();
-            wb.toasts.push_keyed("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), Vec::new(), true);
+            wb.toasts.push_keyed("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
         }
         return;
     }

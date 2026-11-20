@@ -404,7 +404,7 @@ fn probe_startup_scan_time_with_many_leftovers() {
         }
         let _ = c.wait();
         let d: Value = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap_or_default()).unwrap_or(Value::Null);
-        eprintln!("leftovers {n}: first dump {:?}, scan done {:?}, listed {} toasts {:?}", t_first, t_scan, d["journal"]["leftovers"], toasts(&d).iter().map(|t| t.chars().take(90).collect::<String>()).collect::<Vec<_>>());
+        eprintln!("leftovers {n}: first dump {:?}, scan done {:?}, UI time on scan results {} ms, listed {} toasts {:?}", t_first, t_scan, d["journal"]["scanUiNanos"].as_u64().unwrap_or(0) / 1_000_000, d["journal"]["leftovers"], toasts(&d).iter().map(|t| t.chars().take(90).collect::<String>()).collect::<Vec<_>>());
     }
 }
 
@@ -500,4 +500,21 @@ fn revert_then_save_is_ordered_and_never_clean_but_stale() {
     assert_eq!(x["dirty"], false, "reverted, then saved");
     let after = std::fs::read_to_string(&f).unwrap();
     assert!(after == format!("Z{base}"), "Revert came first, then the save of the reverted (clean) text: the buffer was the file's text (starts {:?})", after.chars().take(40).collect::<String>());
+}
+
+/// `files.autoSave: onWindowChange` saves when the window loses focus (VS Code); an
+/// Untitled document typed into and emptied again is clean: no journal, no prompt — and
+/// nothing is offered for it after a crash.
+#[test]
+fn on_window_change_saves_and_an_emptied_untitled_is_clean() {
+    let e = env(json!({"files.autoSave": "onWindowChange", "ferrum.journal.flushIntervalMs": 100}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    let (code, err, d) = run(&e, &format!("settle\ntype hello\nwait 300\nblur\nsettle\nwait 300\nsettle\ncmd workbench.action.files.newUntitledFile\ntype temp\n{FLUSH}\nkey ctrl+a\nkey backspace\n{FLUSH}\nsettle\nDUMP\ncrash\n"), &[f.to_str().unwrap()]);
+    assert_eq!(code, CRASH, "{err}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "hellobase\n", "saved on window focus loss");
+    assert!(d["docs"].as_array().unwrap().iter().all(|x| x["dirty"] == false), "nothing dirty: {}", d["docs"]);
+    assert!(e.journal_files().is_empty(), "no recovery data: {:?}", e.journal_files());
+    let (_, _, d) = run(&e, &format!("{RECOVER}DUMP\ncrash\n"), &[]);
+    assert!(toasts(&d).is_empty() && d["modal"].is_null(), "nothing offered after the crash: {:?}", toasts(&d));
 }
