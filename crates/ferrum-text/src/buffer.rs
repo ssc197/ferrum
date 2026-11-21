@@ -369,6 +369,14 @@ impl SaveSnapshot {
         crate::save::write_file_gated(&self.path, opts, &|w| self.encode_into(w), Some(gate))
     }
 
+    /// [`SaveSnapshot::write_with_gate`] on the file system `fs` (the effects seam: the
+    /// operating system in production, an in-memory one in the model test). Returns the
+    /// stamp of the file WRITTEN, taken from the handle the bytes went through — what the
+    /// document adopts as "what I believe is on disk".
+    pub fn write_on(&self, fs: &dyn ferrum_platform::vfs::Vfs, opts: &SaveOptions, gate: Option<crate::save::CommitGate<'_>>) -> anyhow::Result<crate::save::FileStamp> {
+        crate::save::write_file_on(fs, &self.path, opts, &|w| self.encode_into(w), gate)
+    }
+
     /// Encode the text into `w` (BOM, line endings, encoding).
     pub fn write_to(&self, w: &mut dyn Write) -> anyhow::Result<()> {
         Ok(self.encode_into(w)?)

@@ -15,6 +15,7 @@
 
 pub mod bus;
 pub mod diff;
+pub mod effects;
 pub mod lane;
 pub mod syntax;
 
@@ -30,6 +31,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use ferrum_platform::vfs::Vfs;
 use lane::{Lane, Phase, Pushed, Req, SaveReq, Token};
 use syntax::SyntaxHandle;
 
@@ -355,9 +357,13 @@ pub enum SaveFailure {
     /// the commit had been sent (the file may hold the new text; the next stat decides).
     RemoteIncomplete { why: String, maybe_written: bool },
     /// The file is not the one the save was prepared for (changed on disk, replaced, renamed
-    /// away, appeared where none was): it was NOT touched. `kept`: the text of this save,
-    /// already written, was kept in that file next to it.
-    Changed { kept: Option<PathBuf> },
+    /// away, appeared where none was): it was NOT touched and nothing was left behind.
+    /// `written`: found after the save's bytes had been written to its temp file (the file
+    /// changed WHILE the save ran), not before anything was written.
+    Changed { written: bool },
+    /// The user cancelled the save before its point of no return: nothing was written to
+    /// the file (never reported: the cancel already told the user).
+    Cancelled,
 }
 
 impl SaveFailure {
@@ -365,7 +371,8 @@ impl SaveFailure {
         match e.downcast_ref::<SaveError>() {
             Some(SaveError::ReadOnly { .. }) => SaveFailure::ReadOnly,
             Some(SaveError::LossyEncoding { .. }) => SaveFailure::Lossy,
-            Some(SaveError::Changed { kept, .. }) => SaveFailure::Changed { kept: kept.clone() },
+            Some(SaveError::Changed { written, .. }) => SaveFailure::Changed { written: *written },
+            Some(SaveError::Aborted { .. }) => SaveFailure::Cancelled,
             _ => SaveFailure::Other(format!("{e:#}")),
         }
     }
@@ -515,6 +522,8 @@ pub struct DocStore {
     save_tx: Sender<SaveDone>,
     save_rx: Receiver<SaveDone>,
     waker: Waker,
+    /// The effects seam: file system and worker threads ([`effects`]).
+    fx: Arc<dyn effects::Effects>,
     pub registry: LanguageRegistry,
     pub tab_width: u32,
     /// Pending reload contents for conflicted docs (applied if the user chooses Reload).
@@ -575,20 +584,23 @@ pub fn normalize_path(p: &Path) -> PathBuf {
     abs
 }
 
-fn stamp_of(meta: &std::fs::Metadata) -> DiskStamp {
-    let s = ferrum_text::FileStamp::of(meta);
+fn stamp_of(meta: &ferrum_platform::vfs::Meta) -> DiskStamp {
+    DiskStamp { mtime: meta.mtime, len: meta.len, id: meta.id }
+}
+
+fn stamp_from(s: ferrum_text::FileStamp) -> DiskStamp {
     DiskStamp { mtime: s.mtime, len: s.len, id: s.id }
 }
 
 /// Is there (certainly) no file at `p`?
-fn missing(p: &Path) -> bool {
-    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+fn missing(fs: &dyn Vfs, p: &Path) -> bool {
+    matches!(fs.symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Do two local paths name the same file now (F7: a case-only rename on a case-insensitive
 /// file system)?
-fn same_file_on_disk(a: &Path, b: &Path) -> bool {
-    matches!((ferrum_platform::fsid::path_id(a), ferrum_platform::fsid::path_id(b)), (Ok(x), Ok(y)) if x == y)
+fn same_file_on_disk(fs: &dyn Vfs, a: &Path, b: &Path) -> bool {
+    matches!((fs.metadata(a).map(|m| m.id), fs.metadata(b).map(|m| m.id)), (Ok(Some(x)), Ok(Some(y))) if x == y)
 }
 
 /// The journal directory of `path` under `root`, if it exists (one stat).
@@ -651,12 +663,12 @@ fn load_journal_only(jdir: &Path, path: Option<&Path>) -> Loaded {
 /// opened non-blocking, at most `MAX_FILE_BYTES` read even from files that report size 0).
 /// With `journal`: the file's leftover crash-recovery journals are recovered against the
 /// bytes just read (on this thread).
-fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
-    use ferrum_workspace::safe_read::{ReadError, ReadPolicy, Symlinks, read_file_stamped};
+fn load_file(fx: &dyn effects::Effects, path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
+    use effects::ReadFail;
     let jdir = journal_dir(journal, path);
     if let Some(d) = &jdir {
         // Unreachable is not deleted is not changed: each is recovered (or not) differently.
-        match crate::journal::restore_reach(path) {
+        match crate::journal::restore_reach_on(fx.fs(), path) {
             crate::journal::Reach::Present => {}
             crate::journal::Reach::Missing => {
                 // Only the journal remains (the file was deleted / renamed, or never written).
@@ -677,7 +689,6 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
             }
         }
     }
-    let policy = ReadPolicy { max_bytes: MAX_FILE_BYTES, symlinks: Symlinks::Follow };
     // The stamp comes from the handle the bytes were read through, taken before AND
     // after the read: a file changed while it was read is read again (bounded), so a
     // document is never "clean" with text older than its stamp says. After the bound the
@@ -685,13 +696,14 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
     let mut tries = 0;
     let (bytes, meta) = loop {
         tries += 1;
-        match read_file_stamped(path, &policy) {
+        match fx.read_doc(path, MAX_FILE_BYTES) {
             Ok((b, before, after)) if stamp_of(&before) == stamp_of(&after) || tries >= LOAD_STABLE_TRIES => break (b, before),
             Ok(_) => continue,
-            Err(ReadError::TooLarge { len, .. }) => {
+            Err(ReadFail::TooLarge(len)) => {
                 return Err(format!("The file is too large to open ({} MB).", len / (1024 * 1024)));
             }
-            Err(e) => return Err(format!("The file cannot be opened: {e}.")),
+            Err(ReadFail::NotFound) => return Err("The file cannot be opened: file not found.".into()),
+            Err(ReadFail::Other(e)) => return Err(format!("The file cannot be opened: {e}.")),
         }
     };
     // No journal at this LOCAL path: one whose local file moved here (same bytes) is restored
@@ -731,6 +743,12 @@ fn edit_config(lang: &Language) -> EditConfig {
 
 impl DocStore {
     pub fn new(waker: Waker) -> DocStore {
+        DocStore::with_effects(waker, effects::os())
+    }
+
+    /// A store on the given effects (file system, worker threads): [`effects::os`] in
+    /// production, [`effects::Sim`] in the model test.
+    pub fn with_effects(waker: Waker, fx: Arc<dyn effects::Effects>) -> DocStore {
         let (load_tx, load_rx) = unbounded();
         let (save_tx, save_rx) = unbounded();
         DocStore {
@@ -744,6 +762,7 @@ impl DocStore {
             save_tx,
             save_rx,
             waker,
+            fx,
             registry: LanguageRegistry::builtin(),
             tab_width: 4,
             pending_reload: HashMap::new(),
@@ -762,6 +781,16 @@ impl DocStore {
             next_token: 0,
             remote_key_alias: HashMap::new(),
         }
+    }
+
+    /// The effects this store runs on (the workbench's file operations use the same).
+    pub fn effects(&self) -> &Arc<dyn effects::Effects> {
+        &self.fx
+    }
+
+    /// The file system documents live on.
+    pub fn fs(&self) -> &dyn Vfs {
+        self.fx.fs()
     }
 
     pub fn get(&self, id: DocId) -> Option<&Document> {
@@ -872,7 +901,7 @@ impl DocStore {
         b.set_path(Some(path.clone()));
         b.tab_width = self.tab_width;
         // A missing file is loaded anyway when crash-recovery data for it remains.
-        let exists = path.exists() || journal_dir(self.journal_root.as_deref(), &path).is_some();
+        let exists = self.fx.fs().symlink_metadata(&path).is_ok() || journal_dir(self.journal_root.as_deref(), &path).is_some();
         let id = self.new_doc(b, if exists { LoadState::Loading } else { LoadState::Ready });
         self.by_path.insert(path.clone(), id);
         if exists {
@@ -1178,20 +1207,22 @@ impl DocStore {
         // document: its journal is live).
         let journal = if reload.is_some() { None } else { self.journal_root.clone() };
         self.in_flight += 1;
-        let r = std::thread::Builder::new()
-            .name("ferrum-load".into())
-            .spawn(move || {
-                let res = load_file(&path, journal.as_deref());
+        let fx = self.fx.clone();
+        let ok = self.fx.spawn(
+            "ferrum-load",
+            Box::new(move || {
+                let res = load_file(&*fx, &path, journal.as_deref());
                 let _ = tx.send(match reload {
                     Some(token) => LoadMsg::Reload(id, token, res),
                     None => LoadMsg::Open(id, res),
                 });
                 waker();
-            });
-        if r.is_err() {
+            }),
+        );
+        if !ok {
             self.in_flight -= 1;
         }
-        r.is_ok()
+        ok
     }
 
     /// Re-read a host file after an external change notification.
@@ -1333,11 +1364,13 @@ impl DocStore {
         let tx = self.save_tx.clone();
         let waker = self.waker.clone();
         self.in_flight += 1;
-        let r = std::thread::Builder::new().name("ferrum-save".into()).spawn(move || {
+        let fx = self.fx.clone();
+        let ok = self.fx.spawn("ferrum-save", Box::new(move || {
+            let fs = fx.fs();
             if let Some(parent) = snap.path.parent()
-                && !parent.exists()
+                && fs.metadata(parent).is_err()
             {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = fs.create_dir_all(parent);
             }
             // The crash journal records the save (durably) right before the new bytes become
             // the file: see `journal::SaveHook`.
@@ -1347,12 +1380,13 @@ impl DocStore {
                 if let Some(j) = &journal {
                     j.record(w, &snap);
                 }
+                true
             };
             let result = snap
-                .write_with_hook(&opts, &hook)
+                .write_on(fs, &opts, Some(&hook))
                 .map_err(|e| SaveFailure::from_err(&e))
                 .and_then(|_| {
-                    std::fs::metadata(&snap.path)
+                    fs.metadata(&snap.path)
                         .map(|m| stamp_of(&m))
                         .map_err(|e| SaveFailure::Other(e.to_string()))
                 });
@@ -1374,13 +1408,13 @@ impl DocStore {
                 recorded: journal.as_ref().and_then(|j| j.proof()),
             });
             waker();
-        });
-        if let Err(e) = r {
+        }));
+        if !ok {
             self.in_flight -= 1;
             if let Some(d) = self.docs.get_mut(&id) {
                 d.saving = None;
             }
-            return Err(SaveFailure::Other(e.to_string()));
+            return Err(SaveFailure::Other("the save worker could not be started".into()));
         }
         Ok(())
     }
@@ -1476,7 +1510,7 @@ impl DocStore {
                         _ => None,
                     };
                     let Some(d) = self.docs.get_mut(&id) else { continue };
-                    let gone = d.path().is_some_and(missing);
+                    let gone = d.path().is_some_and(|p| missing(self.fx.fs(), p));
                     let l = match res {
                         Ok(l) => l,
                         Err(e) => {
@@ -1588,7 +1622,7 @@ impl DocStore {
             // directly. The SAME file under another name (a case-only rename) is the
             // document's file.
             let elsewhere = d.path_gen != s.path_gen
-                && !matches!((&s.target, d.path()), (Some(HostPath::Local(t)), Some(n)) if same_file_on_disk(t, n));
+                && !matches!((&s.target, d.path()), (Some(HostPath::Local(t)), Some(n)) if same_file_on_disk(self.fx.fs(), t, n));
             let mut wrote = false;
             let mut reread = false;
             match s.result {
@@ -1621,9 +1655,9 @@ impl DocStore {
                     // ours — read again; gone — marked deleted.
                     let mut gone = false;
                     if let Some(p) = d.path() {
-                        if missing(p) {
+                        if missing(self.fx.fs(), p) {
                             gone = true;
-                        } else if std::fs::metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| now != stamp) {
+                        } else if self.fx.fs().metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| now != stamp) {
                             reread = true;
                         }
                     }
@@ -1636,6 +1670,7 @@ impl DocStore {
                     // The file is not the one the save was prepared for: look at it again
                     // (a dirty document then gets the "changed on disk" state).
                     reread = matches!(e, SaveFailure::Changed { .. });
+                    let _ = stamp_from;
                     if let (SaveFailure::RemoteIncomplete { maybe_written: true, .. }, Some(u)) = (&e, d.save_uncertain.as_mut()) {
                         u.3 = s.recorded;
                     }
@@ -1780,11 +1815,11 @@ impl DocStore {
         if d.disk.is_none() && !d.deleted_on_disk {
             return; // never had a file (a new document)
         }
-        if missing(p) {
+        if missing(self.fx.fs(), p) {
             let mut out = std::mem::take(&mut self.deferred);
             self.mark_remote_deleted(id, &mut out);
             self.deferred = out;
-        } else if std::fs::metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| Some(now) != d.disk) {
+        } else if self.fx.fs().metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| Some(now) != d.disk) {
             self.request_quiet(id, Req::Reload);
         }
     }
@@ -1995,11 +2030,11 @@ impl DocStore {
                     let tx = self.load_tx.clone();
                     let waker = self.waker.clone();
                     self.in_flight += 1;
-                    let r = std::thread::Builder::new().name("ferrum-load".into()).spawn(move || {
+                    let ok = self.fx.spawn("ferrum-load", Box::new(move || {
                         let _ = tx.send(LoadMsg::Open(id, Ok(load_journal_only(&dir, None))));
                         waker();
-                    });
-                    if r.is_err() {
+                    }));
+                    if !ok {
                         self.in_flight -= 1;
                     }
                 }
@@ -2091,7 +2126,7 @@ impl DocStore {
                     let waker = self.waker.clone();
                     self.in_flight += 1;
                     // Decode (and recover) on a loader thread, exactly like a local load.
-                    let r = std::thread::Builder::new().name("ferrum-load".into()).spawn(move || {
+                    let ok = self.fx.spawn("ferrum-load", Box::new(move || {
                         let res = load_bytes(bytes, None, jdir, ident).map(|(buffer, ident, restored)| Loaded {
                             text: Some(TextIdent::of(buffer.rope())),
                             buffer,
@@ -2107,8 +2142,8 @@ impl DocStore {
                             None => LoadMsg::Open(doc, res),
                         });
                         waker();
-                    });
-                    if r.is_err() {
+                    }));
+                    if !ok {
                         self.in_flight -= 1;
                     }
                 }
@@ -2457,7 +2492,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             let _ = rx.recv_timeout(Duration::from_millis(200));
         };
-        assert_eq!(failure, SaveFailure::Changed { kept: None });
+        assert_eq!(failure, SaveFailure::Changed { written: false });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new!\n", "the new file is untouched");
         assert!(store.get(id).unwrap().is_dirty());
     }

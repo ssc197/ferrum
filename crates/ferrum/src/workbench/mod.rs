@@ -1663,10 +1663,11 @@ pub fn saved_elsewhere_message(saved_to: &str, now: &str, moved: bool) -> String
 }
 
 /// What the user is told when the file changed (or was replaced, or renamed away) while a
-/// save of it was being written: the file was not touched; the text of the save is kept in
-/// `kept`, a file next to it (exact text: tests and docs quote it).
-pub fn save_changed_message(title: &str, kept: &str) -> String {
-    format!("'{title}' changed on disk while it was being saved; the file on disk was not replaced. The text of this save is kept in '{kept}'. '{title}' still has your changes, not saved yet.")
+/// save of it was being written: the file was not touched, nothing was left next to it; the
+/// text is still in the editor, unsaved, and in its recovery data (exact text: tests and
+/// docs quote it).
+pub fn save_changed_message(title: &str) -> String {
+    format!("'{title}' changed on disk while it was being saved; the file on disk was not replaced. '{title}' still has your changes, not saved yet (they are also kept in the recovery data).")
 }
 
 pub fn keybindings_path() -> PathBuf {

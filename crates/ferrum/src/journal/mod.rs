@@ -2455,12 +2455,17 @@ pub fn classify_reach(path: Option<std::io::ErrorKind>, parent: Result<bool, std
 
 /// [`classify_reach`] of `p` on the real file system (two stats).
 pub fn restore_reach(p: &Path) -> Reach {
-    let path = std::fs::metadata(p).err().map(|e| e.kind());
+    restore_reach_on(&ferrum_platform::vfs::OsFs, p)
+}
+
+/// [`restore_reach`] on the file system `fs` (the store's effects seam).
+pub fn restore_reach_on(fs: &dyn ferrum_platform::vfs::Vfs, p: &Path) -> Reach {
+    let path = fs.metadata(p).err().map(|e| e.kind());
     if path.is_none() {
         return Reach::Present;
     }
     let parent = match p.parent() {
-        Some(par) if !par.as_os_str().is_empty() => std::fs::metadata(par).map(|m| m.is_dir()).map_err(|e| e.kind()),
+        Some(par) if !par.as_os_str().is_empty() => fs.metadata(par).map(|m| m.is_dir()).map_err(|e| e.kind()),
         _ => Ok(true),
     };
     classify_reach(path, parent)

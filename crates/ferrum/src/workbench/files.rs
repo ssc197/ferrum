@@ -1716,6 +1716,21 @@ impl Workbench {
         self.open_doc(cx, id, OpenOptions { preview: true, ..Default::default() });
     }
 
+    /// "Open Copy" of a notification about a document whose text could not be placed on
+    /// disk: the document's text as it is now, in a new untitled editor (the document itself
+    /// is not touched).
+    pub fn open_unsaved_copy(&mut self, cx: &mut Cx, doc: DocId) {
+        let Some(d) = self.docs.get(doc).filter(|d| d.is_ready()) else { return };
+        let text = d.buffer.text();
+        let id = self.docs.new_untitled();
+        self.journal.loaded(&mut self.docs, id);
+        self.open_doc(cx, id, OpenOptions::default());
+        if let Err(e) = self.apply_edits(id, &[(0..0, text)], EditOrigin::Command, None, super::UndoGroup::Separate) {
+            log::warn!("open copy: {e}");
+        }
+        cx.request_redraw();
+    }
+
     /// The user cancelled a save (or it was refused): undo the follow-up work queued for it
     /// and stop pending quit / close-all flows.
     pub fn save_cancelled(&mut self, doc_id: DocId) {
@@ -1829,7 +1844,7 @@ impl Workbench {
         // (A document without unsaved changes has nothing to overwrite the file with: it is
         // simply read again — the store already asked for that.)
         let dirty = self.docs.get(doc_id).is_some_and(|d| d.is_dirty());
-        let asks = matches!(e, SaveFailure::Changed { kept: None }) && !kind.silent() && dirty;
+        let asks = matches!(e, SaveFailure::Changed { written: false }) && !kind.silent() && dirty;
         if !asks {
             self.pending_quit = false;
             self.quit_decided = false;
@@ -1849,11 +1864,11 @@ impl Workbench {
         match e {
             // The file is not the one the document last saw (found by the save's worker
             // before it wrote anything): the normal "changed on disk" question.
-            SaveFailure::Changed { kept: None } if !dirty => {
+            SaveFailure::Changed { .. } if !dirty => {
                 self.after_save.retain(|(d, _)| *d != doc_id);
                 log::info!("'{title}' changed on disk and has no unsaved changes: read again instead of saved");
             }
-            SaveFailure::Changed { kept: None } => {
+            SaveFailure::Changed { written: false } => {
                 if let Some(d) = self.docs.get_mut(doc_id) {
                     d.conflict = true;
                 }
@@ -1861,14 +1876,29 @@ impl Workbench {
                 self.ask_conflict(cx, doc_id, kind, SaveOptions::new());
             }
             // It changed (or was replaced / renamed away) WHILE the save was being written:
-            // the file was not touched; the text of the save is kept next to it.
-            SaveFailure::Changed { kept: Some(k) } => {
+            // the file was not touched and nothing was left next to it. The text of the save
+            // is the document's own (still unsaved, protected by its recovery data in the
+            // state folder); the store reads the file again, which puts the document in the
+            // normal "changed on disk" state.
+            SaveFailure::Changed { written: true } => {
                 self.after_save.retain(|(d, _)| *d != doc_id);
                 self.journal.base_at_risk(&mut self.docs, doc_id);
-                let kept = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let msg = super::save_changed_message(&title, &kept);
+                let msg = super::save_changed_message(&title);
                 log::warn!("{msg}");
-                self.toasts.push_keyed(&format!("save.changed.{doc_id}"), Level::Warning, &msg, Vec::new(), true);
+                self.toasts.push_keyed(
+                    &format!("save.changed.{doc_id}"),
+                    Level::Warning,
+                    &msg,
+                    vec![
+                        crate::notify::ToastAction::new("Compare", "workbench.files.action.compareWithSaved", serde_json::json!({"doc": doc_id})),
+                        crate::notify::ToastAction::new("Open Copy", "workbench.action.files.openUnsavedCopy", serde_json::json!({"doc": doc_id})),
+                    ],
+                    true,
+                );
+            }
+            // Cancelled by the user before its point of no return (already said).
+            SaveFailure::Cancelled => {
+                self.after_save.retain(|(d, _)| *d != doc_id);
             }
             SaveFailure::ReadOnly => {
                 self.show_modal(Modal::new(

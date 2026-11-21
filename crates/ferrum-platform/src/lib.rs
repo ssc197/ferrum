@@ -25,6 +25,7 @@ pub mod process;
 pub mod program;
 pub mod quote;
 pub mod shell;
+pub mod vfs;
 pub mod winpath;
 
 #[cfg(windows)]

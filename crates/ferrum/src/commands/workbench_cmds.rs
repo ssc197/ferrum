@@ -280,7 +280,20 @@ pub fn register(r: &mut CommandRegistry) {
             wb.revert_doc(cx, id);
         }
     }));
-    r.register(c("workbench.action.files.cancelPendingOperations", "Cancel Pending File Operations", "File", |wb, cx, _| wb.cancel_pending_operations(cx)));
+    // The actions of the "changed on disk" notifications (`{"doc": id}`; else the active one).
+    r.register(c("workbench.files.action.compareWithSaved", "Compare Active File with Saved", "File", |wb, cx, args| {
+        let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
+        if let Some(id) = doc {
+            wb.compare_with_disk(cx, id);
+        }
+    }));
+    r.register(c("workbench.action.files.openUnsavedCopy", "Open Unsaved Changes as a Copy", "File", |wb, cx, args| {
+        let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
+        if let Some(id) = doc {
+            wb.open_unsaved_copy(cx, id);
+        }
+    }));
+    r.register(c("workbench.action.files.cancelPendingOperations","Cancel Pending File Operations", "File", |wb, cx, _| wb.cancel_pending_operations(cx)));
     r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {
         let next = if wb.editor.auto_save == "off" { "afterDelay" } else { "off" };
         if let Err(e) = wb.settings.set_user("files.autoSave", Value::String(next.into())) {

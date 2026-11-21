@@ -57,10 +57,19 @@ pub fn replace(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
 
 /// Rename `from` to `to` WITHOUT replacing an existing `to` (fails with
 /// `ErrorKind::AlreadyExists` then). Linux: `renameat2(RENAME_NOREPLACE)`, falling back to
-/// `link` + `unlink` where the file system does not support the flag; other Unix: `link` +
-/// `unlink`; Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` (write-through).
+/// `link` + `unlink` where the file system does not support the flag, and to
+/// create-exclusive + copy + sync where it has no hard links either; other Unix: `link` +
+/// `unlink` (then the copy); Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+/// (write-through). The fallback chain is [`crate::vfs::Vfs::rename_noreplace`].
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    imp::rename_noreplace(from, to)
+    use crate::vfs::Vfs;
+    crate::vfs::OsFs.rename_noreplace(from, to)
+}
+
+/// The platform's own no-replace rename only: `ErrorKind::Unsupported` where the kernel /
+/// file system has none.
+pub fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
+    imp::rename_noreplace_native(from, to)
 }
 
 /// Does `a` (the identity of a file handle we held) still name the same file as `b` (the
@@ -150,7 +159,7 @@ mod imp {
         std::fs::rename(tmp, target).map_err(ReplaceError::Other)
     }
 
-    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    pub fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -165,22 +174,18 @@ mod imp {
                 return Ok(());
             }
             let e = io::Error::last_os_error();
-            // Not supported by this kernel / file system: the portable fallback below.
-            if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
-                return Err(e);
+            // Not supported by this kernel / file system: the portable fallbacks
+            // (`Vfs::rename_noreplace`: link + unlink, then create-exclusive + copy).
+            if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
             }
+            Err(e)
         }
-        link_unlink(from, to)
-    }
-
-    /// `link(2)` fails with EEXIST when `to` exists: never replaces.
-    fn link_unlink(from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::hard_link(from, to)?;
-        if let Err(e) = std::fs::remove_file(from) {
-            // Both names refer to the file now; the new one is what counts.
-            log::debug!("rename_noreplace: {} stays as a second name: {e}", from.display());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (from, to);
+            Err(io::Error::from(io::ErrorKind::Unsupported))
         }
-        Ok(())
     }
 }
 
@@ -252,7 +257,7 @@ mod imp {
         }
     }
 
-    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    pub fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
         let (t, r) = (crate::wide(to.as_os_str()), crate::wide(from.as_os_str()));
         // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
         // Without MOVEFILE_REPLACE_EXISTING an existing target fails with
