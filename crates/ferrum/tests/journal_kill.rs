@@ -672,21 +672,37 @@ mod r5 {
     /// kill). `excused(i)`: the work of dump `i` may legitimately be gone (the user's press).
     #[allow(clippy::too_many_arguments)]
     fn judge(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool) {
-        judge_ext(e, o, rec, names, base, killed, extra, excused, &[])
+        judge_ext(e, o, rec, names, base, killed, extra, excused, &[], false)
+    }
+
+    /// The typed tokens of a state (`n03_s07_...` + the base text): `Some` when the text is
+    /// the base preceded by tokens in typing order — a state the session can have had even
+    /// when no dump shows it (a dialog that popped up swallowed some of the typing: the
+    /// tokens typed then are missing, the others are there).
+    fn tokens<'a>(t: &'a str, base: &str) -> Option<Vec<&'a str>> {
+        let p = t.strip_suffix(base)?;
+        let v: Vec<&str> = p.split_inclusive('_').collect();
+        let num = |x: &str| x.get(1..3).and_then(|n| n.parse::<u32>().ok());
+        let ok = v.iter().all(|x| x.len() == 4 && x.ends_with('_') && x.as_bytes()[0].is_ascii_lowercase() && num(x).is_some()) && v.windows(2).all(|w| num(w[0]) <= num(w[1]));
+        ok.then_some(v)
     }
 
     /// [`judge`] with `external`: contents another program wrote into the files (states of
     /// the disk, never of the document's work: a clean document whose file holds one of them
     /// was overwritten from outside after its save).
+    ///
+    /// `dialogs`: the scenario has dialogs popping up while it types (they swallow typing):
+    /// a text made of typed tokens in order + the base is a state too ([`tokens`]).
     #[allow(clippy::too_many_arguments)]
-    fn judge_ext(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool, external: &[String]) {
+    fn judge_ext(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool, external: &[String], dialogs: bool) {
         let mut states: Vec<String> = rec.iter().map(|r| r.0.clone()).collect();
         states.push(base.to_string());
         states.extend(extra.iter().cloned());
         states.extend(external.iter().cloned());
+        let is_state = |t: &String| states.contains(t) || (dialogs && tokens(t, base).is_some());
         for n in names {
             if let Ok(t) = std::fs::read_to_string(e.ws.join(n))
-                && !states.contains(&t)
+                && !is_state(&t)
             {
                 o.cat = "CRITICAL:disk-not-a-state".into();
                 o.note = format!("{n}: {:?}", t.chars().take(60).collect::<String>());
@@ -694,7 +710,7 @@ mod r5 {
             }
         }
         let offered = offered_for(e, names);
-        if let Some(t) = offered.iter().find(|t| !states.contains(t)) {
+        if let Some(t) = offered.iter().find(|t| !is_state(t)) {
             o.cat = "CRITICAL:wrong-text".into();
             o.note = t.chars().take(60).collect();
             return;
@@ -702,7 +718,10 @@ mod r5 {
         // (A planned state no dump shows — typed, maybe saved, right before the kill — counts
         // as at least the newest dumped state whose typed text it continues.)
         let continues = |t: &str, s: &str| extra.iter().any(|x| x == t) && s.ends_with(base) && t.ends_with(base) && t.len() >= s.len() && t.starts_with(&s[..s.len() - base.len()]);
-        let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t).or_else(|| (0..rec.len()).rev().find(|&i| continues(t, &rec[i].0)));
+        // (With dialogs: a state no dump shows is at least as new as the newest dumped state
+        // all of whose typed tokens it has.)
+        let has_all = |t: &str, s: &str| dialogs && matches!((tokens(t, base), tokens(s, base)), (Some(a), Some(b)) if b.iter().all(|x| a.contains(x)));
+        let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t).or_else(|| (0..rec.len()).rev().find(|&i| continues(t, &rec[i].0) || has_all(t, &rec[i].0)));
         let best = offered.iter().filter_map(|t| pos_of(t)).chain(names.iter().filter_map(|n| std::fs::read_to_string(e.ws.join(n)).ok()).filter_map(|t| pos_of(&t))).max();
         let durable = rec.iter().rposition(|r| killed.duration_since(r.2).unwrap_or_default() > DURABLE_AFTER);
         // The app's "clean" flag is not trusted by itself. A state counts as
@@ -739,7 +758,7 @@ mod r5 {
         for x in d["docs"].as_array().into_iter().flatten() {
             if x["dirty"].as_bool() == Some(true)
                 && let Some(t) = x["text"].as_str()
-                && !states.iter().any(|s| s == t)
+                && !is_state(&t.to_string())
             {
                 o.cat = "CRITICAL:wrong-text-in-place".into();
                 o.note = t.chars().take(60).collect();
@@ -898,10 +917,11 @@ mod r5 {
         let mut rng = Rng(seed | 1);
         let participants = scen == "revert_save_participants";
         let e = if participants { super::env(json!({"ferrum.journal.flushIntervalMs": 100, "files.insertFinalNewline": true, "files.trimTrailingWhitespace": true})) } else { env() };
-        // Large enough that a save is still being written when the next step runs.
+        // The next step runs while the save is being written (no settle in between); the
+        // text stays below the 64 KiB a dump shows.
         let big = matches!(scen, "double_save" | "rename_new_file_during_save" | "two_renames_during_save");
         let line = "a line of a file large enough that its save takes a while to write";
-        let mut base = format!("{line}\n").repeat(if big { 40_000 } else { 200 });
+        let mut base = format!("{line}\n").repeat(if big { 800 } else { 200 });
         if participants {
             base.push_str("no final newline"); // the participant adds one at every save
         }
@@ -1023,7 +1043,8 @@ mod r5 {
         }
         // Revert then Save discards the work typed before it by the user's own press.
         let excused = |_: usize| participants;
-        judge_ext(&e, &mut o, &rec, &names, &base, killed, &planned, &excused, &external);
+        let dialogs = matches!(scen, "rename_new_file_during_save" | "save_starved_by_rewrites");
+        judge_ext(&e, &mut o, &rec, &names, &base, killed, &planned, &excused, &external, dialogs);
         o
     }
 
