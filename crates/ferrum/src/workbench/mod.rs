@@ -1559,7 +1559,10 @@ impl Workbench {
     /// A revert ended without replacing anything: its press is forgotten — unless a later
     /// Revert is waiting on the lane (the registered press belongs to that one).
     fn forget_revert_press(&mut self, doc: DocId) {
-        if !self.docs.lane(doc).is_some_and(|l| l.revert_queued()) {
+        // (Not while a newer Revert waits or is already being read — found by the model
+        // test: the older press's skipped revert took the newer press with it; the newer
+        // revert then landed without its proof and its recovery data stayed.)
+        if !self.docs.lane(doc).is_some_and(|l| l.revert_queued() || l.head.as_ref().is_some_and(|h| matches!(h.req, crate::docs::lane::Req::Revert { .. }))) {
             self.journal.expire_revert(doc);
         }
     }

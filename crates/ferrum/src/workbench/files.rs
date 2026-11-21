@@ -789,6 +789,12 @@ impl Workbench {
             })
             .map(|d| d.id)
             .collect();
+        // What is being deleted (or lies under it, or contains it) is not renamed.
+        if self.moves.moves.iter().any(|m| m.delete && (from.starts_with(&m.from) || m.from.starts_with(&from) || to.starts_with(&m.from))) {
+            let name = crate::pathfmt::middle(&crate::pathfmt::escape(&from.file_name().unwrap_or_default()), 60);
+            self.notify(Level::Warning, &format!("'{name}' is being deleted; it was not renamed."));
+            return None;
+        }
         // The target name belongs to ANOTHER open editor (of a file that is gone, or not
         // saved yet): the moved documents could not be bound to it (one path, one document)
         // and would stay at a name whose file moved away (found by the model test: their
@@ -890,6 +896,17 @@ impl Workbench {
     /// failed): its documents' lanes go on.
     fn move_ended(&mut self, from: &HostPath) {
         let Some(t) = self.moves.started_from(&move_key(from)) else { return };
+        // A delete that ended — also one that FAILED because another program had already
+        // taken the file away: its documents whose file is not there are marked deleted,
+        // whether or not they ever had a file (found by the model test: a document bound by
+        // a refused Save As, never written; the auto-save queued behind the failed delete
+        // created the file the user had just asked to delete).
+        if self.moves.get(t).is_some_and(|m| m.delete)
+            && let HostPath::Local(p) = from
+        {
+            let p = p.clone();
+            self.files_deleted(&p);
+        }
         if let Some(m) = self.moves.finish(t) {
             for d in m.docs {
                 // Watcher events about the file were not acted on while it was being moved
@@ -1025,10 +1042,14 @@ impl Workbench {
             HostPath::Local(p) => p,
             HostPath::Remote(_) => from_n.clone(),
         };
+        // A move of the move book rebinds ITS documents only (found by the model test: a
+        // document that was Saved As onto the old name while the rename was being performed
+        // was taken along to the new name).
+        let of_move: Option<Vec<DocId>> = self.moves.started_from(&HostPath::Local(from_k.clone())).and_then(|t| self.moves.get(t)).map(|m| m.docs.clone());
         let moved: Vec<(DocId, PathBuf, PathBuf)> = self
             .docs
             .iter()
-            .filter(|d| !d.is_virtual())
+            .filter(|d| !d.is_virtual() && of_move.as_ref().is_none_or(|m| m.contains(&d.id)))
             .filter_map(|d| {
                 let p = d.path()?;
                 let rel = if p == from || p == from_n || p == from_k {
@@ -1101,14 +1122,19 @@ impl Workbench {
     /// Revert on its lane (`DocStore::revert`). A document without unsaved changes is simply
     /// read again (nothing to discard: no press).
     pub fn revert_doc(&mut self, cx: &mut Cx, doc: DocId) {
-        let Some(d) = self.docs.get(doc).filter(|d| d.is_file()) else { return };
+        if !self.docs.get(doc).is_some_and(|d| d.is_file()) {
+            return;
+        }
         self.toasts.dismiss_key(&format!("revert.stale.{doc}"));
         // Revert File ALWAYS reads the file — also for a document without
         // unsaved changes (no press then: nothing of the user's is discarded): what lands
         // replaces the buffer when the file's text differs from it, whatever the stamps say.
-        if d.is_dirty() {
-            self.journal.revert_pressed(&self.docs, doc);
-        }
+        // The press is registered for the document at THIS version whether or not it has
+        // unsaved changes now (found by the model test: a save still in flight can make
+        // exactly this text "unsaved" when it lands; the Revert then discards it — by this
+        // press — and its recovery data must go with it, not stay as a leftover). A revert
+        // that discards nothing forgets the press (`StoreEvent::RevertSkipped`).
+        self.journal.revert_pressed(&self.docs, doc);
         if let Err(why) = self.docs.revert(doc) {
             self.journal.expire_revert(doc);
             self.revert_failed(doc, &why);
@@ -1298,7 +1324,14 @@ impl Workbench {
 
     pub fn host_files_deleted(&mut self, path: &crate::host::HostPath) {
         match path {
-            crate::host::HostPath::Local(p) => self.files_deleted(p),
+            crate::host::HostPath::Local(p) => {
+                // The documents of a delete the user asked for are marked deleted even when
+                // a file is at the name again by now (found by the model test: another
+                // program re-created the file before the completion was delivered; the
+                // auto-save queued behind the delete then wrote the document there).
+                let asked: Vec<DocId> = self.moves.started_from(&move_key(path)).and_then(|t| self.moves.get(t)).filter(|m| m.delete).map(|m| m.docs.clone()).unwrap_or_default();
+                self.files_deleted_of(p, &asked);
+            }
             crate::host::HostPath::Remote(r) => self.remote_files_deleted(r),
         }
         // The move book's entry (if this was a requested delete): its lanes go on.
@@ -1368,6 +1401,12 @@ impl Workbench {
     /// Files under `path` were deleted: open documents stay open as unsaved buffers marked
     /// deleted (they are never dropped silently); extensions get `Deleted`.
     pub fn files_deleted(&mut self, path: &Path) {
+        self.files_deleted_of(path, &[]);
+    }
+
+    /// [`Self::files_deleted`]; `asked`: documents of a delete through Ferrum that was
+    /// performed (marked whether or not a file is at the name again).
+    fn files_deleted_of(&mut self, path: &Path, asked: &[DocId]) {
         let ids: Vec<(DocId, PathBuf)> = self
             .docs
             .iter()
@@ -1376,7 +1415,7 @@ impl Workbench {
             .filter(|d| !d.deleted_on_disk && !d.is_virtual() && (!self.docs.rebinding(d.id) || self.deleting(d.id)))
             .filter_map(|d| {
                 let p = d.path()?;
-                (p.starts_with(path) && self.docs.fs().symlink_metadata(p).is_err()).then(|| (d.id, p.to_path_buf()))
+                (p.starts_with(path) && (asked.contains(&d.id) || self.docs.fs().symlink_metadata(p).is_err())).then(|| (d.id, p.to_path_buf()))
             })
             .collect();
         for (id, p) in ids {
@@ -1633,6 +1672,9 @@ impl Workbench {
         // A file the user chose to replace is there: until the save lands the document
         // believes "no file" and the file differs from it — the "changed on disk" state
         // (if this save is cancelled or fails, the next one asks before replacing it).
+        // (Also a file that APPEARED there since the user chose the name — found by the model
+        // test: a folder rename brought one — which this save will not replace: it asks.)
+        let there = there.or_else(|| self.docs.fs().metadata(&new).ok().filter(|m| !m.is_dir()).map(|m| crate::docs::DiskStamp { mtime: m.mtime, len: m.len, id: m.id }));
         if let (Some(d), Some(s)) = (self.docs.get_mut(doc_id), there) {
             d.conflict = true;
             d.disk_now = Some(s);
@@ -1798,6 +1840,17 @@ impl Workbench {
             self.request_save(cx, doc_id, SaveReq::new(SaveKind::Manual));
             return;
         }
+        // The name chosen is being renamed / deleted through Ferrum (or lies under a folder
+        // that is, or is the name a waiting rename gives a file): refused until that is done
+        // (found by the model test: the file just written by the Save As was taken away by
+        // the rename asked for earlier, and the document stayed at a name without a file).
+        let key = move_key(&HostPath::Local(target.clone()));
+        if self.moves.moves.iter().any(|m| key.starts_with(&m.from) || key.starts_with(&m.to)) {
+            let name = crate::pathfmt::middle(&crate::pathfmt::escape(&key.file_name().unwrap_or_default()), 60);
+            self.notify(Level::Warning, &format!("'{name}' is being renamed or deleted; nothing was saved there. Choose Save As again when that is done."));
+            self.save_cancelled(doc_id);
+            return;
+        }
         // The user confirmed replacing what is there (our dialog below, or the system's):
         // a file that only APPEARS there later is never replaced without asking.
         // What is there NOW is what the user is asked about (and what a "Replace" is bound
@@ -1852,18 +1905,31 @@ impl Workbench {
     /// Manual save of a document whose file changed on disk: Overwrite / Compare / Cancel.
     fn ask_conflict(&mut self, cx: &mut Cx, doc_id: DocId, kind: SaveKind, opts: SaveOptions) {
         let title = self.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
+        let asked_at = self.docs.get(doc_id).map(|d| d.path_gen);
         self.show_modal(Modal::new(
             &format!("'{title}' has changed on disk since you opened it."),
             "Overwrite the file with your version, compare both versions first, or cancel the save.",
             &["Overwrite", "Compare", "Cancel"],
             2,
             move |wb, cx, c| match c {
+                // The question was about the file the document was bound to THEN (found by
+                // the model test: a Save As queued behind the save gave the document another
+                // file while the question was open; "Overwrite" then flagged the new file
+                // "changed on disk"): answered for another file, it is no answer.
+                _ if wb.docs.get(doc_id).map(|d| d.path_gen) != asked_at => {
+                    if c == 0 {
+                        let now = wb.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
+                        wb.notify(Level::Warning, &format!("'{}' was not saved: it was renamed or saved under another name while the question was open. Save again.", crate::pathfmt::escape(&now)));
+                    }
+                    wb.save_cancelled(doc_id);
+                }
                 0 => {
                     wb.journal.expire_presses(&[doc_id]);
                     // Overwrite: the save (prepared anew at the head of the lane) replaces
                     // the file the user was TOLD about — the one last observed
                     // if yet another file is there by then, it asks again. The
-                    let of = wb.docs.get(doc_id).map(|d| d.disk_now.map(|s| s.file_stamp()));
+                    // (No observation recorded: whatever is there when the save runs.)
+                    let of = wb.docs.get(doc_id).and_then(|d| d.disk_now).map(|s| Some(s.file_stamp()));
                     wb.request_save(cx, doc_id, SaveReq { opts, overwrite: true, overwrite_of: of, ..SaveReq::new(kind) });
                 }
                 1 => {
@@ -2393,7 +2459,10 @@ impl Workbench {
             // a queued Save As went on after "Don't Save"). A rename / delete the user asked
             // for is still done: the quit waits for it too (`continue_batch`).
             self.docs.cancel_queued_all();
-            self.save_requests.clear();
+            // (A save still being prepared — waiting for its formatter — ends here too.)
+            for (doc, (token, _)) in std::mem::take(&mut self.save_requests) {
+                self.docs.finish_op(doc, token);
+            }
             self.after_save.clear();
             self.pending_quit = true;
             self.quit_decided = true;

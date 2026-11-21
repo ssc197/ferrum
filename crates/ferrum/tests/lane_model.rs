@@ -288,6 +288,9 @@ struct MDoc {
     closed: bool,
     /// The user answered Don't Save / confirmed a delete: its unsaved text may go.
     discarded: bool,
+    /// The user answered Don't Save / Quit Anyway / Replace about it (never taken back by a
+    /// delete that failed or was cancelled).
+    dont_save: bool,
 }
 
 struct JobMeta {
@@ -498,6 +501,7 @@ impl World {
             was_dirty: dirty,
             closed: false,
             discarded: false,
+            dont_save: false,
         });
     }
 
@@ -792,7 +796,11 @@ impl World {
                     d.known.insert(now);
                 }
                 // A Save As landed: this is the document's path now.
-                if let Some(k) = d.save_as.iter().position(|t| *t == c.path) {
+                // The write of a Save As (not of a plain save that happens to write a name the
+                // user also chose for a later Save As): the document believes "no file" there
+                // until this write is delivered.
+                let believes_none = self.wb.as_ref().and_then(|wb| wb.docs.get(d.id)).is_some_and(|x| x.disk.is_none());
+                if let Some(k) = d.save_as.iter().position(|t| *t == c.path).filter(|_| believes_none) {
                     d.save_as.remove(k);
                     // (The same name chosen again while this one was still waiting: that
                     // later Save As finds a file where none was when the user chose — it
@@ -800,7 +808,11 @@ impl World {
                     if d.save_as.contains(&c.path) {
                         d.ext_changed = true;
                     }
-                    d.targets = d.save_as.iter().cloned().chain([c.path.clone()]).collect();
+                    // From now on the document's path is this one (plus the names of Save As /
+                    // renames the user asked for that have not happened yet).
+                    let pending: Vec<PathBuf> = self.moves.iter().filter(|m| !m.done).map(|m| m.to.clone()).collect();
+                    d.targets.retain(|t| *t == c.path || d.save_as.contains(t) || pending.contains(t));
+                    d.targets.insert(c.path.clone());
                 }
                 // (An Overwrite / Replace answer is used up by the save that replaced it.)
                 if let Some(old) = &c.old {
@@ -864,7 +876,8 @@ impl World {
                         // An explicit Save writes the document's path (also of a file that
                         // was deleted: it is created again, the user's choice).
                         let id = self.docs[i].id;
-                        for p in [self.doc_user_path(i), self.doc_path(id)].into_iter().flatten() {
+                        let _ = id;
+                        for p in self.doc_names(i) {
                             self.docs[i].targets.insert(p);
                             self.docs[i].discarded = false;
                         }
@@ -944,9 +957,14 @@ impl World {
                         self.deletes.retain(|d| !cancelled(d));
                         for i in 0..self.docs.len() {
                             let id = self.docs[i].id;
-                            if let Some(p) = self.doc_path(id).filter(|p| self.sim.fs.exists(p) && gone.iter().any(|g| p.starts_with(g)) && !self.deletes.iter().any(|d| p.starts_with(d))) {
-                                self.docs[i].targets.insert(p);
-                                self.docs[i].discarded = false;
+                            // (Its path now, or the name a rename being performed gave it.)
+                            for p in [self.doc_path(id), self.doc_user_path(i)].into_iter().flatten() {
+                                // (Also a name never written yet — a Save As whose write
+                                // the delete had cancelled: it is the document's path.)
+                                if gone.iter().any(|g| p.starts_with(g)) && !self.deletes.iter().any(|d| p.starts_with(d)) {
+                                    self.docs[i].targets.insert(p);
+                                    self.docs[i].discarded = false;
+                                }
                             }
                         }
                     }
@@ -1050,6 +1068,14 @@ impl World {
                     if !self.docs[i].save_as.is_empty() || !self.wb().moves.is_empty() {
                         self.docs[i].h_exempt = true;
                     }
+                    // (Save As onto the document's own name is a plain explicit Save: it
+                    // writes the document's path — the name a rename asked for gives it.)
+                    if self.doc_path(id).as_ref() == Some(&to) {
+                        for p in self.doc_names(i) {
+                            self.docs[i].targets.insert(p);
+                        }
+                        self.docs[i].discarded = false;
+                    }
                     self.docs[i].targets.insert(to.clone());
                     self.docs[i].save_as.push(to.clone());
                     // (A file already there differs from the document: the user's own doing.)
@@ -1081,7 +1107,7 @@ impl World {
                             if let Some(i) = target {
                                 let now: Vec<Vec<u8>> = self.docs[i].targets.iter().filter_map(|t| self.sim.fs.read(t)).collect();
                                 self.docs[i].allowed.extend(now);
-                                self.docs[i].owed = Some(("Save", before_told + 1));
+                                self.docs[i].owed = Some(("Save", before_told));
                                 // (The file being replaced differs from the document: the
                                 // user's own doing, not a false alarm.)
                                 self.docs[i].ext_changed = true;
@@ -1090,6 +1116,7 @@ impl World {
                             if label == "Replace" {
                                 for d in &mut self.docs {
                                     if Some(d.id) != doc {
+                                        d.dont_save = true;
                                         d.discarded = true;
                                     }
                                 }
@@ -1105,6 +1132,7 @@ impl World {
                             let all = msg.contains("file(s)") || msg.contains("files?") || msg.contains("file?") || label != "Don't Save";
                             for d in &mut self.docs {
                                 if all || Some(d.id) == doc {
+                                    d.dont_save = true;
                                     d.discarded = true;
                                     d.owed = None;
                                 }
@@ -1202,13 +1230,30 @@ impl World {
     fn explicit_save_all(&mut self) {
         for i in 0..self.docs.len() {
             let id = self.docs[i].id;
-            if !self.docs[i].closed
-                && let Some(p) = self.doc_path(id)
-            {
-                self.docs[i].targets.insert(p);
-                self.docs[i].discarded = false;
+            if !self.docs[i].closed {
+                // (Its path now, and the name a rename being performed gives it.)
+                let _ = id;
+                for p in self.doc_names(i) {
+                    self.docs[i].targets.insert(p);
+                    self.docs[i].discarded = false;
+                }
             }
         }
+    }
+
+    /// Every name document `i` has on the way of the renames the user asked for (its path
+    /// now first): one of them FAILING leaves the document at the name before it.
+    fn doc_names(&mut self, i: usize) -> Vec<PathBuf> {
+        let id = self.docs[i].id;
+        let Some(mut p) = self.doc_path(id) else { return Vec::new() };
+        let mut out = vec![p.clone()];
+        for m in &self.moves {
+            if let Ok(rel) = p.strip_prefix(&m.from) {
+                p = if rel.as_os_str().is_empty() { m.to.clone() } else { m.to.join(rel) };
+                out.push(p.clone());
+            }
+        }
+        out
     }
 
     /// The path the USER knows document `i` by (after the renames they asked for).
@@ -1234,7 +1279,7 @@ impl World {
         // started are looked at (a save that follows a FAILED revert may write the text).
         let told_now = self.told();
         for i in 0..self.docs.len() {
-            if self.docs[i].reverting.as_ref().is_some_and(|r| told_now > r.1 || user_edit || self.wb.as_ref().and_then(|wb| wb.docs.get(self.docs[i].id)).is_none_or(|d| d.buffer.text().as_bytes() != r.0.as_slice())) {
+            if self.docs[i].reverting.as_ref().is_some_and(|r| told_now > r.1 || user_edit || self.wb.as_ref().and_then(|wb| wb.docs.get(self.docs[i].id)).is_none_or(|d| !d.is_dirty() || d.buffer.text().as_bytes() != r.0.as_slice())) {
                 self.docs[i].reverting = None;
             }
         }
@@ -1273,7 +1318,7 @@ impl World {
                 // (Saved: a save of this document wrote exactly that text.)
                 // (... or the user pressed Revert File for exactly that text.)
                 let saved = self.docs[i].known.contains(before[i].0.as_bytes()) || self.docs[i].press.as_deref() == Some(before[i].0.as_str());
-                if before[i].1 && !self.docs[i].discarded && !saved && !self.skip.b {
+                if before[i].1 && !self.docs[i].discarded && !self.docs[i].dont_save && !saved && !self.skip.b {
                     return Err(format!("(b) the editor of document {id} was closed with unsaved changes the user never chose to discard"));
                 }
                 continue;
@@ -1383,7 +1428,7 @@ impl World {
                     // "The work is on disk": checked independently of the application.
                     text_now.as_deref().is_none_or(on_disk) || on_disk(&before[i].0) || d.closed
                 } else if label.starts_with("user:") {
-                    d.discarded || d.press.is_some() || label.contains("Keep") || !before[i].1
+                    d.discarded || d.dont_save || d.press.is_some() || label.contains("Keep") || !before[i].1
                 } else {
                     true
                 };
@@ -1454,8 +1499,33 @@ impl World {
             }
             cur == self.moves[k].from
         };
-        // (A later request for the same name replaces an earlier one that had not started.)
-        let superseded = |k: usize| self.moves[k + 1..].iter().any(|m| m.from == self.moves[k].from);
+        // (A later request about the same file — its old name, or the name an earlier request
+        // gave it — replaces / continues the earlier one: the LAST request of a chain is the
+        // one that must have happened.)
+        // (All requests about one file — connected through its names — are one obligation.)
+        let comp: Vec<usize> = {
+            let mut names: Vec<(PathBuf, usize)> = Vec::new();
+            let mut c: Vec<usize> = Vec::new();
+            for (k, m) in self.moves.iter().enumerate() {
+                let hit: Vec<usize> = names.iter().filter(|(n, _)| *n == m.from || *n == m.to).map(|x| x.1).collect();
+                let id = hit.iter().copied().min().unwrap_or(k);
+                for (_, g) in names.iter_mut() {
+                    if hit.contains(g) {
+                        *g = id;
+                    }
+                }
+                for x in c.iter_mut() {
+                    if hit.contains(x) {
+                        *x = id;
+                    }
+                }
+                names.push((m.from.clone(), id));
+                names.push((m.to.clone(), id));
+                c.push(id);
+            }
+            c
+        };
+        let superseded = |k: usize| (k + 1..self.moves.len()).any(|j| comp[j] == comp[k]);
         let undone = (0..self.moves.len()).find(|&k| !self.moves[k].done && told <= self.moves[k].told && !back(k) && !superseded(k) && !(0..k).any(|j| !self.moves[j].done && back(j)));
         if let Some(m) = undone.map(|k| &self.moves[k])
             && !skip.d
@@ -1523,7 +1593,7 @@ impl World {
     /// The process is killed: whatever was durable in the journal must be offered again
     /// when the files are opened by the next process (g).
     fn crash(&mut self, h: &mut Headless) -> Result<(), String> {
-        let mut expect: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut expect: Vec<(PathBuf, Vec<PathBuf>, Vec<String>)> = Vec::new();
         for i in 0..self.docs.len() {
             let id = self.docs[i].id;
             if self.docs[i].closed || self.docs[i].discarded {
@@ -1532,7 +1602,15 @@ impl World {
             let Some(p) = self.doc_path(id) else { continue };
             let dirty = self.wb().docs.get(id).is_some_and(|d| d.is_dirty());
             if let (true, Some(hist)) = (dirty, self.docs[i].hist.clone()) {
-                expect.push((p, hist));
+                // (The names the document had before — Save As, renames: until the journal's
+                // next flush after a rebind the work is recovered under the previous name.)
+                let mut names = vec![p.clone()];
+                for n in self.docs[i].save_as.iter().chain(self.docs[i].last_path.iter()).chain(self.docs[i].targets.iter()) {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                expect.push((p, names, hist));
             }
         }
         self.wb = None; // (the journal's writer stops; nothing is cleaned up)
@@ -1546,18 +1624,26 @@ impl World {
             return Ok(());
         }
         let mut wb = new_workbench(h, &self.sim, &self.jroot);
-        for (p, hist) in expect {
-            wb.open_file(h.cx(), &p, OpenOptions::default());
-            for _ in 0..50 {
-                match self.sim.take(0) {
-                    Some((_, job)) => job(),
-                    None => break,
+        for (p, names, hist) in expect {
+            let mut offered = Vec::new();
+            for n in &names {
+                wb.open_file(h.cx(), n, OpenOptions::default());
+                for _ in 0..50 {
+                    match self.sim.take(0) {
+                        Some((_, job)) => job(),
+                        None => break,
+                    }
+                    wb.on_wake(h.cx());
                 }
                 wb.on_wake(h.cx());
+                // (Restored into the editor: the document is shown with unsaved changes.)
+                if let Some(d) = wb.docs.by_path(n).and_then(|id| wb.docs.get(id)).filter(|d| *n == p || d.is_dirty()) {
+                    offered.push(d.buffer.text());
+                }
+                if offered.iter().any(|o| hist.contains(o)) {
+                    break;
+                }
             }
-            wb.on_wake(h.cx());
-            let got = wb.docs.by_path(&p).and_then(|id| wb.docs.get(id)).map(|d| d.buffer.text()).unwrap_or_default();
-            let mut offered = vec![got.clone()];
             // Recovered copies offered in notifications.
             let tokens: Vec<u64> = wb.toasts.list.iter().flat_map(|t| t.actions.iter()).filter_map(|a| a.args.get("token").and_then(Value::as_u64)).collect();
             for t in tokens {
@@ -1570,6 +1656,18 @@ impl World {
             // still there.
             let leftover_offered = wb.toasts.list.iter().flat_map(|t| t.actions.iter()).any(|a| a.label == "Open Recovered Copy") && std::fs::read_dir(&self.jroot).into_iter().flatten().flatten().any(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten().any(|f| f.path().extension().is_some_and(|x| x == "fjl")));
             if !offered.iter().any(|o| hist.contains(o)) && !leftover_offered {
+                if self.verbose {
+                    for d in std::fs::read_dir(&self.jroot).into_iter().flatten().flatten() {
+                        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                            eprintln!("    journal file {} ({} bytes)", f.path().display(), f.metadata().map(|m| m.len()).unwrap_or(0));
+                        }
+                    }
+                    for t in &wb.toasts.list {
+                        eprintln!("    toast: {}", t.message);
+                    }
+                    let d = wb.docs.by_path(&p).and_then(|id| wb.docs.get(id));
+                    eprintln!("    doc there: {:?}", d.map(|d| (d.is_ready(), d.is_dirty(), d.deleted_on_disk)));
+                }
                 return Err(format!("(g) after the kill, the unsaved text of {} is not offered again: durable in the journal were {hist:?}; restored / offered: {offered:?}", p.display()));
             }
         }
@@ -1588,18 +1686,28 @@ impl World {
             let Some(d) = self.wb().docs.get(id) else { continue };
             let (dirty, deleted, text, title) = (d.is_dirty(), d.deleted_on_disk, d.buffer.text(), d.title());
             let Some(p) = d.path().map(Path::to_path_buf) else { continue };
-            if dirty && !self.docs[i].discarded && !self.skip.q {
+            if dirty && !self.docs[i].discarded && !self.docs[i].dont_save && !self.skip.q {
                 return Err(format!("(q) the application quit with unsaved changes in '{title}' the user never chose to discard"));
             }
             // (A file the user deleted through Ferrum a moment ago is gone by their choice.)
             let deleted_by_user = self.deletes.iter().any(|d| p.starts_with(d));
             // (... and one whose rename through Ferrum was done on disk but not yet
             // delivered when the user quit is at its new name.)
-            let at_new_name = self.moves.iter().any(|m| p.strip_prefix(&m.from).ok().is_some_and(|rel| {
-                let to = if rel.as_os_str().is_empty() { m.to.clone() } else { m.to.join(rel) };
-                self.sim.fs.read(&to).as_deref() == Some(text.as_bytes())
-            }));
-            if !dirty && !deleted && !deleted_by_user && !at_new_name && !self.skip.a && self.sim.fs.read(&p).as_deref() != Some(text.as_bytes()) && !self.docs[i].ext_changed {
+            let at_new_name = {
+                // (Any name on the way of the renames the user asked for.)
+                let mut names = vec![p.clone()];
+                let mut cur = p.clone();
+                for m in &self.moves {
+                    if let Ok(rel) = cur.strip_prefix(&m.from) {
+                        cur = if rel.as_os_str().is_empty() { m.to.clone() } else { m.to.join(rel) };
+                        names.push(cur.clone());
+                    }
+                }
+                names.iter().any(|n| self.sim.fs.read(n).as_deref() == Some(text.as_bytes()))
+            };
+            // (Not a document the user answered Don't Save / Quit Anyway about: a save still
+            // being delivered then — the text it wrote may not be the text shown.)
+            if !dirty && !deleted && !deleted_by_user && !at_new_name && !self.docs[i].dont_save && !self.skip.a && self.sim.fs.read(&p).as_deref() != Some(text.as_bytes()) && !self.docs[i].ext_changed {
                 return Err(format!("(a) at quit '{title}' was shown saved, but its file does not hold its text"));
             }
             paths.push(p);

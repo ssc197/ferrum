@@ -1481,6 +1481,14 @@ impl DocStore {
     /// replace the file — `overwrite_of`: the one they were shown (`None`: whatever is
     /// there). On Err the operation is ended.
     pub fn start_write(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool, overwrite_of: Option<Option<ferrum_text::FileStamp>>) -> Result<(), SaveFailure> {
+        // An Overwrite answer about a file the document has since been re-read from a newer
+        // version of (a Revert / reload landed between the answer and this save; found by the
+        // model test: the save was refused as "changed on disk" although the document
+        // believed exactly the file there): the answer is outdated — an ordinary guarded save.
+        let outdated = self.docs.get(&id).is_some_and(|d| {
+            !d.conflict && matches!((overwrite_of, d.disk), (Some(Some(o)), Some(b)) if !ferrum_text::save::same_file(&o, &b.file_stamp()))
+        });
+        let (overwrite, overwrite_of) = if outdated { (false, None) } else { (overwrite, overwrite_of) };
         let r = if !self.is_head(id, token) {
             Err(SaveFailure::Other("the save was cancelled".into()))
         } else if self.docs.get(&id).is_some_and(|d| d.remote.is_some()) {
@@ -1523,7 +1531,10 @@ impl DocStore {
         let fx = self.fx.clone();
         let ok = self.fx.spawn("ferrum-save", Box::new(move || {
             let fs = fx.fs();
-            if let Some(parent) = snap.path.parent()
+            // (A save cancelled before it started touches nothing — found by the model
+            // test: it re-created the folder the user had just deleted.)
+            if gate.load(std::sync::atomic::Ordering::SeqCst) != GATE_CANCELLED
+                && let Some(parent) = snap.path.parent()
                 && fs.metadata(parent).is_err()
             {
                 let _ = fs.create_dir_all(parent);
