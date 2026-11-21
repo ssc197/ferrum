@@ -156,8 +156,11 @@ mod imp {
             use std::os::unix::ffi::OsStrExt;
             let (a, b) = (std::ffi::CString::new(from.as_os_str().as_bytes())?, std::ffi::CString::new(to.as_os_str().as_bytes())?);
             // SAFETY: both are NUL-terminated paths that outlive the call; AT_FDCWD resolves
-            // them like rename(2).
-            let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+            // them like rename(2). The raw system call is used because the musl libc the
+            // static server links against has no renameat2 wrapper.
+            let r = unsafe {
+                libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE as libc::c_uint)
+            };
             if r == 0 {
                 return Ok(());
             }
