@@ -36,6 +36,14 @@ use std::time::{Duration, Instant};
 
 /// How to open a file.
 #[derive(Clone, Debug)]
+/// A file operation of the script executor finished (`to`: a rename's target; `None`: a
+/// delete).
+pub struct ScriptOpDone {
+    pub from: HostPath,
+    pub to: Option<HostPath>,
+    pub result: Result<(), String>,
+}
+
 pub struct OpenOptions {
     /// Open as a preview (italic) tab that the next preview replaces.
     pub preview: bool,
@@ -785,7 +793,8 @@ impl Workbench {
         // saved yet): the moved documents could not be bound to it (one path, one document)
         // and would stay at a name whose file moved away (found by the model test: their
         // next save then re-created the old name). Refused; nothing is renamed.
-        if self.docs.iter().any(|d| !d.is_virtual() && !docs.contains(&d.id) && d.host_path().is_some_and(|p| p.starts_with(&to))) {
+        // (Also an editor that a rename still waiting will bring to that name.)
+        if self.docs.iter().any(|d| !d.is_virtual() && !docs.contains(&d.id) && (d.host_path().is_some_and(|p| p.starts_with(&to)) || self.projected_path(d).is_some_and(|p| p.starts_with(&to)))) {
             let name = crate::pathfmt::middle(&crate::pathfmt::escape(&to.file_name().unwrap_or_default()), 60);
             self.notify(Level::Warning, &format!("'{name}' is open in another editor; close that editor first. Nothing was renamed."));
             return None;
@@ -858,13 +867,18 @@ impl Workbench {
                     }
                 }
                 MoveExec::Script => match (&m.from, &m.to) {
-                    (HostPath::Local(f), HostPath::Local(t)) => match self.docs.fs().rename_noreplace(f, t) {
-                        Ok(()) => self.host_files_moved(&m.from, &m.to),
-                        Err(e) => {
-                            self.notify(Level::Error, &format!("Rename failed for {}: {e}", crate::pathfmt::escape(&f.display().to_string())));
-                            self.move_failed(&m.from);
-                        }
-                    },
+                    (HostPath::Local(f), HostPath::Local(t)) => {
+                        // Through the effects seam (production: performed right here).
+                        let (fx, tx, f, t, from, to) = (self.docs.effects().clone(), self.script_ops.0.clone(), f.clone(), t.clone(), m.from.clone(), m.to.clone());
+                        self.docs.effects().run_inline(
+                            "ferrum-script-move",
+                            Box::new(move || {
+                                let result = fx.fs().rename_noreplace(&f, &t).map_err(|e| e.to_string());
+                                let _ = tx.send(ScriptOpDone { from, to: Some(to), result });
+                            }),
+                        );
+                        self.drain_script_ops();
+                    }
                     _ => self.move_failed(&m.from),
                 },
             }
@@ -917,16 +931,39 @@ impl Workbench {
                 }
             }
             MoveExec::Script | MoveExec::Lsp => match path {
-                HostPath::Local(p) => match self.docs.fs().remove_all(p) {
-                    Ok(()) => self.host_files_deleted(path),
-                    Err(e) => {
-                        self.notify(Level::Error, &format!("Delete failed for {}: {e}", crate::pathfmt::escape(&p.display().to_string())));
-                        self.move_failed(path);
-                    }
-                },
+                HostPath::Local(p) => {
+                    let (fx, tx, p, from) = (self.docs.effects().clone(), self.script_ops.0.clone(), p.clone(), path.clone());
+                    self.docs.effects().run_inline(
+                        "ferrum-script-delete",
+                        Box::new(move || {
+                            let result = fx.fs().remove_all(&p).map_err(|e| e.to_string());
+                            let _ = tx.send(ScriptOpDone { from, to: None, result });
+                        }),
+                    );
+                    self.drain_script_ops();
+                }
                 HostPath::Remote(_) => self.move_failed(path),
             },
         }
+    }
+
+    /// The script executor's file operations that finished: the documents are rebound /
+    /// marked deleted and the lanes go on, or the failure is said. Returns whether any did.
+    pub(crate) fn drain_script_ops(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(d) = self.script_ops.1.try_recv() {
+            any = true;
+            match (d.result, d.to) {
+                (Ok(()), Some(to)) => self.host_files_moved(&d.from, &to),
+                (Ok(()), None) => self.host_files_deleted(&d.from),
+                (Err(e), to) => {
+                    let what = if to.is_some() { "Rename" } else { "Delete" };
+                    self.notify(Level::Error, &format!("{what} failed for {}: {e}", crate::pathfmt::escape(&d.from.display())));
+                    self.move_failed(&d.from);
+                }
+            }
+        }
+        any
     }
 
     /// Delete `path` (a file, or a folder with everything below it) through Ferrum: the
@@ -941,7 +978,16 @@ impl Workbench {
     /// deleted file keeps its content; saving it creates the file again).
     pub fn request_delete(&mut self, cx: &mut Cx, path: &HostPath, exec: MoveExec) -> Option<u64> {
         let path = move_key(path);
-        let docs: Vec<DocId> = self.docs.iter().filter(|d| !d.is_virtual()).filter(|d| d.host_path().is_some_and(|p| p.starts_with(&path))).map(|d| d.id).collect();
+        // The documents at the path now — and those a rename that is waiting or in flight
+        // will bring there (found by the model test: a folder renamed a moment ago and then
+        // deleted under its new name; the documents' pending saves re-created it).
+        let docs: Vec<DocId> = self
+            .docs
+            .iter()
+            .filter(|d| !d.is_virtual())
+            .filter(|d| d.host_path().is_some_and(|p| p.starts_with(&path)) || self.projected_path(d).is_some_and(|p| p.starts_with(&path)))
+            .map(|d| d.id)
+            .collect();
         let ticket = match self.moves.request_delete(path.clone(), exec, docs.clone()) {
             MoveRequest::New(t) => t,
             _ => {
@@ -1137,7 +1183,11 @@ impl Workbench {
             // A write is cancelled through its commit gate. Past its point of
             // no return it is NOT cancelled (it stays the head and is reported as saved when
             // it lands) — never called "not saved" while its text is, or is becoming, the file.
-            let reqs = self.docs.cancel_lane(id);
+            // A rename / delete that has STARTED on disk is not cancelled either (found by
+            // the model test: with its Rebind dropped from the head, a save started and
+            // wrote the old name while the file was being renamed): only what waits behind.
+            let moving = self.docs.lane(id).and_then(|l| l.head.as_ref()).is_some_and(|h| matches!(h.req, Req::Rebind { ticket } if self.moves.get(ticket).is_some_and(|m| m.started)));
+            let reqs = if moving { self.docs.cancel_queued(id) } else { self.docs.cancel_lane(id) };
             let completing = self.docs.lane(id).is_some_and(|l| l.head.as_ref().is_some_and(|h| h.req.is_save()));
             if let Some((token, _)) = self.save_requests.remove(&id) {
                 self.docs.finish_op(id, token);

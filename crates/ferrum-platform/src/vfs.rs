@@ -638,6 +638,9 @@ pub mod mem {
         pub fn ext_write(&self, p: &Path, data: &[u8]) -> u64 {
             let mut s = self.st();
             let p = s.resolve(p);
+            if s.parent_ok(&p, false).is_err() {
+                return 0; // (no such folder: nothing is written)
+            }
             let t = s.stamp();
             match s.ino(&p) {
                 Some(ino) => {
@@ -659,6 +662,9 @@ pub mod mem {
         /// Put a NEW file with `data` at `p` (what an editor's atomic save does).
         pub fn ext_replace(&self, p: &Path, data: &[u8]) -> u64 {
             let mut s = self.st();
+            if s.parent_ok(p, false).is_err() {
+                return 0;
+            }
             let was = match s.names.get(p) {
                 Some(Name::File(i)) => Some(*i),
                 _ => None,

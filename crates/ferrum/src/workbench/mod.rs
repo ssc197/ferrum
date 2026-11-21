@@ -419,6 +419,8 @@ pub struct Workbench {
     /// The user answered the quit prompt (Don't Save); the quit waits only for a write that
     /// was already on its way.
     pub quit_decided: bool,
+    /// Results of the script executor's file operations (`files::ScriptOpDone`).
+    pub(crate) script_ops: (crossbeam_channel::Sender<files::ScriptOpDone>, crossbeam_channel::Receiver<files::ScriptOpDone>),
     /// A lane operation running longer than the threshold is shown in the status bar.
     pub lane_status_shown: bool,
     /// Kind of each save being written (failure handling: autosave never prompts).
@@ -552,6 +554,7 @@ impl Workbench {
             save_requests: Default::default(),
             moves: Default::default(),
             quit_decided: false,
+            script_ops: crossbeam_channel::unbounded(),
             lane_status_shown: false,
             save_kinds: Default::default(),
             dialogs,
@@ -1242,6 +1245,8 @@ impl Workbench {
                 redraw = true;
             }
         }
+        // File operations of the script executor that finished.
+        redraw |= self.drain_script_ops();
         // Documents: loads, saves, external changes.
         for ev in self.docs.poll() {
             redraw = true;

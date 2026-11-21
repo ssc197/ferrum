@@ -265,12 +265,18 @@ struct MDoc {
     allowed: HashSet<Vec<u8>>,
     /// The buffer text a Revert / Reload press was made for.
     press: Option<String>,
+    /// Revert File was pressed for this text (with unsaved changes) and has not landed, been
+    /// refused (told) or been overtaken by an edit yet: (the text, toasts + dialogs then).
+    reverting: Option<(Vec<u8>, u64)>,
     /// An explicit Save / Revert whose outcome the user has not seen yet (toast + modal count at the press).
     owed: Option<(&'static str, u64)>,
     /// The buffer's texts since that press: a save that wrote one of them ran for it.
     owed_texts: Vec<Vec<u8>>,
     /// Another program changed the file since the document last agreed with it.
     ext_changed: bool,
+    /// Several Save As were asked for while one was still waiting: the names they find
+    /// taken were taken by the user's own earlier Save As — not judged by (h).
+    h_exempt: bool,
     /// Buffer texts since the last durable journal flush (the first: at the flush), if the
     /// document had unsaved changes then.
     hist: Option<Vec<String>>,
@@ -286,6 +292,9 @@ struct MDoc {
 
 struct JobMeta {
     name: &'static str,
+    /// Started while Revert File was pending for these documents' texts: a save among them
+    /// was pressed AFTER the Revert and must not write the text the user asked to revert.
+    after_revert: Vec<(DocId, Vec<u8>)>,
     /// The user was told this operation is cancelled: it must not change a document's file.
     no_land: bool,
 }
@@ -346,6 +355,10 @@ struct World {
     /// A failure was injected into a re-read: the documented limit applies (the change stays
     /// unobserved until the next event; the believed stamp then still differs, so a save asks).
     read_failed: bool,
+    /// "Delete failed" notifications seen so far.
+    delete_failures: usize,
+    /// Journal folder (the key of a path) -> the documents that have had to do with that path.
+    dir_docs: std::collections::HashMap<String, HashSet<DocId>>,
     skip: Skip,
     verbose: bool,
 }
@@ -429,6 +442,8 @@ impl World {
             pending_error: None,
             temp_may_stay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read_failed: false,
+            delete_failures: 0,
+            dir_docs: Default::default(),
             skip,
             verbose,
         };
@@ -468,9 +483,11 @@ impl World {
             known,
             allowed: HashSet::new(),
             press: None,
+            reverting: None,
             owed: None,
             owed_texts: Vec::new(),
             ext_changed: false,
+            h_exempt: false,
             hist: None,
             last_text: text,
             save_as: Vec::new(),
@@ -501,8 +518,9 @@ impl World {
     /// New jobs the application queued get their bookkeeping entry.
     fn sync_jobs(&mut self) {
         let names = self.sim.pending();
+        let after_revert: Vec<(DocId, Vec<u8>)> = self.docs.iter().filter_map(|d| d.reverting.as_ref().map(|r| (d.id, r.0.clone()))).collect();
         for n in names.into_iter().skip(self.jobs.len()) {
-            self.jobs.push(JobMeta { name: n, no_land: false });
+            self.jobs.push(JobMeta { name: n, no_land: false, after_revert: after_revert.clone() });
         }
     }
 
@@ -526,7 +544,8 @@ impl World {
         let Some((_, job)) = self.sim.take(k) else { return false };
         let meta = self.jobs.remove(k);
         // The document files another program may touch during the job: the open documents'.
-        let paths: Vec<PathBuf> = self.docs.iter().filter(|d| !d.closed).flat_map(|d| d.targets.iter().cloned()).collect();
+        let ids: Vec<DocId> = self.docs.iter().filter(|d| !d.closed).map(|d| d.id).collect();
+        let paths: Vec<PathBuf> = ids.into_iter().filter_map(|id| self.doc_path(id)).collect();
         let reads = self.reads.clone();
         let mut n = 0u8;
         let mut done_ext = false;
@@ -675,13 +694,24 @@ impl World {
                     Some(wb) => self.docs.iter().filter(|d| wb.docs.get(d.id).and_then(|x| x.path()).is_some_and(|p| p.starts_with(&c.path)) || d.save_as.iter().any(|t| t.starts_with(&c.path))).map(|d| d.id).collect(),
                     None => Vec::new(),
                 };
+                // The documents that moved with it: those bound to the old name (or below it).
+                let moved_docs: Vec<DocId> = match self.wb.as_ref() {
+                    Some(wb) => self.docs.iter().filter(|d| wb.docs.get(d.id).and_then(|x| x.path()).is_some_and(|p| p.starts_with(&from))).map(|d| d.id).collect(),
+                    None => Vec::new(),
+                };
                 for d in self.docs.iter_mut() {
-                    if at_target.contains(&d.id) {
+                    if at_target.contains(&d.id) && !moved_docs.contains(&d.id) {
                         d.ext_changed = true;
                     }
-                    let moved: Vec<PathBuf> = d.targets.iter().filter(|t| t.starts_with(&from)).cloned().collect();
-                    for t in moved {
-                        d.targets.remove(&t);
+                    if !moved_docs.contains(&d.id) {
+                        continue;
+                    }
+                    let under: Vec<PathBuf> = d.targets.iter().filter(|t| t.starts_with(&from)).cloned().collect();
+                    for t in under {
+                        // (A name the user ALSO chose for a Save As that has not run stays.)
+                        if !d.save_as.contains(&t) {
+                            d.targets.remove(&t);
+                        }
                         if let Ok(rel) = t.strip_prefix(&from) {
                             d.targets.insert(if rel.as_os_str().is_empty() { c.path.clone() } else { c.path.join(rel) });
                         }
@@ -698,6 +728,12 @@ impl World {
                     }
                     return Err(format!("(c) a save wrote {} — no open document is bound to that path (or was asked to be saved there)", c.path.display()));
                 };
+                if let Some(now) = c.new.clone().or_else(|| self.sim.fs.read_ino(c.ino))
+                    && job.is_some_and(|j| j.after_revert.iter().any(|(id, t)| *id == self.docs[i].id && *t == now))
+                    && !self.skip.d
+                {
+                    return Err(format!("(d) the user pressed Revert File and then Save; the save wrote the text they had asked to revert ({:?}) — the Revert was dropped", String::from_utf8_lossy(&now)));
+                }
                 if job.is_some_and(|j| j.no_land) && !self.skip.e {
                     return Err(format!("(e) a cancelled save (the user was told it did not run) changed {} afterwards", c.path.display()));
                 }
@@ -825,6 +861,14 @@ impl World {
                     self.docs[i].press = Some(before[i].0.clone());
                     if before[i].1 {
                         self.docs[i].owed = Some(("Revert File", before_told));
+                        // Saves already being written may still write this text; one asked
+                        // for after this press must not (the lane runs the Revert first).
+                        // (Only judged when no save was already waiting before this press.)
+                        self.sync_jobs();
+                        let id = self.docs[i].id;
+                        if !self.wb().docs.save_pending(id) {
+                            self.docs[i].reverting = Some((before[i].0.clone().into_bytes(), before_told));
+                        }
                     }
                     self.wb().run_command(h.cx(), "workbench.action.files.revert", &Value::Null);
                 }
@@ -860,11 +904,16 @@ impl World {
                     }
                     // A delete that was still waiting was cancelled (the user was told
                     // "... was not deleted"): the file stays the document's.
-                    if said.last().is_some_and(|m| m.contains("was not deleted")) {
+                    let new_toast = self.wb().toasts.version() != v0;
+                    if let Some(msg) = said.last().filter(|m| new_toast && m.contains("was not deleted")) {
+                        // (Named in the message: the deletes that were still waiting; one
+                        // that is being performed is not cancelled.)
+                        let cancelled = |d: &PathBuf| d.file_name().is_some_and(|n| msg.contains(&format!("'{}' was not deleted", n.to_string_lossy())));
+                        let gone: Vec<PathBuf> = self.deletes.iter().filter(|d| cancelled(d)).cloned().collect();
+                        self.deletes.retain(|d| !cancelled(d));
                         for i in 0..self.docs.len() {
                             let id = self.docs[i].id;
-                            if let Some(p) = self.doc_path(id).filter(|p| self.sim.fs.exists(p)) {
-                                self.deletes.retain(|d| !p.starts_with(d));
+                            if let Some(p) = self.doc_path(id).filter(|p| self.sim.fs.exists(p) && gone.iter().any(|g| p.starts_with(g)) && !self.deletes.iter().any(|d| p.starts_with(d))) {
                                 self.docs[i].targets.insert(p);
                                 self.docs[i].discarded = false;
                             }
@@ -878,7 +927,9 @@ impl World {
                     && let Some(from) = self.doc_user_path(i)
                 {
                     let to = self.dir.join(NAMES[n as usize % NAMES.len()]);
-                    if to != from {
+                    let id = self.docs[i].id;
+                    let on_disk = self.doc_path(id).is_some_and(|p| self.sim.fs.exists(&p));
+                    if to != from && on_disk {
                         let ino = self.fs().stat(&from).and_then(|m| m.id).map(|x| x.1);
                         // The user renames what they see: the document's name (also one a
                         // waiting rename will give it).
@@ -891,7 +942,10 @@ impl World {
             }
             Step::RenameOther(a, b) => {
                 let (from, to) = (self.dir.join(NAMES[a as usize % NAMES.len()]), self.dir.join(NAMES[b as usize % NAMES.len()]));
-                if self.wb().modal.is_none() && from != to {
+                // (The explorer lists — and renames — only what is on disk, or the name a
+                // waiting rename will give a document.)
+                let named = self.sim.fs.exists(&from) || (0..self.docs.len()).any(|i| !self.docs[i].closed && self.doc_user_path(i).as_ref() == Some(&from));
+                if self.wb().modal.is_none() && from != to && named {
                     let ino = self.fs().stat(&from).and_then(|m| m.id).map(|x| x.1);
                     // A document the user knows by that name moves with it.
                     let with: Vec<usize> = (0..self.docs.len()).filter(|&i| !self.docs[i].closed && self.doc_user_path(i).as_ref() == Some(&from)).collect();
@@ -960,6 +1014,11 @@ impl World {
                 {
                     let to = self.dir.join(NAMES[n as usize % NAMES.len()]);
                     let id = self.docs[i].id;
+                    // (... or while a rename through Ferrum is still waiting / being performed:
+                    // the name chosen may be taken by the renamed file by then.)
+                    if !self.docs[i].save_as.is_empty() || !self.wb().moves.is_empty() {
+                        self.docs[i].h_exempt = true;
+                    }
                     self.docs[i].targets.insert(to.clone());
                     self.docs[i].save_as.push(to.clone());
                     // (A file already there differs from the document: the user's own doing.)
@@ -1126,8 +1185,8 @@ impl World {
         let id = self.docs[i].id;
         let mut p = self.doc_path(id)?;
         for m in &self.moves {
-            if self.docs[i].targets.contains(&m.to) && m.from == p {
-                p = m.to.clone();
+            if let Ok(rel) = p.strip_prefix(&m.from) {
+                p = if rel.as_os_str().is_empty() { m.to.clone() } else { m.to.join(rel) };
             }
         }
         Some(p)
@@ -1138,12 +1197,35 @@ impl World {
         let _ = h;
         let wb = self.wb();
         wb.journal.sync(Duration::from_secs(10));
-        self.sync_jobs();
         self.note_modal();
+        // A pending Revert is over when the user was told something (refused / failed),
+        // edited again, or the text changed (it landed) — before the jobs this step
+        // started are looked at (a save that follows a FAILED revert may write the text).
+        let told_now = self.told();
+        for i in 0..self.docs.len() {
+            if self.docs[i].reverting.as_ref().is_some_and(|r| told_now > r.1 || user_edit || self.wb.as_ref().and_then(|wb| wb.docs.get(self.docs[i].id)).is_none_or(|d| d.buffer.text().as_bytes() != r.0.as_slice())) {
+                self.docs[i].reverting = None;
+            }
+        }
+        self.sync_jobs();
         self.drain_log(None)?;
         if let Some(e) = self.pending_error.take() {
             return Err(e);
         }
+        // A delete through Ferrum that FAILED (the user was told): the file stays the
+        // document's, as if it had not been asked for.
+        let failed_paths: Vec<PathBuf> = self.wb().toasts.list.iter().filter_map(|t| t.message.strip_prefix("Delete failed for ")).filter_map(|m| m.split_once(": ")).map(|x| PathBuf::from(x.0)).collect();
+        if failed_paths.len() > self.delete_failures {
+            self.deletes.retain(|d| !failed_paths.contains(d));
+            for i in 0..self.docs.len() {
+                let id = self.docs[i].id;
+                if let Some(p) = self.doc_path(id).filter(|p| self.sim.fs.exists(p) && !self.deletes.iter().any(|d| p.starts_with(d))) {
+                    self.docs[i].targets.insert(p);
+                    self.docs[i].discarded = false;
+                }
+            }
+        }
+        self.delete_failures = failed_paths.len();
         self.audit_removals(before)?;
         if self.wb().quit_requested {
             return self.quit_done(h);
@@ -1197,7 +1279,7 @@ impl World {
                 self.docs[i].owed = None;
             }
             // (h) "changed on disk" only when another program changed the file.
-            if conflict && !self.docs[i].ext_changed && !self.skip.h {
+            if conflict && !self.docs[i].ext_changed && !self.docs[i].h_exempt && !self.skip.h {
                 return Err(format!("(h) document {id} is flagged 'changed on disk' although no other program changed its file"));
             }
             if !dirty && !conflict && self.docs[i].save_as.is_empty() {
@@ -1227,6 +1309,15 @@ impl World {
     /// this text, or it is the text loaded / shown clean), or because the user pressed a
     /// button that discards it.
     fn audit_removals(&mut self, before: &[(String, bool)]) -> Result<(), String> {
+        for i in 0..self.docs.len() {
+            let id = self.docs[i].id;
+            let now = self.doc_path(id);
+            let d = &self.docs[i];
+            let keys: Vec<String> = d.targets.iter().chain(d.last_path.iter()).chain(d.save_as.iter()).chain(now.iter()).map(|p| ferrum::journal::dir_key_for_path(p)).collect();
+            for k in keys {
+                self.dir_docs.entry(k).or_default().insert(id);
+            }
+        }
         let removed: Vec<(String, PathBuf)> = match self.wb().journal.stats.removals.lock().unwrap().as_mut() {
             Some(v) => std::mem::take(v),
             None => Vec::new(),
@@ -1239,6 +1330,12 @@ impl World {
                 eprintln!("    recovery data removed on '{label}': {}", file.display());
             }
             let Some(dir) = file.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()) else { continue };
+            // (Journals are kept per path: when two documents have had to do with one path —
+            // a Save As onto another document's name, a rename — the journal cannot be
+            // attributed from outside; those removals are judged by (g) and (q) only.)
+            if self.dir_docs.get(&dir).is_some_and(|d| d.len() > 1) {
+                continue;
+            }
             for i in 0..self.docs.len() {
                 let id = self.docs[i].id;
                 // Whose journal: the document bound to that path (now, or before the step).
@@ -1441,7 +1538,15 @@ impl World {
             if dirty && !self.docs[i].discarded && !self.skip.q {
                 return Err(format!("(q) the application quit with unsaved changes in '{title}' the user never chose to discard"));
             }
-            if !dirty && !deleted && !self.skip.a && self.sim.fs.read(&p).as_deref() != Some(text.as_bytes()) && !self.docs[i].ext_changed {
+            // (A file the user deleted through Ferrum a moment ago is gone by their choice.)
+            let deleted_by_user = self.deletes.iter().any(|d| p.starts_with(d));
+            // (... and one whose rename through Ferrum was done on disk but not yet
+            // delivered when the user quit is at its new name.)
+            let at_new_name = self.moves.iter().any(|m| p.strip_prefix(&m.from).ok().is_some_and(|rel| {
+                let to = if rel.as_os_str().is_empty() { m.to.clone() } else { m.to.join(rel) };
+                self.sim.fs.read(&to).as_deref() == Some(text.as_bytes())
+            }));
+            if !dirty && !deleted && !deleted_by_user && !at_new_name && !self.skip.a && self.sim.fs.read(&p).as_deref() != Some(text.as_bytes()) && !self.docs[i].ext_changed {
                 return Err(format!("(a) at quit '{title}' was shown saved, but its file does not hold its text"));
             }
             paths.push(p);

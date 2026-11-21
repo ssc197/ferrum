@@ -511,7 +511,8 @@ impl<P: Clone + PartialEq> MoveBook<P> {
     /// Ask for the deletion of `from` (it waits for the lanes of `docs` like a move).
     /// Refused while a move / delete of that very name is still waiting.
     pub fn request_delete(&mut self, from: P, exec: MoveExec, docs: Vec<u32>) -> MoveRequest {
-        if self.moves.iter().any(|m| !m.started && (m.from == from || m.to == from)) {
+        // (Also while a delete of that very path is already being performed.)
+        if self.moves.iter().any(|m| (m.from == from || m.to == from) && (!m.started || m.delete)) {
             return MoveRequest::Refused;
         }
         let ticket = self.next;

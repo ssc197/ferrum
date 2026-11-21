@@ -1222,6 +1222,23 @@ impl DocStore {
         v
     }
 
+    /// Cancel what is QUEUED on the lane of `id`, leaving its head (a rename / delete of
+    /// its file that has already started on disk cannot be cancelled: the lane stays blocked
+    /// until it is done, so no save writes the old name meanwhile). Re-reads stay.
+    pub fn cancel_queued(&mut self, id: DocId) -> Vec<Req> {
+        let Some(l) = self.lanes.get_mut(&id) else { return Vec::new() };
+        let mut v = Vec::new();
+        let mut keep = Vec::new();
+        for (t, r) in l.cancel_queued() {
+            if r == Req::Reload { keep.push((t, r)) } else { v.push(r) }
+        }
+        l.queue.extend(keep);
+        if l.is_empty() {
+            self.lanes.remove(&id);
+        }
+        v
+    }
+
     /// The pending saves of `id` are cancelled (the user confirmed deleting its file: a save
     /// asked for before must not bring the file back): queued ones, one being
     /// prepared, a write that has not passed its commit gate. A write past it completes

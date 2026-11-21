@@ -27,6 +27,14 @@ pub trait Effects: Send + Sync {
     /// Run `job` off the UI thread (it ends by waking the UI thread itself). False: it could
     /// not be started (nothing will answer).
     fn spawn(&self, name: &'static str, job: Job) -> bool;
+    /// Run `job`, a short file operation of a script executor (a rename, a delete), whose
+    /// result comes back through a channel like a worker's: production runs it at once, on
+    /// the calling thread (as before the seam); the simulation queues it like any job — so
+    /// the model test also sees an operation that has STARTED but not finished.
+    fn run_inline(&self, name: &'static str, job: Job) {
+        let _ = name;
+        job();
+    }
     /// A document's bytes (regular files only, at most `max`), with the stat of the opened
     /// handle right before and right after the read.
     fn read_doc(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Meta, Meta), ReadFail>;
@@ -102,6 +110,9 @@ impl Effects for Sim {
     fn spawn(&self, name: &'static str, job: Job) -> bool {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push((name, job));
         true
+    }
+    fn run_inline(&self, name: &'static str, job: Job) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push((name, job));
     }
     fn read_doc(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Meta, Meta), ReadFail> {
         self.fs.read_stamped(path, max).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ReadFail::NotFound } else { ReadFail::Other(e.to_string()) })
