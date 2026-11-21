@@ -597,8 +597,19 @@ when its document closes / another folder opens. Input rules (widget properties)
    ends (no wrap), Tab / Shift+Tab cycle.
 3. A dialog raised by a background event (a wake, a timer — not the user's own key / click /
    command) and every dialog advanced from the queue takes Enter only after the guard, and
-   only on a SAFE focused button (Don't Trust, Keep My Changes, Cancel); a dangerous one
-   still needs the focus move. The button a bare Enter reaches is always flagged safe
+   only on a SAFE focused button (Don't Trust, Cancel); a dangerous one
+   still needs the focus move. The dialogs that can appear WITHOUT
+   the user's own input event: (a) none any more over an editor the user is typing in —
+   "'X' has changed on disk." is a notification (`disk.changed.<doc>`, Compare / Reload);
+   recovery (restored / copy / leftover) and remote-offline messages were notifications
+   already; (b) the delayed CONSEQUENCE of the user's own action, which may take the
+   keyboard when it arrives: the questions of a Save (changed on disk since you opened it —
+   when the save's worker found the change —, read-only, invalid characters, a Save As
+   target that became dirty), a language server's workspace-edit confirmation after the
+   user's rename / code action, an agent's start confirmation after the user sent a
+   message, the trust question after the user opened a folder (remote: after the
+   connection came up); (c) a timer: "Still saving N file(s)." 4 s into a quit that waits —
+   the window takes no edits then anyway. The button a bare Enter reaches is always flagged safe
    (`Modal::became_front` repairs a dialog built otherwise; `modal.rs` tests enumerate the builders).
 4. Mouse: press AND release on the same button, the press after the guard.
 5. Space / printable keys never activate; a dialog consumes every event. File drops and
