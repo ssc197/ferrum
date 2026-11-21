@@ -1263,6 +1263,10 @@ impl Workbench {
         }
         // (Arms the one-shot "long-running operation" timer while something runs.)
         self.lane_status(cx, false);
+        // A quit / close-all that waited for a rename or delete goes on.
+        if (self.pending_quit || self.pending_close_all.is_some()) && self.moves.is_empty() && !self.docs.any_save_pending() {
+            self.continue_batch(cx);
+        }
     }
 
     /// A save at the head of the lane ended without running and without a question (an
@@ -2010,7 +2014,9 @@ impl Workbench {
         if !self.pending_quit && self.pending_close_all.is_none() {
             return;
         }
-        let busy = self.docs.any_save_pending() || !self.save_requests.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
+        // (A rename / delete through Ferrum that waits or is being performed: asked for by
+        // the user, done before the window goes.)
+        let busy = self.docs.any_save_pending() || !self.save_requests.is_empty() || !self.moves.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
         if busy {
             return;
         }
@@ -2382,14 +2388,11 @@ impl Workbench {
         // would leave neither the old nor the new file): quit when it landed, bounded by
         // the same Wait / Quit Anyway question.
         if self.docs.any_writing() {
-            // Only what is being written lands; what was queued behind it (a second save, a
-            // Save As, a rename) does not start any more: the user decided (found by the
-            // model test: a queued Save As went on after "Don't Save").
+            // Only what is being written lands; the saves queued behind it (a second save,
+            // a Save As) do not start any more: the user decided (found by the model test:
+            // a queued Save As went on after "Don't Save"). A rename / delete the user asked
+            // for is still done: the quit waits for it too (`continue_batch`).
             self.docs.cancel_queued_all();
-            let waiting: Vec<u64> = self.moves.moves.iter().filter(|m| !m.started).map(|m| m.ticket).collect();
-            for t in waiting {
-                self.cancel_move(t);
-            }
             self.save_requests.clear();
             self.after_save.clear();
             self.pending_quit = true;

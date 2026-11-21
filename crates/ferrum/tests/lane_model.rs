@@ -304,6 +304,9 @@ struct MoveReq {
     to: PathBuf,
     /// The file at `from` when the user asked (None: nothing there).
     ino: Option<u64>,
+    /// Toasts + dialogs when the user asked: (d) it is performed, or the user is told.
+    told: u64,
+    done: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -668,6 +671,34 @@ impl World {
             ChangeKind::Rename | ChangeKind::Replace if !from_temp => {
                 let from = c.from.clone().unwrap_or_default();
                 let direct = self.moves.iter().any(|m| m.from == from && m.to == c.path);
+                // (d) the renames this performs: the one asked for, or the whole chain it
+                // composes.
+                // The requests ON THE WAY from the old name to the new one (a -> b, b -> c for
+                // a rename a -> c), found from the end backwards.
+                let to = c.path.clone();
+                let mut on_way: Vec<usize> = Vec::new();
+                let mut at = to.clone();
+                for _ in 0..self.moves.len() {
+                    if at == from {
+                        break;
+                    }
+                    match (0..self.moves.len()).rev().find(|&k| !self.moves[k].done && self.moves[k].to == at && !on_way.contains(&k)) {
+                        Some(k) => {
+                            on_way.push(k);
+                            at = self.moves[k].from.clone();
+                        }
+                        None => break,
+                    }
+                }
+                if at == from {
+                    for k in on_way {
+                        // (The same request made twice is done once.)
+                        let (f, t) = (self.moves[k].from.clone(), self.moves[k].to.clone());
+                        for m in self.moves.iter_mut().filter(|m| m.from == f && m.to == t) {
+                            m.done = true;
+                        }
+                    }
+                }
                 // a -> b then b -> c composes to a -> c only when the second request named
                 // the document being moved: nothing else was at `b` when the user asked.
                 let composed = {
@@ -934,7 +965,7 @@ impl World {
                         // The user renames what they see: the document's name (also one a
                         // waiting rename will give it).
                         if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
-                            self.moves.push(MoveReq { from, to: to.clone(), ino });
+                            self.moves.push(MoveReq { from, to: to.clone(), ino, told: before_told, done: false });
                             self.docs[i].targets.insert(to);
                         }
                     }
@@ -950,7 +981,7 @@ impl World {
                     // A document the user knows by that name moves with it.
                     let with: Vec<usize> = (0..self.docs.len()).filter(|&i| !self.docs[i].closed && self.doc_user_path(i).as_ref() == Some(&from)).collect();
                     if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
-                        self.moves.push(MoveReq { from, to: to.clone(), ino });
+                        self.moves.push(MoveReq { from, to: to.clone(), ino, told: before_told, done: false });
                         for i in with {
                             self.docs[i].targets.insert(to.clone());
                         }
@@ -960,8 +991,8 @@ impl World {
             Step::RenameFolder => {
                 if self.wb().modal.is_none() && self.dir != Path::new("/w") && self.fs().exists(&self.dir) {
                     let (from, to) = (self.dir.clone(), PathBuf::from("/w/t"));
-                    if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
-                        self.moves.push(MoveReq { from: from.clone(), to: to.clone(), ino: None });
+                    if from != to && self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
+                        self.moves.push(MoveReq { from: from.clone(), to: to.clone(), ino: None, told: before_told, done: false });
                         for d in &mut self.docs {
                             let add: Vec<PathBuf> = d.targets.iter().filter_map(|t| t.strip_prefix(&from).ok().map(|r| to.join(r))).collect();
                             d.targets.extend(add);
@@ -1410,6 +1441,27 @@ impl World {
             return Ok(());
         }
         let skip = self.skip;
+        // (d) every rename the user asked for through Ferrum was performed, or the user was
+        // told something since (it failed, was refused, was cancelled).
+        let told = self.told();
+        // (Renamed back before it started — a -> b, then b -> a — is done by doing nothing.)
+        let back = |k: usize| {
+            let mut cur = self.moves[k].to.clone();
+            for m in &self.moves[k + 1..] {
+                if m.from == cur {
+                    cur = m.to.clone();
+                }
+            }
+            cur == self.moves[k].from
+        };
+        // (A later request for the same name replaces an earlier one that had not started.)
+        let superseded = |k: usize| self.moves[k + 1..].iter().any(|m| m.from == self.moves[k].from);
+        let undone = (0..self.moves.len()).find(|&k| !self.moves[k].done && told <= self.moves[k].told && !back(k) && !superseded(k) && !(0..k).any(|j| !self.moves[j].done && back(j)));
+        if let Some(m) = undone.map(|k| &self.moves[k])
+            && !skip.d
+        {
+            return Err(format!("(d) the user renamed {} to {} through Ferrum; it was neither done nor was the user told anything", m.from.display(), m.to.display()));
+        }
         if !skip.f {
             if self.wb().docs.any_lane() {
                 return Err(format!("(f) a lane is left at rest: {:?}", self.wb().docs.lane_docs()));
@@ -1455,6 +1507,7 @@ impl World {
             if !skip.believed && !deleted && on_disk.is_some() && conflict != (believed != real) {
                 return Err(format!("(a) '{title}': 'changed on disk' is {conflict}, but the believed stamp {} the file's real stamp (believed {believed:?}, real {real:?})", if believed == real { "is" } else { "is not" }));
             }
+            let _ = &title;
             if let Some((what, _)) = self.docs[i].owed
                 && dirty
                 && !skip.d

@@ -1273,11 +1273,12 @@ impl DocStore {
         preparing
     }
 
-    /// Drop what is QUEUED on every lane (not what is running): the user decided to quit
-    /// without saving — nothing more starts.
+    /// Drop the saves and reverts QUEUED on every lane (not what is running): the user
+    /// decided to quit without saving — no save starts any more. Renames / deletes the user
+    /// asked for stay (the quit waits for them).
     pub fn cancel_queued_all(&mut self) {
         for l in self.lanes.values_mut() {
-            l.queue.retain(|(_, r)| *r == Req::Reload);
+            l.queue.retain(|(_, r)| matches!(r, Req::Reload | Req::Rebind { .. }));
             l.recheck = false;
         }
         self.lanes.retain(|_, l| !l.is_empty());
