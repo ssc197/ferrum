@@ -590,6 +590,12 @@ impl Buffer {
         self.saved_state_id = Some(state_id);
     }
 
+    /// No state of this buffer is known to be on disk (it was bound to another file — Save
+    /// As — that does not hold its text yet): it has unsaved changes until a save lands.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_state_id = None;
+    }
+
     /// Save to the buffer's path (blocking) with default [`SaveOptions`]: fails with
     /// [`SaveError::ReadOnly`] / [`SaveError::LossyEncoding`] (downcast the error)
     /// instead of overwriting; retry with [`Buffer::save_with`].

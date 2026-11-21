@@ -254,7 +254,7 @@ fn a_save_is_not_starved_by_a_file_rewritten_continuously() {
         }
     });
     let s = format!(
-        "settle\nwait-for 30000 /active/loaded == true\nkey ctrl+end\ntype TYPED_\nwrite-file {} go\nwait-for 20000 /modal/message != null\nadvance 1000\nkey enter\nkey ctrl+s\nwait 3000\nDUMP\ncrash\n",
+        "settle\nwait-for 30000 /active/loaded == true\nkey ctrl+end\ntype TYPED_\nwrite-file {} go\nwait-for 20000 /active/conflict == true\nkey ctrl+s\nwait 3000\nDUMP\ncrash\n",
         started.display()
     );
     let (code, err, d) = run(&e, &s, &[f.to_str().unwrap()]);

@@ -126,7 +126,7 @@ fn path_info_identity_fields_skew_both_ways() {
         id: 7,
         kind: 2,
         canonical: Some(root.clone()),
-        stamp: Some(msg::Stamp { mtime: Some((1_700_000_000, 5)), len: 4096 }),
+        stamp: Some(msg::Stamp { mtime: Some((1_700_000_000, 5)), len: 4096, id: Some((7, 9)) }),
         readonly: false,
         ident: true,
         dev: 0x803,

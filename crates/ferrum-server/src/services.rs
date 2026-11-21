@@ -260,6 +260,7 @@ impl Service for SearchSvc {
                             stamp: f.stamp.map(|s| msg::Stamp {
                                 mtime: s.mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| (d.as_secs() as i64, d.subsec_nanos())),
                                 len: s.len,
+                                id: None,
                             }),
                         };
                         bytes += 64 + w.matches.iter().map(|m| m.text.len() + 32).sum::<usize>();

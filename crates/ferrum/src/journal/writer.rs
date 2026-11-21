@@ -41,6 +41,11 @@ pub struct Stats {
     pub rotation_failures: AtomicU64,
     /// Largest batch payload handed to the thread (bytes).
     pub peak_batch: AtomicU64,
+    /// The removal audit (the model test): when `Some`, every removal of recovery data is
+    /// recorded here with the label of the proof it went on (`Reason::label`) — so "recovery
+    /// data goes only on a valid proof" is checked against what the production code
+    /// actually did. `None` (always, outside that test): nothing is recorded.
+    pub removals: std::sync::Mutex<Option<Vec<(String, std::path::PathBuf)>>>,
 }
 
 /// The checkpoint closing a batch.
@@ -509,6 +514,7 @@ fn start(seg: SegStart, stats: &Stats) -> Result<(Open, store::DirReport), (Caus
         if !still_named(file.get_ref(), &path) {
             return Err(std::io::Error::other("the new recovery file was replaced while it was being renamed"));
         }
+        faults::sync_mark(&path, file.get_ref());
         Ok((file, w))
     });
     match created {
@@ -626,6 +632,7 @@ fn sync(o: &mut Open, stats: &Stats) -> std::io::Result<()> {
         faults::crash("journal.beforeFsync");
     }
     o.file.get_ref().sync_data()?;
+    faults::sync_mark(&o.path, o.file.get_ref());
     stats.fsyncs.fetch_add(1, Ordering::Relaxed);
     if o.unsynced {
         stats.durable.fetch_add(1, Ordering::Relaxed);

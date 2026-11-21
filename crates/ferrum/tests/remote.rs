@@ -126,7 +126,7 @@ fn run_full(e: &Env, script: &str, extra: &[&str], render: Option<&Path>, env: &
         .arg("--remote")
         .arg("test+direct:Ubuntu")
         .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_TEST_SERVER", server_bin())
         // The "distro user": its home, shell and git identity.
         .env("HOME", &e.home)
@@ -546,8 +546,8 @@ fn remote_document_external_change_conflict_and_delete() {
     let fp = f.display();
     let script = format!(
         "{open}write-file {fp} external one\\n\nwait-for 10000 /active/text == \"external one\\n\"\nassert-state /active/dirty false\n\
-         key ctrl+end\ntype MINE\nwrite-file {fp} external two, longer\\n\nwait-for 10000 /modal/message contains \"has changed on disk\"\n\
-         assert-state /modal/default \"Keep My Changes\"\nkey enter\nassert-state /active/conflict true\n\
+         key ctrl+end\ntype MINE\nwrite-file {fp} external two, longer\\n\nwait-for 10000 /active/conflict == true\n\
+         assert-state /modal null\nwait-for 5000 /toasts contains \"has changed on disk\"\n\
          key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey left\nkey enter\n\
          wait-for 10000 /active/title == \"notes.txt (Disk \u{2194} Editor)\"\ncmd workbench.action.closeActiveEditor\n\
          key ctrl+s\nwait-for 5000 /modal/buttons == [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey tab\nkey enter\nwait-for 10000 /active/dirty == false\n\
@@ -609,7 +609,7 @@ fn remote_documents_survive_a_disconnect_and_are_revalidated_on_reconnect() {
          write-file {} changed while away\\n\n\
          dump-state {}\n\
          cmd ferrum.remote.reconnect\nwait-for 30000 /remote/state == \"connected\"\n\
-         wait-for 10000 /modal/message contains \"'notes.txt' has changed on disk.\"\nkey enter\nsettle\n\
+         wait-for 10000 /toasts contains \"'notes.txt' has changed on disk.\"\nsettle\n\
          assert-state /modal null",
         open_cmd(&a),
         open_cmd(&b),
@@ -1049,7 +1049,7 @@ fn spawn_app(e: &Env, script: &str) -> std::process::Child {
         .arg("--remote")
         .arg("test+direct:Ubuntu")
         .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_TEST_SERVER", server_bin())
         .env("HOME", &e.home)
         .env("SHELL", "/bin/sh")
@@ -1277,4 +1277,54 @@ fn every_terminal_entry_point_in_a_wsl_window_is_remote() {
     }
     assert_eq!(tabs[3]["remote"], false);
     assert!(tabs[3]["title"].as_str().unwrap().ends_with("(local)"));
+}
+
+/// The server's save is identity-guarded like a local save. Another program
+/// changes the remote file — writes it, replaces it by rename, or renames it away and
+/// creates a new file at its name — and the user presses Ctrl+S AT ONCE (before the
+/// watcher's event was handled): the other program's text is never replaced silently; the
+/// file is not touched, the document keeps its changes, and the normal "changed on disk"
+/// question is asked. Nothing is left in the folder.
+#[test]
+fn remote_save_never_replaces_another_programs_text() {
+    for mode in ["write-then-save-at-once", "replace-by-rename-then-save-at-once", "rename-away-new-file-then-save-at-once"] {
+        let e = env();
+        record_remote_trust(&e, false);
+        let f = e.ws.join("notes.txt");
+        let (fp, tmp, away) = (f.display().to_string(), e.ws.join("t.swp").display().to_string(), e.ws.join("renamed.txt").display().to_string());
+        let (ext, want) = match mode {
+            "write-then-save-at-once" => (format!("write-file {fp} WRITTEN BY ANOTHER PROGRAM\\n\nkey ctrl+s\n"), "WRITTEN BY ANOTHER PROGRAM\n"),
+            "replace-by-rename-then-save-at-once" => (format!("write-file {tmp} WRITTEN BY ANOTHER PROGRAM\\n\nfs-rename {tmp} {fp}\nkey ctrl+s\n"), "WRITTEN BY ANOTHER PROGRAM\n"),
+            _ => (format!("fs-rename {fp} {away}\nwrite-file {fp} A NEW FILE AT THE OLD NAME\\n\nkey ctrl+s\n"), "A NEW FILE AT THE OLD NAME\n"),
+        };
+        let script = format!("{}key ctrl+end\ntype MINE\n{ext}settle\nwait 2500\nsettle", open_cmd(&f));
+        let r = run(&e, &script);
+        let disk = std::fs::read_to_string(&f).unwrap_or_default();
+        assert_eq!(disk, want, "{mode}: the other program's text was replaced; {}\n{}", r.state["active"], tail(&r.err));
+        assert_eq!(r.state["active"]["dirty"], true, "{mode}: the document keeps its unsaved changes");
+        let asked = r.state["modal"]["message"].as_str().is_some_and(|m| m.contains("has changed on disk since you opened it"));
+        assert!(asked, "{mode}: the save asks: modal {} queue {} toasts {}", r.state["modal"]["message"], r.state["modalQueue"], r.state["toasts"]);
+        if mode.starts_with("rename-away") {
+            assert_eq!(std::fs::read_to_string(e.ws.join("renamed.txt")).ok().as_deref(), Some("a needle\nb changed\n"), "{mode}: the renamed file is untouched");
+        }
+        let mut files: Vec<String> = std::fs::read_dir(&e.ws).unwrap().flatten().map(|x| x.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("ferrum-")).collect();
+        files.sort();
+        assert!(files.is_empty(), "{mode}: nothing is left in the folder: {files:?}");
+    }
+}
+
+/// "Overwrite" after the question replaces the file the user was told
+/// about — and the document is clean with the server's stamp of what it wrote.
+#[test]
+fn remote_overwrite_after_the_question_saves() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let f = e.ws.join("notes.txt");
+    let fp = f.display().to_string();
+    // The question appears; Overwrite is the dangerous button (a deliberate focus move).
+    let script = format!("{}key ctrl+end\ntype MINE\nwrite-file {fp} WRITTEN BY ANOTHER PROGRAM\\n\nkey ctrl+s\nsettle\nwait-for 20000 /modal/message != null\nadvance 1000\nkey left\nkey left\nkey enter\nsettle\nwait 2500\nsettle", open_cmd(&f));
+    let r = run(&e, &script);
+    assert_eq!(std::fs::read_to_string(&f).unwrap_or_default(), "a needle\nb changed\nMINE", "{}\n{}", r.state["active"], tail(&r.err));
+    assert_eq!(r.state["active"]["dirty"], false, "modal {} toasts {}", r.state["modal"]["message"], r.state["toasts"]);
+    assert_eq!(r.state["active"]["conflict"], false);
 }

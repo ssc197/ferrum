@@ -49,7 +49,7 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
         saved_event |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::Saved { .. }));
         elsewhere |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::SavedElsewhere { .. }));
         for e in &ev {
-            if let ferrum::docs::StoreEvent::SaveFailed(_, ferrum::docs::SaveFailure::Changed { written: true }) = e {
+            if let ferrum::docs::StoreEvent::SaveFailed(_, ferrum::docs::SaveFailure::Changed { written: true, .. }) = e {
                 refused = true;
             }
         }

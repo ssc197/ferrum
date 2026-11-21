@@ -1078,7 +1078,8 @@ impl Workbench {
                 "virtual": d.is_virtual(),
                 "deleted": d.deleted_on_disk,
                 "conflict": d.conflict,
-                "diskBytes": d.disk.map(|s| s.len),
+                // (The length last OBSERVED on disk: of the file that differs, while it does.)
+                "diskBytes": d.disk_now.or(d.disk).map(|s| s.len),
                 "text": (b.len_bytes() <= 65536).then(|| b.text()),
                 "attribution": crate::workbench::history::attribution_json(b),
                 "authorBytes": crate::workbench::history::author_bytes_json(b),

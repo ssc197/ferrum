@@ -64,7 +64,8 @@ fn spawn(e: &Env, script: &str, tag: &str, args: &[&str]) -> Child {
         .arg(&sp)
         .args(args)
         .env("FERRUM_CONFIG_DIR", &e.cfg)
-        .env_remove("FERRUM_STATE_DIR")
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("FERRUM_TEST_SYNC_MARKS", e.root.join("sync-marks"))
         .env("FERRUM_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -229,23 +230,15 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     // journal held `POWER_DURABLE` before the kill had been written AND fsynced by then
     // (flush interval 100 ms, one fsync per burst), so the simulated power loss may cut a
     // journal anywhere after that length — never before it.
-    let jroot = e.cfg.join("state").join("journals");
-    let mut sizes: Vec<(Instant, PathBuf, u64)> = Vec::new();
+    // Tied to fsync COMPLETION, not to a time rule — the journal's writer
+    // publishes the length that is durable after every fsync (`FERRUM_TEST_SYNC_MARKS`, see
+    // `journal::faults::sync_mark`); the simulated power loss cuts a journal anywhere at or
+    // above that length, never below it.
     let t_end = Instant::now() + Duration::from_millis(at);
     while Instant::now() < t_end {
-        if scenario.starts_with("power") {
-            for dd in std::fs::read_dir(&jroot).into_iter().flatten().flatten() {
-                for f in std::fs::read_dir(dd.path()).into_iter().flatten().flatten() {
-                    if let Ok(m) = f.metadata() {
-                        sizes.push((Instant::now(), f.path(), m.len()));
-                    }
-                }
-            }
-        }
         std::thread::sleep(Duration::from_millis(10));
     }
     kill(&mut c);
-    let kill_at = Instant::now();
     let killed = std::time::SystemTime::now();
     let st = states(&base, &p, &d1, churn);
     let typed_n = st.iter().rposition(|s| s.1.is_some()).unwrap_or(0);
@@ -271,7 +264,8 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
             for dd in rd.flatten() {
                 for f in std::fs::read_dir(dd.path()).into_iter().flatten().flatten() {
                     let mut b = std::fs::read(f.path()).unwrap_or_default();
-                    let floor = sizes.iter().filter(|(t, p, _)| *p == f.path() && kill_at.duration_since(*t) > POWER_DURABLE).map(|x| x.2).max().unwrap_or(0).min(b.len() as u64);
+                    let mark = e.root.join("sync-marks").join(f.file_name());
+                    let floor = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0).min(b.len() as u64);
                     let cut = (floor + rng.below(b.len() as u64 - floor + 1)) as usize;
                     b.truncate(cut);
                     match rng.below(3) {
@@ -709,6 +703,9 @@ mod r5 {
                 return;
             }
         }
+        // (The other program kept writing until the kill: a clean dump can be older than
+        // its last write without the session having had the time to notice.)
+        let external_until_kill = !external.is_empty() && o.scen == "save_starved_by_rewrites";
         let offered = offered_for(e, names);
         if let Some(t) = offered.iter().find(|t| !is_state(t)) {
             o.cat = "CRITICAL:wrong-text".into();
@@ -732,7 +729,18 @@ mod r5 {
         o.cat = match durable {
             None => "ok:nothing-durable-yet".into(),
             Some(i) if !rec[i].1 && rec[i].0 == base => "ok:clean".into(),
-            Some(i) if !rec[i].1 && (held_since(i) || external.iter().any(|x| names.iter().any(|n| std::fs::read_to_string(e.ws.join(n)).is_ok_and(|t| t == *x)))) => "ok:clean".into(),
+            Some(i) if !rec[i].1 && held_since(i) => "ok:clean".into(),
+            // Another program's text on disk under a document that was shown
+            // clean is accepted only when the session NOTICED it: a later dump shows the
+            // document with that program's text, or with unsaved changes / a conflict (it
+            // never stays "clean" with its own text over a file that is not it), or the
+            // other program wrote within the last moments before the kill.
+            Some(i) if !rec[i].1 && external.iter().any(|x| names.iter().any(|n| std::fs::read_to_string(e.ws.join(n)).is_ok_and(|t| t == *x))) => {
+                let last = rec.last().map(|r| (r.0.as_str(), r.1, r.2));
+                let noticed = last.is_some_and(|(t, dirty, _)| dirty || external.iter().any(|x| x == t) || t != rec[i].0);
+                let recent = last.is_some_and(|(_, _, at)| killed.duration_since(at).unwrap_or_default() < Duration::from_millis(1500)) || external_until_kill;
+                if noticed || recent { "ok:clean-then-overwritten-from-outside".into() } else { "LOST:clean-over-foreign-text".into() }
+            }
             Some(i) if !rec[i].1 => "LOST:clean-but-no-file-holds-it".into(),
             Some(i) => {
                 let dpos = pos_of(&rec[i].0).unwrap_or(i);
@@ -978,9 +986,14 @@ mod r5 {
                     let t = format!("s{k:02}_");
                     typed.push_str(&t);
                     let new = format!("a NEW file {k} another program created at the old name\n");
-                    s.push_str(&format!("type {t}\nkey ctrl+s\nexplorer-move {} {}\nwrite-file {} {}\n", cur.display(), e.ws.join(&nm).display(), cur.display(), new.replace('\n', "\\n")));
+                    // Ctrl+S, an explorer rename while the save is being written (it waits for
+                    // the save), and — once the rename is DONE — another program creating a
+                    // new file at the old name. Nothing asks (the new file is not the
+                    // document's); the typing that follows is never swallowed.
+                    let to = e.ws.join(&nm);
+                    s.push_str(&format!("type {t}\nkey ctrl+s\nexplorer-move {} {}\nwait-for 30000 /active/path == \"{}\"\nwrite-file {} {}\n", cur.display(), to.display(), to.display(), cur.display(), new.replace('\n', "\\n")));
                     if roll < 70 {
-                        s.push_str("settle\nadvance 600\nkey escape\nsettle\n");
+                        s.push_str("settle\n");
                     }
                     external.push(new);
                     names.push(nm);
@@ -1001,7 +1014,9 @@ mod r5 {
                     // whatever dialog asked is answered with its safe button.
                     let t = format!("s{k:02}_");
                     typed.push_str(&t);
-                    s.push_str(&format!("type {t}\nadvance 600\nkey escape\nkey ctrl+s\nwait 60\nadvance 600\nkey escape\n"));
+                    // (A question of the Save itself — "changed on disk since you opened it" —
+                    // is answered with its safe button BEFORE the next token is typed.)
+                    s.push_str(&format!("type {t}\nkey ctrl+s\nwait 60\nadvance 600\nkey escape\nsettle\nadvance 600\nkey escape\n"));
                 }
             }
             plan(&typed, &mut planned);
@@ -1043,8 +1058,16 @@ mod r5 {
         }
         // Revert then Save discards the work typed before it by the user's own press.
         let excused = |_: usize| participants;
-        let dialogs = matches!(scen, "rename_new_file_during_save" | "save_starved_by_rewrites");
-        judge_ext(&e, &mut o, &rec, &names, &base, killed, &planned, &excused, &external, dialogs);
+        // The strict oracle is the only one. No dialog appears without a user
+        // action any more, so no typing is swallowed: a typed token that is missing is
+        // LOST, a text that is not a state is wrong text.
+        judge_ext(&e, &mut o, &rec, &names, &base, killed, &planned, &excused, &external, false);
+        if (o.cat.starts_with("CRITICAL") || o.cat.starts_with("LOST"))
+            && let Ok(keep) = std::env::var("R5_KEEP")
+        {
+            let _ = Command::new("cp").arg("-a").arg(&e.root).arg(format!("{keep}/{}-flag-{}", o.scen, o.iter)).status();
+            let _ = std::fs::write(format!("{keep}/{}-flag-{}/VERDICT.txt", o.scen, o.iter), format!("{} | {}\nseed {seed}\nkilled {:?}\n", o.cat, o.note, killed));
+        }
         o
     }
 
@@ -1124,16 +1147,26 @@ mod r5 {
         for (i, r) in recs.iter().enumerate() {
             let Some(k) = killed[i] else { continue };
             let Some(dv) = r.iter().rev().find(|x| k.duration_since(x.2).unwrap_or_default() > DURABLE_AFTER) else { continue };
-            if !dv.1 {
-                continue; // clean at that point (saved / reloaded)
-            }
             let dpos = r.iter().rposition(|x| x.0 == dv.0).unwrap_or(0);
+            // Judged against the DISK, not the clean flag. The file holds
+            // this window's durable state or a newer one — or a state of the other window /
+            // of the external writer (two windows on one file: the last writer's text).
+            let disk_pos = r.iter().rposition(|x| x.0 == disk);
+            let foreign = ext.contains(&disk) || recs.iter().enumerate().any(|(j, other)| j != i && other.iter().any(|x| x.0 == disk));
+            if !dv.1 {
+                // Clean at that point: its text (or newer work of this window) must be on
+                // disk, unless someone else wrote the file since.
+                if !(disk_pos.is_some_and(|p| p >= dpos) || foreign || offered.iter().any(|t| r.iter().rposition(|x| x.0 == *t).is_some_and(|p| p >= dpos))) {
+                    lost.push(format!("{}:clean-but-not-on-disk {:?}", ["A", "B"][i], dv.0.chars().take(40).collect::<String>()));
+                }
+                continue;
+            }
             let ok = offered.iter().any(|t| r.iter().rposition(|x| x.0 == *t).is_some_and(|p| p >= dpos));
             // Saved later (a dump of the same text, clean): the save holds it.
             // (a stricter oracle would only accept a clean dump of exactly the durable
             // text; a LATER state saved — clean afterwards, possibly overwritten by the external
             // writer since — also holds that work. That gap produced false "LOST".)
-            let saved = r.iter().skip(dpos).any(|x| !x.1);
+            let saved = disk_pos.is_some_and(|p| p >= dpos) || (foreign && r.iter().skip(dpos).any(|x| !x.1));
             if !ok && !saved {
                 let next: Vec<String> = r.iter().skip(dpos).take(4).map(|x| format!("{}{}", if x.1 { "*" } else { "" }, x.0.trim_end())).collect();
                 eprintln!("LOST detail {}: durable {:?}; next dumps {next:?}; offered {offered:?}; disk {disk:?}; journal files {:?}", ["A", "B"][i], dv.0, std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| (e.file_name(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect::<Vec<_>>()).unwrap_or_default());
@@ -1467,10 +1500,21 @@ mod r5 {
         let faulted_at = |step: usize| wfault_steps.contains(&step);
         // A LATER saved state (a clean dump after the durable one, its text
         // at least as new) also holds that work.
-        let saved_later = |i: usize| rec.iter().skip(i + 1).any(|r| !r.dirty);
+        // Against the DISK, not the clean flag — a clean dump counts as
+        // "saved" only when a file holds its text or a newer state (or what recovery offers
+        // is at least that), or another program's text is on disk now (it wrote after the
+        // save), or the file is gone (deleted from outside: nothing to compare).
+        let disk_best = disks.iter().copied().flatten().max();
+        let foreign_on_disk = names.iter().any(|n| match std::fs::read_to_string(e.ws.join(n)) {
+            Ok(t) => ext.contains(&t),
+            Err(_) => true,
+        });
+        let held = |k: usize| pos_of(&rec[k].text).is_none_or(|p| disk_best.is_some_and(|d| d >= p) || best.is_some_and(|b| b >= p)) || foreign_on_disk;
+        let saved_later = |i: usize| rec.iter().enumerate().skip(i + 1).any(|(k, r)| !r.dirty && held(k));
         o.cat = match durable.clone() {
             None => "ok:nothing-durable-yet".into(),
-            Some((_, false, _, _, _, _)) => "ok:clean".into(),
+            Some((_, false, _, _, _, _)) if durable_i.is_some_and(held) => "ok:clean".into(),
+            Some((_, false, _, _, _, _)) => "LOST:clean-but-no-file-holds-it".into(),
             Some((_, true, _, _, _, _)) if durable_i.is_some_and(saved_later) && !best.is_some_and(|b| durable_i.is_some_and(|i| pos_of(&rec[i].text).is_some_and(|d| b >= d))) => "ok:saved-later".into(),
             Some((_, true, false, _, _, _)) => "ok:unprotected-told".into(),
             Some((_, true, true, step, _, _)) if faulted_at(step) => format!("ok:fault-armed{}", if best.is_some() { "" } else { "-none-offered" }),

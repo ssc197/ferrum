@@ -49,7 +49,12 @@ pub enum SaveError {
     /// save is still the document's own, protected by its recovery data). `written`: the
     /// mismatch was found after the new bytes had been written to the temp file (the file
     /// changed WHILE the save ran) rather than before anything was written.
-    Changed { path: PathBuf, written: bool },
+    /// `found`: the file the save found instead (`None`: none).
+    Changed { path: PathBuf, written: bool, found: Option<FileStamp> },
+    /// A write IN PLACE failed after the file had been truncated (a full disk, an I/O
+    /// error): the file now holds part of this save's bytes (or none). `now`: the stamp of
+    /// the handle written through — the file as this save left it.
+    PartialInPlace { path: PathBuf, why: String, now: Option<FileStamp> },
 }
 
 impl fmt::Display for SaveError {
@@ -63,8 +68,9 @@ impl fmt::Display for SaveError {
             ),
             SaveError::Io { path, op, source } => write!(f, "{op} {}: {source}", path.display()),
             SaveError::Aborted { path } => write!(f, "saving {} was aborted before the file was replaced", path.display()),
-            SaveError::Changed { path, written: false } => write!(f, "{} changed on disk; it was not replaced", path.display()),
-            SaveError::Changed { path, written: true } => write!(f, "{} changed on disk while it was being saved; it was not replaced", path.display()),
+            SaveError::Changed { path, written: false, .. } => write!(f, "{} changed on disk; it was not replaced", path.display()),
+            SaveError::Changed { path, written: true, .. } => write!(f, "{} changed on disk while it was being saved; it was not replaced", path.display()),
+            SaveError::PartialInPlace { why, .. } => write!(f, "{why} (the file was being rewritten in place and may be incomplete)"),
         }
     }
 }
@@ -124,9 +130,21 @@ pub fn same_file(b: &FileStamp, n: &FileStamp) -> bool {
 /// asked ("changed on disk": Overwrite / Compare / Cancel).
 #[allow(clippy::result_unit_err)]
 pub fn save_check(believed: Option<FileStamp>, now: Option<FileStamp>, overwrite: bool) -> Result<Option<FileStamp>, ()> {
+    save_check_of(believed, now, overwrite, None)
+}
+
+/// [`save_check`] where an Overwrite choice is bound to the file the user was shown
+/// (`only`: `Some(None)` — no file was there; `None`: whatever is there now): a DIFFERENT
+/// file at the path is not what the user chose to replace — Err, asked again.
+#[allow(clippy::result_unit_err)]
+pub fn save_check_of(believed: Option<FileStamp>, now: Option<FileStamp>, overwrite: bool, only: Option<Option<FileStamp>>) -> Result<Option<FileStamp>, ()> {
     match (believed, now) {
+        (_, Some(_)) if overwrite && only == Some(None) => Err(()), // a file appeared since
         (_, None) => Ok(None), // gone (deleted on disk) or new: the save creates it
-        (_, Some(n)) if overwrite => Ok(Some(n)),
+        (_, Some(n)) if overwrite => match only {
+            Some(Some(o)) if !same_file(&o, &n) => Err(()),
+            _ => Ok(Some(n)),
+        },
         (Some(b), Some(n)) if same_file(&b, &n) => Ok(Some(n)),
         _ => Err(()),
     }
@@ -151,7 +169,7 @@ pub enum Guard {
     None,
     /// A document's save: [`save_check`] before anything is written, [`rename_allowed`]
     /// right before the new bytes become the file ([`SaveError::Changed`] otherwise).
-    Check { believed: Option<FileStamp>, overwrite: bool },
+    Check { believed: Option<FileStamp>, overwrite: bool, only: Option<Option<FileStamp>> },
 }
 
 /// Overrides for saving. `SaveOptions::default()` is the safe behaviour.
@@ -183,7 +201,14 @@ impl SaveOptions {
 
     /// Check the target's identity ([`Guard::Check`]).
     pub fn with_guard(mut self, believed: Option<FileStamp>, overwrite: bool) -> Self {
-        self.guard = Guard::Check { believed, overwrite };
+        self.guard = Guard::Check { believed, overwrite, only: None };
+        self
+    }
+
+    /// [`SaveOptions::with_guard`] whose Overwrite is bound to the file the user was shown
+    /// ([`save_check_of`]).
+    pub fn with_guard_of(mut self, believed: Option<FileStamp>, overwrite: bool, only: Option<Option<FileStamp>>) -> Self {
+        self.guard = Guard::Check { believed, overwrite, only };
         self
     }
 }
@@ -317,9 +342,9 @@ pub fn write_file_on(
     // The conflict check, against the file as it is now (before anything is written).
     let expect: Expect = match opts.guard {
         Guard::None => None,
-        Guard::Check { believed, overwrite } => match save_check(believed, meta.as_ref().map(FileStamp::of_meta), overwrite) {
+        Guard::Check { believed, overwrite, only } => match save_check_of(believed, meta.as_ref().map(FileStamp::of_meta), overwrite, only) {
             Ok(e) => Some(e),
-            Err(()) => return Err(SaveError::Changed { path: target, written: false }.into()),
+            Err(()) => return Err(SaveError::Changed { path: target, written: false, found: meta.as_ref().map(FileStamp::of_meta) }.into()),
         },
     };
     if let Some(m) = &meta {
@@ -353,8 +378,15 @@ fn must_write_in_place(m: &Meta) -> bool {
 /// ([`rename_allowed`]).
 type Expect = Option<Option<FileStamp>>;
 
-fn stamp_now(fs: &dyn Vfs, target: &Path) -> Option<FileStamp> {
-    fs.metadata(target).ok().map(|m| FileStamp::of_meta(&m))
+/// The file at `target` now (`Ok(None)`: none). A stat that FAILS says nothing about the
+/// file — it is an error of the save, never "the file is gone" (found by the model test: a
+/// stat denied for a moment was reported as "changed on disk").
+fn stamp_now(fs: &dyn Vfs, target: &Path) -> anyhow::Result<Option<FileStamp>> {
+    match fs.metadata(target) {
+        Ok(m) => Ok(Some(FileStamp::of_meta(&m))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(target, "reading metadata of", e)),
+    }
 }
 
 enum Atomic {
@@ -452,11 +484,12 @@ fn write_atomic(
     // The target is no longer the file this save was prepared for: nothing is recorded,
     // nothing replaced, nothing left behind (the guard removes the temp file; the text is
     // still the document's own, protected by its recovery data).
-    let changed = || Atomic::Fatal(SaveError::Changed { path: target.to_path_buf(), written: true }.into());
-    if let Some(e) = expect
-        && !rename_allowed(e, stamp_now(fs, target))
-    {
-        return Err(changed());
+    let changed = |found: Option<FileStamp>| Atomic::Fatal(SaveError::Changed { path: target.to_path_buf(), written: true, found }.into());
+    if let Some(e) = expect {
+        let now = stamp_now(fs, target).map_err(Atomic::Fatal)?;
+        if !rename_allowed(e, now) {
+            return Err(changed(now));
+        }
     }
     if let Some(h) = hook
         && !h(&written)
@@ -468,13 +501,14 @@ fn write_atomic(
         // No file was there when the save was prepared: the rename never replaces one.
         Some(None) => match fs.rename_noreplace(&tmp, target) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(changed()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(changed(stamp_now(fs, target).ok().flatten())),
             Err(e) => return Err(Atomic::Fatal(io_err(target, "renaming into", e))),
         },
         // The file checked then: replaced only while it is still that file, unchanged.
         Some(e) => {
-            if !rename_allowed(e, stamp_now(fs, target)) {
-                return Err(changed());
+            let now = stamp_now(fs, target).map_err(Atomic::Fatal)?;
+            if !rename_allowed(e, now) {
+                return Err(changed(now));
             }
             replace(fs, &tmp, target)?;
         }
@@ -507,10 +541,11 @@ fn write_in_place(
     hook: Option<CommitGate<'_>>,
     expect: Expect,
 ) -> anyhow::Result<FileStamp> {
-    if let Some(e) = expect
-        && !rename_allowed(e, stamp_now(fs, target))
-    {
-        return Err(SaveError::Changed { path: target.to_path_buf(), written: false }.into());
+    if let Some(e) = expect {
+        let now = stamp_now(fs, target)?;
+        if !rename_allowed(e, now) {
+            return Err(SaveError::Changed { path: target.to_path_buf(), written: false, found: now }.into());
+        }
     }
     if let Some(h) = hook {
         // The bytes become visible as they are written: identify them first (one extra
@@ -540,20 +575,36 @@ fn write_in_place(
         if let Some(e) = expect {
             let now = file.meta().ok().map(|m| FileStamp::of_meta(&m));
             if !rename_allowed(e, now) {
-                return Err(SaveError::Changed { path: target.to_path_buf(), written: false }.into());
+                return Err(SaveError::Changed { path: target.to_path_buf(), written: false, found: now }.into());
             }
         }
-        if meta.is_file() {
-            file.set_len(0).map_err(|e| io_err(target, "truncating", e))?;
+        // From here on the file's old bytes are being destroyed.
+        let mut stamp = None;
+        let written: anyhow::Result<()> = (|| {
+            if meta.is_file() {
+                file.set_len(0).map_err(|e| io_err(target, "truncating", e))?;
+            }
+            let mut w = io::BufWriter::with_capacity(1 << 16, &mut *file);
+            body(&mut w).map_err(|e| io_err(target, "writing", e))?;
+            w.flush().map_err(|e| io_err(target, "writing", e))?;
+            drop(w);
+            // The stamp of the handle written through, taken right after the LAST WRITE
+            // and before the sync (which changes neither length nor time): a program that
+            // writes the same file while it is being synced — the file is visible under its
+            // name the whole time — makes the path's stamp differ from this one, and the
+            // document reads the file again (found by the model test).
+            stamp = file.meta().ok().map(|m| FileStamp::of_meta(&m));
+            if meta.is_file() {
+                file.sync().map_err(|e| io_err(target, "syncing", e))?;
+            }
+            Ok(())
+        })();
+        let now = stamp.or_else(|| file.meta().ok().map(|m| FileStamp::of_meta(&m)));
+        match written {
+            Ok(()) => now.ok_or_else(|| io_err(target, "reading metadata of", io::Error::other("no metadata"))),
+            // The file is neither the old nor the new one: said so, with what it is now.
+            Err(e) => Err(SaveError::PartialInPlace { path: target.to_path_buf(), why: format!("{e:#}"), now }.into()),
         }
-        let mut w = io::BufWriter::with_capacity(1 << 16, file);
-        body(&mut w).map_err(|e| io_err(target, "writing", e))?;
-        let mut file = w.into_inner().map_err(|e| io_err(target, "writing", e.into_error()))?;
-        if meta.is_file() {
-            file.sync().map_err(|e| io_err(target, "syncing", e))?;
-        }
-        // The stamp of the handle written through, after the sync.
-        file.meta().map(|m| FileStamp::of_meta(&m)).map_err(|e| io_err(target, "reading metadata of", e))
     })();
     if restore && let Err(e) = fs.set_writable(target, false, meta) {
         log::warn!("{}: could not restore permissions: {e}", target.display());

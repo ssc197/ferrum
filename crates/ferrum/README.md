@@ -360,10 +360,17 @@ conflicted or deleted documents and never shows a dialog; Save All skips conflic
 `will_save` participants: `lsp::format_on_save` (bounded 750 ms wait; the LSP calls
 `wb.resume_save(cx, doc)`), then trim trailing whitespace / final newline via
 `apply_edits(.., EditOrigin::SaveHook, ..)` → conflict check (manual saves of a document
-unresolved) → `docs.start_write` on a worker, which checks the file's identity before it
-writes and before the rename into place (`ferrum_text::save::Guard`; a mismatch is
-`SaveFailure::Changed`: the file is not touched, the text of the save is kept in
-`<name>.ferrum-kept`) → `StoreEvent::Saved { recorded }` (the save's own journal proof).
+changed on disk ask Overwrite / Compare / Cancel; the external change itself is only a
+notification — `disk.changed.<doc>`, Compare / Reload — never a dialog) →
+`docs.start_write` on a worker, which checks the file's identity before it writes and
+before the rename into place (`ferrum_text::save::Guard`; a mismatch is
+`SaveFailure::Changed { written, found }`: the file is not touched and nothing is left
+next to it — the text is the document's own, in its recovery data), passes its commit gate
+(a cancel before it stops the save; after it the save completes) → `StoreEvent::Saved
+{ recorded }` (the save's own journal proof; the document's believed stamp is the one of
+the handle the save wrote through). Everything goes through the effects seam
+(`ferrum_platform::vfs`, `docs::effects`), which `tests/lane_model.rs` replaces by an
+in-memory file system and a job queue to run the real workbench, store and journal.
 Save As to an existing path confirms the overwrite (Cancel is the default; when the
 document open there has unsaved changes the dialog says so) and closes the document open
 there. A save of a document deleted on disk recreates the file and clears `(deleted)`.
@@ -477,7 +484,7 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
 |---|---|---|
 | exact base match | "Restored unsaved changes to '<file>' from a previous session." (info; document dirty) | **Keep**, Discard (back to the disk text), Compare with Saved |
 | damaged journal | "Restored unsaved changes to '<file>' from a previous session. The recovery data was damaged: the last N change records could not be restored." (warning) | same |
-| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file changed on disk since. You can open them as a copy." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
+| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file on disk is not the one they were made to (it changed since, or a save of it was interrupted). You can open them as a copy." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
 | file deleted / renamed | "'<file>' no longer exists. Its unsaved changes from a previous session can be opened as a copy." | **Open Recovered Copy**, Discard |
 | another session too | "Another Ferrum session also had unsaved changes to '<file>'. They were not applied to the file; you can open them as a copy." | **Open Recovered Copy**, Discard |
 | moved (Save As / rename) | "Unsaved changes from a previous session belong to '<new>' (it was renamed or saved under that name). You can open them as a copy." | **Open Recovered Copy**, Discard |

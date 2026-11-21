@@ -99,8 +99,14 @@ pub struct Document {
     pub saving: Option<u64>,
     pub large: bool,
     pub hl: HighlightCache,
-    /// The file changed on disk while the buffer had unsaved changes.
+    /// What the document BELIEVES is on disk is `disk` — only ever the stamp of the file its
+    /// buffer was loaded from or wrote (a load, an applied reload / revert, its own save's
+    /// written handle). Observing that the file differs never changes `disk`: it sets this
+    /// flag ("changed on disk", with unsaved changes in the buffer) and `disk_now`.
     pub conflict: bool,
+    /// The stamp last OBSERVED on disk while it differs from `disk` (`None` with `conflict`:
+    /// no file was found). What an "Overwrite" answer is bound to.
+    pub disk_now: Option<DiskStamp>,
     /// Number of views showing this document.
     pub views: u32,
     pub edit_config: EditConfig,
@@ -343,6 +349,8 @@ pub struct SaveDone {
     pub token: Token,
     /// The journal's saved record of THIS save, once durable (length, hash): its own slot.
     pub recorded: Option<(u64, u128)>,
+    /// A failed write IN PLACE left the file with (part of) this save's bytes: its stamp.
+    pub partial: Option<DiskStamp>,
 }
 
 /// Why a save failed (the first two can be retried with an override).
@@ -360,7 +368,8 @@ pub enum SaveFailure {
     /// away, appeared where none was): it was NOT touched and nothing was left behind.
     /// `written`: found after the save's bytes had been written to its temp file (the file
     /// changed WHILE the save ran), not before anything was written.
-    Changed { written: bool },
+    /// `found`: what the save found at the path instead (`None`: no file).
+    Changed { written: bool, found: Option<DiskStamp> },
     /// The user cancelled the save before its point of no return: nothing was written to
     /// the file (never reported: the cancel already told the user).
     Cancelled,
@@ -371,7 +380,7 @@ impl SaveFailure {
         match e.downcast_ref::<SaveError>() {
             Some(SaveError::ReadOnly { .. }) => SaveFailure::ReadOnly,
             Some(SaveError::LossyEncoding { .. }) => SaveFailure::Lossy,
-            Some(SaveError::Changed { written, .. }) => SaveFailure::Changed { written: *written },
+            Some(SaveError::Changed { written, found, .. }) => SaveFailure::Changed { written: *written, found: found.map(stamp_from) },
             Some(SaveError::Aborted { .. }) => SaveFailure::Cancelled,
             _ => SaveFailure::Other(format!("{e:#}")),
         }
@@ -411,7 +420,13 @@ pub enum StoreEvent {
         /// The buffer version the read is for: the workbench applies it only while the
         /// document still has it.
         at: u64,
+        /// The stamp of the handle `new` was read through: what the document believes is on
+        /// disk once (and only when) `new` is its text.
+        stamp: Option<DiskStamp>,
     },
+    /// The "changed on disk" state of a document ended without its text being replaced (the
+    /// file is again the one the document believes).
+    ConflictCleared(DocId),
     /// "Revert File" was not applied: the document was edited while the file was being
     /// read. Its text and recovery data are kept; the user is told once.
     RevertStale(DocId),
@@ -437,6 +452,32 @@ pub enum StoreEvent {
     /// The remote file behind an open document is gone (stat after a watcher event or a
     /// reconnect): the buffer stays, marked deleted.
     RemoteDeleted(DocId),
+}
+
+impl StoreEvent {
+    /// The document the event is about.
+    pub fn doc(&self) -> DocId {
+        match self {
+            StoreEvent::Loaded(d)
+            | StoreEvent::LoadFailed(d, _)
+            | StoreEvent::SaveFailed(d, _)
+            | StoreEvent::RevertSkipped(d)
+            | StoreEvent::RevertStale(d)
+            | StoreEvent::RevertFailed(d, _)
+            | StoreEvent::ExternalConflict(d)
+            | StoreEvent::LoadedLossy(d)
+            | StoreEvent::RemoteDeleted(d)
+            | StoreEvent::ConflictCleared(d) => *d,
+            StoreEvent::Saved { doc, .. }
+            | StoreEvent::PrepareSave { doc, .. }
+            | StoreEvent::MoveReady { doc, .. }
+            | StoreEvent::Reloaded { doc, .. }
+            | StoreEvent::SavedElsewhere { doc, .. }
+            | StoreEvent::Recovered { doc, .. }
+            | StoreEvent::Duplicate { doc, .. }
+            | StoreEvent::Rebound { doc, .. } => *doc,
+        }
+    }
 }
 
 /// What the remote backend is doing for a request id.
@@ -561,7 +602,17 @@ pub struct DocStore {
     /// Remote keys as this window spells them -> the key an existing journal was written
     /// under (another case of the distribution name): journals are found by lookup.
     pub remote_key_alias: HashMap<String, String>,
+    /// The commit gate of each local write in flight (its lane operation): cancelling a
+    /// write goes through it — see [`DocStore::cancel_lane`].
+    write_gates: HashMap<DocId, (Token, Arc<std::sync::atomic::AtomicU8>)>,
 }
+
+/// States of a write's commit gate: the worker moves it from OPEN to COMMITTED right before
+/// the new bytes become the file (its point of no return); a cancel moves it from OPEN to
+/// CANCELLED — whoever is first wins.
+const GATE_OPEN: u8 = 0;
+const GATE_COMMITTED: u8 = 1;
+const GATE_CANCELLED: u8 = 2;
 
 /// Normalize a path for identity: canonical if it exists, else its canonical parent
 /// joined with the file name (so a file created later keeps the same identity), else
@@ -719,7 +770,7 @@ fn load_file(fx: &dyn effects::Effects, path: &Path, journal: Option<&Path>) -> 
 }
 
 fn stamp_from_remote(s: ferrum_remote::DiskStamp) -> DiskStamp {
-    DiskStamp { mtime: s.mtime, len: s.len, id: None }
+    DiskStamp { mtime: s.mtime, len: s.len, id: s.id }
 }
 
 fn edit_config(lang: &Language) -> EditConfig {
@@ -780,6 +831,7 @@ impl DocStore {
             deferred: Vec::new(),
             next_token: 0,
             remote_key_alias: HashMap::new(),
+            write_gates: HashMap::new(),
         }
     }
 
@@ -845,6 +897,7 @@ impl DocStore {
                 large: false,
                 hl: HighlightCache::default(),
                 conflict: false,
+                disk_now: None,
                 views: 0,
                 edit_config: EditConfig::default(),
                 virtual_name: None,
@@ -1072,10 +1125,6 @@ impl DocStore {
                 Req::Reload | Req::Revert { .. } if !ready => self.finish_op(id, token),
                 Req::Reload => self.begin_read(id, token, false),
                 Req::Revert { at } => match lane::revert_start(dirty, version, at) {
-                    lane::RevertStart::NoOp => {
-                        out.push(StoreEvent::RevertSkipped(id));
-                        self.finish_op(id, token);
-                    }
                     lane::RevertStart::Stale => {
                         out.push(StoreEvent::RevertStale(id));
                         self.finish_op(id, token);
@@ -1083,7 +1132,7 @@ impl DocStore {
                     lane::RevertStart::Read => self.begin_read(id, token, true),
                 },
                 Req::Save(s) if s.direct => {
-                    if let Err(e) = self.start_write(id, token, s.opts, None, s.overwrite) {
+                    if let Err(e) = self.start_write(id, token, s.opts, None, s.overwrite, s.overwrite_of) {
                         out.push(StoreEvent::SaveFailed(id, e));
                     }
                 }
@@ -1115,6 +1164,9 @@ impl DocStore {
         if writing && let Some(d) = self.docs.get_mut(&id) {
             d.saving = None;
         }
+        if self.write_gates.get(&id).is_some_and(|g| g.0 == token) {
+            self.write_gates.remove(&id);
+        }
     }
 
     /// Is `token` the head of the lane of `id`?
@@ -1122,18 +1174,101 @@ impl DocStore {
         self.lanes.get(&id).and_then(Lane::head_token) == Some(token)
     }
 
-    /// Cancel everything on the lane of `id` (the document closes, or the user chose not to
-    /// wait for a stuck operation): queued requests are returned; the running one is
-    /// abandoned — its late answer is ignored (a write already on its way still lands on
-    /// disk; nothing is marked clean for it).
+    /// Cancel everything on the lane of `id` (the user chose not to wait): the requests
+    /// that will NOT run are returned. A local write is cancelled through its commit gate
+    /// Before its point of no return it stops there — its temp file is
+    /// removed, the file is never touched, its late answer is ignored; PAST that point
+    /// (the new bytes are, or are about to be, the file) it is not cancelled: it stays the
+    /// head, completes, and is reported as saved — it is not among the returned requests.
+    /// (A remote write has no such gate: it is abandoned; its outcome is found by the next
+    /// look at the file.)
     pub fn cancel_lane(&mut self, id: DocId) -> Vec<Req> {
-        let Some(mut l) = self.lanes.remove(&id) else { return Vec::new() };
-        if let Some(d) = self.docs.get_mut(&id) {
-            d.saving = None;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(l) = self.lanes.get_mut(&id) else { return Vec::new() };
+        let mut v: Vec<Req> = Vec::new();
+        let head = l.head_token();
+        let committed = l.head.as_ref().is_some_and(|h| h.phase == Phase::Write)
+            && self.write_gates.get(&id).is_some_and(|(t, g)| Some(*t) == head && g.compare_exchange(GATE_OPEN, GATE_CANCELLED, SeqCst, SeqCst).is_err());
+        // Looking at the file after an external change is not an operation of the user's:
+        // a re-read is never cancelled (found by the model test: a cancelled re-read left
+        // the document "clean" with a text that was no longer the file's).
+        let reading = l.head.as_ref().is_some_and(|h| h.req == Req::Reload);
+        if !committed && !reading {
+            if let Some(h) = l.head.take() {
+                v.push(h.req);
+            }
+            self.write_gates.remove(&id);
+            if let Some(d) = self.docs.get_mut(&id) {
+                d.saving = None;
+            }
         }
-        let mut v: Vec<Req> = l.head.take().map(|h| h.req).into_iter().collect();
-        v.extend(l.cancel_queued().into_iter().map(|x| x.1));
+        let mut rereads = Vec::new();
+        for (t, r) in l.cancel_queued() {
+            if r == Req::Reload {
+                rereads.push((t, r));
+            } else {
+                v.push(r);
+            }
+        }
+        // A re-read dropped in favour of a save that is now cancelled is asked for again.
+        if l.take_recheck() && rereads.is_empty() && !reading && !l.has_save() {
+            self.next_token += 1;
+            rereads.push((self.next_token, Req::Reload));
+        }
+        l.queue.extend(rereads);
+        if l.is_empty() {
+            self.lanes.remove(&id);
+        }
         v
+    }
+
+    /// The pending saves of `id` are cancelled (the user confirmed deleting its file: a save
+    /// asked for before must not bring the file back): queued ones, one being
+    /// prepared, a write that has not passed its commit gate. A write past it completes
+    /// (what follows on the lane — the delete — waits for it). Returns whether a save that
+    /// was being prepared was cancelled (the caller drops its preparation state).
+    pub fn cancel_saves(&mut self, id: DocId) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(l) = self.lanes.get_mut(&id) else { return false };
+        l.queue.retain(|(_, r)| !r.is_save());
+        l.recheck = false;
+        let mut preparing = false;
+        if let Some(h) = l.head.as_ref().filter(|h| h.req.is_save()) {
+            let token = h.token;
+            let cancel = match h.phase {
+                Phase::Write => !self.write_gates.get(&id).is_some_and(|(t, g)| *t == token && g.compare_exchange(GATE_OPEN, GATE_CANCELLED, SeqCst, SeqCst).is_err()),
+                _ => {
+                    preparing = true;
+                    true
+                }
+            };
+            if cancel {
+                l.head = None;
+                self.write_gates.remove(&id);
+                if let Some(d) = self.docs.get_mut(&id) {
+                    d.saving = None;
+                }
+            }
+        }
+        if l.is_empty() {
+            self.lanes.remove(&id);
+        }
+        preparing
+    }
+
+    /// Drop what is QUEUED on every lane (not what is running): the user decided to quit
+    /// without saving — nothing more starts.
+    pub fn cancel_queued_all(&mut self) {
+        for l in self.lanes.values_mut() {
+            l.queue.retain(|(_, r)| *r == Req::Reload);
+            l.recheck = false;
+        }
+        self.lanes.retain(|_, l| !l.is_empty());
+    }
+
+    /// The write at the head of the lane of `id` is past its point of no return.
+    pub fn write_committed(&self, id: DocId) -> bool {
+        self.write_gates.get(&id).is_some_and(|(_, g)| g.load(std::sync::atomic::Ordering::SeqCst) == GATE_COMMITTED)
     }
 
     /// Save participants changed the buffer of `id` from version `from` to `to` while its
@@ -1318,21 +1453,22 @@ impl DocStore {
         let l = self.lanes.entry(id).or_default();
         l.push(token, Req::Save(SaveReq { opts, direct: true, ..SaveReq::new(lane::SaveKind::Manual) }));
         l.next(version);
-        self.start_write(id, token, opts, journal, path.is_some())
+        self.start_write(id, token, opts, journal, path.is_some(), None)
     }
 
     /// Start the write of the save `token`, the head of the lane of `id`, from the
     /// document's state NOW (snapshot, bound path, the file identity it believes). The
     /// worker checks the file's identity before it writes and again right before the new
     /// bytes become the file ([`ferrum_text::save::Guard`]); `overwrite`: the user chose to
-    /// replace whatever is there. On Err the operation is ended.
-    pub fn start_write(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool) -> Result<(), SaveFailure> {
+    /// replace the file — `overwrite_of`: the one they were shown (`None`: whatever is
+    /// there). On Err the operation is ended.
+    pub fn start_write(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool, overwrite_of: Option<Option<ferrum_text::FileStamp>>) -> Result<(), SaveFailure> {
         let r = if !self.is_head(id, token) {
             Err(SaveFailure::Other("the save was cancelled".into()))
         } else if self.docs.get(&id).is_some_and(|d| d.remote.is_some()) {
-            self.start_remote_save(id, token, opts, journal)
+            self.start_remote_save(id, token, opts, journal, overwrite, overwrite_of)
         } else {
-            self.start_local_save(id, token, opts, journal, overwrite)
+            self.start_local_save(id, token, opts, journal, overwrite, overwrite_of)
         };
         match &r {
             Ok(()) => {
@@ -1345,7 +1481,7 @@ impl DocStore {
         r
     }
 
-    fn start_local_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool) -> Result<(), SaveFailure> {
+    fn start_local_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool, overwrite_of: Option<Option<ferrum_text::FileStamp>>) -> Result<(), SaveFailure> {
         let Some(d) = self.docs.get_mut(&id) else {
             return Err(SaveFailure::Other("no such document".into()));
         };
@@ -1358,9 +1494,11 @@ impl DocStore {
             .map_err(|e| SaveFailure::from_err(&e))?;
         let allowed_lossy = opts.allow_lossy;
         // The conflict check against the file's identity as the document believes it.
-        let opts = opts.with_guard(d.disk.map(|s| s.file_stamp()), overwrite);
+        let opts = opts.with_guard_of(d.disk.map(|s| s.file_stamp()), overwrite, overwrite_of);
         d.saving = Some(snap.state_id);
         let path_gen = d.path_gen;
+        let gate = Arc::new(std::sync::atomic::AtomicU8::new(GATE_OPEN));
+        self.write_gates.insert(id, (token, gate.clone()));
         let tx = self.save_tx.clone();
         let waker = self.waker.clone();
         self.in_flight += 1;
@@ -1375,21 +1513,32 @@ impl DocStore {
             // The crash journal records the save (durably) right before the new bytes become
             // the file: see `journal::SaveHook`.
             let written = std::cell::Cell::new(None);
+            // The commit gate: a cancelled save stops here (nothing recorded, the temp file
+            // removed, the file untouched); once it is passed the save completes.
             let hook = |w: &ferrum_text::WrittenBytes| {
+                use std::sync::atomic::Ordering::SeqCst;
+                if gate.load(SeqCst) == GATE_CANCELLED {
+                    return false;
+                }
                 written.set(Some(*w));
                 if let Some(j) = &journal {
                     j.record(w, &snap);
                 }
-                true
+                gate.compare_exchange(GATE_OPEN, GATE_COMMITTED, SeqCst, SeqCst).is_ok()
             };
-            let result = snap
-                .write_on(fs, &opts, Some(&hook))
-                .map_err(|e| SaveFailure::from_err(&e))
-                .and_then(|_| {
-                    fs.metadata(&snap.path)
-                        .map(|m| stamp_of(&m))
-                        .map_err(|e| SaveFailure::Other(e.to_string()))
-                });
+            // The stamp the document will believe is the one of the handle this save
+            // wrote through — never a stat of the path afterwards (which could already be
+            // another program's write).
+            let (result, partial) = match snap.write_on(fs, &opts, Some(&hook)) {
+                Ok(s) => (Ok(stamp_from(s)), None),
+                Err(e) => {
+                    let partial = match e.downcast_ref::<SaveError>() {
+                        Some(SaveError::PartialInPlace { now, .. }) => now.map(stamp_from),
+                        _ => None,
+                    };
+                    (Err(SaveFailure::from_err(&e)), partial)
+                }
+            };
             if result.is_ok() {
                 crate::journal::faults::hit("save.afterRename");
             }
@@ -1406,6 +1555,7 @@ impl DocStore {
                 target: Some(HostPath::Local(snap.path.clone())),
                 token,
                 recorded: journal.as_ref().and_then(|j| j.proof()),
+                partial,
             });
             waker();
         }));
@@ -1509,8 +1659,8 @@ impl DocStore {
                         Req::Revert { at } => Some(at),
                         _ => None,
                     };
+                    let gone = self.docs.get(&id).and_then(|d| d.path()).is_some_and(|p| missing(self.fx.fs(), p));
                     let Some(d) = self.docs.get_mut(&id) else { continue };
-                    let gone = d.path().is_some_and(|p| missing(self.fx.fs(), p));
                     let l = match res {
                         Ok(l) => l,
                         Err(e) => {
@@ -1536,18 +1686,42 @@ impl DocStore {
                         continue;
                     }
                     d.disk_readonly = l.readonly;
+                    // A file is there (again): the document is not "deleted on disk".
+                    if !gone {
+                        d.deleted_on_disk = false;
+                    }
+                    // The believed stamp (`d.disk`) is set only where the buffer's text IS the
+                    // text read: here when it already is, else by the workbench when it
+                    // applied `Reloaded` (`Workbench::apply_disk_text`).
                     // "Revert File": the file as it is now replaces the document — the document
                     // AS IT WAS WHEN REVERT WAS PRESSED: typed since, nothing is replaced.
                     if let Some(at) = revert_at {
-                        if lane::revert_landed(d.buffer.version(), at) {
-                            d.disk = l.stamp;
-                            d.deleted_on_disk = false;
-                            d.save_uncertain = None;
-                            self.pending_reload.remove(&id);
-                            self.pending_ident.remove(&id);
-                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: true, at });
-                        } else {
-                            out.push(StoreEvent::RevertStale(id));
+                        match lane::revert_landing(d.is_dirty(), d.buffer.version(), at) {
+                            lane::RevertLanded::Apply => {
+                                d.save_uncertain = None;
+                                out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: true, at, stamp: l.stamp });
+                            }
+                            // No unsaved changes: nothing to discard (the press is
+                            // forgotten); the file's text replaces the buffer when it
+                            // differs — whatever the stamps said.
+                            lane::RevertLanded::Refresh => {
+                                out.push(StoreEvent::RevertSkipped(id));
+                                if l.text.is_some() && l.text == Some(TextIdent::of(d.buffer.rope())) {
+                                    // The buffer holds exactly what this handle read.
+                                    d.disk = l.stamp;
+                                    d.disk_ident = l.ident;
+                                    d.disk_text = l.text;
+                                    d.conflict = false;
+                                    d.disk_now = None;
+                                    self.pending_reload.remove(&id);
+                                    self.pending_ident.remove(&id);
+                                    out.push(StoreEvent::ConflictCleared(id));
+                                } else {
+                                    let at = d.buffer.version();
+                                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at, stamp: l.stamp });
+                                }
+                            }
+                            lane::RevertLanded::Stale => out.push(StoreEvent::RevertStale(id)),
                         }
                         continue;
                     }
@@ -1557,7 +1731,7 @@ impl DocStore {
                     let facts = lane::ReloadFacts {
                         same_stamp: d.disk == l.stamp,
                         resolves_uncertain: resolves,
-                        dirty: d.buffer.is_dirty(),
+                        dirty: d.is_dirty(),
                         conflict: d.conflict,
                         version_at_read: head.version,
                         version: d.buffer.version(),
@@ -1570,14 +1744,27 @@ impl DocStore {
                             d.disk_text = text.or(l.text);
                             d.buffer.mark_saved(state);
                             d.conflict = false;
+                            d.disk_now = None;
                             d.deleted_on_disk = false;
                             out.push(StoreEvent::Saved { doc: id, recorded });
                         }
-                        lane::ReloadLanded::Unchanged => {} // our own save, or nothing changed
+                        // Our own save, or nothing changed — or the file is again the one
+                        // the document believes: a "changed on disk" state is over.
+                        lane::ReloadLanded::Unchanged => {
+                            if d.conflict {
+                                d.conflict = false;
+                                d.disk_now = None;
+                                self.pending_reload.remove(&id);
+                                self.pending_ident.remove(&id);
+                                out.push(StoreEvent::ConflictCleared(id));
+                            }
+                        }
                         lane::ReloadLanded::Conflict { ask } => {
-                            // Keep the newest disk text; ask only once per conflict.
+                            // Keep the newest disk text; tell only once per conflict. What
+                            // the document BELIEVES (`d.disk`) is not touched: its buffer was
+                            // not loaded from this file.
                             d.conflict = true;
-                            d.disk = l.stamp;
+                            d.disk_now = l.stamp;
                             self.pending_reload.insert(id, l.buffer);
                             self.pending_ident.insert(id, l.ident);
                             if ask {
@@ -1589,9 +1776,7 @@ impl DocStore {
                             self.request_quiet(id, Req::Reload);
                         }
                         lane::ReloadLanded::Replace => {
-                            d.disk = l.stamp;
-                            d.deleted_on_disk = false;
-                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at: head.version });
+                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at: head.version, stamp: l.stamp });
                         }
                     }
                 }
@@ -1611,6 +1796,9 @@ impl DocStore {
             // marked for it (the next save's identity check sees the file as it is).
             if !self.is_head(s.doc, s.token) {
                 continue;
+            }
+            if self.write_gates.get(&s.doc).is_some_and(|g| g.0 == s.token) {
+                self.write_gates.remove(&s.doc);
             }
             let Some(d) = self.docs.get_mut(&s.doc) else {
                 self.lanes.remove(&s.doc);
@@ -1638,8 +1826,11 @@ impl DocStore {
                     if s.allowed_lossy {
                         d.buffer.clear_lossy();
                     }
+                    // What the document believes is on disk: what this save WROTE (the stamp
+                    // of its written handle; remote: the server's, taken the same way).
                     d.disk = Some(stamp);
                     d.conflict = false;
+                    d.disk_now = None;
                     // Saving recreated a file that was deleted on disk.
                     d.deleted_on_disk = false;
                     d.autosave_skipped = None;
@@ -1669,8 +1860,23 @@ impl DocStore {
                 Err(e) => {
                     // The file is not the one the save was prepared for: look at it again
                     // (a dirty document then gets the "changed on disk" state).
-                    reread = matches!(e, SaveFailure::Changed { .. });
-                    let _ = stamp_from;
+                    // The file is not the one the document believes: observed by the save's
+                    // worker (the believed stamp stays; what an Overwrite is bound to).
+                    if let SaveFailure::Changed { found, .. } = &e {
+                        reread = true;
+                        d.disk_now = *found;
+                    }
+                    // A write in place that failed half-way: the file holds what THIS save
+                    // wrote of the document (part of its bytes) — that, not the old file, is
+                    // what is on disk now, so the next save replaces it without a false
+                    // "changed on disk". Nothing is clean.
+                    if let Some(p) = s.partial {
+                        d.disk = Some(p);
+                        d.disk_text = None;
+                        // No state of the buffer is known to be the file any more (also
+                        // not the one it was loaded from: Undo back to it is NOT "saved").
+                        d.buffer.mark_unsaved();
+                    }
                     if let (SaveFailure::RemoteIncomplete { maybe_written: true, .. }, Some(u)) = (&e, d.save_uncertain.as_mut()) {
                         u.3 = s.recorded;
                     }
@@ -1682,7 +1888,13 @@ impl DocStore {
                     l.recheck = false;
                 }
                 l.finish(s.token);
-                if (reread || l.take_recheck()) && !l.has_save() {
+                // A re-read that is owed (dropped for this save, or asked for by its
+                // outcome) is asked for now — or stays owed while another save is queued
+                // (found by the model test: it was forgotten there, and when that second
+                // save was then cancelled the external change was never looked at).
+                if l.has_save() {
+                    l.recheck |= reread;
+                } else if reread || l.take_recheck() {
                     self.next_token += 1;
                     l.push(self.next_token, Req::Reload);
                 }
@@ -1718,6 +1930,7 @@ impl DocStore {
         let ident = self.pending_ident.remove(&id).flatten();
         let d = self.docs.get_mut(&id)?;
         d.conflict = false;
+        d.disk_now = None;
         if reload {
             if pending.is_some() {
                 d.disk_ident = ident;
@@ -1758,6 +1971,10 @@ impl DocStore {
         self.pending_reload.remove(&id);
         self.pending_ident.remove(&id);
         self.lanes.remove(&id);
+        // A write of it still in flight stops at its gate (unless it is past it).
+        if let Some((_, g)) = self.write_gates.remove(&id) {
+            let _ = g.compare_exchange(GATE_OPEN, GATE_CANCELLED, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Remote paths of every open remote document.
@@ -1840,9 +2057,9 @@ impl DocStore {
     /// failed first (nothing waits forever).
     pub fn attach_remote(&mut self, conn: &ferrum_remote::Connection, generation: u64, ident: RemoteIdent) {
         self.detach_remote("the connection was replaced");
-        let capable = conn.server_has(ferrum_remote_proto_caps::SAVE_TWO_PHASE) && conn.server_has(ferrum_remote_proto_caps::DOC_IDENTITY);
+        let capable = conn.server_has(ferrum_remote_proto_caps::SAVE_TWO_PHASE) && conn.server_has(ferrum_remote_proto_caps::DOC_IDENTITY) && conn.server_has(ferrum_remote_proto_caps::SAVE_GUARD);
         if !capable {
-            log::warn!("remote: the server lacks the two-phase save / document identity: remote documents are read-only");
+            log::warn!("remote: the server lacks the two-phase save / document identity / save guard: remote documents are read-only");
         }
         let docs = ferrum_remote::RemoteDocs::new(conn, self.waker.clone());
         let watcher = ferrum_remote::RemoteWatcher::new(conn, self.waker.clone());
@@ -1899,6 +2116,7 @@ impl DocStore {
                         target: Some(HostPath::Remote(path)),
                         token,
                         recorded: None,
+                        partial: None,
                     });
                     self.in_flight += 1; // drained (and decremented) by `poll`
                 }
@@ -2059,7 +2277,7 @@ impl DocStore {
         self.in_flight += 1;
     }
 
-    fn start_remote_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
+    fn start_remote_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool, overwrite_of: Option<Option<ferrum_text::FileStamp>>) -> Result<(), SaveFailure> {
         let label = self.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
         let Some(d) = self.docs.get_mut(&id) else {
             return Err(SaveFailure::Other("no such document".into()));
@@ -2075,6 +2293,9 @@ impl DocStore {
         }
         let snap = d.buffer.content_snapshot_with(&opts, &path.display()).map_err(|e| SaveFailure::from_err(&e))?;
         let allowed_lossy = opts.allow_lossy;
+        // The same identity guard as a local save, checked BY THE SERVER (where
+        // the file is): what this document believes is on disk travels with the save.
+        let opts = opts.with_guard_of(d.disk.map(|s| s.file_stamp()), overwrite, overwrite_of);
         d.saving = Some(snap.state_id);
         let path_gen = d.path_gen;
         let written = Arc::new(Mutex::new(None));
@@ -2183,6 +2404,8 @@ impl DocStore {
                                 ferrum_remote::SaveFailure::Timeout => SaveFailure::RemoteIncomplete { why: "the WSL server did not answer in time".into(), maybe_written: committed },
                                 ferrum_remote::SaveFailure::Disconnected(why) => SaveFailure::RemoteIncomplete { why: format!("the connection was lost ({why})"), maybe_written: committed },
                                 ferrum_remote::SaveFailure::Other(m) => SaveFailure::Other(m),
+                                // The server's guard refused: the normal "changed on disk" flow.
+                                ferrum_remote::SaveFailure::Changed { written, found } => SaveFailure::Changed { written, found: found.map(stamp_from_remote) },
                             })
                         }
                         _ => Err(SaveFailure::Other("unexpected answer".into())),
@@ -2193,7 +2416,7 @@ impl DocStore {
                         result
                     };
                     let text = if result.is_ok() { text } else { None };
-                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text, path_gen, target: Some(HostPath::Remote(path)), token, recorded });
+                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text, path_gen, target: Some(HostPath::Remote(path)), token, recorded, partial: None });
                     self.in_flight += 1;
                 }
                 (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {
@@ -2258,8 +2481,9 @@ impl DocStore {
         if let Some(d) = self.docs.get_mut(&id)
             && !d.deleted_on_disk
         {
+            // (Observed, not believed: `d.disk` stays the stamp of the file the buffer came
+            // from; a save then creates the file without ever replacing one that appears.)
             d.deleted_on_disk = true;
-            d.disk = None;
             out.push(StoreEvent::RemoteDeleted(id));
         }
     }
@@ -2288,6 +2512,7 @@ impl DocStore {
 /// Capability names (re-exported here so the store does not depend on the proto crate).
 mod ferrum_remote_proto_caps {
     pub const SAVE_TWO_PHASE: &str = "save-two-phase";
+    pub const SAVE_GUARD: &str = "save-guard";
     pub const DOC_IDENTITY: &str = "doc-identity";
 }
 
@@ -2366,7 +2591,7 @@ mod tests {
                 match e {
                     StoreEvent::PrepareSave { doc, token, req } => {
                         order.push("save prepared");
-                        store.start_write(doc, token, req.opts, None, req.overwrite).unwrap();
+                        store.start_write(doc, token, req.opts, None, req.overwrite, req.overwrite_of).unwrap();
                     }
                     StoreEvent::Reloaded { doc, new, revert: true, .. } => {
                         order.push("revert landed");
@@ -2429,7 +2654,7 @@ mod tests {
         store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual)));
         let ev = store.pump();
         let [StoreEvent::PrepareSave { token, req, .. }] = ev.as_slice() else { panic!("the first save is prepared at once") };
-        store.start_write(id, *token, req.opts, None, false).unwrap();
+        store.start_write(id, *token, req.opts, None, false, None).unwrap();
         // While it is being written: type, save again, and press Revert.
         store.get_mut(id).unwrap().buffer.edit(&[(0..0, "NEWEST ")]);
         assert!(matches!(store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual))), Pushed::Queued(_)));
@@ -2492,7 +2717,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             let _ = rx.recv_timeout(Duration::from_millis(200));
         };
-        assert_eq!(failure, SaveFailure::Changed { written: false });
+        assert!(matches!(failure, SaveFailure::Changed { written: false, found: Some(_) }), "{failure:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new!\n", "the new file is untouched");
         assert!(store.get(id).unwrap().is_dirty());
     }

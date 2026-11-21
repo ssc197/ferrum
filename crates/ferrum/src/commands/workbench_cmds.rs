@@ -182,14 +182,8 @@ fn delete_file(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let trash = wb.settings.get_bool("files.enableTrash");
     // Folder or file: what the tree listed (never a local disk call for a remote path).
     let dir = wb.workspace.as_ref().and_then(|w| w.tree.entry_is_dir(&p)).or_else(|| p.as_local().map(Path::is_dir)).unwrap_or(false);
-    let doit = move |wb: &mut Workbench, _cx: &mut Cx| {
-        if let Some(ws) = wb.workspace.as_mut() {
-            if trash {
-                ws.tree.delete(&p);
-            } else {
-                ws.tree.delete_permanently(&p);
-            }
-        }
+    let doit = move |wb: &mut Workbench, cx: &mut Cx| {
+        wb.request_delete(cx, &p, crate::docs::lane::MoveExec::Tree);
     };
     let what = if dir { format!("'{name}' and its contents") } else { format!("'{name}'") };
     if trash && !wb.editor.confirm_delete {

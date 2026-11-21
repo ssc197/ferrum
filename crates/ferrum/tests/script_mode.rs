@@ -62,7 +62,7 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "warn")
         );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -406,7 +406,7 @@ fn the_app_owns_a_single_inotify_instance() {
         .arg("--script")
         .arg(&script)
         .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "error")
         .spawn()
         .expect("spawn ferrum");
@@ -436,7 +436,7 @@ fn run_deadline(e: &Env, script: &str, args: &[&str], secs: u64) -> (i32, String
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "warn")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -516,17 +516,17 @@ fn horizontal_autoscroll_stops_at_the_end_of_the_line() {
     assert!(st["active"]["scrollX"].as_f64().unwrap_or(0.0) > 0.0, "it did scroll: {}", st["active"]["scrollX"]);
 }
 
-/// A dialog that appears during a BACKGROUND wake mid-drag (an
-/// external change of the dirty file) clears the drag and stops the autoscroll timer at
-/// once, not at the next input event.
+/// A dialog that appears during a BACKGROUND wake mid-drag (the
+/// question of a Save whose worker found the file changed on disk) clears the drag and stops
+/// the autoscroll timer at once, not at the next input event.
 #[test]
 fn a_dialog_appearing_during_a_wake_clears_the_drag() {
     let e = env();
     let f = e.ws.join("long.txt");
     std::fs::write(&f, "line\n".repeat(300)).unwrap();
     let script = format!(
-        "settle\ntype x\nmousedown 600 300\nmousemove 600 790\nassert-state /drag true\nassert-state /autoscrollTimer true\n\
-         write-file {} external\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+        "settle\ntype x\nwrite-file {} external\\n\nkey ctrl+s\nmousedown 600 300\nmousemove 600 790\nassert-state /drag true\nassert-state /autoscrollTimer true\n\
+         wait-for 5000 /modal/message contains \"changed on disk\"\n\
          assert-state /drag false\nassert-state /autoscrollTimer false\nmouseup 600 790\nkey escape",
         p(&f)
     );

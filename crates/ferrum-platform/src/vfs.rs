@@ -107,6 +107,8 @@ pub trait Vfs: Send + Sync {
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_file(&self, p: &Path) -> io::Result<()>;
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// Remove a file, or a folder with everything below it.
+    fn remove_all(&self, p: &Path) -> io::Result<()>;
     fn sync_dir(&self, p: &Path);
     /// Copy the bytes of `from` into the open file `to` (the last-resort no-replace rename).
     fn copy_into(&self, from: &Path, to: &mut dyn VFile) -> io::Result<()>;
@@ -299,6 +301,9 @@ impl Vfs for OsFs {
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         std::fs::create_dir_all(p)
     }
+    fn remove_all(&self, p: &Path) -> io::Result<()> {
+        if std::fs::symlink_metadata(p)?.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
+    }
     fn sync_dir(&self, p: &Path) {
         #[cfg(unix)]
         if let Ok(d) = std::fs::File::open(p) {
@@ -385,6 +390,12 @@ pub mod mem {
         pub was: Option<u64>,
         /// Done through the [`Vfs`] interface (the application), not by `ext_*`.
         pub app: bool,
+        /// The bytes that were there before (a replace or an in-place rewrite by the
+        /// application): what the audit of "never replaces text the user did not see" reads.
+        pub old: Option<Vec<u8>>,
+        /// The bytes the application put there (a rename into place: the moved file's bytes
+        /// at that moment).
+        pub new: Option<Vec<u8>>,
     }
 
     #[derive(Clone, Debug)]
@@ -518,7 +529,7 @@ pub mod mem {
                         self.dirs.insert(if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) });
                     }
                 }
-                self.log.push(Change { kind: ChangeKind::Rename, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino: 0, was: None, app });
+                self.log.push(Change { kind: ChangeKind::Rename, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino: 0, was: None, app, old: None, new: None });
                 return Ok(());
             }
             let Some(src) = self.names.get(from).cloned() else { return Err(nf()) };
@@ -539,7 +550,9 @@ pub mod mem {
             self.names.remove(from);
             let ino = if let Name::File(i) = &src { *i } else { 0 };
             self.names.insert(to.to_path_buf(), src);
-            self.log.push(Change { kind: if was.is_some() { ChangeKind::Replace } else { ChangeKind::Rename }, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino, was, app });
+            let old = was.filter(|_| app).and_then(|w| self.nodes.get(&w)).map(|n| n.data.clone());
+            let new = Some(ino).filter(|i| app && *i != 0).and_then(|i| self.nodes.get(&i)).map(|n| n.data.clone());
+            self.log.push(Change { kind: if was.is_some() { ChangeKind::Replace } else { ChangeKind::Rename }, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino, was, app, old, new });
             Ok(())
         }
     }
@@ -632,13 +645,13 @@ pub mod mem {
                         n.data = data.to_vec();
                         n.mtime = t;
                     }
-                    s.log.push(Change { kind: ChangeKind::Rewrite, path: p, from: None, ino, was: Some(ino), app: false });
+                    s.log.push(Change { kind: ChangeKind::Rewrite, path: p, from: None, ino, was: Some(ino), app: false, old: None, new: None });
                     ino
                 }
                 None => {
                     let ino = s.new_file(data.to_vec());
                     s.names.insert(p.clone(), Name::File(ino));
-                    s.log.push(Change { kind: ChangeKind::Create, path: p, from: None, ino, was: None, app: false });
+                    s.log.push(Change { kind: ChangeKind::Create, path: p, from: None, ino, was: None, app: false, old: None, new: None });
                     ino
                 }
             }
@@ -655,7 +668,7 @@ pub mod mem {
             }
             let ino = s.new_file(data.to_vec());
             s.names.insert(p.to_path_buf(), Name::File(ino));
-            s.log.push(Change { kind: if was.is_some() { ChangeKind::Replace } else { ChangeKind::Create }, path: p.to_path_buf(), from: None, ino, was, app: false });
+            s.log.push(Change { kind: if was.is_some() { ChangeKind::Replace } else { ChangeKind::Create }, path: p.to_path_buf(), from: None, ino, was, app: false, old: None, new: None });
             ino
         }
         /// `mv from to` (replaces a file at `to`; folders move with everything below).
@@ -667,7 +680,7 @@ pub mod mem {
             match s.names.remove(p) {
                 Some(Name::File(i)) => {
                     s.unlink(i);
-                    s.log.push(Change { kind: ChangeKind::Remove, path: p.to_path_buf(), from: None, ino: 0, was: Some(i), app: false });
+                    s.log.push(Change { kind: ChangeKind::Remove, path: p.to_path_buf(), from: None, ino: 0, was: Some(i), app: false, old: None, new: None });
                     true
                 }
                 Some(Name::Link(_)) => true,
@@ -716,6 +729,10 @@ pub mod mem {
             let s = self.st();
             s.ino(p).and_then(|i| s.nodes.get(&i)).map(|n| n.data.clone())
         }
+        /// The bytes of the file with identity `ino` (also after its last name is gone).
+        pub fn read_ino(&self, ino: u64) -> Option<Vec<u8>> {
+            self.st().nodes.get(&ino).map(|n| n.data.clone())
+        }
         pub fn stat(&self, p: &Path) -> Option<Meta> {
             let s = self.st();
             s.ino(p).and_then(|i| s.meta_of(i).ok())
@@ -738,19 +755,40 @@ pub mod mem {
         fs: MemFs,
         ino: u64,
         path: PathBuf,
+        /// An existing file opened for writing: its first change is logged as a rewrite
+        /// (with the bytes that were there); merely opening it (a permission probe) is not.
+        rewrite_logged: bool,
+    }
+
+    impl MemFile {
+        fn log_rewrite(&mut self, s: &mut State) {
+            if !self.rewrite_logged {
+                self.rewrite_logged = true;
+                let old = s.nodes.get(&self.ino).map(|n| n.data.clone());
+                s.log.push(Change { kind: ChangeKind::Rewrite, path: self.path.clone(), from: None, ino: self.ino, was: Some(self.ino), app: true, old, new: None });
+            }
+        }
     }
 
     impl io::Write for MemFile {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.fs.gate(OpKind::Write, &self.path, None)?;
-            let mut s = self.fs.st();
+            let fs = self.fs.clone();
+            let mut s = fs.st();
             if s.full {
                 return Err(io::Error::from(io::ErrorKind::StorageFull));
             }
+            self.log_rewrite(&mut s);
             let t = s.stamp();
             let n = s.nodes.get_mut(&self.ino).ok_or_else(nf)?;
             n.data.extend_from_slice(buf);
             n.mtime = t;
+            // (The audit log knows what an in-place rewrite put there.)
+            let data = n.data.clone();
+            let ino = self.ino;
+            if let Some(c) = s.log.iter_mut().rev().find(|c| c.app && c.kind == ChangeKind::Rewrite && c.ino == ino) {
+                c.new = Some(data);
+            }
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -767,7 +805,9 @@ pub mod mem {
         }
         fn set_len(&mut self, len: u64) -> io::Result<()> {
             self.fs.gate(OpKind::SetLen, &self.path, None)?;
-            let mut s = self.fs.st();
+            let fs = self.fs.clone();
+            let mut s = fs.st();
+            self.log_rewrite(&mut s);
             let t = s.stamp();
             let n = s.nodes.get_mut(&self.ino).ok_or_else(nf)?;
             n.data.truncate(len as usize);
@@ -823,19 +863,18 @@ pub mod mem {
             }
             let ino = s.new_file(Vec::new());
             s.names.insert(p.to_path_buf(), Name::File(ino));
-            s.log.push(Change { kind: ChangeKind::Create, path: p.to_path_buf(), from: None, ino, was: None, app: true });
-            Ok(Box::new(MemFile { fs: self.clone(), ino, path: p.to_path_buf() }))
+            s.log.push(Change { kind: ChangeKind::Create, path: p.to_path_buf(), from: None, ino, was: None, app: true, old: None, new: None });
+            Ok(Box::new(MemFile { fs: self.clone(), ino, path: p.to_path_buf(), rewrite_logged: true }))
         }
         fn open_write(&self, p: &Path) -> io::Result<Box<dyn VFile>> {
             self.gate(OpKind::OpenWrite, p, None)?;
-            let mut s = self.st();
+            let s = self.st();
             let ino = s.ino(p).ok_or_else(nf)?;
             if s.nodes.get(&ino).is_some_and(|n| n.readonly) {
                 return Err(denied());
             }
             let path = s.resolve(p);
-            s.log.push(Change { kind: ChangeKind::Rewrite, path: path.clone(), from: None, ino, was: Some(ino), app: true });
-            Ok(Box::new(MemFile { fs: self.clone(), ino, path }))
+            Ok(Box::new(MemFile { fs: self.clone(), ino, path, rewrite_logged: false }))
         }
         fn read_stamped(&self, p: &Path, max: u64) -> io::Result<(Vec<u8>, Meta, Meta)> {
             self.gate(OpKind::Read, p, None)?;
@@ -890,7 +929,7 @@ pub mod mem {
             if let Some(n) = s.nodes.get_mut(&ino) {
                 n.nlink += 1;
             }
-            s.log.push(Change { kind: ChangeKind::Rename, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino, was: None, app: true });
+            s.log.push(Change { kind: ChangeKind::Rename, path: to.to_path_buf(), from: Some(from.to_path_buf()), ino, was: None, app: true, old: None, new: None });
             Ok(())
         }
         fn remove_file(&self, p: &Path) -> io::Result<()> {
@@ -900,7 +939,7 @@ pub mod mem {
             match s.names.remove(p) {
                 Some(Name::File(i)) => {
                     s.unlink(i);
-                    s.log.push(Change { kind: ChangeKind::Remove, path: p.to_path_buf(), from: None, ino: 0, was: Some(i), app: true });
+                    s.log.push(Change { kind: ChangeKind::Remove, path: p.to_path_buf(), from: None, ino: 0, was: Some(i), app: true, old: None, new: None });
                     Ok(())
                 }
                 Some(Name::Link(_)) => Ok(()),
@@ -910,6 +949,23 @@ pub mod mem {
         fn create_dir_all(&self, p: &Path) -> io::Result<()> {
             self.gate(OpKind::Mkdir, p, None)?;
             self.ext_mkdir(p);
+            Ok(())
+        }
+        fn remove_all(&self, p: &Path) -> io::Result<()> {
+            if !self.st().dirs.contains(p) {
+                return self.remove_file(p);
+            }
+            self.gate(OpKind::Remove, p, None)?;
+            let mut s = self.st();
+            s.parent_ok(p, true)?;
+            let gone: Vec<PathBuf> = s.names.keys().filter(|k| k.starts_with(p)).cloned().collect();
+            for k in gone {
+                if let Some(Name::File(i)) = s.names.remove(&k) {
+                    s.unlink(i);
+                    s.log.push(Change { kind: ChangeKind::Remove, path: k, from: None, ino: 0, was: Some(i), app: true, old: None, new: None });
+                }
+            }
+            s.dirs.retain(|d| !d.starts_with(p));
             Ok(())
         }
         fn sync_dir(&self, p: &Path) {

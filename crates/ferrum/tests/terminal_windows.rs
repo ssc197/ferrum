@@ -35,7 +35,7 @@ fn run(e: &Env, script: &str) -> (i32, String, Value) {
         .arg(&sp)
         .arg("--no-render")
         .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "warn")
         );
     let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);

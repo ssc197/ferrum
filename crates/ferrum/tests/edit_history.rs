@@ -73,7 +73,7 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "warn")
         .env("FERRUM_FAKE_LSP", &e.fake_cfg)
         );

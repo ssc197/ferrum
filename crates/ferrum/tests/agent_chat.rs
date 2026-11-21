@@ -168,7 +168,9 @@ fn an_agent_write_never_overwrites_unsaved_edits() {
     assert_eq!(d["dirty"], true);
     assert_eq!(a["agent"]["attribution"]["records"][0]["verdict"], "conflict", "{}", a["agent"]["attribution"]);
     assert!(a["agent"]["conns"][0]["turns"][0]["notes"].to_string().contains("unsaved"), "{}", a["agent"]["conns"][0]["turns"]);
-    assert!(a["modal"]["message"].as_str().unwrap_or("").contains("changed on disk"), "the usual conflict dialog: {}", a["modal"]);
+    // (a notification, not a dialog — nothing swallows the user's typing.)
+    assert_eq!(a["modal"], serde_json::Value::Null, "no dialog without a user action: {}", a["modal"]);
+    assert!(a["toasts"].to_string().contains("has changed on disk"), "the usual 'changed on disk' notification: {}", a["toasts"]);
 }
 
 #[test]

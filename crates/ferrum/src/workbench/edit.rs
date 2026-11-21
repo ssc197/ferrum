@@ -187,9 +187,16 @@ impl Workbench {
             }
         }
         let version = doc.buffer.version();
+        // A document flagged "changed on disk" whose unsaved changes are gone
+        // (the user undid them) is a clean document with a pending external change: it is
+        // read again and shows the file (VS Code). One flag test per edit.
+        let reread = (doc.conflict && !doc.is_dirty() && !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual)).then(|| doc.host_path()).flatten();
         self.publish(DocEvent::Changed(Rc::new(DocChange { doc: doc_id, edits: edits.to_vec(), version, origin })));
         if self.editor.auto_save == "afterDelay" && !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual) {
             self.autosave_pending = true;
+        }
+        if let Some(p) = reread {
+            self.docs.check_external_host(&p);
         }
     }
 

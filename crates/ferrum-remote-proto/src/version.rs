@@ -17,7 +17,13 @@
 /// client has not sent as trusted ([`CAP_LSP_TRUST_ROOTS`]). A client needs
 /// `save-two-phase` + `doc-identity` for editable remote documents; without them (an older
 /// server) remote files open read-only and the user is told to reconnect.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// 4 = the save guard (additive, behind [`CAP_SAVE_GUARD`]): the save's identity guard on the
+/// server — `Stamp.id` (device, inode), `DocSaveBegin.guard` / `believed` / `overwrite` /
+/// `only` / `only_stamp`, `SaveFailKind::Changed` with `DocSaveFailed.written` / `found`;
+/// `DocSaved.stamp` is the stamp of the handle the server wrote through. A client needs
+/// `save-guard` too for editable remote documents (the Windows client embeds its server, so
+/// the two always travel together; an older server: read-only, reconnect to update).
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -39,6 +45,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PATH_IDENTITY,
     CAP_DOC_IDENTITY,
     CAP_SAVE_TWO_PHASE,
+    CAP_SAVE_GUARD,
     CAP_RESOURCE_OPS,
     CAP_GIT_INIT,
     CAP_LSP_LIMITS,
@@ -47,6 +54,10 @@ pub const CAPABILITIES: &[&str] = &[
 
 pub const CAP_DOC_IDENTITY: &str = "doc-identity";
 pub const CAP_SAVE_TWO_PHASE: &str = "save-two-phase";
+/// The server checks the identity of the file a save replaces (`DocSaveBegin.guard`): before
+/// it writes and again right before the rename into place; a mismatch leaves the file
+/// untouched and answers `SaveFailKind::Changed`.
+pub const CAP_SAVE_GUARD: &str = "save-guard";
 pub const CAP_RESOURCE_OPS: &str = "resource-ops";
 pub const CAP_GIT_INIT: &str = "git-init";
 pub const CAP_LSP_LIMITS: &str = "lsp-limits";

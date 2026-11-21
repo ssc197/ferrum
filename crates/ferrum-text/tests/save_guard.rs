@@ -211,5 +211,5 @@ fn a_gate_that_refuses_leaves_the_target_and_no_temp_file() {
     let e = snap.write_on(&fs, &SaveOptions::new().with_guard(believed, false), Some(&|_: &WrittenBytes| false)).unwrap_err();
     assert!(matches!(e.downcast_ref::<SaveError>(), Some(SaveError::Aborted { .. })));
     assert_eq!(fs.read(&p).as_deref(), Some(&b"base\n"[..]));
-    assert_eq!(fs.names(), [p.clone()]);
+    assert_eq!(fs.names(), std::slice::from_ref(&p));
 }

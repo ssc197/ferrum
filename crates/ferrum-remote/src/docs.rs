@@ -36,18 +36,41 @@ pub const DOCS_WINDOW: u32 = 8 * 1024 * 1024;
 const SAVE_CHUNK: usize = 256 * 1024;
 
 /// Modification time + length, as the local `DiskStamp`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct DiskStamp {
     pub mtime: Option<SystemTime>,
     pub len: u64,
+    /// (device, inode) where the server reports one (protocol 4).
+    pub id: Option<(u64, u64)>,
 }
+
+/// Equal: the same length and time, and the same identity where BOTH know it (a stamp from a
+/// search result or an older server has none: unknown never contradicts).
+impl PartialEq for DiskStamp {
+    fn eq(&self, o: &DiskStamp) -> bool {
+        self.mtime == o.mtime && self.len == o.len && !matches!((self.id, o.id), (Some(a), Some(b)) if a != b)
+    }
+}
+impl Eq for DiskStamp {}
 
 pub fn stamp_in(s: &Stamp) -> DiskStamp {
     let mtime = s.mtime.and_then(|(secs, nanos)| {
         let d = std::time::Duration::new(secs.unsigned_abs(), nanos.min(999_999_999));
         if secs >= 0 { SystemTime::UNIX_EPOCH.checked_add(d) } else { SystemTime::UNIX_EPOCH.checked_sub(d) }
     });
-    DiskStamp { mtime, len: s.len }
+    DiskStamp { mtime, len: s.len, id: s.id }
+}
+
+/// A stamp for the wire (what a document believes is on disk: the save's guard).
+pub fn stamp_out(s: &ferrum_text::FileStamp) -> Stamp {
+    let mtime = s.mtime.map(|t| match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0), (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000)
+        }
+    });
+    Stamp { mtime, len: s.len, id: s.id }
 }
 
 /// `(h1, h2)` of the wire -> the `u128` of `ferrum_text::hash::hash128` (`h1` low).
@@ -66,6 +89,10 @@ pub enum SaveFailure {
     /// The connection is gone (or there was none).
     Disconnected(String),
     Other(String),
+    /// The server's identity guard: the file is not the one the save was prepared for; it
+    /// was not touched. `written`: found after the bytes were written to the temp file;
+    /// `found`: what is at the path instead.
+    Changed { written: bool, found: Option<DiskStamp> },
 }
 
 /// What a resource operation did (`ferrum_workspace::fsops::Applied` on the server).
@@ -349,6 +376,7 @@ impl Sink for DocsSink {
                     SaveFailKind::ReadOnly => SaveFailure::ReadOnly,
                     SaveFailKind::Lossy => SaveFailure::Lossy,
                     SaveFailKind::Other => SaveFailure::Other(f.message),
+                    SaveFailKind::Changed => SaveFailure::Changed { written: f.written, found: f.found.as_ref().map(stamp_in) },
                 };
                 // The server answered: whatever it did is final (an abort left the file).
                 match s.saves.remove(&f.id) {
@@ -521,6 +549,18 @@ impl RemoteDocs {
             create_parents,
             total_len: rope.len_bytes() as u64,
             two_phase: gate.is_some(),
+            // The identity guard travels with the save (`SaveOptions::with_guard_of`).
+            guard: matches!(opts.guard, ferrum_text::Guard::Check { .. }),
+            believed: match opts.guard {
+                ferrum_text::Guard::Check { believed, .. } => believed.as_ref().map(stamp_out),
+                ferrum_text::Guard::None => None,
+            },
+            overwrite: matches!(opts.guard, ferrum_text::Guard::Check { overwrite: true, .. }),
+            only: matches!(opts.guard, ferrum_text::Guard::Check { only: Some(_), .. }),
+            only_stamp: match opts.guard {
+                ferrum_text::Guard::Check { only: Some(Some(s)), .. } => Some(stamp_out(&s)),
+                _ => None,
+            },
         };
         let committed = Arc::new(AtomicBool::new(false));
         let (ptx, prx): (Option<Sender<WrittenBytes>>, Option<Receiver<WrittenBytes>>) = match gate {

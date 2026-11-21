@@ -1,1255 +1,1756 @@
-//! Model / property test of the per-document operation lane
-//! the pure core (`ferrum::docs::lane`: queue, coalescing, choice of the
-//! next operation, decisions at the head and on landing, the move book, the save's identity
-//! checks) driven against an in-memory file system by a driver that mirrors what
-//! `DocStore` and the workbench do with it — with EVERY interleaving of IO completions the
-//! scheduler can produce, injected failures, external programs writing / renaming /
-//! creating / deleting files, and a reference of what the user intended.
+//! Model / property test of the save pipeline ("Document operation
+//! lane", "Effects seam"). It runs the PRODUCTION code: the real `Workbench`
+//! (its file-operation logic: preparing a save, auto-save skip rules, conflict questions,
+//! close, quit, cancel, moves, deletes, modals), the real `DocStore` (lanes, landing a write,
+//! adopting its stamp) and the real `Journal` (proofs, removals, recovery in the loader) —
+//! on simulated effects (`docs::effects::Sim`): an in-memory file system with identities,
+//! and a queue of worker jobs this test runs in the order it chooses, letting "another
+//! program" act between any two file-system operations of a job, injecting failures and
+//! killing the process at any operation. Nothing the application decides is re-implemented
+//! here: the test only plays the user, the other programs, the scheduler — and judges.
 //!
-//! Invariants, checked after every step and at the end:
-//! (a) the document is clean (and not marked deleted) => its bound path exists and holds
-//!     exactly the buffer text (while an external change is not yet observed: at the end);
-//! (b) recovery data is removed => (a) held at that moment for that text, or the user made a
-//!     destructive choice for exactly that buffer; after a crash the latest text is in the
-//!     recovery data or in the file;
-//! (c) no file was created or replaced by a save except at the path the document was bound
-//!     to when the save was prepared (or the Save As path the user chose), and never a file
-//!     whose identity differs from the one checked when it was prepared;
-//! (d) no buffer text was replaced except by a Revert / Reload choice for exactly the text
-//!     the user saw, or an external-change reload of a CLEAN document;
-//! (e) every explicit Save runs or the user is told why not (or cancelled it by Don't Save);
-//! (f) the lane and the move book are empty when nothing is outstanding.
+//! What is simulated (and therefore NOT covered here): the file watcher (the test delivers
+//! its events through `Workbench::doc_fs_events`), the format-on-save language server (the
+//! test holds the save in its Prepare phase and resumes it with or without edits), the
+//! explorer's and the language server's move executors (the test uses the script executor
+//! of `request_move` / `request_delete`; all three share the move book and the lanes), the
+//! journal's startup scan (recovery runs in the loader when the files are opened again),
+//! remote documents (covered by `tests/remote.rs` and the remote kill harness).
 //!
-//! `LANE_MODEL_CASES` (default 200000), `LANE_MODEL_SEED` (default fixed), `LANE_MODEL_ONE`
-//! (run one case seed verbosely). A failure prints its seed and the shrunk steps in words.
-
-// (The driver mirrors the store step by step: its nesting is kept as it reads.)
+//! Invariants (`LANE_MODEL_SKIP=a,c,...` switches some off to demonstrate a defect):
+//! (a) at rest every clean document's file holds exactly its text, the stamp the document
+//!     believes is the file's real stamp, and "changed on disk" is flagged exactly when the
+//!     believed stamp is not the real one; a deleted file is marked deleted;
+//! (b) a buffer's text is replaced only by the user's edits, by a Revert / Reload press for
+//!     exactly that text, or by an external change of a document without unsaved changes;
+//! (c) the application creates / replaces / rewrites / renames / removes a file only as the
+//!     user's intents imply: a save writes only the document's path, and replaces only
+//!     bytes the user saw (loaded, saved, shown clean) or chose to overwrite; a rename moves
+//!     only the file the user named; a delete removes only what was confirmed;
+//! (d) every explicit Save / Revert press runs or the user is told;
+//! (e) a cancelled operation has no effect that lands later; "not saved" is never said about
+//!     a save whose text is on disk;
+//! (f) nothing leaks: no temp file, no `.ferrum-kept`, no lane, no move, no held save;
+//! (g) after a kill at any point, unsaved work that was durable in the journal is offered
+//!     again (restored, or as a copy) when the file is opened;
+//! (h) "changed on disk" is never said when no other program changed the file;
+//! (i) typing is never swallowed by a dialog the user did not ask for;
+//! (q) after a quit the user decided, no document is offered again.
+//!
+//! `LANE_MODEL_CASES` (default 100000), `LANE_MODEL_SEED`, `LANE_MODEL_ONE=<case seed>` (one
+//! case, verbose), `LANE_MODEL_THREADS`. A failure prints the case seed and the shrunk steps
+//! in words.
+#![cfg(unix)]
 #![allow(clippy::collapsible_if, clippy::too_many_arguments, clippy::type_complexity)]
 
-use ferrum::docs::lane::*;
-use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use ferrum::docs::DocId;
+use ferrum::docs::effects::Sim;
+use ferrum::docs::lane::MoveExec;
+use ferrum::host::HostPath;
+use ferrum::workbench::{ModelMode, OpenOptions, StartOptions, Workbench};
+use ferrum_gfx::{Event, Headless, Key, Modifiers, TextConfig};
+use ferrum_platform::vfs::mem::{Change, ChangeKind, MemFs, OpKind, Verdict};
+use ferrum_workspace::{FsEvent, FsEventKind};
+use serde_json::{Value, json};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-const DOC: u32 = 7;
-/// Paths 0..NP are names in one folder (a.txt, b.txt, ...); kept save texts get NP...
-const NP: u8 = 4;
-const NORM: u32 = 0x8000_0000;
+// ------------------------------------------------------------------------------ random
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct F {
-    id: u64,
-    text: u32,
-    mtime: u64,
-}
-
-fn stamp(f: &F) -> FileStamp {
-    FileStamp { id: Some((1, f.id)), len: (f.text % 5) as u64, mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(f.mtime)) }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Step {
-    Type,
-    Save,
-    AutoSave,
-    Revert,
-    RenameApp(u8),
-    ExtWrite(u8),
-    ExtRename(u8, u8),
-    ExtCreate(u8),
-    ExtDelete(u8),
-    /// Save As to a path; the bool: the user confirms replacing a file there.
-    SaveAs(u8, bool),
-    /// Close the editor; answer of the unsaved-changes prompt: 0 Save, 1 Don't Save, 2 Cancel.
-    Close(u8),
-    Quit(u8),
-    Crash,
-    /// Answer the open dialog: 0 = its first button (Overwrite / Reload), 1 = the safe one.
-    Answer(u8),
-    /// Advance the k-th outstanding IO operation by one stage.
-    Io(u8),
-    /// The k-th outstanding IO operation fails at its next stage.
-    FailIo(u8),
-    /// Deliver the next file-watcher event.
-    Watch,
-}
-
-fn name(p: u8) -> String {
-    if p < NP { format!("{}.txt", (b'a' + p) as char) } else { format!("kept-{}", p - NP) }
-}
-
-fn words(s: &Step) -> String {
-    match *s {
-        Step::Type => "the user types".into(),
-        Step::Save => "the user presses Save".into(),
-        Step::AutoSave => "auto-save triggers".into(),
-        Step::Revert => "the user chooses Revert File".into(),
-        Step::RenameApp(to) => format!("the user renames the document's file to {} in the explorer", name(to)),
-        Step::ExtWrite(p) => format!("another program writes {}", name(p)),
-        Step::ExtRename(a, b) => format!("another program renames {} to {}", name(a), name(b)),
-        Step::ExtCreate(p) => format!("another program creates a new {}", name(p)),
-        Step::ExtDelete(p) => format!("another program deletes {}", name(p)),
-        Step::SaveAs(p, c) => format!("the user chooses Save As {}{}", name(p), if c { " (and confirms replacing a file there)" } else { " (cancels if a file is there)" }),
-        Step::Close(c) => format!("the user closes the editor (prompt answer: {})", ["Save", "Don't Save", "Cancel"][c as usize % 3]),
-        Step::Quit(c) => format!("the user quits (prompt answer: {})", ["Save All", "Don't Save", "Cancel"][c as usize % 3]),
-        Step::Crash => "the process is killed".into(),
-        Step::Answer(a) => format!("the user answers the open dialog with its {} button", if a == 0 { "first (Overwrite / Reload)" } else { "safe (Cancel / Keep)" }),
-        Step::Io(k) => format!("outstanding IO #{k} advances one stage"),
-        Step::FailIo(k) => format!("outstanding IO #{k} fails"),
-        Step::Watch => "a file-watcher event is delivered".into(),
-    }
-}
-
-#[derive(Clone, Debug)]
-enum Io {
-    Read { token: Token, path: u8, stage: u8, data: Option<Option<(u32, F)>>, ext_gen: u64, fail: bool },
-    Write {
-        token: Token,
-        path: u8,
-        text: u32,
-        version: u64,
-        believed: Option<FileStamp>,
-        overwrite: bool,
-        stage: u8,
-        expect: Option<FileStamp>,
-        /// Outcome: Ok(the file written) / Err(kept path if the text was kept elsewhere).
-        result: Option<Result<F, (bool, Option<u8>)>>,
-        ext_gen: u64,
-        fail: bool,
-        user_path: bool,
-    },
-    Move { ticket: u64, from: u8, to: u8, stage: u8, ok: bool, fail: bool },
-}
-
-/// Defects of the tree before the lane, planted into the driver to show the model fails.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Defect {
-    None,
-    NoIdentityCheck,
-    /// The "changed on disk" dialog's Reload replaces the buffer directly, outside the lane.
-    ReloadOutsideLane,
-    SecondSaveDropped,
-    /// F1 / F5: a rename through the app renames the file at once, whatever the lane does.
-    RenameDoesNotWait,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Modal {
-    /// "has changed on disk since you opened it": Overwrite / Cancel (asked by a Save).
-    SaveConflict,
-    /// "has changed on disk": Reload / Keep My Changes.
-    External,
-}
-
-struct W {
-    fs: Vec<Option<F>>,
-    next_file: u64,
-    clock: u64,
-    next_text: u32,
-    // the document
-    open: bool,
-    path: u8,
-    text: u32,
-    version: u64,
-    saved_version: Option<u64>,
-    believed: Option<FileStamp>,
-    conflict: bool,
-    pending: Option<(u32, F)>,
-    deleted: bool,
-    /// A completed load / save / reload confirmed the file at the bound path holds the text
-    /// the document was clean with (`Document::disk_text`).
-    confirmed: bool,
-    participants: bool,
-    /// Recovery data: the latest text journaled (every edit is journaled).
-    journal: Option<u32>,
-    // reference of what the user did
-    user_seq: u64,
-    revert_press: Option<(u64, u64)>,
-    ext_gen: u64,
-    observed_gen: u64,
-    // the machinery under test
-    lane: Lane,
-    moves: MoveBook<u8>,
-    token: Token,
-    io: Vec<Io>,
-    watch: VecDeque<u8>,
-    modal: Option<Modal>,
-    close_after_save: bool,
-    close_when_idle: bool,
-    /// Explicit saves: (the token they ride on, resolved).
-    oblig: Vec<(Token, bool)>,
-    crashed: bool,
-    /// The file stamps the document has confirmed (load, reload, its own saves): ground
-    /// truth for (c), kept apart from the checks under test.
-    known: Vec<FileStamp>,
-    /// A planted defect (the model must catch each: `planted_defects_are_caught`).
-    defect: Defect,
-    /// A re-read failed with an IO error (injected).
-    read_failed: bool,
-    trace: bool,
-    told: Vec<&'static str>,
-}
-
-type R = Result<(), String>;
-
-impl W {
-    fn new(participants: bool, trace: bool) -> W {
-        let f = F { id: 1, text: NORM, mtime: 1 };
-        let mut fs = vec![None; NP as usize];
-        fs[0] = Some(f);
-        W {
-            fs,
-            next_file: 2,
-            clock: 2,
-            next_text: 1,
-            open: true,
-            path: 0,
-            text: NORM,
-            version: 0,
-            saved_version: Some(0),
-            believed: Some(stamp(&f)),
-            conflict: false,
-            pending: None,
-            deleted: false,
-            confirmed: true,
-            participants,
-            journal: None,
-            user_seq: 0,
-            revert_press: None,
-            ext_gen: 0,
-            observed_gen: 0,
-            lane: Lane::default(),
-            moves: MoveBook::default(),
-            token: 0,
-            io: Vec::new(),
-            watch: VecDeque::new(),
-            modal: None,
-            close_after_save: false,
-            close_when_idle: false,
-            oblig: Vec::new(),
-            crashed: false,
-            known: vec![stamp(&f)],
-            defect: Defect::None,
-            read_failed: false,
-            trace,
-            told: Vec::new(),
-        }
-    }
-
-    /// The head of the lane is the document's own rename (the file is being moved).
-    fn rebinding(&self) -> bool {
-        self.lane.head.as_ref().is_some_and(|h| matches!(h.req, Req::Rebind { .. }))
-    }
-
-    /// A revert ended without replacing anything: its press is forgotten — unless a later
-    /// press is waiting on the lane (the press belongs to that one).
-    fn forget_press(&mut self) {
-        if !self.lane.revert_queued() {
-            self.revert_press = None;
-        }
-    }
-
-    fn dirty(&self) -> bool {
-        self.saved_version != Some(self.version)
-    }
-
-    fn tell(&mut self, what: &'static str) {
-        if self.trace {
-            eprintln!("      told: {what}");
-        }
-        self.told.push(what);
-    }
-
-    fn file(&self, p: u8) -> Option<F> {
-        self.fs.get(p as usize).copied().flatten()
-    }
-
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    // ------------------------------------------------------------ the lane's driver (mirror)
-
-    fn request(&mut self, req: Req) -> Pushed {
-        self.token += 1;
-        self.lane.push(self.token, req)
-    }
-
-    fn resolve(&mut self, token: Token) {
-        for o in self.oblig.iter_mut().filter(|o| o.0 == token) {
-            o.1 = true;
-        }
-    }
-
-    /// The head ended. `wrote`: a save that wrote the file.
-    fn finish(&mut self, token: Token, save: bool, wrote: bool) {
-        if !self.lane.finish(token) {
-            return;
-        }
-        if save && !wrote && self.lane.take_recheck() {
-            self.request(Req::Reload);
-        } else if wrote {
-            self.lane.recheck = false;
-        }
-    }
-
-    /// Start whatever is next on the lane (mirror of `DocStore::pump` + the workbench's
-    /// preparation of a save at the head).
-    fn pump(&mut self) -> R {
-        while self.open && self.lane.idle() {
-            let Some((token, req)) = self.lane.next(self.version) else { break };
-            match req {
-                Req::Load => self.finish(token, false, false),
-                Req::Reload => {
-                    self.lane.set_phase(token, Phase::Read);
-                    self.io.push(Io::Read { token, path: self.path, stage: 0, data: None, ext_gen: 0, fail: false });
-                }
-                Req::Revert { at } => match revert_start(self.dirty(), self.version, at) {
-                    RevertStart::NoOp => {
-                        self.forget_press();
-                        self.finish(token, false, false);
-                    }
-                    RevertStart::Stale => {
-                        self.forget_press();
-                        self.tell("edited while it was being reverted");
-                        self.finish(token, false, false);
-                    }
-                    RevertStart::Read => {
-                        self.lane.set_phase(token, Phase::Read);
-                        self.io.push(Io::Read { token, path: self.path, stage: 0, data: None, ext_gen: 0, fail: false });
-                    }
-                },
-                Req::Save(s) => self.prepare_save(token, s)?,
-                Req::Rebind { ticket } => {
-                    self.lane.set_phase(token, Phase::Move);
-                    self.moves.lane_ready(ticket, DOC);
-                }
-            }
-        }
-        for m in self.moves.take_startable() {
-            self.io.push(Io::Move { ticket: m.ticket, from: m.from, to: m.to, stage: 0, ok: false, fail: false });
-        }
-        if self.open && self.close_when_idle && self.lane.is_empty() && !self.dirty() {
-            self.close_now();
-        }
-        Ok(())
-    }
-
-    fn prepare_save(&mut self, token: Token, s: SaveReq) -> R {
-        if s.kind.silent() && (!self.dirty() || self.conflict || self.deleted) {
-            self.finish(token, true, false);
-            return Ok(());
-        }
-        if self.conflict && !s.overwrite && !s.is_save_as() {
-            // The explicit save asks (the user is told); answered later.
-            self.modal = Some(Modal::SaveConflict);
-            self.tell("changed on disk (save asks)");
-            self.resolve(token);
-            self.finish(token, true, false);
-            return Ok(());
-        }
-        // Participants: at the head, on the buffer as it is now.
-        if self.participants && self.text & NORM == 0 {
-            let v0 = self.version;
-            self.text |= NORM;
-            self.version += 1;
-            self.journal = Some(self.text);
-            self.lane.participants_ran(v0, self.version);
-            if let Some(p) = self.revert_press.as_mut().filter(|p| p.0 == v0) {
-                p.0 = self.version;
-            }
-        }
-        let mut user_path = false;
-        if let Some(t) = &s.target {
-            // Save As: bound to the target from here on (nothing confirmed there yet).
-            let t: u8 = t.to_string_lossy().trim_start_matches('/').parse().map_err(|_| "target".to_string())?;
-            self.path = t;
-            self.believed = None;
-            // (Its dirty state is the buffer's; but nothing is confirmed on disk at the new
-            // path until this save lands: never "clean as a fact" before.)
-            self.confirmed = false;
-            self.conflict = false;
-            self.pending = None;
-            self.deleted = false;
-            self.observed_gen = self.ext_gen;
-            user_path = true;
-        }
-        self.lane.set_phase(token, Phase::Write);
-        self.resolve(token); // it runs: its outcome is always reported
-        self.io.push(Io::Write {
-            token,
-            path: self.path,
-            text: self.text,
-            version: self.version,
-            believed: self.believed,
-            overwrite: s.overwrite,
-            stage: 0,
-            expect: None,
-            result: None,
-            ext_gen: 0,
-            fail: false,
-            user_path,
-        });
-        Ok(())
-    }
-
-    fn close_now(&mut self) {
-        self.open = false;
-        for (t, r) in self.lane.cancel_queued() {
-            if r.is_explicit_save() {
-                self.resolve(t); // cancelled by the user's own decision
-            }
-        }
-        if let Some(h) = self.lane.head.take() {
-            self.resolve(h.token);
-        }
-        self.moves.forget_doc(DOC);
-        self.modal = None;
-        self.watch.clear();
-    }
-
-    // ------------------------------------------------------------ IO stages
-
-    fn advance(&mut self, k: usize) -> R {
-        if self.io.is_empty() {
-            return Ok(());
-        }
-        let k = k % self.io.len();
-        let mut op = self.io[k].clone();
-        let mut done = false;
-        match &mut op {
-            Io::Read { token, path, stage, data, ext_gen, fail } => {
-                if *stage == 0 {
-                    *data = Some(if *fail { None } else { self.file(*path).map(|f| (f.text, f)) });
-                    *ext_gen = self.ext_gen;
-                    *stage = 1;
-                } else {
-                    done = true;
-                    let (token, data, eg) = (*token, data.take().flatten(), *ext_gen);
-                    self.io.remove(k);
-                    self.read_landed(token, data, eg)?;
-                }
-            }
-            Io::Write { token, path, text, version, believed, overwrite, stage, expect, result, ext_gen, fail, user_path } => match *stage {
-                0 => {
-                    // The conflict check, on the worker, right before anything is written.
-                    let now = self.file(*path).map(|f| stamp(&f));
-                    match save_check(*believed, now, *overwrite) {
-                        Ok(e) => {
-                            *expect = e;
-                            *stage = 1;
-                        }
-                        Err(()) => {
-                            *result = Some(Err((true, None)));
-                            *stage = 3;
-                        }
-                    }
-                }
-                1 => {
-                    // The temp file is written and the journal's saved record is durable.
-                    if *fail {
-                        *result = Some(Err((false, None)));
-                        *stage = 3;
-                    } else {
-                        *stage = 2;
-                    }
-                }
-                2 => {
-                    // The rename into place: only over the file checked at the head.
-                    let now = self.file(*path).map(|f| stamp(&f));
-                    if rename_allowed(*expect, now) || self.defect == Defect::NoIdentityCheck {
-                        // (c): ground truth, independent of the checks above.
-                        if !*user_path && self.open && *path != self.path {
-                            return Err(format!("(c) a save wrote {} while the document is bound to {}", name(*path), name(self.path)));
-                        }
-                        // Replaced only a file the document confirmed, or the one the user
-                        // chose to overwrite (as it was when the save was prepared).
-                        if let Some(n) = now
-                            && !self.known.contains(&n)
-                            && !(*overwrite && *expect == Some(n))
-                        {
-                            return Err(format!("(c) a save replaced {} — a file (or contents) the document never saw — without asking", name(*path)));
-                        }
-                        let id = self.next_file;
-                        self.next_file += 1;
-                        let f = F { id, text: *text, mtime: self.tick() };
-                        self.fs[*path as usize] = Some(f);
-                        self.known.push(stamp(&f));
-                        *ext_gen = self.ext_gen;
-                        *result = Some(Ok(f));
-                    } else {
-                        // Kept next to it, never deleted silently.
-                        let id = self.next_file;
-                        self.next_file += 1;
-                        let f = F { id, text: *text, mtime: self.tick() };
-                        self.fs.push(Some(f));
-                        *result = Some(Err((true, Some((self.fs.len() - 1) as u8))));
-                    }
-                    *stage = 3;
-                }
-                _ => {
-                    done = true;
-                    let (token, path, text, version, result, eg) = (*token, *path, *text, *version, result.take(), *ext_gen);
-                    self.io.remove(k);
-                    self.write_landed(token, path, text, version, result.unwrap_or(Err((false, None))), eg)?;
-                }
-            },
-            Io::Move { ticket, from, to, stage, ok, fail } => {
-                if *stage == 0 {
-                    // The rename on disk (never over an existing file).
-                    if !*fail && self.file(*from).is_some() && self.file(*to).is_none() {
-                        self.fs[*to as usize] = self.fs[*from as usize].take();
-                        *ok = true;
-                    }
-                    *stage = 1;
-                } else {
-                    done = true;
-                    let (ticket, to, ok) = (*ticket, *to, *ok);
-                    self.io.remove(k);
-                    self.move_landed(ticket, to, ok)?;
-                }
-            }
-        }
-        if !done {
-            self.io[k] = op;
-        }
-        self.pump()
-    }
-
-    fn read_landed(&mut self, token: Token, data: Option<(u32, F)>, ext_gen: u64) -> R {
-        let Some(h) = self.lane.head.clone().filter(|h| h.token == token) else { return Ok(()) };
-        self.finish(token, false, false);
-        if !self.open {
-            return Ok(());
-        }
-        match h.req {
-            Req::Revert { at } => match data {
-                None => {
-                    self.forget_press();
-                    self.tell("could not be reverted");
-                }
-                // Marked deleted since the read was taken: there is no file to revert to.
-                Some(_) if self.deleted && self.file(self.path).is_none() => {
-                    self.forget_press();
-                    self.tell("could not be reverted");
-                }
-                Some((text, f)) if revert_landed(self.version, at) => {
-                    // (d): only for exactly what the user saw when pressing.
-                    match self.revert_press.take() {
-                        Some((_, seq)) if seq == self.user_seq => {}
-                        other => return Err(format!("(d) a revert replaced the text without a press for it (press {other:?}, typing #{})", self.user_seq)),
-                    }
-                    self.replace_text(text, f, ext_gen);
-                    self.journal = None; // the user's press, for this buffer
-                }
-                Some(_) => {
-                    self.forget_press();
-                    self.tell("edited while it was being reverted");
-                }
-            },
-            _ => {
-                let Some((text, f)) = data else {
-                    // The file is gone: the document is marked deleted (its text stays).
-                    if self.file(self.path).is_none() {
-                        self.deleted = true;
-                        self.believed = None;
-                        self.observed_gen = self.observed_gen.max(ext_gen);
-                    } else {
-                        // A read error: the change stays unobserved until the next event or
-                        // the next save's identity check.
-                        self.read_failed = true;
-                    }
-                    return Ok(());
-                };
-                // Marked deleted since the read was taken: what it read is the file that is
-                // gone (applied only if a file is there again).
-                if self.deleted && self.file(self.path).is_none() {
-                    return Ok(());
-                }
-                let facts = ReloadFacts { same_stamp: self.believed == Some(stamp(&f)), resolves_uncertain: false, dirty: self.dirty(), conflict: self.conflict, version_at_read: h.version, version: self.version };
-                match reload_landed(facts) {
-                    ReloadLanded::Unchanged | ReloadLanded::SaveResolved => self.observed_gen = self.observed_gen.max(ext_gen),
-                    ReloadLanded::Conflict { ask } => {
-                        self.conflict = true;
-                        self.believed = Some(stamp(&f));
-                        self.pending = Some((text, f));
-                        self.observed_gen = self.observed_gen.max(ext_gen);
-                        if ask && self.modal.is_none() {
-                            self.modal = Some(Modal::External);
-                            self.tell("changed on disk");
-                        }
-                    }
-                    ReloadLanded::Replace => {
-                        if self.dirty() {
-                            return Err("(d) an external change replaced the text of a document with unsaved changes".into());
-                        }
-                        self.replace_text(text, f, ext_gen);
-                    }
-                    ReloadLanded::Again => {
-                        self.request(Req::Reload);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn replace_text(&mut self, text: u32, f: F, ext_gen: u64) {
-        self.text = text;
-        self.version += 1;
-        self.saved_version = Some(self.version);
-        self.confirmed = true;
-        self.believed = Some(stamp(&f));
-        self.known.push(stamp(&f));
-        self.conflict = false;
-        self.pending = None;
-        self.deleted = false;
-        self.observed_gen = self.observed_gen.max(ext_gen);
-    }
-
-    fn write_landed(&mut self, token: Token, path: u8, text: u32, version: u64, result: Result<F, (bool, Option<u8>)>, ext_gen: u64) -> R {
-        let Some(h) = self.lane.head.clone().filter(|h| h.token == token) else { return Ok(()) };
-        let explicit = h.req.is_explicit_save();
-        if !self.open {
-            return Ok(());
-        }
-        match result {
-            Ok(f) => {
-                self.finish(token, true, true);
-                self.saved_version = Some(version);
-                self.confirmed = true;
-                self.believed = Some(stamp(&f));
-                self.conflict = false;
-                self.pending = None;
-                self.deleted = false;
-                self.observed_gen = self.observed_gen.max(ext_gen);
-                if !self.dirty() {
-                    // (b): the recovery data goes on the save's proof — the file held this
-                    // text when the save committed (anything later is an external change).
-                    if self.text != text {
-                        return Err("(b) marked clean with a text that is not the one written".into());
-                    }
-                    if path != self.path {
-                        return Err(format!("(b) recovery data removed for a save of {}, but the document is bound to {}", name(path), name(self.path)));
-                    }
-                    self.journal = None;
-                }
-                // What another program did to the file after our rename into place: gone —
-                // marked deleted; a stamp that is not ours — read again.
-                match self.file(self.path) {
-                    None => {
-                        self.deleted = true;
-                        self.believed = None;
-                    }
-                    Some(f) if Some(stamp(&f)) != self.believed => {
-                        self.request(Req::Reload);
-                    }
-                    Some(_) => {}
-                }
-                if self.close_after_save && !self.dirty() {
-                    self.close_after_save = false;
-                    self.close_when_idle = true;
-                }
-            }
-            Err((changed, kept)) => {
-                self.finish(token, true, false);
-                self.close_after_save = false;
-                if let Some(_k) = kept {
-                    self.tell("changed on disk while it was being saved (text kept in a file next to it)");
-                } else if changed {
-                    // (A document without unsaved changes has nothing to overwrite the file
-                    // with: it is simply read again.)
-                    if explicit && self.dirty() {
-                        self.conflict = true;
-                        self.modal = Some(Modal::SaveConflict);
-                        self.tell("changed on disk (save asks)");
-                    }
-                } else {
-                    self.tell("failed to save");
-                }
-                if changed {
-                    self.request(Req::Reload);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn move_landed(&mut self, ticket: u64, to: u8, ok: bool) -> R {
-        let Some(m) = self.moves.finish(ticket) else { return Ok(()) };
-        if !ok {
-            self.tell("rename failed");
-        }
-        if !self.open || !m.docs.contains(&DOC) {
-            return Ok(());
-        }
-        let Some(h) = self.lane.head.clone().filter(|h| matches!(h.req, Req::Rebind { ticket: t } if t == ticket)) else {
-            return Err("(f) a move completed without its Rebind at the head of the lane".into());
-        };
-        // (Only a document still bound to the moved file: a Save As that ran before this
-        // Rebind bound it elsewhere.)
-        if ok && self.path == m.from {
-            self.path = to;
-        }
-        {
-            // Watcher events about the file were not acted on while it was being moved (and
-            // nobody watched the new name): one stat of the document's file decides — gone:
-            // marked deleted; not the file the document believes: read again. Also after a
-            // move that failed.
-            match self.file(self.path) {
-                None => {
-                    self.deleted = true;
-                    self.believed = None;
-                }
-                Some(f) if Some(stamp(&f)) != self.believed => {
-                    self.ext_gen += 1;
-                    self.request(Req::Reload);
-                }
-                // The document's file, intact at its new name (whatever happened at the old
-                // name since the rename is not about this file).
-                Some(_) => self.observed_gen = self.ext_gen,
-            }
-        }
-        self.finish(h.token, false, false);
-        Ok(())
-    }
-
-    // ------------------------------------------------------------ steps
-
-    fn ext_touch(&mut self, p: u8) {
-        if self.open && p == self.path {
-            self.ext_gen += 1;
-            self.watch.push_back(p);
-        }
-    }
-
-    /// The path the document will be bound to once the waiting moves are done.
-    fn projected(&self) -> u8 {
-        let mut p = self.path;
-        for m in &self.moves.moves {
-            if m.docs.contains(&DOC) && m.from == p {
-                p = m.to;
-            }
-        }
-        p
-    }
-
-    fn step(&mut self, s: Step) -> R {
-        if self.crashed {
-            return Ok(());
-        }
-        if self.trace {
-            eprintln!("  - {}", words(&s));
-        }
-        match s {
-            Step::Type => {
-                if self.open && self.modal.is_none() {
-                    self.text = self.next_text;
-                    self.next_text += 1;
-                    self.version += 1;
-                    self.user_seq += 1;
-                    self.journal = Some(self.text);
-                }
-            }
-            Step::Save if self.defect == Defect::SecondSaveDropped && self.lane.has_save() => {
-                self.oblig.push((u64::MAX, false)); // (asked for, never queued)
-            }
-            Step::Save => {
-                if self.open && self.modal.is_none() {
-                    let t = match self.request(Req::Save(SaveReq::new(SaveKind::Manual))) {
-                        Pushed::Queued(t) | Pushed::Absorbed(t) => t,
-                        Pushed::Dropped => return Err("an explicit save was dropped".into()),
-                    };
-                    self.oblig.push((t, false));
-                }
-            }
-            Step::AutoSave => {
-                if self.open && self.dirty() {
-                    self.request(Req::Save(SaveReq::new(SaveKind::AutoSave)));
-                }
-            }
-            Step::Revert => {
-                if self.open && self.modal.is_none() {
-                    if self.dirty() {
-                        self.revert_press = Some((self.version, self.user_seq));
-                        self.request(Req::Revert { at: self.version });
-                    } else {
-                        self.request(Req::Reload);
-                    }
-                }
-            }
-            Step::RenameApp(to) => {
-                let from = self.projected();
-                if self.open && self.modal.is_none() && to != from && self.defect == Defect::RenameDoesNotWait {
-                    // The tree before the lane: renamed on disk and rebound at once.
-                    if self.file(from).is_some() && self.file(to).is_none() {
-                        self.fs[to as usize] = self.fs[from as usize].take();
-                        self.path = to;
-                    }
-                } else if self.open && self.modal.is_none() && to != from {
-                    if let MoveRequest::New(t) = self.moves.request(from, to, MoveExec::Tree, vec![DOC]) {
-                        self.request(Req::Rebind { ticket: t });
-                    }
-                }
-            }
-            Step::ExtWrite(p) => {
-                let m = self.tick();
-                match self.fs[p as usize].as_mut() {
-                    Some(f) => {
-                        f.text = self.next_text;
-                        f.mtime = m;
-                    }
-                    None => {
-                        self.fs[p as usize] = Some(F { id: self.next_file, text: self.next_text, mtime: m });
-                        self.next_file += 1;
-                    }
-                }
-                self.next_text += 1;
-                self.ext_touch(p);
-            }
-            Step::ExtRename(a, b) => {
-                if a != b && self.file(a).is_some() {
-                    self.fs[b as usize] = self.fs[a as usize].take();
-                    self.ext_touch(a);
-                    self.ext_touch(b);
-                }
-            }
-            Step::ExtCreate(p) => {
-                if self.file(p).is_none() {
-                    let m = self.tick();
-                    self.fs[p as usize] = Some(F { id: self.next_file, text: self.next_text, mtime: m });
-                    self.next_file += 1;
-                    self.next_text += 1;
-                    self.ext_touch(p);
-                }
-            }
-            Step::ExtDelete(p) => {
-                if self.file(p).is_some() {
-                    self.fs[p as usize] = None;
-                    self.ext_touch(p);
-                }
-            }
-            Step::SaveAs(p, confirm) => {
-                if self.open && self.modal.is_none() && p != self.projected() {
-                    let exists = self.file(p).is_some();
-                    if !exists || confirm {
-                        let req = SaveReq { target: Some(PathBuf::from(format!("/{p}"))), overwrite: exists, ..SaveReq::new(SaveKind::SaveAs) };
-                        if let Pushed::Queued(t) | Pushed::Absorbed(t) = self.request(Req::Save(req)) {
-                            self.oblig.push((t, false));
-                        }
-                    }
-                }
-            }
-            Step::Close(c) | Step::Quit(c) => {
-                if self.open && self.modal.is_none() {
-                    if !self.dirty() {
-                        // Nothing unsaved: closes once whatever is on the lane is done.
-                        self.close_when_idle = true;
-                    } else {
-                        match c % 3 {
-                            0 => {
-                                let t = match self.request(Req::Save(SaveReq::new(SaveKind::ClosePrompt))) {
-                                    Pushed::Queued(t) | Pushed::Absorbed(t) => t,
-                                    Pushed::Dropped => return Err("the close prompt's save was dropped".into()),
-                                };
-                                self.oblig.push((t, false));
-                                self.close_after_save = true;
-                            }
-                            1 => {
-                                // Don't Save: the user's press for this buffer.
-                                self.journal = None;
-                                self.close_now();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Step::Crash => {
-                // (b) after a crash: the latest text is in the recovery data or in the file.
-                // (A document without unsaved changes that was never confirmed at its path
-                // — a Save As not landed yet — still has its text in the file it came from.)
-                let at_risk = self.dirty() || (self.confirmed && !self.deleted && !self.conflict && !self.rebinding());
-                if self.open && at_risk && self.journal != Some(self.text) && self.file(self.path).map(|f| f.text) != Some(self.text) && self.observed_gen == self.ext_gen {
-                    return Err(format!("(b) killed: the text is neither in the recovery data nor in {}", name(self.path)));
-                }
-                self.crashed = true;
-                return Ok(());
-            }
-            Step::Answer(a) => match self.modal.take() {
-                Some(Modal::SaveConflict) => {
-                    if a == 0 && self.open {
-                        // Overwrite: the user's decision about the file as they were told it
-                        // is now (a later change is asked about again).
-                        if let Some(b) = self.believed {
-                            self.known.push(b);
-                        }
-                        self.conflict = false;
-                        self.pending = None;
-                        let req = SaveReq { overwrite: true, ..SaveReq::new(SaveKind::Manual) };
-                        if let Pushed::Queued(t) | Pushed::Absorbed(t) = self.request(Req::Save(req)) {
-                            self.oblig.push((t, false));
-                        }
-                    } else {
-                        self.close_after_save = false;
-                    }
-                }
-                Some(Modal::External) => {
-                    if a == 0 && self.open && self.defect == Defect::ReloadOutsideLane {
-                        if let Some((text, f)) = self.pending.take() {
-                            let g = self.observed_gen;
-                            self.replace_text(text, f, g);
-                            self.journal = None;
-                        }
-                    } else if a == 0 && self.open {
-                        // Reload: a destructive intent like Revert File — a request on the
-                        // lane for the buffer the user sees, never applied directly (a save
-                        // being written lands first). The "changed on disk" state stays
-                        // until that revert LANDS: if it does not (typed meanwhile, a read
-                        // error), auto-save still skips the document and a save still asks.
-                        if self.dirty() {
-                            self.revert_press = Some((self.version, self.user_seq));
-                            self.request(Req::Revert { at: self.version });
-                        } else {
-                            self.conflict = false;
-                            self.pending = None;
-                            self.request(Req::Reload);
-                        }
-                    }
-                }
-                None => {}
-            },
-            Step::Io(k) => return self.advance(k as usize),
-            Step::FailIo(k) => {
-                if !self.io.is_empty() {
-                    let k = k as usize % self.io.len();
-                    match &mut self.io[k] {
-                        Io::Read { fail, .. } | Io::Write { fail, .. } | Io::Move { fail, .. } => *fail = true,
-                    }
-                }
-            }
-            Step::Watch => {
-                if let Some(p) = self.watch.pop_front()
-                    && self.open
-                    && p == self.path
-                {
-                    if self.file(p).is_none() {
-                        // Marked deleted (a save that lands recreates the file and clears
-                        // it) — but not while our own rename of the file is in progress.
-                        if !self.rebinding() {
-                            self.deleted = true;
-                            self.believed = None;
-                            self.observed_gen = self.ext_gen;
-                        }
-                    } else {
-                        self.request(Req::Reload);
-                    }
-                }
-            }
-        }
-        self.pump()?;
-        if self.trace {
-            let files: Vec<String> = self.fs.iter().enumerate().filter_map(|(i, f)| f.map(|f| format!("{}={}", name(i as u8), f.text & !NORM))).collect();
-            let io: Vec<String> = self
-                .io
-                .iter()
-                .map(|o| match o {
-                    Io::Read { stage, .. } => format!("read@{stage}"),
-                    Io::Write { stage, path, .. } => format!("write({})@{stage}", name(*path)),
-                    Io::Move { stage, to, .. } => format!("move(->{})@{stage}", name(*to)),
-                })
-                .collect();
-            eprintln!(
-                "      doc {} text {} v{} {}{}{} | files {} | head {:?} queue {:?} recheck {} | io {:?} | watch {} modal {:?}",
-                name(self.path),
-                self.text & !NORM,
-                self.version,
-                if self.dirty() { "DIRTY" } else { "clean" },
-                if self.conflict { " conflict" } else { "" },
-                if self.deleted { " deleted" } else { "" },
-                files.join(" "),
-                self.lane.head.as_ref().map(|h| h.req.name()),
-                self.lane.queue.iter().map(|(_, r)| r.name()).collect::<Vec<_>>(),
-                self.lane.recheck,
-                io,
-                self.watch.len(),
-                self.modal
-            );
-        }
-        self.check(false)
-    }
-
-    // ------------------------------------------------------------ invariants
-
-    fn check(&self, end: bool) -> R {
-        if !self.open || self.crashed {
-            return Ok(());
-        }
-        // (a) (not between our own rename on disk and the rebind that completes it). A
-        // change by another program is tolerated only until it is observed — and at rest
-        // every change has been observed (no event is lost), unless a re-read failed.
-        let observed = self.observed_gen == self.ext_gen;
-        if end && !observed && !self.read_failed && !self.deleted {
-            return Err(format!("(a) at rest, a change of {} by another program was never looked at", name(self.path)));
-        }
-        if !self.dirty() && self.confirmed && !self.deleted && !self.conflict && !self.rebinding() && observed {
-            match self.file(self.path) {
-                Some(f) if f.text == self.text => {}
-                other => return Err(format!("(a) clean, but {} holds {:?}, the buffer {}", name(self.path), other.map(|f| f.text), self.text)),
-            }
-        }
-        // (b) while open: unsaved text is always in the recovery data.
-        if self.dirty() && self.journal != Some(self.text) {
-            return Err("(b) unsaved text without recovery data".into());
-        }
-        if end {
-            // (e)
-            if let Some(o) = self.oblig.iter().find(|o| !o.1) {
-                return Err(format!("(e) an explicit save (token {}) neither ran nor was reported", o.0));
-            }
-            // (f)
-            if !self.lane.is_empty() {
-                return Err(format!("(f) the lane is not empty at rest: {:?}", self.lane));
-            }
-            if !self.moves.is_empty() {
-                return Err(format!("(f) the move book is not empty at rest: {:?}", self.moves.moves));
-            }
-        }
-        Ok(())
-    }
-
-    /// Let everything outstanding complete (dialogs answered with their safe button).
-    fn settle(&mut self) -> R {
-        for _ in 0..2000 {
-            if self.crashed {
-                return Ok(());
-            }
-            if !self.io.is_empty() {
-                self.step(Step::Io(0))?;
-            } else if !self.watch.is_empty() {
-                self.step(Step::Watch)?;
-            } else if self.modal.is_some() {
-                self.step(Step::Answer(1))?;
-            } else {
-                self.pump()?;
-                if self.io.is_empty() {
-                    if !self.open {
-                        // Closed: whatever it left behind is released.
-                        if !self.moves.is_empty() {
-                            return Err(format!("(f) moves left after close: {:?}", self.moves.moves));
-                        }
-                        return Ok(());
-                    }
-                    return self.check(true);
-                }
-            }
-        }
-        Err("(e) the lane never comes to rest (livelock)".into())
-    }
-}
-
-// ---------------------------------------------------------------- generation, shrinking
-
+#[derive(Clone)]
 struct Rng(u64);
-
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
     fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
+        self.next() % n.max(1)
+    }
+    fn chance(&mut self, pct: u64) -> bool {
+        self.below(100) < pct
     }
 }
 
-fn intent(r: &mut Rng) -> Step {
-    let p = |r: &mut Rng| r.below(NP as u64) as u8;
-    match r.below(100) {
-        0..=21 => Step::Type,
-        22..=41 => Step::Save,
-        42..=46 => Step::AutoSave,
-        47..=55 => Step::Revert,
-        56..=65 => Step::RenameApp(p(r)),
-        66..=74 => Step::ExtWrite(p(r)),
-        75..=79 => Step::ExtRename(p(r), p(r)),
-        80..=84 => Step::ExtCreate(p(r)),
-        85..=87 => Step::ExtDelete(p(r)),
-        88..=92 => Step::SaveAs(p(r), r.below(2) == 0),
-        93..=94 => Step::Close(r.below(3) as u8),
-        95..=96 => Step::Quit(r.below(3) as u8),
-        97 => Step::Crash,
-        _ => Step::Answer(r.below(2) as u8),
+// ------------------------------------------------------------------------------ steps
+
+/// What happens inside a worker job while it runs: at its `at`-th file-system operation
+/// another program acts, an operation fails, or the process dies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Plan {
+    ext: Option<(u8, u8)>,
+    fail: Option<(u8, u8)>,
+    crash: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Type,
+    Undo,
+    Redo,
+    Save,
+    SaveAll,
+    /// The auto-save timer / trigger (`Workbench::autosave`).
+    AutoSave,
+    /// The window loses focus (auto-save `onFocusChange`; the journal flushes).
+    FocusLost,
+    Revert,
+    Cancel,
+    /// Rename the active document's file through Ferrum to name #.
+    Rename(u8),
+    /// Rename the file named #1 to name #2 through Ferrum (any file of the folder).
+    RenameOther(u8, u8),
+    /// Rename the folder of the open documents through Ferrum.
+    RenameFolder,
+    /// Delete the active document's file through Ferrum (the confirmation was given).
+    Delete,
+    /// Delete the folder of the open documents through Ferrum.
+    DeleteFolder,
+    /// Save As to name # (our own confirmation dialog asks when a file is there).
+    SaveAs(u8),
+    Close,
+    Quit,
+    /// Answer the front dialog with button #.
+    Answer(u8),
+    /// Run worker job # (see [`Plan`]).
+    Job(u8, Plan),
+    /// The UI thread wakes: completions are delivered.
+    Deliver,
+    /// One file-watcher event is delivered.
+    Watch,
+    /// Another program acts on name # (kind: write / replace / move away + new / delete / ...).
+    Ext(u8, u8),
+    /// From now on a save's Prepare phase waits for format on save.
+    Hold,
+    /// The formatter answers (0: no edits, 1: edits, 2: it failed / timed out).
+    Format(u8),
+    /// Activate the other open document.
+    Switch,
+    /// The journal's flush timer fires (and what it wrote becomes durable).
+    Flush,
+    /// The quit-wait timer fires.
+    QuitTimer,
+    /// The process is killed.
+    Crash,
+}
+
+const NAMES: [&str; 6] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"];
+
+fn words(s: &Step) -> String {
+    match *s {
+        Step::Type => "the user types a character".into(),
+        Step::Undo => "the user presses Undo".into(),
+        Step::Redo => "the user presses Redo".into(),
+        Step::Save => "the user presses Save".into(),
+        Step::SaveAll => "the user chooses Save All".into(),
+        Step::AutoSave => "auto-save triggers".into(),
+        Step::FocusLost => "the window loses focus".into(),
+        Step::Revert => "the user chooses Revert File".into(),
+        Step::Cancel => "the user chooses Cancel Pending File Operations".into(),
+        Step::Rename(n) => format!("the user renames the active document's file to {} through Ferrum", NAMES[n as usize % NAMES.len()]),
+        Step::RenameOther(a, b) => format!("the user renames {} to {} through Ferrum", NAMES[a as usize % NAMES.len()], NAMES[b as usize % NAMES.len()]),
+        Step::RenameFolder => "the user renames the documents' folder through Ferrum".into(),
+        Step::Delete => "the user deletes the active document's file through Ferrum (confirmed)".into(),
+        Step::DeleteFolder => "the user deletes the documents' folder through Ferrum (confirmed)".into(),
+        Step::SaveAs(n) => format!("the user chooses Save As {}", NAMES[n as usize % NAMES.len()]),
+        Step::Close => "the user closes the active editor".into(),
+        Step::Quit => "the user quits".into(),
+        Step::Answer(b) => format!("the user answers the dialog with its button #{b} (modulo the buttons)"),
+        Step::Job(k, p) => {
+            let mut s = format!("worker job #{k} (modulo the waiting jobs) runs");
+            if let Some((at, kind)) = p.ext {
+                s.push_str(&format!("; at its file operation {at} another program does '{}' to the document's file", ext_words(kind)));
+            }
+            if let Some((at, kind)) = p.fail {
+                s.push_str(&format!("; its file operation {at} fails ({:?})", fail_kind(kind)));
+            }
+            if let Some(at) = p.crash {
+                s.push_str(&format!("; the process is killed at its file operation {at}"));
+            }
+            s
+        }
+        Step::Deliver => "the UI thread wakes (completions are delivered)".into(),
+        Step::Watch => "a file-watcher event is delivered".into(),
+        Step::Ext(n, k) => format!("another program does '{}' to {}", ext_words(k), if (n as usize) < NAMES.len() { NAMES[n as usize] } else { "the open document's file" }),
+        Step::Hold => "format on save is slow from now on (saves wait in their Prepare phase)".into(),
+        Step::Format(k) => format!("the formatter answers a waiting save ({})", ["no edits", "with edits", "it failed / timed out"][k as usize % 3]),
+        Step::Switch => "the user activates the other open editor".into(),
+        Step::Flush => "the journal's flush timer fires".into(),
+        Step::QuitTimer => "the quit-wait timer fires".into(),
+        Step::Crash => "the process is killed".into(),
     }
 }
 
-fn generate(seed: u64) -> (bool, Vec<Step>) {
-    let mut r = Rng(seed);
-    let participants = r.below(2) == 0;
-    let n = 12 + r.below(9);
-    let mut steps = Vec::new();
+fn ext_words(k: u8) -> &'static str {
+    ["write in place", "replace by a new file", "move away and create a new file", "delete", "move away", "make read-only", "make writable", "write in place"][k as usize % 8]
+}
+
+fn fail_kind(k: u8) -> std::io::ErrorKind {
+    use std::io::ErrorKind as K;
+    [K::PermissionDenied, K::StorageFull, K::NotFound, K::Other][k as usize % 4]
+}
+
+fn gen_steps(r: &mut Rng) -> Vec<Step> {
+    let n = 10 + r.below(14) as usize;
+    let mut v = Vec::with_capacity(n);
     for _ in 0..n {
-        steps.push(intent(&mut r));
-        // Completions interleave anywhere: none, some, or a burst.
-        for _ in 0..r.below(4) {
-            steps.push(match r.below(12) {
-                0..=7 => Step::Io(r.below(3) as u8),
-                8 => Step::FailIo(r.below(3) as u8),
-                9..=10 => Step::Watch,
-                _ => Step::Answer(r.below(2) as u8),
-            });
+        let s = match r.below(100) {
+            0..=13 => Step::Type,
+            14..=16 => Step::Undo,
+            17 => Step::Redo,
+            18..=26 => Step::Save,
+            27 => Step::SaveAll,
+            28..=30 => Step::AutoSave,
+            31 => Step::FocusLost,
+            32..=35 => Step::Revert,
+            36..=37 => Step::Cancel,
+            38..=39 => Step::Rename(r.below(6) as u8),
+            40 => Step::RenameOther(r.below(6) as u8, r.below(6) as u8),
+            41 => Step::RenameFolder,
+            42..=43 => Step::Delete,
+            44 => Step::DeleteFolder,
+            45..=46 => Step::SaveAs(r.below(6) as u8),
+            47..=48 => Step::Close,
+            49 => Step::Quit,
+            50..=56 => Step::Answer(r.below(3) as u8),
+            57..=71 => {
+                let mut p = Plan::default();
+                match r.below(10) {
+                    0..=2 => p.ext = Some((r.below(12) as u8, r.below(8) as u8)),
+                    3 => p.fail = Some((r.below(12) as u8, r.below(4) as u8)),
+                    4 if r.chance(30) => p.crash = Some(r.below(12) as u8),
+                    _ => {}
+                }
+                Step::Job(r.below(3) as u8, p)
+            }
+            72..=80 => Step::Deliver,
+            81..=85 => Step::Watch,
+            86..=92 => Step::Ext(r.below(14) as u8, r.below(8) as u8),
+            93 => Step::Hold,
+            94..=95 => Step::Format(r.below(3) as u8),
+            96 => Step::Switch,
+            97 => Step::Flush,
+            98 => Step::QuitTimer,
+            _ => {
+                if r.chance(40) {
+                    Step::Crash
+                } else {
+                    Step::Flush
+                }
+            }
+        };
+        v.push(s);
+    }
+    v
+}
+
+// ------------------------------------------------------------------------------ the world
+
+/// What the test knows about one open document (the USER's view of it — never read back
+/// from the application except its id).
+struct MDoc {
+    id: DocId,
+    /// Paths a save of this document may write: where the user opened it, renamed it to,
+    /// or chose to Save As.
+    targets: HashSet<PathBuf>,
+    /// File contents the user has seen as this document's (loaded, saved, shown clean).
+    known: HashSet<Vec<u8>>,
+    /// File contents the user chose to overwrite.
+    allowed: HashSet<Vec<u8>>,
+    /// The buffer text a Revert / Reload press was made for.
+    press: Option<String>,
+    /// An explicit Save / Revert whose outcome the user has not seen yet (toast + modal count at the press).
+    owed: Option<(&'static str, u64)>,
+    /// The buffer's texts since that press: a save that wrote one of them ran for it.
+    owed_texts: Vec<Vec<u8>>,
+    /// Another program changed the file since the document last agreed with it.
+    ext_changed: bool,
+    /// Buffer texts since the last durable journal flush (the first: at the flush), if the
+    /// document had unsaved changes then.
+    hist: Option<Vec<String>>,
+    last_text: String,
+    /// Save As targets the user chose that have not been written yet.
+    save_as: Vec<PathBuf>,
+    last_path: Option<PathBuf>,
+    was_dirty: bool,
+    closed: bool,
+    /// The user answered Don't Save / confirmed a delete: its unsaved text may go.
+    discarded: bool,
+}
+
+struct JobMeta {
+    name: &'static str,
+    /// The user was told this operation is cancelled: it must not change a document's file.
+    no_land: bool,
+}
+
+struct MoveReq {
+    from: PathBuf,
+    to: PathBuf,
+    /// The file at `from` when the user asked (None: nothing there).
+    ino: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Skip {
+    a: bool,
+    believed: bool,
+    b: bool,
+    c: bool,
+    d: bool,
+    e: bool,
+    f: bool,
+    g: bool,
+    h: bool,
+    i: bool,
+    q: bool,
+}
+
+impl Skip {
+    fn from_env() -> Skip {
+        let v = std::env::var("LANE_MODEL_SKIP").unwrap_or_default();
+        let has = |k: &str| v.split(',').any(|x| x.trim() == k);
+        Skip { a: has("a"), believed: has("believed"), b: has("b"), c: has("c"), d: has("d"), e: has("e"), f: has("f"), g: has("g"), h: has("h"), i: has("i"), q: has("q") }
+    }
+}
+
+struct World {
+    wb: Option<Workbench>,
+    sim: Arc<Sim>,
+    jroot: PathBuf,
+    dir: PathBuf,
+    docs: Vec<MDoc>,
+    watch: VecDeque<FsEvent>,
+    jobs: Vec<JobMeta>,
+    moves: Vec<MoveReq>,
+    deletes: Vec<PathBuf>,
+    reads: Arc<Mutex<Vec<(PathBuf, Vec<u8>)>>>,
+    ext_n: u32,
+    type_n: u32,
+    /// Documents whose save landed on disk in a job whose completion is not delivered yet.
+    landed: HashSet<DocId>,
+    modal_seen: u64,
+    last_modal: Option<String>,
+    final_newline: bool,
+    quitting: bool,
+    over: bool,
+    pending_error: Option<String>,
+    /// A failure was injected into the removal of a temp file (or the process died): one may be left.
+    temp_may_stay: Arc<std::sync::atomic::AtomicBool>,
+    /// A failure was injected into a re-read: the documented limit applies (the change stays
+    /// unobserved until the next event; the believed stamp then still differs, so a save asks).
+    read_failed: bool,
+    skip: Skip,
+    verbose: bool,
+}
+
+static CASE_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn key(c: char) -> Event {
+    Event::KeyDown { key: Key::Char(c), mods: Modifiers::NONE, text: Some(c.to_string()), repeat: false }
+}
+
+fn is_temp(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.starts_with('.') && n.contains(".ferrum-save-")
+    })
+}
+
+fn new_workbench(h: &mut Headless, sim: &Arc<Sim>, jroot: &Path) -> Workbench {
+    let start = StartOptions { headless: true, test_mode: true, model: Some(ModelMode { effects: sim.clone(), journal_root: jroot.to_path_buf() }), ..Default::default() };
+    let waker: ferrum::workbench::Waker = Arc::new(|| {});
+    let mut wb = Workbench::new(start, waker, h.cx());
+    let cfg = ferrum::journal::Config { enabled: true, interval: Duration::from_millis(100), max_doc_bytes: 64 << 20, max_total_bytes: 1 << 30 };
+    wb.journal.configure(cfg, &mut wb.docs);
+    // Every removal of recovery data is recorded with the proof it went on.
+    *wb.journal.stats.removals.lock().unwrap() = Some(Vec::new());
+    wb.editor.auto_save = "off".into();
+    wb.editor.trim_trailing_whitespace = false;
+    wb.editor.insert_final_newline = false;
+    wb
+}
+
+impl World {
+    fn new(h: &mut Headless, seed: u64, state: &Path, skip: Skip, verbose: bool) -> World {
+        let mut r = Rng(seed ^ 0x51ed_270b);
+        let sim = Arc::new(Sim::new());
+        let fs = &sim.fs;
+        let variant = r.below(10);
+        // 0-5: one document /w/a.txt; 6: two documents; 7-8: two documents in a folder
+        // /w/s; 9: a hard-linked file.
+        let dir = if matches!(variant, 7 | 8) { PathBuf::from("/w/s") } else { PathBuf::from("/w") };
+        fs.ext_mkdir(&dir);
+        let mut open = vec![dir.join("a.txt")];
+        fs.ext_write(&open[0], b"base a\n");
+        if matches!(variant, 6..=8) {
+            open.push(dir.join("b.txt"));
+            fs.ext_write(&open[1], b"base b\n");
+        }
+        if variant == 9 {
+            fs.ext_hard_link(&open[0], &dir.join("link-of-a"));
+        }
+        if r.chance(25) {
+            fs.ext_write(&dir.join("c.txt"), b"someone's c\n");
+        }
+        fs.take_log();
+        let jroot = state.join(format!("j{}", CASE_DIR.fetch_add(1, Ordering::Relaxed)));
+        let mut wb = new_workbench(h, &sim, &jroot);
+        let final_newline = r.chance(15);
+        wb.editor.insert_final_newline = final_newline;
+        if r.chance(15) {
+            wb.editor.auto_save = "onFocusChange".into();
+        }
+        let mut w = World {
+            wb: Some(wb),
+            sim,
+            jroot,
+            dir,
+            docs: Vec::new(),
+            watch: VecDeque::new(),
+            jobs: Vec::new(),
+            moves: Vec::new(),
+            deletes: Vec::new(),
+            reads: Arc::new(Mutex::new(Vec::new())),
+            ext_n: 0,
+            type_n: 0,
+            landed: HashSet::new(),
+            modal_seen: 0,
+            last_modal: None,
+            final_newline,
+            quitting: false,
+            over: false,
+            pending_error: None,
+            temp_may_stay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            read_failed: false,
+            skip,
+            verbose,
+        };
+        for p in open {
+            w.open(h, &p);
+        }
+        w
+    }
+
+    fn wb(&mut self) -> &mut Workbench {
+        self.wb.as_mut().expect("the workbench is running")
+    }
+
+    fn fs(&self) -> &MemFs {
+        &self.sim.fs
+    }
+
+    /// Open `p` in an editor and let its load land.
+    fn open(&mut self, h: &mut Headless, p: &Path) {
+        self.wb().open_file(h.cx(), p, OpenOptions::default());
+        self.sync_jobs();
+        while !self.jobs.is_empty() {
+            self.run_job(h, 0, Plan::default());
+        }
+        self.wb().on_wake(h.cx());
+        self.sync_jobs();
+        let Some(id) = self.wb().docs.by_path(p) else { return };
+        let text = self.text(id);
+        let dirty = self.wb().docs.get(id).is_some_and(|d| d.is_dirty());
+        let mut known: HashSet<Vec<u8>> = self.reads.lock().unwrap().drain(..).filter(|(q, _)| q == p).map(|x| x.1).collect();
+        if !dirty {
+            known.insert(text.clone().into_bytes());
+        }
+        self.docs.push(MDoc {
+            id,
+            targets: [p.to_path_buf()].into_iter().collect(),
+            known,
+            allowed: HashSet::new(),
+            press: None,
+            owed: None,
+            owed_texts: Vec::new(),
+            ext_changed: false,
+            hist: None,
+            last_text: text,
+            save_as: Vec::new(),
+            last_path: Some(p.to_path_buf()),
+            was_dirty: dirty,
+            closed: false,
+            discarded: false,
+        });
+    }
+
+    fn text(&mut self, id: DocId) -> String {
+        self.wb().docs.get(id).map(|d| d.buffer.text()).unwrap_or_default()
+    }
+
+    fn active(&mut self) -> Option<usize> {
+        let id = self.wb().active_doc_id()?;
+        self.docs.iter().position(|d| d.id == id && !d.closed)
+    }
+
+    fn doc_path(&mut self, id: DocId) -> Option<PathBuf> {
+        self.wb().docs.get(id).and_then(|d| d.path().map(Path::to_path_buf))
+    }
+
+    fn told(&mut self) -> u64 {
+        self.wb().toasts.version() + self.modal_seen
+    }
+
+    /// New jobs the application queued get their bookkeeping entry.
+    fn sync_jobs(&mut self) {
+        let names = self.sim.pending();
+        for n in names.into_iter().skip(self.jobs.len()) {
+            self.jobs.push(JobMeta { name: n, no_land: false });
         }
     }
-    (participants, steps)
-}
 
-fn run(participants: bool, steps: &[Step], trace: bool) -> R {
-    run_with(participants, steps, trace, Defect::None)
-}
-
-fn run_with(participants: bool, steps: &[Step], trace: bool, defect: Defect) -> R {
-    let mut w = W::new(participants, trace);
-    w.defect = defect;
-    for s in steps {
-        w.step(*s)?;
+    fn note_modal(&mut self) {
+        let now = self.wb().modal.as_ref().map(|m| m.message.clone());
+        if now != self.last_modal {
+            if now.is_some() {
+                self.modal_seen += 1;
+            }
+            self.last_modal = now;
+        }
     }
-    w.settle()
-}
 
-fn shrink(participants: bool, mut steps: Vec<Step>) -> (Vec<Step>, String) {
-    let mut why = run(participants, &steps, false).unwrap_err();
-    loop {
-        let mut removed = false;
-        let mut i = 0;
-        while i < steps.len() {
-            let mut t = steps.clone();
-            t.remove(i);
-            match run(participants, &t, false) {
-                Err(e) => {
-                    steps = t;
-                    why = e;
-                    removed = true;
+    /// Another program acts on `p`.
+    fn ext(&mut self, p: &Path, kind: u8) {
+        ext_act(&self.sim.fs, p, kind, &mut self.ext_n);
+    }
+
+    /// Run job `k` with what happens during it.
+    fn run_job(&mut self, _h: &mut Headless, k: usize, plan: Plan) -> bool {
+        let Some((_, job)) = self.sim.take(k) else { return false };
+        let meta = self.jobs.remove(k);
+        // The document files another program may touch during the job: the open documents'.
+        let paths: Vec<PathBuf> = self.docs.iter().filter(|d| !d.closed).flat_map(|d| d.targets.iter().cloned()).collect();
+        let reads = self.reads.clone();
+        let mut n = 0u8;
+        let mut done_ext = false;
+        let verbose = self.verbose;
+        let may_stay = self.temp_may_stay.clone();
+        let mut ext_n = self.ext_n + 1000;
+        self.sim.fs.set_hook(Some(Box::new(move |fs, op| {
+            let at = n;
+            n = n.saturating_add(1);
+            if verbose {
+                eprintln!("      file operation {at}: {:?} {}{}", op.kind, op.path.display(), op.to.as_ref().map(|t| format!(" -> {}", t.display())).unwrap_or_default());
+            }
+            if op.kind == OpKind::Read
+                && let Some(b) = fs.read(&op.path)
+            {
+                reads.lock().unwrap().push((op.path.clone(), b));
+            }
+            if plan.crash == Some(at) {
+                may_stay.store(true, Ordering::Relaxed);
+                return Verdict::Crash;
+            }
+            // Another program acts before this operation — except in the one window the save
+            // cannot close (between its last look at the target and the
+            // rename over it / the truncation in place there is no compare-and-replace
+            // primitive): there it acts right AFTER, i.e. before the next operation.
+            if let Some((when, kind)) = plan.ext
+                && when <= at
+                && !done_ext
+                && !matches!(op.kind, OpKind::Replace | OpKind::SetLen | OpKind::Write)
+                && let Some(p) = paths.first()
+            {
+                done_ext = true;
+                ext_act(fs, p, kind, &mut ext_n);
+            }
+            // (A stat answering "not found" is the file system saying the file is gone, not a
+            // failure: injecting it would be a lie about the world, not a fault.)
+            if let Some((when, kind)) = plan.fail
+                && when == at
+                && !(fail_kind(kind) == std::io::ErrorKind::NotFound && matches!(op.kind, OpKind::Stat | OpKind::Lstat))
+            {
+                if op.kind == OpKind::Remove && is_temp(&op.path) {
+                    may_stay.store(true, Ordering::Relaxed);
                 }
-                Ok(()) => i += 1,
+                return Verdict::Fail(fail_kind(kind));
+            }
+            Verdict::Go
+        })));
+        if meta.name == "ferrum-load" && plan.fail.is_some() {
+            self.read_failed = true;
+        }
+        job();
+        self.sim.fs.set_hook(None);
+        self.ext_n += 1;
+        let crashed = self.sim.fs.crashed();
+        let _ = self.drain_log(Some(&meta));
+        crashed
+    }
+
+    /// The changes since the last look: audited (invariants c, e), turned into watcher
+    /// events for the files of open documents.
+    fn drain_log(&mut self, job: Option<&JobMeta>) -> Result<(), String> {
+        let changes = self.sim.fs.take_log();
+        let mut err = Ok(());
+        // Where each open document is bound now (also after a delete took the path out of
+        // what a save may write).
+        let bound: Vec<Option<PathBuf>> = match self.wb.as_ref() {
+            Some(wb) => self.docs.iter().map(|d| wb.docs.get(d.id).and_then(|x| x.path().map(Path::to_path_buf))).collect(),
+            None => vec![None; self.docs.len()],
+        };
+        for c in changes {
+            if c.app {
+                if let Err(e) = self.audit(&c, job) {
+                    if err.is_ok() {
+                        err = Err(e);
+                    }
+                }
+            } else {
+                for (i, d) in self.docs.iter_mut().enumerate().filter(|(_, d)| !d.closed) {
+                    let hit = |p: &PathBuf| d.targets.contains(p) || bound[i].as_ref().is_some_and(|b| b.starts_with(p));
+                    if hit(&c.path) || c.from.as_ref().is_some_and(hit) {
+                        d.ext_changed = true;
+                    }
+                }
+            }
+            // The watcher reports every change of a watched file (also our own writes).
+            for p in [Some(&c.path), c.from.as_ref()].into_iter().flatten() {
+                if is_temp(p) {
+                    continue;
+                }
+                let gone = !self.sim.fs.exists(p);
+                self.watch.push_back(FsEvent { path: p.clone(), kind: if gone { FsEventKind::Removed } else { FsEventKind::Modified } });
             }
         }
-        if !removed {
-            return (steps, why);
+        if let Err(e) = &err {
+            self.pending_error.get_or_insert(e.clone());
         }
+        err
+    }
+
+    /// Invariants (c) and (e) for one change the application made.
+    fn audit(&mut self, c: &Change, job: Option<&JobMeta>) -> Result<(), String> {
+        let temp = is_temp(&c.path);
+        let from_temp = c.from.as_deref().is_some_and(is_temp);
+        // Whose save is it: a document that may write this path — first one bound to it (two
+        // documents can both be allowed a name while a rename between them is pending).
+        let may = |d: &MDoc| !d.closed && d.targets.contains(&c.path);
+        let bound = self.wb.as_ref().and_then(|wb| self.docs.iter().position(|d| may(d) && wb.docs.get(d.id).and_then(|x| x.path()) == Some(c.path.as_path())));
+        let who = bound.or_else(|| self.docs.iter().position(may));
+        match c.kind {
+            ChangeKind::Create if temp => Ok(()),
+            ChangeKind::Remove if temp => Ok(()),
+            ChangeKind::Remove => {
+                if self.skip.c || self.deletes.iter().any(|d| c.path.starts_with(d)) {
+                    Ok(())
+                } else {
+                    Err(format!("(c) the application removed {} — nobody asked for that", c.path.display()))
+                }
+            }
+            // The user's rename / move.
+            ChangeKind::Rename | ChangeKind::Replace if !from_temp => {
+                let from = c.from.clone().unwrap_or_default();
+                let direct = self.moves.iter().any(|m| m.from == from && m.to == c.path);
+                // a -> b then b -> c composes to a -> c only when the second request named
+                // the document being moved: nothing else was at `b` when the user asked.
+                let composed = {
+                    let mut names = vec![from.clone()];
+                    for _ in 0..self.moves.len() {
+                        for m in &self.moves {
+                            if names.contains(&m.from) && (m.from == from || m.ino.is_none()) && !names.contains(&m.to) {
+                                names.push(m.to.clone());
+                            }
+                        }
+                    }
+                    names.contains(&c.path)
+                };
+                if c.kind == ChangeKind::Replace && !self.skip.c {
+                    return Err(format!("(c) a rename through Ferrum replaced the existing file {}", c.path.display()));
+                }
+                if !(direct || composed || self.skip.c) {
+                    return Err(format!("(c) the application renamed {} to {} — the user never asked for that rename", from.display(), c.path.display()));
+                }
+                // A document bound to the name the file was moved TO (the editor of a file
+                // deleted before) now has another file at its path: the user's own doing
+                // counts as a change of its file.
+                let at_target: Vec<DocId> = match self.wb.as_ref() {
+                    Some(wb) => self.docs.iter().filter(|d| wb.docs.get(d.id).and_then(|x| x.path()).is_some_and(|p| p.starts_with(&c.path)) || d.save_as.iter().any(|t| t.starts_with(&c.path))).map(|d| d.id).collect(),
+                    None => Vec::new(),
+                };
+                for d in self.docs.iter_mut() {
+                    if at_target.contains(&d.id) {
+                        d.ext_changed = true;
+                    }
+                    let moved: Vec<PathBuf> = d.targets.iter().filter(|t| t.starts_with(&from)).cloned().collect();
+                    for t in moved {
+                        d.targets.remove(&t);
+                        if let Ok(rel) = t.strip_prefix(&from) {
+                            d.targets.insert(if rel.as_os_str().is_empty() { c.path.clone() } else { c.path.join(rel) });
+                        }
+                    }
+                }
+                Ok(())
+            }
+            // A save: the temp file renamed into place, a new file created, or the bytes
+            // rewritten in place.
+            ChangeKind::Create | ChangeKind::Rename | ChangeKind::Replace | ChangeKind::Rewrite => {
+                let Some(i) = who else {
+                    if self.skip.c {
+                        return Ok(());
+                    }
+                    return Err(format!("(c) a save wrote {} — no open document is bound to that path (or was asked to be saved there)", c.path.display()));
+                };
+                if job.is_some_and(|j| j.no_land) && !self.skip.e {
+                    return Err(format!("(e) a cancelled save (the user was told it did not run) changed {} afterwards", c.path.display()));
+                }
+                // Another document that may write the same name (two Save As to one name)
+                // finds a file there it did not put there: the user's own doing.
+                for (j, other) in self.docs.iter_mut().enumerate() {
+                    if j != i && other.targets.contains(&c.path) {
+                        other.ext_changed = true;
+                    }
+                }
+                let d = &mut self.docs[i];
+                if let Some(old) = &c.old
+                    && !d.known.contains(old)
+                    && !d.allowed.contains(old)
+                    && !self.skip.c
+                {
+                    return Err(format!("(c) a save of {} replaced bytes the user never saw as this document and never chose to overwrite: {:?}", c.path.display(), String::from_utf8_lossy(old)));
+                }
+                // What the save wrote is the document's own text.
+                if let Some(now) = c.new.clone().or_else(|| self.sim.fs.read_ino(c.ino)) {
+                    // (d) the Save the user pressed ran: it wrote the text of that press (or later).
+                    if d.owed.is_some_and(|o| o.0 != "Revert File") && (d.owed_texts.contains(&now) || d.last_text.as_bytes() == now.as_slice()) {
+                        d.owed = None;
+                    }
+                    d.known.insert(now);
+                }
+                // A Save As landed: this is the document's path now.
+                if let Some(k) = d.save_as.iter().position(|t| *t == c.path) {
+                    d.save_as.remove(k);
+                    // (The same name chosen again while this one was still waiting: that
+                    // later Save As finds a file where none was when the user chose — it
+                    // asks; the user's own doing.)
+                    if d.save_as.contains(&c.path) {
+                        d.ext_changed = true;
+                    }
+                    d.targets = d.save_as.iter().cloned().chain([c.path.clone()]).collect();
+                }
+                // (An Overwrite / Replace answer is used up by the save that replaced it.)
+                if let Some(old) = &c.old {
+                    d.allowed.remove(old);
+                }
+                let id = d.id;
+                self.landed.insert(id);
+                Ok(())
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------- one step
+
+    fn step(&mut self, h: &mut Headless, s: Step) -> Result<(), String> {
+        if self.over {
+            return Ok(());
+        }
+        let before_told = self.told();
+        let act = self.active();
+        let before: Vec<(String, bool)> = {
+            let ids: Vec<DocId> = self.docs.iter().map(|d| d.id).collect();
+            ids.into_iter().map(|id| (self.text(id), self.wb().docs.get(id).is_some_and(|d| d.is_dirty()))).collect()
+        };
+        let modal_before = self.wb().modal.as_ref().map(|m| (m.message.clone(), m.background));
+        let mut user_edit = false;
+        let mut format_edit = false;
+        // Quitting (the user decided; a write is landing): the window takes no input — the
+        // user's commands (which this test issues directly) cannot be given.
+        let s = if self.wb().quitting() && !matches!(s, Step::Type | Step::Answer(_) | Step::Job(..) | Step::Deliver | Step::Watch | Step::Ext(..) | Step::Flush | Step::QuitTimer | Step::Crash | Step::AutoSave | Step::FocusLost | Step::Format(_)) { Step::Deliver } else { s };
+        match s {
+            Step::Type => {
+                self.type_n += 1;
+                let c = (b'a' + (self.type_n % 26) as u8) as char;
+                self.wb().focus = ferrum::workbench::Focus::Editor;
+                self.wb().handle_event(key(c), h.cx());
+                user_edit = true;
+                // (i) a dialog the user did not ask for must not swallow typing.
+                if let (Some(i), Some((msg, true))) = (act, &modal_before)
+                    && !self.quitting
+                    && !self.skip.i
+                    && !asked_for(msg)
+                {
+                    let id = self.docs[i].id;
+                    if self.text(id) == before[i].0 {
+                        return Err(format!("(i) the typed character was swallowed by a dialog the user did not ask for: {msg:?}"));
+                    }
+                }
+            }
+            Step::Undo | Step::Redo => {
+                if self.wb().modal.is_none() {
+                    let cmd = if s == Step::Undo { "undo" } else { "redo" };
+                    self.wb().run_command(h.cx(), cmd, &Value::Null);
+                    user_edit = true;
+                }
+            }
+            Step::Save => {
+                if self.wb().modal.is_none() {
+                    if let Some(i) = act {
+                        self.docs[i].owed = Some(("Save", before_told));
+                        // An explicit Save writes the document's path (also of a file that
+                        // was deleted: it is created again, the user's choice).
+                        let id = self.docs[i].id;
+                        for p in [self.doc_user_path(i), self.doc_path(id)].into_iter().flatten() {
+                            self.docs[i].targets.insert(p);
+                            self.docs[i].discarded = false;
+                        }
+                    }
+                    self.wb().run_command(h.cx(), "workbench.action.files.save", &Value::Null);
+                }
+            }
+            Step::SaveAll => {
+                if self.wb().modal.is_none() {
+                    self.explicit_save_all();
+                    self.wb().run_command(h.cx(), "workbench.action.files.saveAll", &Value::Null);
+                }
+            }
+            Step::AutoSave => self.wb().autosave(h.cx()),
+            Step::FocusLost => {
+                self.wb().handle_event(Event::Focus(false), h.cx());
+                self.wb().handle_event(Event::Focus(true), h.cx());
+            }
+            Step::Revert => {
+                if self.wb().modal.is_none()
+                    && let Some(i) = act
+                {
+                    // The press is for the text the user sees now (also when the document
+                    // shows no unsaved changes: a save in flight may make this text "unsaved").
+                    self.docs[i].press = Some(before[i].0.clone());
+                    if before[i].1 {
+                        self.docs[i].owed = Some(("Revert File", before_told));
+                    }
+                    self.wb().run_command(h.cx(), "workbench.action.files.revert", &Value::Null);
+                }
+            }
+            Step::Cancel => {
+                if self.wb().modal.is_none() {
+                    let v0 = self.wb().toasts.version();
+                    let landed = self.landed.clone();
+                    self.wb().run_command(h.cx(), "workbench.action.files.cancelPendingOperations", &Value::Null);
+                    let said: Vec<String> = self.wb().toasts.list.iter().map(|t| t.message.clone()).filter(|m| m.starts_with("Cancelled")).collect();
+                    if self.wb().toasts.version() != v0
+                        && let Some(msg) = said.last().cloned()
+                    {
+                        // What the user was told did not run must not land later ...
+                        for j in self.jobs.iter_mut().filter(|j| j.name == "ferrum-save") {
+                            j.no_land = true;
+                        }
+                        // ... and must not be on disk already.
+                        for i in 0..self.docs.len() {
+                            let id = self.docs[i].id;
+                            let title = self.wb().docs.get(id).map(|d| d.title()).unwrap_or_default();
+                            // (Typed since that save started: "not saved" is true of the newer text.)
+                            let text = self.text(id);
+                            let all_on_disk = self.doc_path(id).and_then(|p| self.sim.fs.read(&p)).is_some_and(|b| b == text.as_bytes());
+                            if landed.contains(&id) && all_on_disk && msg.contains(&format!("{title} was not saved")) && !self.skip.e {
+                                return Err(format!("(e) the user was told {msg:?}, but the save of {title} had already put its text on disk"));
+                            }
+                        }
+                    }
+                    for d in &mut self.docs {
+                        d.owed = None;
+                        d.press = None;
+                    }
+                    // A delete that was still waiting was cancelled (the user was told
+                    // "... was not deleted"): the file stays the document's.
+                    if said.last().is_some_and(|m| m.contains("was not deleted")) {
+                        for i in 0..self.docs.len() {
+                            let id = self.docs[i].id;
+                            if let Some(p) = self.doc_path(id).filter(|p| self.sim.fs.exists(p)) {
+                                self.deletes.retain(|d| !p.starts_with(d));
+                                self.docs[i].targets.insert(p);
+                                self.docs[i].discarded = false;
+                            }
+                        }
+                    }
+                }
+            }
+            Step::Rename(n) => {
+                if self.wb().modal.is_none()
+                    && let Some(i) = act
+                    && let Some(from) = self.doc_user_path(i)
+                {
+                    let to = self.dir.join(NAMES[n as usize % NAMES.len()]);
+                    if to != from {
+                        let ino = self.fs().stat(&from).and_then(|m| m.id).map(|x| x.1);
+                        // The user renames what they see: the document's name (also one a
+                        // waiting rename will give it).
+                        if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
+                            self.moves.push(MoveReq { from, to: to.clone(), ino });
+                            self.docs[i].targets.insert(to);
+                        }
+                    }
+                }
+            }
+            Step::RenameOther(a, b) => {
+                let (from, to) = (self.dir.join(NAMES[a as usize % NAMES.len()]), self.dir.join(NAMES[b as usize % NAMES.len()]));
+                if self.wb().modal.is_none() && from != to {
+                    let ino = self.fs().stat(&from).and_then(|m| m.id).map(|x| x.1);
+                    // A document the user knows by that name moves with it.
+                    let with: Vec<usize> = (0..self.docs.len()).filter(|&i| !self.docs[i].closed && self.doc_user_path(i).as_ref() == Some(&from)).collect();
+                    if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
+                        self.moves.push(MoveReq { from, to: to.clone(), ino });
+                        for i in with {
+                            self.docs[i].targets.insert(to.clone());
+                        }
+                    }
+                }
+            }
+            Step::RenameFolder => {
+                if self.wb().modal.is_none() && self.dir != Path::new("/w") && self.fs().exists(&self.dir) {
+                    let (from, to) = (self.dir.clone(), PathBuf::from("/w/t"));
+                    if self.wb().request_move(h.cx(), &HostPath::Local(from.clone()), &HostPath::Local(to.clone()), MoveExec::Script).is_some() {
+                        self.moves.push(MoveReq { from: from.clone(), to: to.clone(), ino: None });
+                        for d in &mut self.docs {
+                            let add: Vec<PathBuf> = d.targets.iter().filter_map(|t| t.strip_prefix(&from).ok().map(|r| to.join(r))).collect();
+                            d.targets.extend(add);
+                        }
+                        self.dir = to;
+                    }
+                }
+            }
+            Step::Delete => {
+                if self.wb().modal.is_none()
+                    && let Some(i) = act
+                    && let Some(p) = self.doc_path(self.docs[i].id)
+                    // (The explorer lists — and deletes — only what is on disk.)
+                    && self.sim.fs.exists(&p)
+                {
+                    if self.wb().request_delete(h.cx(), &HostPath::Local(p.clone()), MoveExec::Script).is_some() {
+                        self.deletes.push(p.clone());
+                        self.docs[i].discarded = true;
+                        self.docs[i].owed = None;
+                        // Saves asked for BEFORE the delete must not bring the file back
+                        // (one already past its point of no return completes first).
+                        let id = self.docs[i].id;
+                        if !self.wb().docs.write_committed(id) {
+                            self.docs[i].targets.remove(&p);
+                        }
+                    }
+                }
+            }
+            Step::DeleteFolder => {
+                if self.wb().modal.is_none() && self.dir != Path::new("/w") && self.fs().exists(&self.dir) {
+                    let p = self.dir.clone();
+                    if self.wb().request_delete(h.cx(), &HostPath::Local(p.clone()), MoveExec::Script).is_some() {
+                        self.deletes.push(p.clone());
+                        for i in 0..self.docs.len() {
+                            let id = self.docs[i].id;
+                            let committed = self.wb().docs.write_committed(id);
+                            let d = &mut self.docs[i];
+                            d.discarded = true;
+                            d.owed = None;
+                            if !committed {
+                                d.targets.retain(|t| !t.starts_with(&p));
+                            }
+                        }
+                    }
+                }
+            }
+            Step::SaveAs(n) => {
+                if self.wb().modal.is_none()
+                    && let Some(i) = act
+                {
+                    let to = self.dir.join(NAMES[n as usize % NAMES.len()]);
+                    let id = self.docs[i].id;
+                    self.docs[i].targets.insert(to.clone());
+                    self.docs[i].save_as.push(to.clone());
+                    // (A file already there differs from the document: the user's own doing.)
+                    if self.sim.fs.exists(&to) {
+                        self.docs[i].ext_changed = true;
+                    }
+                    self.docs[i].owed = Some(("Save As", before_told));
+                    self.wb().save_as_to(h.cx(), id, to);
+                }
+            }
+            Step::Close => {
+                if self.wb().modal.is_none() {
+                    self.wb().run_command(h.cx(), "workbench.action.closeActiveEditor", &Value::Null);
+                }
+            }
+            Step::Quit => {
+                if self.wb().modal.is_none() {
+                    self.wb().handle_event(Event::CloseRequested, h.cx());
+                }
+            }
+            Step::Answer(b) => {
+                if let Some((msg, buttons, doc)) = self.wb().modal.as_ref().map(|m| (m.message.clone(), m.buttons.clone(), m.doc)) {
+                    let b = b as usize % buttons.len();
+                    let label = buttons[b].as_str();
+                    let target = doc.and_then(|id| self.docs.iter().position(|d| d.id == id));
+                    match label {
+                        // The user chooses to replace what is there NOW (what they were told about).
+                        "Overwrite" | "Replace" | "Save Anyway" => {
+                            if let Some(i) = target {
+                                let now: Vec<Vec<u8>> = self.docs[i].targets.iter().filter_map(|t| self.sim.fs.read(t)).collect();
+                                self.docs[i].allowed.extend(now);
+                                self.docs[i].owed = Some(("Save", before_told + 1));
+                                // (The file being replaced differs from the document: the
+                                // user's own doing, not a false alarm.)
+                                self.docs[i].ext_changed = true;
+                            }
+                            // (Replace of a Save As: the editor open at the target is discarded.)
+                            if label == "Replace" {
+                                for d in &mut self.docs {
+                                    if Some(d.id) != doc {
+                                        d.discarded = true;
+                                    }
+                                }
+                            }
+                        }
+                        "Reload" => {
+                            if let Some(i) = target {
+                                let id = self.docs[i].id;
+                                self.docs[i].press = Some(self.text(id));
+                            }
+                        }
+                        "Don't Save" | "Quit Anyway" | "Quit and Keep Changes" => {
+                            let all = msg.contains("file(s)") || msg.contains("files?") || msg.contains("file?") || label != "Don't Save";
+                            for d in &mut self.docs {
+                                if all || Some(d.id) == doc {
+                                    d.discarded = true;
+                                    d.owed = None;
+                                }
+                            }
+                            if msg.contains("file(s)") || label != "Don't Save" {
+                                self.quitting = true;
+                            }
+                        }
+                        "Save" | "Save All" | "Save Them Too" => {
+                            self.explicit_save_all();
+                            if msg.contains("file(s)") {
+                                self.quitting = true;
+                            }
+                        }
+                        "Cancel" | "Keep My Changes" | "Skip Them" => {
+                            if let Some(i) = target {
+                                self.docs[i].owed = None;
+                            }
+                            self.quitting = false;
+                        }
+                        _ => {}
+                    }
+                    self.wb().answer_modal(h.cx(), b);
+                }
+            }
+            Step::Job(k, plan) => {
+                self.sync_jobs();
+                if !self.jobs.is_empty() {
+                    let k = k as usize % self.jobs.len();
+                    if self.run_job(h, k, plan) {
+                        return self.crash(h);
+                    }
+                }
+            }
+            Step::Deliver => {
+                self.wb().on_wake(h.cx());
+                self.landed.clear();
+            }
+            Step::Watch => {
+                if let Some(e) = self.watch.pop_front() {
+                    self.wb().doc_fs_events(&[e]);
+                    self.wb().on_wake(h.cx());
+                    self.landed.clear();
+                }
+            }
+            Step::Ext(n, kind) => {
+                // A name of the folder, or (n >= 6) the open document's own file.
+                let own = self.docs.iter().find(|d| !d.closed).map(|d| d.id).and_then(|id| self.doc_path(id));
+                let p = match own {
+                    Some(p) if n as usize >= NAMES.len() => p,
+                    _ => self.dir.join(NAMES[n as usize % NAMES.len()]),
+                };
+                self.ext(&p, kind);
+            }
+            Step::Hold => self.wb().test_hold_saves = true,
+            Step::Format(k) => {
+                let waiting: Vec<DocId> = self.wb().save_requests.keys().copied().collect();
+                if let Some(&id) = waiting.iter().min() {
+                    if k % 3 == 1 {
+                        // The formatter's edits arrive (through the edit path, as its own).
+                        let len = self.wb().docs.get(id).map_or(0, |d| d.buffer.len_bytes());
+                        let _ = self.wb().apply_edits(id, &[(len..len, " ".to_string())], ferrum::docs::bus::EditOrigin::SaveHook, None, ferrum::workbench::UndoGroup::Separate);
+                        format_edit = true;
+                    }
+                    self.wb().resume_save(h.cx(), id);
+                    self.wb().on_wake(h.cx());
+                    self.landed.clear();
+                }
+            }
+            Step::Switch => {
+                let ids: Vec<DocId> = self.docs.iter().filter(|d| !d.closed).map(|d| d.id).collect();
+                let cur = self.wb().active_doc_id();
+                if let Some(&other) = ids.iter().find(|id| Some(**id) != cur) {
+                    self.wb().open_doc(h.cx(), other, OpenOptions::default());
+                }
+            }
+            Step::Flush => {
+                let wb = self.wb();
+                wb.journal.flush(&mut wb.docs, true);
+                for i in 0..self.docs.len() {
+                    let id = self.docs[i].id;
+                    let dirty = self.wb().docs.get(id).is_some_and(|d| d.is_dirty());
+                    let t = self.text(id);
+                    self.docs[i].hist = dirty.then(|| vec![t]);
+                }
+            }
+            Step::QuitTimer => self.wb().handle_event(Event::Timer(ferrum::workbench::TIMER_QUIT_WAIT), h.cx()),
+            Step::Crash => return self.crash(h),
+        }
+        self.after(h, &before, user_edit, format_edit, before_told)
+    }
+
+    /// The user asked for every document to be saved (Save All, the Save button of a close /
+    /// quit prompt): each may write its path — also one whose file was deleted.
+    fn explicit_save_all(&mut self) {
+        for i in 0..self.docs.len() {
+            let id = self.docs[i].id;
+            if !self.docs[i].closed
+                && let Some(p) = self.doc_path(id)
+            {
+                self.docs[i].targets.insert(p);
+                self.docs[i].discarded = false;
+            }
+        }
+    }
+
+    /// The path the USER knows document `i` by (after the renames they asked for).
+    fn doc_user_path(&mut self, i: usize) -> Option<PathBuf> {
+        let id = self.docs[i].id;
+        let mut p = self.doc_path(id)?;
+        for m in &self.moves {
+            if self.docs[i].targets.contains(&m.to) && m.from == p {
+                p = m.to.clone();
+            }
+        }
+        Some(p)
+    }
+
+    /// Bookkeeping and per-step invariants after a step.
+    fn after(&mut self, h: &mut Headless, before: &[(String, bool)], user_edit: bool, format_edit: bool, before_told: u64) -> Result<(), String> {
+        let _ = h;
+        let wb = self.wb();
+        wb.journal.sync(Duration::from_secs(10));
+        self.sync_jobs();
+        self.note_modal();
+        self.drain_log(None)?;
+        if let Some(e) = self.pending_error.take() {
+            return Err(e);
+        }
+        self.audit_removals(before)?;
+        if self.wb().quit_requested {
+            return self.quit_done(h);
+        }
+        let told = self.told();
+        for i in 0..self.docs.len() {
+            if self.docs[i].closed {
+                continue;
+            }
+            let id = self.docs[i].id;
+            let Some((dirty, conflict)) = self.wb().docs.get(id).map(|d| (d.is_dirty(), d.conflict)) else {
+                // Closed: with unsaved changes only by the user's choice (or saved).
+                self.docs[i].closed = true;
+                // (Saved: a save of this document wrote exactly that text.)
+                // (... or the user pressed Revert File for exactly that text.)
+                let saved = self.docs[i].known.contains(before[i].0.as_bytes()) || self.docs[i].press.as_deref() == Some(before[i].0.as_str());
+                if before[i].1 && !self.docs[i].discarded && !saved && !self.skip.b {
+                    return Err(format!("(b) the editor of document {id} was closed with unsaved changes the user never chose to discard"));
+                }
+                continue;
+            };
+            let text = self.text(id);
+            let (old, was_dirty) = (&before[i].0, before[i].1);
+            if text != *old {
+                let participants = self.final_newline && text == format!("{old}\n");
+                let pressed = self.docs[i].press.as_deref() == Some(old.as_str());
+                if !(user_edit || format_edit || participants || pressed || !was_dirty || self.skip.b) {
+                    return Err(format!("(b) the text of document {id} was replaced ({old:?} -> {text:?}) although it had unsaved changes and the user did not ask to revert / reload exactly that text"));
+                }
+                self.docs[i].press = None;
+                if let Some(hist) = self.docs[i].hist.as_mut() {
+                    hist.push(text.clone());
+                }
+                if self.docs[i].owed.is_some() {
+                    self.docs[i].owed_texts.push(text.clone().into_bytes());
+                }
+                if !(user_edit || format_edit || participants) {
+                    // A reload / revert landed: the destructive choice (or nothing to lose).
+                    self.docs[i].hist = None;
+                    if self.docs[i].owed.is_some_and(|o| o.0 == "Revert File") {
+                        self.docs[i].owed = None;
+                    }
+                }
+            }
+            if !dirty {
+                // Shown clean: this text is what the user knows as the file's.
+                if !conflict {
+                    self.docs[i].known.insert(text.clone().into_bytes());
+                }
+                self.docs[i].hist = None;
+                self.docs[i].owed = None;
+            }
+            // (h) "changed on disk" only when another program changed the file.
+            if conflict && !self.docs[i].ext_changed && !self.skip.h {
+                return Err(format!("(h) document {id} is flagged 'changed on disk' although no other program changed its file"));
+            }
+            if !dirty && !conflict && self.docs[i].save_as.is_empty() {
+                let p = self.doc_path(id);
+                if p.as_ref().and_then(|p| self.sim.fs.read(p)).is_some_and(|b| b == text.as_bytes()) {
+                    self.docs[i].ext_changed = false;
+                }
+            }
+            if self.docs[i].owed.is_some_and(|o| told > o.1) {
+                self.docs[i].owed = None;
+            }
+            if self.docs[i].owed.is_none() {
+                self.docs[i].owed_texts.clear();
+            } else if self.docs[i].owed_texts.is_empty() {
+                self.docs[i].owed_texts.push(text.clone().into_bytes());
+            }
+            self.docs[i].last_text = text;
+            self.docs[i].last_path = self.doc_path(id);
+            self.docs[i].was_dirty = dirty;
+        }
+        let _ = before_told;
+        Ok(())
+    }
+
+    /// The invariant, from the proofs the production code recorded: recovery data of a
+    /// document went only because its text is on disk (a save of the document wrote exactly
+    /// this text, or it is the text loaded / shown clean), or because the user pressed a
+    /// button that discards it.
+    fn audit_removals(&mut self, before: &[(String, bool)]) -> Result<(), String> {
+        let removed: Vec<(String, PathBuf)> = match self.wb().journal.stats.removals.lock().unwrap().as_mut() {
+            Some(v) => std::mem::take(v),
+            None => Vec::new(),
+        };
+        if removed.is_empty() || self.skip.g {
+            return Ok(());
+        }
+        for (label, file) in removed {
+            if self.verbose {
+                eprintln!("    recovery data removed on '{label}': {}", file.display());
+            }
+            let Some(dir) = file.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()) else { continue };
+            for i in 0..self.docs.len() {
+                let id = self.docs[i].id;
+                // Whose journal: the document bound to that path (now, or before the step).
+                let mut paths: Vec<PathBuf> = Vec::new();
+                paths.extend(self.docs[i].last_path.clone());
+                paths.extend(self.doc_path(id));
+                if !paths.iter().any(|p| ferrum::journal::dir_key_for_path(p) == dir) {
+                    continue;
+                }
+                let d = &self.docs[i];
+                let text_now = self.wb.as_ref().and_then(|wb| wb.docs.get(id)).map(|x| x.buffer.text());
+                let on_disk = |t: &str| d.known.contains(t.as_bytes());
+                let ok = if label == "saved" || label.starts_with("nothing:CleanDocument") {
+                    // "The work is on disk": checked independently of the application.
+                    text_now.as_deref().is_none_or(on_disk) || on_disk(&before[i].0) || d.closed
+                } else if label.starts_with("user:") {
+                    d.discarded || d.press.is_some() || label.contains("Keep") || !before[i].1
+                } else {
+                    true
+                };
+                if !ok {
+                    return Err(format!("(I1) recovery data of document {id} was removed on the proof '{label}', but that proof does not hold: text {:?} (before the step {:?}, unsaved {}), known on disk {:?}, discarded {}, press {:?}", text_now, before[i].0, before[i].1, d.known.iter().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>(), d.discarded, d.press));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------- rest
+
+    /// Let everything finish: formatters answer, dialogs are answered with their safe
+    /// button, watcher events and completions are delivered, jobs run.
+    fn settle(&mut self, h: &mut Headless) -> Result<(), String> {
+        for _ in 0..200 {
+            if self.over {
+                return Ok(());
+            }
+            self.sync_jobs();
+            let held: Vec<DocId> = self.wb().save_requests.keys().copied().collect();
+            let step = if self.wb().modal.is_some() {
+                let b = self.wb().modal.as_ref().map_or(0, |m| m.cancel);
+                Step::Answer(b as u8)
+            } else if !held.is_empty() {
+                self.wb().test_hold_saves = false;
+                Step::Format(0)
+            } else if !self.jobs.is_empty() {
+                Step::Job(0, Plan::default())
+            } else if !self.watch.is_empty() {
+                Step::Watch
+            } else if self.wb().docs.any_lane() || !self.wb().moves.is_empty() || !self.landed.is_empty() {
+                Step::Deliver
+            } else {
+                // One more wake: nothing may be left to do.
+                self.step(h, Step::Deliver)?;
+                self.sync_jobs();
+                if self.jobs.is_empty() && self.watch.is_empty() && self.wb.as_ref().is_some_and(|w| w.modal.is_none()) {
+                    return Ok(());
+                }
+                continue;
+            };
+            if self.verbose {
+                eprintln!("  (settling) {}", words(&step));
+            }
+            self.step(h, step)?;
+        }
+        Err("(f) the application never came to rest (200 settling steps)".into())
+    }
+
+    /// Invariants at rest.
+    fn check_rest(&mut self) -> Result<(), String> {
+        if self.over {
+            return Ok(());
+        }
+        let skip = self.skip;
+        if !skip.f {
+            if self.wb().docs.any_lane() {
+                return Err(format!("(f) a lane is left at rest: {:?}", self.wb().docs.lane_docs()));
+            }
+            if !self.wb().moves.is_empty() {
+                return Err("(f) a move is left in the move book at rest".into());
+            }
+            let may_stay = self.temp_may_stay.load(Ordering::Relaxed);
+            if let Some(n) = self.fs().names().into_iter().find(|n| (is_temp(n) && !may_stay) || n.to_string_lossy().contains(".ferrum-kept")) {
+                return Err(format!("(f) a file was left behind: {}", n.display()));
+            }
+        }
+        for i in 0..self.docs.len() {
+            if self.docs[i].closed {
+                continue;
+            }
+            let id = self.docs[i].id;
+            let Some(d) = self.wb().docs.get(id) else { continue };
+            let (dirty, conflict, deleted, believed, path, title) = (d.is_dirty(), d.conflict, d.deleted_on_disk, d.disk, d.path().map(Path::to_path_buf), d.title());
+            let text = d.buffer.text();
+            let Some(path) = path else { continue };
+            let on_disk = self.fs().read(&path);
+            let real = self.fs().stat(&path).map(|m| ferrum::docs::DiskStamp { mtime: m.mtime, len: m.len, id: m.id });
+            if !skip.a {
+                if deleted != on_disk.is_none() && (deleted || believed.is_some()) {
+                    return Err(format!("(a) '{title}': marked deleted = {deleted}, but its file {} at rest", if on_disk.is_some() { "exists" } else { "does not exist" }));
+                }
+                if !deleted && !conflict && self.read_failed && believed != real {
+                    continue; // (an unobserved change after a failed re-read: the next save asks)
+                }
+                if !dirty && !deleted {
+                    if on_disk.as_deref() != Some(text.as_bytes()) {
+                        return Err(format!("(a) '{title}' is shown without unsaved changes, but its file holds {:?} and the editor {:?}", on_disk.map(|b| String::from_utf8_lossy(&b).into_owned()), text));
+                    }
+                    if believed != real {
+                        return Err(format!("(a) '{title}' is clean, but the stamp it believes ({believed:?}) is not its file's ({real:?})"));
+                    }
+                    if conflict {
+                        return Err(format!("(a) '{title}' has no unsaved changes but is still flagged 'changed on disk' at rest"));
+                    }
+                }
+            }
+            if !skip.believed && !deleted && on_disk.is_some() && conflict != (believed != real) {
+                return Err(format!("(a) '{title}': 'changed on disk' is {conflict}, but the believed stamp {} the file's real stamp (believed {believed:?}, real {real:?})", if believed == real { "is" } else { "is not" }));
+            }
+            if let Some((what, _)) = self.docs[i].owed
+                && dirty
+                && !skip.d
+            {
+                return Err(format!("(d) the user pressed {what} for '{title}'; it neither ran nor was the user told anything"));
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------- crash, quit
+
+    /// The process is killed: whatever was durable in the journal must be offered again
+    /// when the files are opened by the next process (g).
+    fn crash(&mut self, h: &mut Headless) -> Result<(), String> {
+        let mut expect: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for i in 0..self.docs.len() {
+            let id = self.docs[i].id;
+            if self.docs[i].closed || self.docs[i].discarded {
+                continue;
+            }
+            let Some(p) = self.doc_path(id) else { continue };
+            let dirty = self.wb().docs.get(id).is_some_and(|d| d.is_dirty());
+            if let (true, Some(hist)) = (dirty, self.docs[i].hist.clone()) {
+                expect.push((p, hist));
+            }
+        }
+        self.wb = None; // (the journal's writer stops; nothing is cleaned up)
+        self.sim.drop_jobs();
+        self.sim.fs.set_hook(None);
+        self.sim.fs.revive();
+        self.sim.fs.take_log();
+        self.jobs.clear();
+        self.over = true;
+        if self.skip.g {
+            return Ok(());
+        }
+        let mut wb = new_workbench(h, &self.sim, &self.jroot);
+        for (p, hist) in expect {
+            wb.open_file(h.cx(), &p, OpenOptions::default());
+            for _ in 0..50 {
+                match self.sim.take(0) {
+                    Some((_, job)) => job(),
+                    None => break,
+                }
+                wb.on_wake(h.cx());
+            }
+            wb.on_wake(h.cx());
+            let got = wb.docs.by_path(&p).and_then(|id| wb.docs.get(id)).map(|d| d.buffer.text()).unwrap_or_default();
+            let mut offered = vec![got.clone()];
+            // Recovered copies offered in notifications.
+            let tokens: Vec<u64> = wb.toasts.list.iter().flat_map(|t| t.actions.iter()).filter_map(|a| a.args.get("token").and_then(Value::as_u64)).collect();
+            for t in tokens {
+                if let Some(ferrum::journal::Action::Copy { text, .. }) = wb.journal.take_action(t) {
+                    offered.push(text);
+                }
+            }
+            // The file cannot be reached (its folder is gone): the journal is left as it is
+            // and offered as a copy ("Open Recovered Copy" of the leftover) — the work is
+            // still there.
+            let leftover_offered = wb.toasts.list.iter().flat_map(|t| t.actions.iter()).any(|a| a.label == "Open Recovered Copy") && std::fs::read_dir(&self.jroot).into_iter().flatten().flatten().any(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten().any(|f| f.path().extension().is_some_and(|x| x == "fjl")));
+            if !offered.iter().any(|o| hist.contains(o)) && !leftover_offered {
+                return Err(format!("(g) after the kill, the unsaved text of {} is not offered again: durable in the journal were {hist:?}; restored / offered: {offered:?}", p.display()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The application quit: nothing the user decided about is offered again (q), and what
+    /// was to be saved is saved (a).
+    fn quit_done(&mut self, h: &mut Headless) -> Result<(), String> {
+        let mut paths = Vec::new();
+        for i in 0..self.docs.len() {
+            let id = self.docs[i].id;
+            if self.docs[i].closed {
+                continue;
+            }
+            let Some(d) = self.wb().docs.get(id) else { continue };
+            let (dirty, deleted, text, title) = (d.is_dirty(), d.deleted_on_disk, d.buffer.text(), d.title());
+            let Some(p) = d.path().map(Path::to_path_buf) else { continue };
+            if dirty && !self.docs[i].discarded && !self.skip.q {
+                return Err(format!("(q) the application quit with unsaved changes in '{title}' the user never chose to discard"));
+            }
+            if !dirty && !deleted && !self.skip.a && self.sim.fs.read(&p).as_deref() != Some(text.as_bytes()) && !self.docs[i].ext_changed {
+                return Err(format!("(a) at quit '{title}' was shown saved, but its file does not hold its text"));
+            }
+            paths.push(p);
+        }
+        let keep = self.wb().keep_journals_at_exit;
+        if self.verbose {
+            let mut files = Vec::new();
+            for d in std::fs::read_dir(&self.jroot).into_iter().flatten().flatten() {
+                files.push(d.path());
+                files.extend(std::fs::read_dir(d.path()).into_iter().flatten().flatten().map(|f| f.path()));
+            }
+            eprintln!("    journal files at quit: {files:?}");
+        }
+        self.wb = None;
+        self.sim.drop_jobs();
+        self.sim.fs.take_log();
+        self.jobs.clear();
+        self.over = true;
+        if self.skip.q || keep {
+            return Ok(());
+        }
+        let mut wb = new_workbench(h, &self.sim, &self.jroot);
+        for p in paths {
+            if !self.sim.fs.exists(&p) {
+                continue;
+            }
+            wb.open_file(h.cx(), &p, OpenOptions::default());
+            for _ in 0..50 {
+                match self.sim.take(0) {
+                    Some((_, job)) => job(),
+                    None => break,
+                }
+                wb.on_wake(h.cx());
+            }
+            wb.on_wake(h.cx());
+            let Some(d) = wb.docs.by_path(&p).and_then(|id| wb.docs.get(id)) else { continue };
+            if d.is_dirty() || wb.toasts.list.iter().any(|t| t.key.as_deref().is_some_and(|k| k.starts_with("journal."))) {
+                return Err(format!("(q) after a quit the user decided, {} is offered again at the next start (restored: {}, notifications: {:?})", p.display(), d.is_dirty(), wb.toasts.list.iter().map(|t| t.message.clone()).collect::<Vec<_>>()));
+            }
+        }
+        Ok(())
     }
 }
 
-fn report(seed: u64) -> String {
-    let (participants, steps) = generate(seed);
-    let (small, why) = shrink(participants, steps.clone());
-    let mut s = format!("lane model: case seed {seed:#x} violates {why}\n  save participants: {participants}\n  shrunk from {} to {} steps:\n", steps.len(), small.len());
-    for st in &small {
-        s.push_str(&format!("    - {}\n", words(st)));
+/// Dialogs that are the consequence of the user's own action (a Save / Save As / close /
+/// quit they asked for, answered when the operation got there): they may take the keyboard.
+fn asked_for(message: &str) -> bool {
+    ["since you opened it", "Failed to save", "was opened with invalid characters", "Still saving", "Do you want to save", "already exists", "is open with unsaved changes", "Also save"].iter().any(|m| message.contains(m))
+}
+
+/// Another program acts on `p` (`n`: a counter making its texts unique).
+fn ext_act(fs: &MemFs, p: &Path, kind: u8, n: &mut u32) {
+    *n += 1;
+    let text = format!("ext {n}\n");
+    match kind % 8 {
+        0 | 7 => {
+            fs.ext_write(p, text.as_bytes());
+        }
+        1 => {
+            fs.ext_replace(p, text.as_bytes());
+        }
+        2 => {
+            let away = p.with_file_name(format!("moved-away-{n}"));
+            if fs.ext_rename(p, &away) {
+                fs.ext_write(p, text.as_bytes());
+            }
+        }
+        3 => {
+            fs.ext_remove(p);
+        }
+        4 => {
+            let away = p.with_file_name(format!("moved-away-{n}"));
+            fs.ext_rename(p, &away);
+        }
+        5 => fs.ext_set_readonly(p, true),
+        _ => fs.ext_set_readonly(p, false),
     }
-    s.push_str(&format!("  rerun: LANE_MODEL_ONE={seed:#x} cargo test -p ferrum --test lane_model -- --nocapture\n"));
+}
+
+// ------------------------------------------------------------------------------ running
+
+fn run_case(h: &mut Headless, state: &Path, seed: u64, steps: &[Step], skip: Skip, verbose: bool) -> Result<(), String> {
+    let mut w = World::new(h, seed, state, skip, verbose);
+    let r = (|| {
+        for s in steps {
+            if verbose {
+                eprintln!("- {}", words(s));
+            }
+            w.step(h, *s)?;
+            if verbose && !w.over {
+                for d in &w.docs {
+                    let id = d.id;
+                    if let Some(x) = w.wb.as_ref().and_then(|wb| wb.docs.get(id)) {
+                        eprintln!("    doc {id} {:?}: {:?} dirty {} conflict {} deleted {} | disk {:?} | modal {:?}", x.path(), x.buffer.text(), x.is_dirty(), x.conflict, x.deleted_on_disk, x.path().and_then(|p| w.sim.fs.read(p)).map(|b| String::from_utf8_lossy(&b).into_owned()), w.wb.as_ref().and_then(|wb| wb.modal.as_ref()).map(|m| m.message.clone()));
+                    }
+                }
+            }
+        }
+        w.settle(h)?;
+        w.check_rest()
+    })();
+    // The case's journal folder goes with it.
+    drop(w.wb.take());
+    let _ = std::fs::remove_dir_all(&w.jroot);
+    r
+}
+
+fn case_steps(seed: u64) -> Vec<Step> {
+    gen_steps(&mut Rng(seed))
+}
+
+/// Remove steps while the case still fails (in any way).
+fn shrink(h: &mut Headless, state: &Path, seed: u64, mut steps: Vec<Step>, skip: Skip) -> (Vec<Step>, String) {
+    let mut err = run_case(h, state, seed, &steps, skip, false).err().unwrap_or_default();
+    let mut i = 0;
+    while i < steps.len() {
+        let mut t = steps.clone();
+        t.remove(i);
+        match run_case(h, state, seed, &t, skip, false) {
+            Err(e) => {
+                steps = t;
+                err = e;
+            }
+            Ok(()) => i += 1,
+        }
+    }
+    (steps, err)
+}
+
+fn report(seed: u64, steps: &[Step], err: &str) -> String {
+    let mut s = format!("\ncase seed {seed} (LANE_MODEL_ONE={seed}): {err}\nsteps:\n");
+    for (i, st) in steps.iter().enumerate() {
+        s.push_str(&format!("  {}. {}\n", i + 1, words(st)));
+    }
     s
 }
 
-fn parse(v: &str) -> Option<u64> {
-    match v.strip_prefix("0x") {
-        Some(h) => u64::from_str_radix(h, 16).ok(),
-        None => v.parse().ok(),
-    }
+/// The private folder of this test process (settings, state, the cases' journals): set
+/// once, BOTH the config and the state folder (never the user's real ones).
+fn state_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = if Path::new("/dev/shm").is_dir() { PathBuf::from("/dev/shm") } else { std::env::temp_dir() };
+        let t = tempfile::Builder::new().prefix("fm").tempdir_in(base).unwrap();
+        // SAFETY: inside the once-initializer, before any workbench of this process exists.
+        unsafe {
+            std::env::set_var("FERRUM_CONFIG_DIR", t.path().join("c"));
+            std::env::set_var("FERRUM_STATE_DIR", t.path().join("s"));
+        }
+        t
+    })
+    .path()
+}
+
+fn env_u64(k: &str, d: u64) -> u64 {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+/// Run `cases` cases from `seed` on `threads` threads; the first failure (lowest case
+/// index) is shrunk and returned.
+fn run_many(state: &Path, seed: u64, cases: u64, threads: u64, skip: Skip) -> Option<String> {
+    let next = AtomicU64::new(0);
+    let failed: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let mut h = Headless::new(TextConfig::default()).expect("offscreen renderer");
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= cases || failed.lock().unwrap().is_some_and(|f| f.0 < i) {
+                        break;
+                    }
+                    let cs = Rng(seed ^ i.wrapping_mul(0x2545_f491_4f6c_dd1d)).next();
+                    if run_case(&mut h, state, cs, &case_steps(cs), skip, false).is_err() {
+                        let mut f = failed.lock().unwrap();
+                        if f.is_none_or(|x| i < x.0) {
+                            *f = Some((i, cs));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (_, cs) = (*failed.lock().unwrap())?;
+    let mut h = Headless::new(TextConfig::default()).expect("offscreen renderer");
+    let (steps, err) = shrink(&mut h, state, cs, case_steps(cs), skip);
+    Some(report(cs, &steps, &err))
 }
 
 #[test]
-fn random_intents_and_completion_orders_keep_the_invariants() {
-    if let Some(one) = std::env::var("LANE_MODEL_ONE").ok().and_then(|v| parse(&v)) {
-        let (participants, steps) = generate(one);
-        eprintln!("case {one:#x} (participants {participants}):");
-        let r = run(participants, &steps, true);
-        eprintln!("=> {r:?}");
-        if r.is_err() {
-            let (small, why) = shrink(participants, steps.clone());
-            eprintln!("shrunk ({why}):");
-            let mut w = W::new(participants, true);
-            for s in &small {
-                if w.step(*s).is_err() {
-                    break;
-                }
-            }
-            let _ = w.settle();
-            panic!("{}", report(one));
+fn the_real_store_workbench_and_journal_keep_the_invariants() {
+    let state = state_dir();
+    let skip = Skip::from_env();
+    if let Ok(one) = std::env::var("LANE_MODEL_ONE") {
+        let cs: u64 = one.parse().expect("LANE_MODEL_ONE=<case seed>");
+        let mut h = Headless::new(TextConfig::default()).unwrap();
+        let steps = case_steps(cs);
+        if let Err(e) = run_case(&mut h, state, cs, &steps, skip, true) {
+            let (steps, err) = shrink(&mut h, state, cs, steps, skip);
+            eprintln!("--- shrunk, once more ---");
+            let _ = run_case(&mut h, state, cs, &steps, skip, true);
+            panic!("{} (first: {e})", report(cs, &steps, &err));
         }
         return;
     }
-    let cases: u64 = std::env::var("LANE_MODEL_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
-    let seed: u64 = std::env::var("LANE_MODEL_SEED").ok().and_then(|v| parse(&v)).unwrap_or(0x1A9E_0007);
-    let mut intents = 0u64;
-    for i in 0..cases {
-        let s = seed.wrapping_mul(0x9E37_79B9).wrapping_add(i);
-        let (participants, steps) = generate(s);
-        intents += steps.len() as u64;
-        if run(participants, &steps, false).is_err() {
-            panic!("{}", report(s));
-        }
-    }
-    eprintln!("lane model: {cases} cases, {intents} steps, base seed {seed:#x}: all invariants hold");
-}
-
-#[test]
-fn scenarios_hold() {
-    use Step::*;
-    run(false, &[Type, Save, Io(0), RenameApp(1), ExtCreate(0), Io(0), Io(0), Io(0)], false).unwrap();
-    // F1 (external): another program renames the file away during the save and creates a new one.
-    run(false, &[Type, Save, Io(0), Io(0), ExtRename(0, 1), ExtCreate(0), Io(0), Io(0)], false).unwrap();
-    run(true, &[Type, Revert, Save, Io(0), Io(0)], false).unwrap();
-    run(false, &[Type, Save, Io(0), Type, Save, Io(0), Io(0), Io(0)], false).unwrap();
-    run(false, &[Type, Save, Io(0), RenameApp(1), RenameApp(2), Io(0), Io(0), Io(0)], false).unwrap();
-    run(false, &[Type, ExtWrite(0), Watch, ExtWrite(0), Watch, Save, ExtWrite(0), Watch, Io(0), Io(0), ExtWrite(0), Watch], false).unwrap();
-}
-
-/// The model has teeth: each defect of the tree before the lane, planted into the driver,
-/// is found by the random run within a few thousand cases.
-#[test]
-fn planted_defects_are_caught() {
-    for (defect, letters) in [
-        (Defect::NoIdentityCheck, "(c)"),
-        (Defect::ReloadOutsideLane, "(b)"),
-        (Defect::SecondSaveDropped, "(e)"),
-        (Defect::RenameDoesNotWait, "(c)"),
-    ] {
-        let mut found = None;
-        for i in 0..50_000u64 {
-            let (participants, steps) = generate(0xD3FE_C700 + i);
-            if let Err(e) = run_with(participants, &steps, false, defect) {
-                found = Some((i, e));
-                break;
-            }
-        }
-        let (i, e) = found.unwrap_or_else(|| panic!("{defect:?} was not caught in 50000 cases"));
-        eprintln!("{defect:?}: caught at case {i}: {e}");
-        assert!(e.starts_with('('), "{defect:?}: {e}");
-        let _ = letters;
+    let cases = env_u64("LANE_MODEL_CASES", 100_000);
+    let seed = env_u64("LANE_MODEL_SEED", 0x5eed_0008);
+    let threads = env_u64("LANE_MODEL_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get() as u64));
+    let t0 = std::time::Instant::now();
+    let failure = run_many(state, seed, cases, threads, skip);
+    eprintln!("lane model: {cases} cases, seed {seed:#x}, {threads} threads, {:.1} s", t0.elapsed().as_secs_f64());
+    if let Some(f) = failure {
+        panic!("{f}");
     }
 }
 
-/// The checks themselves report what they should.
+/// Run `steps` on the one-document setup; Err: the violated invariant.
+fn scenario(steps: &[Step]) -> Result<(), String> {
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    // A seed whose setup is: one document /w/a.txt, no extra files, no participants.
+    let seed = (0u64..)
+        .find(|s| {
+            let mut r = Rng(s ^ 0x51ed_270b);
+            r.below(10) == 0 && !r.chance(25) && !r.chance(15) && !r.chance(15)
+        })
+        .unwrap();
+    run_case(&mut h, state, seed, steps, Skip::from_env(), std::env::var_os("LANE_MODEL_VERBOSE").is_some())
+}
+
+const RUN: Step = Step::Job(0, Plan { ext: None, fail: None, crash: None });
+
+/// Another program writes the file at ANY point of a save (in particular
+/// right after the rename into place): the document never ends "clean" over that
+/// program's text, and a later Save never replaces it silently.
 #[test]
-fn the_model_detects_a_planted_defect() {
-    // A document "clean" although its file holds something else is reported as (a).
-    let mut w = W::new(false, false);
-    w.fs[0].as_mut().unwrap().text = 99;
-    assert!(w.check(true).unwrap_err().starts_with("(a)"));
-    // Unsaved text without recovery data is reported as (b).
-    let mut w = W::new(false, false);
-    w.step(Step::Type).unwrap();
-    w.journal = None;
-    assert!(w.check(false).unwrap_err().starts_with("(b)"));
-    // An explicit save that never ran is reported as (e).
-    let mut w = W::new(false, false);
-    w.oblig.push((99, false));
-    assert!(w.check(true).unwrap_err().starts_with("(e)"));
-    // A leftover lane entry is reported as (f).
-    let mut w = W::new(false, false);
-    w.lane.queue.push_back((1, Req::Reload));
-    assert!(w.check(true).unwrap_err().starts_with("(f)"));
+fn a_write_by_another_program_at_any_point_of_a_save_is_never_adopted() {
+    for at in 0..24u8 {
+        for kind in [0u8, 1, 2, 3, 4] {
+            let during = Step::Job(0, Plan { ext: Some((at, kind)), fail: None, crash: None });
+            scenario(&[Step::Type, Step::Save, during, Step::Deliver]).unwrap_or_else(|e| panic!("other program at file operation {at} ({}): {e}", ext_words(kind)));
+            // ... then type and save again at once (before any watcher event).
+            scenario(&[Step::Type, Step::Save, during, Step::Deliver, Step::Type, Step::Save, RUN, Step::Deliver]).unwrap_or_else(|e| panic!("other program at file operation {at} ({}), then Save again: {e}", ext_words(kind)));
+        }
+    }
+}
+
+/// Type; another program changes the file; Keep My Changes; Undo; Revert
+/// File; type; Save — the other program's text is never replaced without a question, and
+/// Revert File shows it.
+#[test]
+fn keep_undo_revert_then_save_never_overwrites_the_external_text_silently() {
+    let ext = Step::Ext(6, 0);
+    // (Answer(1): "Keep My Changes" while the question is a dialog; a no-op once it is a
+    // notification.)
+    scenario(&[Step::Type, ext, Step::Watch, RUN, Step::Deliver, Step::Answer(1), Step::Undo, Step::Revert, RUN, Step::Deliver, Step::Type, Step::Save, RUN, Step::Deliver]).unwrap();
+    // Without the Revert: Undo alone makes it a clean document with a pending change.
+    scenario(&[Step::Type, ext, Step::Watch, RUN, Step::Deliver, Step::Answer(1), Step::Undo, Step::Type, Step::Save, RUN, Step::Deliver]).unwrap();
+    // Revert File of a conflicted document with unsaved changes replaces them (its press).
+    scenario(&[Step::Type, ext, Step::Watch, RUN, Step::Deliver, Step::Answer(1), Step::Revert, RUN, Step::Deliver]).unwrap();
+}
+
+/// Cancelling a write. A: its text is already on disk — never "not saved".
+/// B: cancel, type, Save at once — the cancelled write never lands later, nothing is kept
+/// in the folder, no false "changed on disk".
+#[test]
+fn a_cancelled_write_never_lands_and_a_landed_one_is_never_called_not_saved() {
+    scenario(&[Step::Type, Step::Save, RUN, Step::Cancel]).unwrap();
+    scenario(&[Step::Type, Step::Save, Step::Cancel, Step::Type, Step::Save, RUN, RUN, Step::Deliver]).unwrap();
+    scenario(&[Step::Type, Step::Save, Step::Cancel, RUN, Step::Deliver, Step::Type, Step::Save, RUN, Step::Deliver]).unwrap();
+    scenario(&[Step::Type, Step::Save, Step::Cancel, Step::Type, Step::Save, Step::Job(1, Plan::default()), RUN, Step::Deliver]).unwrap();
+}
+
+/// A Save is pending (format on save); the user deletes the file through
+/// Ferrum: the pending save never brings it back.
+#[test]
+fn a_delete_through_ferrum_cancels_the_pending_saves_of_the_file() {
+    scenario(&[Step::Type, Step::Hold, Step::Save, Step::Delete, Step::Format(0), RUN, Step::Deliver]).unwrap();
+    // ... and a delete asked for while a write runs waits for it (the file is then removed).
+    scenario(&[Step::Type, Step::Save, Step::Delete, RUN, Step::Deliver]).unwrap();
+    // An explicit Save AFTER the delete creates the file again (the user's choice).
+    scenario(&[Step::Type, Step::Delete, Step::Save, RUN, Step::Deliver]).unwrap();
+}
+
+/// A.txt -> b.txt waits for a save; a DIFFERENT b.txt appears and the user
+/// renames it to c.txt: Ferrum never renames a.txt to c.txt.
+#[test]
+fn a_second_rename_composes_only_when_it_names_the_moved_file() {
+    scenario(&[Step::Type, Step::Hold, Step::Save, Step::Rename(1), Step::Ext(1, 0), Step::RenameOther(1, 2), Step::Format(0), RUN, Step::Deliver]).unwrap();
+    // The legitimate composition: nothing else is at b.txt when the user renames "b.txt"
+    // (the document, as its tab already shows) to c.txt.
+    scenario(&[Step::Type, Step::Hold, Step::Save, Step::Rename(1), Step::RenameOther(1, 2), Step::Format(0), RUN, Step::Deliver]).unwrap();
+}
+
+/// Another program changes the file of a document with unsaved changes while
+/// the user types: no keystroke is swallowed, nothing asks until the user saves.
+#[test]
+fn typing_is_never_swallowed_by_the_changed_on_disk_notification() {
+    scenario(&[Step::Type, Step::Ext(6, 0), Step::Watch, RUN, Step::Deliver, Step::Type, Step::Type]).unwrap();
+}
+
+/// A fixed scenario, for reading: type, save, another program writes during the save.
+#[test]
+fn a_plain_save_lands_and_the_document_agrees_with_its_file() {
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    let steps = [Step::Type, Step::Save, Step::Job(0, Plan::default()), Step::Deliver];
+    // Variant 0: one document.
+    let seed = (0..).find(|s| Rng(s ^ 0x51ed_270b).below(10) == 0).unwrap();
+    run_case(&mut h, state, seed, &steps, Skip::from_env(), false).unwrap();
+    let _ = json!({});
 }

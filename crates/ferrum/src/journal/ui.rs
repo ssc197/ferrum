@@ -37,7 +37,7 @@ pub fn restored_message(title: &str, lost: u64, partial: bool) -> String {
 /// A copy is offered (the text may not be applied to the file).
 pub fn copy_message(title: &str, why: &CopyWhy, damaged: bool) -> String {
     let base = match why {
-        CopyWhy::Changed => format!("Unsaved changes to '{title}' from a previous session were not restored because the file changed on disk since. You can open them as a copy."),
+        CopyWhy::Changed => format!("Unsaved changes to '{title}' from a previous session were not restored because the file on disk is not the one they were made to (it changed since, or a save of it was interrupted). You can open them as a copy."),
         CopyWhy::Missing => format!("'{title}' no longer exists. Its unsaved changes from a previous session can be opened as a copy."),
         CopyWhy::OtherSession => format!("Another Ferrum session also had unsaved changes to '{title}'. They were not applied to the file; you can open them as a copy."),
         CopyWhy::EditedHere => format!("Unsaved changes from a previous session were found for '{title}' (made to a file with the same contents), but you had already edited it here, so they were not applied. You can open them as a copy."),

@@ -176,7 +176,7 @@ fn stale_message_is_shown() {
     assert_eq!(code, CRASH);
     e.file("a.txt", "changed\n");
     let (_, _, d) = run(&e, &format!("settle\n{RESTORED}\nsettle"), &[&a]);
-    assert!(toasts(&d).contains(&"Unsaved changes to 'a.txt' from a previous session were not restored because the file changed on disk since. You can open them as a copy.".to_string()), "{:?}", toasts(&d));
+    assert!(toasts(&d).contains(&"Unsaved changes to 'a.txt' from a previous session were not restored because the file on disk is not the one they were made to (it changed since, or a save of it was interrupted). You can open them as a copy.".to_string()), "{:?}", toasts(&d));
     assert_eq!(d["active"]["text"], "changed\n");
 }
 
