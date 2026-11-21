@@ -1,12 +1,17 @@
 //! Opening, closing, saving files; folders; split groups; session save / restore.
 //!
 //! **Save pipeline** — every save (Save, Save As, Save All, both autosave modes, the
-//! close prompt's Save, quit's Save All) goes through [`Workbench::save_doc`]:
-//! skip rules (autosave never touches lossy / read-only / conflicted / deleted documents
-//! and never pops a dialog; Save All skips conflicted ones) → `will_save` hooks (format on
-//! save with the bounded wait, then trim trailing whitespace / final newline, all through
-//! `apply_edits`) → conflict check (manual saves ask Overwrite / Compare / Cancel) →
-//! write on a worker → `Saved` event.
+//! close prompt's Save, quit's Save All) goes through [`Workbench::save_doc`], which puts a
+//! request on the document's **operation lane** (`docs::lane`): the request carries only the
+//! intent. When it reaches the head of the lane ([`Workbench::prepare_save`]) it is prepared
+//! from the document as it is THEN: skip rules (autosave never touches lossy / read-only /
+//! conflicted / deleted documents and never pops a dialog; Save All skips conflicted ones)
+//! → `will_save` participants (format on save with the bounded wait, then trim trailing
+//! whitespace / final newline, all through `apply_edits`) → conflict check (manual saves
+//! ask Overwrite / Compare / Cancel) → Save As rebind → the journal's saved-record slot →
+//! write on a worker (which checks the file's identity before writing and before the
+//! rename into place) → `Saved` event. Reverts, re-reads and renames of the file are
+//! requests on the same lane: one operation at a time, in order.
 //!
 //! **Lifecycle** — closing editors, switching folders (Open Folder, Open Recent, folder
 //! drop, opening a directory) and quitting share one unsaved-changes flow; nothing closes
@@ -15,7 +20,9 @@
 
 use super::{AfterCloseAll, AfterSave, ClosedEditor, Focus, Workbench, make_workspace};
 use crate::docs::bus::{DocEvent, EditOrigin};
+use crate::docs::lane::{MoveExec, MoveRequest, Req, SaveReq, Token};
 use crate::docs::{DocId, SaveFailure};
+use crate::host::HostPath;
 use crate::editor::{EditorView, ViewId};
 use crate::modal::Modal;
 use crate::notify::Level;
@@ -73,36 +80,24 @@ pub fn offset_for_line_col(b: &Buffer, line: u32, col: u32) -> usize {
     b.clip_offset(off.min(le))
 }
 
-/// Why a document is saved: selects the prompts and skip rules of the pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveKind {
-    /// Save (ctrl+s).
-    Manual,
-    /// Save As (always prompts for a path).
-    SaveAs,
-    /// File: Save All (skips conflicted documents).
-    SaveAll,
-    /// `files.autoSave` (silent: skips lossy, read-only, conflicted, deleted documents).
-    AutoSave,
-    /// The Save button of an unsaved-changes prompt (close editor / close all / folder switch / quit).
-    ClosePrompt,
-}
+pub use crate::docs::lane::SaveKind;
 
-impl SaveKind {
-    fn silent(self) -> bool {
-        self == SaveKind::AutoSave
+/// A lane operation running longer than this is shown in the status bar.
+pub const LANE_STATUS_AFTER: Duration = Duration::from_millis(800);
+
+/// How long quit waits for saves still being written before it asks (Wait / Quit Anyway).
+pub const QUIT_SAVE_WAIT: Duration = Duration::from_secs(4);
+
+/// The identity of a path in the move book: its parent canonical, its own name as given
+/// (the file may not exist any more / yet; a symlink is the link, not its target).
+pub fn move_key(p: &HostPath) -> HostPath {
+    match p {
+        HostPath::Local(l) => HostPath::Local(match (l.parent(), l.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => crate::docs::normalize_path(parent).join(name),
+            _ => crate::docs::normalize_path(l),
+        }),
+        HostPath::Remote(r) => HostPath::Remote(crate::host::path::normalize_remote(r)),
     }
-}
-
-/// A save waiting for its `will_save` hooks (format on save).
-#[derive(Clone, Debug)]
-pub struct SaveRequest {
-    pub kind: SaveKind,
-    pub opts: SaveOptions,
-    /// Save As target.
-    pub target: Option<PathBuf>,
-    /// Save As target on the window's remote host.
-    pub remote_target: Option<ferrum_remote::RemotePath>,
 }
 
 /// `file:line:col` -> (path, Some((line, col))).
@@ -122,6 +117,25 @@ pub const QUIT_BOUND: Duration = Duration::from_millis(500);
 pub fn restored_close_detail(title: &str, damaged: bool) -> String {
     let d = if damaged { " The recovery data was damaged: some of the last changes are missing." } else { "" };
     format!("'{title}' was restored from a previous session and is not yet reviewed.{d} Save writes the restored text over the file; Don't Save discards it.")
+}
+
+/// The close prompt's detail for a recovered copy the user opened (exact text: tests and
+/// docs quote it).
+pub fn recovered_copy_close_detail(title: &str) -> String {
+    format!("'{title}' is a recovered copy of unsaved changes from a previous session. Save writes it to a file; Don't Save discards it and deletes its recovery data — the only place this text is kept.")
+}
+
+/// The recovered copies in a close-all / quit prompt.
+pub fn recovered_copies_detail(names: &[String]) -> String {
+    let n = names.len();
+    format!(
+        "Recovered {} from a previous session: {}. Don't Save discards {} and deletes {} recovery data — the only place {} text is kept.",
+        if n == 1 { "copy" } else { "copies" },
+        crate::pathfmt::path_list(names, 10),
+        if n == 1 { "it" } else { "them" },
+        if n == 1 { "its" } else { "their" },
+        if n == 1 { "this" } else { "their" }
+    )
 }
 
 impl Workbench {
@@ -508,6 +522,14 @@ impl Workbench {
         }
         // Closed: the journal goes only with a proof (clean as a fact, or "Don't Save").
         self.journal.closed(&self.docs, doc_id);
+        // Its lane is cancelled explicitly: whatever was queued does not run (the close was
+        // the user's decision, or came after the save it waited for); a write already on its
+        // way lands on disk by itself. Moves that waited for this lane go on without it.
+        let cancelled = self.docs.cancel_lane(doc_id);
+        if cancelled.iter().any(Req::is_explicit_save) {
+            log::info!("document {doc_id} closed: a save of it that had not started was cancelled");
+        }
+        self.moves.forget_doc(doc_id);
         self.docs.close(doc_id);
         self.save_requests.remove(&doc_id);
         self.after_save.retain(|(d, _)| *d != doc_id);
@@ -532,11 +554,29 @@ impl Workbench {
             Some(d) => (d.is_dirty(), d.views <= 1, d.title()),
             None => (false, true, String::new()),
         };
+        // A save of this document is running or queued: the close waits for it — a queued
+        // save is never abandoned silently. If the save fails the editor stays open.
+        if !force && last && self.docs.save_pending(doc_id) {
+            if !self.after_save.contains(&(doc_id, AfterSave::CloseView(vid))) {
+                self.after_save.push((doc_id, AfterSave::CloseView(vid)));
+            }
+            return;
+        }
         if dirty && last && !force {
             // A restored document the user has not reviewed: the prompt says so, and no button
             // that writes it is the default (Enter cancels; Save is an explicit choice).
             let restored = self.journal.is_undecided(doc_id);
-            let detail = if restored { restored_close_detail(&title, self.journal.is_undecided_damaged(doc_id)) } else { "Your changes will be lost if you don't save them.".to_string() };
+            // An opened recovered copy: Don't Save deletes the only place its text is
+            // kept (its recovery data) — said, and never the default.
+            let copy = self.journal.copy_key_of(doc_id).is_some();
+            let detail = if restored {
+                restored_close_detail(&title, self.journal.is_undecided_damaged(doc_id))
+            } else if copy {
+                recovered_copy_close_detail(&title)
+            } else {
+                "Your changes will be lost if you don't save them.".to_string()
+            };
+            let restored = restored || copy;
             let m = Modal::new(
                 &format!("Do you want to save the changes you made to {title}?"),
                 &detail,
@@ -632,10 +672,12 @@ impl Workbench {
     /// separately — those restored from a previous session that the user has not reviewed
     /// (damaged ones marked). Returns whether any restored one is listed.
     fn dirty_prompt_detail(&self, ids: &[DocId]) -> (String, bool) {
-        let (mut plain, mut restored) = (Vec::new(), Vec::new());
+        let (mut plain, mut restored, mut copies) = (Vec::new(), Vec::new(), Vec::new());
         for d in ids.iter().filter_map(|id| self.docs.get(*id)) {
             if self.journal.is_undecided(d.id) {
                 restored.push(self.dirty_label(d));
+            } else if self.journal.copy_key_of(d.id).is_some() {
+                copies.push(d.title());
             } else {
                 plain.push(d.title());
             }
@@ -655,7 +697,15 @@ impl Workbench {
                 if n == 1 { "" } else { "s" }
             ));
         }
-        (s, !restored.is_empty())
+        // Recovered copies the user opened, listed separately: Don't Save deletes each
+        // one's recovery data (the only place its text is kept).
+        if !copies.is_empty() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(&recovered_copies_detail(&copies));
+        }
+        (s, !restored.is_empty() || !copies.is_empty())
     }
 
     fn run_after_close_all(&mut self, cx: &mut Cx, then: AfterCloseAll) {
@@ -696,19 +746,139 @@ impl Workbench {
 
     // ------------------------------------------------------------------ file moves / deletes
 
+    /// Ask for a rename / move of `from` to `to` (explorer, language server, script). Open
+    /// documents bound to `from` or below it get a Rebind on their lanes: the rename of the
+    /// file on disk waits until everything before it on those lanes is done (a save being
+    /// written finishes writing the name it was prepared for) — then `exec` performs it and
+    /// the documents are rebound ([`Workbench::host_files_moved`]). A second rename of the
+    /// same file while the first still waits composes with it (a -> b, b -> c = a -> c).
+    /// With no open document involved (or idle lanes) the move starts at once.
+    pub fn request_move(&mut self, cx: &mut Cx, from: &HostPath, to: &HostPath, exec: MoveExec) -> u64 {
+        let (from, to) = (move_key(from), move_key(to));
+        let docs: Vec<DocId> = self.docs.iter().filter(|d| !d.is_virtual()).filter(|d| self.projected_path(d).is_some_and(|p| p.starts_with(&from))).map(|d| d.id).collect();
+        let ticket = match self.moves.request(from, to, exec, docs.clone()) {
+            MoveRequest::New(t) => {
+                for d in docs {
+                    self.docs.request(d, Req::Rebind { ticket: t });
+                }
+                t
+            }
+            MoveRequest::Composed(t) => t,
+        };
+        self.pump_lanes(cx);
+        ticket
+    }
+
+    /// The path `d` will be bound to once the moves already waiting are done.
+    fn projected_path(&self, d: &crate::docs::Document) -> Option<HostPath> {
+        let mut p = d.host_path()?;
+        for m in &self.moves.moves {
+            if m.docs.contains(&d.id)
+                && let Some(n) = p.rebase(&m.from, &m.to)
+            {
+                p = n;
+            }
+        }
+        Some(p)
+    }
+
+    /// The lane of `doc` reached the Rebind of move `ticket`.
+    pub(crate) fn move_ready(&mut self, doc: DocId, ticket: u64) {
+        if self.moves.get(ticket).is_some() {
+            self.moves.lane_ready(ticket, doc);
+        } else {
+            self.docs.finish_rebind(doc, ticket); // (the move is already over)
+        }
+    }
+
+    /// The move `ticket` was started by its executor (a language server's job asks).
+    pub fn move_started(&self, ticket: u64) -> bool {
+        self.moves.get(ticket).is_none_or(|m| m.started)
+    }
+
+    /// Perform the moves whose lanes are all ready. Returns whether any was started.
+    fn start_ready_moves(&mut self) -> bool {
+        let ready = self.moves.take_startable();
+        let any = !ready.is_empty();
+        for m in ready {
+            if m.from == m.to {
+                self.move_failed(&m.from); // renamed back before it started: nothing to do
+                continue;
+            }
+            match m.exec {
+                MoveExec::Lsp => {} // its job runs the file operation (`move_started`)
+                MoveExec::Tree => {
+                    let name = m.to.file_name().unwrap_or_default();
+                    let id = self.workspace.as_mut().map_or(0, |ws| ws.tree.rename(&m.from, &name));
+                    if id == 0 {
+                        self.move_failed(&m.from);
+                    }
+                }
+                MoveExec::Script => match (&m.from, &m.to) {
+                    (HostPath::Local(f), HostPath::Local(t)) => match ferrum_platform::fsx::rename_noreplace(f, t) {
+                        Ok(()) => self.host_files_moved(&m.from, &m.to),
+                        Err(e) => {
+                            self.notify(Level::Error, &format!("Rename failed for {}: {e}", crate::pathfmt::escape(&f.display().to_string())));
+                            self.move_failed(&m.from);
+                        }
+                    },
+                    _ => self.move_failed(&m.from),
+                },
+            }
+        }
+        any
+    }
+
+    /// The started move of `from` ended (`host_files_moved` rebound its documents, or it
+    /// failed): its documents' lanes go on.
+    fn move_ended(&mut self, from: &HostPath) {
+        let Some(t) = self.moves.started_from(&move_key(from)) else { return };
+        if let Some(m) = self.moves.finish(t) {
+            for d in m.docs {
+                // Watcher events about the file were not acted on while it was being moved
+                // (and nobody watched the new name): one stat decides — gone: marked
+                // deleted; not the file the document believes: read again.
+                self.docs.recheck_after_move(d);
+                self.docs.finish_rebind(d, t);
+            }
+        }
+    }
+
+    /// A rename / move that was started failed: nothing is rebound; the lanes go on.
+    pub fn move_failed(&mut self, from: &HostPath) {
+        self.move_ended(from);
+    }
+
+    /// A waiting move is given up before it started (its job ended): removed.
+    pub fn cancel_move(&mut self, ticket: u64) {
+        if let Some(m) = self.moves.finish(ticket) {
+            for d in m.docs {
+                self.docs.cancel_rebind(d, ticket);
+            }
+        }
+    }
+
     /// Files moved on disk (explorer rename / move, LSP rename op): rebind every open
     /// document under `from` to its new path (lookup table, watcher, language) and
     /// publish `Renamed` so extensions close / reopen the URI.
     pub fn files_moved(&mut self, from: &Path, to: &Path) {
         let from_n = crate::docs::normalize_path(from);
         let to_n = crate::docs::normalize_path(to);
+        let from_k = match move_key(&HostPath::Local(from.to_path_buf())) {
+            HostPath::Local(p) => p,
+            HostPath::Remote(_) => from_n.clone(),
+        };
         let moved: Vec<(DocId, PathBuf, PathBuf)> = self
             .docs
             .iter()
             .filter(|d| !d.is_virtual())
             .filter_map(|d| {
                 let p = d.path()?;
-                let rel = if p == from || p == from_n { Some(PathBuf::new()) } else { p.strip_prefix(from).or_else(|_| p.strip_prefix(&from_n)).ok().map(Path::to_path_buf) }?;
+                let rel = if p == from || p == from_n || p == from_k {
+                    Some(PathBuf::new())
+                } else {
+                    p.strip_prefix(from).or_else(|_| p.strip_prefix(&from_n)).or_else(|_| p.strip_prefix(&from_k)).ok().map(Path::to_path_buf)
+                }?;
                 let new = if rel.as_os_str().is_empty() { to_n.clone() } else { to_n.join(rel) };
                 Some((d.id, p.to_path_buf(), new))
             })
@@ -720,13 +890,7 @@ impl Workbench {
                 log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
                 continue;
             }
-            let (old_h, new_h) = (crate::host::HostPath::Local(old.clone()), crate::host::HostPath::Local(new.clone()));
-            // A document being saved is rebound when its save lands (the save writes the
-            // old path): never "clean" at a path that does not hold its text.
-            if self.docs.defer_rebind(id, new_h.clone()) {
-                log::info!("{} moved while it is being saved: rebound when the save lands", old.display());
-                continue;
-            }
+            let (old_h, new_h) = (HostPath::Local(old.clone()), HostPath::Local(new.clone()));
             self.docs.rebind(id, &new);
             self.finish_local_move(id, &old, &new);
             for c in &mut self.closed_stack {
@@ -756,35 +920,6 @@ impl Workbench {
         }
     }
 
-    /// A move that waited for the save of `doc` was applied by the store (the document is
-    /// bound to its new path now): journal, watcher, language, lists, `Renamed`.
-    pub(crate) fn finish_deferred_move(&mut self, doc: DocId, old: crate::host::HostPath) {
-        let Some(new) = self.docs.get(doc).and_then(|d| d.host_path()) else { return };
-        match (&old, &new) {
-            (crate::host::HostPath::Local(o), crate::host::HostPath::Local(n)) => {
-                let (o, n) = (o.clone(), n.clone());
-                self.finish_local_move(doc, &o, &n);
-                for r in &mut self.recent_files {
-                    if *r == o {
-                        *r = n.clone();
-                    }
-                }
-            }
-            _ => {
-                self.journal.rebound(&mut self.docs, doc);
-                if old.file_name() != new.file_name() {
-                    self.docs.detect_language(doc);
-                }
-            }
-        }
-        for c in &mut self.closed_stack {
-            if c.path == old {
-                c.path = new.clone();
-            }
-        }
-        self.publish(DocEvent::Renamed { doc, old, new });
-    }
-
     /// A save of `doc` completed for a path it is no longer bound to (it was renamed /
     /// moved / rebound while being written): it is NOT clean, its journal stays, and the
     /// file written (`saved_to`) is left as it is — never deleted automatically. Told once;
@@ -805,34 +940,155 @@ impl Workbench {
     }
 
     /// "Revert File" of `doc` (the command; "Revert Again"): registered as the user's press
-    /// for the document AT THIS VERSION (the only one its recovery data may go for), then
-    /// the asynchronous re-read (`DocStore::revert`).
-    pub fn revert_doc(&mut self, doc: DocId) {
-        if !self.docs.get(doc).is_some_and(|d| d.is_file()) {
+    /// for the document AT THIS VERSION (the only one its recovery data may go for), then a
+    /// Revert on its lane (`DocStore::revert`). A document without unsaved changes is simply
+    /// read again (nothing to discard: no press).
+    pub fn revert_doc(&mut self, cx: &mut Cx, doc: DocId) {
+        let Some(d) = self.docs.get(doc).filter(|d| d.is_file()) else { return };
+        self.toasts.dismiss_key(&format!("revert.stale.{doc}"));
+        if !d.is_dirty() && d.is_ready() {
+            if let Some(p) = d.host_path() {
+                // (Nothing of the user's to keep: a "changed on disk" state is over.)
+                let _ = self.docs.resolve_conflict(doc, false);
+                self.docs.check_external_host(&p);
+                self.pump_lanes(cx);
+            }
             return;
         }
-        self.toasts.dismiss_key(&format!("revert.stale.{doc}"));
         self.journal.revert_pressed(&self.docs, doc);
         if let Err(why) = self.docs.revert(doc) {
             self.journal.expire_revert(doc);
             self.revert_failed(doc, &why);
         }
+        self.pump_lanes(cx);
     }
 
-    /// Writes that waited for a re-read / revert of their document: run once it landed
-    /// (conflict check first, as after a save hook).
-    pub(crate) fn run_queued_writes(&mut self, cx: &mut Cx) {
-        let ready: Vec<DocId> = self.queued_writes.keys().copied().filter(|d| !self.docs.reload_pending(*d)).collect();
-        for id in ready {
-            let Some(req) = self.queued_writes.remove(&id) else { continue };
-            if self.docs.get(id).is_none() {
+    /// A lane operation running longer than [`LANE_STATUS_AFTER`] is shown in the status bar
+    /// ("Saving 'a.txt'…", a rename waiting for it; click: cancel). Event-driven: one
+    /// one-shot timer, armed only while an operation runs; nothing when the lanes are empty.
+    /// `due`: the timer fired.
+    pub(crate) fn lane_status(&mut self, cx: &mut Cx, due: bool) {
+        let ids = self.docs.lane_docs();
+        if ids.is_empty() && self.moves.is_empty() {
+            if self.lane_status_shown {
+                self.status.remove("status.lane");
+                self.lane_status_shown = false;
+            }
+            if cx.has_timer(super::TIMER_LANE_STATUS) {
+                self.timers.cancel(cx, super::TIMER_LANE_STATUS);
+            }
+            return;
+        }
+        if !due && !self.lane_status_shown {
+            if !cx.has_timer(super::TIMER_LANE_STATUS) {
+                self.timers.request(cx, LANE_STATUS_AFTER, super::TIMER_LANE_STATUS);
+            }
+            return;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for id in ids.iter().take(3) {
+            let (Some(d), Some(l)) = (self.docs.get(*id), self.docs.lane(*id)) else { continue };
+            let Some(h) = &l.head else { continue };
+            let t = crate::pathfmt::middle(&crate::pathfmt::escape(&d.title()), 40);
+            parts.push(match (&h.req, h.phase) {
+                (Req::Save(_), _) => format!("Saving '{t}'\u{2026}"),
+                (Req::Rebind { .. }, _) => format!("Renaming '{t}'\u{2026}"),
+                (Req::Load, _) => format!("Opening '{t}'\u{2026}"),
+                _ => format!("Reading '{t}'\u{2026}"),
+            });
+        }
+        if let Some(m) = self.moves.moves.iter().find(|m| !m.started) {
+            parts.push(format!("rename to '{}' waits for it", crate::pathfmt::middle(&crate::pathfmt::escape(&m.to.file_name().unwrap_or_default()), 40)));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let more = ids.len().saturating_sub(3);
+        let mut text = parts.join(", ");
+        if more > 0 {
+            text.push_str(&format!(" (+{more})"));
+        }
+        self.status.set(
+            crate::statusbar::StatusItem::new("status.lane", text)
+                .left(40)
+                .command("workbench.action.files.cancelPendingOperations")
+                .tooltip("File operations in progress. Click to cancel them (unsaved changes stay in the editor and in the recovery data)."),
+        );
+        self.lane_status_shown = true;
+    }
+
+    /// Cancel every running / queued file operation (the status bar item of a long-running
+    /// one): nothing is marked saved for a cancelled save; documents keep their text and
+    /// their recovery data; the user is told what did not run.
+    pub fn cancel_pending_operations(&mut self, cx: &mut Cx) {
+        let mut names = Vec::new();
+        for id in self.docs.lane_docs() {
+            // (A first load cannot be cancelled: the document would stay empty.)
+            if self.docs.lane(id).and_then(|l| l.head.as_ref()).is_some_and(|h| h.req == Req::Load) {
                 continue;
             }
-            if self.docs.get(id).is_some_and(|d| d.conflict) && req.target.is_none() {
-                self.ask_conflict(cx, id, req.kind, None, req.opts);
-                continue;
+            let reqs = self.docs.cancel_lane(id);
+            if let Some((token, _)) = self.save_requests.remove(&id) {
+                self.docs.finish_op(id, token);
             }
-            self.write_doc(cx, id, req);
+            self.save_kinds.remove(&id);
+            self.after_save.retain(|(d, _)| *d != id);
+            self.journal.expire_revert(id);
+            if reqs.iter().any(|r| r.is_save() || matches!(r, Req::Revert { .. })) {
+                names.push(self.docs.get(id).map(|d| d.title()).unwrap_or_default());
+            }
+        }
+        let tickets: Vec<u64> = self.moves.moves.iter().filter(|m| !m.started).map(|m| m.ticket).collect();
+        for t in tickets {
+            self.cancel_move(t);
+        }
+        self.pending_quit = false;
+        self.quit_decided = false;
+        self.pending_close_all = None;
+        if !names.is_empty() {
+            self.notify(Level::Warning, &format!("Cancelled: {} {} not saved (or reverted). Your changes are kept.", crate::pathfmt::path_list(&names, 5), if names.len() == 1 { "was" } else { "were" }));
+        }
+        self.lane_status(cx, false);
+        cx.request_redraw();
+    }
+
+    /// Hand the lanes' events to the workbench until nothing more starts: a save that
+    /// reached the head is prepared, a move whose lanes are ready is performed. Called
+    /// after every request and after every poll; costs nothing when no lane exists.
+    pub(crate) fn pump_lanes(&mut self, cx: &mut Cx) {
+        for _ in 0..64 {
+            let evs = self.docs.pump();
+            let mut progressed = !evs.is_empty();
+            if progressed {
+                cx.request_redraw();
+            }
+            for ev in evs {
+                self.handle_doc_event(ev, cx);
+            }
+            if !self.moves.is_empty() {
+                progressed |= self.start_ready_moves();
+            }
+            if !progressed {
+                break;
+            }
+        }
+        // (Arms the one-shot "long-running operation" timer while something runs.)
+        self.lane_status(cx, false);
+    }
+
+    /// A save at the head of the lane ended without running and without a question (an
+    /// auto-save with nothing to do): what waited for it goes on — an editor that was being
+    /// closed closes now through the normal path (it asks if the document is unsaved).
+    fn save_not_run(&mut self, cx: &mut Cx, doc_id: DocId) {
+        if self.docs.save_pending(doc_id) {
+            return; // another save of it is still to come
+        }
+        let todo: Vec<AfterSave> = self.after_save.iter().filter(|(d, _)| *d == doc_id).map(|(_, a)| a.clone()).collect();
+        self.after_save.retain(|(d, _)| *d != doc_id);
+        for a in todo {
+            if let AfterSave::CloseView(v) = a {
+                self.close_view(cx, v, false);
+            }
         }
     }
 
@@ -843,6 +1099,8 @@ impl Workbench {
             (crate::host::HostPath::Remote(f), crate::host::HostPath::Remote(t)) => self.remote_files_moved(f, t),
             _ => log::warn!("a move between hosts has no documents to rebind"),
         }
+        // The move book's entry (if this was a requested move): its lanes go on.
+        self.move_ended(from);
     }
 
     pub fn host_files_deleted(&mut self, path: &crate::host::HostPath) {
@@ -873,10 +1131,6 @@ impl Workbench {
                 && other != id
             {
                 log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
-                continue;
-            }
-            // Rebound when its save lands (see `files_moved`).
-            if self.docs.defer_rebind(id, new.clone()) {
                 continue;
             }
             let ext_changed = old.file_name() != new.file_name();
@@ -923,7 +1177,9 @@ impl Workbench {
         let ids: Vec<(DocId, PathBuf)> = self
             .docs
             .iter()
-            .filter(|d| !d.deleted_on_disk && !d.is_virtual())
+            // (Not a document whose own rename is in progress: the old name going away is
+            // that rename; its completion looks at the file again.)
+            .filter(|d| !d.deleted_on_disk && !d.is_virtual() && !self.docs.rebinding(d.id))
             .filter_map(|d| {
                 let p = d.path()?;
                 (p.starts_with(path) && !p.exists()).then(|| (d.id, p.to_path_buf()))
@@ -948,9 +1204,10 @@ impl Workbench {
         }
     }
 
-    /// The save pipeline entry point. Returns false when nothing was started (skipped,
-    /// refused, not ready); true when the save is writing, waiting for a hook, or
-    /// waiting for the user (Save As path, conflict prompt).
+    /// The save pipeline entry point: the user's (or auto-save's) INTENT goes on the
+    /// document's lane. Returns false when nothing was requested (not ready, virtual, an
+    /// auto-save that has nothing to do); true when the save is queued, being prepared or
+    /// written, or waiting for the user (Save As path, conflict prompt).
     pub fn save_doc(&mut self, cx: &mut Cx, doc_id: DocId, kind: SaveKind) -> bool {
         let Some(doc) = self.docs.get(doc_id) else { return false };
         if !doc.is_ready() {
@@ -962,9 +1219,6 @@ impl Workbench {
             }
             return false;
         }
-        if self.save_requests.contains_key(&doc_id) {
-            return true; // already in the pipeline (format on save in flight)
-        }
         if kind == SaveKind::SaveAs || !doc.is_file() {
             if kind.silent() {
                 return false;
@@ -972,96 +1226,126 @@ impl Workbench {
             crate::dialogs::save_as(self, cx, doc_id);
             return true;
         }
-        if kind.silent() {
-            let p = doc.path().map(Path::to_path_buf);
-            let read_only_file = doc.disk_readonly || p.as_deref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.permissions().readonly());
-            // A document restored from a crash journal is never written before the user keeps it.
-            let undecided = self.journal.is_undecided(doc_id);
-            // A remote document while its host is unreachable: autosave waits (silently).
-            let offline = doc.is_remote() && self.docs.remote_generation().is_none();
-            let skip = !doc.is_dirty() || doc.saving.is_some() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk || undecided || offline;
-            // One quiet hint (status bar) instead of silently staying dirty or a recurring toast.
-            let why = if !doc.is_dirty() || doc.saving.is_some() {
-                None
-            } else if undecided {
-                Some("it was restored from a previous session (choose Keep first)")
-            } else if offline {
-                Some("the remote host is not connected")
-            } else if read_only_file {
-                Some("the file is read-only")
-            } else if doc.buffer.was_lossy() {
-                Some("the file has undecodable characters")
-            } else if doc.conflict {
-                Some("the file changed on disk")
-            } else if doc.deleted_on_disk {
-                Some("the file was deleted on disk")
-            } else {
-                None
-            };
-            if let Some(d) = self.docs.get_mut(doc_id) {
-                if why.is_some() && d.autosave_skipped.is_none() {
-                    log::info!("autosave skips '{}': {}", d.title(), why.unwrap_or_default());
-                }
-                d.autosave_skipped = why.map(str::to_string);
-            }
-            if skip {
-                return false;
-            }
+        // Auto-save with nothing to do never queues an operation (decided again, from the
+        // document as it is then, when the save reaches the head of the lane).
+        if kind.silent() && self.autosave_skips(doc_id) {
+            return false;
         }
-        let Some(doc) = self.docs.get(doc_id) else { return false };
-        if doc.conflict {
-            if kind == SaveKind::SaveAll {
-                let t = doc.title();
+        self.request_save(cx, doc_id, SaveReq::new(kind))
+    }
+
+    /// Put a save on the document's lane and let the lane go on (an idle lane prepares and
+    /// starts it within this call).
+    pub fn request_save(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveReq) -> bool {
+        let r = self.docs.request(doc_id, Req::Save(req));
+        self.pump_lanes(cx);
+        r != crate::docs::lane::Pushed::Dropped
+    }
+
+    /// The skip rules of auto-save for the document as it is NOW (one quiet hint in the
+    /// status bar instead of silently staying dirty or a recurring toast).
+    fn autosave_skips(&mut self, doc_id: DocId) -> bool {
+        let Some(doc) = self.docs.get(doc_id) else { return true };
+        let p = doc.path().map(Path::to_path_buf);
+        let read_only_file = doc.disk_readonly || p.as_deref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.permissions().readonly());
+        // A document restored from a crash journal is never written before the user keeps it.
+        let undecided = self.journal.is_undecided(doc_id);
+        // A remote document while its host is unreachable: autosave waits (silently).
+        let offline = doc.is_remote() && self.docs.remote_generation().is_none();
+        let skip = !doc.is_dirty() || !doc.is_file() || doc.buffer.was_lossy() || doc.read_only.is_some() || read_only_file || doc.conflict || doc.deleted_on_disk || undecided || offline;
+        let why = if !doc.is_dirty() {
+            None
+        } else if undecided {
+            Some("it was restored from a previous session (choose Keep first)")
+        } else if offline {
+            Some("the remote host is not connected")
+        } else if read_only_file {
+            Some("the file is read-only")
+        } else if doc.buffer.was_lossy() {
+            Some("the file has undecodable characters")
+        } else if doc.conflict {
+            Some("the file changed on disk")
+        } else if doc.deleted_on_disk {
+            Some("the file was deleted on disk")
+        } else {
+            None
+        };
+        if let Some(d) = self.docs.get_mut(doc_id) {
+            if why.is_some() && d.autosave_skipped.is_none() {
+                log::info!("autosave skips '{}': {}", d.title(), why.unwrap_or_default());
+            }
+            d.autosave_skipped = why.map(str::to_string);
+        }
+        skip
+    }
+
+    /// A save reached the HEAD of its document's lane: prepare it from the document as it is
+    /// now. Skip rules, then the `will_save` participants: format on save (deferred: the
+    /// LSP calls [`Workbench::resume_save`] when its edits arrive or the bounded wait
+    /// expires), then the rest ([`Workbench::resume_save`]).
+    pub(crate) fn prepare_save(&mut self, cx: &mut Cx, doc_id: DocId, token: Token, req: SaveReq) {
+        if self.docs.get(doc_id).is_none() {
+            return;
+        }
+        if req.kind.silent() && self.autosave_skips(doc_id) {
+            self.docs.finish_op(doc_id, token);
+            self.save_not_run(cx, doc_id);
+            return;
+        }
+        if !doc_is_file(self.docs.get(doc_id)) && !req.is_save_as() {
+            self.docs.finish_op(doc_id, token);
+            self.save_not_run(cx, doc_id);
+            return;
+        }
+        if self.docs.get(doc_id).is_some_and(|d| d.conflict) && !req.overwrite && !req.is_save_as() {
+            self.docs.finish_op(doc_id, token);
+            if req.kind == SaveKind::SaveAll {
+                let t = doc_title(self.docs.get(doc_id));
                 self.notify(Level::Warning, &format!("'{t}' changed on disk; it was not saved. Save it explicitly to compare or overwrite."));
-                return false;
+            } else if !req.kind.silent() {
+                self.ask_conflict(cx, doc_id, req.kind, req.opts);
             }
-            self.ask_conflict(cx, doc_id, kind, None, SaveOptions::new());
-            return true;
+            return;
         }
-        self.begin_save(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new(), target: None, remote_target: None })
-    }
-
-    /// `will_save` hooks: format on save (deferred: the LSP calls [`Workbench::resume_save`]
-    /// when its edits arrive or the bounded wait expires), then the rest of the pipeline.
-    fn begin_save(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
-        self.save_requests.insert(doc_id, req);
+        self.save_requests.insert(doc_id, (token, req));
         if self.test_hold_saves || crate::lsp::format_on_save(self, cx, doc_id) {
-            return true;
+            return;
         }
-        self.resume_save(cx, doc_id)
+        self.resume_save(cx, doc_id);
     }
 
-    /// Continue a save after its format-on-save hook: trim / final newline, conflict
-    /// check, write.
+    /// Continue the save at the head of the lane after its format-on-save participant: trim
+    /// / final newline, conflict check, write.
     pub fn resume_save(&mut self, cx: &mut Cx, doc_id: DocId) -> bool {
-        let Some(req) = self.save_requests.remove(&doc_id) else { return false };
+        let Some((token, req)) = self.save_requests.remove(&doc_id) else { return false };
+        if !self.docs.is_head(doc_id, token) {
+            return false; // cancelled while the participant ran
+        }
+        let v0 = self.docs.get(doc_id).map_or(0, |d| d.buffer.version());
         self.save_transforms(doc_id);
+        let v1 = self.docs.get(doc_id).map_or(0, |d| d.buffer.version());
+        if v1 != v0 {
+            // The participants' edits are part of this Save: a Revert pressed before them
+            // (waiting behind this save) still counts.
+            self.docs.participants_ran(doc_id, v0, v1);
+            self.journal.retarget_revert(doc_id, v0, v1);
+        }
         let Some(doc) = self.docs.get(doc_id) else { return false };
-        if doc.conflict && req.target.is_none() {
+        if doc.conflict && !req.overwrite && !req.is_save_as() {
+            // Changed on disk while the participants ran.
+            self.docs.finish_op(doc_id, token);
             if req.kind.silent() {
                 return false;
             }
-            self.ask_conflict(cx, doc_id, req.kind, None, req.opts);
+            self.ask_conflict(cx, doc_id, req.kind, req.opts);
             return true;
         }
-        self.write_doc(cx, doc_id, req)
+        self.write_doc(cx, doc_id, token, req)
     }
 
-    fn write_doc(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveRequest) -> bool {
-        // A re-read or Revert of this document is outstanding: the write
-        // WAITS for it to land (then runs, `run_queued_writes`): command order is kept (Revert
-        // then Save saves the reverted text) and a revert never lands over a save. Auto-save
-        // simply skips (it runs again on the next trigger).
-        if self.docs.reload_pending(doc_id) {
-            if req.kind.silent() {
-                return false;
-            }
-            self.queued_writes.insert(doc_id, req);
-            return true;
-        }
-        // The Save As target's editor is checked again NOW (it may have become dirty
-        // while the save waited after the confirmation, e.g. for format-on-save): a dirty
-        // editor there is never closed without asking.
+    fn write_doc(&mut self, cx: &mut Cx, doc_id: DocId, token: Token, req: SaveReq) -> bool {
+        // The Save As target's editor is checked NOW (it may have become dirty since
+        // the confirmation): a dirty editor there is never closed without asking.
         let other = match (&req.target, &req.remote_target) {
             (Some(p), _) => self.docs.by_path(&crate::docs::normalize_path(p)),
             (None, Some(r)) => self.docs.by_remote(&crate::host::path::normalize_remote(r)),
@@ -1069,6 +1353,7 @@ impl Workbench {
         }
         .filter(|o| *o != doc_id && self.docs.get(*o).is_some_and(|d| d.is_dirty()));
         if let Some(o) = other {
+            self.docs.finish_op(doc_id, token);
             self.ask_replace_dirty_target(cx, doc_id, o, req);
             return true;
         }
@@ -1083,9 +1368,9 @@ impl Workbench {
         // for one; Save All asks first); a damaged original goes once the save is durable.
         self.journal.decide_by_save(doc_id);
         // The journal gets the ops up to the saved state now; the save worker records the
-        // save in it (durably) before the rename.
+        // save in it (durably, in this save's own slot) before the rename.
         let hook = self.journal.before_save(&mut self.docs, doc_id);
-        match self.docs.start_save(doc_id, None, req.opts, hook) {
+        match self.docs.start_write(doc_id, token, req.opts, hook, req.overwrite) {
             Ok(()) => true,
             Err(e) => {
                 self.on_save_failed(cx, doc_id, e);
@@ -1097,7 +1382,7 @@ impl Workbench {
     /// A Save As about to replace the file of `other`, which has unsaved changes now: ask
     /// (Cancel is the default). Replace discards them (the press) and the save goes on;
     /// Cancel stops the save.
-    fn ask_replace_dirty_target(&mut self, cx: &mut Cx, doc_id: DocId, other: DocId, req: SaveRequest) {
+    fn ask_replace_dirty_target(&mut self, cx: &mut Cx, doc_id: DocId, other: DocId, req: SaveReq) {
         let name = self.docs.get(other).map(|d| crate::pathfmt::middle(&crate::pathfmt::escape(&d.title()), 80)).unwrap_or_default();
         self.show_modal(
             Modal::new(
@@ -1115,7 +1400,7 @@ impl Workbench {
                         wb.close_doc_views(other);
                         wb.journal.expire_presses(&[other]);
                     }
-                    wb.write_doc(cx, doc_id, req.clone());
+                    wb.request_save(cx, doc_id, req.clone());
                 },
             )
             .irreversible(0)
@@ -1212,7 +1497,7 @@ impl Workbench {
             return;
         }
         if d.remote.as_ref() == Some(&target) {
-            self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::Manual, opts: SaveOptions::new(), target: None, remote_target: None });
+            self.request_save(cx, doc_id, SaveReq::new(SaveKind::Manual));
             return;
         }
         let other = self.docs.by_remote(&target).filter(|o| *o != doc_id);
@@ -1220,7 +1505,7 @@ impl Workbench {
         let name = target.file_name().map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&String::from_utf8_lossy(n)), 80)).unwrap_or_default();
         use crate::dialogs::SaveAsConfirm;
         let ask = crate::dialogs::save_as_confirmation(exists, other.is_some(), other_dirty, false);
-        let req = SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: None, remote_target: Some(target.clone()) };
+        let req = SaveReq { remote_target: Some(target.clone()), overwrite: exists, ..SaveReq::new(SaveKind::SaveAs) };
         if ask != SaveAsConfirm::None {
             let detail = match ask {
                 SaveAsConfirm::DirtyOpen => format!("'{name}' is open with unsaved changes. Replacing it discards those changes and closes that editor."),
@@ -1240,14 +1525,14 @@ impl Workbench {
                 if let Some(o) = wb.docs.by_remote(&target).filter(|o| *o != doc_id) {
                     wb.close_doc_views(o);
                 }
-                wb.begin_save(cx, doc_id, req.clone());
+                wb.request_save(cx, doc_id, req.clone());
             })
             .irreversible(0)
             .for_doc(doc_id));
             cx.request_redraw();
             return;
         }
-        self.begin_save(cx, doc_id, req);
+        self.request_save(cx, doc_id, req);
     }
 
     /// Close every view of `doc` without asking (its file is being replaced by another
@@ -1304,14 +1589,17 @@ impl Workbench {
         let target = crate::docs::normalize_path(&p);
         let own = self.docs.get(doc_id).and_then(|d| d.path().map(Path::to_path_buf));
         if own.as_deref() == Some(target.as_path()) {
-            self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::Manual, opts: SaveOptions::new(), target: None, remote_target: None });
+            self.request_save(cx, doc_id, SaveReq::new(SaveKind::Manual));
             return;
         }
+        // The user confirmed replacing what is there (our dialog below, or the system's):
+        // a file that only APPEARS there later is never replaced without asking.
+        let exists = target.exists();
         let other = self.docs.by_path(&target).filter(|o| *o != doc_id);
         let other_dirty = other.and_then(|o| self.docs.get(o)).is_some_and(|d| d.is_dirty());
         let name = target.file_name().map(|n| crate::pathfmt::middle(&crate::pathfmt::escape(&n.to_string_lossy()), 80)).unwrap_or_default();
         use crate::dialogs::SaveAsConfirm;
-        let ask = crate::dialogs::save_as_confirmation(target.exists(), other.is_some(), other_dirty, native_confirmed);
+        let ask = crate::dialogs::save_as_confirmation(exists, other.is_some(), other_dirty, native_confirmed);
         if ask != SaveAsConfirm::None {
             let detail = match ask {
                 SaveAsConfirm::DirtyOpen => format!("'{name}' is open with unsaved changes. Replacing it discards those changes and closes that editor."),
@@ -1339,7 +1627,7 @@ impl Workbench {
                         wb.close_doc_views(o);
                         wb.journal.expire_presses(&[o]);
                     }
-                    wb.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target), remote_target: None });
+                    wb.request_save(cx, doc_id, SaveReq { target: Some(target), overwrite: true, ..SaveReq::new(SaveKind::SaveAs) });
                 },
             )
             .irreversible(0)
@@ -1349,11 +1637,11 @@ impl Workbench {
         }
         // Confirmed by the system dialog (or nothing to replace): a clean editor open at the
         // target is closed by `bind_save_as` (one path <=> one document).
-        self.begin_save(cx, doc_id, SaveRequest { kind: SaveKind::SaveAs, opts: SaveOptions::new(), target: Some(target), remote_target: None });
+        self.request_save(cx, doc_id, SaveReq { target: Some(target), overwrite: exists, ..SaveReq::new(SaveKind::SaveAs) });
     }
 
     /// Manual save of a document whose file changed on disk: Overwrite / Compare / Cancel.
-    fn ask_conflict(&mut self, cx: &mut Cx, doc_id: DocId, kind: SaveKind, target: Option<PathBuf>, opts: SaveOptions) {
+    fn ask_conflict(&mut self, cx: &mut Cx, doc_id: DocId, kind: SaveKind, opts: SaveOptions) {
         let title = self.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
         self.show_modal(Modal::new(
             &format!("'{title}' has changed on disk since you opened it."),
@@ -1364,7 +1652,9 @@ impl Workbench {
                 0 => {
                     let _ = wb.docs.resolve_conflict(doc_id, false);
                     wb.journal.expire_presses(&[doc_id]);
-                    wb.begin_save(cx, doc_id, SaveRequest { kind, opts, target, remote_target: None });
+                    // Overwrite: the save (prepared anew at the head of the lane) accepts the
+                    // file as it is then.
+                    wb.request_save(cx, doc_id, SaveReq { opts, overwrite: true, ..SaveReq::new(kind) });
                 }
                 1 => {
                     wb.compare_with_disk(cx, doc_id);
@@ -1429,8 +1719,9 @@ impl Workbench {
     /// The user cancelled a save (or it was refused): undo the follow-up work queued for it
     /// and stop pending quit / close-all flows.
     pub fn save_cancelled(&mut self, doc_id: DocId) {
-        self.save_requests.remove(&doc_id);
-        self.queued_writes.remove(&doc_id);
+        if let Some((token, _)) = self.save_requests.remove(&doc_id) {
+            self.docs.finish_op(doc_id, token);
+        }
         self.after_save.retain(|(d, _)| *d != doc_id);
         self.pending_quit = false;
         self.pending_close_all = None;
@@ -1480,7 +1771,11 @@ impl Workbench {
         self.after_save.retain(|(d, _)| *d != id);
         for a in todo {
             match a {
-                AfterSave::CloseView(v) => self.close_view(cx, v, true),
+                // (Typed since the save was prepared: the close asks again.)
+                AfterSave::CloseView(v) => {
+                    let dirty = self.docs.get(id).is_some_and(|d| d.is_dirty());
+                    self.close_view(cx, v, !dirty)
+                }
                 AfterSave::Quit | AfterSave::CloseAll => {}
             }
         }
@@ -1494,8 +1789,13 @@ impl Workbench {
         if !self.pending_quit && self.pending_close_all.is_none() {
             return;
         }
-        let busy = self.docs.iter().any(|d| d.saving.is_some()) || !self.save_requests.is_empty() || !self.queued_writes.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
+        let busy = self.docs.any_save_pending() || !self.save_requests.is_empty() || self.quick.is_some() || self.modal.is_some() || self.dialogs.is_open();
         if busy {
+            return;
+        }
+        if self.quit_decided {
+            // "Don't Save" at quit waited for a write that was already on its way.
+            self.quit_now(cx);
             return;
         }
         let mut dirty: Vec<(bool, DocId)> = self.docs.iter().filter(|d| d.is_dirty()).map(|d| (!d.is_file(), d.id)).collect();
@@ -1524,15 +1824,52 @@ impl Workbench {
     pub(super) fn on_save_failed(&mut self, cx: &mut Cx, doc_id: DocId, e: SaveFailure) {
         let title = self.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
         let kind = self.save_kinds.remove(&doc_id).unwrap_or(SaveKind::Manual);
-        self.pending_quit = false;
-        self.pending_close_all = None;
+        // "Changed on disk" found by the save's own check asks like any conflict: a pending
+        // quit / close-all goes on when the user answers (Overwrite) or stops (Cancel).
+        // (A document without unsaved changes has nothing to overwrite the file with: it is
+        // simply read again — the store already asked for that.)
+        let dirty = self.docs.get(doc_id).is_some_and(|d| d.is_dirty());
+        let asks = matches!(e, SaveFailure::Changed { kept: None }) && !kind.silent() && dirty;
+        if !asks {
+            self.pending_quit = false;
+            self.quit_decided = false;
+            self.pending_close_all = None;
+        }
         if kind.silent() {
             // Autosave never pops a dialog.
             self.after_save.retain(|(d, _)| *d != doc_id);
             log::warn!("autosave of '{title}' failed: {e:?}");
+            if matches!(e, SaveFailure::Changed { .. })
+                && let Some(d) = self.docs.get_mut(doc_id)
+            {
+                d.autosave_skipped = Some("the file changed on disk".into());
+            }
             return;
         }
         match e {
+            // The file is not the one the document last saw (found by the save's worker
+            // before it wrote anything): the normal "changed on disk" question.
+            SaveFailure::Changed { kept: None } if !dirty => {
+                self.after_save.retain(|(d, _)| *d != doc_id);
+                log::info!("'{title}' changed on disk and has no unsaved changes: read again instead of saved");
+            }
+            SaveFailure::Changed { kept: None } => {
+                if let Some(d) = self.docs.get_mut(doc_id) {
+                    d.conflict = true;
+                }
+                self.journal.base_at_risk(&mut self.docs, doc_id);
+                self.ask_conflict(cx, doc_id, kind, SaveOptions::new());
+            }
+            // It changed (or was replaced / renamed away) WHILE the save was being written:
+            // the file was not touched; the text of the save is kept next to it.
+            SaveFailure::Changed { kept: Some(k) } => {
+                self.after_save.retain(|(d, _)| *d != doc_id);
+                self.journal.base_at_risk(&mut self.docs, doc_id);
+                let kept = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let msg = super::save_changed_message(&title, &kept);
+                log::warn!("{msg}");
+                self.toasts.push_keyed(&format!("save.changed.{doc_id}"), Level::Warning, &msg, Vec::new(), true);
+            }
             SaveFailure::ReadOnly => {
                 self.show_modal(Modal::new(
                     &format!("Failed to save '{title}': the file is read-only."),
@@ -1541,7 +1878,7 @@ impl Workbench {
                     1,
                     move |wb, cx, c| {
                         if c == 0 {
-                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_overwrite_readonly(true), target: None, remote_target: None });
+                            wb.request_save(cx, doc_id, SaveReq { opts: SaveOptions::new().with_overwrite_readonly(true), ..SaveReq::new(kind) });
                         } else {
                             wb.save_cancelled(doc_id);
                         }
@@ -1558,7 +1895,7 @@ impl Workbench {
                     1,
                     move |wb, cx, c| {
                         if c == 0 {
-                            wb.write_doc(cx, doc_id, SaveRequest { kind, opts: SaveOptions::new().with_allow_lossy(true), target: None, remote_target: None });
+                            wb.request_save(cx, doc_id, SaveReq { opts: SaveOptions::new().with_allow_lossy(true), ..SaveReq::new(kind) });
                         } else {
                             wb.save_cancelled(doc_id);
                         }
@@ -1594,7 +1931,7 @@ impl Workbench {
         let ids: Vec<DocId> = self
             .docs
             .iter()
-            .filter(|d| d.is_dirty() && d.saving.is_none() && !d.is_virtual() && d.is_file())
+            .filter(|d| d.is_dirty() && !d.is_virtual() && d.is_file())
             .map(|d| d.id)
             .collect();
         // Documents restored from a crash and not kept yet are saved only when confirmed.
@@ -1655,6 +1992,7 @@ impl Workbench {
             self.quit_now(cx);
             return;
         }
+        self.quit_decided = false;
         // The documents listed (restored, not yet reviewed ones separately, damaged marked).
         let (detail, restored) = self.dirty_prompt_detail(&ids);
         // Unsaved remote documents while their host is unreachable cannot be saved: offer to
@@ -1693,6 +2031,7 @@ impl Workbench {
             move |wb, cx, c| match c {
                 0 => {
                     wb.pending_quit = true;
+                    wb.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
                     wb.continue_batch(cx);
                 }
                 1 => {
@@ -1739,7 +2078,63 @@ impl Workbench {
         cx.quit();
     }
 
+    /// Quit is waiting for saves that do not finish (a hung mount, a stopped WSL server): say
+    /// what is still being written and offer Wait / Quit Anyway. Quitting is safe: unsaved
+    /// work is in the recovery data and is offered at the next start. Wait is the default;
+    /// Quit Anyway needs a deliberate focus move.
+    pub(crate) fn quit_wait_expired(&mut self, cx: &mut Cx) {
+        if !self.pending_quit {
+            return;
+        }
+        if self.modal.is_some() || self.quick.is_some() || self.dialogs.is_open() {
+            // The user is answering a question of the flow: not stuck. Look again later.
+            self.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
+            return;
+        }
+        let names: Vec<String> = self.docs.lane_docs().into_iter().filter_map(|d| self.docs.get(d).map(|d| d.title())).collect();
+        if names.is_empty() {
+            self.continue_batch(cx);
+            return;
+        }
+        let n = names.len();
+        self.show_modal(
+            Modal::new(
+                &format!("Still saving {n} file{}.", if n == 1 { "" } else { "s" }),
+                &format!("{} {} not finished yet. Wait, or quit now: unsaved changes stay in the recovery data and are offered again at the next start.", crate::pathfmt::path_list(&names, 10), if n == 1 { "is" } else { "are" }),
+                &["Wait", "Quit Anyway"],
+                0,
+                move |wb, cx, c| {
+                    if c == 1 {
+                        wb.pending_quit = false;
+                        wb.quit_decided = false;
+                        for d in wb.docs.lane_docs() {
+                            wb.docs.cancel_lane(d);
+                        }
+                        wb.quit_keep_journals(cx);
+                    } else if wb.pending_quit {
+                        wb.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
+                        wb.continue_batch(cx);
+                    }
+                },
+            )
+            .safe_default(0)
+            .irreversible(1),
+        );
+        cx.request_redraw();
+    }
+
     pub fn quit_now(&mut self, cx: &mut Cx) {
+        // A write already on its way is never killed half-way by the exit (an in-place write
+        // would leave neither the old nor the new file): quit when it landed, bounded by
+        // the same Wait / Quit Anyway question.
+        if self.docs.any_writing() {
+            self.pending_quit = true;
+            self.quit_decided = true;
+            self.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
+            return;
+        }
+        self.pending_quit = false;
+        self.quit_decided = false;
         // The user decided about every unsaved document (or there were none): no journal
         // survives a clean quit.
         self.journal.quit(&mut self.docs);
@@ -2115,4 +2510,12 @@ impl Workbench {
             self.panel.active = i;
         }
     }
+}
+
+fn doc_is_file(d: Option<&crate::docs::Document>) -> bool {
+    d.is_some_and(|d| d.is_file())
+}
+
+fn doc_title(d: Option<&crate::docs::Document>) -> String {
+    d.map(|d| d.title()).unwrap_or_default()
 }

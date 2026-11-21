@@ -42,6 +42,11 @@ pub enum SaveError {
     Io { path: PathBuf, op: &'static str, source: io::Error },
     /// A [`CommitGate`] said no: the target was not touched (the temp file is removed).
     Aborted { path: PathBuf },
+    /// The file is not the one the save was prepared for ([`Guard`]): it changed on disk, was
+    /// replaced by another file, appeared where none was, or was renamed away. The target
+    /// `kept`: the new bytes had already been written; they were kept in
+    /// this file next to the target (never deleted silently).
+    Changed { path: PathBuf, kept: Option<PathBuf> },
 }
 
 impl fmt::Display for SaveError {
@@ -55,6 +60,8 @@ impl fmt::Display for SaveError {
             ),
             SaveError::Io { path, op, source } => write!(f, "{op} {}: {source}", path.display()),
             SaveError::Aborted { path } => write!(f, "saving {} was aborted before the file was replaced", path.display()),
+            SaveError::Changed { path, kept: None } => write!(f, "{} changed on disk; it was not replaced", path.display()),
+            SaveError::Changed { path, kept: Some(k) } => write!(f, "{} changed on disk while it was being saved; it was not replaced (the text is in {})", path.display(), k.display()),
         }
     }
 }
@@ -68,6 +75,77 @@ impl std::error::Error for SaveError {
     }
 }
 
+/// The identity of a file on disk as a save sees it: (device, inode) — (volume, file index)
+/// where the platform reports one — length and modification time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub id: Option<(u64, u64)>,
+    pub len: u64,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    pub fn of(m: &fs::Metadata) -> FileStamp {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            Some((m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let id = None;
+        FileStamp { id, len: m.len(), mtime: m.modified().ok() }
+    }
+}
+
+/// Is `b` (what the document believes) still the file `n`? Identity when both know it
+/// (unknown never contradicts), and the same length and modification time.
+pub fn same_file(b: &FileStamp, n: &FileStamp) -> bool {
+    let id_ok = match (b.id, n.id) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    };
+    id_ok && b.len == n.len && b.mtime == n.mtime
+}
+
+/// The conflict check of a save, against the file as it is when the save is prepared (taken
+/// on the save's worker right before it writes). `believed`: what the document last
+/// confirmed (its load / save / reload), `None` when it believes there is no file.
+/// `overwrite`: the user already chose to replace whatever is there (Overwrite, a confirmed
+/// Save As). Ok: what the final rename into place must still find (`None`: no file — the
+/// rename never replaces one); Err: the file changed — the save does not write, the user is
+/// asked ("changed on disk": Overwrite / Compare / Cancel).
+#[allow(clippy::result_unit_err)]
+pub fn save_check(believed: Option<FileStamp>, now: Option<FileStamp>, overwrite: bool) -> Result<Option<FileStamp>, ()> {
+    match (believed, now) {
+        (_, None) => Ok(None), // gone (deleted on disk) or new: the save creates it
+        (_, Some(n)) if overwrite => Ok(Some(n)),
+        (Some(b), Some(n)) if same_file(&b, &n) => Ok(Some(n)),
+        _ => Err(()),
+    }
+}
+
+/// The final rename into place: may it replace what is at the target now? `expect`: what
+/// [`save_check`] returned when the save was prepared. Absent then: only while still absent
+/// (no-replace); present then: only the same file, unchanged.
+pub fn rename_allowed(expect: Option<FileStamp>, now: Option<FileStamp>) -> bool {
+    match (expect, now) {
+        (None, None) => true,
+        (Some(e), Some(n)) => same_file(&e, &n),
+        _ => false,
+    }
+}
+
+/// Whether a save checks the identity of the file it replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Guard {
+    /// No check (configuration files, tools): the target is replaced whatever it is.
+    #[default]
+    None,
+    /// A document's save: [`save_check`] before anything is written, [`rename_allowed`]
+    /// right before the new bytes become the file ([`SaveError::Changed`] otherwise).
+    Check { believed: Option<FileStamp>, overwrite: bool },
+}
+
 /// Overrides for saving. `SaveOptions::default()` is the safe behaviour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -76,6 +154,8 @@ pub struct SaveOptions {
     pub overwrite_readonly: bool,
     /// Save a lossily decoded buffer anyway (the answer to [`SaveError::LossyEncoding`]).
     pub allow_lossy: bool,
+    /// The identity check of a document's save.
+    pub guard: Guard,
 }
 
 impl SaveOptions {
@@ -90,6 +170,12 @@ impl SaveOptions {
 
     pub fn with_allow_lossy(mut self, yes: bool) -> Self {
         self.allow_lossy = yes;
+        self
+    }
+
+    /// Check the target's identity ([`Guard::Check`]).
+    pub fn with_guard(mut self, believed: Option<FileStamp>, overwrite: bool) -> Self {
+        self.guard = Guard::Check { believed, overwrite };
         self
     }
 }
@@ -206,23 +292,31 @@ pub(crate) fn write_file_gated(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_err(&target, "reading metadata of", e)),
     };
+    if meta.as_ref().is_some_and(fs::Metadata::is_dir) {
+        return Err(io_err(&target, "writing", io::Error::other("is a directory")));
+    }
+    // The conflict check, against the file as it is now (before anything is written).
+    let expect: Expect = match opts.guard {
+        Guard::None => None,
+        Guard::Check { believed, overwrite } => match save_check(believed, meta.as_ref().map(FileStamp::of), overwrite) {
+            Ok(e) => Some(e),
+            Err(()) => return Err(SaveError::Changed { path: target, kept: None }.into()),
+        },
+    };
     if let Some(m) = &meta {
-        if m.is_dir() {
-            return Err(io_err(&target, "writing", io::Error::other("is a directory")));
-        }
         if !opts.overwrite_readonly && is_readonly(&target, m) {
             return Err(SaveError::ReadOnly { path: target }.into());
         }
         if must_write_in_place(&target, m) {
-            return write_in_place(&target, m, body, hook);
+            return write_in_place(&target, m, body, hook, expect);
         }
     }
-    match write_atomic(&target, meta.as_ref(), body, hook) {
+    match write_atomic(&target, meta.as_ref(), body, hook, expect) {
         Ok(()) => Ok(()),
         Err(Atomic::Fallback(e)) => match &meta {
             Some(m) => {
                 log::info!("{}: atomic save not possible ({e:#}), writing in place", target.display());
-                write_in_place(&target, m, body, hook)
+                write_in_place(&target, m, body, hook, expect)
             }
             None => Err(e),
         },
@@ -245,6 +339,29 @@ fn must_write_in_place(target: &Path, m: &fs::Metadata) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn must_write_in_place(_target: &Path, m: &fs::Metadata) -> bool {
     !m.is_file()
+}
+
+/// `None`: no identity check; `Some(e)`: what the rename into place must still find
+/// ([`rename_allowed`]).
+type Expect = Option<Option<FileStamp>>;
+
+fn stamp_now(target: &Path) -> Option<FileStamp> {
+    fs::metadata(target).ok().map(|m| FileStamp::of(&m))
+}
+
+/// The bytes of a save that must not replace its target: moved to a visible name next to it
+/// (`<name>.ferrum-kept`, `-2`, ...; never over an existing file). Returns where they are.
+fn keep_temp(tmp: &Path, target: &Path) -> PathBuf {
+    let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = target.parent().unwrap_or(Path::new("."));
+    for i in 1..100 {
+        let name = if i == 1 { format!("{base}.ferrum-kept") } else { format!("{base}.ferrum-kept-{i}") };
+        let p = dir.join(name);
+        if ferrum_platform::fsx::rename_noreplace(tmp, &p).is_ok() {
+            return p;
+        }
+    }
+    tmp.to_path_buf()
 }
 
 enum Atomic {
@@ -319,6 +436,7 @@ fn write_atomic(
     meta: Option<&fs::Metadata>,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
     hook: Option<CommitGate<'_>>,
+    expect: Expect,
 ) -> Result<(), Atomic> {
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -360,13 +478,41 @@ fn write_atomic(
     let file = w.into_inner().map_err(|e| fatal("writing", e.into_error()))?;
     sync(&file).map_err(|e| fatal("syncing", e))?;
     drop(file);
+    // The target is no longer the file this save was prepared for: nothing is recorded,
+    // nothing replaced; the bytes written are kept next to it.
+    let changed = |guard: &mut TempGuard| {
+        guard.0 = None;
+        let kept = keep_temp(&tmp, target);
+        sync_dir(dir);
+        Atomic::Fatal(SaveError::Changed { path: target.to_path_buf(), kept: Some(kept) }.into())
+    };
+    if let Some(e) = expect
+        && !rename_allowed(e, stamp_now(target))
+    {
+        return Err(changed(&mut guard));
+    }
     if let Some(h) = hook
         && !h(&written)
     {
         // The guard removes the temp file; the target was never touched.
         return Err(Atomic::Fatal(SaveError::Aborted { path: target.to_path_buf() }.into()));
     }
-    replace(&tmp, target)?;
+    match expect {
+        // No file was there when the save was prepared: the rename never replaces one.
+        Some(None) => match ferrum_platform::fsx::rename_noreplace(&tmp, target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(changed(&mut guard)),
+            Err(e) => return Err(Atomic::Fatal(io_err(target, "renaming into", e))),
+        },
+        // The file checked then: replaced only while it is still that file, unchanged.
+        Some(e) => {
+            if !rename_allowed(e, stamp_now(target)) {
+                return Err(changed(&mut guard));
+            }
+            replace(&tmp, target)?;
+        }
+        None => replace(&tmp, target)?,
+    }
     guard.0 = None;
     sync_dir(dir);
     Ok(())
@@ -397,7 +543,13 @@ fn write_in_place(
     meta: &fs::Metadata,
     body: &dyn Fn(&mut dyn Write) -> io::Result<()>,
     hook: Option<CommitGate<'_>>,
+    expect: Expect,
 ) -> anyhow::Result<()> {
+    if let Some(e) = expect
+        && !rename_allowed(e, stamp_now(target))
+    {
+        return Err(SaveError::Changed { path: target.to_path_buf(), kept: None }.into());
+    }
     if let Some(h) = hook {
         // The bytes become visible as they are written: identify them first (one extra
         // encoding pass, on the saving thread).
@@ -423,17 +575,24 @@ fn write_in_place(
         restore = Some(meta.permissions());
     }
     let res = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .truncate(meta.is_file())
-            .open(target)
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    SaveError::ReadOnly { path: target.to_path_buf() }.into()
-                } else {
-                    io_err(target, "opening", e)
-                }
-            })?;
+        // Opened without truncating: the handle is checked to be the file this save was
+        // prepared for before its contents are destroyed.
+        let file = OpenOptions::new().write(true).open(target).map_err(|e| -> anyhow::Error {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                SaveError::ReadOnly { path: target.to_path_buf() }.into()
+            } else {
+                io_err(target, "opening", e)
+            }
+        })?;
+        if let Some(e) = expect {
+            let now = file.metadata().ok().map(|m| FileStamp::of(&m));
+            if !rename_allowed(e, now) {
+                return Err(SaveError::Changed { path: target.to_path_buf(), kept: None }.into());
+            }
+        }
+        if meta.is_file() {
+            file.set_len(0).map_err(|e| io_err(target, "truncating", e))?;
+        }
         let mut w = io::BufWriter::with_capacity(1 << 16, file);
         body(&mut w).map_err(|e| io_err(target, "writing", e))?;
         let file = w.into_inner().map_err(|e| io_err(target, "writing", e.into_error()))?;

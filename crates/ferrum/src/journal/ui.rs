@@ -218,6 +218,7 @@ pub fn register_test(c: &mut CommandRegistry) {
         for id in ids {
             wb.resume_save(cx, id);
         }
+        wb.pump_lanes(cx);
     }).test_only());
     c.register(Command::new("workbench.test.crashAt", "Journal: Crash At", |_wb, _cx, args| {
         super::faults::arm(args.get("point").and_then(Value::as_str));
@@ -651,6 +652,10 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     drop_empty(wb, &mut r);
     offer_rest(wb, &mut r, "Untitled");
     let Some(mut buffer) = r.buffer.take() else { return };
+    // An Untitled document that was typed into and emptied again (not "unsaved": no
+    // prompt) comes back quietly — empty, with its history: the text is one Undo away, as
+    // it was before the crash. Nothing to decide, nothing said.
+    let quiet = buffer.is_empty() && r.status != RecoveryStatus::Partial && r.copies.is_empty() && r.kept.is_empty();
     let n = r.header.as_ref().map_or(0, |h| h.untitled);
     // The number it had, when it is free.
     let id = if n > 0 { wb.docs.new_untitled_numbered(n) } else { wb.docs.new_untitled() };
@@ -677,6 +682,13 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     let lost = r.lost_records;
     let msg = if partial { restored_message(&title, lost, true) } else { untitled_message(&title) };
     record(wb, &title, &r, &msg);
+    if quiet && copy_key.is_none() {
+        if let Some(Action::Restored { doc, .. }) = wb.journal.take_action(token) {
+            wb.journal.decide(doc);
+        }
+        log::info!("'{title}' (emptied, with history) was restored quietly");
+        return;
+    }
     let key = format!("journal.restore.{id}");
     wb.toasts.push_keyed(
         &key,

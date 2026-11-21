@@ -271,15 +271,16 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.files.save", "Save", "File", |wb, cx, _| wb.save_active(cx, false)));
     r.register(c("workbench.action.files.saveAs", "Save As...", "File", |wb, cx, _| wb.save_active(cx, true)));
     r.register(c("workbench.action.files.saveAll", "Save All", "File", |wb, cx, _| wb.save_all_dirty(cx, true)));
-    r.register(c("workbench.action.files.revert", "Revert File", "File", |wb, _, args| {
+    r.register(c("workbench.action.files.revert", "Revert File", "File", |wb, cx, args| {
         // The file is re-read; the document becomes the file's text (and clean) only when
         // that read lands for the document as it was at this press. A read that cannot
         // happen leaves it dirty, and says so. `{"doc": id}`: "Revert Again" of a document.
         let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
         if let Some(id) = doc {
-            wb.revert_doc(id);
+            wb.revert_doc(cx, id);
         }
     }));
+    r.register(c("workbench.action.files.cancelPendingOperations", "Cancel Pending File Operations", "File", |wb, cx, _| wb.cancel_pending_operations(cx)));
     r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {
         let next = if wb.editor.auto_save == "off" { "afterDelay" } else { "off" };
         if let Err(e) = wb.settings.set_user("files.autoSave", Value::String(next.into())) {

@@ -19,7 +19,7 @@ pub mod commands;
 pub mod hash;
 mod history;
 pub mod oplog;
-mod save;
+pub mod save;
 pub mod search;
 mod selection;
 
@@ -27,7 +27,7 @@ pub use buffer::{
     Buffer, Checkpoint, EditError, Encoding, IndentStyle, RestoreError, LineEnding, LoadReport, LoadedText, Point, SaveSnapshot, TextEdit,
     UndoBranch, UndoResult, decode_bytes, decode_bytes_with_report,
 };
-pub use save::{CommitGate, CommitHook, SaveError, SaveOptions, WrittenBytes, save_temp_prefix};
+pub use save::{CommitGate, CommitHook, FileStamp, Guard, SaveError, SaveOptions, WrittenBytes, save_temp_prefix};
 pub use chars::{CharClass, byte_col_at_display_col, char_class, display_col};
 pub use history::{EditKind, UndoNodeId};
 pub use search::{Finder, SearchOptions, replace_all, replace_one, search};

@@ -392,6 +392,10 @@ fn run(rx: Receiver<Msg>, stats: Arc<Stats>, events: EventSink) {
             let _ = a.send(());
         }
         if let Some(a) = stop {
+            // Acknowledged only AFTER every journal file is closed and its lock released:
+            // whoever waited for the stop may open (recover, delete) them at once.
+            drop(std::mem::take(&mut open));
+            adopt.clear();
             let _ = a.send(());
             return;
         }
@@ -546,14 +550,14 @@ pub fn part_path(p: &Path) -> PathBuf {
 /// (`ferrum_platform::fsid`, `GetFileInformationByHandleEx(FileIdInfo)`; unverified
 /// natively).
 #[cfg(unix)]
-fn still_named(f: &File, p: &Path) -> bool {
+pub(crate) fn still_named(f: &File, p: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p)) else { return false };
     same_file_identity(Some((a.dev(), a.ino())), Some((b.dev(), b.ino())))
 }
 
 #[cfg(not(unix))]
-fn still_named(f: &File, p: &Path) -> bool {
+pub(crate) fn still_named(f: &File, p: &Path) -> bool {
     use ferrum_platform::fsid;
     let (Ok(a), Ok(b)) = (fsid::file_id(f), fsid::path_id(p)) else { return false };
     same_file_identity(Some((a.dev, a.ino)), Some((b.dev, b.ino)))

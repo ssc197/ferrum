@@ -22,7 +22,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
 use ferrum_text::{Buffer, Finder, Rope};
-use crate::docs::{DiskStamp, DocId};
+use crate::docs::DocId;
 use crate::host::HostPath;
 use crate::host::services::{HostSearchEvent, HostSearchHandle, HostStamp};
 use ferrum_workspace::search::{FileStamp, LineMatch, SearchQuery};
@@ -1001,9 +1001,9 @@ fn plural(n: usize) -> &'static str {
 fn replace_in_doc(wb: &mut Workbench, id: DocId, j: &FileJob, q: &SearchQuery, replacement: &str, stale: &mut HashSet<HostPath>) {
     let fresh = wb.docs.get(id).is_some_and(|d| match j.stamp {
         ResultStamp::Doc { id: sid, version } => sid == id && d.buffer.version() == version,
-        ResultStamp::Disk(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len })),
+        ResultStamp::Disk(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk.is_some_and(|x| x.mtime == st.mtime && x.len == st.len)),
         // A remote file the server searched: the document must be its unchanged disk text.
-        ResultStamp::Remote(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk == Some(DiskStamp { mtime: st.mtime, len: st.len })),
+        ResultStamp::Remote(st) => !d.buffer.is_dirty() && st.is_some_and(|st| d.disk.is_some_and(|x| x.mtime == st.mtime && x.len == st.len)),
     });
     if !fresh {
         stale.insert(j.path.clone());

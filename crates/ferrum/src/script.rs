@@ -23,7 +23,7 @@ use crate::workbench::{Focus, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
 use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -274,6 +274,35 @@ impl Runner {
                     let q = |f: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * f).round() as usize] };
                     self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0)}));
                 }
+            }
+            "bench-save" => {
+                // Save latency: Ctrl+S delivery -> the active document is clean again (the
+                // write on its worker, the journal's saved record, the completion on the UI
+                // thread). One typed char before each save. `bench-save N`.
+                let n: usize = rest.parse().unwrap_or(50);
+                let mut lat = Vec::with_capacity(n);
+                for i in 0..n {
+                    let ch = (b'a' + (i % 26) as u8) as char;
+                    self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
+                    let ks = Keystroke::parse("ctrl+s").map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let t0 = Instant::now();
+                    self.event(Event::KeyDown { key: ks.key, mods: ks.mods, text: None, repeat: false });
+                    self.event(Event::KeyUp { key: ks.key, mods: ks.mods });
+                    let dirty = |s: &Self| s.wb.active_doc_id().and_then(|d| s.wb.docs.get(d)).is_none_or(|d| d.is_dirty() || s.wb.docs.save_pending(d.id));
+                    while dirty(self) && t0.elapsed() < Duration::from_secs(10) {
+                        let g = self.signal.flag.lock().unwrap_or_else(|e| e.into_inner());
+                        let (mut g, _) = self.signal.cv.wait_timeout_while(g, Duration::from_millis(50), |f| !*f).unwrap_or_else(|e| e.into_inner());
+                        *g = false;
+                        drop(g);
+                        let cx = self.h.cx();
+                        self.wb.on_wake(cx);
+                    }
+                    lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    self.pump(5);
+                }
+                lat.sort_by(|a, b| a.total_cmp(b));
+                let q = |f: f64| if lat.is_empty() { 0.0 } else { lat[((lat.len() - 1) as f64 * f).round() as usize] };
+                println!("bench-save {n} saves: ctrl+s to clean median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), lat.last().copied().unwrap_or(0.0));
             }
             "bench-type-busy" => {
                 // Typing latency while background work streams in: before each key the
@@ -581,13 +610,21 @@ impl Runner {
             // Another program removes a file (tests: a file vanishing under an open document).
             "remove-file" => std::fs::remove_file(rest).with_context(|| format!("remove {rest}"))?,
             "mkdir" => std::fs::create_dir_all(rest).with_context(|| format!("mkdir {rest}"))?,
+            // Another program renames a file (the workbench is not told: only the watcher and
+            // the save's own identity checks can notice).
+            "fs-rename" => {
+                let (from, to) = rest.split_once(char::is_whitespace).context("fs-rename <from> <to>")?;
+                std::fs::rename(from, to.trim()).with_context(|| format!("rename {from}"))?;
+            }
             // An explorer rename / move that succeeded: the file is renamed on disk and open
             // documents are rebound as the explorer's completion does (tests: a rename while a
             // save is in flight).
             "explorer-move" => {
                 let (from, to) = rest.split_once(char::is_whitespace).context("explorer-move <from> <to>")?;
-                std::fs::rename(from, to.trim()).with_context(|| format!("rename {from}"))?;
-                self.wb.files_moved(Path::new(from), Path::new(to.trim()));
+                // Through the move book, as the explorer does: the rename on disk waits for
+                // the lanes of the open documents it moves, then happens (never over a file).
+                let cx = self.h.cx();
+                self.wb.request_move(cx, &crate::host::HostPath::Local(PathBuf::from(from)), &crate::host::HostPath::Local(PathBuf::from(to.trim())), crate::docs::lane::MoveExec::Script);
             }
             "wait-term" | "assert-term-text" | "assert-no-term-text" => {
                 let (ms, want) = if op == "wait-term" {
@@ -1030,7 +1067,7 @@ impl Workbench {
             json!({
                 "path": d.host_path().map(|p| p.display()),
                 "remote": d.is_remote(),
-                "saving": d.saving.is_some(),
+                "saving": self.docs.save_pending(d.id),
                 "title": d.title(),
                 "dirty": d.is_dirty(),
                 "language": d.language.id,

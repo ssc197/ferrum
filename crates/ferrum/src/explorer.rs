@@ -283,9 +283,12 @@ impl Explorer {
                 if p.file_name().is_some_and(|n| n == name) {
                     return;
                 }
-                ws.tree.rename(&p, &name);
+                // Through the move book: the rename on disk waits for a save of the file that
+                // is being written (the documents' lanes), then the tree performs it.
                 if let Some(parent) = p.parent() {
-                    self.selected = Some(parent.join(&name));
+                    let to = parent.join(&name);
+                    self.selected = Some(to.clone());
+                    wb.request_move(cx, &p, &to, crate::docs::lane::MoveExec::Tree);
                 }
             }
             EditKind::NewFile(dir) => {

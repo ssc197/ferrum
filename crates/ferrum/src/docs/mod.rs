@@ -15,6 +15,7 @@
 
 pub mod bus;
 pub mod diff;
+pub mod lane;
 pub mod syntax;
 
 use crate::workbench::Waker;
@@ -29,9 +30,18 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use lane::{Lane, Phase, Pushed, Req, SaveReq, Token};
 use syntax::SyntaxHandle;
 
 pub type DocId = u32;
+
+/// The (length, hash) of a save's durable saved record in the journal (its own slot).
+pub type SavedRecord = (u64, u128);
+/// A remote save of unknown outcome: state id, the bytes the server would have written, the
+/// identity of the text, the journal's saved record of that save.
+pub type UncertainSave = (u64, ferrum_text::WrittenBytes, Option<TextIdent>, Option<SavedRecord>);
+/// What a remote save's gate recorded on the save thread (bytes prepared, text, saved record).
+type RemoteWritten = Arc<Mutex<Option<(ferrum_text::WrittenBytes, TextIdent, Option<SavedRecord>)>>>;
 
 /// Files above this size get no syntax highlighting (like VS Code's large file mode).
 pub const LARGE_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -52,6 +62,16 @@ pub enum LoadState {
 pub struct DiskStamp {
     pub mtime: Option<SystemTime>,
     pub len: u64,
+    /// (device, inode) where known (local files on Unix): a file REPLACED by another with
+    /// the same length and time is still another file.
+    pub id: Option<(u64, u64)>,
+}
+
+impl DiskStamp {
+    /// What a save's identity check compares against ([`ferrum_text::save::save_check`]).
+    pub fn file_stamp(&self) -> ferrum_text::FileStamp {
+        ferrum_text::FileStamp { id: self.id, len: self.len, mtime: self.mtime }
+    }
 }
 
 /// Spans of one line: (start col, end col, scope), byte columns.
@@ -102,48 +122,17 @@ pub struct Document {
     /// A remote save whose outcome is unknown (the commit was sent, then the link timed out
     /// or broke): the state id and the identity of the bytes the server would have written.
     /// The next stat / reload that finds exactly these bytes on disk completes the save.
-    pub save_uncertain: Option<(u64, ferrum_text::WrittenBytes, Option<TextIdent>)>,
+    /// The last element: the journal's durable saved record of that save (its own slot).
+    pub save_uncertain: Option<UncertainSave>,
     /// The identity of the TEXT that a completed load / save / reload confirmed to be the
     /// file's contents (None: nothing confirmed — untitled, missing, rebound by Save As and
     /// not saved yet). "Clean" is a fact only while the buffer's text has this identity
     /// ([`DocStore::mark_clean`], `journal::store::Nothing::clean_document`).
     pub disk_text: Option<TextIdent>,
-    /// Bumped by every rebind (rename / move / Save As, local or remote): an asynchronous
-    /// result for an earlier generation is for another path ([`OpStamp`]).
+    /// Bumped by every rebind (rename / move / Save As, local or remote): a save result for
+    /// an earlier generation is for another path (only possible when the store is rebound
+    /// directly, outside the lane).
     pub path_gen: u64,
-    /// Bumped when a save of this document lands: a read taken before it may predate the
-    /// bytes our own save wrote ([`OpStamp`]).
-    pub save_epoch: u64,
-}
-
-/// What an asynchronous operation that can make a document clean or replace its text
-/// (reload, revert, save) captured at request time: it is applied on landing ONLY if the
-/// document still has this buffer version, path generation and save epoch (and the
-/// answer carries the current token). Otherwise nothing is replaced, nothing is marked
-/// clean and no journal goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpStamp {
-    pub token: u64,
-    pub version: u64,
-    pub path_gen: u64,
-    pub epoch: u64,
-}
-
-impl OpStamp {
-    /// Does `d` still match what was captured (version, path generation, save epoch)?
-    pub fn matches(&self, d: &Document) -> bool {
-        d.buffer.version() == self.version && d.path_gen == self.path_gen && d.save_epoch == self.epoch
-    }
-}
-
-/// An outstanding re-read of a document.
-#[derive(Clone, Copy, Debug)]
-struct PendingLoad {
-    stamp: OpStamp,
-    /// "Revert File" (else an external change).
-    revert: bool,
-    /// Another re-read was asked for meanwhile: one more after this one lands.
-    again: bool,
 }
 
 /// Length (UTF-8 bytes) and 128-bit hash of a document's text.
@@ -326,8 +315,9 @@ struct Loaded {
 
 enum LoadMsg {
     Open(DocId, Result<Loaded, String>),
-    /// A re-read; the token of its [`PendingLoad`] (a superseded answer is dropped).
-    Reload(DocId, u64, Result<Loaded, String>),
+    /// A re-read; the token of the lane operation it belongs to (an answer for an operation
+    /// that was cancelled is dropped).
+    Reload(DocId, Token, Result<Loaded, String>),
     /// A remote document whose file does not exist yet: ready (and empty) now.
     NewRemote(DocId),
 }
@@ -347,6 +337,10 @@ pub struct SaveDone {
     /// completion for another generation is never "clean".
     pub path_gen: u64,
     pub target: Option<HostPath>,
+    /// The lane operation this write belongs to.
+    pub token: Token,
+    /// The journal's saved record of THIS save, once durable (length, hash): its own slot.
+    pub recorded: Option<(u64, u128)>,
 }
 
 /// Why a save failed (the first two can be retried with an override).
@@ -360,6 +354,10 @@ pub enum SaveFailure {
     /// A remote save that did not complete: the link timed out or broke. `maybe_written`:
     /// the commit had been sent (the file may hold the new text; the next stat decides).
     RemoteIncomplete { why: String, maybe_written: bool },
+    /// The file is not the one the save was prepared for (changed on disk, replaced, renamed
+    /// away, appeared where none was): it was NOT touched. `kept`: the text of this save,
+    /// already written, was kept in that file next to it.
+    Changed { kept: Option<PathBuf> },
 }
 
 impl SaveFailure {
@@ -367,6 +365,7 @@ impl SaveFailure {
         match e.downcast_ref::<SaveError>() {
             Some(SaveError::ReadOnly { .. }) => SaveFailure::ReadOnly,
             Some(SaveError::LossyEncoding { .. }) => SaveFailure::Lossy,
+            Some(SaveError::Changed { kept, .. }) => SaveFailure::Changed { kept: kept.clone() },
             _ => SaveFailure::Other(format!("{e:#}")),
         }
     }
@@ -380,8 +379,20 @@ impl SaveFailure {
 pub enum StoreEvent {
     Loaded(DocId),
     LoadFailed(DocId, String),
-    Saved(DocId),
+    /// A save landed and the file holds the saved text. `recorded`: the journal's durable
+    /// saved record of this save (its own slot), the proof its recovery data may go.
+    Saved { doc: DocId, recorded: Option<(u64, u128)> },
     SaveFailed(DocId, SaveFailure),
+    /// A save reached the head of the document's lane: the workbench prepares it NOW (skip
+    /// rules, participants, conflict prompt, Save As rebind, journal hook) and starts the
+    /// write ([`DocStore::start_write`]) or ends the operation ([`DocStore::finish_op`]).
+    PrepareSave { doc: DocId, token: Token, req: Box<SaveReq> },
+    /// A rename / move reached the head of the document's lane (everything before it is
+    /// done): the workbench's move book may rename the file on disk now.
+    MoveReady { doc: DocId, ticket: u64 },
+    /// "Revert File" reached the head of the lane after a save had made the document clean:
+    /// nothing to revert (its press is forgotten).
+    RevertSkipped(DocId),
     /// Changed on disk while the buffer had no unsaved changes, or the reload "Revert File"
     /// asked for (`revert`); `new` is the disk text. The workbench applies it through the
     /// edit path and marks the document clean once its text is the disk text.
@@ -390,8 +401,9 @@ pub enum StoreEvent {
         new: Box<Buffer>,
         ident: Option<ferrum_text::oplog::DiskIdentity>,
         revert: bool,
-        /// What the request captured: the workbench applies it only while it still matches.
-        at: OpStamp,
+        /// The buffer version the read is for: the workbench applies it only while the
+        /// document still has it.
+        at: u64,
     },
     /// "Revert File" was not applied: the document was edited while the file was being
     /// read. Its text and recovery data are kept; the user is told once.
@@ -400,9 +412,6 @@ pub enum StoreEvent {
     /// rebound while it was being written): `saved_to` holds the saved text; the
     /// document stays dirty with its journal.
     SavedElsewhere { doc: DocId, saved_to: Option<HostPath> },
-    /// A rebind deferred while the document was being saved was applied now (`old`: the
-    /// path the document had): the workbench finishes the move (journal, watcher, events).
-    DeferredMove { doc: DocId, old: HostPath },
     /// "Revert File" could not read the file (why): nothing changed, the document keeps
     /// its unsaved changes (and stays dirty).
     RevertFailed(DocId, String),
@@ -425,14 +434,16 @@ pub enum StoreEvent {
 
 /// What the remote backend is doing for a request id.
 enum RemoteOp {
-    Load { doc: DocId, reload: bool, token: u64 },
+    /// `reload`: the lane operation of a re-read (`None`: the first load).
+    Load { doc: DocId, reload: Option<Token> },
     /// An LSP resource operation (result kept for `take_remote_resource_result`).
     Resource,
     Save {
         doc: DocId,
         state_id: u64,
         allowed_lossy: bool,
-        written: Arc<Mutex<Option<(ferrum_text::WrittenBytes, TextIdent)>>>,
+        written: RemoteWritten,
+        token: Token,
         encoding: ferrum_text::Encoding,
         line_ending: ferrum_text::LineEnding,
         /// The server's prepared identity was not the text sent (the save was aborted).
@@ -529,17 +540,14 @@ pub struct DocStore {
     first_load: HashSet<DocId>,
     /// Finished remote resource operations (by request id).
     resource_results: HashMap<u64, Result<ferrum_remote::ResourceApplied, String>>,
-    /// Re-reads (external change / "Revert File") in flight, by document; the reverts that
-    /// failed without a load answer (a dropped connection): reported by the next `poll`.
-    reloads: HashMap<DocId, PendingLoad>,
+    /// The documents' operation lanes ([`lane`]): an entry exists only while an operation
+    /// is running or queued.
+    lanes: HashMap<DocId, Lane>,
+    /// Reverts that failed without a load answer (not connected): reported by the next poll.
     revert_failed: Vec<(DocId, String)>,
-    /// Reverts pressed while a save was in flight: run when it lands (the version at the
-    /// press: typed since -> not run, `RevertStale`).
-    queued_revert: HashMap<DocId, u64>,
-    /// Rebinds (explorer / LSP moves) of documents being saved: applied when the save lands.
-    deferred_rebind: HashMap<DocId, HostPath>,
-    /// Re-reads asked for while a save of the document was being written: run when it lands.
-    reread_after_save: HashSet<DocId>,
+    /// Events produced when an operation started outside `poll` (a request on an idle lane):
+    /// handed out by the next [`DocStore::pump`] / [`DocStore::poll`].
+    deferred: Vec<StoreEvent>,
     next_token: u64,
     /// Remote keys as this window spells them -> the key an existing journal was written
     /// under (another case of the distribution name): journals are found by lookup.
@@ -568,10 +576,19 @@ pub fn normalize_path(p: &Path) -> PathBuf {
 }
 
 fn stamp_of(meta: &std::fs::Metadata) -> DiskStamp {
-    DiskStamp {
-        mtime: meta.modified().ok(),
-        len: meta.len(),
-    }
+    let s = ferrum_text::FileStamp::of(meta);
+    DiskStamp { mtime: s.mtime, len: s.len, id: s.id }
+}
+
+/// Is there (certainly) no file at `p`?
+fn missing(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Do two local paths name the same file now (F7: a case-only rename on a case-insensitive
+/// file system)?
+fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    matches!((ferrum_platform::fsid::path_id(a), ferrum_platform::fsid::path_id(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// The journal directory of `path` under `root`, if it exists (one stat).
@@ -690,7 +707,7 @@ fn load_file(path: &Path, journal: Option<&Path>) -> Result<Loaded, String> {
 }
 
 fn stamp_from_remote(s: ferrum_remote::DiskStamp) -> DiskStamp {
-    DiskStamp { mtime: s.mtime, len: s.len }
+    DiskStamp { mtime: s.mtime, len: s.len, id: None }
 }
 
 fn edit_config(lang: &Language) -> EditConfig {
@@ -739,11 +756,9 @@ impl DocStore {
             retry_load: HashSet::new(),
             first_load: HashSet::new(),
             resource_results: HashMap::new(),
-            reloads: HashMap::new(),
+            lanes: HashMap::new(),
             revert_failed: Vec::new(),
-            queued_revert: HashMap::new(),
-            deferred_rebind: HashMap::new(),
-            reread_after_save: HashSet::new(),
+            deferred: Vec::new(),
             next_token: 0,
             remote_key_alias: HashMap::new(),
         }
@@ -812,7 +827,6 @@ impl DocStore {
                 save_uncertain: None,
                 disk_text: None,
                 path_gen: 0,
-                save_epoch: 0,
             },
         );
         id
@@ -862,7 +876,7 @@ impl DocStore {
         let id = self.new_doc(b, if exists { LoadState::Loading } else { LoadState::Ready });
         self.by_path.insert(path.clone(), id);
         if exists {
-            self.spawn_load(id, path, false);
+            self.queue_load(id);
         } else {
             self.detect_language(id);
         }
@@ -922,15 +936,12 @@ impl DocStore {
         true
     }
 
-    /// "Revert File": re-read the file; the document is replaced by it (and clean) only when
-    /// that read lands (`StoreEvent::Reloaded { revert: true }`); a read that fails, a lost
-    /// connection or a refusal leaves it as it is (`StoreEvent::RevertFailed` / Err).
-    ///
-    /// The read is tied to the document as it was when Revert was pressed (its
-    /// version, path generation and save epoch, [`OpStamp`]); it lands only if all still
-    /// match. Typed since: nothing is replaced (`StoreEvent::RevertStale`). A save in
-    /// flight: the revert waits for it (queued, with the version of the press) — never a
-    /// refusal, never a race.
+    /// "Revert File": a request on the document's lane, valid for the buffer version at
+    /// this press. When it reaches the head: a document made clean by a save queued before
+    /// it has nothing to revert ([`StoreEvent::RevertSkipped`]); typed since the press, it
+    /// does not run ([`StoreEvent::RevertStale`]); otherwise the file is read and replaces
+    /// the document only when that read lands (`StoreEvent::Reloaded { revert: true }`); a
+    /// read that fails or a lost connection leaves it as it is (`RevertFailed` / Err).
     pub fn revert(&mut self, id: DocId) -> Result<(), String> {
         let label = self.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
         let connected = self.remote.as_ref().is_some_and(|b| b.docs.dead().is_none());
@@ -943,122 +954,269 @@ impl DocStore {
             Some(_) => {}
             None => return Err("it has no file".into()),
         }
-        if d.saving.is_some() {
-            // Waits for the save (run by `poll` when it lands, if nothing was typed since).
-            let v = d.buffer.version();
-            self.queued_revert.insert(id, v);
-            return Ok(());
-        }
-        self.start_reload(id, true);
+        let at = d.buffer.version();
+        self.request(id, Req::Revert { at });
         Ok(())
     }
 
-    /// Start a re-read of `id` (an external change, or Revert): one outstanding read per
-    /// document, captured with its [`OpStamp`]. A second request while one is out is
-    /// remembered (`again`: one more read after it lands); a Revert supersedes a plain
-    /// re-read (the older answer is dropped by its token).
-    fn start_reload(&mut self, id: DocId, revert: bool) {
-        let Some(d) = self.docs.get(&id) else { return };
-        if !d.is_ready() {
-            return;
+    // --------------------------------------------------------------------- the operation lane
+
+    /// Put an operation on the document's lane (see [`lane`]); it starts now when the lane
+    /// is idle, else when the operations before it completed. Events an immediate start
+    /// produces are handed out by the next [`DocStore::pump`] / [`DocStore::poll`].
+    pub fn request(&mut self, id: DocId, req: Req) -> Pushed {
+        if !self.docs.contains_key(&id) {
+            return Pushed::Dropped;
         }
-        // A re-read while our own save is being written could read the new bytes before the
-        // save landed (and take them for someone else's): it runs once the save landed.
-        if !revert && d.saving.is_some() {
-            self.reread_after_save.insert(id);
-            return;
-        }
-        if let Some(p) = self.reloads.get_mut(&id)
-            && (p.revert || !revert)
-        {
-            p.again = true;
-            return;
-        }
-        let again = self.reloads.get(&id).is_some_and(|p| p.again);
         self.next_token += 1;
-        let stamp = OpStamp { token: self.next_token, version: d.buffer.version(), path_gen: d.path_gen, epoch: d.save_epoch };
-        let host = d.host_path();
-        self.reloads.insert(id, PendingLoad { stamp, revert, again });
-        match host {
-            Some(HostPath::Local(p)) => self.spawn_load(id, normalize_path(&p), true),
-            Some(HostPath::Remote(_)) => self.spawn_remote_load(id, true),
-            None => {
-                self.reloads.remove(&id);
-            }
-        }
+        let t = self.next_token;
+        let r = self.lanes.entry(id).or_default().push(t, req);
+        let mut out = std::mem::take(&mut self.deferred);
+        self.advance(id, &mut out);
+        self.deferred = out;
+        r
     }
 
-    fn spawn_load(&mut self, id: DocId, path: PathBuf, reload: bool) {
-        let tx = self.load_tx.clone();
-        let waker = self.waker.clone();
-        // Leftover journals are looked for on the first load only (a reload is our own
-        // document: its journal is live).
-        let journal = if reload { None } else { self.journal_root.clone() };
-        let token = self.reloads.get(&id).map_or(0, |p| p.stamp.token);
-        self.in_flight += 1;
-        let r = std::thread::Builder::new()
-            .name("ferrum-load".into())
-            .spawn(move || {
-                let res = load_file(&path, journal.as_deref());
-                let _ = tx.send(if reload {
-                    LoadMsg::Reload(id, token, res)
-                } else {
-                    LoadMsg::Open(id, res)
-                });
-                waker();
-            });
-        if r.is_err() {
-            self.in_flight -= 1;
-            if reload {
-                self.reloads.remove(&id);
-            }
-        }
+    /// The lane of `id` (`None`: nothing running or queued).
+    pub fn lane(&self, id: DocId) -> Option<&Lane> {
+        self.lanes.get(&id)
     }
 
-    /// Re-read a host file after an external change notification (or Revert).
-    pub fn check_external_host(&mut self, path: &HostPath) {
-        match path {
-            HostPath::Local(p) => self.check_external(p),
-            HostPath::Remote(r) => {
-                if let Some(id) = self.by_remote(r)
-                    && self.docs.get(&id).is_some_and(|d| d.is_ready() && d.saving.is_none())
-                {
-                    self.start_reload(id, false);
+    /// A save of `id` is running or queued.
+    pub fn save_pending(&self, id: DocId) -> bool {
+        self.lanes.get(&id).is_some_and(Lane::has_save)
+    }
+
+    /// Some document has an operation running or queued.
+    pub fn any_lane(&self) -> bool {
+        !self.lanes.is_empty()
+    }
+
+    /// The documents with an operation running or queued.
+    pub fn lane_docs(&self) -> Vec<DocId> {
+        let mut v: Vec<DocId> = self.lanes.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Start the next operation of every idle lane and hand out the events that produced
+    /// (and those of starts since the last call). Called by the workbench after it handled
+    /// events; cheap when no lane exists.
+    pub fn pump(&mut self) -> Vec<StoreEvent> {
+        let mut out = std::mem::take(&mut self.deferred);
+        if !self.lanes.is_empty() {
+            let ids: Vec<DocId> = self.lanes.iter().filter(|(_, l)| l.idle()).map(|(id, _)| *id).collect();
+            for id in ids {
+                self.advance(id, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Start the next operation(s) of one lane while it is idle.
+    fn advance(&mut self, id: DocId, out: &mut Vec<StoreEvent>) {
+        loop {
+            let Some(d) = self.docs.get(&id) else {
+                self.lanes.remove(&id);
+                return;
+            };
+            let (version, dirty, ready) = (d.buffer.version(), d.is_dirty(), d.is_ready());
+            let Some(l) = self.lanes.get_mut(&id) else { return };
+            if !l.idle() {
+                return;
+            }
+            let Some((token, req)) = l.next(version) else {
+                if l.is_empty() {
+                    self.lanes.remove(&id);
+                }
+                return;
+            };
+            match req {
+                Req::Load => self.begin_load(id, token),
+                // A document that is not loaded (failed, unreachable) has no file operations.
+                Req::Save(s) if !ready => {
+                    self.finish_op(id, token);
+                    if !s.kind.silent() {
+                        out.push(StoreEvent::SaveFailed(id, SaveFailure::Other("the document is not loaded".into())));
+                    }
+                }
+                Req::Reload | Req::Revert { .. } if !ready => self.finish_op(id, token),
+                Req::Reload => self.begin_read(id, token, false),
+                Req::Revert { at } => match lane::revert_start(dirty, version, at) {
+                    lane::RevertStart::NoOp => {
+                        out.push(StoreEvent::RevertSkipped(id));
+                        self.finish_op(id, token);
+                    }
+                    lane::RevertStart::Stale => {
+                        out.push(StoreEvent::RevertStale(id));
+                        self.finish_op(id, token);
+                    }
+                    lane::RevertStart::Read => self.begin_read(id, token, true),
+                },
+                Req::Save(s) if s.direct => {
+                    if let Err(e) = self.start_write(id, token, s.opts, None, s.overwrite) {
+                        out.push(StoreEvent::SaveFailed(id, e));
+                    }
+                }
+                Req::Save(s) => out.push(StoreEvent::PrepareSave { doc: id, token, req: Box::new(s) }),
+                Req::Rebind { ticket } => {
+                    l.set_phase(token, Phase::Move);
+                    out.push(StoreEvent::MoveReady { doc: id, ticket });
                 }
             }
         }
     }
 
-    /// Re-read a file after an external change notification.
+    /// The head operation `token` of `id` ended without (or before) an IO result: skipped,
+    /// refused, cancelled, waiting for the user, or a move that completed. A late answer
+    /// for it is ignored. A re-read that had been dropped in favour of a save that did not
+    /// write is asked for again.
+    pub fn finish_op(&mut self, id: DocId, token: Token) {
+        let Some(l) = self.lanes.get_mut(&id) else { return };
+        let Some(h) = l.head.as_ref().filter(|h| h.token == token) else { return };
+        let (save, writing) = (h.req.is_save(), h.phase == Phase::Write);
+        l.finish(token);
+        if save && l.take_recheck() {
+            self.next_token += 1;
+            l.push(self.next_token, Req::Reload);
+        }
+        if l.is_empty() {
+            self.lanes.remove(&id);
+        }
+        if writing && let Some(d) = self.docs.get_mut(&id) {
+            d.saving = None;
+        }
+    }
+
+    /// Is `token` the head of the lane of `id`?
+    pub fn is_head(&self, id: DocId, token: Token) -> bool {
+        self.lanes.get(&id).and_then(Lane::head_token) == Some(token)
+    }
+
+    /// Cancel everything on the lane of `id` (the document closes, or the user chose not to
+    /// wait for a stuck operation): queued requests are returned; the running one is
+    /// abandoned — its late answer is ignored (a write already on its way still lands on
+    /// disk; nothing is marked clean for it).
+    pub fn cancel_lane(&mut self, id: DocId) -> Vec<Req> {
+        let Some(mut l) = self.lanes.remove(&id) else { return Vec::new() };
+        if let Some(d) = self.docs.get_mut(&id) {
+            d.saving = None;
+        }
+        let mut v: Vec<Req> = l.head.take().map(|h| h.req).into_iter().collect();
+        v.extend(l.cancel_queued().into_iter().map(|x| x.1));
+        v
+    }
+
+    /// Save participants changed the buffer of `id` from version `from` to `to` while its
+    /// save was prepared at the head ([`Lane::participants_ran`]).
+    pub fn participants_ran(&mut self, id: DocId, from: u64, to: u64) {
+        if let Some(l) = self.lanes.get_mut(&id) {
+            l.participants_ran(from, to);
+        }
+    }
+
+    /// The first read of a document, as the head of its (new) lane.
+    fn queue_load(&mut self, id: DocId) {
+        self.next_token += 1;
+        let t = self.next_token;
+        self.lanes.entry(id).or_default().push(t, Req::Load);
+        let mut out = std::mem::take(&mut self.deferred);
+        self.advance(id, &mut out);
+        self.deferred = out;
+    }
+
+    fn begin_load(&mut self, id: DocId, token: Token) {
+        let Some(d) = self.docs.get(&id) else { return };
+        let host = d.host_path();
+        if let Some(l) = self.lanes.get_mut(&id) {
+            l.set_phase(token, Phase::Read);
+        }
+        let started = match host {
+            Some(HostPath::Local(p)) => self.spawn_load(id, p, None),
+            Some(HostPath::Remote(_)) => self.spawn_remote_load(id, None),
+            None => false,
+        };
+        if !started {
+            self.finish_op(id, token);
+        }
+    }
+
+    /// Start the read of a Reload / Revert at the head of its lane.
+    fn begin_read(&mut self, id: DocId, token: Token, revert: bool) {
+        let Some(d) = self.docs.get(&id) else { return };
+        let host = d.host_path();
+        if let Some(l) = self.lanes.get_mut(&id) {
+            l.set_phase(token, Phase::Read);
+        }
+        let started = match host {
+            Some(HostPath::Local(p)) => self.spawn_load(id, normalize_path(&p), Some(token)),
+            Some(HostPath::Remote(_)) => self.spawn_remote_load(id, Some(token)),
+            None => false,
+        };
+        if !started {
+            // Not connected / no thread: nothing will answer this read.
+            if revert {
+                self.revert_failed.push((id, "not connected".into()));
+            }
+            self.finish_op(id, token);
+        }
+    }
+
+    /// The first load of `id` ended (loaded, failed, new): its lane goes on.
+    fn load_ended(&mut self, id: DocId) {
+        if let Some(t) = self.lanes.get(&id).and_then(|l| l.head.as_ref()).filter(|h| h.req == Req::Load).map(|h| h.token) {
+            self.finish_op(id, t);
+        }
+    }
+
+    /// `reload`: the lane operation of a re-read (`None`: the first load). False when no
+    /// thread could be started (nothing will answer).
+    fn spawn_load(&mut self, id: DocId, path: PathBuf, reload: Option<Token>) -> bool {
+        let tx = self.load_tx.clone();
+        let waker = self.waker.clone();
+        // Leftover journals are looked for on the first load only (a reload is our own
+        // document: its journal is live).
+        let journal = if reload.is_some() { None } else { self.journal_root.clone() };
+        self.in_flight += 1;
+        let r = std::thread::Builder::new()
+            .name("ferrum-load".into())
+            .spawn(move || {
+                let res = load_file(&path, journal.as_deref());
+                let _ = tx.send(match reload {
+                    Some(token) => LoadMsg::Reload(id, token, res),
+                    None => LoadMsg::Open(id, res),
+                });
+                waker();
+            });
+        if r.is_err() {
+            self.in_flight -= 1;
+        }
+        r.is_ok()
+    }
+
+    /// Re-read a host file after an external change notification.
+    pub fn check_external_host(&mut self, path: &HostPath) {
+        match path {
+            HostPath::Local(p) => self.check_external(p),
+            HostPath::Remote(r) => {
+                if let Some(id) = self.by_remote(r)
+                    && self.docs.get(&id).is_some_and(|d| d.is_ready())
+                {
+                    self.request(id, Req::Reload);
+                }
+            }
+        }
+    }
+
+    /// Re-read a file after an external change notification: a Reload on its lane (dropped
+    /// there while a save is running or queued: the save checks the file itself).
     pub fn check_external(&mut self, path: &Path) {
         let path = normalize_path(path);
         if let Some(&id) = self.by_path.get(&path)
-            && self.docs.get(&id).is_some_and(|d| d.is_ready() && d.saving.is_none())
+            && self.docs.get(&id).is_some_and(|d| d.is_ready())
         {
-            self.start_reload(id, false);
+            self.request(id, Req::Reload);
         }
-    }
-
-    /// `id` was moved to `to` (explorer / LSP rename) while a save of it is in flight:
-    /// its rebind waits for the save to land (the save writes the OLD path). Returns false
-    /// when nothing is being saved (the caller rebinds now).
-    pub fn defer_rebind(&mut self, id: DocId, to: HostPath) -> bool {
-        if !self.docs.get(&id).is_some_and(|d| d.saving.is_some()) {
-            return false;
-        }
-        self.deferred_rebind.insert(id, to);
-        true
-    }
-
-    /// A re-read / revert of `id` is outstanding (or a revert waits for a save): saves of
-    /// it wait (`Workbench::write_doc`).
-    pub fn reload_pending(&self, id: DocId) -> bool {
-        self.reloads.contains_key(&id) || self.queued_revert.contains_key(&id)
-    }
-
-    /// A save of `id` is in flight (or a rebind waits for one).
-    pub fn rebind_deferred(&self, id: DocId) -> bool {
-        self.deferred_rebind.contains_key(&id)
     }
 
     pub fn detect_language(&mut self, id: DocId) {
@@ -1099,28 +1257,77 @@ impl DocStore {
         }
     }
 
-    /// Start writing the document (on a worker). `path` overrides the target (Save As).
+    /// A direct save (no workbench: tests, tools; no participants): on the document's lane
+    /// like every save. It starts now when the lane is empty (with `journal`), else it is
+    /// queued and prepared by the store when it reaches the head (`journal` must be `None`
+    /// then: a hook belongs to the state at the head). `path` rebinds first (Save As).
     pub fn start_save(&mut self, id: DocId, path: Option<PathBuf>, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
+        let Some(d) = self.docs.get(&id) else {
+            return Err(SaveFailure::Other("no such document".into()));
+        };
+        if d.is_virtual() {
+            return Err(SaveFailure::Other("virtual documents cannot be saved".into()));
+        }
+        if !self.lanes.get(&id).is_none_or(Lane::is_empty) {
+            if journal.is_some() || path.is_some() {
+                return Err(SaveFailure::Other("another operation on the document is running".into()));
+            }
+            self.request(id, Req::Save(SaveReq { opts, direct: true, ..SaveReq::new(lane::SaveKind::Manual) }));
+            return Ok(());
+        }
+        if let Some(p) = &path {
+            self.rebind(id, p);
+            if let Some(d) = self.docs.get_mut(&id) {
+                d.disk = None;
+            }
+        }
+        let version = self.docs.get(&id).map_or(0, |d| d.buffer.version());
+        self.next_token += 1;
+        let token = self.next_token;
+        let l = self.lanes.entry(id).or_default();
+        l.push(token, Req::Save(SaveReq { opts, direct: true, ..SaveReq::new(lane::SaveKind::Manual) }));
+        l.next(version);
+        self.start_write(id, token, opts, journal, path.is_some())
+    }
+
+    /// Start the write of the save `token`, the head of the lane of `id`, from the
+    /// document's state NOW (snapshot, bound path, the file identity it believes). The
+    /// worker checks the file's identity before it writes and again right before the new
+    /// bytes become the file ([`ferrum_text::save::Guard`]); `overwrite`: the user chose to
+    /// replace whatever is there. On Err the operation is ended.
+    pub fn start_write(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool) -> Result<(), SaveFailure> {
+        let r = if !self.is_head(id, token) {
+            Err(SaveFailure::Other("the save was cancelled".into()))
+        } else if self.docs.get(&id).is_some_and(|d| d.remote.is_some()) {
+            self.start_remote_save(id, token, opts, journal)
+        } else {
+            self.start_local_save(id, token, opts, journal, overwrite)
+        };
+        match &r {
+            Ok(()) => {
+                if let Some(l) = self.lanes.get_mut(&id) {
+                    l.set_phase(token, Phase::Write);
+                }
+            }
+            Err(_) => self.finish_op(id, token),
+        }
+        r
+    }
+
+    fn start_local_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>, overwrite: bool) -> Result<(), SaveFailure> {
         let Some(d) = self.docs.get_mut(&id) else {
             return Err(SaveFailure::Other("no such document".into()));
         };
         if d.is_virtual() {
             return Err(SaveFailure::Other("virtual documents cannot be saved".into()));
         }
-        if d.remote.is_some() {
-            return self.start_remote_save(id, opts, journal);
-        }
-        if let Some(p) = &path {
-            self.rebind(id, p);
-        }
-        let Some(d) = self.docs.get_mut(&id) else {
-            return Err(SaveFailure::Other("no such document".into()));
-        };
         let snap = d
             .buffer
             .save_snapshot_with(&opts)
             .map_err(|e| SaveFailure::from_err(&e))?;
         let allowed_lossy = opts.allow_lossy;
+        // The conflict check against the file's identity as the document believes it.
+        let opts = opts.with_guard(d.disk.map(|s| s.file_stamp()), overwrite);
         d.saving = Some(snap.state_id);
         let path_gen = d.path_gen;
         let tx = self.save_tx.clone();
@@ -1163,6 +1370,8 @@ impl DocStore {
                 text,
                 path_gen,
                 target: Some(HostPath::Local(snap.path.clone())),
+                token,
+                recorded: journal.as_ref().and_then(|j| j.proof()),
             });
             waker();
         });
@@ -1176,26 +1385,21 @@ impl DocStore {
         Ok(())
     }
 
-    /// Test helper: a plain save of `id` at its path (no journal).
-    #[cfg(test)]
-    fn save(&mut self, id: DocId) -> Result<(), SaveFailure> {
-        self.start_save(id, None, SaveOptions::new(), None)
-    }
 
-    /// Drain loader / saver results.
+    /// Drain loader / saver results; each result belongs to the head operation of its
+    /// document's lane (an answer for an operation that was cancelled is dropped), completes
+    /// it, and the next operation of that lane starts.
     pub fn poll(&mut self) -> Vec<StoreEvent> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.deferred);
         self.poll_remote(&mut out);
         for (id, why) in std::mem::take(&mut self.revert_failed) {
             out.push(StoreEvent::RevertFailed(id, why));
         }
-        // Re-reads asked for again (superseded / stale answers), started after the drain.
-        let mut again: Vec<DocId> = Vec::new();
-        let mut reread_revert: Vec<DocId> = Vec::new();
         while let Ok(msg) = self.load_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             match msg {
                 LoadMsg::Open(id, Ok(l)) if l.unreachable.is_some() => {
+                    self.load_ended(id);
                     if let Some(d) = self.docs.get_mut(&id) {
                         let why = l.unreachable.unwrap_or_default();
                         let e = format!("The file cannot be reached ({why}).");
@@ -1209,6 +1413,7 @@ impl DocStore {
                     }
                 }
                 LoadMsg::Open(id, Ok(l)) => {
+                    self.load_ended(id);
                     let tab_width = self.tab_width;
                     if let Some(d) = self.docs.get_mut(&id) {
                         let mut restored = l.restored;
@@ -1254,6 +1459,7 @@ impl DocStore {
                     }
                 }
                 LoadMsg::Open(id, Err(e)) => {
+                    self.load_ended(id);
                     if let Some(d) = self.docs.get_mut(&id) {
                         d.load = LoadState::Failed(e.clone());
                         d.read_only = Some(e.clone());
@@ -1261,141 +1467,136 @@ impl DocStore {
                     }
                 }
                 LoadMsg::Reload(id, token, res) => {
-                    // Only the answer to the outstanding request counts (a superseded one is
-                    // dropped: a newer read is on its way).
-                    let Some(p) = self.reloads.get(&id).copied().filter(|p| p.stamp.token == token) else { continue };
-                    self.reloads.remove(&id);
-                    if p.again {
-                        again.push(id);
-                    }
+                    // Only the answer to the head operation counts (one that was cancelled:
+                    // dropped).
+                    let Some(head) = self.lanes.get(&id).and_then(|l| l.head.clone()).filter(|h| h.token == token) else { continue };
+                    self.finish_op(id, token);
+                    let revert_at = match head.req {
+                        Req::Revert { at } => Some(at),
+                        _ => None,
+                    };
                     let Some(d) = self.docs.get_mut(&id) else { continue };
+                    let gone = d.path().is_some_and(missing);
                     let l = match res {
                         Ok(l) => l,
                         Err(e) => {
                             log::debug!("reload failed: {e}");
-                            if p.revert {
+                            if revert_at.is_some() {
                                 out.push(StoreEvent::RevertFailed(id, e));
+                            } else if gone {
+                                // The file is gone: the document is marked deleted (its text
+                                // stays).
+                                self.mark_remote_deleted(id, &mut out);
                             }
+                            // (Any other read error: the change stays unobserved until the
+                            // next event; the next save's identity check sees it.)
                             continue;
                         }
                     };
+                    // Marked deleted since the read was taken: what it read is the file that
+                    // is gone (never "revived" by it; applied only if a file is there again).
+                    if d.deleted_on_disk && gone {
+                        if revert_at.is_some() {
+                            out.push(StoreEvent::RevertFailed(id, "the file no longer exists".into()));
+                        }
+                        continue;
+                    }
                     d.disk_readonly = l.readonly;
                     // "Revert File": the file as it is now replaces the document — the document
-                    // AS IT WAS WHEN REVERT WAS PRESSED: typed since, nothing is replaced;
-                    // moved or saved since (the read may be of another file / older bytes),
-                    // read again.
-                    if p.revert {
-                        if p.stamp.matches(d) {
+                    // AS IT WAS WHEN REVERT WAS PRESSED: typed since, nothing is replaced.
+                    if let Some(at) = revert_at {
+                        if lane::revert_landed(d.buffer.version(), at) {
                             d.disk = l.stamp;
                             d.deleted_on_disk = false;
                             d.save_uncertain = None;
                             self.pending_reload.remove(&id);
                             self.pending_ident.remove(&id);
-                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: true, at: p.stamp });
-                        } else if d.buffer.version() == p.stamp.version {
-                            reread_revert.push(id);
+                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: true, at });
                         } else {
                             out.push(StoreEvent::RevertStale(id));
                         }
                         continue;
                     }
-                    if d.saving.is_some() {
-                        // Our own save is being written: this read may be of its bytes.
-                        self.reread_after_save.insert(id);
-                        continue;
-                    }
-                    if d.path_gen != p.stamp.path_gen || d.save_epoch != p.stamp.epoch {
-                        // Read from the path the document had / before our own save landed.
-                        again.push(id);
-                        continue;
-                    }
-                    // A remote save whose outcome was unknown: these are exactly the bytes it
-                    // wrote, so it completed (the document is clean if nothing was typed since).
-                    if let (Some((state, w, text)), Some(ident)) = (d.save_uncertain, l.ident)
-                        && ident.len == w.len
-                        && ident.hash == w.hash
-                    {
-                        d.save_uncertain = None;
-                        d.disk = l.stamp;
-                        d.disk_ident = Some(ident);
-                        d.disk_text = text.or(l.text);
-                        d.buffer.mark_saved(state);
-                        d.conflict = false;
-                        d.deleted_on_disk = false;
-                        out.push(StoreEvent::Saved(id));
-                        continue;
-                    }
-                    if d.disk == l.stamp {
-                        continue; // our own save, or nothing changed
-                    }
-                    if d.buffer.is_dirty() || d.conflict {
-                        // Keep the newest disk text; ask only once per conflict.
-                        let first = !d.conflict;
-                        d.conflict = true;
-                        d.disk = l.stamp;
-                        self.pending_reload.insert(id, l.buffer);
-                        self.pending_ident.insert(id, l.ident);
-                        if first {
-                            out.push(StoreEvent::ExternalConflict(id));
+                    // A remote save whose outcome was unknown: are these exactly the bytes it
+                    // wrote? Then it completed.
+                    let resolves = matches!((d.save_uncertain, l.ident), (Some((_, w, _, _)), Some(ident)) if ident.len == w.len && ident.hash == w.hash);
+                    let facts = lane::ReloadFacts {
+                        same_stamp: d.disk == l.stamp,
+                        resolves_uncertain: resolves,
+                        dirty: d.buffer.is_dirty(),
+                        conflict: d.conflict,
+                        version_at_read: head.version,
+                        version: d.buffer.version(),
+                    };
+                    match lane::reload_landed(facts) {
+                        lane::ReloadLanded::SaveResolved => {
+                            let Some((state, _, text, recorded)) = d.save_uncertain.take() else { continue };
+                            d.disk = l.stamp;
+                            d.disk_ident = l.ident;
+                            d.disk_text = text.or(l.text);
+                            d.buffer.mark_saved(state);
+                            d.conflict = false;
+                            d.deleted_on_disk = false;
+                            out.push(StoreEvent::Saved { doc: id, recorded });
                         }
-                        continue;
+                        lane::ReloadLanded::Unchanged => {} // our own save, or nothing changed
+                        lane::ReloadLanded::Conflict { ask } => {
+                            // Keep the newest disk text; ask only once per conflict.
+                            d.conflict = true;
+                            d.disk = l.stamp;
+                            self.pending_reload.insert(id, l.buffer);
+                            self.pending_ident.insert(id, l.ident);
+                            if ask {
+                                out.push(StoreEvent::ExternalConflict(id));
+                            }
+                        }
+                        lane::ReloadLanded::Again => {
+                            // Edited and undone back while the read ran: read again.
+                            self.request_quiet(id, Req::Reload);
+                        }
+                        lane::ReloadLanded::Replace => {
+                            d.disk = l.stamp;
+                            d.deleted_on_disk = false;
+                            out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at: head.version });
+                        }
                     }
-                    if d.buffer.version() != p.stamp.version {
-                        // Edited and undone back while the read ran: read again.
-                        again.push(id);
-                        continue;
-                    }
-                    d.disk = l.stamp;
-                    d.deleted_on_disk = false;
-                    out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at: p.stamp });
                 }
                 LoadMsg::NewRemote(id) => {
                     self.in_flight += 1; // (not counted when sent)
-                    self.in_flight = self.in_flight.saturating_sub(1);
+                    self.load_ended(id);
                     if self.docs.contains_key(&id) {
                         out.push(StoreEvent::Loaded(id));
                     }
                 }
             }
         }
-        let mut recheck: Vec<DocId> = Vec::new();
         let mut recheck_remote: Vec<DocId> = Vec::new();
-        let mut landed: Vec<DocId> = Vec::new();
         while let Ok(s) = self.save_rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
-            let deferred = self.deferred_rebind.remove(&s.doc);
-            let Some(d) = self.docs.get_mut(&s.doc) else { continue };
-            d.saving = None;
-            landed.push(s.doc);
-            // A save for a path the document no longer has (rebound while it was being
-            // written) or is about to leave (a move deferred until now) is never "clean": the
-            // document's file does not hold that text. Nothing is marked saved; the journal
-            // stays; the user is told (the file written is left as it is).
-            let elsewhere = d.path_gen != s.path_gen || deferred.is_some();
-            if let Some(to) = deferred {
-                let old = d.host_path();
-                match &to {
-                    HostPath::Local(p) => {
-                        self.rebind(s.doc, p);
-                    }
-                    HostPath::Remote(r) => {
-                        self.rebind_remote(s.doc, r);
-                    }
-                }
-                if let Some(old) = old {
-                    out.push(StoreEvent::DeferredMove { doc: s.doc, old });
-                }
+            // A write whose operation was cancelled: whatever it did on disk, nothing is
+            // marked for it (the next save's identity check sees the file as it is).
+            if !self.is_head(s.doc, s.token) {
+                continue;
             }
-            let Some(d) = self.docs.get_mut(&s.doc) else { continue };
+            let Some(d) = self.docs.get_mut(&s.doc) else {
+                self.lanes.remove(&s.doc);
+                continue;
+            };
+            d.saving = None;
+            // A save for a path the document no longer has is never "clean". With the
+            // lane a rebind never overlaps a save; this is the guard for a store rebound
+            // directly. The SAME file under another name (a case-only rename) is the
+            // document's file.
+            let elsewhere = d.path_gen != s.path_gen
+                && !matches!((&s.target, d.path()), (Some(HostPath::Local(t)), Some(n)) if same_file_on_disk(t, n));
+            let mut wrote = false;
+            let mut reread = false;
             match s.result {
                 Ok(_) if elsewhere => {
-                    // (Our own write: the watcher event it causes is not an external change of
-                    // the document's file.)
-                    d.save_epoch += 1;
                     out.push(StoreEvent::SavedElsewhere { doc: s.doc, saved_to: s.target });
                 }
                 Ok(stamp) => {
-                    d.save_epoch += 1;
+                    wrote = true;
                     d.disk_ident = s.written.or(d.disk_ident);
                     // The saved text is the file's now (None: unknown, never "clean" proof).
                     d.disk_text = s.text;
@@ -1409,47 +1610,70 @@ impl DocStore {
                     d.deleted_on_disk = false;
                     d.autosave_skipped = None;
                     d.save_uncertain = None;
+                    self.pending_reload.remove(&s.doc);
+                    self.pending_ident.remove(&s.doc);
                     // Remote: the same check through a stat (`StatWhy::AfterSave`).
                     if d.remote.is_some() {
                         recheck_remote.push(s.doc);
                     }
-                    // A write by someone else that landed while ours was in flight (its watcher
-                    // event was ignored: `saving`) shows as a stamp that is not ours: look again.
-                    if let Some(p) = d.path()
-                        && std::fs::metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| now != stamp)
-                    {
-                        recheck.push(s.doc);
+                    // What another program did to the file after our rename into place (its
+                    // watcher event was dropped in favour of the save): a stamp that is not
+                    // ours — read again; gone — marked deleted.
+                    let mut gone = false;
+                    if let Some(p) = d.path() {
+                        if missing(p) {
+                            gone = true;
+                        } else if std::fs::metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| now != stamp) {
+                            reread = true;
+                        }
                     }
-                    out.push(StoreEvent::Saved(s.doc));
+                    out.push(StoreEvent::Saved { doc: s.doc, recorded: s.recorded });
+                    if gone {
+                        self.mark_remote_deleted(s.doc, &mut out);
+                    }
                 }
-                Err(e) => out.push(StoreEvent::SaveFailed(s.doc, e)),
+                Err(e) => {
+                    // The file is not the one the save was prepared for: look at it again
+                    // (a dirty document then gets the "changed on disk" state).
+                    reread = matches!(e, SaveFailure::Changed { .. });
+                    if let (SaveFailure::RemoteIncomplete { maybe_written: true, .. }, Some(u)) = (&e, d.save_uncertain.as_mut()) {
+                        u.3 = s.recorded;
+                    }
+                    out.push(StoreEvent::SaveFailed(s.doc, e));
+                }
             }
-        }
-        for id in recheck {
-            self.start_reload(id, false);
+            if let Some(l) = self.lanes.get_mut(&s.doc) {
+                if wrote {
+                    l.recheck = false;
+                }
+                l.finish(s.token);
+                if (reread || l.take_recheck()) && !l.has_save() {
+                    self.next_token += 1;
+                    l.push(self.next_token, Req::Reload);
+                }
+                if l.is_empty() {
+                    self.lanes.remove(&s.doc);
+                }
+            }
         }
         for id in recheck_remote {
             self.remote_stat(id, StatWhy::AfterSave);
         }
-        for id in again {
-            self.start_reload(id, false);
-        }
-        for id in reread_revert {
-            self.start_reload(id, true);
-        }
-        // Reverts that waited for a save (pressed at `v`): typed since -> not run.
-        for id in landed {
-            if self.reread_after_save.remove(&id) {
-                self.start_reload(id, false);
-            }
-            let Some(v) = self.queued_revert.remove(&id) else { continue };
-            if self.docs.get(&id).is_some_and(|d| d.buffer.version() == v) {
-                self.start_reload(id, true);
-            } else if self.docs.contains_key(&id) {
-                out.push(StoreEvent::RevertStale(id));
+        // The next operation of every lane that became idle.
+        if !self.lanes.is_empty() {
+            let ids: Vec<DocId> = self.lanes.iter().filter(|(_, l)| l.idle()).map(|(id, _)| *id).collect();
+            for id in ids {
+                self.advance(id, &mut out);
             }
         }
         out
+    }
+
+    /// [`DocStore::request`] from inside `poll` (the lanes are advanced at its end).
+    fn request_quiet(&mut self, id: DocId, req: Req) {
+        self.next_token += 1;
+        let t = self.next_token;
+        self.lanes.entry(id).or_default().push(t, req);
     }
 
     /// Resolve an external-change conflict. Returns the disk text to apply (through the
@@ -1498,10 +1722,7 @@ impl DocStore {
         self.by_virtual.retain(|_, v| *v != id);
         self.pending_reload.remove(&id);
         self.pending_ident.remove(&id);
-        self.reloads.remove(&id);
-        self.queued_revert.remove(&id);
-        self.deferred_rebind.remove(&id);
-        self.reread_after_save.remove(&id);
+        self.lanes.remove(&id);
     }
 
     /// Remote paths of every open remote document.
@@ -1515,6 +1736,62 @@ impl DocStore {
             .values()
             .filter_map(|d| d.path().map(Path::to_path_buf))
             .collect()
+    }
+}
+
+impl DocStore {
+    /// A save of some document is running or queued.
+    pub fn any_save_pending(&self) -> bool {
+        self.lanes.values().any(Lane::has_save)
+    }
+
+    /// A write of some document is on its way to disk.
+    pub fn any_writing(&self) -> bool {
+        self.lanes.values().any(|l| l.head.as_ref().is_some_and(|h| h.phase == Phase::Write))
+    }
+
+    /// The Rebind of move `ticket` on the lane of `id` is over (the move was performed and
+    /// the document rebound, or it failed): the lane goes on.
+    pub fn finish_rebind(&mut self, id: DocId, ticket: u64) {
+        let want = Req::Rebind { ticket };
+        let Some(l) = self.lanes.get_mut(&id) else { return };
+        match l.head.as_ref().filter(|h| h.req == want).map(|h| h.token) {
+            Some(t) => self.finish_op(id, t),
+            None => {
+                l.queue.retain(|(_, r)| *r != want);
+                if l.is_empty() {
+                    self.lanes.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// The move `ticket` was given up before it started.
+    pub fn cancel_rebind(&mut self, id: DocId, ticket: u64) {
+        self.finish_rebind(id, ticket);
+    }
+
+    /// `id` was just rebound to a file moved to a new name, which nothing watched until now:
+    /// one stat decides whether the file there is still what the document believes; if
+    /// not, it is read again (the usual external-change flow).
+    pub fn recheck_after_move(&mut self, id: DocId) {
+        let Some(d) = self.docs.get(&id) else { return };
+        let Some(p) = d.path() else { return };
+        if d.disk.is_none() && !d.deleted_on_disk {
+            return; // never had a file (a new document)
+        }
+        if missing(p) {
+            let mut out = std::mem::take(&mut self.deferred);
+            self.mark_remote_deleted(id, &mut out);
+            self.deferred = out;
+        } else if std::fs::metadata(p).ok().map(|m| stamp_of(&m)).is_some_and(|now| Some(now) != d.disk) {
+            self.request_quiet(id, Req::Reload);
+        }
+    }
+
+    /// The head of the lane of `id` is its own rename / move (the file is being moved).
+    pub fn rebinding(&self, id: DocId) -> bool {
+        self.lanes.get(&id).and_then(|l| l.head.as_ref()).is_some_and(|h| matches!(h.req, Req::Rebind { .. }))
     }
 }
 
@@ -1548,7 +1825,7 @@ impl DocStore {
                     d.load = LoadState::Loading;
                     d.read_only = None;
                 }
-                self.spawn_remote_load(id, false);
+                self.queue_load(id);
             } else if d.is_ready() {
                 self.remote_stat(id, StatWhy::Revalidate);
             }
@@ -1564,20 +1841,18 @@ impl DocStore {
         for (_, op) in b.ops.drain() {
             self.in_flight = self.in_flight.saturating_sub(1);
             match op {
-                RemoteOp::Load { doc, reload: false, .. } => self.remote_load_failed(doc, ferrum_remote::code::DISCONNECTED, why),
-                RemoteOp::Load { doc, reload: true, token } => {
-                    if self.reloads.get(&doc).is_some_and(|p| p.stamp.token == token)
-                        && let Some(p) = self.reloads.remove(&doc)
-                        && p.revert
-                    {
+                RemoteOp::Load { doc, reload: None } => self.remote_load_failed(doc, ferrum_remote::code::DISCONNECTED, why),
+                RemoteOp::Load { doc, reload: Some(token) } => {
+                    if self.head_is_revert(doc, token) {
                         self.revert_failed.push((doc, format!("the connection was lost ({why})")));
                     }
+                    self.finish_op(doc, token);
                 }
                 RemoteOp::Stat { .. } => {}
                 RemoteOp::Resource => {
                     // (its id is no longer known here: the edit job sees a dead backend)
                 }
-                RemoteOp::Save { doc, state_id, allowed_lossy, path_gen, path, .. } => {
+                RemoteOp::Save { doc, state_id, allowed_lossy, path_gen, path, token, .. } => {
                     let _ = self.save_tx.send(SaveDone {
                         doc,
                         state_id,
@@ -1587,6 +1862,8 @@ impl DocStore {
                         text: None,
                         path_gen,
                         target: Some(HostPath::Remote(path)),
+                        token,
+                        recorded: None,
                     });
                     self.in_flight += 1; // drained (and decremented) by `poll`
                 }
@@ -1625,7 +1902,7 @@ impl DocStore {
             b.watcher.watch_file(&path);
         }
         self.first_load.insert(id);
-        self.spawn_remote_load(id, false);
+        self.queue_load(id);
         id
     }
 
@@ -1670,26 +1947,27 @@ impl DocStore {
         self.rebind_remote(id, path);
     }
 
-    fn spawn_remote_load(&mut self, id: DocId, reload: bool) {
-        let Some(path) = self.docs.get(&id).and_then(|d| d.remote.clone()) else { return };
+    /// Is the head `token` of the lane of `doc` a Revert?
+    fn head_is_revert(&self, doc: DocId, token: Token) -> bool {
+        self.lanes.get(&doc).and_then(|l| l.head.as_ref()).is_some_and(|h| h.token == token && matches!(h.req, Req::Revert { .. }))
+    }
+
+    /// `reload`: the lane operation of a re-read (`None`: the first load). False when
+    /// nothing will answer (a re-read while not connected).
+    fn spawn_remote_load(&mut self, id: DocId, reload: Option<Token>) -> bool {
+        let Some(path) = self.docs.get(&id).and_then(|d| d.remote.clone()) else { return false };
         match self.remote.as_mut().filter(|b| b.docs.dead().is_none()) {
             Some(b) => {
                 let rid = b.docs.load_raw(&path);
-                let token = if reload { self.reloads.get(&id).map_or(0, |p| p.stamp.token) } else { 0 };
-                b.ops.insert(rid, RemoteOp::Load { doc: id, reload, token });
+                b.ops.insert(rid, RemoteOp::Load { doc: id, reload });
                 self.in_flight += 1;
+                true
             }
-            None if reload => {
-                // Not connected: nothing will answer this re-read.
-                if let Some(p) = self.reloads.remove(&id)
-                    && p.revert
-                {
-                    self.revert_failed.push((id, "not connected".into()));
-                }
-            }
+            None if reload.is_some() => false,
             None => {
                 let why = self.remote_ident.as_ref().map_or_else(|| "not connected".to_string(), |i| format!("not connected to {}", i.label));
                 self.remote_load_failed(id, ferrum_remote::code::DISCONNECTED, &why);
+                true
             }
         }
     }
@@ -1746,7 +2024,7 @@ impl DocStore {
         self.in_flight += 1;
     }
 
-    fn start_remote_save(&mut self, id: DocId, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
+    fn start_remote_save(&mut self, id: DocId, token: Token, opts: SaveOptions, journal: Option<crate::journal::SaveHook>) -> Result<(), SaveFailure> {
         let label = self.remote_ident.as_ref().map(|i| i.label.clone()).unwrap_or_else(|| "WSL".into());
         let Some(d) = self.docs.get_mut(&id) else {
             return Err(SaveFailure::Other("no such document".into()));
@@ -1781,15 +2059,15 @@ impl DocStore {
                 m2.store(true, std::sync::atomic::Ordering::SeqCst);
                 return false;
             }
-            *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some((*w, TextIdent::of(&snap.rope)));
             if let Some(j) = &journal {
                 j.record(w, &snap);
             }
+            *w2.lock().unwrap_or_else(|e| e.into_inner()) = Some((*w, TextIdent::of(&snap.rope), journal.as_ref().and_then(|j| j.proof())));
             crate::journal::faults::hit("save.beforeCommit");
             true
         });
         let rid = b.docs.save_gated(&path, &rope, line_ending, encoding, opts, true, gate);
-        b.ops.insert(rid, RemoteOp::Save { doc: id, state_id, allowed_lossy, written, encoding, line_ending, mismatch, path_gen, path });
+        b.ops.insert(rid, RemoteOp::Save { doc: id, state_id, allowed_lossy, written, encoding, line_ending, mismatch, path_gen, path, token });
         self.in_flight += 1;
         Ok(())
     }
@@ -1805,10 +2083,10 @@ impl DocStore {
             let Some(op) = b.ops.remove(&ev.id()) else { continue };
             self.in_flight = self.in_flight.saturating_sub(1);
             match (op, ev) {
-                (RemoteOp::Load { doc, reload, token }, ferrum_remote::DocEvent::LoadedRaw { bytes, stamp, readonly, canonical, ident, .. }) => {
+                (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadedRaw { bytes, stamp, readonly, canonical, ident, .. }) => {
                     let first = self.first_load.remove(&doc);
                     let key = canonical.as_ref().or(self.docs.get(&doc).and_then(|d| d.remote.as_ref())).and_then(|r| self.remote_key(r));
-                    let jdir = if first && !reload { key.as_deref().and_then(|k| self.journal_dir_for_key(k)) } else { None };
+                    let jdir = if first && reload.is_none() { key.as_deref().and_then(|k| self.journal_dir_for_key(k)) } else { None };
                     let tx = self.load_tx.clone();
                     let waker = self.waker.clone();
                     self.in_flight += 1;
@@ -1824,21 +2102,22 @@ impl DocStore {
                             readonly,
                             unreachable: None,
                         });
-                        let _ = tx.send(if reload { LoadMsg::Reload(doc, token, res) } else { LoadMsg::Open(doc, res) });
+                        let _ = tx.send(match reload {
+                            Some(token) => LoadMsg::Reload(doc, token, res),
+                            None => LoadMsg::Open(doc, res),
+                        });
                         waker();
                     });
                     if r.is_err() {
                         self.in_flight -= 1;
                     }
                 }
-                (RemoteOp::Load { doc, reload, token }, ferrum_remote::DocEvent::LoadFailed { code, message, .. }) => {
-                    if reload {
-                        if self.reloads.get(&doc).is_some_and(|p| p.stamp.token == token)
-                            && let Some(p) = self.reloads.remove(&doc)
-                            && p.revert
-                        {
+                (RemoteOp::Load { doc, reload }, ferrum_remote::DocEvent::LoadFailed { code, message, .. }) => {
+                    if let Some(token) = reload {
+                        if self.head_is_revert(doc, token) {
                             out.push(StoreEvent::RevertFailed(doc, message.clone()));
                         }
+                        self.finish_op(doc, token);
                         if remote_missing(code) {
                             self.mark_remote_deleted(doc, out);
                         } else {
@@ -1848,9 +2127,9 @@ impl DocStore {
                         self.remote_load_failed(doc, code, &message);
                     }
                 }
-                (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending, mismatch, path_gen, path }, ev) => {
+                (RemoteOp::Save { doc, state_id, allowed_lossy, written, encoding, line_ending, mismatch, path_gen, path, token }, ev) => {
                     let wt = *written.lock().unwrap_or_else(|e| e.into_inner());
-                    let (w, text) = (wt.map(|x| x.0), wt.map(|x| x.1));
+                    let (w, text, recorded) = (wt.map(|x| x.0), wt.map(|x| x.1), wt.and_then(|x| x.2));
                     let ident = w.map(|w| ferrum_text::oplog::DiskIdentity::from_parts(w.len, w.hash, encoding, line_ending, false, false));
                     let result = match ev {
                         ferrum_remote::DocEvent::Saved { stamp, .. } => {
@@ -1861,7 +2140,7 @@ impl DocStore {
                             if committed
                                 && let (Some(p), Some(d)) = (prepared, self.docs.get_mut(&doc))
                             {
-                                d.save_uncertain = Some((state_id, p, text));
+                                d.save_uncertain = Some((state_id, p, text, recorded));
                             }
                             Err(match failure {
                                 ferrum_remote::SaveFailure::ReadOnly => SaveFailure::ReadOnly,
@@ -1879,7 +2158,7 @@ impl DocStore {
                         result
                     };
                     let text = if result.is_ok() { text } else { None };
-                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text, path_gen, target: Some(HostPath::Remote(path)) });
+                    let _ = self.save_tx.send(SaveDone { doc, state_id, result, allowed_lossy, written: ident, text, path_gen, target: Some(HostPath::Remote(path)), token, recorded });
                     self.in_flight += 1;
                 }
                 (RemoteOp::Resource, ferrum_remote::DocEvent::ResourceOpDone { id, result }) => {
@@ -1895,15 +2174,15 @@ impl DocStore {
                     let now = stamp.map(stamp_from_remote);
                     match now {
                         None if why != StatWhy::AfterSave || d.disk.is_some() => {
-                            if !d.deleted_on_disk && d.saving.is_none() {
+                            if !d.deleted_on_disk && !self.save_pending(doc) {
                                 self.mark_remote_deleted(doc, out);
                             }
                         }
                         None => {}
                         Some(n) => {
                             let changed = d.disk != Some(n) || d.deleted_on_disk || d.save_uncertain.is_some();
-                            if changed && d.saving.is_none() {
-                                self.start_reload(doc, false);
+                            if changed {
+                                self.request_quiet(doc, Req::Reload);
                             }
                         }
                     }
@@ -1921,13 +2200,15 @@ impl DocStore {
                 continue;
             }
             let Some(d) = self.docs.get(&id) else { continue };
-            if !d.is_ready() || d.saving.is_some() {
+            if !d.is_ready() {
                 continue;
             }
             if e.kind == ferrum_workspace::FsEventKind::Removed {
-                self.remote_stat(id, StatWhy::Removed);
+                if !self.save_pending(id) && !self.rebinding(id) {
+                    self.remote_stat(id, StatWhy::Removed);
+                }
             } else {
-                self.start_reload(id, false);
+                self.request_quiet(id, Req::Reload);
             }
         }
     }
@@ -2022,19 +2303,12 @@ mod tests {
         }
     }
 
-    /// A Revert whose read happened BEFORE a save of the document wrote the
-    /// file must never land after that save as "the file's text": the file then holds the
-    /// saved work, not what the revert read.
-    #[test]
-    fn a_revert_read_taken_before_a_save_never_lands_as_the_file_text_after_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.txt");
-        std::fs::write(&path, "base\n").unwrap();
+    fn ready_store(path: &Path) -> (DocStore, Receiver<()>, DocId) {
         let (tx, rx) = unbounded::<()>();
         let mut store = DocStore::new(Arc::new(move || {
             let _ = tx.send(());
         }));
-        let id = store.open(&path);
+        let id = store.open(path);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !store.get(id).is_some_and(|d| d.is_ready()) {
             assert!(Instant::now() < deadline, "load");
@@ -2042,35 +2316,150 @@ mod tests {
             store.poll();
         }
         while rx.try_recv().is_ok() {}
+        assert!(store.lane(id).is_none(), "the load's lane is gone once it landed");
+        (store, rx, id)
+    }
+
+    /// Drive the store as the workbench does until the lane of `id` is empty: a save at the
+    /// head is prepared from the document as it is then; a landed revert replaces the text.
+    fn drive(store: &mut DocStore, rx: &Receiver<()>, id: DocId) -> Vec<&'static str> {
+        let mut order = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut events = store.pump();
+        loop {
+            for e in std::mem::take(&mut events) {
+                match e {
+                    StoreEvent::PrepareSave { doc, token, req } => {
+                        order.push("save prepared");
+                        store.start_write(doc, token, req.opts, None, req.overwrite).unwrap();
+                    }
+                    StoreEvent::Reloaded { doc, new, revert: true, .. } => {
+                        order.push("revert landed");
+                        let d = store.get_mut(doc).unwrap();
+                        let len = d.buffer.len_bytes();
+                        d.buffer.edit(&[(0..len, new.text().as_str())]);
+                    }
+                    StoreEvent::Saved { .. } => order.push("saved"),
+                    StoreEvent::SaveFailed(_, e) => panic!("save failed: {e:?}"),
+                    StoreEvent::RevertSkipped(_) => order.push("revert skipped"),
+                    StoreEvent::RevertStale(_) => order.push("revert stale"),
+                    _ => {}
+                }
+            }
+            events = store.pump();
+            if !events.is_empty() {
+                continue;
+            }
+            if store.lane(id).is_none() {
+                return order;
+            }
+            assert!(Instant::now() < deadline, "the lane never emptied: {:?}", store.lane(id));
+            let _ = rx.recv_timeout(Duration::from_millis(200));
+            events = store.poll();
+        }
+    }
+
+    /// A Save requested while a Revert of the document is
+    /// being read is PREPARED only when the revert has landed — from the reverted buffer.
+    /// One operation at a time: a revert's read can never land after a save of the same
+    /// document wrote the file.
+    #[test]
+    fn a_save_requested_during_a_revert_is_prepared_from_the_reverted_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "base\n").unwrap();
+        let (mut store, rx, id) = ready_store(&path);
         store.get_mut(id).unwrap().buffer.edit(&[(0..0, "WORK ")]);
         store.revert(id).unwrap();
-        // The revert's read is done (it read "base"); its answer waits.
-        let held = store.load_rx.recv_timeout(Duration::from_secs(10)).expect("revert read");
-        let _ = store.save(id);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let Pushed::Queued(t) = store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual))) else { panic!("queued behind the revert") };
+        assert_eq!(store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual))), Pushed::Absorbed(t), "two saves queued behind the revert are one");
+        assert!(store.get(id).unwrap().saving.is_none(), "not started: the revert runs first");
+        assert!(store.pump().is_empty(), "nothing to prepare while the revert is the head");
+        let order = drive(&mut store, &rx, id);
+        assert_eq!(order, ["revert landed", "save prepared", "saved"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base\n", "the reverted text was saved, not the discarded work");
+    }
+
+    /// Save, type, Save while the first is being written: the second is
+    /// queued and prepared when the first landed — the file ends with the newest text, the
+    /// document clean. A Revert pressed after them finds nothing to revert.
+    #[test]
+    fn a_second_save_is_queued_behind_the_first_and_saves_the_newest_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "base\n").unwrap();
+        let (mut store, rx, id) = ready_store(&path);
+        let big = "a line of text\n".repeat(400_000);
+        store.get_mut(id).unwrap().buffer.edit(&[(0..0, big.as_str())]);
+        store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual)));
+        let ev = store.pump();
+        let [StoreEvent::PrepareSave { token, req, .. }] = ev.as_slice() else { panic!("the first save is prepared at once") };
+        store.start_write(id, *token, req.opts, None, false).unwrap();
+        // While it is being written: type, save again, and press Revert.
+        store.get_mut(id).unwrap().buffer.edit(&[(0..0, "NEWEST ")]);
+        assert!(matches!(store.request(id, Req::Save(SaveReq::new(lane::SaveKind::Manual))), Pushed::Queued(_)));
+        assert!(matches!(store.request(id, Req::Save(SaveReq::new(lane::SaveKind::AutoSave))), Pushed::Absorbed(_)));
+        assert_eq!(store.request(id, Req::Reload), Pushed::Dropped, "the saves check the file themselves");
+        store.revert(id).unwrap();
+        let order = drive(&mut store, &rx, id);
+        assert_eq!(order, ["saved", "save prepared", "saved", "revert skipped"]);
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("NEWEST a line of text"), "the newest text is on disk");
+        assert!(!store.get(id).unwrap().is_dirty());
+    }
+
+    /// A save that lands for a document rebound meanwhile to ANOTHER NAME OF
+    /// THE SAME FILE (a case-only rename on a case-insensitive file system; here: a second
+    /// hard link) is a save of the document's file — never "saved elsewhere".
+    #[test]
+    fn a_save_landing_under_another_name_of_the_same_file_is_not_saved_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("name.txt"), dir.path().join("NAME2.txt"));
+        std::fs::write(&a, "base\n").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let (mut store, rx, id) = ready_store(&a);
+        let big = "a line of text\n".repeat(300_000);
+        store.get_mut(id).unwrap().buffer.edit(&[(0..0, big.as_str())]);
+        store.start_save(id, None, SaveOptions::new(), None).unwrap();
+        store.rebind(id, &b); // (directly, outside the lane: what the guard is for)
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut events = Vec::new();
-        while store.get(id).is_some_and(|d| d.saving.is_some()) {
-            assert!(Instant::now() < deadline, "save");
-            wait_wake(&rx);
-            events.extend(store.poll());
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "WORK base\n");
-        store.load_tx.send(held).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            events.extend(store.poll());
-            if !store.reload_pending(id) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "revert answer");
+        while store.lane(id).is_some() {
+            assert!(Instant::now() < deadline);
             let _ = rx.recv_timeout(Duration::from_millis(200));
+            events.extend(store.poll());
         }
-        let disk = std::fs::read_to_string(&path).unwrap();
-        for e in &events {
-            if let StoreEvent::Reloaded { new, revert: true, .. } = e {
-                assert_eq!(new.text(), disk, "a revert lands only with the file's text as it is now");
+        assert!(events.iter().any(|e| matches!(e, StoreEvent::Saved { .. })), "saved");
+        assert!(!events.iter().any(|e| matches!(e, StoreEvent::SavedElsewhere { .. })), "not elsewhere: the same file");
+        assert!(!store.get(id).unwrap().is_dirty());
+        assert!(std::fs::read_to_string(&b).unwrap().starts_with("a line of text"));
+    }
+
+    /// The file is renamed away and a NEW file created at its name while the
+    /// save is being written: the save never replaces the new file; its text is kept next
+    /// to it and the failure says where.
+    #[test]
+    fn a_save_never_replaces_a_file_that_is_not_the_one_it_was_prepared_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "base\n").unwrap();
+        let (mut store, rx, id) = ready_store(&path);
+        store.get_mut(id).unwrap().buffer.edit(&[(0..0, "WORK ")]);
+        // Another program replaced the file (same length and time would not help it: another
+        // inode) before the save was prepared: the save does not write at all.
+        std::fs::rename(&path, dir.path().join("b.txt")).unwrap();
+        std::fs::write(&path, "new!\n").unwrap();
+        store.start_save(id, None, SaveOptions::new(), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let failure = loop {
+            if let Some(StoreEvent::SaveFailed(_, f)) = store.poll().into_iter().find(|e| matches!(e, StoreEvent::SaveFailed(..))) {
+                break f;
             }
-        }
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(Duration::from_millis(200));
+        };
+        assert_eq!(failure, SaveFailure::Changed { kept: None });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new!\n", "the new file is untouched");
+        assert!(store.get(id).unwrap().is_dirty());
     }
 }
 

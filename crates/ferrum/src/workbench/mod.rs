@@ -9,7 +9,7 @@ mod paint;
 pub mod views;
 
 pub use edit::{EditError, UndoGroup};
-pub use files::{OpenOptions, SaveKind, SaveRequest};
+pub use files::{OpenOptions, SaveKind};
 
 use crate::commands::CommandRegistry;
 use crate::docs::bus::{DocBus, DocEvent, EditOrigin};
@@ -48,6 +48,11 @@ pub const TIMER_TOAST: u64 = 5;
 pub const TIMER_SESSION: u64 = 6;
 /// Crash-recovery journal flush (armed only while edits wait to be journaled).
 pub const TIMER_JOURNAL: u64 = 7;
+/// One shot, armed only while a quit waits for saves (`Workbench::quit_wait_expired`).
+pub const TIMER_QUIT_WAIT: u64 = 8;
+/// One shot, armed only while a lane operation is running: after it, a long-running
+/// operation is shown in the status bar (`Workbench::lane_status`).
+pub const TIMER_LANE_STATUS: u64 = 9;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;
 
@@ -386,10 +391,17 @@ pub struct Workbench {
     pub trust: crate::trust::TrustState,
     /// A "close every editor" flow waiting for saves / answers.
     pub pending_close_all: Option<AfterCloseAll>,
-    /// Saves waiting for their `will_save` hooks (format on save).
-    pub save_requests: std::collections::HashMap<DocId, files::SaveRequest>,
-    /// Writes waiting for a re-read / revert of their document to land
-    pub queued_writes: std::collections::HashMap<DocId, files::SaveRequest>,
+    /// Saves at the HEAD of their document's lane waiting for their `will_save` participant
+    /// (format on save): the lane operation and its request.
+    pub save_requests: std::collections::HashMap<DocId, (crate::docs::lane::Token, crate::docs::lane::SaveReq)>,
+    /// Renames / moves of files open documents are bound to: each waits for its documents'
+    /// lanes, then the file is renamed on disk and the documents rebound (`docs::lane`).
+    pub moves: crate::docs::lane::MoveBook<crate::host::HostPath>,
+    /// The user answered the quit prompt (Don't Save); the quit waits only for a write that
+    /// was already on its way.
+    pub quit_decided: bool,
+    /// A lane operation running longer than the threshold is shown in the status bar.
+    pub lane_status_shown: bool,
     /// Kind of each save being written (failure handling: autosave never prompts).
     pub save_kinds: std::collections::HashMap<DocId, SaveKind>,
     /// System file dialogs (Open Folder / Open File / Save As), see `dialogs`.
@@ -515,7 +527,9 @@ impl Workbench {
             trust: Default::default(),
             pending_close_all: None,
             save_requests: Default::default(),
-            queued_writes: Default::default(),
+            moves: Default::default(),
+            quit_decided: false,
+            lane_status_shown: false,
             save_kinds: Default::default(),
             dialogs,
             journal,
@@ -1064,6 +1078,11 @@ impl Workbench {
                 self.journal.timer_armed = false;
                 self.journal.flush(&mut self.docs, false);
             }
+            TIMER_QUIT_WAIT => self.quit_wait_expired(cx),
+            TIMER_LANE_STATUS => {
+                self.lane_status(cx, true);
+                cx.request_redraw();
+            }
             // Extension / view timers: give everyone a chance to poll.
             _ => self.on_wake(cx),
         }
@@ -1159,6 +1178,11 @@ impl Workbench {
                     let msg = format!("{:?} failed for {}: {e}", o.op, crate::pathfmt::escape(&o.path.display()));
                     self.toasts.push(Level::Error, &msg);
                     log::error!("{msg}");
+                    if matches!(o.op, ferrum_workspace::tree::FileOp::Rename | ferrum_workspace::tree::FileOp::Move) {
+                        // Nothing was renamed: the documents' lanes go on, bound as before.
+                        let p = o.path.clone();
+                        self.move_failed(&p);
+                    }
                 } else {
                     use ferrum_workspace::tree::FileOp;
                     if !o.skipped.is_empty() {
@@ -1208,10 +1232,13 @@ impl Workbench {
             redraw = true;
             self.handle_doc_event(ev, cx);
         }
-        // Saves that waited for a revert / re-read of their document.
-        if !self.queued_writes.is_empty() {
-            self.run_queued_writes(cx);
+        // The documents' operation lanes: whatever reached the head is prepared / started
+        // (a save's participants, a rename whose lanes are ready). Event-driven: nothing
+        // here runs unless a lane exists.
+        if self.docs.any_lane() || !self.moves.is_empty() {
+            self.pump_lanes(cx);
         }
+        self.lane_status(cx, false);
         // Read-only views of remote files (until documents load through the server).
         redraw |= crate::host::preview::on_wake(self, cx);
         // Syntax parses: only a finished parse of a document on screen changes pixels.
@@ -1336,15 +1363,19 @@ impl Workbench {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 log::warn!("{title}: {e}");
             }
-            StoreEvent::Saved(id) => {
+            StoreEvent::Saved { doc: id, recorded } => {
                 if self.docs.get(id).is_some() {
                     self.publish(DocEvent::Saved(id));
                 }
                 // Clean now: the journal is closed and deleted (the save was recorded in it
-                // before the rename, so a crash at any point recovers the right state).
-                self.journal.disk_synced(&mut self.docs, id);
+                // before the rename, so a crash at any point recovers the right state) — on
+                // the proof of THIS save's own saved record.
+                self.journal.disk_synced(&mut self.docs, id, recorded);
                 self.after_saved(cx, id);
             }
+            StoreEvent::PrepareSave { doc, token, req } => self.prepare_save(cx, doc, token, *req),
+            StoreEvent::MoveReady { doc, ticket } => self.move_ready(doc, ticket),
+            StoreEvent::RevertSkipped(id) => self.forget_revert_press(id),
             StoreEvent::SaveFailed(id, e) => self.on_save_failed(cx, id, e),
             StoreEvent::LoadedLossy(id) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
@@ -1355,9 +1386,9 @@ impl Workbench {
             }
             StoreEvent::Reloaded { doc, new, ident, revert, at } => {
                 log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
-                // Applied only while the document is still what the request captured
+                // Applied only while the document still has the version the read is for
                 // (checked again here: an earlier event of this poll may have edited it).
-                if !self.docs.get(doc).is_some_and(|d| at.matches(d)) {
+                if !self.docs.get(doc).is_some_and(|d| d.buffer.version() == at) {
                     if revert {
                         self.revert_stale(doc);
                     } else if let Some(p) = self.docs.get(doc).and_then(|d| d.host_path()) {
@@ -1368,7 +1399,7 @@ impl Workbench {
                 if let Some(d) = self.docs.get_mut(doc) {
                     d.disk_ident = ident;
                 }
-                let why = if revert { crate::journal::ReloadWhy::Revert { at: at.version } } else { crate::journal::ReloadWhy::External };
+                let why = if revert { crate::journal::ReloadWhy::Revert { at } } else { crate::journal::ReloadWhy::External };
                 // A file an agent wrote itself during its turn: the reload is the agent's
                 // edit (its author and turn group), through the same edit path.
                 match crate::agent::reload_context(self, doc, &new) {
@@ -1381,12 +1412,11 @@ impl Workbench {
                 }
             }
             StoreEvent::RevertFailed(id, why) => {
-                self.journal.expire_revert(id);
+                self.forget_revert_press(id);
                 self.revert_failed(id, &why);
             }
             StoreEvent::RevertStale(id) => self.revert_stale(id),
             StoreEvent::SavedElsewhere { doc, saved_to } => self.saved_elsewhere(cx, doc, saved_to),
-            StoreEvent::DeferredMove { doc, old } => self.finish_deferred_move(doc, old),
             StoreEvent::Duplicate { doc, existing } => {
                 // The same file under another spelling (symlink): show the open document.
                 let groups: Vec<usize> = (0..self.groups.len()).filter(|&g| self.groups[g].index_of_doc(doc).is_some()).collect();
@@ -1401,6 +1431,7 @@ impl Workbench {
                     self.publish(DocEvent::Renamed { doc, old: crate::host::HostPath::Remote(old), new });
                 }
             }
+            // (Also a local file found gone by the store: after a rename, a save, a re-read.)
             StoreEvent::RemoteDeleted(id) => {
                 self.journal.base_at_risk(&mut self.docs, id);
                 if let Some(p) = self.docs.get(id).and_then(|d| d.host_path()) {
@@ -1417,16 +1448,18 @@ impl Workbench {
                     "Reload it and discard your changes, or keep them: the file is then not saved automatically, and saving asks whether to overwrite or compare.",
                     &["Reload", "Keep My Changes"],
                     1,
-                    move |wb, _cx, choice| {
+                    move |wb, cx, choice| {
                         // Keeping my changes leaves the conflict unresolved until a save
                         // (Overwrite / Compare) or a reload decides it.
-                        if choice == 0
-                            && let Some(new) = wb.docs.resolve_conflict(id, true)
-                        {
-                            // The press that lets the discarded changes' recovery data go.
-                            wb.journal.reload_pressed(&wb.docs, id);
-                            wb.apply_disk_text(id, &new, crate::journal::ReloadWhy::ReloadPressed);
-                            wb.journal.expire_presses(&[id]);
+                        if choice == 0 {
+                            // Reload is a destructive intent like Revert File: a request on
+                            // the document's lane for the buffer as it is at this press —
+                            // never applied directly (a save being written lands first). The
+                            // document without unsaved changes is simply read again.
+                            if wb.docs.get(id).is_some_and(|d| !d.is_dirty()) {
+                                let _ = wb.docs.resolve_conflict(id, false);
+                            }
+                            wb.revert_doc(cx, id);
                         }
                     },
                 )
@@ -1469,6 +1502,14 @@ impl Workbench {
         self.journal.reloaded(&mut self.docs, doc, why);
     }
 
+    /// A revert ended without replacing anything: its press is forgotten — unless a later
+    /// Revert is waiting on the lane (the registered press belongs to that one).
+    fn forget_revert_press(&mut self, doc: DocId) {
+        if !self.docs.lane(doc).is_some_and(|l| l.revert_queued()) {
+            self.journal.expire_revert(doc);
+        }
+    }
+
     /// "Revert File" (or "Reload") did not happen: the document keeps its unsaved changes and
     /// stays dirty; the user is told.
     pub(crate) fn revert_failed(&mut self, doc: DocId, why: &str) {
@@ -1480,7 +1521,7 @@ impl Workbench {
     /// being read: nothing replaced, nothing marked clean, its recovery data stays. Told
     /// once (VS Code style), with "Revert Again".
     pub(crate) fn revert_stale(&mut self, doc: DocId) {
-        self.journal.expire_revert(doc);
+        self.forget_revert_press(doc);
         let t = self.docs.get(doc).map(|d| d.title()).unwrap_or_default();
         let msg = revert_stale_message(&t);
         log::info!("{msg}");
@@ -1619,6 +1660,13 @@ pub fn saved_elsewhere_message(saved_to: &str, now: &str, moved: bool) -> String
     } else {
         format!("'{now}' was saved to '{saved_to}', which is no longer its file; your changes are kept, not saved yet.")
     }
+}
+
+/// What the user is told when the file changed (or was replaced, or renamed away) while a
+/// save of it was being written: the file was not touched; the text of the save is kept in
+/// `kept`, a file next to it (exact text: tests and docs quote it).
+pub fn save_changed_message(title: &str, kept: &str) -> String {
+    format!("'{title}' changed on disk while it was being saved; the file on disk was not replaced. The text of this save is kept in '{kept}'. '{title}' still has your changes, not saved yet.")
 }
 
 pub fn keybindings_path() -> PathBuf {

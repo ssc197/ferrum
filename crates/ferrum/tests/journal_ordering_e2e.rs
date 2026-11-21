@@ -453,12 +453,13 @@ fn probe_idle_and_per_key_cost() {
     }
 }
 
-/// The explorer renames a file while its save is being written. The
-/// document's rebind waits for the save; the save wrote the OLD name (recreated): the
-/// document at the new name stays DIRTY with its recovery data, the old file is left as it
-/// is, and the user is told once.
+/// while its save is being written. The rename of the FILE waits for the save (it is a
+/// request on the document's lane): the save finishes writing a.txt, then the file is moved
+/// and the document rebound — it ends CLEAN at b.txt, which holds the saved text; nothing
+/// is left at the old name and nothing needs to be said. (Before: the file was moved at
+/// once, the save recreated a.txt, and the document stayed dirty with a notification.)
 #[test]
-fn rename_during_a_save_keeps_the_new_path_dirty_and_says_where_the_text_went() {
+fn a_rename_during_a_save_waits_for_it_and_moves_the_saved_file() {
     let e = env(json!({"ferrum.journal.flushIntervalMs": 100}));
     let a = e.ws.join("a.txt");
     let b = e.ws.join("b.txt");
@@ -473,14 +474,14 @@ fn rename_during_a_save_keeps_the_new_path_dirty_and_says_where_the_text_went() 
     let (code, err, d) = run(&e, &s, &[a.to_str().unwrap()]);
     assert_eq!(code, CRASH, "{err}");
     let m: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("moved.json")).unwrap()).unwrap();
-    assert_eq!(m["active"]["saving"], true, "the move landed while the save was being written: {}", m["active"]["saving"]);
+    assert_eq!(m["active"]["saving"], true, "the rename was requested while the save was being written: {}", m["active"]["saving"]);
+    assert!(m["active"]["path"].as_str().is_some_and(|p| p.ends_with("a.txt")), "still a.txt while the save runs: {}", m["active"]["path"]);
     let x = doc(&d, "b.txt").expect("the document is at the new name");
-    assert_eq!(x["dirty"], true, "not clean: b.txt does not hold the text");
-    assert!(std::fs::read_to_string(&a).unwrap().starts_with("WORK_N3_"), "the saved text is in the recreated a.txt (left as it is)");
-    assert_eq!(std::fs::read_to_string(&b).unwrap(), base, "b.txt holds the old text");
-    assert!(e.journals_contain("WORK_N3_"), "its recovery data stays");
-    let told: Vec<String> = toasts(&d).into_iter().filter(|t| t.contains("was renamed to 'b.txt' while it was being saved; the saved text is in 'a.txt'")).collect();
-    assert_eq!(told.len(), 1, "told once: {:?}", toasts(&d));
+    assert_eq!(x["dirty"], false, "clean: b.txt holds the saved text");
+    assert!(!a.exists(), "nothing is left (or recreated) at the old name");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), format!("WORK_N3_{base}"), "b.txt holds the saved text");
+    assert!(!e.journals_contain("WORK_N3_"), "saved: its recovery data is gone");
+    assert!(toasts(&d).is_empty(), "nothing to tell: {:?}", toasts(&d));
 }
 
 /// Interlock: Revert, then Save right away: the save waits for the revert (command
@@ -503,8 +504,8 @@ fn revert_then_save_is_ordered_and_never_clean_but_stale() {
 }
 
 /// `files.autoSave: onWindowChange` saves when the window loses focus (VS Code); an
-/// Untitled document typed into and emptied again is clean: no journal, no prompt — and
-/// nothing is offered for it after a crash.
+/// its recovery data STAYS while it has history in this session (the text is one Undo
+/// away): after a crash it comes back quietly — no notification, no dialog.
 #[test]
 fn on_window_change_saves_and_an_emptied_untitled_is_clean() {
     let e = env(json!({"files.autoSave": "onWindowChange", "ferrum.journal.flushIntervalMs": 100}));
@@ -514,7 +515,9 @@ fn on_window_change_saves_and_an_emptied_untitled_is_clean() {
     assert_eq!(code, CRASH, "{err}");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "hellobase\n", "saved on window focus loss");
     assert!(d["docs"].as_array().unwrap().iter().all(|x| x["dirty"] == false), "nothing dirty: {}", d["docs"]);
-    assert!(e.journal_files().is_empty(), "no recovery data: {:?}", e.journal_files());
+    assert_eq!(e.journal_files().len(), 1, "the emptied Untitled keeps its recovery data while it has history: {:?}", e.journal_files());
+    assert!(e.journals_contain("temp"));
     let (_, _, d) = run(&e, &format!("{RECOVER}DUMP\ncrash\n"), &[]);
-    assert!(toasts(&d).is_empty() && d["modal"].is_null(), "nothing offered after the crash: {:?}", toasts(&d));
+    assert!(toasts(&d).is_empty() && d["modal"].is_null(), "nothing asked after the crash: {:?}", toasts(&d));
+    assert!(d["docs"].as_array().unwrap().iter().all(|x| x["dirty"] == false), "restored quietly, not unsaved: {}", d["docs"]);
 }

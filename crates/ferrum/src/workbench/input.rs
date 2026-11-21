@@ -164,6 +164,10 @@ impl Workbench {
             cx.request_redraw();
         }
         self.clear_drag_if_blocked(cx);
+        // Operations requested by this input (a dialog answer, a command) start now.
+        if self.docs.any_lane() || !self.moves.is_empty() {
+            self.pump_lanes(cx);
+        }
         // A quit / close-all "Save All" waiting for a dialog or prompt to be answered.
         self.continue_batch(cx);
         if self.autosave_pending {

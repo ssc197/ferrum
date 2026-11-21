@@ -248,8 +248,6 @@ struct DocJ {
     fresh: Option<u64>,
     /// Writing the live segment failed (the writer writes nothing more to it).
     seg_failed: bool,
-    /// The saved record of the save in flight, once durable ([`SaveHook::recorded`]).
-    saved: Arc<Mutex<Option<(u64, u128)>>>,
     /// The user decided about an undecided restore by saving it explicitly: its held
     /// original goes once a save is DURABLE (`Reason::Saved` in [`Journal::disk_synced`]).
     keep_on_save: bool,
@@ -457,8 +455,9 @@ pub struct SaveHook {
     frontier: Frontier,
     path: String,
     /// Set to the (length, hash) of the saved record once the writer acknowledged it durable:
-    /// what a `SavedProof` is checked against.
-    recorded: Arc<Mutex<Option<(u64, u128)>>>,
+    /// what a `SavedProof` is checked against. Each save has its OWN slot (it belongs to
+    /// that save's lane operation: two saves of one document never share a proof).
+    recorded: Mutex<Option<(u64, u128)>>,
 }
 
 impl SaveHook {
@@ -478,6 +477,11 @@ impl SaveHook {
             log::warn!("journal: the saved record of {} was not confirmed", self.path);
         }
         faults::hit("save.afterSavedRecord");
+    }
+
+    /// The (length, hash) of this save's durable saved record (`None`: not confirmed).
+    pub fn proof(&self) -> Option<(u64, u128)> {
+        *self.recorded.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -852,6 +856,16 @@ impl Journal {
     }
 
     /// The revert of `id` failed or went stale: its press is over.
+    /// Save participants (trim whitespace, final newline) changed the document from version
+    /// `from` to `to` while its save was prepared: a Revert pressed for `from` and still
+    /// waiting on the lane is for `to` now (the participants' edits belong to the user's own
+    /// Save, not "typing since").
+    pub fn retarget_revert(&mut self, id: DocId, from: u64, to: u64) {
+        if let Some(v) = self.revert_press.get_mut(&id).filter(|v| **v == from) {
+            *v = to;
+        }
+    }
+
     pub fn expire_revert(&mut self, id: DocId) {
         self.revert_press.remove(&id);
     }
@@ -942,11 +956,13 @@ impl Journal {
             if !self.drain(docs, id) {
                 keep.push(id);
             }
-            // An Untitled document emptied again holds no work: its journal goes (the
-            // same as before a crash: nothing is offered for it after one).
+            // An Untitled document emptied again is not "unsaved" (no prompt) — but
+            // while it has undoable history in this session its journal STAYS (the text is
+            // one Undo away, before a crash and after it); with no history left it holds no
+            // work and its journal goes.
             if !self.undecided.contains_key(&id)
                 && self.docs.get(&id).is_some_and(|j| j.seg.is_some() && j.copy_key.0 == 0 && j.held_original.is_empty())
-                && let Some(n) = docs.get(id).filter(|d| d.untitled.is_some() && d.buffer.is_empty()).and_then(Nothing::clean_document)
+                && let Some(n) = docs.get(id).filter(|d| d.untitled.is_some() && d.buffer.is_empty() && !d.buffer.can_undo()).and_then(Nothing::clean_document)
             {
                 self.retire_clean(docs, id, Some(Reason::Nothing(n)));
             }
@@ -1560,8 +1576,7 @@ impl Journal {
             Some(r) => docs.remote_key(r).unwrap_or_default(),
             None => d.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         };
-        *j.saved.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path, recorded: j.saved.clone() })
+        Some(SaveHook { tx, key: j.key, frontier: d.buffer.committed_frontier(), path, recorded: Mutex::new(None) })
     }
 
     /// A save completed and left the document clean: its journal is closed and removed (the
@@ -1569,8 +1584,10 @@ impl Journal {
     /// bytes written are the ones the journal's durable saved record names); without that
     /// proof it is released (kept on disk: the next start finds it equal to the file). The
     /// next edit starts a new one.
-    pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId) {
-        let recorded = self.docs.get(&id).and_then(|j| *j.saved.lock().unwrap_or_else(|e| e.into_inner()));
+    ///
+    /// `recorded`: the durable saved record of THE SAVE THAT LANDED (its own slot, carried
+    /// by its lane operation's completion) — never another save's.
+    pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId, recorded: Option<(u64, u128)>) {
         let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded)).map(Reason::Saved);
         self.retire_clean(docs, id, reason);
     }
@@ -1718,11 +1735,28 @@ impl Journal {
         }
         self.pending.clear();
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
+        // The user's "Don't Save" is recorded durably FIRST (a small
+        // decision record naming the journals it lets go, by path and salt); the files are
+        // removed after. If the process ends before the writer got to them (a slow disk, a
+        // large batch still being written, the bounded wait below), the next start applies
+        // the record instead of offering discarded work — marked damaged — again.
+        let decided: Vec<(u64, PathBuf)> = ids
+            .iter()
+            .filter(|id| docs.get(**id).is_some_and(|d| d.is_dirty() && self.pressed.get(*id).is_some_and(|p| p.version == d.buffer.version())))
+            .filter_map(|id| self.docs.get(id))
+            .flat_map(|j| j.seg.iter().chain(j.rotating.iter()).map(|s| (s.salt, s.path.clone())))
+            .collect();
+        let record = if self.tx.is_some() { decisions::write(&self.root, &decided) } else { None };
         for id in ids {
             self.closed(docs, id);
         }
         self.pressed.clear();
-        self.stop(QUIT_WAIT);
+        if self.stop(QUIT_WAIT)
+            && let Some(r) = record
+        {
+            // Everything it names was removed by the writer before it acknowledged.
+            let _ = std::fs::remove_file(r);
+        }
     }
 
     /// End of the process without a quit decision (scripted runs end, the app is torn
@@ -1755,11 +1789,15 @@ impl Journal {
         store::remove(files, &Reason::OwnRun(proof), &self.stats);
     }
 
-    fn stop(&mut self, bound: Duration) {
+    /// Returns whether the writer acknowledged the stop (everything sent before it was
+    /// done, its files closed) within `bound`.
+    fn stop(&mut self, bound: Duration) -> bool {
+        let mut stopped = true;
         if let Some(tx) = self.tx.take() {
             let (ack, rx) = crossbeam_channel::bounded(1);
             if tx.send(Msg::Stop { ack }).is_ok() && rx.recv_timeout(bound).is_err() {
                 log::warn!("journal: the writer did not stop within {bound:?}");
+                stopped = false;
             }
         }
         if let Some(h) = self.thread.take()
@@ -1767,6 +1805,7 @@ impl Journal {
         {
             let _ = h.join();
         }
+        stopped
     }
 
     // ---------------------------------------------------------------- recovery
@@ -2525,6 +2564,11 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
         if f.try_lock_shared().is_err() {
             return None; // a live session holds a journal (or a segment it is starting)
         }
+        // deleted (or replaced) by its owner between our open and our lock: not a
+        // journal of this folder any more.
+        if !writer::still_named(&f, &p) {
+            continue;
+        }
         // A `.fjl.part` is recovery data until proven otherwise: one holding no text goes
         // when it is old and unlocked; one with a header and a snapshot is a journal here.
         if part && Nothing::part_without_text(&mut f, READ_CAP).is_some() {
@@ -2579,8 +2623,114 @@ fn peek(dir: &Path, name: &str, stats: &Stats) -> Option<DirInfo> {
     Some(DirInfo { dir: dir.to_path_buf(), path, remote: None, untitled: if untitled { h.untitled.max(1) } else { 0 }, process: h.process_replica.0, mtime, disk })
 }
 
+/// Decision records: the user's "Don't Save" at quit, made durable before the journals it
+/// lets go are removed (see [`Journal::quit`]). One small file in the journals folder
+/// (`decided-<pid>-<ms>.fjd`), one line per journal: `v1 <salt, 16 hex digits> <path>`.
+/// Applied by the next scan: a journal still there — unlocked, at that path, with that
+/// salt in its header — is removed on the user's press; anything else is left alone.
+pub mod decisions {
+    use super::*;
+
+    pub const EXT: &str = "fjd";
+
+    /// Write (and fsync) the record for `journals`. `None`: nothing to record / not written
+    /// (the removal then simply happens as before).
+    pub fn write(root: &Path, journals: &[(u64, PathBuf)]) -> Option<PathBuf> {
+        if journals.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        for (salt, path) in journals {
+            let p = path.to_str()?;
+            if p.contains('\n') {
+                continue;
+            }
+            text.push_str(&format!("v1 {salt:016x} {p}\n"));
+        }
+        let path = root.join(format!("decided-{}-{}.{EXT}", std::process::id(), now_ms()));
+        let r = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = ferrum_platform::private::create_new_private(&path)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            store::sync_dir(root);
+            Ok(())
+        })();
+        match r {
+            Ok(()) => Some(path),
+            Err(e) => {
+                log::warn!("journal: the quit decision could not be recorded: {e}");
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
+    /// `v1 <salt> <path>` -> (salt, path).
+    pub fn parse_line(line: &str) -> Option<(u64, PathBuf)> {
+        let rest = line.strip_prefix("v1 ")?;
+        let (salt, path) = rest.split_once(' ')?;
+        (salt.len() == 16 && !path.is_empty()).then_some(())?;
+        Some((u64::from_str_radix(salt, 16).ok()?, PathBuf::from(path)))
+    }
+
+    /// Apply every decision record in `root` (a scan's first step): returns how many
+    /// journals were removed.
+    pub fn apply(root: &Path, stats: &Stats) -> usize {
+        let Ok(rd) = std::fs::read_dir(root) else { return 0 };
+        let mut removed = 0;
+        for e in rd.flatten() {
+            let rec = e.path();
+            if rec.extension().is_none_or(|x| x != EXT) || !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Ok(text) = ferrum_workspace::safe_read::read_to_string(&rec, &ferrum_workspace::safe_read::ReadPolicy::config()) else { continue };
+            let mut pending = false;
+            for (salt, path) in text.lines().filter_map(parse_line) {
+                // Only a journal file inside this journals folder.
+                let inside = path.parent().and_then(Path::parent).is_some_and(|r| same_dir(r, root));
+                let journal = path.extension().is_some_and(|x| x == "fjl" || x == writer::PART_EXT);
+                if !inside || !journal {
+                    continue;
+                }
+                let Ok(f) = ferrum_platform::private::open_private_read(&path) else { continue }; // gone already
+                if f.try_lock().is_err() {
+                    pending = true; // held by a live window (never ours to remove now)
+                    continue;
+                }
+                if !writer::still_named(&f, &path) {
+                    continue;
+                }
+                let h = ferrum_text::oplog::JournalReader::new(std::io::BufReader::new(&f), 1 << 20).header().cloned();
+                if h.is_none_or(|h| h.salt != salt) {
+                    continue; // another journal at that name: not the one decided about
+                }
+                let dir = path.parent().map(Path::to_path_buf);
+                let r = store::remove(vec![Target { path: path.clone(), handle: Some(f) }], &Reason::User(UserProof::pressed(Choice::DontSave)), stats);
+                if r.iter().all(|(_, x)| matches!(x, store::Removal::Gone | store::Removal::Missing | store::Removal::Pending)) {
+                    removed += 1;
+                } else {
+                    pending = true;
+                }
+                if let Some(d) = dir {
+                    store::remove_dir_if_empty(&d);
+                }
+            }
+            if !pending {
+                let _ = std::fs::remove_file(&rec);
+            }
+        }
+        removed
+    }
+}
+
 /// The scan (its own thread).
 fn scan(root: &Path, tx: &Sender<ScanEvent>, stats: &Stats, startup: bool, wake: &dyn Fn()) {
+    // What the user discarded at the last quit goes first (never offered again).
+    let n = decisions::apply(root, stats);
+    if n > 0 {
+        log::info!("journal: {n} journal(s) discarded at the last quit were removed");
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         let _ = tx.send(ScanEvent::Done { more: false });
         return;
@@ -2769,6 +2919,19 @@ mod tests {
         let b = Path::new(std::ffi::OsStr::from_bytes(b"/w/caf\xe8.txt"));
         assert_ne!(dir_key_for_path(a), dir_key_for_path(b), "lossy conversion would map both to U+FFFD");
         assert_eq!(dir_key_for_path(Path::new("/w/a.txt")), format!("{:032x}", hash128(b"/w/a.txt")), "UTF-8 paths keep their key");
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    #[test]
+    fn decision_lines_parse_strictly() {
+        use super::decisions::parse_line;
+        assert_eq!(parse_line("v1 00000000000000ff /state/journals/k/a-0000.fjl"), Some((255, std::path::PathBuf::from("/state/journals/k/a-0000.fjl"))));
+        assert_eq!(parse_line("v1 ff /x"), None, "a torn / short salt");
+        assert_eq!(parse_line("v2 00000000000000ff /x"), None, "another version");
+        assert_eq!(parse_line("v1 00000000000000ff "), None, "no path");
+        assert_eq!(parse_line(""), None);
     }
 }
 

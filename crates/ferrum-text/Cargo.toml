@@ -11,6 +11,8 @@ ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 regex = "1.13"
 anyhow = "1"
 log = "0.4"
-
-[target.'cfg(windows)'.dependencies]
+# The no-replace rename of a guarded save (all platforms); ReplaceFileW on Windows.
 ferrum-platform = { path = "../ferrum-platform" }
+
+[dev-dependencies]
+tempfile = "3"

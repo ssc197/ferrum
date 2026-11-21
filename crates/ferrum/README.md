@@ -341,14 +341,29 @@ identical gets `Workbench::notify_version` (a `Changed` without edits: the LSP r
 version and sends no didChange) instead of a delete + re-insert.
 
 ### Save pipeline and file lifecycle
+operation lane"): every operation that reads or writes a document's file or changes which
+file it is bound to — load, re-read after an external change, Revert File (and the Reload
+button), every kind of save, a rename / move through Ferrum — is a request on that
+document's lane: `wb.docs.request(doc, lane::Req::..)` then `wb.pump_lanes(cx)`. A request
+carries only the intent; it is PREPARED when it reaches the head of the lane, from the
+document as it is then. Never start file IO for a document any other way; a new operation
+kind is a new `Req` (with its row in the coalescing table and in `tests/lane_model.rs`).
+Renames: `wb.request_move(cx, from, to, MoveExec::{Tree, Lsp, Script})` — the rename of the
+file on disk waits for the lanes of the open documents it moves, then `host_files_moved`
+rebinds them. An idle document has no lane, no timer, no wakeup.
+
 Every save is `wb.save_doc(cx, doc, SaveKind::{Manual, SaveAs, SaveAll, AutoSave, ClosePrompt})`
 (`save_active`, `save_all_dirty`, `autosave`, the close / close-all / folder-switch / quit
-prompts all call it). Steps: skip rules (autosave never writes lossy, read-only, conflicted
-or deleted documents and never shows a dialog; Save All skips conflicted ones) → `will_save`
-hooks: `lsp::format_on_save` (bounded 750 ms wait; the LSP calls `wb.resume_save(cx, doc)`),
-then trim trailing whitespace / final newline via `apply_edits(.., EditOrigin::SaveHook, ..)`
-→ conflict check (manual saves of a document changed on disk ask Overwrite / Compare /
-Cancel; "Keep My Changes" leaves the conflict unresolved) → write on a worker → `Saved`.
+prompts all call it; a retry or an Overwrite is `wb.request_save(cx, doc, SaveReq { .. })`).
+At the head of the lane (`prepare_save`): skip rules (autosave never writes lossy, read-only,
+conflicted or deleted documents and never shows a dialog; Save All skips conflicted ones) →
+`will_save` participants: `lsp::format_on_save` (bounded 750 ms wait; the LSP calls
+`wb.resume_save(cx, doc)`), then trim trailing whitespace / final newline via
+`apply_edits(.., EditOrigin::SaveHook, ..)` → conflict check (manual saves of a document
+unresolved) → `docs.start_write` on a worker, which checks the file's identity before it
+writes and before the rename into place (`ferrum_text::save::Guard`; a mismatch is
+`SaveFailure::Changed`: the file is not touched, the text of the save is kept in
+`<name>.ferrum-kept`) → `StoreEvent::Saved { recorded }` (the save's own journal proof).
 Save As to an existing path confirms the overwrite (Cancel is the default; when the
 document open there has unsaved changes the dialog says so) and closes the document open
 there. A save of a document deleted on disk recreates the file and clears `(deleted)`.
@@ -363,10 +378,15 @@ Save As of a remote / untitled document in a WSL window goes into the distro
 (`save_as_to_remote`); a cross-host Save As is refused with a message.
 Close flows: `close_view`, `close_all_then(cx, AfterCloseAll::{Nothing, OpenFolder(..)})`,
 `request_quit` — Save All saves dirty documents one by one (each may prompt), any Cancel
-stops the flow (and clears a pending quit). `open_folder` (Open Folder, Open Recent, folder
-drop, opening a directory) goes through `close_all_then`. File moves / deletes from the
-explorer, LSP resource ops, git and the watcher call `wb.files_moved(from, to)` /
-`wb.files_deleted(path)` (host paths: `host_files_moved` / `host_files_deleted`): documents are rebound (path, lookup, watcher, language) and get
+stops the flow (and clears a pending quit). Closing an editor whose document has a save
+running or queued waits for that save; quit never exits under a write on its way and after
+4 s asks "Still saving N file(s)." (Wait / Quit Anyway — unsaved work stays in the recovery
+data); a long-running lane operation shows in the status bar after 0.8 s (click, or
+`workbench.action.files.cancelPendingOperations`, cancels it). `open_folder` (Open Folder,
+Open Recent, folder drop, opening a directory) goes through `close_all_then`. File moves
+from the explorer and LSP resource ops go through `wb.request_move` (above) and complete in
+`wb.host_files_moved(from, to)`; deletes and watcher removals call `wb.files_deleted(path)`
+/ `host_files_deleted`: documents are rebound (path, lookup, watcher, language) and get
 `Renamed`; deleted ones stay open marked `(deleted)` and get `Deleted`. Modals are a queue:
 `wb.show_modal(Modal::new(..))` never replaces the one on screen; `.for_doc(doc)` ties a
 dialog to a document, and a queued (or shown) dialog whose document closed is dropped (its

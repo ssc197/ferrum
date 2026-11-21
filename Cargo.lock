@@ -884,6 +884,7 @@ dependencies = [
  "log",
  "regex",
  "ropey",
+ "tempfile",
 ]
 
 [[package]]

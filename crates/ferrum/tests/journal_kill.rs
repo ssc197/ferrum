@@ -187,13 +187,15 @@ fn recovered_text(d: &Value, file: &str) -> (Option<String>, bool, Vec<String>) 
 }
 
 const RECHECK: &str = "settle\nwait 2500\nsettle\n";
+/// What a journal file held this long before a (simulated) power loss was durable.
+const POWER_DURABLE: Duration = Duration::from_millis(1300);
 
 /// One iteration. Returns the outcome.
 fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     if scenario == "two_window" {
         return two_window(iter, seed);
     }
-    if matches!(scenario, "twoproc" | "mix" | "revert_type_crash" | "rename_during_save") {
+    if matches!(scenario, "twoproc" | "mix" | "revert_type_crash" | "rename_during_save" | "double_save" | "revert_save_participants" | "rename_new_file_during_save" | "two_renames_during_save" | "save_starved_by_rewrites") {
         return r5::run(scenario, iter, seed);
     }
     let mut rng = Rng(seed | 1);
@@ -222,8 +224,28 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     // Kill somewhere inside the typing (sum of waits ~ 40 * 130 ms).
     let total: u64 = p.waits.iter().sum();
     let at = 50 + rng.below(total + 500);
-    std::thread::sleep(Duration::from_millis(at));
+    // The power scenarios are judged against what fsync guarantees. The
+    // sizes of the journal files are sampled from outside while the session runs: what a
+    // journal held `POWER_DURABLE` before the kill had been written AND fsynced by then
+    // (flush interval 100 ms, one fsync per burst), so the simulated power loss may cut a
+    // journal anywhere after that length — never before it.
+    let jroot = e.cfg.join("state").join("journals");
+    let mut sizes: Vec<(Instant, PathBuf, u64)> = Vec::new();
+    let t_end = Instant::now() + Duration::from_millis(at);
+    while Instant::now() < t_end {
+        if scenario.starts_with("power") {
+            for dd in std::fs::read_dir(&jroot).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(dd.path()).into_iter().flatten().flatten() {
+                    if let Ok(m) = f.metadata() {
+                        sizes.push((Instant::now(), f.path(), m.len()));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     kill(&mut c);
+    let kill_at = Instant::now();
     let killed = std::time::SystemTime::now();
     let st = states(&base, &p, &d1, churn);
     let typed_n = st.iter().rposition(|s| s.1.is_some()).unwrap_or(0);
@@ -239,15 +261,18 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
         out.note = disk.chars().take(80).collect();
         return out;
     }
-    // Power loss, modelled harder than SIGKILL: every journal cut at a random length, maybe a
-    // garbage / zero tail; and the last save's rename not durable (file = the previous save).
+    // Power loss, modelled harder than SIGKILL but within what fsync guarantees: every
+    // journal cut at a random length NOT BELOW what was durable (see `sizes`), maybe a
+    // garbage / zero tail; and a last save younger than `POWER_DURABLE` not durable (file =
+    // the previous save).
     let mut disk = disk;
     if scenario.starts_with("power") {
         if let Ok(rd) = std::fs::read_dir(e.cfg.join("state").join("journals")) {
             for dd in rd.flatten() {
                 for f in std::fs::read_dir(dd.path()).into_iter().flatten().flatten() {
                     let mut b = std::fs::read(f.path()).unwrap_or_default();
-                    let cut = rng.below(b.len() as u64 + 1) as usize;
+                    let floor = sizes.iter().filter(|(t, p, _)| *p == f.path() && kill_at.duration_since(*t) > POWER_DURABLE).map(|x| x.2).max().unwrap_or(0).min(b.len() as u64);
+                    let cut = (floor + rng.below(b.len() as u64 - floor + 1)) as usize;
                     b.truncate(cut);
                     match rng.below(3) {
                         0 => b.extend((0..1 + rng.below(200)).map(|_| rng.next() as u8)),
@@ -260,13 +285,18 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
         }
         if scenario == "power_save" {
             let mut saved = vec![base.clone()];
+            let mut saved_at = vec![None];
             for &i in &p.saves {
                 if i < typed_n {
                     saved.push(st[i + 1].0.clone());
+                    saved_at.push(st[i + 1].1);
                 }
             }
+            // (Only a save so recent that its rename may not have been durable yet: an older
+            // one was fsynced — file and folder — before its journal went.)
             if let Some(pos) = saved.iter().rposition(|s| *s == disk)
                 && pos > 0
+                && saved_at[pos].is_some_and(|t| killed.duration_since(t).is_ok_and(|d| d < POWER_DURABLE))
                 && rng.below(2) == 0
             {
                 disk = saved[pos - 1].clone();
@@ -351,8 +381,12 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
         // The first state AFTER the recovered one was typed long enough
     // before the kill to be durable -> durable work lost (not flagged by the original oracle).
     let flush_ms: u64 = if matches!(scenario, "typing" | "save" | "recovery_crash" | "double_recovery_crash") { 1000 } else { 100 };
-    let strict_lost = !scenario.starts_with("power") && scenario != "discard_crash" && scenario != "keep_type_crash" && idx < typed_n
-        && st.get(idx + 1).and_then(|s| s.1).is_some_and(|t1| killed.duration_since(t1).is_ok_and(|d| d.as_millis() as u64 > flush_ms + 1200));
+    // (Power scenarios: judged too, against the fsync guarantee: work typed more
+    // than the flush interval + `POWER_DURABLE` + the sampling slack before the cut. Not when
+    // the last, recent save was taken back: its journal had already been closed by it.)
+    let margin = if scenario.starts_with("power") { POWER_DURABLE.as_millis() as u64 + 700 } else { 1200 };
+    let strict_lost = out.note != "reverted-save" && scenario != "discard_crash" && scenario != "keep_type_crash" && idx < typed_n
+        && st.get(idx + 1).and_then(|s| s.1).is_some_and(|t1| killed.duration_since(t1).is_ok_and(|d| d.as_millis() as u64 > flush_ms + margin));
     if strict_lost {
         out.note = format!("{} STRICT idx={idx} typed_n={typed_n}", out.note);
     }
@@ -388,7 +422,7 @@ const MIX_CLAIM_MIN: f64 = 0.40;
 fn kill_matrix() {
     let iters: u64 = std::env::var("R3_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let par: usize = std::env::var("R3_PAR").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-    let scen = std::env::var("R3_SCENARIOS").unwrap_or_else(|_| "typing,fast,save,save_fast,rotate,recovery_crash,double_recovery_crash,discard_crash,keep_type_crash,power,power_save,twoproc,mix,revert_type_crash,rename_during_save".into());
+    let scen = std::env::var("R3_SCENARIOS").unwrap_or_else(|_| "typing,fast,save,save_fast,rotate,recovery_crash,double_recovery_crash,discard_crash,keep_type_crash,power,power_save,twoproc,mix,revert_type_crash,rename_during_save,double_save,revert_save_participants,rename_new_file_during_save,two_renames_during_save,save_starved_by_rewrites".into());
     let mut jobs: Vec<(String, u64)> = Vec::new();
     for s in scen.split(',') {
         for i in 0..iters {
@@ -549,6 +583,7 @@ mod r5 {
             "mix" => mix(iter, seed),
             "revert_type_crash" => revert_type_crash(iter, seed),
             "rename_during_save" => rename_during_save(iter, seed),
+            "double_save" | "revert_save_participants" | "rename_new_file_during_save" | "two_renames_during_save" | "save_starved_by_rewrites" => lane_scenario(scen, iter, seed),
             _ => twoproc(iter, seed),
         };
         Outcome { scenario: o.scen, iter: o.iter, category: o.cat, lost_ms: 0, lost_chunks: 0, note: o.note }
@@ -637,9 +672,18 @@ mod r5 {
     /// kill). `excused(i)`: the work of dump `i` may legitimately be gone (the user's press).
     #[allow(clippy::too_many_arguments)]
     fn judge(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool) {
+        judge_ext(e, o, rec, names, base, killed, extra, excused, &[])
+    }
+
+    /// [`judge`] with `external`: contents another program wrote into the files (states of
+    /// the disk, never of the document's work: a clean document whose file holds one of them
+    /// was overwritten from outside after its save).
+    #[allow(clippy::too_many_arguments)]
+    fn judge_ext(e: &Env, o: &mut Out, rec: &[(String, bool, SystemTime, String)], names: &[String], base: &str, killed: SystemTime, extra: &[String], excused: &dyn Fn(usize) -> bool, external: &[String]) {
         let mut states: Vec<String> = rec.iter().map(|r| r.0.clone()).collect();
         states.push(base.to_string());
         states.extend(extra.iter().cloned());
+        states.extend(external.iter().cloned());
         for n in names {
             if let Ok(t) = std::fs::read_to_string(e.ws.join(n))
                 && !states.contains(&t)
@@ -661,14 +705,21 @@ mod r5 {
         let pos_of = |t: &str| rec.iter().rposition(|r| r.0 == t).or_else(|| (0..rec.len()).rev().find(|&i| continues(t, &rec[i].0)));
         let best = offered.iter().filter_map(|t| pos_of(t)).chain(names.iter().filter_map(|n| std::fs::read_to_string(e.ws.join(n)).ok()).filter_map(|t| pos_of(&t))).max();
         let durable = rec.iter().rposition(|r| killed.duration_since(r.2).unwrap_or_default() > DURABLE_AFTER);
+        // The app's "clean" flag is not trusted by itself. A state counts as
+        // saved only when a FILE holds that text or a newer state of the session (a later
+        // save, or work typed since that is offered) — never because a dump said "clean".
+        let on_disk = names.iter().filter_map(|n| std::fs::read_to_string(e.ws.join(n)).ok()).filter_map(|t| pos_of(&t)).max();
+        let held_since = |k: usize| pos_of(&rec[k].0).is_none_or(|p| on_disk.is_some_and(|d| d >= p) || best.is_some_and(|b| b >= p));
         o.cat = match durable {
             None => "ok:nothing-durable-yet".into(),
-            Some(i) if !rec[i].1 => "ok:clean".into(),
+            Some(i) if !rec[i].1 && rec[i].0 == base => "ok:clean".into(),
+            Some(i) if !rec[i].1 && (held_since(i) || external.iter().any(|x| names.iter().any(|n| std::fs::read_to_string(e.ws.join(n)).is_ok_and(|t| t == *x)))) => "ok:clean".into(),
+            Some(i) if !rec[i].1 => "LOST:clean-but-no-file-holds-it".into(),
             Some(i) => {
                 let dpos = pos_of(&rec[i].0).unwrap_or(i);
                 if best.is_some_and(|b| b >= dpos) {
                     "ok:durable-work-offered".into()
-                } else if rec.iter().skip(i + 1).any(|r| !r.1) {
+                } else if (i + 1..rec.len()).any(|k| !rec[k].1 && held_since(k)) {
                     "ok:saved-later".into()
                 } else if excused(i) {
                     "ok:reverted-by-user".into()
@@ -831,6 +882,148 @@ mod r5 {
         // (A script step can fail once the kill landed between a move and its dump: only the
         // names that exist are looked at; a missing old name is a rename, not a loss.)
         judge(&e, &mut o, &rec, &names, &base, killed, &planned, &|_| false);
+        o
+    }
+
+    /// The scenarios the earlier harness did not have — every one overlaps
+    /// operations on one document's file, with a kill at a random moment:
+    /// `double_save` (Ctrl+S, type, Ctrl+S on a large file: the second save is requested
+    /// while the first is being written), `revert_save_participants` (Revert then Save at
+    /// once with trim-whitespace / final-newline participants), `rename_new_file_during_save`
+    /// (an explorer rename while the save is written, and another program creating a new
+    /// file at the old name), `two_renames_during_save` (a -> b -> c during one save),
+    /// `save_starved_by_rewrites` (another program rewriting the file every few
+    /// milliseconds while the user types and saves).
+    fn lane_scenario(scen: &str, iter: u64, seed: u64) -> Out {
+        let mut rng = Rng(seed | 1);
+        let participants = scen == "revert_save_participants";
+        let e = if participants { super::env(json!({"ferrum.journal.flushIntervalMs": 100, "files.insertFinalNewline": true, "files.trimTrailingWhitespace": true})) } else { env() };
+        // Large enough that a save is still being written when the next step runs.
+        let big = matches!(scen, "double_save" | "rename_new_file_during_save" | "two_renames_during_save");
+        let line = "a line of a file large enough that its save takes a while to write";
+        let mut base = format!("{line}\n").repeat(if big { 40_000 } else { 200 });
+        if participants {
+            base.push_str("no final newline"); // the participant adds one at every save
+        }
+        let mut names = vec!["l0.txt".to_string()];
+        std::fs::write(e.ws.join(&names[0]), &base).unwrap();
+        let mut o = Out { scen: scen.into(), iter, ..Default::default() };
+        let dd = e.root.join("dumps");
+        std::fs::create_dir_all(&dd).unwrap();
+        let mut s = format!("settle\ndump-state {}\n", dd.join("d000.json").display());
+        let mut typed = String::new();
+        // (revert_save_participants: what the last save wrote — where a Revert goes back to.)
+        let mut saved_typed = String::new();
+        let mut planned: Vec<String> = Vec::new();
+        let mut external: Vec<String> = Vec::new();
+        let plan = |typed: &str, planned: &mut Vec<String>| {
+            planned.push(format!("{typed}{base}"));
+            if participants {
+                planned.push(format!("{typed}{base}\n"));
+            }
+        };
+        plan("", &mut planned);
+        for k in 1..20usize {
+            let cur = e.ws.join(names.last().unwrap());
+            let roll = rng.below(100);
+            match (scen, roll) {
+                (_, 0..35) => {
+                    typed.push_str(&format!("n{k:02}_"));
+                    s.push_str(&format!("type n{k:02}_\n"));
+                }
+                ("double_save", _) => {
+                    // Save, type, save again at once (no settle in between).
+                    let (a, b) = (format!("a{k:02}_"), format!("b{k:02}_"));
+                    typed.push_str(&a);
+                    plan(&typed, &mut planned);
+                    typed.push_str(&b);
+                    s.push_str(&format!("type {a}\nkey ctrl+s\ntype {b}\nkey ctrl+s\n"));
+                    if roll < 60 {
+                        s.push_str("settle\n");
+                    }
+                }
+                ("revert_save_participants", 35..65) => {
+                    // Revert, then Save at once: the typed work since the last save is
+                    // discarded by the user's press; the reverted text is saved.
+                    s.push_str("cmd workbench.action.files.revert\nkey ctrl+s\nsettle\n");
+                    typed = saved_typed.clone();
+                }
+                ("revert_save_participants", _) => {
+                    typed.push_str(&format!("t{k:02}_"));
+                    saved_typed = typed.clone();
+                    s.push_str(&format!("type t{k:02}_\nkey ctrl+s\n"));
+                }
+                ("rename_new_file_during_save", _) => {
+                    let nm = format!("l{}.txt", names.len());
+                    let t = format!("s{k:02}_");
+                    typed.push_str(&t);
+                    let new = format!("a NEW file {k} another program created at the old name\n");
+                    s.push_str(&format!("type {t}\nkey ctrl+s\nexplorer-move {} {}\nwrite-file {} {}\n", cur.display(), e.ws.join(&nm).display(), cur.display(), new.replace('\n', "\\n")));
+                    if roll < 70 {
+                        s.push_str("settle\nadvance 600\nkey escape\nsettle\n");
+                    }
+                    external.push(new);
+                    names.push(nm);
+                }
+                ("two_renames_during_save", _) => {
+                    let (n1, n2) = (format!("l{}.txt", names.len()), format!("l{}.txt", names.len() + 1));
+                    let t = format!("s{k:02}_");
+                    typed.push_str(&t);
+                    s.push_str(&format!("type {t}\nkey ctrl+s\nexplorer-move {} {}\nexplorer-move {} {}\n", cur.display(), e.ws.join(&n1).display(), e.ws.join(&n1).display(), e.ws.join(&n2).display()));
+                    if roll < 70 {
+                        s.push_str("settle\n");
+                    }
+                    names.push(n1);
+                    names.push(n2);
+                }
+                _ => {
+                    // save_starved_by_rewrites: type and save while the file is rewritten;
+                    // whatever dialog asked is answered with its safe button.
+                    let t = format!("s{k:02}_");
+                    typed.push_str(&t);
+                    s.push_str(&format!("type {t}\nadvance 600\nkey escape\nkey ctrl+s\nwait 60\nadvance 600\nkey escape\n"));
+                }
+            }
+            plan(&typed, &mut planned);
+            s.push_str(&format!("dump-state {}\nwait {}\n", dd.join(format!("d{k:03}.json")).display(), 30 + rng.below(160)));
+        }
+        s.push_str("wait 30000\n");
+        let f0 = e.ws.join(&names[0]);
+        let fs = f0.to_string_lossy().into_owned();
+        let mut c = spawn5(&e, &s, &[&fs]);
+        if !wait_file(&dd.join("d000.json"), Duration::from_secs(60)) {
+            kill(&mut c);
+            o.cat = "harness:no-start".into();
+            return o;
+        }
+        let until = Instant::now() + Duration::from_millis(500 + rng.below(4500));
+        if scen == "save_starved_by_rewrites" {
+            // Another program: rewrites the file (whole contents, another length each time)
+            // every few milliseconds until the kill.
+            let mut n = 0u64;
+            while Instant::now() < until {
+                n += 1;
+                let t = format!("rewritten by another program {n}\n{}", "x".repeat((n % 50) as usize));
+                if std::fs::write(&f0, &t).is_ok() {
+                    external.push(t);
+                }
+                std::thread::sleep(Duration::from_millis(3 + rng.below(40)));
+            }
+        } else {
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        kill(&mut c);
+        let killed = SystemTime::now();
+        let rec = record(&dd, ".txt");
+        if rec.is_empty() {
+            o.cat = "harness:no-dump".into();
+            return o;
+        }
+        // Revert then Save discards the work typed before it by the user's own press.
+        let excused = |_: usize| participants;
+        judge_ext(&e, &mut o, &rec, &names, &base, killed, &planned, &excused, &external);
         o
     }
 

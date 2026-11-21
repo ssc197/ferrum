@@ -18,9 +18,13 @@ fn open_file(docs: &mut ferrum::docs::DocStore, p: &Path) -> ferrum::docs::DocId
     id
 }
 
-/// A save in flight while the file is renamed (explorer rename / move, LSP rename op).
-/// The save thread writes the OLD path (recreating it); its completion must NOT make the
-/// document — now bound to the NEW path — clean: the new path does not hold that text.
+/// A save in flight while the file is renamed by something that does not go through the
+/// document's lane (here: the file renamed on disk and the store rebound directly; in the
+/// app a rename waits for the save). Its completion must NOT make the document —
+/// now bound to the NEW path — clean: the new path does not hold that text. The save
+/// the save also never recreates a file at the name its file was renamed away from: its
+/// text is kept next to it (`a.txt.ferrum-kept`) — unless the rename happened before the
+/// save's worker first looked (then it wrote the old name, reported as "saved elsewhere").
 #[test]
 fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     let tmp = tempfile::tempdir().unwrap();
@@ -38,10 +42,16 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     let t0 = std::time::Instant::now();
     let mut saved_event = false;
     let mut elsewhere = false;
+    let mut kept = None;
     loop {
         let ev = docs.poll();
-        saved_event |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::Saved(_)));
+        saved_event |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::Saved { .. }));
         elsewhere |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::SavedElsewhere { .. }));
+        for e in &ev {
+            if let ferrum::docs::StoreEvent::SaveFailed(_, ferrum::docs::SaveFailure::Changed { kept: Some(k) }) = e {
+                kept = Some(k.clone());
+            }
+        }
         if docs.get(id).is_some_and(|d| d.saving.is_none()) {
             break;
         }
@@ -55,9 +65,17 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     assert!(d.is_dirty(), "not clean: b.txt does not hold the text");
     assert_ne!(d.disk_text, Some(ferrum::docs::TextIdent::of(d.buffer.rope())), "never clean 'as a fact' for a path that does not hold it");
     assert_eq!(on_b, b"base\n", "its file holds the old bytes");
-    assert!(a.exists(), "the saved text went to the old name, recreated (left as it is)");
     assert!(!saved_event, "no Saved event for the new path");
-    assert!(elsewhere, "the save is reported as written elsewhere");
+    match kept {
+        Some(k) => {
+            assert!(!a.exists(), "nothing was created at the name the file was renamed away from");
+            assert_eq!(std::fs::read_to_string(&k).unwrap(), format!("{big}base\n"), "the text of the save is kept in {}", k.display());
+        }
+        None => {
+            assert!(elsewhere, "the save is reported as written elsewhere");
+            assert!(a.exists());
+        }
+    }
 }
 
 fn journal_cfg() -> ferrum::journal::Config {

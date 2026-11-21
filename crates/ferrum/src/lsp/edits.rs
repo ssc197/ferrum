@@ -178,6 +178,9 @@ pub struct EditJob {
     waiting_open: Option<(HostPath, Instant)>,
     /// A resource operation running on a worker (and its description).
     waiting_op: Option<(OpReply, String, Instant)>,
+    /// A rename waiting for the lanes of the documents it moves (its move-book ticket, the
+    /// deadline): the file is renamed only once a save of it that is being written is done.
+    move_wait: Option<(u64, Instant)>,
     applied_texts: Vec<AppliedText>,
     done_ops: Vec<String>,
     errors: Vec<String>,
@@ -523,6 +526,7 @@ pub fn apply_workspace_edit_at(
         load_deadline: Instant::now() + OPEN_WAIT,
         waiting_open: None,
         waiting_op: None,
+        move_wait: None,
         applied_texts: Vec::new(),
         done_ops: Vec::new(),
         errors: Vec::new(),
@@ -926,8 +930,17 @@ fn roll_back(wb: &mut Workbench, job: &mut EditJob) {
     }
 }
 
+/// The job's rename is over (performed, skipped, failed, given up): its move-book entry goes
+/// and the lanes that waited for it go on.
+fn end_move(wb: &mut Workbench, job: &mut EditJob) {
+    if let Some((t, _)) = job.move_wait.take() {
+        wb.cancel_move(t);
+    }
+}
+
 /// Stop the job with `why`: roll back what it applied. Returns true (finished).
 fn fail(wb: &mut Workbench, job: &mut EditJob, why: String) -> bool {
+    end_move(wb, job);
     job.errors.push(why);
     roll_back(wb, job);
     true
@@ -1100,6 +1113,7 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                     Some((p, None)) => wb.host_files_deleted(&p),
                     None => {}
                 }
+                end_move(wb, job);
             }
             Ok(Err(e)) => {
                 job.waiting_op = None;
@@ -1122,6 +1136,26 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
     while let Some(step) = job.tail.front().cloned() {
         match step {
             Step::Res(op) => {
+                // A rename goes through the move book: it waits for the lanes of the open
+                // documents it moves (a save being written finishes first), bounded.
+                let renames = matches!(op, HostOp::Local(fsops::ResourceOp::Rename { .. }) | HostOp::Remote(ferrum_remote::RemoteResourceOp::Rename { .. }));
+                if renames && let [from, to, ..] = op.paths().as_slice() {
+                    let (t, deadline) = match job.move_wait {
+                        Some(w) => w,
+                        None => {
+                            let w = (wb.request_move(cx, from, to, crate::docs::lane::MoveExec::Lsp), Instant::now() + OP_WAIT);
+                            job.move_wait = Some(w);
+                            w
+                        }
+                    };
+                    if !wb.move_started(t) {
+                        if Instant::now() > deadline {
+                            let why = format!("{} did not start within {} s (the file is being saved)", describe_op(&op), OP_WAIT.as_secs());
+                            return fail(wb, job, why);
+                        }
+                        return false;
+                    }
+                }
                 job.tail.pop_front();
                 let what = describe_op(&op);
                 match op {

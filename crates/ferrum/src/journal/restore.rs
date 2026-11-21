@@ -128,6 +128,12 @@ pub fn segments(dir: &Path) -> (Vec<SegFile>, usize) {
             locked += 1;
             continue; // a live session (this process or another) holds it
         }
+        // Opened, then locked — in between another window may have deleted
+        // (or replaced) the journal it held: what we locked is then no journal of this
+        // folder any more. Only a file the path still names is recovery data here.
+        if !super::writer::still_named(&f, &p) {
+            continue;
+        }
         // An unlocked `.fjl.part` (a start killed before its rename) holding a header and
         // text is recovery data like any journal; one holding no text is left to the scan's
         // cleanup (never classified or removed here).
@@ -462,6 +468,21 @@ pub fn recover_dir_claimed(dir: &Path, disk: Option<&[u8]>, max_bytes: u64, base
         // No op at all in the journal, read completely and without damage: no unsaved work.
         let no_work = r.rec.ops_after_base == 0 && lossless;
         let nothing = Nothing::from_recovery(&r.rec);
+        // An Untitled document that was typed into and emptied again has no
+        // unsaved TEXT (its result equals an empty document), but it has history: restored
+        // in place — empty, its ops replayed, so the text is one Undo away as it was before
+        // the crash. (Read completely and without damage; never one that was closed.)
+        let emptied_untitled = r.rec.status == RecoveryStatus::NothingToRecover
+            && r.rebound_to.is_none()
+            && lossless
+            && r.rec.report.clean_close.is_none()
+            && !r.rec.ops.is_empty()
+            && r.rec.base.is_some()
+            && r.rec.header.as_ref().is_some_and(|h| h.untitled != 0 && h.path.is_empty() && h.copy_of == 0);
+        if emptied_untitled {
+            in_place.push(r);
+            continue;
+        }
         let d = match (&r.rebound_to, r.rec.status) {
             (_, RecoveryStatus::NothingToRecover) => match nothing {
                 Some(n) => Disposition::Empty(n),
@@ -948,6 +969,14 @@ fn successor_state(root: &Path, first: &ferrum_text::oplog::Successor, pred: u64
         if f.try_lock_shared().is_err() {
             return SuccessorState::Live;
         }
+        // Deleted (or replaced) between the open and the lock: like one that is not there.
+        if !super::writer::still_named(&f, &p) {
+            let _ = f.unlock();
+            if hop > 0 {
+                break;
+            }
+            return SuccessorState::Broken;
+        }
         let mut probe = [0u8; 1];
         if let Err(e) = (&f).read(&mut probe) {
             let _ = f.unlock();
@@ -1056,4 +1085,25 @@ pub fn rebuild(mut b: Buffer, r: &Recovery) -> Buffer {
     }
     b.break_undo_group();
     b
+}
+
+#[cfg(test)]
+mod f6_tests {
+    /// A journal opened by a scan, then deleted (or replaced) by the window
+    /// that held it, then locked by the scan: the lock succeeds on a file the path no longer
+    /// names — it is not recovery data of that folder. `segments` skips it.
+    #[test]
+    fn a_journal_deleted_between_open_and_lock_is_not_a_segment() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("0000000000000001-0000.fjl");
+        std::fs::write(&p, b"old journal").unwrap();
+        let f = ferrum_platform::private::open_private_read(&p).unwrap();
+        assert!(crate::journal::writer::still_named(&f, &p), "the path names the opened file");
+        // The owner deletes it and another journal takes the name.
+        std::fs::remove_file(&p).unwrap();
+        assert!(f.try_lock().is_ok(), "the lock on the deleted file succeeds");
+        assert!(!crate::journal::writer::still_named(&f, &p), "deleted: no longer named");
+        std::fs::write(&p, b"another journal").unwrap();
+        assert!(!crate::journal::writer::still_named(&f, &p), "replaced: the path names another file");
+    }
 }
