@@ -1,0 +1,530 @@
+//! Agents inside the distribution (protocol 5, capability `agents`).
+//!
+//! The editor on Windows keeps the ACP client, the bridges and the UI; THIS side owns
+//! everything that touches the agent's file system or processes:
+//!
+//! * [`AgentHost`] (`OpenAgentHost`, one per window): program resolution in the distro's
+//!   login `PATH` with the program policy (absolute entries only, Windows interop entries
+//!   dropped, never inside the workspace), status / feature probes in a neutral directory,
+//!   the project-configuration scan, folder snapshots and their differences, path facts for
+//!   the editor's policy, and bounded file reads inside the workspace roots. Every request
+//!   runs on a short-lived thread (a scan can take seconds); the channel worker never blocks.
+//! * [`AgentChild`] (`OpenAgentChild`, one channel per agent process): the open message is
+//!   the spawn request. The server resolves the program ITSELF (the client names an agent
+//!   kind or a user-settings command, never a path it could not have got from here), runs
+//!   the project-configuration scan and compares it with the key the client accepted, and
+//!   spawns — one step on one thread, so nothing can change between the check and the
+//!   spawn. Then it relays stdin / stdout / stderr as opaque bytes and reports the exit.
+//!
+//! Containment: every agent runs under the agent reaper (this binary in
+//! `--ferrum-agent-reaper` mode: a child subreaper with a parent-death signal), in its own
+//! process group, with the cgroup / sampled-tree containment of `ferrum_agent::contain`.
+//! The channel closing (the client's `Close`, a server shutdown, the client's pipe ending)
+//! kills the whole tree; the server is itself a child subreaper and kills every remaining
+//! descendant when it shuts down; when the server is killed, the reaper's parent-death
+//! signal takes the tree down.
+//!
+//! Energy: nothing here polls. Relay threads block in `read` / on a queue; an idle agent
+//! costs no wakeup on either side.
+
+use crate::conv::{np, rp};
+use crate::host::{Cx, Service};
+use ferrum_agent::bridge::paths::{FileView, NotRead, RootsFileView};
+use ferrum_agent::manifest::{self, Manifest};
+use ferrum_agent::policy::{FsProbe, PathRules, StdFs};
+use ferrum_agent::project_config::{self, LaunchProfile};
+use ferrum_agent::transport::{EnvSpec, SpawnSpec, SpawnTarget, Supervisor};
+use ferrum_remote_proto::msg::{self, AgentDiffW, AgentPathW, AgentProgramW, AgentStampW, Msg, code};
+use ferrum_remote_proto::wire::Bytes;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Bytes of stdin the client may have unacknowledged (see `AgentStdinAck`).
+pub const STDIN_WINDOW: usize = 256 * 1024;
+/// Largest stdout / stderr chunk in one message.
+const CHUNK: usize = 32 * 1024;
+/// Requests of one agent host channel running at once.
+const MAX_REQUESTS: usize = 8;
+/// Snapshots one channel keeps.
+const MAX_SLOTS: usize = 16;
+/// Differences sent for one snapshot comparison (more: `diff_cut`, the Review says so).
+const MAX_DIFF: usize = 20_000;
+/// Paths of one `AgentStat`.
+const MAX_STAT: usize = 4096;
+/// The probes a client may ask for (the agent CLIs' own help / version / status commands).
+const PROBES: &[&[&str]] = &[&["--help"], &["--version"], &["auth", "--help"], &["auth", "status", "--json"], &["login", "status"]];
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn home() -> PathBuf {
+    let h = crate::loginenv::vars().iter().find(|(k, _)| k == "HOME").map(|(_, v)| PathBuf::from(v)).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    h.filter(|h| h.is_absolute() && h.is_dir()).unwrap_or_else(std::env::temp_dir)
+}
+
+/// A program of the distro found by the program policy.
+pub struct Found {
+    pub path: PathBuf,
+    /// What is executed: the interpreter of an `env` script and its arguments, then the
+    /// script; or just the program.
+    pub launch: Vec<OsString>,
+    pub len: u64,
+    pub mtime: Option<(i64, u32)>,
+}
+
+/// Resolve a command among the distro's Linux programs: the login `PATH` without relative
+/// entries and without the Windows entries WSL interop appends, never inside `roots` (also
+/// after resolving links). `Err((refused, why))`.
+fn resolve_command(command: &str, roots: &[PathBuf]) -> Result<PathBuf, (bool, String)> {
+    use ferrum_platform::program::ResolveError;
+    use std::os::unix::fs::PermissionsExt;
+    let path = crate::loginenv::linux_only_path(&crate::loginenv::path(), &crate::env::automount_root());
+    let mut forbidden: Vec<String> = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+    forbidden.extend(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).map(|r| r.to_string_lossy().into_owned()));
+    // a relative PATH entry would resolve against the agent's working directory (a root)
+    let cwds = forbidden.clone();
+    let is_exec = |p: &str| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let found = ferrum_platform::program::resolve_unix(command, Some(&path), &cwds, &forbidden, &is_exec).map_err(|e| (matches!(e, ResolveError::Refused(_)), e.to_string()))?;
+    let real = std::fs::canonicalize(&found).map_err(|e| (false, format!("`{found}`: {e}")))?;
+    let real_s = real.to_string_lossy();
+    if let Some(r) = forbidden.iter().map(|r| r.trim_end_matches('/')).find(|r| !r.is_empty() && (real_s == *r || real_s.strip_prefix(r).is_some_and(|x| x.starts_with('/')))) {
+        return Err((true, format!("`{found}` resolves into the workspace folder `{r}`; refusing to run it")));
+    }
+    Ok(PathBuf::from(found))
+}
+
+/// Resolve an agent program (see [`resolve_command`]); a built-in name must be one the
+/// server knows. An `env` script's interpreter is resolved by the same policy.
+pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (bool, String)> {
+    let name = p.name.trim();
+    if name.is_empty() || name.contains('\0') {
+        return Err((true, "refused: empty program name".into()));
+    }
+    if !p.user_defined && !ferrum_agent::registry::BUILTIN_PROGRAMS.contains(&name) {
+        return Err((true, format!("refused: `{name}` is not a built-in agent program")));
+    }
+    let path = resolve_command(name, roots)?;
+    let resolve = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
+    let launch = match ferrum_agent::registry::resolve_interpreter(&path, roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))? {
+        Some((interp, pre)) => {
+            let mut v = vec![interp.into_os_string()];
+            v.extend(pre.into_iter().map(OsString::from));
+            v.push(path.clone().into_os_string());
+            v
+        }
+        None => vec![path.clone().into_os_string()],
+    };
+    let md = std::fs::metadata(&path).ok();
+    let mtime = md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| (d.as_secs() as i64, d.subsec_nanos()));
+    Ok(Found { len: md.map_or(0, |m| m.len()), mtime, path, launch })
+}
+
+/// The environment of agent processes and probes: the server's own with the captured login
+/// environment on top (the user's `PATH`, version managers, `SSH_AUTH_SOCK`), then `extra`.
+fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = crate::loginenv::vars().iter().filter(|(k, _)| !extra.iter().any(|(e, _)| e == k)).cloned().collect();
+    env.extend(extra.iter().cloned());
+    env
+}
+
+fn stamp_w(s: &manifest::Stamp) -> AgentStampW {
+    AgentStampW { len: s.len, mtime_ns: s.mtime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ctime_ns: s.ctime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ino: s.ino, mode: s.mode, kind: s.kind as u8 }
+}
+
+// ---------------------------------------------------------------- the agent host channel
+
+struct Shared {
+    root: PathBuf,
+    trusted: bool,
+    slots: Mutex<HashMap<u32, Arc<Manifest>>>,
+    running: AtomicUsize,
+    /// Requests answered (tests, diagnostics).
+    done: AtomicU64,
+}
+
+pub struct AgentHost {
+    sh: Arc<Shared>,
+}
+
+impl AgentHost {
+    pub fn open(o: msg::OpenAgentHost) -> Result<AgentHost, (u16, String)> {
+        let root = np(&o.root);
+        if !root.is_absolute() || !root.is_dir() {
+            return Err((code::NOT_FOUND, format!("{} is not a folder", root.display())));
+        }
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        Ok(AgentHost { sh: Arc::new(Shared { root, trusted: o.trusted, slots: Mutex::new(HashMap::new()), running: AtomicUsize::new(0), done: AtomicU64::new(0) }) })
+    }
+}
+
+fn answer(sh: &Shared, m: Msg) -> Msg {
+    let roots = std::slice::from_ref(&sh.root);
+    match m {
+        Msg::AgentResolve(q) => match resolve_program(&q.program, roots) {
+            Ok(f) => msg::AgentResolved { id: q.id, path: Some(rp(&f.path)), refused: false, error: String::new(), launch: f.launch.iter().map(|a| Bytes(a.as_bytes().to_vec())).collect(), len: f.len, mtime: f.mtime }.into(),
+            Err((refused, error)) => msg::AgentResolved { id: q.id, path: None, refused, error, launch: Vec::new(), len: 0, mtime: None }.into(),
+        },
+        Msg::AgentProbe(q) => {
+            let allowed = PROBES.iter().any(|p| p.len() == q.args.len() && p.iter().zip(&q.args).all(|(a, b)| a == b));
+            if !allowed {
+                return msg::Error { id: q.id, code: code::REFUSED, message: format!("refused: `{}` is not a probe Ferrum runs", q.args.join(" ")) }.into();
+            }
+            let ran = resolve_program(&q.program, roots).ok().and_then(|f| {
+                let (prog, pre) = f.launch.split_first()?;
+                let mut args: Vec<String> = pre.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                args.extend(q.args.iter().cloned());
+                let timeout = Duration::from_millis((q.timeout_ms as u64).clamp(1000, 30_000));
+                // in the user's home, never the workspace: agent CLIs read configuration from their cwd
+                ferrum_agent::registry::run_probe(Path::new(prog), &args, timeout, &agent_env(&[]), &home())
+            });
+            match ran {
+                Some((c, output)) => msg::AgentProbeDone { id: q.id, ran: true, code: c, output }.into(),
+                None => msg::AgentProbeDone { id: q.id, ran: false, code: -1, output: String::new() }.into(),
+            }
+        }
+        Msg::AgentScan(q) => {
+            let c = project_config::scan_with(&sh.root, &LaunchProfile { tag: q.tag }, project_config::MAX_WALK, project_config::MAX_TIME);
+            msg::AgentScanDone { id: q.id, json: c.to_json() }.into()
+        }
+        Msg::AgentSnapshot(q) => {
+            let m = Arc::new(manifest::snapshot(&sh.root, manifest::MAX_ENTRIES));
+            let before = q.compare.and_then(|s| lock(&sh.slots).get(&s).cloned());
+            let (mut diff, mut cut) = (Vec::new(), false);
+            if let Some(b) = &before {
+                let d = manifest::diff(&sh.root, b, &m);
+                cut = d.len() > MAX_DIFF;
+                diff = d
+                    .into_iter()
+                    .take(MAX_DIFF)
+                    .map(|d| AgentDiffW {
+                        path: rp(&d.path),
+                        change: match d.change {
+                            manifest::Change::Created => 0,
+                            manifest::Change::Modified => 1,
+                            manifest::Change::Deleted => 2,
+                        },
+                        dangerous: d.dangerous.unwrap_or("").to_string(),
+                        after: d.after.as_ref().map(stamp_w),
+                    })
+                    .collect();
+            }
+            let truncated = m.truncated || before.as_ref().is_some_and(|b| b.truncated);
+            let entries = m.entries.len() as u64;
+            let mut slots = lock(&sh.slots);
+            for f in &q.forget {
+                slots.remove(f);
+            }
+            if slots.len() >= MAX_SLOTS && !slots.contains_key(&q.slot) {
+                // the client forgot to drop one: the oldest slot number goes
+                if let Some(k) = slots.keys().min().copied() {
+                    slots.remove(&k);
+                }
+            }
+            slots.insert(q.slot, m);
+            msg::AgentSnapshotDone { id: q.id, entries, truncated, compared: before.is_some(), diff, diff_cut: cut }.into()
+        }
+        Msg::AgentStat(q) => {
+            if q.paths.len() > MAX_STAT {
+                return msg::Error { id: q.id, code: code::TOO_LARGE, message: format!("more than {MAX_STAT} paths") }.into();
+            }
+            let facts = q
+                .paths
+                .iter()
+                .map(|p| {
+                    let p = np(p);
+                    let stamp = manifest::stamp_of(&p).as_ref().map(stamp_w);
+                    if !p.is_absolute() {
+                        return AgentPathW { real: None, error: format!("`{}` is not an absolute path", p.display()), exists: false, is_symlink: false, is_dir: false, hard_links: 0, len: 0, stamp: None };
+                    }
+                    match StdFs.locate(&p, PathRules::Host) {
+                        Ok(l) => AgentPathW {
+                            real: Some(rp(&l.real)),
+                            error: String::new(),
+                            exists: l.meta.is_some(),
+                            is_symlink: l.meta.is_some_and(|m| m.is_symlink),
+                            is_dir: l.meta.is_some_and(|m| m.is_dir),
+                            hard_links: l.meta.map_or(0, |m| m.hard_links),
+                            len: l.meta.map_or(0, |m| m.len),
+                            stamp,
+                        },
+                        Err(error) => AgentPathW { real: None, error, exists: false, is_symlink: false, is_dir: false, hard_links: 0, len: 0, stamp },
+                    }
+                })
+                .collect();
+            msg::AgentStatDone { id: q.id, facts }.into()
+        }
+        Msg::AgentRead(q) => {
+            // only inside this channel's folder, whatever roots the client names
+            let roots: Vec<PathBuf> = q.roots.iter().map(np).filter(|r| r.starts_with(&sh.root) || std::fs::canonicalize(r).is_ok_and(|c| c.starts_with(&sh.root))).collect();
+            match RootsFileView.read(&roots, &np(&q.path), q.max.min(8 << 20)) {
+                Ok(text) => msg::AgentReadDone { id: q.id, kind: 0, text, why: String::new() }.into(),
+                Err(NotRead::Missing) => msg::AgentReadDone { id: q.id, kind: 2, text: String::new(), why: NotRead::Missing.why() }.into(),
+                Err(e) => msg::AgentReadDone { id: q.id, kind: 1, text: String::new(), why: e.why() }.into(),
+            }
+        }
+        other => match other.request_id() {
+            Some(id) => msg::Error { id, code: code::UNSUPPORTED, message: format!("{} is not an agent host request", other.name()) }.into(),
+            None => msg::Error { id: 0, code: code::INVALID, message: "not a request".into() }.into(),
+        },
+    }
+}
+
+impl Service for AgentHost {
+    fn on_msg(&mut self, cx: &Cx, m: Msg) {
+        let Some(id) = m.request_id() else { return };
+        if matches!(m, Msg::Cancel(_)) {
+            return;
+        }
+        // No probe, scan, snapshot or read for a folder the client has not marked trusted.
+        if !self.sh.trusted {
+            cx.error(id, code::REFUSED, format!("refused: the folder {} is not trusted", self.sh.root.display()));
+            return;
+        }
+        if self.sh.running.load(Ordering::SeqCst) >= MAX_REQUESTS {
+            cx.error(id, code::BUSY, "too many agent requests at once");
+            return;
+        }
+        self.sh.running.fetch_add(1, Ordering::SeqCst);
+        let (sh, link, chan) = (self.sh.clone(), cx.link.clone(), cx.chan);
+        let spawned = std::thread::Builder::new().name("ferrum-agent-req".into()).spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&sh, m)));
+            let out = r.unwrap_or_else(|p| msg::Error { id, code: code::PANIC, message: format!("the request panicked: {}", crate::host::panic_text(&*p)) }.into());
+            sh.running.fetch_sub(1, Ordering::SeqCst);
+            sh.done.fetch_add(1, Ordering::Relaxed);
+            link.send(chan, &out);
+        });
+        if spawned.is_err() {
+            self.sh.running.fetch_sub(1, Ordering::SeqCst);
+            cx.error(id, code::BUSY, "cannot start a thread");
+        }
+    }
+
+    fn on_wake(&mut self, _cx: &Cx) {}
+}
+
+// ---------------------------------------------------------------- one agent process
+
+struct ExitState {
+    info: Mutex<Option<(Option<i32>, Option<i32>)>>,
+    cv: Condvar,
+}
+
+pub struct AgentChild {
+    sup: Arc<dyn Supervisor>,
+    /// To the stdin writer thread; `None` once closed.
+    stdin: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    /// Bytes handed to the writer thread and not yet written (bounded by the protocol).
+    pending_in: Arc<AtomicUsize>,
+    killed: Arc<AtomicBool>,
+    pid: u32,
+}
+
+impl AgentChild {
+    /// Resolve, check the gate, spawn: one step, on the channel's worker thread (it lives as
+    /// long as the channel, i.e. as the child: the reaper's parent-death signal is bound to
+    /// the spawning thread).
+    pub fn open(cx: &Cx, o: msg::OpenAgentChild) -> Result<AgentChild, (u16, String)> {
+        let refuse = |cx: &Cx, gate: bool, message: String| -> (u16, String) {
+            cx.send(msg::AgentRefused { gate, message: message.clone() });
+            (code::REFUSED, message)
+        };
+        if !o.trusted {
+            return Err(refuse(cx, false, "refused: the folder is not trusted".into()));
+        }
+        let root = np(&o.root);
+        let Ok(root) = std::fs::canonicalize(&root).and_then(|r| if r.is_dir() { Ok(r) } else { Err(std::io::Error::other("not a folder")) }) else {
+            return Err(refuse(cx, false, format!("{} is not a folder", root.display())));
+        };
+        let cwd = np(&o.cwd);
+        let cwd_ok = cwd.is_absolute() && std::fs::canonicalize(&cwd).is_ok_and(|c| c.is_dir() && c.starts_with(&root));
+        if !cwd_ok {
+            return Err(refuse(cx, false, format!("refused: the working directory {} is not a folder inside {}", cwd.display(), root.display())));
+        }
+        if o.args.iter().any(|a| a.0.contains(&0)) || o.env.iter().any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0')) {
+            return Err(refuse(cx, false, "refused: an argument or environment variable is malformed".into()));
+        }
+        let roots = std::slice::from_ref(&root);
+        // The server starts only what it resolves itself, now.
+        let found = match resolve_program(&o.program, roots) {
+            Ok(f) => f,
+            Err((_, why)) => return Err(refuse(cx, false, why)),
+        };
+        if let Some(e) = &o.expect
+            && np(e) != found.path
+        {
+            return Err(refuse(cx, false, format!("refused: `{}` now resolves to {}, not to {} as when it was detected; check the installed agents again", o.program.name, found.path.display(), np(e).display())));
+        }
+        let mut env_extra: Vec<(String, String)> = Vec::new();
+        for (var, p) in &o.env_programs {
+            if let Ok(f) = resolve_program(p, roots) {
+                env_extra.push((var.clone(), f.path.to_string_lossy().into_owned()));
+            }
+        }
+        env_extra.extend(o.env.iter().cloned());
+        // The project-configuration gate: a fresh scan compared with what the user accepted,
+        // right here, right before the spawn (same thread, nothing in between).
+        let mut used_once = false;
+        if let Some(g) = &o.gate {
+            let accepted = match &g.accepted {
+                Some(Bytes(b)) => match <[u8; 32]>::try_from(b.as_slice()) {
+                    Ok(k) => Some(k),
+                    Err(_) => return Err(refuse(cx, true, format!("{}: the accepted key is malformed", project_config::GATE_CHANGED))),
+                },
+                None => None,
+            };
+            let scan = project_config::scan_with(&root, &LaunchProfile { tag: g.tag.clone() }, project_config::MAX_WALK, project_config::MAX_TIME);
+            let (ok, once) = project_config::decide(&scan, accepted, g.once);
+            if !ok {
+                return Err(refuse(cx, true, project_config::SpawnGate::refusal()));
+            }
+            used_once = once;
+        }
+        let (program, pre) = found.launch.split_first().expect("launch is never empty");
+        let mut args: Vec<OsString> = pre.to_vec();
+        args.extend(o.args.iter().map(|a| OsString::from_vec(a.0.clone())));
+        let spec = SpawnSpec {
+            program: PathBuf::from(program),
+            args,
+            env: EnvSpec { inherit: true, set: agent_env(&env_extra).into_iter().map(|(k, v)| (k.into(), v.into())).collect(), remove: vec![] },
+            cwd,
+            target: SpawnTarget::Local,
+            reaper: std::env::current_exe().ok(),
+        };
+        let t = match ferrum_agent::transport::spawn_local(&spec) {
+            Ok(t) => t,
+            Err(e) => return Err(refuse(cx, false, format!("{e:#}"))),
+        };
+        let ferrum_agent::transport::Transport { mut reader, mut writer, stderr, supervisor } = t;
+        let sup = supervisor.expect("a local child has a supervisor");
+        let pid = sup.pid().unwrap_or(0);
+        cx.send(msg::AgentStarted { pid, cgroup: ferrum_agent::contain::cgroup_status().is_some(), program: rp(&found.path) });
+        if used_once {
+            cx.send(msg::AgentGateUsed {});
+        }
+        let exit = Arc::new(ExitState { info: Mutex::new(None), cv: Condvar::new() });
+        let killed = Arc::new(AtomicBool::new(false));
+        // exit: wait (never polling), then reap (which kills what is left of the tree)
+        {
+            let (sup, exit) = (sup.clone(), exit.clone());
+            let _ = std::thread::Builder::new().name("agent-wait".into()).spawn(move || {
+                sup.wait_exit();
+                let i = sup.reap();
+                *lock(&exit.info) = Some((i.code, i.signal));
+                exit.cv.notify_all();
+            });
+        }
+        // stderr: relayed, bounded like stdout
+        let err_done = Arc::new((Mutex::new(false), Condvar::new()));
+        if let Some(mut err) = stderr {
+            let (link, chan, done) = (cx.link.clone(), cx.chan, err_done.clone());
+            let _ = std::thread::Builder::new().name("agent-err".into()).spawn(move || {
+                let mut buf = vec![0u8; CHUNK / 2];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 || !link.send_blocking(chan, &msg::AgentStderr { data: Bytes(buf[..n].to_vec()) }.into()) {
+                        break;
+                    }
+                }
+                *lock(&done.0) = true;
+                done.1.notify_all();
+            });
+        } else {
+            *lock(&err_done.0) = true;
+        }
+        // stdout: raw chunks; a client that does not consume stops this thread (and then the
+        // child, whose pipe fills) after one window
+        {
+            let (link, chan, exit) = (cx.link.clone(), cx.chan, exit.clone());
+            let _ = std::thread::Builder::new().name("agent-out".into()).spawn(move || {
+                let mut buf = vec![0u8; CHUNK];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 || !link.send_blocking(chan, &msg::AgentStdout { data: Bytes(buf[..n].to_vec()) }.into()) {
+                        break;
+                    }
+                }
+                // EOF: the exit status (the waiter reaps, which ends every other holder of
+                // the pipes), then what stderr still had, then the exit
+                let mut g = lock(&exit.info);
+                while g.is_none() {
+                    g = exit.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                let (c, s) = g.unwrap_or((None, None));
+                drop(g);
+                let d = lock(&err_done.0);
+                let _ = err_done.1.wait_timeout_while(d, Duration::from_secs(1), |done| !*done);
+                link.send(chan, &msg::AgentExit { code: c, signal: s }.into());
+            });
+        }
+        // stdin: its own thread and queue; the client holds at most STDIN_WINDOW unacknowledged
+        let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let pending_in = Arc::new(AtomicUsize::new(0));
+        {
+            let (link, chan, pending) = (cx.link.clone(), cx.chan, pending_in.clone());
+            let _ = std::thread::Builder::new().name("agent-in".into()).spawn(move || {
+                while let Ok(b) = rx.recv() {
+                    let ok = writer.write_all(&b).and_then(|_| writer.flush()).is_ok();
+                    pending.fetch_sub(b.len(), Ordering::SeqCst);
+                    if !ok {
+                        break;
+                    }
+                    link.send(chan, &msg::AgentStdinAck { bytes: b.len() as u32 }.into());
+                }
+                // the queue closed (or the pipe broke): dropping `writer` is the child's EOF
+            });
+        }
+        Ok(AgentChild { sup, stdin: Some(tx), pending_in, killed, pid })
+    }
+
+
+    fn kill(&mut self) {
+        self.stdin = None;
+        if !self.killed.swap(true, Ordering::SeqCst) {
+            self.sup.kill();
+        }
+    }
+}
+
+impl Service for AgentChild {
+    fn on_msg(&mut self, _cx: &Cx, m: Msg) {
+        match m {
+            Msg::AgentStdin(i) => {
+                let n = i.data.0.len();
+                // a client that ignores the window does not make the server buffer for it
+                if self.pending_in.load(Ordering::SeqCst) + n > 4 * STDIN_WINDOW {
+                    log::warn!("agent child {}: stdin beyond the window; stopping it", self.pid);
+                    self.kill();
+                    return;
+                }
+                if let Some(tx) = &self.stdin {
+                    self.pending_in.fetch_add(n, Ordering::SeqCst);
+                    if tx.send(i.data.0).is_err() {
+                        self.pending_in.fetch_sub(n, Ordering::SeqCst);
+                    }
+                }
+            }
+            Msg::AgentStdinClose(_) => self.stdin = None,
+            Msg::AgentKill(_) => self.kill(),
+            _ => {}
+        }
+    }
+
+    fn on_wake(&mut self, _cx: &Cx) {}
+
+    /// The channel closes (the client's `Close`, a shutdown, the pipe ended): the whole
+    /// tree dies now.
+    fn shutdown(&mut self, _cx: &Cx) {
+        self.kill();
+    }
+}
+
+impl Drop for AgentChild {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}

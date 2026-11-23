@@ -23,6 +23,7 @@
 //! proxy fails its pending work and reports `dead()`. Nothing reconnects silently:
 //! [`Connection::reconnect`] starts a new server, and the app recreates its proxies.
 
+pub mod agent;
 pub mod bootstrap;
 pub mod conn;
 pub mod docs;
@@ -34,6 +35,7 @@ pub mod term;
 pub mod tree;
 pub mod watch;
 
+pub use agent::{ChildControl, ChildReader, ChildWriter, RemoteAgentHost, RemoteChild, RemoteProgram, SpawnRefused};
 pub use conn::{ConnEvent, ConnState, Connection, ServerInfo, SpawnSpec, wsl_args};
 pub use docs::{DiskStamp, DocEvent, RemoteDocs, RemoteResourceOp, ResourceApplied, SaveFailure, SaveGate};
 pub use ferrum_remote_proto::{RemotePath, msg::code, path};

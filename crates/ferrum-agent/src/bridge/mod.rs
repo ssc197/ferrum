@@ -115,11 +115,32 @@ pub struct BridgeOptions {
     /// The Codex bridge starts its one process when the connection starts (the app gates
     /// that start) and never restarts it.
     pub gate: Option<Arc<crate::project_config::SpawnGate>>,
+    /// Where the native processes run and how their host is asked (default: this machine).
+    pub host: HostSeams,
+}
+
+/// The seams to the host the native agent runs on (see [`crate::hostops`]). The default
+/// is this machine.
+#[derive(Clone, Default)]
+pub struct HostSeams {
+    /// Starts the native processes (`None`: [`crate::hostops::LocalSpawner`]).
+    pub spawner: Option<Arc<dyn crate::hostops::Spawner>>,
+    /// Runs the CLI feature probes (`None`: [`crate::registry::StdRunner`]).
+    pub runner: Option<Arc<dyn crate::registry::ProbeRunner + Send + Sync>>,
+    /// The host's path rules.
+    pub rules: crate::pathrules::PathRules,
 }
 
 impl std::fmt::Debug for BridgeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BridgeOptions").field("client_version", &self.client_version).field("claude", &self.claude).field("file_view", &self.file_view.is_some()).field("gate", &self.gate.is_some()).finish()
+        f.debug_struct("BridgeOptions")
+            .field("client_version", &self.client_version)
+            .field("claude", &self.claude)
+            .field("file_view", &self.file_view.is_some())
+            .field("gate", &self.gate.is_some())
+            .field("remote_spawner", &self.host.spawner.is_some())
+            .field("rules", &self.host.rules)
+            .finish()
     }
 }
 
@@ -581,10 +602,14 @@ pub fn bridge_transport_with_stats(
 /// [`crate::registry::spawn_spec`]; the bridge's launch args are applied here).
 pub fn spawn_native(kind: BridgeKind, spec: &SpawnSpec, opts: &BridgeOptions, max_line: usize) -> anyhow::Result<Transport> {
     if kind == BridgeKind::Claude {
-        return claude::spawn(spec, &opts.claude, opts.file_view.clone(), opts.gate.clone(), max_line);
+        return claude::spawn_on(spec, &opts.claude, opts.file_view.clone(), opts.gate.clone(), max_line, &opts.host);
     }
     let spec = native_spawn_spec(kind, spec.clone());
-    let t = crate::transport::spawn_local(&spec)?;
+    // One process per connection, started here: the app's gate decided this start; a
+    // remote host checks the gate again in the same step as the spawn.
+    let spawner = crate::hostops::spawner_or_local(opts.host.spawner.as_ref());
+    let gate = opts.gate.as_deref().filter(|_| opts.host.spawner.is_some());
+    let t = spawner.spawn(&spec, gate, &|| false).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(bridge_transport(t, kind.create(opts), max_line)?)
 }
 

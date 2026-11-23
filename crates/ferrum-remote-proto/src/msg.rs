@@ -563,6 +563,123 @@ record! {
     pub struct TermAck { seq: u64 }
 }
 
+// ---- agents (protocol 5, capability `agents`) ------------------------------------------------
+//
+// Two kinds of channels. The agent HOST channel (`OpenAgentHost`) answers requests about
+// the agent's file system and programs (resolve, probe, configuration scan, folder snapshot,
+// path facts, bounded file reads). An agent CHILD channel (`OpenAgentChild`) IS one agent
+// process: the open message is the spawn request (the server resolves the program itself,
+// re-runs the project-configuration scan and compares it with the accepted key in the same
+// step), then the channel carries the child's stdin / stdout / stderr as raw byte chunks and
+// its exit; closing the channel kills the child's process tree. The server never looks into
+// the bytes. Flow control is the channel's credit window: a client that stops reading stops
+// the child (its pipe fills); a child that stops reading stops the client's writer.
+
+record! {
+    /// Which agent program: a built-in agent's fixed name (`user_defined` false: the server
+    /// accepts only the names it knows) or the `command` of a user-defined agent, which
+    /// the client took from the USER settings layer (never a workspace's).
+    pub struct AgentProgramW { name: String, user_defined: bool }
+}
+record! {
+    /// The project-configuration decision the client holds for a spawn: the launch
+    /// profile's tag (part of the key), the accepted key (32 bytes) and whether a decision
+    /// that could not be remembered may be used once.
+    pub struct AgentGateW { tag: String, accepted: Option<Bytes>, once: bool }
+}
+record! {
+    /// One `lstat` identity (`ferrum_agent::manifest::Stamp`): `kind` is `f`, `l`, `d`, `o`.
+    pub struct AgentStampW { len: u64, mtime_ns: i64, ctime_ns: i64, ino: u64, mode: u32, kind: u8 }
+}
+record! {
+    /// Ground truth about one path: `real` = the longest existing prefix canonicalized plus
+    /// the rest (`error` when that failed); the other fields describe the path itself
+    /// (not following a final link).
+    pub struct AgentPathW {
+        real: Option<RemotePath>,
+        error: String,
+        exists: bool,
+        is_symlink: bool,
+        is_dir: bool,
+        hard_links: u64,
+        len: u64,
+        stamp: Option<AgentStampW>,
+    }
+}
+record! {
+    /// `change`: 0 created, 1 modified, 2 deleted. `dangerous`: why (empty: it is not).
+    pub struct AgentDiffW { path: RemotePath, change: u8, dangerous: String, after: Option<AgentStampW> }
+}
+
+record! { pub struct OpenAgentHost { root: RemotePath, trusted: bool } }
+record! {
+    pub struct OpenAgentChild {
+        program: AgentProgramW,
+        /// The path the client was shown at detection: a different resolution now is refused.
+        expect: Option<RemotePath>,
+        args: Vec<Bytes>,
+        env: Vec<(String, String)>,
+        /// Environment variables set to the resolved path of another program.
+        env_programs: Vec<(String, AgentProgramW)>,
+        cwd: RemotePath,
+        root: RemotePath,
+        trusted: bool,
+        gate: Option<AgentGateW>,
+    }
+}
+record! { pub struct AgentResolve { id: u64, program: AgentProgramW } }
+record! {
+    /// `launch`: the argv prefix the server starts it with (the interpreter of an `env`
+    /// script, its arguments, the script; or just the program). `len` / `mtime`: identity
+    /// of the binary (probe cache key).
+    pub struct AgentResolved { id: u64, path: Option<RemotePath>, refused: bool, error: String, launch: Vec<Bytes>, len: u64, mtime: Option<(i64, u32)> }
+}
+record! { pub struct AgentProbe { id: u64, program: AgentProgramW, args: Vec<String>, timeout_ms: u32 } }
+record! { pub struct AgentProbeDone { id: u64, ran: bool, code: i32, output: String } }
+record! { pub struct AgentScan { id: u64, tag: String } }
+record! { pub struct AgentScanDone { id: u64, json: String } }
+record! {
+    /// Snapshot the channel's root into `slot`; with `compare`, also answer the differences
+    /// from that earlier slot; `forget`: slots to drop afterwards.
+    pub struct AgentSnapshot { id: u64, slot: u32, compare: Option<u32>, forget: Vec<u32> }
+}
+record! {
+    pub struct AgentSnapshotDone { id: u64, entries: u64, truncated: bool, compared: bool, diff: Vec<AgentDiffW>, diff_cut: bool }
+}
+record! { pub struct AgentStat { id: u64, paths: Vec<RemotePath> } }
+record! { pub struct AgentStatDone { id: u64, facts: Vec<AgentPathW> } }
+record! { pub struct AgentRead { id: u64, roots: Vec<RemotePath>, path: RemotePath, max: u64 } }
+record! {
+    /// `kind`: 0 read (`text`), 1 refused (outside the roots, not a regular file, too
+    /// large: `why`), 2 missing / unreadable (`why`).
+    pub struct AgentReadDone { id: u64, kind: u8, text: String, why: String }
+}
+record! { pub struct AgentStarted { pid: u32, cgroup: bool, program: RemotePath } }
+record! {
+    /// The spawn did not happen. `gate`: the project configuration is not the accepted one
+    /// (or could not be checked).
+    pub struct AgentRefused { gate: bool, message: String }
+}
+record! { pub struct AgentStdin { data: Bytes } }
+record! { pub struct AgentStdinClose {} }
+record! {
+    /// The child took `bytes` more of its input: the client may send that much again (it
+    /// never has more than `STDIN_WINDOW` bytes unacknowledged, so a child that stops reading
+    /// stops the client's writer and nothing queues without bound on the server).
+    pub struct AgentStdinAck { bytes: u32 }
+}
+record! { pub struct AgentStdout { data: Bytes } }
+record! { pub struct AgentStderr { data: Bytes } }
+record! {
+    /// The child exited and all of its output was sent before this.
+    pub struct AgentExit { code: Option<i32>, signal: Option<i32> }
+}
+record! { pub struct AgentKill {} }
+record! {
+    /// Sent right after `AgentStarted` when the spawn used up the once-only decision.
+    pub struct AgentGateUsed {}
+}
+
 impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
     fn put(&self, w: &mut Vec<u8>) {
         self.0.put(w);
@@ -691,6 +808,8 @@ messages! {
     0x0107 => OpenGit,
     0x0108 => OpenLsp,
     0x0109 => OpenTerminal,
+    0x010A => OpenAgentHost,
+    0x010B => OpenAgentChild,
     0x0110 => Opened,
 
     0x8201 => DocLoad,
@@ -777,6 +896,29 @@ messages! {
     0x0920 => TermFrame,
     0x0921 => TermEvents,
     0x0922 => TermAck,
+
+    0x8A01 => AgentResolve,
+    0x0A02 => AgentResolved,
+    0x8A03 => AgentProbe,
+    0x0A04 => AgentProbeDone,
+    0x8A05 => AgentScan,
+    0x0A06 => AgentScanDone,
+    0x8A07 => AgentSnapshot,
+    0x0A08 => AgentSnapshotDone,
+    0x8A09 => AgentStat,
+    0x0A0A => AgentStatDone,
+    0x8A0B => AgentRead,
+    0x0A0C => AgentReadDone,
+    0x0A10 => AgentStarted,
+    0x0A11 => AgentRefused,
+    0x0A12 => AgentStdin,
+    0x0A13 => AgentStdinClose,
+    0x0A14 => AgentStdout,
+    0x0A15 => AgentStderr,
+    0x0A16 => AgentExit,
+    0x0A17 => AgentKill,
+    0x0A18 => AgentGateUsed,
+    0x0A19 => AgentStdinAck,
 }
 
 impl Msg {

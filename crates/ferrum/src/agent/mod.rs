@@ -557,7 +557,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) });
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone() };
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: Default::default() };
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
         }
         registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),

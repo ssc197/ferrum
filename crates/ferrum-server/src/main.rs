@@ -12,6 +12,8 @@
 // The server is a Linux program; on other targets it only builds (so `cargo check
 // --workspace` works on the Windows client machine) and refuses to run.
 #[cfg(unix)]
+mod agent;
+#[cfg(unix)]
 mod conv;
 #[cfg(unix)]
 mod env;
@@ -74,6 +76,13 @@ fn main() {
         Some("--printenv") => {
             loginenv::print_env();
             return;
+        }
+        // Internal: the agent reaper (`ferrum_agent::transport::reaper_main`): this binary
+        // as the parent of one agent process tree (see `agent.rs`).
+        #[cfg(unix)]
+        Some(ferrum_agent::transport::REAPER_ARG) => {
+            let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+            ferrum_agent::transport::reaper_main(&rest);
         }
         Some("--stdio") => {}
         _ => {

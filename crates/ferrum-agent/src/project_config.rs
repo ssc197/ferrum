@@ -174,6 +174,91 @@ impl ProjectConfig {
     pub fn key_hex(&self) -> Option<String> {
         self.key.map(|k| hex(&k))
     }
+
+    /// The scan as JSON (a scan made on a remote host travels like this; both ends run
+    /// this code).
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "findings": self.findings.iter().map(|f| serde_json::json!({"file": f.file, "kind": f.kind.name(), "outside": f.outside, "lines": f.lines})).collect::<Vec<_>>(),
+            "key": self.key_hex(),
+            "failures": self.failures,
+            "walkStopped": self.walk_stopped,
+            "walked": self.walked,
+            "skipped": self.skipped,
+        })
+        .to_string()
+    }
+
+    /// [`Self::to_json`] back. Anything that does not parse completely is a scan that
+    /// failed CLOSED (no key, the reason as a failure): never "nothing found".
+    pub fn from_json(text: &str) -> ProjectConfig {
+        let closed = |why: &str| ProjectConfig { failures: vec![format!("the scan result of the remote host could not be read ({why})")], ..Default::default() };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return closed("not JSON") };
+        let strings = |k: &str| -> Option<Vec<String>> { v.get(k)?.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect() };
+        let mut findings = Vec::new();
+        let Some(list) = v.get("findings").and_then(|f| f.as_array()) else { return closed("no findings list") };
+        for f in list {
+            let (Some(file), Some(kind), Some(outside), Some(lines)) = (
+                f.get("file").and_then(|x| x.as_str()),
+                f.get("kind").and_then(|x| x.as_str()).and_then(Kind::from_name),
+                f.get("outside").and_then(|x| x.as_bool()),
+                f.get("lines").and_then(|x| x.as_array()).and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<String>>>()),
+            ) else {
+                return closed("a finding is malformed");
+            };
+            findings.push(Finding { file: file.to_string(), kind, outside, lines });
+        }
+        let key = match v.get("key") {
+            Some(serde_json::Value::Null) | None => None,
+            Some(k) => match k.as_str().and_then(unhex32) {
+                Some(k) => Some(k),
+                None => return closed("the key is malformed"),
+            },
+        };
+        let (Some(failures), Some(skipped)) = (strings("failures"), strings("skipped")) else { return closed("a list is malformed") };
+        ProjectConfig {
+            findings,
+            key,
+            failures,
+            walk_stopped: v.get("walkStopped").and_then(|x| x.as_str()).map(str::to_string),
+            walked: v.get("walked").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            skipped,
+        }
+    }
+}
+
+/// 64 hex digits -> 32 bytes.
+pub fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+impl Kind {
+    const NAMES: [(Kind, &'static str); 9] = [
+        (Kind::ClaudeSettings, "claudeSettings"),
+        (Kind::ClaudeMcp, "claudeMcp"),
+        (Kind::ClaudeHook, "claudeHook"),
+        (Kind::ClaudeInstructions, "claudeInstructions"),
+        (Kind::ClaudeItems, "claudeItems"),
+        (Kind::Codex, "codex"),
+        (Kind::AgentsInstructions, "agentsInstructions"),
+        (Kind::AgentsDir, "agentsDir"),
+        (Kind::McpScript, "mcpScript"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(k, _)| *k == self).map(|(_, n)| *n).unwrap_or("claudeItems")
+    }
+
+    pub fn from_name(n: &str) -> Option<Kind> {
+        Self::NAMES.iter().find(|(_, x)| *x == n).map(|(k, _)| *k)
+    }
 }
 
 /// What the agent's launch switches off (part of the key: a change asks again).
@@ -854,7 +939,6 @@ pub const GATE_CHANGED: &str = "The folder's agent configuration changed since y
 /// connection. Never "spawn first, ask later": a refused spawn does not happen, and the
 /// operation that wanted it fails with an error containing [`GATE_CHANGED`] (the app asks
 /// again).
-#[derive(Debug)]
 pub struct SpawnGate {
     root: PathBuf,
     profile: LaunchProfile,
@@ -874,6 +958,32 @@ pub struct SpawnGate {
     /// Thread CPU time of the last scan, microseconds (where measurable), and its wall time.
     pub last_scan_cpu_us: std::sync::atomic::AtomicU64,
     pub last_scan_wall_us: std::sync::atomic::AtomicU64,
+    /// How the folder is scanned: `None` = this machine ([`scan_with`]); a remote host's
+    /// scanner runs the same scan there.
+    scanner: Option<std::sync::Arc<ScanFn>>,
+}
+
+/// A project-configuration scanner (root, launch profile) -> scan. Blocking.
+pub type ScanFn = dyn Fn(&Path, &LaunchProfile) -> ProjectConfig + Send + Sync;
+
+/// The gate's rule, on any host: may a process start for `scan`, given what the user
+/// accepted (`accepted`: the remembered key; `once`: a decision about a scan that could not
+/// be remembered may be used one time)? Returns (allowed, the once-only decision was used).
+pub fn decide(scan: &ProjectConfig, accepted: Option<[u8; 32]>, once: bool) -> (bool, bool) {
+    if scan.is_empty() {
+        return (true, false);
+    }
+    match (scan.key, accepted) {
+        (Some(k), Some(a)) => (k == a, false),
+        (None, _) => (once, once),
+        (Some(_), None) => (false, false),
+    }
+}
+
+impl std::fmt::Debug for SpawnGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnGate").field("root", &self.root).field("profile", &self.profile).field("remote_scanner", &self.scanner.is_some()).finish()
+    }
 }
 
 impl SpawnGate {
@@ -888,7 +998,41 @@ impl SpawnGate {
             refused: std::sync::atomic::AtomicU64::new(0),
             last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
             last_scan_wall_us: std::sync::atomic::AtomicU64::new(0),
+            scanner: None,
         }
+    }
+
+    /// A gate whose scans run through `scanner` (the folder is on another host).
+    pub fn with_scanner(root: PathBuf, profile: LaunchProfile, scanner: std::sync::Arc<ScanFn>) -> SpawnGate {
+        SpawnGate { scanner: Some(scanner), ..SpawnGate::new(root, profile) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// For a host that scans, compares and spawns in ONE step (a remote host: the check
+    /// and the spawn must not be two round trips): what the user accepted, to send along
+    /// with the spawn request — (the remembered key, whether an unremembered decision may
+    /// be used once). Follow with [`Self::settle`].
+    pub fn ticket(&self) -> (Option<[u8; 32]>, bool) {
+        self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (*self.accepted.lock().unwrap_or_else(|e| e.into_inner()), self.once.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The outcome of the step [`Self::ticket`] was sent with.
+    pub fn settle(&self, used_once: bool, refused: bool) {
+        if used_once {
+            self.once.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if refused {
+            self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The text of a refusal (contains [`GATE_CHANGED`]).
+    pub fn refusal() -> String {
+        format!("{GATE_CHANGED} (or it could not be checked): nothing was started.")
     }
 
     pub fn profile(&self) -> &LaunchProfile {
@@ -927,7 +1071,10 @@ impl SpawnGate {
     fn verdict(&self, consume: bool) -> Result<(), String> {
         self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (cpu0, wall0) = (ferrum_platform::process::thread_cpu_ns(), Instant::now());
-        let c = scan_with(&self.root, &self.profile, MAX_WALK, MAX_TIME);
+        let c = match &self.scanner {
+            Some(f) => f(&self.root, &self.profile),
+            None => scan_with(&self.root, &self.profile, MAX_WALK, MAX_TIME),
+        };
         let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
         self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);
         self.last_scan_wall_us.store(wall0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -945,7 +1092,7 @@ impl SpawnGate {
             return Ok(());
         }
         self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Err(format!("{GATE_CHANGED} (or it could not be checked): nothing was started."))
+        Err(Self::refusal())
     }
 }
 

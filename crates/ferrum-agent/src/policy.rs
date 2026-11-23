@@ -20,7 +20,9 @@
 //!   user's answers ([`Policy::grant`]) and the user settings ([`PolicyConfig::from_user_settings`]).
 
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+pub use crate::pathrules::PathRules;
 
 use serde_json::Value;
 
@@ -116,6 +118,9 @@ pub struct PolicyConfig {
     /// `/bin/sh -c` / `cmd /c` after an always-dangerous prompt). Default off.
     pub allow_shell_lines: bool,
     pub limits: Limits,
+    /// The path rules of the host the agent runs on ([`PathRules::Host`]: this machine;
+    /// a WSL window: [`PathRules::Posix`] whatever the editor runs on).
+    pub rules: PathRules,
 }
 
 impl PolicyConfig {
@@ -161,6 +166,34 @@ pub trait FsProbe {
     fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf>;
     /// `symlink_metadata` (not following a final link).
     fn meta(&self, p: &Path) -> Option<FsMeta>;
+    /// Ground truth about `p` in one step: its own metadata and its real location (the
+    /// longest existing prefix canonicalized, plus the rest). The default walks up with
+    /// [`FsProbe::meta`] / [`FsProbe::canonicalize`]; a remote host answers it in one
+    /// round trip (and its probe never walks on the UI thread).
+    fn locate(&self, p: &Path, rules: PathRules) -> Result<Located, String> {
+        let meta = self.meta(p);
+        let mut existing = p.to_path_buf();
+        let mut rest: Vec<String> = Vec::new();
+        while self.meta(&existing).is_none() {
+            let (Some(name), Some(parent)) = (rules.file_name(&existing), rules.parent(&existing)) else { break };
+            rest.push(name);
+            existing = parent;
+        }
+        let mut real = self.canonicalize(&existing).map_err(|e| format!("`{}`: {e}", existing.display()))?;
+        for r in rest.iter().rev() {
+            real = rules.join(&real, r);
+        }
+        Ok(Located { meta, real })
+    }
+}
+
+/// What [`FsProbe::locate`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    /// The path's own metadata (`None`: it does not exist).
+    pub meta: Option<FsMeta>,
+    /// Its real location.
+    pub real: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -362,32 +395,15 @@ impl Policy {
 
     /// Resolve a requested path to its ground truth.
     pub fn resolve(&self, fs: &dyn FsProbe, requested: &Path) -> Result<PathFacts, String> {
-        if !requested.is_absolute() {
+        let rules = self.cfg.rules;
+        if !rules.is_absolute(requested) {
             return Err(format!("`{}` is not an absolute path", requested.display()));
         }
-        if requested.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        if rules.has_dot_components(requested) {
             return Err(format!("`{}` contains `.` or `..` components", requested.display()));
         }
-        let meta = fs.meta(requested);
-        let mut existing = requested.to_path_buf();
-        let mut rest: Vec<std::ffi::OsString> = Vec::new();
-        while fs.meta(&existing).is_none() {
-            let Some(name) = existing.file_name() else { break };
-            rest.push(name.to_os_string());
-            if !existing.pop() {
-                break;
-            }
-        }
-        let mut real = fs.canonicalize(&existing).map_err(|e| format!("`{}`: {e}", existing.display()))?;
-        for r in rest.iter().rev() {
-            real.push(r);
-        }
-        let root = self
-            .cfg
-            .roots
-            .iter()
-            .find(|r| is_within(&real, r))
-            .map(|r| (r.clone(), real.strip_prefix(r).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()));
+        let Located { meta, real } = fs.locate(requested, rules)?;
+        let root = self.cfg.roots.iter().find_map(|r| rules.rel(&real, r).map(|rel| (r.clone(), rel)));
         Ok(PathFacts {
             requested: requested.to_path_buf(),
             exists: meta.is_some(),
@@ -400,6 +416,8 @@ impl Policy {
     }
 
     fn denied_location(&self, f: &PathFacts) -> Option<String> {
+        let rules = self.cfg.rules;
+        let is_within = |a: &Path, b: &Path| rules.is_within(a, b);
         for d in &self.cfg.editor_dirs {
             if is_within(&f.real, d) || is_within(&f.requested, d) {
                 return Some(format!("`{}` is in the editor's own data folder", f.requested.display()));
@@ -407,7 +425,7 @@ impl Policy {
         }
         if let Some(home) = &self.cfg.home {
             for h in HOME_DENY {
-                let p = home.join(h);
+                let p = rules.join(home, h);
                 if is_within(&f.real, &p) || is_within(&f.requested, &p) {
                     return Some(format!("`{}` is a credential store", f.requested.display()));
                 }
@@ -433,7 +451,7 @@ impl Policy {
     fn in_git_internals(&self, f: &PathFacts) -> bool {
         let rel = f.root.as_ref().map(|r| r.1.as_str()).unwrap_or("");
         rel.split('/').any(|c| c.eq_ignore_ascii_case(".git"))
-            || self.cfg.protected.iter().any(|p| is_within(&f.real, p))
+            || self.cfg.protected.iter().any(|p| self.cfg.rules.is_within(&f.real, p))
     }
 
     /// May the agent read `path`?
@@ -581,14 +599,14 @@ impl Policy {
             v.push(command.to_string());
             (v, true)
         } else {
-            let prog = if Path::new(command).is_absolute() {
+            let prog = if self.cfg.rules.is_absolute(Path::new(command)) {
                 match fs.canonicalize(Path::new(command)) {
                     Ok(p) => p,
                     Err(e) => return (Verdict::Deny(format!("`{command}`: {e}")), None),
                 }
             } else if command.contains('/') || command.contains('\\') {
                 // relative to the cwd: resolve against it (never against the editor's cwd)
-                match fs.canonicalize(&cwd_f.real.join(command)) {
+                match fs.canonicalize(&self.cfg.rules.join(&cwd_f.real, command)) {
                     Ok(p) => p,
                     Err(e) => return (Verdict::Deny(format!("`{command}`: {e}")), None),
                 }
@@ -603,7 +621,7 @@ impl Policy {
             (v, false)
         };
         let program = PathBuf::from(&argv[0]);
-        let program_in_workspace = self.cfg.roots.iter().any(|r| is_within(&program, r));
+        let program_in_workspace = self.cfg.roots.iter().any(|r| self.cfg.rules.is_within(&program, r));
         let ctx = crate::command_class::Ctx { roots: self.cfg.roots.clone(), home: self.cfg.home.clone(), cwd: Some(cwd_f.real.clone()) };
         let mut risks = classify_in(&argv[..], via_shell, &ctx);
         for (k, _) in env {

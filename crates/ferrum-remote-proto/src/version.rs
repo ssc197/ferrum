@@ -23,7 +23,13 @@
 /// `DocSaved.stamp` is the stamp of the handle the server wrote through. A client needs
 /// `save-guard` too for editable remote documents (the Windows client embeds its server, so
 /// the two always travel together; an older server: read-only, reconnect to update).
-pub const PROTOCOL_VERSION: u16 = 4;
+/// 5 = agents on the remote host (additive, behind [`CAP_AGENTS`]): the agent host channel
+/// (`OpenAgentHost`: `AgentResolve`, `AgentProbe`, `AgentScan`, `AgentSnapshot`, `AgentStat`,
+/// `AgentRead` and their answers) and one channel per agent process (`OpenAgentChild`:
+/// `AgentStarted` / `AgentRefused`, `AgentStdin`, `AgentStdinClose`, `AgentStdout`,
+/// `AgentStderr`, `AgentExit`, `AgentKill`, `AgentGateUsed`). A server without it: agents
+/// are unavailable in that window and the chat says why.
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -50,8 +56,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_INIT,
     CAP_LSP_LIMITS,
     CAP_LSP_TRUST_ROOTS,
+    CAP_AGENTS,
 ];
 
+/// The server hosts agents: the agent host channel and agent child channels (protocol 5).
+pub const CAP_AGENTS: &str = "agents";
 pub const CAP_DOC_IDENTITY: &str = "doc-identity";
 pub const CAP_SAVE_TWO_PHASE: &str = "save-two-phase";
 /// The server checks the identity of the file a save replaces (`DocSaveBegin.guard`): before

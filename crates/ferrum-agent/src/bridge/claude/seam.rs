@@ -45,8 +45,9 @@ use super::{ChildId, ClaudeBridge, ClaudeConfig, ClaudeOut, LaunchSpec};
 use crate::bridge::{ChildWriter, NATIVE_QUEUE, Push, child_writer, drain_stderr};
 use crate::jsonrpc::{self, Line, LineReader};
 use crate::project_config::SpawnGate;
-use crate::registry::{ProbeRunner, StdRunner};
-use crate::transport::{EnvSpec, ExitInfo, SpawnSpec, Supervisor, Transport, spawn_local};
+use crate::hostops::{SpawnError, Spawner};
+use crate::registry::ProbeRunner;
+use crate::transport::{EnvSpec, ExitInfo, SpawnSpec, Supervisor, Transport};
 use crate::util::lock;
 
 /// Longest accepted stream-json line from a child (tool results can be big).
@@ -139,6 +140,11 @@ struct Inner {
     probe: Mutex<Option<(PathBuf, Vec<String>)>>,
     /// The project-configuration gate checked right before every spawn.
     gate: Option<Arc<SpawnGate>>,
+    /// Where the children run: this machine, or a remote host (gate check and spawn are one
+    /// step there).
+    spawner: Arc<dyn Spawner>,
+    /// Runs the feature probe on the children's host.
+    runner: Arc<dyn ProbeRunner + Send + Sync>,
     /// To the `claude-spawn` thread: the children to start, in order. Dropped (the thread
     /// ends) once the client closed and every child is gone.
     spawn_tx: Mutex<Option<Sender<(ChildId, LaunchSpec)>>>,
@@ -234,20 +240,21 @@ impl Inner {
         } else if closed {
             Err(Some("the connection is closing".to_string()))
         } else {
-            let verdict = self.gate.as_ref().map(|g| {
+            if self.gate.is_some() {
                 self.stats.gate_checks.fetch_add(1, Ordering::Relaxed);
-                g.check()
-            });
-            match verdict {
-                Some(Err(e)) => {
+            }
+            // closed / killed during the gate's scan: not started
+            let gone = || lock(&self.kids).get(&child).is_none_or(|k| k.cancelled) || lock(&self.life).closed;
+            match self.start_child(child, l, &gone) {
+                Ok(()) => Ok(()),
+                Err(SpawnError::Gate(e)) => {
                     self.stats.gate_refused.fetch_add(1, Ordering::Relaxed);
                     log::warn!("claude bridge: not starting claude: {e}");
                     Err(Some(e))
                 }
-                // closed / killed during the scan: not started
-                _ if lock(&self.kids).get(&child).is_none_or(|k| k.cancelled) => Err(None),
-                _ if lock(&self.life).closed => Err(Some("the connection is closing".to_string())),
-                _ => self.start_child(child, l).map_err(Some),
+                Err(SpawnError::Cancelled) if lock(&self.life).closed => Err(Some("the connection is closing".to_string())),
+                Err(SpawnError::Cancelled) => Err(None),
+                Err(SpawnError::Failed(e)) => Err(Some(e)),
             }
         };
         if let Err(why) = r {
@@ -263,7 +270,7 @@ impl Inner {
 
     /// Start one child whose slot is reserved (on the `claude-spawn` thread, no lock held
     /// across the spawn): then the lines that waited for it, then its reader thread.
-    fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec) -> Result<(), String> {
+    fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
         let mut env = self.template.env.clone();
         env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
@@ -277,7 +284,9 @@ impl Inner {
             target: self.template.target.clone(),
             reaper: self.template.reaper.clone(),
         };
-        let t = spawn_local(&spec).map_err(|e| format!("{e:#}"))?;
+        // The gate (a fresh scan compared with what the user accepted) and the spawn are the
+        // spawner's ONE step: on a remote host both happen there, in one request.
+        let t = self.spawner.spawn(&spec, self.gate.as_deref(), gone)?;
         self.stats.spawns.fetch_add(1, Ordering::Relaxed);
         let Transport { reader, writer, stderr, supervisor } = t;
         let stdin = match child_writer("claude-write", writer, NATIVE_QUEUE) {
@@ -286,7 +295,7 @@ impl Inner {
                 if let Some(s) = &supervisor {
                     s.kill();
                 }
-                return Err(e.to_string());
+                return Err(SpawnError::Failed(e.to_string()));
             }
         };
         // The lines that waited go first (in order); a child closed meanwhile gets EOF at
@@ -303,7 +312,7 @@ impl Inner {
                 if let Some(s) = &supervisor {
                     s.kill();
                 }
-                return Err("the child was dropped before it started".into());
+                return Err(SpawnError::Failed("the child was dropped before it started".into()));
             };
             for line in k.pending.take().unwrap_or_default() {
                 let _ = stdin.push(line);
@@ -351,7 +360,7 @@ impl Inner {
             if let Some(s) = supervisor {
                 s.kill();
             }
-            return Err(e.to_string());
+            return Err(SpawnError::Failed(e.to_string()));
         }
         if close_now {
             self.close_child(child);
@@ -457,7 +466,7 @@ impl Write for ClientWriter {
             }
             let probe = lock(&self.inner.probe).take();
             if let Some((program, pre)) = probe {
-                let f = probe_cached(&program, &pre, &StdRunner);
+                let f = probe_cached(&program, &pre, &*self.inner.runner);
                 self.inner.drive(|b| b.set_features(f));
             }
             match serde_json::from_slice::<Value>(line) {
@@ -555,28 +564,34 @@ pub fn probe_features(program: &Path, pre: &[String], runner: &dyn ProbeRunner) 
     Some(f)
 }
 
-type ProbeKey = (PathBuf, Vec<String>, Option<(u64, std::time::SystemTime)>);
+/// (host, program, leading args, the binary's length and modification time).
+type ProbeKey = (String, PathBuf, Vec<String>, Option<(u64, std::time::SystemTime)>);
 
 fn probe_cache() -> &'static Mutex<HashMap<ProbeKey, Option<CliFeatures>>> {
     static C: OnceLock<Mutex<HashMap<ProbeKey, Option<CliFeatures>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn probe_key(program: &Path, pre: &[String]) -> ProbeKey {
-    let stamp = std::fs::metadata(program).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-    (program.to_path_buf(), pre.to_vec(), stamp)
+fn probe_key(program: &Path, pre: &[String], runner: &dyn ProbeRunner) -> ProbeKey {
+    (runner.host_key(), program.to_path_buf(), pre.to_vec(), runner.stamp(program))
 }
 
 /// The probe result for this exact `claude` binary (path, size, modification time), if one
 /// ran in this process. Never blocks on a process (the gate dialog can call it).
 pub fn probe_result(program: &Path, pre: &[String]) -> Option<Option<CliFeatures>> {
-    lock(probe_cache()).get(&probe_key(program, pre)).cloned()
+    probe_result_on(program, pre, &crate::registry::StdRunner)
+}
+
+/// [`probe_result`] for a `claude` on `runner`'s host (its cached identity of the binary:
+/// never a request).
+pub fn probe_result_on(program: &Path, pre: &[String], runner: &dyn ProbeRunner) -> Option<Option<CliFeatures>> {
+    lock(probe_cache()).get(&probe_key(program, pre, runner)).cloned()
 }
 
 /// [`probe_features`] through the process-wide cache (keyed by the binary's path, size and
 /// modification time). Blocking: never on the UI thread.
 pub fn probe_cached(program: &Path, pre: &[String], runner: &dyn ProbeRunner) -> Option<CliFeatures> {
-    let key = probe_key(program, pre);
+    let key = probe_key(program, pre, runner);
     if let Some(f) = lock(probe_cache()).get(&key) {
         return f.clone();
     }
@@ -609,6 +624,7 @@ pub fn transport_with_capture(
 ) -> std::io::Result<(Transport, Arc<SeamStats>)> {
     let program = cfg.program.clone();
     let gate = cfg.gate.clone();
+    let (spawner, runner) = (cfg.spawner.clone(), cfg.runner.clone());
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
@@ -626,6 +642,8 @@ pub fn transport_with_capture(
         capture: capture.map(Mutex::new),
         probe: Mutex::new(probe.then_some((program, pre))),
         gate,
+        spawner,
+        runner,
         spawn_tx: Mutex::new(Some(spawn_tx)),
     });
     // Every `claude` is started on this thread: it lives until the client closed and every

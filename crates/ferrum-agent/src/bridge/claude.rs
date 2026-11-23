@@ -109,6 +109,12 @@ pub struct ClaudeConfig {
     /// The project-configuration gate the seam checks right before EVERY `claude` it starts
     /// (`None`: no gate, tests and tools only; the app always passes one).
     pub gate: Option<Arc<crate::project_config::SpawnGate>>,
+    /// Where the `claude` processes run (this machine unless the app says otherwise).
+    pub spawner: Arc<dyn crate::hostops::Spawner>,
+    /// Runs the `--help` / `--version` feature probe on that host.
+    pub runner: Arc<dyn crate::registry::ProbeRunner + Send + Sync>,
+    /// The path rules of that host (the session's `cwd` and every tool path follow them).
+    pub rules: crate::pathrules::PathRules,
 }
 
 impl ClaudeConfig {
@@ -124,6 +130,9 @@ impl ClaudeConfig {
             allow_persistent_rules: false,
             file_view: Arc::new(paths::RootsFileView),
             gate: None,
+            spawner: Arc::new(crate::hostops::LocalSpawner),
+            runner: Arc::new(crate::registry::StdRunner),
+            rules: crate::pathrules::PathRules::Host,
         }
     }
 }
@@ -151,10 +160,30 @@ pub fn spawn(
     gate: Option<Arc<crate::project_config::SpawnGate>>,
     max_line: usize,
 ) -> anyhow::Result<crate::transport::Transport> {
-    if !spec.program.is_absolute() {
+    spawn_on(spec, opts, view, gate, max_line, &crate::bridge::HostSeams::default())
+}
+
+/// [`spawn`] with the `claude` processes on `host` (a remote host: its spawner, probe
+/// runner and path rules).
+pub fn spawn_on(
+    spec: &crate::transport::SpawnSpec,
+    opts: &ClaudeOptions,
+    view: Option<Arc<dyn FileView>>,
+    gate: Option<Arc<crate::project_config::SpawnGate>>,
+    max_line: usize,
+    host: &crate::bridge::HostSeams,
+) -> anyhow::Result<crate::transport::Transport> {
+    if !host.rules.is_absolute(&spec.program) {
         anyhow::bail!("the claude program must be an absolute path: {}", spec.program.display());
     }
     let mut cfg = ClaudeConfig::new(spec.program.clone(), CliFeatures::default(), seam::seed());
+    if let Some(s) = &host.spawner {
+        cfg.spawner = s.clone();
+    }
+    if let Some(r) = &host.runner {
+        cfg.runner = r.clone();
+    }
+    cfg.rules = host.rules;
     cfg.limits = opts.limits.clone();
     cfg.initial_mode = opts.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Ask);
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
@@ -173,14 +202,24 @@ pub fn spawn(
 /// thread, then ask again); `Some(Err(text))` = the bridge will refuse to start it, with
 /// that text (version, what is missing, the two choices).
 pub fn limits_probe_cached(program: &std::path::Path, limits: &LaunchLimits) -> Option<Result<(), String>> {
-    let f = seam::probe_result(program, &[])?;
+    limits_probe_cached_on(program, limits, &crate::registry::StdRunner)
+}
+
+/// [`limits_probe_cached`] for a `claude` on `runner`'s host.
+pub fn limits_probe_cached_on(program: &std::path::Path, limits: &LaunchLimits, runner: &dyn crate::registry::ProbeRunner) -> Option<Result<(), String>> {
+    let f = seam::probe_result_on(program, &[], runner)?;
     Some(limits_verdict(f, limits))
 }
 
 /// [`limits_probe_cached`], probing first if needed (`claude --help` / `--version`, bounded:
 /// at most ~30 s). Blocking: never on the UI thread. The seam reuses the cached result.
 pub fn limits_probe_blocking(program: &std::path::Path, limits: &LaunchLimits) -> Result<(), String> {
-    let f = seam::probe_cached(program, &[], &crate::registry::StdRunner);
+    limits_probe_blocking_on(program, limits, &crate::registry::StdRunner)
+}
+
+/// [`limits_probe_blocking`] for a `claude` on `runner`'s host (the probe runs there).
+pub fn limits_probe_blocking_on(program: &std::path::Path, limits: &LaunchLimits, runner: &dyn crate::registry::ProbeRunner) -> Result<(), String> {
+    let f = seam::probe_cached(program, &[], runner);
     limits_verdict(f, limits)
 }
 

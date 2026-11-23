@@ -823,6 +823,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
+ "ferrum-agent",
  "ferrum-lsp",
  "ferrum-platform",
  "ferrum-remote",

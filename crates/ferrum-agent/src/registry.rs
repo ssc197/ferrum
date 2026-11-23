@@ -395,6 +395,10 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
         if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
             if let Some(c) = command {
                 if let AgentKind::Native { program, .. } = &mut e.kind {
+                    // the user's command IS the CLI to ask about the sign-in too
+                    if let Some(p) = e.sign_in.as_mut().filter(|p| p.program == *program) {
+                        p.program = c.clone();
+                    }
                     *program = c.clone();
                 }
                 e.programs = vec![c];
@@ -510,6 +514,30 @@ pub struct Detection {
 /// capped; `None` when it could not run or timed out.
 pub trait ProbeRunner {
     fn run(&self, program: &Path, args: &[String], timeout: Duration) -> Option<(i32, String)>;
+
+    /// Identity of the binary at `program` on the runner's host (length, modification
+    /// time): part of the key of probe caches. Must not block on a remote host (a remote
+    /// runner answers from what the host reported when it resolved the program).
+    fn stamp(&self, program: &Path) -> Option<(u64, std::time::SystemTime)> {
+        std::fs::metadata(program).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+    }
+
+    /// Names the runner's host in cache keys (empty: this machine).
+    fn host_key(&self) -> String {
+        String::new()
+    }
+}
+
+impl std::fmt::Debug for dyn ProbeRunner + Send + Sync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProbeRunner({:?})", self.host_key())
+    }
+}
+
+impl std::fmt::Debug for dyn crate::hostops::Spawner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Spawner({:?})", self.host_label())
+    }
 }
 
 /// The real runner: a child with null stdin, a deadline, output capped at 64 KiB. Blocks:
@@ -518,13 +546,26 @@ pub struct StdRunner;
 
 impl ProbeRunner for StdRunner {
     fn run(&self, program: &Path, args: &[String], timeout: Duration) -> Option<(i32, String)> {
+        run_probe(program, args, timeout, &[], &neutral_dir())
+    }
+}
+
+/// Run one probe: a child with null stdin, a deadline, output capped at 64 KiB per stream,
+/// in `cwd` (a neutral directory, never a workspace), with `env` on top of this process's
+/// environment and a `PATH` without relative or empty entries. Blocking.
+pub fn run_probe(program: &Path, args: &[String], timeout: Duration, env: &[(String, String)], cwd: &Path) -> Option<(i32, String)> {
+    {
         use std::io::Read;
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(program);
         // A neutral working directory (the user's home, else the temp folder): agent CLIs read
         // project configuration from their cwd, and a probe must never be the repository's.
-        cmd.args(args).current_dir(neutral_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(p) = crate::transport::sanitized_path() {
+        cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| std::ffi::OsString::from(v)).or_else(|| std::env::var_os("PATH"));
+        if let Some(p) = path.and_then(|p| crate::transport::sanitize_path_list(&p)) {
             cmd.env("PATH", p);
         }
         let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd).ok()?;
@@ -657,6 +698,82 @@ pub fn detect(
         _ => SignedIn::Unknown { why: "not installed".into() },
     };
     Detection { installed, signed_in }
+}
+
+/// The names of the built-in agents' programs (what a host searches by itself; anything
+/// else is a user-defined command).
+pub const BUILTIN_PROGRAMS: &[&str] = &["claude", "codex", "claude-agent-acp", "codex-acp"];
+
+/// `command` as the agent's host knows it: a built-in program name (without the `.exe` of
+/// a Windows editor when the host is not Windows) or a user-defined command.
+pub fn program_ref(command: &str, host_exe_suffix: bool) -> crate::hostops::ProgramRef {
+    let bare = command.strip_suffix(".exe").unwrap_or(command);
+    if BUILTIN_PROGRAMS.contains(&bare) {
+        let name = if host_exe_suffix { format!("{bare}.exe") } else { bare.to_string() };
+        return crate::hostops::ProgramRef { name, user_defined: false };
+    }
+    crate::hostops::ProgramRef { name: command.to_string(), user_defined: true }
+}
+
+/// [`detect`] on the agent's host (this machine or a remote one): the host resolves the
+/// program with its own policy and runs the status command there, in a neutral directory.
+/// Also returns what the host found (the program's identity).
+pub fn detect_on(entry: &AgentEntry, workspace_roots: &[PathBuf], host: &dyn crate::hostops::ProgramHost) -> (Detection, Option<crate::hostops::Resolved>) {
+    let mut refused = None;
+    let mut found = None;
+    let candidates = match &entry.kind {
+        AgentKind::Native { program, .. } => std::slice::from_ref(program),
+        AgentKind::Acp => &entry.programs[..],
+    };
+    for p in candidates {
+        match host.resolve(&program_ref(p, host.exe_suffix()), workspace_roots) {
+            Ok(r) => {
+                found = Some(r);
+                break;
+            }
+            Err(e) if e.contains("refus") || e.contains("workspace") => refused = Some(e),
+            Err(_) => {}
+        }
+    }
+    let installed = match (&found, refused) {
+        (Some(r), _) => Installed::Yes { program: r.path.clone() },
+        (None, Some(r)) => Installed::Refused { reason: r },
+        (None, None) => Installed::No { hint: entry.install_hint.clone() },
+    };
+    let signed_in = match (&installed, &entry.sign_in) {
+        (Installed::Yes { .. }, Some(probe)) => {
+            let pref = program_ref(&probe.program, host.exe_suffix());
+            match host.resolve(&pref, workspace_roots) {
+                Err(_) => SignedIn::No { hint: format!("`{}` was not found. {}", probe.program, entry.sign_in_hint) },
+                Ok(prog) => match host.probe(&pref, &prog.path, workspace_roots, &probe.args, Duration::from_secs(15)) {
+                    None => SignedIn::Unknown { why: format!("`{}` did not answer", probe.program) },
+                    Some((code, out)) => match parse_status(&probe.parse, code, &out) {
+                        Some(true) => SignedIn::Yes,
+                        Some(false) => SignedIn::No { hint: entry.sign_in_hint.clone() },
+                        None => SignedIn::Unknown { why: "the sign-in status could not be read".into() },
+                    },
+                },
+            }
+        }
+        (Installed::Yes { .. }, None) => SignedIn::Unknown { why: "this agent has no sign-in check".into() },
+        _ => SignedIn::Unknown { why: "not installed".into() },
+    };
+    (Detection { installed, signed_in }, found)
+}
+
+/// The spawn spec of an entry whose process runs on a remote host: the program is named
+/// by the path the HOST reported (the host resolves it again itself at the spawn and
+/// applies an `env` interpreter there), the entry's fixed args and environment; programs
+/// for environment variables ([`AgentEntry::env_programs`]) are resolved by the host.
+pub fn spawn_spec_remote(entry: &AgentEntry, program: PathBuf, cwd: &Path, host: &str) -> SpawnSpec {
+    SpawnSpec {
+        program,
+        args: entry.args.iter().map(OsString::from).collect(),
+        env: EnvSpec { inherit: true, set: entry.env.iter().map(|(k, v)| (k.into(), v.into())).collect(), remove: vec![] },
+        cwd: cwd.to_path_buf(),
+        target: SpawnTarget::Remote { host: host.to_string() },
+        reaper: None,
+    }
 }
 
 /// Extract the one boolean (`None` = could not tell).

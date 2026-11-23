@@ -30,6 +30,10 @@ ferrum-lsp = { path = "../ferrum-lsp" }
 ferrum-term = { path = "../ferrum-term" }
 ferrum-text = { path = "../ferrum-text" }
 ferrum-platform = { path = "../ferrum-platform" }
+# Agents inside the distribution: the project-configuration scan, folder snapshots, the
+# program policy and the supervised spawn (reaper, containment) are the editor's own code.
+# Without the default `syntax` feature: no tree-sitter, no C code in the static server.
+ferrum-agent = { path = "../ferrum-agent", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

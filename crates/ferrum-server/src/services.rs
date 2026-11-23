@@ -23,6 +23,8 @@ pub fn is_open(m: &Msg) -> bool {
             | Msg::OpenGit(_)
             | Msg::OpenLsp(_)
             | Msg::OpenTerminal(_)
+            | Msg::OpenAgentHost(_)
+            | Msg::OpenAgentChild(_)
     )
 }
 
@@ -43,6 +45,9 @@ pub fn open(cx: &Cx, m: Msg) -> OpenResult {
             let pid = t.pid();
             (Box::new(t), pid)
         }
+        Msg::OpenAgentHost(o) => (Box::new(crate::agent::AgentHost::open(o)?), 0),
+        // Answers `AgentStarted` / `AgentRefused` itself (the spawn is the open).
+        Msg::OpenAgentChild(o) => return Ok(Box::new(crate::agent::AgentChild::open(cx, o)?)),
         _ => return Err((code::INVALID, "not an open message".into())),
     };
     cx.send(msg::Opened { pid, info: String::new() });
