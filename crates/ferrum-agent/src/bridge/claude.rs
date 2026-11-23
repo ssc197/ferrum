@@ -703,7 +703,8 @@ impl ClaudeBridge {
             }
             return;
         }
-        let Some(cwd) = str_of(p, "cwd").map(PathBuf::from).filter(|c| c.is_absolute()) else {
+        let rules = self.cfg.rules;
+        let Some(cwd) = str_of(p, "cwd").map(PathBuf::from).filter(|c| rules.is_absolute(c)) else {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "session/new needs an absolute cwd"));
         };
         if self.sessions.len() >= MAX_SESSIONS {
@@ -712,7 +713,7 @@ impl ClaudeBridge {
         let add_dirs: Vec<PathBuf> = p
             .get("additionalDirectories")
             .and_then(Value::as_array)
-            .map(|a| a.iter().take(32).filter_map(Value::as_str).map(PathBuf::from).filter(|d| d.is_absolute()).collect())
+            .map(|a| a.iter().take(32).filter_map(Value::as_str).map(PathBuf::from).filter(|d| rules.is_absolute(d)).collect())
             .unwrap_or_default();
         let append = p.get("systemPrompt").and_then(|sp| {
             let text: String = sp.get("content").and_then(Value::as_array)?.iter().filter_map(|b| str_of(b, "text")).collect::<Vec<_>>().join("\n");
@@ -1260,6 +1261,7 @@ impl ClaudeBridge {
             roots: &roots,
             project_settings: !self.cfg.limits.user_settings_only,
             allow_persistent: self.cfg.allow_persistent_rules,
+            view: Some(&*self.cfg.file_view),
         };
         let remembered = if suppress { None } else { remembered(req.get("permission_suggestions"), &ctx) };
         let mut options = vec![json!({ "optionId": "allow", "name": "Allow once", "kind": "allow_once" })];

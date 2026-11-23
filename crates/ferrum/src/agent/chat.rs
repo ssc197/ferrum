@@ -273,9 +273,9 @@ fn fit(cx: &mut Cx, t: &str, size: f32, c: Color, w: f32) -> Arc<ShapedLine> {
 }
 
 fn rel(wb: &Workbench, p: &std::path::Path) -> String {
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
-    let s = match root.as_ref().and_then(|r| p.strip_prefix(r).ok()) {
-        Some(r) => r.to_string_lossy().into_owned(),
+    let root = super::hostfs::root_display(wb);
+    let s = match root.as_ref().and_then(|r| super::hostfs::rel(wb, p, r)) {
+        Some(r) => r,
         None => p.display().to_string(),
     };
     crate::pathfmt::escape(&s)
@@ -1117,7 +1117,8 @@ impl SidebarView for ChatView {
 pub fn link_allowed(wb: &Workbench, p: &std::path::Path) -> bool {
     let sel = wb.agent.selected.clone();
     let Some(rt) = wb.agent.rt(&sel) else { return false };
-    rt.policy().may_show(rt.fs(), p) && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    // a regular file, as the folder's host says (a remote host: as it last reported)
+    rt.policy().may_show(rt.fs(), p) && super::hostfs::info(wb, p).is_some_and(|i| i.is_file)
 }
 
 /// A click on a card option counts only when its press came after the guard.
@@ -1184,7 +1185,7 @@ impl ChatView {
             Act::Open(p, _) if !link_allowed(wb, &p) => {}
             Act::Open(p, line) => {
                 // A click moves focus to the file; Enter from the chat keeps typing focus here.
-                wb.open_file(cx, &p, OpenOptions { preview: true, goto: Some((line.max(1), 1)), focus: clicked, ..Default::default() });
+                super::hostfs::open_in_editor(wb, cx, &p, OpenOptions { preview: true, goto: Some((line.max(1), 1)), focus: clicked, ..Default::default() });
                 if !clicked {
                     wb.focus = crate::workbench::Focus::Aux;
                 }
@@ -1312,8 +1313,10 @@ impl ChatView {
         match screen {
             Screen::Blocked(u) => {
                 let (head, text) = u.text();
+                // with the host's name and, when its agent service failed, the reason
+                let text = super::unavailable_reason(wb).unwrap_or_else(|| text.to_string());
                 title(cx, scene, &mut y, head);
-                para(cx, scene, &mut y, text, th.desc_fg);
+                para(cx, scene, &mut y, &text, th.desc_fg);
                 if *u == super::Unavailable::Restricted {
                     y += m.px(4.0);
                     let b = bw(cx, "Manage Workspace Trust");
@@ -1339,7 +1342,7 @@ impl ChatView {
                         RowState::SignInNeeded | RowState::NotUsable(_) => (th.warning_icon, true),
                         RowState::NotInstalled | RowState::Checking => (th.desc_fg, false),
                     };
-                    let pl = shape(cx, row.state.label(), m.ui_small, col);
+                    let pl = shape(cx, &row.shown, m.ui_small, col);
                     let pr = Rect::new(rr.right() - pl.width() - m.px(26.0), rr.y + (rh - m.px(20.0)) * 0.5, pl.width() + m.px(14.0), m.px(20.0));
                     scene.fill_rounded(pr, 10.0, col.fade(if strong { 0.16 } else { 0.10 }));
                     scene.draw_text_line(&pl, Point::new(pr.x + m.px(7.0), pr.y), pr.h);
@@ -2190,7 +2193,7 @@ fn card_items(wb: &Workbench, c: &super::Card, name: &str) -> std::rc::Rc<Vec<Ca
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<(Key, std::rc::Rc<Vec<CardItem>>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| r.display().to_string()).unwrap_or_default();
+    let root = super::hostfs::root_display(wb).map(|r| r.display().to_string()).unwrap_or_default();
     let key: Key = (c.prompt.id.0, c.prompt.sig, c.expanded, ferrum_agent::util::fnv64(&[root.as_bytes(), name.as_bytes()]));
     if let Some(v) = CACHE.with(|ch| ch.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
         return v;
@@ -2241,7 +2244,7 @@ fn card_items_uncached(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardI
     let p = &c.prompt;
     // Paths inside the folder are shown relative to it (as VS Code does); the check was made
     // on the real path and says "inside the workspace" / "OUTSIDE the workspace" itself.
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|r| ferrum_platform::paths::canonicalize(&r).unwrap_or(r));
+    let root = super::hostfs::root(wb);
     let rs = root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
     let short = |t: &str| shorten_paths(t, &rs);
     let ex = c.expanded;
@@ -2453,7 +2456,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             None => uri,
         };
         let text = a.text.clone().or_else(|| {
-            wb.docs.by_path(&a.path).and_then(|i| wb.docs.get(i)).filter(|d| d.is_ready() && d.buffer.len_bytes() <= 256 * 1024).map(|d| d.buffer.text())
+            super::hostfs::doc_of(wb, &a.path).and_then(|i| wb.docs.get(i)).filter(|d| d.is_ready() && d.buffer.len_bytes() <= 256 * 1024).map(|d| d.buffer.text())
         });
         match (embedded, text) {
             (true, Some(t)) => blocks.push(json!({"type": "resource", "resource": {"uri": uri, "mimeType": "text/plain", "text": t}})),
@@ -2582,23 +2585,24 @@ pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
 /// listed files) with the quick-open matcher.
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
-    let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(|d| d.path().map(|p| p.to_path_buf())).collect();
-    paths.extend(wb.recent_files.iter().cloned());
+    let root = super::hostfs::root_display(wb);
+    let remote = super::hostfs::folder_is_remote(wb);
+    let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(super::hostfs::doc_path).collect();
+    if !remote {
+        paths.extend(wb.recent_files.iter().cloned());
+    }
     if let Some(ws) = wb.workspace.as_ref() {
         for m in ws.finder.results(400) {
-            if let Some(p) = m.path.as_local() {
-                paths.push(p.to_path_buf());
-            }
+            paths.push(super::hostfs::agent_path(&m.path));
         }
     }
     let mut seen = HashSet::new();
-    paths.retain(|p| root.as_ref().is_none_or(|r| p.starts_with(r)) && seen.insert(p.clone()));
+    paths.retain(|p| root.as_ref().is_none_or(|r| super::hostfs::within(wb, p, r)) && seen.insert(p.clone()));
     let items: Vec<QuickItem> = paths
         .iter()
         .map(|p| QuickItem {
             label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            description: rel(wb, p.parent().unwrap_or(p)),
+            description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
             id: p.display().to_string(),
             ..Default::default()
         })
@@ -2618,7 +2622,7 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
 /// Attach the active editor's selection (`#selection`).
 pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let Some((d, v)) = wb.active_doc_view() else { return };
-    let Some(path) = d.path().map(|p| p.to_path_buf()) else { return };
+    let Some(path) = super::hostfs::doc_path(d) else { return };
     let s = v.sels.primary();
     let r = s.range();
     let b = &d.buffer;

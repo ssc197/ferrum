@@ -95,7 +95,7 @@ pub(crate) fn pieces_of(old: &str, new: &str) -> (Vec<EditPiece>, u32, u32) {
 
 impl AppHost<'_> {
     fn doc_of(&self, path: &Path) -> Option<crate::docs::DocId> {
-        self.wb.docs.by_path(path)
+        super::hostfs::doc_of(self.wb, path)
     }
 }
 
@@ -106,6 +106,14 @@ impl Host for AppHost<'_> {
             && d.is_ready()
         {
             return Ok(HostRead { text: d.buffer.text(), source: ReadSource::Buffer { dirty: d.is_dirty() }, version: Some(d.buffer.version()) });
+        }
+        if super::hostfs::folder_is_remote(self.wb) {
+            // a file on the remote host that is not open: never read on the UI thread; it is
+            // opened in the background and the agent reads it again
+            return match super::hostfs::read_file(self.wb, path, MAX_SYNC_READ) {
+                Ok(text) => Ok(HostRead { text: text.replace("\r\n", "\n"), source: ReadSource::Disk, version: None }),
+                Err(e) => Err(HostError::Io(e)),
+            };
         }
         let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: MAX_SYNC_READ, symlinks: ferrum_workspace::safe_read::Symlinks::Follow };
         match ferrum_workspace::safe_read::read_to_string(path, &policy) {
@@ -118,10 +126,13 @@ impl Host for AppHost<'_> {
 
     fn write_text(&mut self, w: HostWrite) -> Result<HostWriteOutcome, HostError> {
         let wb = &mut *self.wb;
-        let (id, opened, created) = match wb.docs.by_path(&w.path) {
+        // does the file exist on the folder's host? (a remote host: as it last reported; a
+        // path it has not reported yet is treated as existing: opened, then written again)
+        let exists = super::hostfs::exists_or(wb, &w.path, true);
+        let (id, opened, created) = match super::hostfs::doc_of(wb, &w.path) {
             Some(id) => (id, false, false),
-            None if w.path.exists() => {
-                let id = wb.docs.open(&w.path);
+            None if exists => {
+                let Some(id) = super::hostfs::open_background(wb, &w.path) else { return Err(HostError::NotFound(w.path.display().to_string())) };
                 super::keep_doc(wb, id, &w.path);
                 return Err(HostError::Io(format!(
                     "{} was not open in the editor; Ferrum is opening it now. Read it and send the write again.",
@@ -129,7 +140,7 @@ impl Host for AppHost<'_> {
                 )));
             }
             None => {
-                let id = wb.docs.open(&w.path);
+                let Some(id) = super::hostfs::open_background(wb, &w.path) else { return Err(HostError::NotFound(w.path.display().to_string())) };
                 super::keep_doc(wb, id, &w.path);
                 (id, true, true)
             }
@@ -190,11 +201,19 @@ impl Host for AppHost<'_> {
             .docs
             .iter()
             .filter(|d| d.is_dirty() && !d.buffer.ranges_of_author(Author::Agent(agent)).is_empty())
-            .filter_map(|d| d.path().map(Path::to_path_buf))
+            .filter_map(super::hostfs::doc_path)
             .collect()
     }
 
     fn terminal_create(&mut self, cmd: &ApprovedCommand) -> Result<HostTerminal, HostError> {
+        // A command an agent asks the EDITOR to run would run on this machine: in a window
+        // on a remote host that is the wrong machine (the agent and the folder are there).
+        if super::hostfs::folder_is_remote(self.wb) {
+            return Err(HostError::Io(format!(
+                "commands run by the editor for an agent are not available in a window on {} yet (they would run on the editor's machine, not where the folder is); run the command with the agent's own tools",
+                self.wb.host.label()
+            )));
+        }
         let Some(prog) = cmd.argv.first() else { return Err(HostError::Io("empty command".into())) };
         let mut c = Command::new(prog);
         c.args(&cmd.argv[1..]).current_dir(&cmd.cwd).envs(cmd.env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

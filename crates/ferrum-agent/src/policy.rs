@@ -166,6 +166,13 @@ pub trait FsProbe {
     fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf>;
     /// `symlink_metadata` (not following a final link).
     fn meta(&self, p: &Path) -> Option<FsMeta>;
+    /// Length and modification time of the file at `p` (following links), `None` when it
+    /// cannot be told: how the runtime notices that a file a pending card's diff was
+    /// computed from changed. Never blocks on a remote host (it answers from what the host
+    /// last reported).
+    fn disk_stamp(&self, p: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+        std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+    }
     /// Ground truth about `p` in one step: its own metadata and its real location (the
     /// longest existing prefix canonicalized, plus the rest). The default walks up with
     /// [`FsProbe::meta`] / [`FsProbe::canonicalize`]; a remote host answers it in one
@@ -865,6 +872,72 @@ mod tests {
             }
             self.files.get(p).copied()
         }
+    }
+
+    /// A file system that knows only spellings (no `std::path`): what a remote host reports.
+    struct Spelled(Vec<(&'static str, bool)>);
+
+    impl FsProbe for Spelled {
+        fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+            match self.0.iter().any(|(f, _)| Path::new(f) == p) {
+                true => Ok(p.to_path_buf()),
+                false => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "nope")),
+            }
+        }
+        fn meta(&self, p: &Path) -> Option<FsMeta> {
+            self.0.iter().find(|(f, _)| Path::new(f) == p).map(|(_, dir)| FsMeta { is_dir: *dir, hard_links: 1, ..Default::default() })
+        }
+    }
+
+    /// The editor on Windows, the folder in a Linux distribution: every decision follows
+    /// the REMOTE host's rules (this test does not depend on the build target: the rules
+    /// are string rules, and it passes on Linux and on Windows alike).
+    #[test]
+    fn a_linux_folder_is_judged_by_posix_rules_whatever_the_editor_runs_on() {
+        let fs = Spelled(vec![("/", true), ("/home", true), ("/home/me", true), ("/home/me/proj", true), ("/home/me/proj/src", true), ("/home/me/proj/src/a.rs", false), ("/home/me/Proj", true), ("/home/me/.ssh", true), ("/etc", true)]);
+        let p = Policy::new(PolicyConfig { trusted: true, roots: vec![PathBuf::from("/home/me/proj")], home: Some(PathBuf::from("/home/me")), rules: PathRules::Posix, ..Default::default() });
+        let facts = |s: &str| p.resolve(&fs, Path::new(s));
+        // inside, with a `/`-separated relative path
+        let f = facts("/home/me/proj/src/a.rs").unwrap();
+        assert_eq!(f.root, Some((PathBuf::from("/home/me/proj"), "src/a.rs".to_string())));
+        // a new file below an existing folder: joined with `/`
+        let f = facts("/home/me/proj/src/new/b.rs").unwrap();
+        assert_eq!(f.real, PathBuf::from("/home/me/proj/src/new/b.rs"));
+        assert!(!f.exists && f.root.is_some());
+        // another spelling by case is ANOTHER folder on Linux: outside
+        assert_eq!(facts("/home/me/Proj/x.rs").unwrap().root, None, "case-insensitive matching would call this inside");
+        assert!(matches!(p.check_write(&fs, Path::new("/home/me/Proj/x.rs"), 1).0, Verdict::Deny(why) if why.contains("outside")));
+        // a name prefix is not a folder prefix
+        assert_eq!(facts("/home/me/project/x").unwrap().root, None);
+        // a backslash is part of a name: this is ONE component inside the folder, not a way out
+        let f = facts("/home/me/proj/a\\..\\..\\x").unwrap();
+        assert_eq!(f.root.as_ref().map(|r| r.1.as_str()), Some("a\\..\\..\\x"));
+        // real `..` components are refused before anything is resolved
+        assert!(facts("/home/me/proj/../../etc/passwd").is_err());
+        // Windows spellings are not absolute paths of this host
+        assert!(facts("C:\\Users\\me\\x").is_err() && facts("\\\\server\\share\\x").is_err() && facts("relative/x").is_err());
+        // the credential stores of the REMOTE home, joined with `/`
+        assert!(matches!(p.check_read(&fs, Path::new("/home/me/.ssh/id_rsa")).0, Verdict::Deny(why) if why.contains("credential store")));
+        assert!(!p.may_show(&fs, Path::new("/etc/passwd")) && p.may_show(&fs, Path::new("/home/me/proj/src/a.rs")));
+        // the mirror: a Windows folder judged by Windows rules, on any build target
+        let wfs = Spelled(vec![("C:\\w", true), ("C:\\w\\a.txt", false)]);
+        let w = Policy::new(PolicyConfig { trusted: true, roots: vec![PathBuf::from("C:\\w")], rules: PathRules::Windows, ..Default::default() });
+        assert!(w.resolve(&wfs, Path::new("C:\\w\\a.txt")).unwrap().root.is_some());
+        assert!(w.resolve(&wfs, Path::new("/home/me/x")).is_err(), "a Linux path is not absolute by Windows rules");
+    }
+
+    /// Reported command lines name files of the agent's host: `/etc/...` is absolute and
+    /// outside the folder on every build target.
+    #[test]
+    fn reported_commands_judge_absolute_targets_by_the_agents_host() {
+        assert!(crate::command_class::is_absolute_word("/etc/passwd"));
+        assert!(crate::command_class::is_absolute_word("C:/Windows/x"));
+        assert!(!crate::command_class::is_absolute_word("src/a.rs") && !crate::command_class::is_absolute_word("./x"));
+        let ctx = crate::command_class::Ctx { roots: vec![PathBuf::from("/home/me/proj")], home: Some(PathBuf::from("/home/me")), cwd: Some(PathBuf::from("/home/me/proj")) };
+        let risks = classify_command_line_in("echo x > /etc/cron.d/job", &ctx);
+        assert!(risks.iter().any(|r| r.contains("Dangerous")), "{risks:?}");
+        let risks = classify_command_line_in("echo x > notes.txt", &ctx);
+        assert!(!risks.iter().any(|r| r.contains("outside the folder")), "{risks:?}");
     }
 
     fn fs() -> FakeFs {

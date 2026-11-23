@@ -112,6 +112,9 @@ pub struct Row {
     pub id: String,
     pub name: String,
     pub state: RowState,
+    /// The state as shown at the right of the row: with the host the agents were looked
+    /// for on when that is not this machine ("Ready (WSL: Ubuntu)").
+    pub shown: String,
 }
 
 /// The flow's state (per window).
@@ -149,7 +152,20 @@ pub fn row_state(wb: &Workbench, id: &str) -> RowState {
 }
 
 pub fn rows(wb: &Workbench) -> Vec<Row> {
-    wb.agent.entries.iter().map(|e| Row { id: e.id.clone(), name: e.display_name.clone(), state: row_state(wb, &e.id) }).collect()
+    let host = super::host_label(wb);
+    wb.agent
+        .entries
+        .iter()
+        .map(|e| {
+            let state = row_state(wb, &e.id);
+            let shown = match (&host, &state) {
+                // while it is being checked there is nothing to say about the host yet
+                (Some(h), s) if *s != RowState::Checking => format!("{} ({h})", s.label()),
+                (_, s) => s.label().to_string(),
+            };
+            Row { id: e.id.clone(), name: e.display_name.clone(), state, shown }
+        })
+        .collect()
 }
 
 /// The row Enter starts with when the list appears: the first Ready agent (the only one,
@@ -244,9 +260,19 @@ pub fn sign_in_command(wb: &Workbench, id: &str) -> Result<(std::path::PathBuf, 
         (None, registry::AgentKind::Native { program, .. }) => program.clone(),
         _ => return Err("this agent has no sign-in command".into()),
     };
-    let roots: Vec<std::path::PathBuf> = wb.workspace.as_ref().and_then(|w| w.local_root()).into_iter().collect();
-    let prog = registry::resolve_program(&program, &roots)?;
     let args: Vec<String> = setup.sign_in_args.iter().map(|s| s.to_string()).collect();
+    if super::hostfs::folder_is_remote(wb) {
+        // A WSL window: the program as the SERVER resolved it at detection (its own
+        // program policy, the distribution's login PATH), with the interpreter it named.
+        // Nothing is looked up on this machine and nothing is asked of the link here.
+        let r = super::hostfs::remote(wb).ok_or("the remote host is not connected")?;
+        let mut launch = r.launch_of(&registry::program_ref(&program, false)).ok_or_else(|| format!("`{program}` was not found on {}", r.label))?;
+        let prog = std::path::PathBuf::from(launch.remove(0));
+        launch.extend(args);
+        return Ok((prog, launch));
+    }
+    let roots: Vec<std::path::PathBuf> = super::hostfs::root_display(wb).into_iter().collect();
+    let prog = registry::resolve_program(&program, &roots)?;
     match registry::resolve_interpreter(&prog, &roots, &registry::resolve_program)? {
         Some((interp, mut pre)) => {
             pre.push(prog.to_string_lossy().into_owned());
@@ -273,6 +299,8 @@ pub fn sign_in(wb: &mut Workbench, cx: &mut Cx, id: &str) {
                 cwd: registry::neutral_dir(),
                 title: format!("Sign in: {name}"),
                 tag: format!("agent.signin.{id}"),
+                // a WSL window: in the distribution's terminal, in the user's home there
+                remote_cwd: super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).and_then(|r| r.home.as_deref().and_then(super::remote::to_remote)),
             };
             if crate::terminal::run_task(wb, cx, task) {
                 wb.agent.welcome.signing_in = Some(id.to_string());
@@ -392,7 +420,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "signIns": w.sign_ins,
         "opened": w.opened,
         "preselected": preselected(&rows).map(|r| r.id.clone()),
-        "rows": rows.iter().map(|r| json!({"id": r.id, "name": r.name, "state": r.state.label(), "detail": r.state.detail()})).collect::<Vec<_>>(),
+        "rows": rows.iter().map(|r| json!({"id": r.id, "name": r.name, "state": r.state.label(), "shown": r.shown, "detail": r.state.detail()})).collect::<Vec<_>>(),
         "signInCommand": sc.as_ref().and_then(|s| s.agent()).and_then(registry::setup).map(|s| s.sign_in_command),
         "installCommand": sc.as_ref().and_then(|s| s.agent()).and_then(registry::setup).map(|s| s.install_command),
     })
@@ -403,7 +431,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str, state: RowState) -> Row {
-        Row { id: id.into(), name: id.into(), state }
+        Row { id: id.into(), name: id.into(), shown: state.label().to_string(), state }
     }
 
     #[test]

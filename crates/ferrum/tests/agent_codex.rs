@@ -3,6 +3,7 @@
 //! app-server`, and its reply reaches the chat; with the hidden fallback setting the Node
 //! adapter entry is used instead.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

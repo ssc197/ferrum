@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, unbounded};
 use ferrum_agent::activity::TurnId;
-use ferrum_agent::manifest::{self, Diff, Manifest};
+use ferrum_agent::manifest::{self, Diff};
 use ferrum_agent::project_config::{self, Family, LaunchProfile, ProjectConfig, SpawnGate};
 use serde_json::{Value, json};
 
@@ -75,20 +75,30 @@ fn decisions_file() -> PathBuf {
     ferrum_workspace::settings::config_dir().join("agent-project-config.json")
 }
 
-fn load_decision(root: &Path) -> Option<String> {
+/// The name a folder's decision is stored under: its path, with the remote host's key in
+/// front for a folder on a remote host (`wsl+Ubuntu:/home/me/proj`): the same path on this
+/// machine and in a distribution are different folders.
+fn decision_name(wb: &Workbench, root: &Path) -> String {
+    match wb.host.key_prefix().filter(|_| super::hostfs::folder_is_remote(wb)) {
+        Some(prefix) => format!("{prefix}:{}", root.to_string_lossy()),
+        None => root.to_string_lossy().into_owned(),
+    }
+}
+
+fn load_decision(name: &str) -> Option<String> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let text = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    Some(v.get("decisions")?.get(root.to_string_lossy().as_ref())?.as_str()?.to_string())
+    Some(v.get("decisions")?.get(name)?.as_str()?.to_string())
 }
 
-fn store_decision(root: &Path, key: &str) -> std::io::Result<()> {
+fn store_decision(name: &str, key: &str) -> std::io::Result<()> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let mut v: Value = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     if !v.get("decisions").is_some_and(Value::is_object) {
         v["decisions"] = json!({});
     }
-    v["decisions"][root.to_string_lossy().as_ref()] = json!(key);
+    v["decisions"][name] = json!(key);
     let f = decisions_file();
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
@@ -120,7 +130,20 @@ pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
 pub fn spawn_gate(wb: &Workbench, id: &str) -> Option<Arc<SpawnGate>> {
     let root = super::root(wb)?;
     let (_, profile) = family_and_profile(wb, id);
-    Some(Arc::new(SpawnGate::new(root, profile)))
+    // a folder on a remote host is scanned by the server there (and a spawn sends the
+    // accepted key along: the server checks and spawns in one step)
+    Some(Arc::new(match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
+        Some(r) => SpawnGate::with_scanner(root, profile, r.scanner()),
+        None => SpawnGate::new(root, profile),
+    }))
+}
+
+/// How this window's folder is scanned for agent configuration: here, or by the remote host.
+fn scanner(wb: &Workbench) -> Arc<project_config::ScanFn> {
+    match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
+        Some(r) => r.scanner(),
+        None => Arc::new(|root: &Path, profile: &LaunchProfile| project_config::scan_with(root, profile, project_config::MAX_WALK, project_config::MAX_TIME)),
+    }
 }
 
 /// May agent `id` start a process in this folder now? Each call that passes uses one fresh
@@ -140,6 +163,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     }
     let (_, profile) = family_and_profile(wb, id);
     let probe = claude_probe_input(wb, id);
+    let decision = decision_name(wb, &root);
     let g = &mut wb.agent.project;
     let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
     if fresh {
@@ -148,7 +172,7 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
             return Ok(cfg.key);
         }
         if let Some(k) = cfg.key_hex()
-            && load_decision(&root).as_deref() == Some(k.as_str())
+            && load_decision(&decision).as_deref() == Some(k.as_str())
         {
             return Ok(cfg.key);
         }
@@ -166,15 +190,17 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         let waker = wb.waker.clone();
         let r = root.clone();
         let p = profile.clone();
+        let (scan, runner) = (scanner(wb), super::probe_runner(wb));
+        let g = &mut wb.agent.project;
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
             .spawn(move || {
                 // the Claude bridge: whether the installed claude applies the launch limits
                 // (cached for the dialog and the bridge; bounded, never on the UI thread)
                 if let Some((program, limits)) = probe {
-                    let _ = ferrum_agent::bridge::claude::limits_probe_blocking(&program, &limits);
+                    let _ = ferrum_agent::bridge::claude::limits_probe_blocking_on(&program, &limits, &*runner);
                 }
-                let _ = tx.send(project_config::scan_with(&r, &p, project_config::MAX_WALK, project_config::MAX_TIME));
+                let _ = tx.send(scan(&r, &p));
                 waker();
             })
             .is_ok()
@@ -350,7 +376,8 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     wb.agent.project.dialogs += 1;
     let name = wb.agent.display_name(&id);
     let (family, _) = family_and_profile(wb, &id);
-    let probe = claude_probe_input(wb, &id).and_then(|(program, limits)| ferrum_agent::bridge::claude::limits_probe_cached(&program, &limits));
+    let runner = super::probe_runner(wb);
+    let probe = claude_probe_input(wb, &id).and_then(|(program, limits)| ferrum_agent::bridge::claude::limits_probe_cached_on(&program, &limits, &*runner));
     if let Some(Err(text)) = probe {
         // The bridge will refuse to start this claude: say so instead of offering a start.
         let detail = format!("{}\n\n{}", cfg.summary(30), ferrum_agent::policy::reveal_text(&text));
@@ -404,7 +431,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             let sel = id.clone();
             if choice == 0 {
                 if let Some(k) = key
-                    && let Err(e) = store_decision(&r2, &ferrum_agent::sha256::hex(&k))
+                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k))
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
@@ -495,12 +522,17 @@ enum Job {
 /// (agent, purpose, the check's result) of a `session/new` waiting for the gate.
 type SessionGate = (String, ferrum_agent::runtime::Purpose, Receiver<Result<(), String>>);
 
+/// A snapshot and, for an after-snapshot, the differences from the turn's before-snapshot
+/// (computed off the UI thread: here for a local folder, by the server for a remote one).
+/// `Err`: the remote host did not answer.
+type SnapResult = super::remote::SnapResult;
+
 #[derive(Default)]
 pub struct TurnScans {
-    job: Option<(Job, Receiver<Manifest>)>,
+    job: Option<(Job, Receiver<SnapResult>)>,
     /// The prompt waiting for its "before" snapshot: (conn, session, text, blocks).
     pending: Option<(String, String, String, Vec<Value>)>,
-    before: BTreeMap<(String, TurnId), Arc<Manifest>>,
+    before: BTreeMap<(String, TurnId), super::remote::Snap>,
     /// Turns that ended: (conn, turn, when the after-snapshot is due).
     due: Vec<(String, TurnId, u64)>,
     /// Claude bridge: the project-configuration check before the pending prompt (a prompt
@@ -620,12 +652,26 @@ fn poll_session_gate(wb: &mut Workbench) {
 
 fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     let Some(root) = super::root(wb) else { return };
+    let before = match &job {
+        Job::After(c, t) => wb.agent.scans.before.get(&(c.clone(), *t)).cloned(),
+        Job::Before => None,
+    };
+    // the folder is walked where it is: on this machine, or by the server of the remote host
+    let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     if std::thread::Builder::new()
         .name("ferrum-agent-scan".into())
         .spawn(move || {
-            let _ = tx.send(manifest::snapshot(&root, manifest::MAX_ENTRIES));
+            let r: SnapResult = match remote {
+                Some(r) => r.snapshot(before.as_ref()),
+                None => {
+                    let m = Arc::new(manifest::snapshot(&root, manifest::MAX_ENTRIES));
+                    let d = before.and_then(|b| b.local).map(|b| (manifest::diff(&root, &b, &m), b.truncated || m.truncated));
+                    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None }, d))
+                }
+            };
+            let _ = tx.send(r);
             waker();
         })
         .is_ok()
@@ -719,22 +765,31 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Ok(m) = rx.try_recv()
     {
         let (job, _) = wb.agent.scans.job.take().expect("job");
-        let m = Arc::new(m);
+        let (snap, diff) = match m {
+            Ok(x) => (Some(x.0), x.1),
+            Err(e) => {
+                log::warn!("folder snapshot failed: {e}");
+                (None, None)
+            }
+        };
         if let Job::After(c, t) = job
-            && let Some(b) = wb.agent.scans.before.remove(&(c.clone(), t))
-            && let Some(root) = super::root(wb)
+            && wb.agent.scans.before.remove(&(c.clone(), t)).is_some()
+            && let Some(d) = diff
         {
-            let d = manifest::diff(&root, &b, &m);
-            wb.agent.scans.results.insert((c, t), (d, b.truncated || m.truncated));
+            wb.agent.scans.results.insert((c, t), d);
             while wb.agent.scans.results.len() > 64 {
                 let k = wb.agent.scans.results.keys().next().cloned().expect("key");
                 wb.agent.scans.results.remove(&k);
             }
             wb.agent.review.invalidate();
         }
-        if let Some((id, session, text, blocks)) = wb.agent.scans.pending.take()
-            && let Err(e) = super::prompt_now(wb, &id, &session, &text, blocks, Some(m))
-        {
+        let sent = match (wb.agent.scans.pending.take(), snap) {
+            (Some((id, session, text, blocks)), Some(m)) => super::prompt_now(wb, &id, &session, &text, blocks, Some(m)).map_err(|e| (id, e)),
+            // never a prompt without the snapshot Review compares against
+            (Some((id, ..)), None) => Err((id, "Ferrum could not take the snapshot of this folder that Review compares against (the remote host did not answer), so the message was not sent.".to_string())),
+            (None, _) => Ok(()),
+        };
+        if let Err((id, e)) = sent {
             super::push_extra(wb, &id, super::Extra::Error(e));
             super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
         }
@@ -751,7 +806,7 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
 }
 
 /// Record the before-snapshot of a turn that was just sent.
-pub fn note_before(wb: &mut Workbench, conn: &str, turn: TurnId, m: Arc<Manifest>) {
+pub fn note_before(wb: &mut Workbench, conn: &str, turn: TurnId, m: super::remote::Snap) {
     wb.agent.scans.before.insert((conn.to_string(), turn), m);
     while wb.agent.scans.before.len() > 8 {
         let k = wb.agent.scans.before.keys().next().cloned().expect("key");

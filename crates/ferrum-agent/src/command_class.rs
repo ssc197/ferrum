@@ -679,7 +679,7 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
     }
     // a program file from the folder (or relative to it): its content decides
     if first.contains('/') || first.contains('\\') {
-        let relative = !Path::new(first).is_absolute() && first.get(1..3) != Some(":/") && first.get(1..3) != Some(":\\");
+        let relative = !is_absolute_word(first) && first.get(1..3) != Some(":\\");
         let p = resolve(first, false, ctx);
         if relative || p.as_ref().is_some_and(|p| inside(p, ctx)) {
             out.push(Risk::Unknown(format!("it runs `{}`, a program file in this folder: its content decides what it does", crate::policy::reveal(first))));
@@ -1258,13 +1258,20 @@ fn resolve(word: &str, tilde: bool, ctx: &Ctx) -> Option<PathBuf> {
         let rest = w[1 + user.len()..].trim_start_matches('/');
         let p = base.join(user);
         if rest.is_empty() { p } else { p.join(rest) }
-    } else if Path::new(&w).is_absolute() || w.get(1..3) == Some(":/") {
+    } else if is_absolute_word(&w) {
         PathBuf::from(&w)
     } else {
         let base = ctx.cwd.clone().or_else(|| ctx.roots.first().cloned())?;
         base.join(&w)
     };
     Some(normalize(&p))
+}
+
+/// Is a word of a command line an absolute path, whatever machine the editor runs on? The
+/// command is the AGENT's host's: `/etc/passwd` is absolute also when the editor is a Windows
+/// program (where `std::path` calls it relative), and `C:/x` also when it is a Linux one.
+pub fn is_absolute_word(w: &str) -> bool {
+    w.starts_with('/') || Path::new(w).is_absolute() || w.get(1..3) == Some(":/")
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -1295,7 +1302,7 @@ fn write_target_risk(target: &str, tilde: bool, ctx: &Ctx) -> Option<Risk> {
     };
     if ctx.roots.is_empty() {
         // no folder known: any absolute / home target is outside of what Ferrum shows
-        if tilde || Path::new(target).is_absolute() {
+        if tilde || is_absolute_word(target) {
             return Some(Risk::Dangerous(format!("writes to {}", crate::policy::reveal(target))));
         }
         return None;

@@ -232,6 +232,8 @@ impl Approval {
 
 /// The translator.
 pub struct CodexBridge {
+    /// The path rules of the host Codex runs on (the session's `cwd` follows them).
+    rules: crate::pathrules::PathRules,
     client_version: String,
     next_native: i64,
     pending: HashMap<i64, NativePending>,
@@ -267,6 +269,7 @@ impl CodexBridge {
             exited: false,
             stalled: false,
             view: paths::view_or_default(opts.file_view.as_ref()),
+            rules: opts.host.rules,
             counters: Counters::default(),
         }
     }
@@ -359,7 +362,8 @@ impl CodexBridge {
                 "Sign in with Codex itself: run `codex login` in a terminal. Ferrum never handles your credentials.",
             ))],
             "session/new" => {
-                let Some(cwd) = params.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_absolute()) else {
+                let rules = self.rules;
+                let Some(cwd) = params.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| rules.is_absolute(p)) else {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "session/new needs an absolute cwd"))];
                 };
                 if !self.native_ready {

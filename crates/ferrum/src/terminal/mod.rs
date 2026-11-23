@@ -170,6 +170,9 @@ pub struct Task {
     /// The tab's title.
     pub title: String,
     pub tag: String,
+    /// Run it on the window's REMOTE host (inside the WSL distribution), in this directory
+    /// there: `program` is then a path of that host. `None`: this machine.
+    pub remote_cwd: Option<ferrum_remote::RemotePath>,
 }
 
 /// Show the terminal panel, focus it and run `task` in a new tab.
@@ -504,6 +507,24 @@ impl TerminalView {
 
     /// A tab that runs `task`'s program directly (always on this machine).
     fn spawn_task(&mut self, wb: &mut Workbench, cols: u16, rows: u16, task: Task) {
+        if let Some(cwd) = &task.remote_cwd {
+            // the distribution's terminal: the command runs where the agent runs
+            let Some(conn) = wb.host.conn().cloned() else {
+                wb.notify(Level::Error, &format!("Could not start `{}`: not connected to {}", task.title, wb.host.label()));
+                wb.agent.task_exits.push((task.tag, None));
+                (wb.waker)();
+                return;
+            };
+            let cfg = ferrum_remote::RemoteTerminalConfig { shell: Some(task.program.clone()), args: task.args.clone(), cwd: Some(cwd.clone()), env: Vec::new(), cols, rows, scrollback_lines: self.settings.scrollback, ..Default::default() };
+            let term = HostTerminal::spawn_remote(&conn, cfg, wb.waker.clone());
+            term.set_palette(self.style.pal.clone());
+            let generation = wb.host.generation();
+            self.push_tab(term, task.title.clone(), cols, rows, generation);
+            if let Some(t) = self.tabs.last_mut() {
+                t.task = Some(task.tag);
+            }
+            return;
+        }
         let cfg = TerminalConfig { shell: Some(task.program.clone()), args: task.args.clone(), cwd: Some(task.cwd.clone()), cols, rows, scrollback_lines: self.settings.scrollback, ..TerminalConfig::default() };
         match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
             Ok(term) => {

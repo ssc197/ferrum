@@ -38,7 +38,7 @@ pub mod watch;
 pub use agent::{ChildControl, ChildReader, ChildWriter, RemoteAgentHost, RemoteChild, RemoteProgram, SpawnRefused};
 pub use conn::{ConnEvent, ConnState, Connection, ServerInfo, SpawnSpec, wsl_args};
 pub use docs::{DiskStamp, DocEvent, RemoteDocs, RemoteResourceOp, ResourceApplied, SaveFailure, SaveGate};
-pub use ferrum_remote_proto::{RemotePath, msg::code, path};
+pub use ferrum_remote_proto::{RemotePath, msg::code, path, version, wire};
 /// The wire message types (control requests such as `EnvQuery`, `PathQuery`, `MkTemp`).
 pub use ferrum_remote_proto::msg as msg_types;
 pub use ferrum_remote_proto::msg::Msg;

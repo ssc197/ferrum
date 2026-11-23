@@ -5,6 +5,7 @@
 //! machine's load); the assertions are load-independent: zero wakes while idle, every
 //! delta arrives, and the flood's UI wakes stay coalesced (far fewer than messages).
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

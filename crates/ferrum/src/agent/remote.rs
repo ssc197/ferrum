@@ -1,0 +1,712 @@
+//! Agents in a window on a remote host (a WSL distribution): everything that touches the
+//! agent's file system or processes is done by `ferrum-server` inside the distribution
+//! This module is the editor's side of that: the seams of
+//! `ferrum_agent::hostops` implemented over `ferrum_remote::RemoteAgentHost`.
+//!
+//! | Seam | Here | On the server |
+//! |---|---|---|
+//! | `Spawner` | [`RemoteSpawner`]: one `OpenAgentChild` with the accepted gate key | resolve the program, scan, compare, spawn, supervise, relay stdio |
+//! | `ProgramHost` / `ProbeRunner` | [`RemoteAgents`] | program policy in the login `PATH`, probes in the user's home |
+//! | `FsProbe` | [`RemoteFs`]: answers from [`Facts`] | `AgentStat` |
+//! | `FileView` | [`RemoteView`]: the policy, then `AgentRead` | bounded read inside the roots |
+//! | scan / snapshots | [`RemoteAgents::scanner`], [`RemoteAgents::snapshot`] | `AgentScan`, `AgentSnapshot` |
+//!
+//! **The UI thread never waits on the link.** Blocking requests run on background threads
+//! only (detection, the gate's scan, snapshots, the bridges' threads, the connection's
+//! reader). What the UI thread needs about a path (the policy's facts for a permission
+//! card, whether a file exists) it takes from [`Facts`], a cache filled
+//! * by the connection's reader thread for every path a message of the agent names, BEFORE
+//!   that message reaches the UI ([`RemoteAgents::inspector`]), and
+//! * by this window's fetch thread for paths the UI asks about ([`RemoteAgents::want`]).
+//!
+//! A path the cache does not have is "not known yet" on the UI thread: the policy refuses
+//! it (fail closed) and a fetch is queued; nothing blocks.
+//!
+//! Paths: an agent path of a remote window is carried in a `PathBuf` holding the host's
+//! (Posix) spelling and is judged with `PathRules::Posix` only. It is never handed to
+//! `std::fs` here: the only code of the agent layer that touches a file system is
+//! `agent/hostfs.rs` (a source test holds that).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use ferrum_agent::bridge::paths::{FileView, NotRead};
+use ferrum_agent::hostops::{ProgramHost, ProgramRef, Resolved, SpawnError, Spawner};
+use ferrum_agent::manifest::{Change, Diff, Stamp};
+use ferrum_agent::policy::{FsMeta, FsProbe, Located, PathRules, Policy, PolicyConfig, Verdict};
+use ferrum_agent::project_config::{LaunchProfile, ProjectConfig, ScanFn, SpawnGate};
+use ferrum_agent::registry::ProbeRunner;
+use ferrum_agent::transport::{ExitInfo, SpawnSpec, Supervisor, Transport};
+use ferrum_remote::msg_types::{AgentGateW, AgentPathW, AgentProgramW, AgentStampW, OpenAgentChild};
+use ferrum_remote::{ChildControl, RemoteAgentHost, RemotePath, SpawnRefused};
+
+use crate::workbench::Waker;
+
+/// The Posix spelling of a remote path, as the agent layer carries it.
+pub fn from_remote(p: &RemotePath) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(p.as_bytes()).into_owned())
+    }
+}
+
+/// An agent-layer path as the remote path it spells (`None`: not absolute by the host's
+/// rules, or not representable).
+pub fn to_remote(p: &Path) -> Option<RemotePath> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = p.to_str()?.as_bytes().to_vec();
+    if !bytes.starts_with(b"/") {
+        return None;
+    }
+    RemotePath::from_bytes(bytes).ok()
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stamp_in(s: &AgentStampW) -> Stamp {
+    Stamp { len: s.len, mtime_ns: s.mtime_ns as i128, ctime_ns: s.ctime_ns as i128, ino: s.ino, mode: s.mode, kind: s.kind as char }
+}
+
+fn program_w(p: &ProgramRef) -> AgentProgramW {
+    AgentProgramW { name: p.name.clone(), user_defined: p.user_defined }
+}
+
+/// What the server said about one path.
+#[derive(Clone, Debug)]
+pub struct Fact {
+    pub located: Result<Located, String>,
+    pub stamp: Option<Stamp>,
+    /// The file's text when it was asked for (`Err`: why it was not read).
+    pub text: Option<Result<String, String>>,
+    /// When it was fetched (ms) and its number in the order of fetches.
+    pub at_ms: u64,
+    pub seq: u64,
+}
+
+impl Fact {
+    pub fn present(&self) -> bool {
+        self.located.as_ref().is_ok_and(|l| l.meta.is_some())
+    }
+    pub fn dir(&self) -> bool {
+        self.located.as_ref().is_ok_and(|l| l.meta.is_some_and(|m| m.is_dir))
+    }
+    /// A regular file (the path itself, not through a link).
+    pub fn regular(&self) -> bool {
+        self.stamp.is_some_and(|s| s.kind == 'f')
+    }
+    pub fn size(&self) -> u64 {
+        self.located.as_ref().map_or(0, |l| l.meta.map_or(0, |m| m.len))
+    }
+}
+
+/// Most paths remembered (the oldest half goes when full).
+const FACTS_MAX: usize = 8192;
+/// Paths of one message looked at by the inspector.
+const INSPECT_MAX: usize = 2048;
+/// Largest file text fetched for the attribution's content check.
+pub const OBSERVE_TEXT_MAX: u64 = 2 << 20;
+
+/// The path facts of one window (see the module docs).
+#[derive(Default)]
+pub struct Facts {
+    map: Mutex<HashMap<PathBuf, Fact>>,
+    seq: AtomicU64,
+    /// Lookups on the UI thread that found nothing (tests: 0 in the flows that must work).
+    pub misses: AtomicU64,
+    /// `AgentStat` round trips, and the paths they carried.
+    pub fetches: AtomicU64,
+    pub fetched_paths: AtomicU64,
+}
+
+impl Facts {
+    pub fn get(&self, p: &Path) -> Option<Fact> {
+        lock(&self.map).get(p).cloned()
+    }
+
+    fn put(&self, p: PathBuf, located: Result<Located, String>, stamp: Option<Stamp>, text: Option<Result<String, String>>) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut m = lock(&self.map);
+        if m.len() >= FACTS_MAX {
+            let cut = seq.saturating_sub((FACTS_MAX / 2) as u64);
+            m.retain(|_, f| f.seq > cut);
+        }
+        // a later fetch without text keeps the text of an earlier one only if nothing changed
+        let text = text.or_else(|| m.get(&p).filter(|old| old.stamp == stamp).and_then(|old| old.text.clone()));
+        m.insert(p, Fact { located, stamp, text, at_ms: ferrum_agent::util::now_ms(), seq });
+    }
+
+    pub fn forget(&self, p: &Path) {
+        lock(&self.map).remove(p);
+    }
+
+    pub fn count(&self) -> usize {
+        lock(&self.map).len()
+    }
+}
+
+/// (what was asked, the binary's length and modification time, the launch prefix).
+type ProgramFacts = (ProgramRef, Option<(u64, SystemTime)>, Vec<String>);
+
+enum Job {
+    Stat(Vec<PathBuf>),
+    /// Stat, and the text of small regular files (the attribution's content check).
+    Observe(Vec<PathBuf>),
+}
+
+/// The agent host of one remote window (one connection generation, one folder, trusted).
+pub struct RemoteAgents {
+    pub host: RemoteAgentHost,
+    pub generation: u64,
+    /// The folder, in the host's spelling.
+    pub root: PathBuf,
+    pub root_remote: RemotePath,
+    /// `WSL: Ubuntu`.
+    pub label: String,
+    /// The distribution user's home.
+    pub home: Option<PathBuf>,
+    pub facts: Arc<Facts>,
+    /// Programs the server resolved: path -> (what was asked, the binary's identity, the
+    /// argv prefix the server starts it with).
+    programs: Mutex<HashMap<PathBuf, ProgramFacts>>,
+    jobs: crossbeam_channel::Sender<Job>,
+    /// Paths asked for and not fetched yet (no duplicate jobs).
+    wanted: Mutex<std::collections::HashSet<PathBuf>>,
+}
+
+impl RemoteAgents {
+    pub fn new(host: RemoteAgentHost, generation: u64, label: String, home: Option<PathBuf>, waker: Waker) -> Arc<RemoteAgents> {
+        let root_remote = host.root().clone();
+        let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+        let me = Arc::new(RemoteAgents {
+            host,
+            generation,
+            root: from_remote(&root_remote),
+            root_remote,
+            label,
+            home,
+            facts: Arc::new(Facts::default()),
+            programs: Mutex::new(HashMap::new()),
+            jobs: tx,
+            wanted: Mutex::new(Default::default()),
+        });
+        // The fetch thread: blocks on its queue (no wakeup when idle), ends when the last
+        // handle to this host is dropped.
+        let weak = Arc::downgrade(&me);
+        let _ = std::thread::Builder::new().name("ferrum-agent-remote".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let Some(me) = weak.upgrade() else { return };
+                match job {
+                    Job::Stat(paths) => {
+                        me.fetch(&paths);
+                    }
+                    Job::Observe(paths) => me.observe(&paths),
+                }
+                drop(me);
+                waker();
+            }
+        });
+        me.want(std::slice::from_ref(&me.root));
+        me
+    }
+
+    /// Fetch the facts of `paths` from the server (one round trip). BLOCKING: background
+    /// threads only. False when the server did not answer.
+    pub fn fetch(&self, paths: &[PathBuf]) -> bool {
+        let mut ok = true;
+        for chunk in paths.chunks(1024) {
+            ok &= self.fetch_chunk(chunk, false);
+        }
+        ok
+    }
+
+    fn fetch_chunk(&self, paths: &[PathBuf], want_text: bool) -> bool {
+        let known: Vec<(PathBuf, RemotePath)> = paths.iter().filter_map(|p| Some((p.clone(), to_remote(p)?))).collect();
+        for p in paths.iter().filter(|p| to_remote(p).is_none()) {
+            self.facts.put(p.clone(), Err(format!("`{}` is not an absolute path", p.display())), None, None);
+        }
+        if known.is_empty() {
+            return true;
+        }
+        self.facts.fetches.fetch_add(1, Ordering::Relaxed);
+        self.facts.fetched_paths.fetch_add(known.len() as u64, Ordering::Relaxed);
+        let rps: Vec<RemotePath> = known.iter().map(|k| k.1.clone()).collect();
+        let answer = self.host.stat(&rps);
+        let mut w = lock(&self.wanted);
+        for (p, _) in &known {
+            w.remove(p);
+        }
+        drop(w);
+        match answer {
+            Ok(facts) => {
+                for ((p, rp), f) in known.into_iter().zip(facts) {
+                    let stamp = f.stamp.as_ref().map(stamp_in);
+                    let text = (want_text && stamp.is_some_and(|s| s.kind == 'f' && s.len <= OBSERVE_TEXT_MAX)).then(|| self.host.read(std::slice::from_ref(&self.root_remote), &rp, OBSERVE_TEXT_MAX).map_err(|e| e.1));
+                    self.facts.put(p, located_of(&f), stamp, text);
+                }
+                true
+            }
+            Err(e) => {
+                for (p, _) in known {
+                    self.facts.put(p, Err(format!("{} did not answer: {e}", self.label)), None, None);
+                }
+                false
+            }
+        }
+    }
+
+    fn observe(&self, paths: &[PathBuf]) {
+        for chunk in paths.chunks(256) {
+            self.fetch_chunk(chunk, true);
+        }
+    }
+
+    /// Ask the fetch thread for the facts of `paths` (the UI is woken when they are there).
+    /// Never blocks.
+    pub fn want(&self, paths: &[PathBuf]) {
+        let mut w = lock(&self.wanted);
+        let new: Vec<PathBuf> = paths.iter().filter(|p| w.insert((*p).clone())).cloned().collect();
+        drop(w);
+        if !new.is_empty() {
+            let _ = self.jobs.send(Job::Stat(new));
+        }
+    }
+
+    /// Ask for fresh facts and the text of `paths` (a watcher event named them).
+    pub fn want_observed(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            let _ = self.jobs.send(Job::Observe(paths));
+        }
+    }
+
+    /// The connection's line inspector: fetches the facts of every path a message of the
+    /// agent names (members called `path` and `cwd`, at any depth) on the reader thread,
+    /// before the message reaches the UI.
+    pub fn inspector(self: &Arc<Self>) -> ferrum_agent::connection::Inspect {
+        let me = Arc::downgrade(self);
+        ferrum_agent::connection::Inspect(Arc::new(move |line: &[u8]| {
+            let Some(me) = me.upgrade() else { return };
+            let paths = paths_in_message(line);
+            if !paths.is_empty() {
+                me.fetch(&paths);
+            }
+        }))
+    }
+
+    /// The gate's scanner: the same scan, run by the server.
+    pub fn scanner(self: &Arc<Self>) -> Arc<ScanFn> {
+        let me = self.clone();
+        Arc::new(move |_root: &Path, profile: &LaunchProfile| me.scan(profile))
+    }
+
+    /// The project-configuration scan of the folder. BLOCKING. A scan that could not be
+    /// made is a scan that failed closed.
+    pub fn scan(&self, profile: &LaunchProfile) -> ProjectConfig {
+        match self.host.scan(&profile.tag) {
+            Ok(json) => ProjectConfig::from_json(&json),
+            Err(e) => ProjectConfig { failures: vec![format!("this folder's agent configuration ({} did not answer: {e})", self.label)], ..Default::default() },
+        }
+    }
+
+    /// Snapshot the folder on the server; with `before`, also the differences from it.
+    /// BLOCKING. `Err`: the server did not answer.
+    pub fn snapshot(&self, before: Option<&Snap>) -> SnapResult {
+        let slot = self.host.new_slot();
+        let cmp = before.and_then(|b| b.slot);
+        let d = self.host.snapshot(slot, cmp, &cmp.into_iter().collect::<Vec<_>>())?;
+        let diff = d.compared.then(|| {
+            let v: Vec<Diff> = d
+                .diff
+                .iter()
+                .map(|x| Diff {
+                    path: from_remote(&x.path),
+                    change: match x.change {
+                        0 => Change::Created,
+                        2 => Change::Deleted,
+                        _ => Change::Modified,
+                    },
+                    dangerous: (!x.dangerous.is_empty()).then(|| intern(&x.dangerous)),
+                    after: x.after.as_ref().map(stamp_in),
+                })
+                .collect();
+            (v, d.truncated || d.diff_cut)
+        });
+        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated }, diff))
+    }
+
+    fn program_of(&self, path: &Path) -> Option<ProgramRef> {
+        lock(&self.programs).get(path).map(|p| p.0.clone())
+    }
+
+    /// What the server starts for `program` (the interpreter of an `env` script, its
+    /// arguments, the script; or just the program), as it reported at detection.
+    pub fn launch_of(&self, program: &ProgramRef) -> Option<Vec<String>> {
+        lock(&self.programs).values().find(|v| v.0 == *program).map(|v| v.2.clone()).filter(|l| !l.is_empty())
+    }
+}
+
+/// A snapshot and, when it was compared with an earlier one, the differences (and whether
+/// the folder was larger than the bound). `Err`: the remote host did not answer.
+pub type SnapResult = Result<(Snap, Option<(Vec<Diff>, bool)>), String>;
+
+/// A folder snapshot: this machine's manifest, or a slot on the server.
+#[derive(Clone, Default)]
+pub struct Snap {
+    pub local: Option<Arc<ferrum_agent::manifest::Manifest>>,
+    pub slot: Option<u32>,
+    pub truncated: bool,
+}
+
+/// The reasons the server's snapshot gives are the literals of `ferrum_agent::manifest`
+/// (the same code): kept as `&'static str` like the local ones. Bounded.
+fn intern(s: &str) -> &'static str {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut v = lock(&SEEN);
+    if let Some(x) = v.iter().find(|x| **x == s) {
+        return x;
+    }
+    if v.len() >= 64 || s.len() > 200 {
+        return "a file that controls how tools or agents run";
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    v.push(leaked);
+    leaked
+}
+
+fn located_of(f: &AgentPathW) -> Result<Located, String> {
+    match &f.real {
+        Some(r) => Ok(Located { meta: f.exists.then_some(FsMeta { is_symlink: f.is_symlink, is_dir: f.is_dir, hard_links: f.hard_links, len: f.len }), real: from_remote(r) }),
+        None => Err(if f.error.is_empty() { "the path could not be resolved".to_string() } else { f.error.clone() }),
+    }
+}
+
+/// The absolute paths a JSON message names under members called `path` or `cwd` (what the
+/// runtime hands to the policy), bounded.
+pub fn paths_in_message(line: &[u8]) -> Vec<PathBuf> {
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    if !has(line, b"\"path\"") && !has(line, b"\"cwd\"") {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    fn walk(v: &serde_json::Value, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 24 || out.len() >= INSPECT_MAX {
+            return;
+        }
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    if (k == "path" || k == "cwd")
+                        && let Some(s) = x.as_str()
+                        && s.starts_with('/')
+                        && s.len() <= 4096
+                    {
+                        let p = PathBuf::from(s);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                    walk(x, out, depth + 1);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out, depth + 1)),
+            _ => {}
+        }
+    }
+    walk(&v, &mut out, 0);
+    out
+}
+
+// ---------------------------------------------------------------- programs and probes
+
+impl ProbeRunner for RemoteAgents {
+    fn run(&self, program: &Path, args: &[String], timeout: Duration) -> Option<(i32, String)> {
+        let p = self.program_of(program)?;
+        self.host.probe(&program_w(&p), args, timeout)
+    }
+
+    /// From what the server reported when it resolved the program: never a request.
+    fn stamp(&self, program: &Path) -> Option<(u64, SystemTime)> {
+        lock(&self.programs).get(program).and_then(|p| p.1)
+    }
+
+    fn host_key(&self) -> String {
+        format!("{}#{}", self.label, self.generation)
+    }
+}
+
+impl ProgramHost for RemoteAgents {
+    fn resolve(&self, program: &ProgramRef, _workspace_roots: &[PathBuf]) -> Result<Resolved, String> {
+        // the server keeps the program out of its channel's folder itself
+        match self.host.resolve(&program_w(program)) {
+            Ok(r) => {
+                let path = from_remote(&r.path);
+                let stamp = r.mtime.map(|(s, ns)| (r.len, SystemTime::UNIX_EPOCH + Duration::new(s.max(0) as u64, ns)));
+                let launch = r.launch.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                lock(&self.programs).insert(path.clone(), (program.clone(), stamp, launch));
+                Ok(Resolved { path, stamp })
+            }
+            Err((true, why)) if why.contains("refus") || why.contains("workspace") => Err(why),
+            Err((true, why)) => Err(format!("refused: {why}")),
+            Err((false, why)) => Err(why),
+        }
+    }
+
+    fn probe(&self, program: &ProgramRef, _resolved: &Path, _workspace_roots: &[PathBuf], args: &[String], timeout: Duration) -> Option<(i32, String)> {
+        self.host.probe(&program_w(program), args, timeout)
+    }
+
+    fn exe_suffix(&self) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------- spawning
+
+/// Starts one agent's processes on the server. The server resolves `program` itself; the
+/// client only names it.
+pub struct RemoteSpawner {
+    pub agents: Arc<RemoteAgents>,
+    pub program: ProgramRef,
+    /// The path shown at detection (the server refuses another resolution).
+    pub expect: Option<PathBuf>,
+    pub env_programs: Vec<(String, ProgramRef)>,
+}
+
+struct RemoteSupervisor {
+    control: Arc<ChildControl>,
+}
+
+impl Supervisor for RemoteSupervisor {
+    fn wait_exit(&self) {
+        self.control.wait_exit();
+    }
+
+    fn reap(&self) -> ExitInfo {
+        let i = self.control.exit().map(|(code, signal)| ExitInfo { code, signal }).unwrap_or_default();
+        // what is left of the tree goes now (the channel closes)
+        self.control.kill();
+        i
+    }
+
+    fn kill(&self) {
+        self.control.kill();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.control.pid())
+    }
+}
+
+impl Spawner for RemoteSpawner {
+    fn spawn(&self, spec: &SpawnSpec, gate: Option<&SpawnGate>, _cancelled: &dyn Fn() -> bool) -> Result<Transport, SpawnError> {
+        let a = &self.agents;
+        let fail = |m: String| SpawnError::Failed(format!("{m} ({})", a.label));
+        let cwd = to_remote(&spec.cwd).ok_or_else(|| fail(format!("the working directory {} is not a path of the remote host", spec.cwd.display())))?;
+        let args = spec
+            .args
+            .iter()
+            .map(|x| {
+                #[cfg(unix)]
+                let b = {
+                    use std::os::unix::ffi::OsStrExt;
+                    x.as_bytes().to_vec()
+                };
+                #[cfg(not(unix))]
+                let b = x.to_string_lossy().into_owned().into_bytes();
+                ferrum_remote::wire::Bytes(b)
+            })
+            .collect();
+        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).collect();
+        // The decision goes WITH the spawn: the server scans, compares and spawns in one step.
+        let ticket = gate.map(|g| {
+            let (accepted, once) = g.ticket();
+            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once }
+        });
+        let open = OpenAgentChild {
+            program: program_w(&self.program),
+            expect: self.expect.as_deref().and_then(to_remote),
+            args,
+            env,
+            env_programs: self.env_programs.iter().map(|(v, p)| (v.clone(), program_w(p))).collect(),
+            cwd,
+            root: a.root_remote.clone(),
+            trusted: a.host.trusted(),
+            gate: ticket,
+        };
+        match a.host.spawn(open, Duration::from_secs(60)) {
+            Ok(child) => {
+                if let Some(g) = gate {
+                    g.settle(child.control.gate_used(), false);
+                }
+                let sup: Arc<dyn Supervisor> = Arc::new(RemoteSupervisor { control: child.control });
+                Ok(Transport { reader: Box::new(child.stdout), writer: Box::new(child.stdin), stderr: Some(Box::new(child.stderr)), supervisor: Some(sup) })
+            }
+            Err(SpawnRefused::Gate(m)) => {
+                if let Some(g) = gate {
+                    g.settle(false, true);
+                }
+                Err(SpawnError::Gate(m))
+            }
+            Err(SpawnRefused::Other(m)) => Err(fail(m)),
+        }
+    }
+
+    fn host_label(&self) -> Option<String> {
+        Some(self.agents.label.clone())
+    }
+}
+
+// ---------------------------------------------------------------- path facts for the policy
+
+/// The policy's file-system probe for a remote folder. `blocking` (background threads
+/// only): a path the cache does not have is fetched; otherwise (the UI thread) it is
+/// "not known yet" and a fetch is queued.
+pub struct RemoteFs {
+    pub agents: Arc<RemoteAgents>,
+    pub blocking: bool,
+}
+
+impl RemoteFs {
+    fn fact(&self, p: &Path) -> Option<Fact> {
+        if let Some(f) = self.agents.facts.get(p) {
+            return Some(f);
+        }
+        if self.blocking {
+            self.agents.fetch(std::slice::from_ref(&p.to_path_buf()));
+            return self.agents.facts.get(p);
+        }
+        self.agents.facts.misses.fetch_add(1, Ordering::Relaxed);
+        self.agents.want(std::slice::from_ref(&p.to_path_buf()));
+        None
+    }
+}
+
+impl FsProbe for RemoteFs {
+    fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+        match self.fact(p).map(|f| f.located) {
+            Some(Ok(l)) if l.meta.is_some() => Ok(l.real),
+            Some(Ok(_)) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file or directory")),
+            Some(Err(e)) => Err(std::io::Error::other(e)),
+            None => Err(std::io::Error::other(format!("{} has not reported this path yet", self.agents.label))),
+        }
+    }
+
+    fn meta(&self, p: &Path) -> Option<FsMeta> {
+        self.fact(p)?.located.ok()?.meta
+    }
+
+    fn locate(&self, p: &Path, _rules: PathRules) -> Result<Located, String> {
+        match self.fact(p) {
+            Some(f) => f.located,
+            None => Err(format!("`{}`: {} has not reported this path yet", p.display(), self.agents.label)),
+        }
+    }
+
+    fn disk_stamp(&self, p: &Path) -> Option<(u64, Option<SystemTime>)> {
+        let s = self.agents.facts.get(p)?.stamp?;
+        let t = (s.mtime_ns >= 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_nanos(s.mtime_ns as u64));
+        Some((s.len, t))
+    }
+}
+
+// ---------------------------------------------------------------- file text for card diffs
+
+/// The bridges' file reads in a remote folder: Ferrum's policy on the server's facts,
+/// then a bounded read by the server. Called on the bridges' threads (blocking is fine).
+pub struct RemoteView {
+    pub agents: Arc<RemoteAgents>,
+    pub cfg: PolicyConfig,
+}
+
+impl FileView for RemoteView {
+    fn read(&self, roots: &[PathBuf], path: &Path, max: u64) -> Result<String, NotRead> {
+        let fs = RemoteFs { agents: self.agents.clone(), blocking: true };
+        // fresh facts for this read (the cache may be from an earlier message)
+        self.agents.fetch(std::slice::from_ref(&path.to_path_buf()));
+        let p = Policy::new(self.cfg.clone());
+        if !p.may_show(&fs, path) {
+            return Err(NotRead::Refused("Ferrum's policy does not show this file".into()));
+        }
+        if !matches!(p.check_read(&fs, path).0, Verdict::Allow) {
+            return Err(NotRead::Refused("Ferrum's policy asks before this file is read (sensitive)".into()));
+        }
+        let rroots: Vec<RemotePath> = roots.iter().filter_map(|r| to_remote(r)).collect();
+        let Some(rp) = to_remote(path) else { return Err(NotRead::Outside) };
+        match self.agents.host.read(&rroots, &rp, max) {
+            Ok(t) => Ok(t),
+            Err((true, _)) => Err(NotRead::Missing),
+            Err((false, why)) => Err(NotRead::Refused(why)),
+        }
+    }
+
+    fn real_dir(&self, path: &Path) -> Option<PathBuf> {
+        self.agents.fetch(std::slice::from_ref(&path.to_path_buf()));
+        let f = self.agents.facts.get(path)?;
+        let l = f.located.ok()?;
+        l.meta.filter(|m| m.is_dir || m.is_symlink)?;
+        // a link: the real location must be a directory too
+        if l.real != path {
+            self.agents.fetch(std::slice::from_ref(&l.real));
+            if !self.agents.facts.get(&l.real).is_some_and(|f| f.dir()) {
+                return None;
+            }
+        }
+        Some(l.real)
+    }
+
+    fn rules(&self) -> PathRules {
+        PathRules::Posix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_inspector_finds_the_paths_the_policy_will_check() {
+        let line = br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t","locations":[{"path":"/w/a.rs","line":3},{"path":"/w/b.rs"}],"content":[{"type":"diff","path":"/w/c.rs","oldText":"/not/a/path","newText":"x"}],"rawInput":{"command":"cat /etc/passwd","path":"relative"}}}}"#;
+        let mut found = paths_in_message(line);
+        found.sort();
+        assert_eq!(found, vec![PathBuf::from("/w/a.rs"), PathBuf::from("/w/b.rs"), PathBuf::from("/w/c.rs")]);
+        let cwd = br#"{"id":1,"method":"terminal/create","params":{"command":"ls","cwd":"/w/sub"}}"#;
+        assert_eq!(paths_in_message(cwd), vec![PathBuf::from("/w/sub")]);
+        // text deltas cost nothing
+        assert!(paths_in_message(br#"{"method":"session/update","params":{"update":{"content":{"text":"/home/x is a path in prose"}}}}"#).is_empty());
+        assert!(paths_in_message(b"not json \"path\"").is_empty());
+    }
+
+    #[test]
+    fn remote_paths_keep_their_spelling() {
+        let r = RemotePath::parse("/home/me/proj/a b.rs").unwrap();
+        let p = from_remote(&r);
+        assert_eq!(p, PathBuf::from("/home/me/proj/a b.rs"));
+        assert_eq!(to_remote(&p), Some(r));
+        assert_eq!(to_remote(Path::new("relative/x")), None);
+        assert_eq!(to_remote(Path::new("C:\\Users\\me")), None, "a Windows path is not a path of the remote host");
+    }
+
+    #[test]
+    fn reasons_are_interned_and_bounded() {
+        let a = intern("Git hooks run commands");
+        assert_eq!(a, "Git hooks run commands");
+        assert!(std::ptr::eq(a, intern("Git hooks run commands")));
+    }
+}

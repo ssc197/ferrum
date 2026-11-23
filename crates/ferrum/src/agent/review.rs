@@ -71,10 +71,10 @@ impl ReviewState {
     }
 }
 
-struct Lookup<'a>(&'a crate::docs::DocStore);
+struct Lookup<'a>(&'a Workbench);
 impl ferrum_agent::replay::DocLookup for Lookup<'_> {
     fn buffer(&self, path: &Path) -> Option<&ferrum_text::Buffer> {
-        self.0.by_path(path).and_then(|i| self.0.get(i)).map(|d| &d.buffer)
+        super::hostfs::doc_of(self.0, path).and_then(|i| self.0.docs.get(i)).map(|d| &d.buffer)
     }
 }
 
@@ -101,7 +101,7 @@ fn rel_of(root: Option<&Path>, p: &Path) -> String {
 /// Compute (or reuse) the review of the target turn.
 pub fn compute(wb: &mut Workbench) -> Option<Computed> {
     let (conn, turn) = target(wb)?;
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let root = super::hostfs::root_display(wb);
     let (files, group) = {
         let rt = wb.agent.rt(&conn)?;
         let t = rt.turn(turn)?;
@@ -109,7 +109,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
     };
     let mut sig: u64 = turn.0 ^ (wb.agent.review.generation << 32);
     for p in files.keys() {
-        if let Some(d) = wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+        if let Some(d) = super::hostfs::doc_of(wb, p).and_then(|i| wb.docs.get(i)) {
             sig = sig.wrapping_mul(31).wrapping_add(d.buffer.version());
         }
     }
@@ -124,10 +124,10 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
     let mut missing = Vec::new();
     for (p, tf) in &files {
         let rel = rel_of(root.as_deref(), p);
-        match wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+        match super::hostfs::doc_of(wb, p).and_then(|i| wb.docs.get(i)) {
             Some(d) => match FileChange::from_buffer(p.clone(), rel, &d.buffer, tf, group) {
                 Some(mut fc) => {
-                    fc.outside_workspace = root.as_ref().is_some_and(|r| !p.starts_with(r));
+                    fc.outside_workspace = root.as_ref().is_some_and(|r| !super::hostfs::within(wb, p, r));
                     if d.deleted_on_disk {
                         fc.after = None;
                     }
@@ -163,7 +163,7 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
     let review = rv::review(&input);
     let mut revert = Vec::new();
     for p in files.keys() {
-        if let Some(id) = wb.docs.by_path(p)
+        if let Some(id) = super::hostfs::doc_of(wb, p)
             && let Some(d) = wb.docs.get_mut(id)
         {
             revert.push((p.clone(), rv::can_revert(&mut d.buffer, group)));
@@ -233,7 +233,8 @@ fn created_files(wb: &Workbench, conn: &str, turn: TurnId) -> Vec<PathBuf> {
             out.push(path.clone());
         }
     }
-    out.retain(|p| p.is_file());
+    // still there, as the folder's host says (a remote path not reported yet stays listed)
+    out.retain(|p| super::hostfs::info(wb, p).is_none_or(|i| i.is_file));
     out
 }
 
@@ -284,7 +285,7 @@ pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 /// Agent: Delete Files the Agent Created (after Revert This Turn): a dialog lists them;
 /// Cancel is the default, deleting is irreversible.
 pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
-    let files: Vec<PathBuf> = wb.agent.review.created.iter().filter(|p| p.is_file()).cloned().collect();
+    let files: Vec<PathBuf> = wb.agent.review.created.iter().filter(|p| super::hostfs::info(wb, p).is_none_or(|i| i.is_file)).cloned().collect();
     if files.is_empty() {
         return;
     }
@@ -306,12 +307,17 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
             }
             let mut failed = Vec::new();
             for p in &files {
-                if let Some(id) = wb.docs.by_path(p)
+                if let Some(id) = super::hostfs::doc_of(wb, p)
                     && wb.docs.get(id).is_some_and(|d| d.views == 0)
                 {
                     wb.drop_doc(id);
                 }
-                let hp = crate::host::path::HostPath::from(p.clone());
+                // the explorer's own delete, on the folder's host (a remote folder: the
+                // server moves it to the distribution's trash)
+                let Some(hp) = super::hostfs::host_path(wb, p) else {
+                    failed.push(format!("{}: not a path of this folder's host", crate::pathfmt::path(p)));
+                    continue;
+                };
                 match wb.workspace.as_mut() {
                     Some(ws) if trash => {
                         ws.tree.delete(&hp);
@@ -337,7 +343,7 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
 /// Revert one file: the turn's group in that document only.
 pub fn revert_file(wb: &mut Workbench, path: &Path) {
     let Some(c) = compute(wb) else { return };
-    let Some(id) = wb.docs.by_path(path) else { return };
+    let Some(id) = super::hostfs::doc_of(wb, path) else { return };
     let r = {
         let Some(d) = wb.docs.get_mut(id) else { return };
         match d.buffer.check_revert_group(c.group) {
@@ -366,7 +372,7 @@ pub fn revert_hunk(wb: &mut Workbench, path: &Path, key: HunkKey) {
     let Some(c) = compute(wb) else { return };
     let Some(f) = c.review.files.iter().find(|f| f.path == path) else { return };
     let Some(h) = f.hunks.iter().find(|h| h.key == key) else { return };
-    let Some(id) = wb.docs.by_path(path) else { return };
+    let Some(id) = super::hostfs::doc_of(wb, path) else { return };
     let Some(d) = wb.docs.get(id) else { return };
     let b = &d.buffer;
     let max = b.max_row() as usize + 1;
@@ -402,7 +408,7 @@ pub fn replay_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
         let e = rp.entry(k);
         let step_text = e.and_then(|e| super::chat::entry_text(wb, e)).unwrap_or_else(|| "(turn boundary)".into());
         let path = e.and_then(|e| e.kind.path().cloned()).filter(|p| t.files.contains_key(p)).or_else(|| t.files.keys().next().cloned());
-        let doc_text = path.as_ref().map(|p| rp.text_at(k, p, &Lookup(&wb.docs)));
+        let doc_text = path.as_ref().map(|p| rp.text_at(k, p, &Lookup(wb)));
         (n, step_text, doc_text, path, k)
     };
     let (n, step_text, doc_text, path, k) = (n, step_text, doc_text, path, k);
@@ -449,7 +455,7 @@ pub fn mark(wb: &mut Workbench, key: HunkKey, reviewed: bool) {
 /// The Review lines of the turn's unattributed changes (dangerous ones first).
 pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> {
     let (conn, turn) = target(wb)?;
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let root = super::hostfs::root_display(wb);
     let (v, truncated) = super::guard::unannounced(wb, &conn, turn)?;
     let lines = v
         .iter()
@@ -469,7 +475,7 @@ pub fn unannounced_lines(wb: &Workbench) -> Option<(Vec<(String, bool)>, bool)> 
 /// apart from the unannounced changes, collapsed into one line).
 pub fn saved_lines(wb: &Workbench) -> Option<Vec<String>> {
     let (conn, turn) = target(wb)?;
-    let root = wb.workspace.as_ref().and_then(|w| w.local_root());
+    let root = super::hostfs::root_display(wb);
     let (v, _) = super::guard::unannounced(wb, &conn, turn)?;
     Some(
         v.iter()
@@ -905,7 +911,7 @@ impl ReviewView {
                 self.expanded.insert(p, !cur.unwrap_or(first));
             }
             Act::OpenFile(p, line) => {
-                wb.open_file(cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
+                super::hostfs::open_in_editor(wb, cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
             }
             Act::RevertFile(p) => revert_file(wb, &p),
             Act::Mark(k, on) => mark(wb, k, on),

@@ -15,7 +15,9 @@ pub mod follow;
 pub mod perf;
 pub mod guard;
 pub mod host;
+pub mod hostfs;
 pub mod inline;
+pub mod remote;
 pub mod review;
 pub mod send;
 pub mod settings;
@@ -32,7 +34,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use ferrum_agent::activity::{Kind, Provenance, TurnId};
 use ferrum_agent::audit::AuditFlag;
 use ferrum_agent::connection::{AgentConnection, ConnectionConfig};
-use ferrum_agent::policy::{Policy, PolicyConfig, StdFs};
+use ferrum_agent::policy::{FsProbe, Policy, PolicyConfig, StdFs};
 use ferrum_agent::registry::{self, AgentEntry, Detection, Installed, SignedIn};
 use ferrum_agent::runtime::{AgentRuntime, Choice, PermissionPrompt, PromptId, Purpose, RuntimeConfig, RuntimeEvent};
 use ferrum_gfx::Cx;
@@ -231,6 +233,8 @@ pub struct AgentService {
     /// when, how): a turn's Review attributes such a change with certainty when the file
     /// still has exactly that stamp.
     pub saves: std::collections::VecDeque<SavedByFerrum>,
+    /// Remote saves whose stamp the server has not reported yet: (path, when, how).
+    pub saves_pending: Vec<(PathBuf, u64, &'static str)>,
     /// The message on its way to the agent and its phase (see `send.rs`).
     pub send: send::Outbox,
     /// The first-run flow (see `welcome.rs`).
@@ -242,6 +246,12 @@ pub struct AgentService {
     pub task_exits: Vec<(String, Option<i32>)>,
     /// "Learn more" pages opened (tests, diagnostics).
     pub learn_more_opened: u64,
+    /// The agent host of a window on a remote host (a WSL distribution): everything that
+    /// touches the agent's files and processes goes through it (`remote.rs`). `None` in a
+    /// local window, and while the remote folder is not connected / trusted / supported.
+    pub remote: Option<std::sync::Arc<remote::RemoteAgents>>,
+    /// Why the remote host's agent service failed, when it did (shown in the chat).
+    pub remote_error: Option<String>,
 }
 
 /// One agent's detection result: (id, what was found, why it cannot be started here).
@@ -253,8 +263,12 @@ pub enum Unavailable {
     /// `ferrum.agent.enabled` is false.
     Off,
     NoFolder,
-    /// A WSL window (no remote spawn yet).
-    Wsl,
+    /// A window on a remote host that is not connected (yet, or any more).
+    RemoteOffline,
+    /// The connected Ferrum server has no agent service (an older build).
+    RemoteTooOld,
+    /// The server's agent service failed (the reason is in `AgentService::remote_error`).
+    RemoteFailed,
     /// Restricted Mode: the folder is not trusted.
     Restricted,
 }
@@ -264,7 +278,9 @@ impl Unavailable {
         match self {
             Unavailable::Off => "off",
             Unavailable::NoFolder => "noFolder",
-            Unavailable::Wsl => "wsl",
+            Unavailable::RemoteOffline => "remoteOffline",
+            Unavailable::RemoteTooOld => "remoteTooOld",
+            Unavailable::RemoteFailed => "remoteFailed",
             Unavailable::Restricted => "restricted",
         }
     }
@@ -277,9 +293,17 @@ impl Unavailable {
                 "Open a folder to chat with an agent",
                 "Open a folder to work with an agent. The agent starts in that folder, but it reads, writes and runs commands with your user's permissions anywhere your account can reach.",
             ),
-            Unavailable::Wsl => (
-                "Agents are not available in a WSL window yet",
-                "Agents are not available in a WSL window yet: an agent started here would run on Windows and see Windows paths, not the distribution's files and login. Reopen the folder from a Linux window (or use the agent in the distribution's terminal).",
+            Unavailable::RemoteOffline => (
+                "Agents need the connection to the remote host",
+                "This folder is on a remote host that is not connected. Agents run there, with that host's files and sign-in: reconnect to use them.",
+            ),
+            Unavailable::RemoteTooOld => (
+                "The Ferrum server on the remote host is too old for agents",
+                "Agents run on the remote host, started by the Ferrum server there, and the server that answered does not offer the agent service (it is an older build). Reconnect to install the server that belongs to this Ferrum.",
+            ),
+            Unavailable::RemoteFailed => (
+                "The agent service of the remote host failed",
+                "Agents run on the remote host, started by the Ferrum server there, and its agent service is not answering. Reconnect to start it again.",
             ),
             Unavailable::Restricted => (
                 "Agents need a trusted folder",
@@ -346,11 +370,14 @@ impl Default for AgentService {
             next_conn_seq: 1,
             wake_events_max: 0,
             saves: std::collections::VecDeque::new(),
+            saves_pending: Vec::new(),
             send: Default::default(),
             welcome: Default::default(),
             unsupported: BTreeMap::new(),
             task_exits: Vec::new(),
             learn_more_opened: 0,
+            remote: None,
+            remote_error: None,
         }
     }
 }
@@ -428,7 +455,15 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
     }
     let Some(ws) = wb.workspace.as_ref() else { return Some(Unavailable::NoFolder) };
     if ws.root.is_remote() {
-        return Some(Unavailable::Wsl);
+        // The agent runs INSIDE the remote host (started and supervised by the Ferrum
+        // server there): it needs the connection and a server that hosts agents.
+        let Some(conn) = wb.host.conn() else { return Some(Unavailable::RemoteOffline) };
+        if !conn.server_has(ferrum_remote::version::CAP_AGENTS) {
+            return Some(Unavailable::RemoteTooOld);
+        }
+        if wb.agent.remote_error.is_some() || wb.agent.remote.as_ref().is_some_and(|r| r.host.dead().is_some()) {
+            return Some(Unavailable::RemoteFailed);
+        }
     }
     if !wb.is_trusted() {
         return Some(Unavailable::Restricted);
@@ -436,9 +471,65 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
     None
 }
 
-/// [`unavailable`] as the sentence shown to the user.
+/// [`unavailable`] as the sentence shown to the user (with the host's name and, when the
+/// remote agent service failed, the reason it gave).
 pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
-    unavailable(wb).map(|u| u.text().1.to_string())
+    let u = unavailable(wb)?;
+    let text = u.text().1.to_string();
+    Some(match u {
+        Unavailable::RemoteOffline | Unavailable::RemoteTooOld => format!("{text} ({})", wb.host.label()),
+        Unavailable::RemoteFailed => {
+            let why = wb.agent.remote_error.clone().or_else(|| wb.agent.remote.as_ref().and_then(|r| r.host.dead())).unwrap_or_default();
+            format!("{text} ({}: {why})", wb.host.label())
+        }
+        _ => text,
+    })
+}
+
+/// Where the window's agents run, for the user: `Some("WSL: Ubuntu")` in a remote window.
+pub fn host_label(wb: &Workbench) -> Option<String> {
+    hostfs::folder_is_remote(wb).then(|| wb.host.label())
+}
+
+/// The agent host of a remote window: opened on first use (nothing exists before the chat
+/// or an agent command is used), for the current connection, folder and trust; dropped
+/// (its channel closes, the server kills what it started) when any of them changes.
+pub fn ensure_remote(wb: &mut Workbench) -> Option<std::sync::Arc<remote::RemoteAgents>> {
+    let generation = wb.host.generation();
+    let root = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned());
+    let usable = root.is_some() && unavailable(wb).is_none();
+    if let Some(r) = &wb.agent.remote
+        && (!usable || r.generation != generation || Some(&r.root_remote) != root.as_ref())
+    {
+        wb.agent.remote = None;
+    }
+    if !usable {
+        return None;
+    }
+    if wb.agent.remote.is_none() {
+        let conn = wb.host.conn()?.clone();
+        let home = wb.host.remote().and_then(|r| r.env.as_ref()).map(|e| remote::from_remote(&e.home));
+        let host = ferrum_remote::RemoteAgentHost::open(&conn, root.as_ref()?, true);
+        wb.agent.remote = Some(remote::RemoteAgents::new(host, generation, wb.host.label(), home, wb.waker.clone()));
+    }
+    wb.agent.remote.clone()
+}
+
+/// The program host of the window: this machine, or the remote host.
+fn program_host(wb: &mut Workbench) -> Option<std::sync::Arc<dyn ferrum_agent::hostops::ProgramHost>> {
+    if hostfs::folder_is_remote(wb) {
+        return ensure_remote(wb).map(|r| r as std::sync::Arc<dyn ferrum_agent::hostops::ProgramHost>);
+    }
+    Some(std::sync::Arc::new(ferrum_agent::hostops::LocalPrograms))
+}
+
+/// The probe runner for the `claude` at `program` on the window's agent host (cached
+/// results only when used on the UI thread: `limits_probe_cached_on`).
+pub(crate) fn probe_runner(wb: &Workbench) -> std::sync::Arc<dyn registry::ProbeRunner + Send + Sync> {
+    match hostfs::remote(wb) {
+        Some(r) if hostfs::folder_is_remote(wb) => r.clone(),
+        _ => std::sync::Arc::new(registry::StdRunner),
+    }
 }
 
 /// Start detection (once; `force` re-runs it). Runs on a short-lived thread. Never in a
@@ -449,7 +540,10 @@ pub fn ensure_detect(wb: &mut Workbench, force: bool) {
     if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) || unavailable_reason(wb).is_some() {
         return;
     }
-    let roots: Vec<PathBuf> = wb.workspace.as_ref().and_then(|w| w.local_root()).into_iter().collect();
+    // Programs are resolved and probed on the AGENT's host (in a WSL window: by the server
+    // inside the distribution, with its login PATH and its own program policy).
+    let Some(host) = program_host(wb) else { return };
+    let roots: Vec<PathBuf> = hostfs::root_display(wb).into_iter().collect();
     let entries = wb.agent.entries.clone();
     for e in &entries {
         wb.agent.avail.insert(e.id.clone(), Avail::Detecting);
@@ -469,9 +563,9 @@ pub fn ensure_detect(wb: &mut Workbench, force: bool) {
         let out: Vec<Detected> = entries
             .iter()
             .map(|e| {
-                let d = registry::detect(e, &roots, &registry::resolve_program, &registry::StdRunner);
+                let (d, _) = registry::detect_on(e, &roots, &*host);
                 let unsupported = match (&d.installed, claude_limits.get(&e.id)) {
-                    (Installed::Yes { program }, Some(limits)) => ferrum_agent::bridge::claude::limits_probe_blocking(program, limits).err(),
+                    (Installed::Yes { program }, Some(limits)) => ferrum_agent::bridge::claude::limits_probe_blocking_on(program, limits, &*host).err(),
                     _ => None,
                 };
                 (e.id.clone(), d, unsupported)
@@ -497,17 +591,20 @@ fn avail_of(d: Detection) -> Avail {
 
 // ---------------------------------------------------------------- connections
 
+/// The folder agents work in, as a path of the folder's host (see `hostfs::root`).
 pub(crate) fn root(wb: &Workbench) -> Option<PathBuf> {
-    let r = wb.workspace.as_ref()?.local_root()?;
-    Some(ferrum_platform::paths::canonicalize(&r).unwrap_or(r))
+    hostfs::root(wb)
 }
 
 fn policy_config(wb: &Workbench, root: &Path) -> PolicyConfig {
+    let (editor_dirs, home) = hostfs::policy_places(wb);
     let mut cfg = PolicyConfig {
         trusted: wb.is_trusted(),
         roots: vec![root.to_path_buf()],
-        editor_dirs: vec![ferrum_workspace::settings::config_dir(), crate::journal::state_dir()],
-        home: dirs::home_dir(),
+        editor_dirs,
+        home,
+        // the rules of the host the paths belong to, never this machine's for a remote folder
+        rules: hostfs::rules(wb),
         ..Default::default()
     };
     wb.agent.settings.apply_policy(&mut cfg);
@@ -543,34 +640,79 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         g.accept(key, true);
         wb.agent.gates.insert(id.to_string(), g.clone());
     }
-    let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
-        .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
-    // Linux: through the reaper (this binary), so every descendant dies with the agent and
-    // the agent with Ferrum, also after a crash (`ferrum_agent::transport`).
-    spec.reaper = std::env::current_exe().ok().filter(|_| cfg!(target_os = "linux"));
+    // Where the process runs: this machine, or (a WSL window) inside the distribution,
+    // started and supervised by the Ferrum server there. The bridge, the ACP client and
+    // the UI stay here either way.
+    let remote = if hostfs::folder_is_remote(wb) { Some(ensure_remote(wb).ok_or("the remote host is not connected")?) } else { None };
+    let mut host_seams = ferrum_agent::bridge::HostSeams { rules: hostfs::rules(wb), ..Default::default() };
+    let mut connection_cfg = ConnectionConfig::default();
+    let spec = match &remote {
+        Some(r) => {
+            let program_name = match &entry.kind {
+                registry::AgentKind::Native { program, .. } => program.clone(),
+                registry::AgentKind::Acp => entry.programs.first().cloned().unwrap_or_default(),
+            };
+            // the server resolves the program itself at every spawn; the client names it
+            let pref = registry::program_ref(&program_name, false);
+            let spawner: std::sync::Arc<dyn ferrum_agent::hostops::Spawner> = std::sync::Arc::new(remote::RemoteSpawner {
+                agents: r.clone(),
+                program: pref,
+                expect: Some(program.clone()),
+                env_programs: entry.env_programs.iter().map(|ep| (ep.var.clone(), registry::program_ref(&ep.program, false))).collect(),
+            });
+            host_seams.spawner = Some(spawner);
+            host_seams.runner = Some(r.clone());
+            // path facts for the policy are fetched on the reader thread, before a message
+            // reaches the UI (the UI thread never waits on the link)
+            connection_cfg.inspect = Some(r.inspector());
+            registry::spawn_spec_remote(&entry, program, &root, &r.label)
+        }
+        None => {
+            let mut spec = registry::spawn_spec(&entry, program, &root, std::slice::from_ref(&root), &registry::resolve_program)
+                .map_err(|e| format!("{} could not be started: {e}", entry.display_name))?;
+            // Linux: through the reaper (this binary), so every descendant dies with the agent and
+            // the agent with Ferrum, also after a crash (`ferrum_agent::transport`).
+            spec.reaper = std::env::current_exe().ok().filter(|_| cfg!(target_os = "linux"));
+            spec
+        }
+    };
     let transport = match &entry.kind {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
         registry::AgentKind::Native { bridge, .. } => {
             // Old text for card diffs is read through Ferrum's own policy (never a
             // sensitive file, never outside the folder, regular files, bounded).
-            let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) });
+            let view: std::sync::Arc<dyn ferrum_agent::bridge::paths::FileView> = match &remote {
+                Some(r) => std::sync::Arc::new(remote::RemoteView { agents: r.clone(), cfg: policy_config(wb, &root) }),
+                None => std::sync::Arc::new(PolicyFileView { cfg: policy_config(wb, &root) }),
+            };
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: Default::default() };
-            ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, ConnectionConfig::default().max_message_bytes)
+            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
         }
-        registry::AgentKind::Acp => ferrum_agent::transport::spawn_local(&spec),
+        registry::AgentKind::Acp => {
+            // local: the app's gate decided this start; remote: the server checks it again
+            // in the same step as the spawn
+            let spawner = ferrum_agent::hostops::spawner_or_local(host_seams.spawner.as_ref());
+            spawner.spawn(&spec, gate.as_deref().filter(|_| remote.is_some()), &|| false).map_err(|e| anyhow::anyhow!("{e}"))
+        }
     }
     .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
-    let conn = AgentConnection::start(transport, ConnectionConfig::default(), wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
+    let conn = AgentConnection::start(transport, connection_cfg, wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
     rc.preferred_mode = wb.agent.settings.mode_for(id).or(entry.quirks.preferred_mode.clone());
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
-    let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), Box::new(StdFs), rc);
+    // The policy's view of the file system: this machine's, or the remote host's facts
+    // (never a request on the UI thread: `remote::RemoteFs`).
+    let fs: Box<dyn FsProbe> = match &remote {
+        Some(r) => Box::new(remote::RemoteFs { agents: r.clone(), blocking: false }),
+        None => Box::new(StdFs),
+    };
+    let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), fs, rc);
     let seq = wb.agent.next_conn_seq;
     wb.agent.next_conn_seq += 1;
     wb.agent.conns.insert(
@@ -645,6 +787,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.project = Default::default();
     wb.agent.gates.clear();
     wb.agent.saves.clear();
+    wb.agent.saves_pending.clear();
     wb.agent.extras.clear();
     wb.agent.audits.clear();
     wb.agent.focus_card = None;
@@ -655,6 +798,10 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.avail.clear();
     wb.agent.unsupported.clear();
     wb.agent.detect_rx = None;
+    // The remote agent host goes too: its channel closes, and the server kills whatever
+    // it still runs for this window.
+    wb.agent.remote = None;
+    wb.agent.remote_error = None;
     // The message on its way is dropped with the rest (a caller that stays in the same
     // folder puts it back into the input box: `stop_keeping_message`).
     wb.agent.send = Default::default();
@@ -732,12 +879,10 @@ pub fn keep_doc(wb: &mut Workbench, id: crate::docs::DocId, path: &Path) {
     // No tab, no view count: a document with views == 0 stays open until a tab of it is
     // closed (then the normal close prompt applies and its review history is gone, which
     // the review says).
-    if wb.agent.kept.insert(id)
-        && let Some(w) = &wb.watcher
-    {
-        w.watch_file(path);
-        if let Some(p) = path.parent() {
-            w.watch_dir(p);
+    if wb.agent.kept.insert(id) {
+        hostfs::watch_file(wb, path);
+        if let Some(p) = hostfs::parent(wb, path) {
+            hostfs::watch_dir(wb, &p);
         }
     }
 }
@@ -769,8 +914,21 @@ pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
     if wb.agent.conns.is_empty() {
         return;
     }
-    let Some(path) = wb.docs.get(doc).and_then(|d| d.path().map(Path::to_path_buf)) else { return };
-    let Some(stamp) = ferrum_agent::manifest::stamp_of(&path) else { return };
+    let Some(path) = wb.docs.get(doc).and_then(hostfs::doc_path) else { return };
+    if let Some(r) = hostfs::remote(wb) {
+        // the stamp the save left is the server's to tell: asked for now, recorded when
+        // it arrives (`note_saved_arrived`)
+        r.want_observed(vec![path.clone()]);
+        let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
+        let how = match (silent, formatted) {
+            (_, true) => "saved by format on save",
+            (true, false) => "saved by auto save",
+            (false, false) => "saved by you",
+        };
+        wb.agent.saves_pending.push((path, ferrum_agent::util::now_ms(), how));
+        return;
+    }
+    let Some(stamp) = hostfs::stamp(wb, &path) else { return };
     let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
     let how = match (silent, formatted) {
         (_, true) => "saved by format on save",
@@ -778,6 +936,30 @@ pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
         (false, false) => "saved by you",
     };
     wb.agent.saves.push_back(SavedByFerrum { path, stamp, ms: ferrum_agent::util::now_ms(), how });
+    while wb.agent.saves.len() > 512 {
+        wb.agent.saves.pop_front();
+    }
+}
+
+/// A remote save's stamp arrived from the server: recorded like a local one.
+fn note_saved_arrived(wb: &mut Workbench) {
+    if wb.agent.saves_pending.is_empty() {
+        return;
+    }
+    let Some(r) = wb.agent.remote.clone() else {
+        wb.agent.saves_pending.clear();
+        return;
+    };
+    let now = ferrum_agent::util::now_ms();
+    let pending = std::mem::take(&mut wb.agent.saves_pending);
+    for (path, ms, how) in pending {
+        match r.facts.get(&path).filter(|f| f.at_ms >= ms).and_then(|f| f.stamp) {
+            Some(stamp) => wb.agent.saves.push_back(SavedByFerrum { path, stamp, ms, how }),
+            // not answered yet: kept for a while
+            None if now.saturating_sub(ms) < 30_000 => wb.agent.saves_pending.push((path, ms, how)),
+            None => {}
+        }
+    }
     while wb.agent.saves.len() > 512 {
         wb.agent.saves.pop_front();
     }
@@ -1159,6 +1341,24 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
         welcome::task_exited(wb, &tag, code);
     }
+    // A remote window: the agent host follows the connection, the folder and the trust
+    // decision (dropped when one of them changed: the server then kills what it started).
+    if hostfs::folder_is_remote(wb) {
+        if wb.host.conn().is_none() {
+            // not connected: nothing of the old connection is kept (a reconnect starts over)
+            wb.agent.remote = None;
+            wb.agent.remote_error = None;
+        } else if let Some(why) = wb.agent.remote.as_ref().and_then(|r| r.host.dead()) {
+            wb.agent.remote_error = Some(why);
+            wb.agent.remote = None;
+        }
+        if wb.agent.remote.is_some() {
+            ensure_remote(wb);
+            note_saved_arrived(wb);
+        }
+    } else if wb.agent.remote.is_some() {
+        wb.agent.remote = None;
+    }
     if let Some(rx) = &wb.agent.detect_rx
         && let Ok(results) = rx.try_recv()
     {
@@ -1313,7 +1513,7 @@ fn scan_activity(wb: &mut Workbench, id: &str) {
                 && (tool_kind.writes() || !diffs.is_empty())
             {
                 for p in locations.iter().map(|l| l.path.clone()).chain(diffs.iter().map(|d| d.0.clone())) {
-                    if p.starts_with(&root) && !paths.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
+                    if rt.policy().config().rules.is_within(&p, &root) && !paths.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
                         paths.push(p);
                     }
                 }
@@ -1337,23 +1537,26 @@ fn scan_activity(wb: &mut Workbench, id: &str) {
 fn preload(wb: &mut Workbench, paths: Vec<PathBuf>) {
     let mut bytes: u64 = wb.agent.kept.iter().filter_map(|d| wb.docs.get(*d)).map(|d| d.buffer.len_bytes() as u64).sum();
     for p in paths {
-        if wb.docs.by_path(&p).is_some() {
-            if let Some(w) = &wb.watcher {
-                w.watch_file(&p);
-            }
+        if hostfs::doc_of(wb, &p).is_some() {
+            hostfs::watch_file(wb, &p);
             continue;
         }
-        let Ok(m) = std::fs::metadata(&p) else {
-            if let (Some(w), Some(dir)) = (&wb.watcher, p.parent().filter(|d| d.is_dir())) {
-                w.watch_dir(dir);
+        // what is there, as the folder's host says (a remote host: the facts fetched when
+        // the agent's message named the path)
+        let m = match hostfs::info(wb, &p) {
+            Some(m) if m.exists => m,
+            _ => {
+                if let Some(dir) = hostfs::parent(wb, &p).filter(|d| hostfs::info(wb, d).is_some_and(|i| i.is_dir)) {
+                    hostfs::watch_dir(wb, &dir);
+                }
+                continue;
             }
-            continue;
         };
-        if !m.is_file() || m.len() > PRELOAD_FILE_BYTES || bytes + m.len() > PRELOAD_MAX_BYTES || wb.agent.kept.len() >= PRELOAD_MAX_DOCS {
+        if !m.is_file || m.len > PRELOAD_FILE_BYTES || bytes + m.len > PRELOAD_MAX_BYTES || wb.agent.kept.len() >= PRELOAD_MAX_DOCS {
             continue;
         }
-        bytes += m.len();
-        let doc = wb.docs.open(&p);
+        bytes += m.len;
+        let Some(doc) = hostfs::open_background(wb, &p) else { continue };
         keep_doc(wb, doc, &p);
     }
 }
@@ -1369,7 +1572,7 @@ fn release_preloaded(wb: &mut Workbench) {
             wb.agent.kept.remove(&id);
             continue;
         };
-        if d.views > 0 || d.is_dirty() || d.path().is_some_and(|p| changed.contains(p)) {
+        if d.views > 0 || d.is_dirty() || hostfs::doc_path(d).is_some_and(|p| changed.contains(&p)) {
             if d.views > 0 {
                 wb.agent.kept.remove(&id); // the user's now
             }
@@ -1401,7 +1604,7 @@ fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
                 continue;
             }
             for p in tc.locations.iter().flatten().map(|l| l.path.clone()).chain(diffs) {
-                if p.starts_with(&root) && !v.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
+                if rt.policy().config().rules.is_within(&p, &root) && !v.contains(&p) && rt.policy().may_show(rt.fs(), &p) {
                     v.push(p);
                 }
             }
@@ -1708,7 +1911,7 @@ fn send_released(wb: &mut Workbench, id: &str, session: &str, text: String, bloc
 
 /// Send a chat prompt now (`guard::send_prompt` calls this once the folder snapshot that
 /// precedes it exists).
-pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str, blocks: Vec<Value>, before: Option<std::sync::Arc<ferrum_agent::manifest::Manifest>>) -> Result<(), String> {
+pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str, blocks: Vec<Value>, before: Option<remote::Snap>) -> Result<(), String> {
     let r = with_rt(wb, id, |rt, _| rt.prompt_with(session, text, blocks)).unwrap_or(Err("the agent is not running".into()));
     match r {
         Ok(turn) => {
@@ -1764,7 +1967,7 @@ fn end_of_turn(wb: &mut Workbench, id: &str, turn: TurnId) {
         let Some(t) = rt.turn(turn) else { return };
         let mut overlaps = Vec::new();
         for p in t.files.keys() {
-            if let Some(d) = wb.docs.by_path(p).and_then(|i| wb.docs.get(i)) {
+            if let Some(d) = hostfs::doc_of(wb, p).and_then(|i| wb.docs.get(i)) {
                 let o = ferrum_agent::audit::user_overlaps(&d.buffer, t.group, t.started_ms, t.ended_ms.unwrap_or(u64::MAX));
                 if !o.is_empty() {
                     overlaps.push((p.clone(), o));
@@ -1998,11 +2201,27 @@ pub fn dump(wb: &Workbench) -> Value {
             })
         })
         .collect();
+    // where the agents of this window run (a WSL window: inside the distribution)
+    let remote_v = json!({
+        "host": host_label(wb),
+        "unavailableKind": unavailable(wb).map(|u| u.name()),
+        "error": a.remote_error,
+        "open": a.remote.is_some(),
+        "label": a.remote.as_ref().map(|r| r.label.clone()),
+        "root": a.remote.as_ref().map(|r| r.root.display().to_string()),
+        "home": a.remote.as_ref().and_then(|r| r.home.as_ref().map(|h| h.display().to_string())),
+        "requests": a.remote.as_ref().map(|r| r.host.requests()),
+        "facts": a.remote.as_ref().map(|r| r.facts.count()),
+        "factMisses": a.remote.as_ref().map(|r| r.facts.misses.load(std::sync::atomic::Ordering::Relaxed)),
+        "factFetches": a.remote.as_ref().map(|r| r.facts.fetches.load(std::sync::atomic::Ordering::Relaxed)),
+        "factPaths": a.remote.as_ref().map(|r| r.facts.fetched_paths.load(std::sync::atomic::Ordering::Relaxed)),
+    });
     json!({
         "installed": a.installed,
         "selected": a.selected,
         "enabled": a.settings.enabled,
         "unavailable": unavailable_reason(wb),
+        "remote": remote_v,
         "avail": a.avail.iter().map(|(k, v)| (k.clone(), Value::from(format!("{v:?}")))).collect::<serde_json::Map<String, Value>>(),
         "availKind": a.avail.iter().map(|(k, v)| (k.clone(), Value::from(match v { Avail::Unknown => "unknown", Avail::Detecting => "detecting", Avail::Ready { .. } => "ready", Avail::NotInstalled { .. } => "notInstalled", Avail::Refused { .. } => "refused", Avail::NotSignedIn { .. } => "notSignedIn" }))).collect::<serde_json::Map<String, Value>>(),
         "detecting": a.detect_rx.is_some(),

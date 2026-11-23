@@ -584,6 +584,9 @@ fn watcher_events(wb: &mut Workbench, _cx: &mut Cx) -> bool {
     if events.is_empty() {
         return false;
     }
+    // Agent turns: note which changes may be the agent's (the agent runs on this host).
+    crate::agent::attribution::remote_fs_events(wb, &events);
+    let Some(ws) = wb.workspace.as_mut() else { return false };
     ws.tree.apply_remote_events(&events);
     ws.finder.apply_remote_events(&events);
     ws.git.handle_remote_events(&events);

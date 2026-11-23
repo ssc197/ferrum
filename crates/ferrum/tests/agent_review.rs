@@ -1,6 +1,7 @@
 //! The Review surface end to end: risk order, provable collapse, unread / reviewed state,
 //! Keep, Revert This Turn (and its refusal), replay.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

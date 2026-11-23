@@ -2,6 +2,7 @@
 //! The fake ACP agent and, where it matters, a tiny
 //! hostile Python ACP agent written into the temp folder.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

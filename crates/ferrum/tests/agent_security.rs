@@ -3,6 +3,7 @@
 //! reasoned about). Each test names its case (A1 ... A20) and the
 //! invariant it holds.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

@@ -143,7 +143,7 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx) {
     // code before it, and the title bar near the top of a file).
     let anchor = b.line_start(b.row_of(sel.end.saturating_sub(1).max(sel.start)));
     let ui = Rc::new(RefCell::new(Ui { doc, anchor, input, phase: Phase::Input, status: String::new(), diff: Vec::new(), focus: Btn::Input, focus_moved: false, closed: false, rects: Vec::new(), lang }));
-    let path = d.path().map(|p| p.to_path_buf());
+    let path = super::hostfs::doc_path(d);
     wb.agent.inline = InlineState { visible: true, ui: Some(ui.clone()), doc: Some(doc), selection: sel.clone(), version, accepted: wb.agent.inline.accepted, ..Default::default() };
     if let Some(p) = path {
         wb.agent.decor.borrow_mut().inline_range = Some((p, sel));
@@ -224,7 +224,7 @@ fn send_now(wb: &mut Workbench, id: &str, sid: &str) {
         return;
     }
     wb.agent.inline.version = d.buffer.version();
-    let path = d.path().map(|p| p.display().to_string()).unwrap_or_else(|| d.title());
+    let path = super::hostfs::doc_path(d).map(|p| p.display().to_string()).unwrap_or_else(|| d.title());
     let req = ferrum_agent::inline_edit::InlineRequest { path: &path, language: d.language.id, text: &text, selection: sel, instruction: &wb.agent.inline.instruction };
     let prompt = match ferrum_agent::inline_edit::build_prompt(&req) {
         Ok(p) => p,

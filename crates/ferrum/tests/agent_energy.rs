@@ -3,6 +3,7 @@
 //! bounded rate and only while the chat is visible; an activity flood leaves typing in
 //! the editor responsive (key→paint p95 with and without the flood).
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

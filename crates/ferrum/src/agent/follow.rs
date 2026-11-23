@@ -258,7 +258,7 @@ fn show(wb: &mut Workbench, cx: &mut Cx, t: &FollowTarget) {
 fn update_peek(wb: &mut Workbench, t: &FollowTarget) {
     let lines = t.lines.clone().unwrap_or(0..1);
     let first = lines.start.saturating_sub(2);
-    let (rows, note) = match wb.docs.by_path(&t.path).and_then(|i| wb.docs.get(i)).filter(|d| d.is_ready()) {
+    let (rows, note) = match super::hostfs::doc_of(wb, &t.path).and_then(|i| wb.docs.get(i)).filter(|d| d.is_ready()) {
         Some(d) => {
             let b = &d.buffer;
             let max = b.max_row();
@@ -266,8 +266,9 @@ fn update_peek(wb: &mut Workbench, t: &FollowTarget) {
             (rows, None)
         }
         None => {
-            if !t.path.is_dir() && std::fs::metadata(&t.path).is_ok_and(|m| m.len() <= 16 << 20) {
-                let doc = wb.docs.open(&t.path);
+            if super::hostfs::info(wb, &t.path).is_some_and(|m| m.exists && !m.is_dir && m.len <= 16 << 20)
+                && let Some(doc) = super::hostfs::open_background(wb, &t.path)
+            {
                 super::keep_doc(wb, doc, &t.path);
             }
             (Vec::new(), Some("loading…".to_string()))
@@ -280,7 +281,8 @@ fn update_peek(wb: &mut Workbench, t: &FollowTarget) {
 /// Show `t` in the agent group (created at the right when missing). Touches ONLY that
 /// group: never `wb.active_group`, `wb.focus`, or another group's views.
 fn show_in_side_group(wb: &mut Workbench, _cx: &mut Cx, t: &FollowTarget) {
-    if t.path.is_dir() {
+    // a folder (or, on a remote host, a path it has not reported yet) is not shown
+    if !super::hostfs::info(wb, &t.path).is_some_and(|i| !i.is_dir) {
         return;
     }
     let gi = match agent_group(wb) {
@@ -296,13 +298,11 @@ fn show_in_side_group(wb: &mut Workbench, _cx: &mut Cx, t: &FollowTarget) {
             wb.groups.len() - 1
         }
     };
-    let doc = match wb.docs.by_path(&t.path) {
+    let doc = match super::hostfs::doc_of(wb, &t.path) {
         Some(d) => d,
         None => {
-            let d = wb.docs.open(&t.path);
-            if let Some(w) = &wb.watcher {
-                w.watch_file(&t.path);
-            }
+            let Some(d) = super::hostfs::open_background(wb, &t.path) else { return };
+            super::hostfs::watch_file(wb, &t.path);
             d
         }
     };
@@ -365,13 +365,13 @@ pub fn refresh_decor(wb: &mut Workbench) -> bool {
     if before.active != after.active || before.loc != after.loc || before.unread != after.unread || before.inline_range != after.inline_range {
         return true;
     }
-    let shown: Vec<PathBuf> = wb.groups.iter().flat_map(|g| g.tabs.iter()).filter_map(|t| wb.docs.get(t.view.doc).and_then(|d| d.path().map(|p| p.to_path_buf()))).collect();
+    let shown: Vec<PathBuf> = wb.groups.iter().flat_map(|g| g.tabs.iter()).filter_map(|t| wb.docs.get(t.view.doc).and_then(super::hostfs::doc_path)).collect();
     let changed = |p: &PathBuf| before.files.get(p) != after.files.get(p);
     if shown.iter().any(changed) {
         return true;
     }
     // The Explorer shows badges for listed files.
-    wb.sidebar.visible && after.files.keys().chain(before.files.keys()).any(|p| changed(p) && wb.workspace.as_ref().is_some_and(|w| w.tree.row_index(&crate::host::HostPath::Local(p.clone())).is_some()))
+    wb.sidebar.visible && after.files.keys().chain(before.files.keys()).any(|p| changed(p) && super::hostfs::host_path(wb, p).is_some_and(|hp| wb.workspace.as_ref().is_some_and(|w| w.tree.row_index(&hp).is_some())))
 }
 
 fn refresh_decor_now(wb: &mut Workbench) {
@@ -426,7 +426,8 @@ impl EditorExtension for AgentDecorations {
 
     fn gutter(&self, doc: &Document, rows: Range<u32>, out: &mut Vec<GutterDecoration>) {
         let d = self.decor.borrow();
-        let Some(p) = doc.path() else { return };
+        let Some(p) = super::hostfs::doc_path(doc) else { return };
+        let p = p.as_path();
         if let Some(u) = d.unread.get(p) {
             for r in u {
                 for row in r.start.max(rows.start)..r.end.min(rows.end) {
@@ -450,15 +451,16 @@ impl EditorExtension for AgentDecorations {
 
     fn inline(&self, doc: &Document, range: Range<usize>, out: &mut Vec<InlineDecoration>) {
         let d = self.decor.borrow();
+        let doc_path = super::hostfs::doc_path(doc);
         if let Some((p, r)) = &d.inline_range
-            && doc.path() == Some(p.as_path())
+            && doc_path.as_deref() == Some(p.as_path())
             && r.start < range.end
             && r.end > range.start
         {
             out.push(InlineDecoration { range: r.start..r.end.min(doc.buffer.len_bytes()), style: InlineStyle::Background(Color::rgb(0x3794ff).with_alpha(0.10)) });
         }
         let Some((p, lines, doing)) = &d.loc else { return };
-        if doc.path() != Some(p.as_path()) {
+        if doc_path.as_deref() != Some(p.as_path()) {
             return;
         }
         let b = &doc.buffer;
@@ -490,7 +492,7 @@ impl AgentFileDecorations {
 impl FileDecorationProvider for AgentFileDecorations {
     fn decoration(&self, path: &HostPath) -> Option<FileDecoration> {
         let d = self.decor.borrow();
-        let f = d.files.get(path.as_local()?)?;
+        let f = d.files.get(&super::hostfs::agent_path(path))?;
         let (badge, color) = if f.edits > 0 {
             (format!("E{}", f.edits), write_color(true))
         } else if f.reads + f.claimed_reads > 0 {
@@ -534,7 +536,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
     let d = decor.borrow();
     if !d.files.is_empty() {
         for (i, t) in wb.groups[gi].tabs.iter().enumerate() {
-            let Some(path) = wb.docs.get(t.view.doc).and_then(|d| d.path().map(|p| p.to_path_buf())) else { continue };
+            let Some(path) = wb.docs.get(t.view.doc).and_then(super::hostfs::doc_path) else { continue };
             let Some(f) = d.files.get(&path) else { continue };
             let Some(r) = wb.groups[gi].tab_rect(i) else { continue };
             let (writing, n) = if f.edits > 0 || f.writing_now { (true, f.edits) } else { (false, f.reads + f.claimed_reads) };

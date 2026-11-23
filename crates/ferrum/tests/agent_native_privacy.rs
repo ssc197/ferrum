@@ -5,6 +5,7 @@
 // Probes kept as written (style lints do not apply).
 #![allow(clippy::all)]
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

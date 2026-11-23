@@ -10,6 +10,7 @@
 //! agent's flood, the native Codex bridge's flood, the native Claude bridge's flood; chat
 //! visible and hidden.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

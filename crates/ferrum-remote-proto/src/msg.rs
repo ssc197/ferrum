@@ -676,7 +676,7 @@ record! {
 }
 record! { pub struct AgentKill {} }
 record! {
-    /// Sent right after `AgentStarted` when the spawn used up the once-only decision.
+    /// Sent right BEFORE `AgentStarted` when the spawn used up the once-only decision.
     pub struct AgentGateUsed {}
 }
 

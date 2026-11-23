@@ -1,6 +1,7 @@
 //! Inline chat (Ctrl+I) end to end with the fake agent: accept (one undo step, agent
 //! author, never on disk), discard, stale proposal.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

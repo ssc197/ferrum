@@ -26,6 +26,21 @@ impl Style {
     pub fn native() -> Style {
         if cfg!(windows) { Style::Windows } else { Style::Unix }
     }
+
+    /// The path style of the host an ABSOLUTE working directory belongs to. A session's
+    /// `cwd` was checked to be absolute by its host's rules before it got here, so this
+    /// is exact: an editor on Windows gets `/home/me/proj` only from a Linux host (a
+    /// Windows absolute path never starts with a single slash; `\\x` / `/x` is not absolute
+    /// there), and such a path must not be split at `\\`, compared without case or given
+    /// drive-letter rules.
+    pub fn of_cwd(cwd: &str) -> Style {
+        Self::of_cwd_on(cwd, cfg!(windows))
+    }
+
+    /// [`Self::of_cwd`] for an editor built for Windows (`true`) or not (tests run both).
+    pub fn of_cwd_on(cwd: &str, windows_editor: bool) -> Style {
+        if !windows_editor || (cwd.starts_with('/') && !cwd.starts_with("//")) { Style::Unix } else { Style::Windows }
+    }
 }
 
 /// A normalised path, or the joined input when it cannot be normalised (`ok == false`).
@@ -35,9 +50,10 @@ pub struct Norm {
     pub ok: bool,
 }
 
-/// [`normalize_with`] for this platform.
+/// [`normalize_with`] in the path style of `cwd`'s host ([`Style::of_cwd`]).
 pub fn normalize(cwd: &Path, p: &str) -> Norm {
-    normalize_with(Style::native(), &cwd.to_string_lossy(), p)
+    let c = cwd.to_string_lossy();
+    normalize_with(Style::of_cwd(&c), &c, p)
 }
 
 /// `p` made absolute against `cwd` and lexically normalised (pure: no file system access).
@@ -169,6 +185,17 @@ pub trait FileView: Send + Sync {
     /// The text of `path` (absolute, normalised) if it may be shown: inside one of `roots`,
     /// a regular file, at most `max` bytes, UTF-8.
     fn read(&self, roots: &[PathBuf], path: &Path, max: u64) -> Result<String, NotRead>;
+
+    /// The real location of an existing DIRECTORY (links resolved) on the file's host,
+    /// `None` when it is not one. The default asks this machine.
+    fn real_dir(&self, path: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(path).ok().filter(|r| r.is_dir())
+    }
+
+    /// The path rules of the host the files are on.
+    fn rules(&self) -> crate::pathrules::PathRules {
+        crate::pathrules::PathRules::Host
+    }
 }
 
 impl std::fmt::Debug for dyn FileView {
@@ -225,6 +252,31 @@ pub fn view_or_default(v: Option<&Arc<dyn FileView>>) -> Arc<dyn FileView> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows editor with a folder in a Linux distribution: the session's working
+    /// directory decides the path style, not the machine the editor was built for.
+    #[test]
+    fn the_path_style_is_the_agents_hosts_not_the_editors() {
+        // an editor built for Windows
+        assert_eq!(Style::of_cwd_on("/home/me/proj", true), Style::Unix, "a Linux folder in a Windows editor");
+        assert_eq!(Style::of_cwd_on("C:\\Users\\me\\proj", true), Style::Windows);
+        assert_eq!(Style::of_cwd_on("\\\\wsl.localhost\\Ubuntu\\home\\me", true), Style::Windows, "a UNC folder is a Windows folder");
+        assert_eq!(Style::of_cwd_on("//server/share/x", true), Style::Windows);
+        // an editor built for Linux / macOS
+        assert_eq!(Style::of_cwd_on("/home/me/proj", false), Style::Unix);
+        // what the Unix style does with a Linux agent's paths, whatever the editor is:
+        let n = |p: &str| {
+            let n = normalize_with(Style::of_cwd_on("/home/me/proj", true), "/home/me/proj", p);
+            (n.path.to_string_lossy().into_owned(), n.ok)
+        };
+        assert_eq!(n("src/a.rs"), ("/home/me/proj/src/a.rs".into(), true), "joined with `/`, never `\\`");
+        assert_eq!(n("../outside.txt"), ("/home/me/outside.txt".into(), true), "`..` is resolved before anyone judges the path");
+        assert_eq!(n("a\\..\\..\\x"), ("/home/me/proj/a\\..\\..\\x".into(), true), "a backslash is a character of a Linux file name, not a separator");
+        assert_eq!(n("C:\\Windows\\x"), ("/home/me/proj/C:\\Windows\\x".into(), true), "a drive letter means nothing on Linux: a relative name");
+        assert_eq!(n("/etc/passwd"), ("/etc/passwd".into(), true));
+        assert_eq!(n("/home/me/proj/../../../etc/passwd").0, "/etc/passwd");
+        assert!(!n("/..").1 || n("/..").0 == "/", "above the root cannot be normalised into something else");
+    }
 
     fn u(cwd: &str, p: &str) -> (String, bool) {
         let n = normalize_with(Style::Unix, cwd, p);

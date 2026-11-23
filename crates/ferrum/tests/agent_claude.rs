@@ -6,6 +6,7 @@
 //! stalled CLI and a detached grandchild included), Review lists an unannounced write, a
 //! write outside the folder through `..` is refused, the project gate with the limits on.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

@@ -45,6 +45,8 @@ pub struct RememberCtx<'a> {
     pub project_settings: bool,
     /// `ferrum.agent.claude.allowPersistentRules`.
     pub allow_persistent: bool,
+    /// How directories are resolved on the session's host (`None`: this machine).
+    pub view: Option<&'a dyn paths::FileView>,
 }
 
 pub struct Remembered {
@@ -68,8 +70,8 @@ fn specific(rule: &str) -> bool {
 fn where_label(dest: &str, cwd: &Path) -> String {
     match dest {
         "userSettings" => "in all your projects (saved to ~/.claude/settings.json)".into(),
-        "projectSettings" => format!("in this project (saved to {}, shared with the repository)", cwd.join(".claude/settings.json").display()),
-        "localSettings" => format!("in this project (saved to {})", cwd.join(".claude/settings.local.json").display()),
+        "projectSettings" => format!("in this project (saved to {}, shared with the repository)", paths::normalize(cwd, ".claude/settings.json").path.display()),
+        "localSettings" => format!("in this project (saved to {})", paths::normalize(cwd, ".claude/settings.local.json").path.display()),
         _ => "for this session".into(),
     }
 }
@@ -93,7 +95,10 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
     let exec_request = !known_non_executing(ctx.request_tool);
     // the session's roots as they really are (links resolved): a directory is inside only
     // if its real path is
-    let real_roots: Vec<PathBuf> = ctx.roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
+    let default_view = paths::RootsFileView;
+    let view: &dyn paths::FileView = ctx.view.unwrap_or(&default_view);
+    let rules = view.rules();
+    let real_roots: Vec<PathBuf> = ctx.roots.iter().map(|r| view.real_dir(r).unwrap_or_else(|| r.clone())).collect();
     let mut echo: Vec<Value> = Vec::new();
     // (what, where) per kept suggestion
     let mut parts: Vec<(String, String)> = Vec::new();
@@ -181,9 +186,9 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
                     let n = paths::normalize(ctx.cwd, d);
                     // the real directory (links resolved): checked and shown and echoed
                     // as such; one that does not exist is not offered
-                    let real = std::fs::canonicalize(&n.path).ok().filter(|r| r.is_dir());
+                    let real = view.real_dir(&n.path);
                     match real {
-                        Some(r) if n.ok && real_roots.iter().any(|root| r.starts_with(root)) => kept.push(r.to_string_lossy().into_owned()),
+                        Some(r) if n.ok && real_roots.iter().any(|root| rules.is_within(&r, root)) => kept.push(r.to_string_lossy().into_owned()),
                         _ => inside = false,
                     }
                 }
@@ -228,7 +233,7 @@ mod tests {
             "edit" => "Edit",
             other => other,
         };
-        RememberCtx { request_tool, cwd: Path::new("/w"), roots, project_settings: false, allow_persistent: persistent }
+        RememberCtx { request_tool, cwd: Path::new("/w"), roots, project_settings: false, allow_persistent: persistent, view: None }
     }
 
     #[test]
@@ -281,19 +286,19 @@ mod tests {
         let roots = [PathBuf::from("/w")];
         let rule = |tool: &str| json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":tool}]}]);
         for tool in ["Monitor", "PowerShell", "bash", "Bash ", "Bash(*)", "mcp__srv__run_shell", "Skill", "SlashCommand", "REPL", "Workflow", "TaskOutput", "Unknown", "read"] {
-            let c = RememberCtx { request_tool: tool, cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false };
+            let c = RememberCtx { request_tool: tool, cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false, view: None };
             assert!(remembered(Some(&rule(tool)), &c).is_none(), "{tool}: no tool-wide grant");
         }
         // the request is for a code-running tool: no mode and no directory grant
         for tool in ["PowerShell", "Monitor", "mcp__srv__x", "Unknown"] {
-            let c = RememberCtx { request_tool: tool, cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false };
+            let c = RememberCtx { request_tool: tool, cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false, view: None };
             assert!(remembered(Some(&json!([{"type":"setMode","mode":"acceptEdits","destination":"session"},{"type":"addDirectories","directories":["/w"],"destination":"session"}])), &c).is_none(), "{tool}");
         }
         // a known read tool: tool-wide stays possible
-        let c = RememberCtx { request_tool: "Read", cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false };
+        let c = RememberCtx { request_tool: "Read", cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false, view: None };
         assert_eq!(remembered(Some(&rule("Read")), &c).unwrap().label, "Always allow every Read call for this session");
         // an executing tool with an exact command is still offered
-        let c = RememberCtx { request_tool: "PowerShell", cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false };
+        let c = RememberCtx { request_tool: "PowerShell", cwd: Path::new("/w"), roots: &roots, project_settings: false, allow_persistent: false, view: None };
         let x = remembered(Some(&json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"PowerShell","ruleContent":"Get-ChildItem"}]}])), &c).unwrap();
         assert_eq!(x.label, "Always allow PowerShell(Get-ChildItem) for this session");
     }
@@ -308,7 +313,7 @@ mod tests {
         std::os::unix::fs::symlink("/", ws.join("link")).unwrap();
         std::os::unix::fs::symlink(ws.join("sub"), ws.join("alias")).unwrap();
         let roots = [ws.clone()];
-        let c = RememberCtx { request_tool: "Read", cwd: &ws, roots: &roots, project_settings: false, allow_persistent: false };
+        let c = RememberCtx { request_tool: "Read", cwd: &ws, roots: &roots, project_settings: false, allow_persistent: false, view: None };
         let dirs = |d: &str| json!([{"type":"addDirectories","directories":[d],"destination":"session"}]);
         assert!(remembered(Some(&dirs(&format!("{}/link", ws.display()))), &c).is_none(), "a link to / is outside");
         let a = remembered(Some(&dirs("alias")), &c).unwrap();

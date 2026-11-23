@@ -404,10 +404,11 @@ impl AgentChild {
         let ferrum_agent::transport::Transport { mut reader, mut writer, stderr, supervisor } = t;
         let sup = supervisor.expect("a local child has a supervisor");
         let pid = sup.pid().unwrap_or(0);
-        cx.send(msg::AgentStarted { pid, cgroup: ferrum_agent::contain::cgroup_status().is_some(), program: rp(&found.path) });
+        // before `AgentStarted`: the client reads it when the start arrives
         if used_once {
             cx.send(msg::AgentGateUsed {});
         }
+        cx.send(msg::AgentStarted { pid, cgroup: ferrum_agent::contain::cgroup_status().is_some(), program: rp(&found.path) });
         let exit = Arc::new(ExitState { info: Mutex::new(None), cv: Condvar::new() });
         let killed = Arc::new(AtomicBool::new(false));
         // exit: wait (never polling), then reap (which kills what is left of the tree)

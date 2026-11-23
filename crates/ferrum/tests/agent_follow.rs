@@ -1,5 +1,6 @@
 //! Activity, follow, presence, catch-up and audit flags end to end (fake agent).
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

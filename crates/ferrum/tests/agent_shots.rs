@@ -1,6 +1,7 @@
 //! Screenshots of the agent UI (run manually; inspect the PNGs):
 //! `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test agent_shots -- --ignored`.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

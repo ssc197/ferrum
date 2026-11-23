@@ -1452,6 +1452,9 @@ impl Workbench {
                 let why = if revert { crate::journal::ReloadWhy::Revert { at } } else { crate::journal::ReloadWhy::External };
                 // A file an agent wrote itself during its turn: the reload is the agent's
                 // edit (its author and turn group), through the same edit path.
+                if !revert {
+                    crate::agent::attribution::remote_reload(self, doc);
+                }
                 match crate::agent::reload_context(self, doc, &new) {
                     Some(token) => {
                         let ctx = token.ctx;

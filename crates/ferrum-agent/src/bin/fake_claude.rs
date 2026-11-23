@@ -19,8 +19,8 @@
 //! "allow": [steps], "deny": [steps]}` (waits for the answer), `{"cancel_ask": "r1"}`,
 //! `{"wait_interrupt": [steps]}` (waits for an interrupt, then runs the steps, by default an
 //! interrupted result), `{"write": {"path", "content"}}` (written without any tool call),
-//! `{"exit": code}`, lifecycle probes `{"pid": true}` / `{"pwd": true}` (text `agentpid:N`
-//! / `cwd:P`), `{"spawn_child": true}` / `{"spawn_detached": true}` (a `sleep` child, the
+//! `{"exit": code}`, lifecycle probes `{"pid": true}` / `{"pwd": true}` / `{"parent": true}`
+//! (text `agentpid:N` / `cwd:P` / `parent:<program that started it>`), `{"spawn_child": true}` / `{"spawn_detached": true}` (a `sleep` child, the
 //! latter in its own process group; text `child:N` / `detached:N`), `{"hang": true}` (stops
 //! reading stdin forever: a stalled CLI that never sees EOF). A turn without its own
 //! `result` line ends with a success result.
@@ -118,6 +118,12 @@ impl Fake {
                 steps.insert(0, json!({"text": format!("agentpid:{} ", std::process::id())}));
             } else if s.get("pwd").is_some() {
                 steps.insert(0, json!({"text": format!("cwd:{} ", self.cwd)}));
+            } else if s.get("parent").is_some() {
+                // who started this process: the name of the parent's program (the agent
+                // reaper: `ferrum` locally, `ferrum-server` inside a remote host)
+                let ppid = std::fs::read_to_string("/proc/self/stat").ok().and_then(|t| t.rsplit(')').next().and_then(|r| r.split_whitespace().nth(1).map(str::to_string))).unwrap_or_default();
+                let exe = std::fs::read_link(format!("/proc/{ppid}/exe")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+                steps.insert(0, json!({"text": format!("parent:{exe} ")}));
             } else if s.get("spawn_child").is_some() || s.get("spawn_detached").is_some() {
                 let mut c = std::process::Command::new("/bin/sleep");
                 c.arg("1000");

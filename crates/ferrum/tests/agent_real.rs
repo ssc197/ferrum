@@ -8,6 +8,7 @@
 //! (nothing is stored by Ferrum), and checks the transcript, the permission card (Claude),
 //! the observed write attributed to the turn, the review entry and the revert.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

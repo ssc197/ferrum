@@ -2,6 +2,7 @@
 //! with the scriptable fake ACP agent configured as a USER-settings custom agent. Covers
 //! the agent service, the Host, watcher attribution, the chat view and permission cards.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

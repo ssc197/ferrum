@@ -17,6 +17,7 @@
 //! * **D, wording**: the two-line introduction, "Learn more" (the unshortened statement),
 //!   the notices.
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

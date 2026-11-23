@@ -1364,7 +1364,7 @@ impl AgentRuntime {
             }
         }
         self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
-        let sources = source_stamps(&tc, host);
+        let sources = source_stamps(&tc, host, &*self.fs);
         self.parked.insert(pid, Parked { prompt, gated: Gated::AgentPermission { id, req }, entry, sources });
     }
 
@@ -1438,7 +1438,7 @@ impl AgentRuntime {
             if p.sources.is_empty() || !matches!(p.gated, Gated::AgentPermission { .. }) {
                 continue;
             }
-            let now: Vec<SourceStamp> = p.sources.iter().map(|(path, _, _)| stamp_path(path, host)).collect();
+            let now: Vec<SourceStamp> = p.sources.iter().map(|(path, _, _)| stamp_path(path, host, &*self.fs)).collect();
             if now != p.sources
                 && let Some(t) = p.prompt.tool_call.clone()
             {
@@ -1462,7 +1462,7 @@ impl AgentRuntime {
             .collect();
         for old in ids {
             let Some(tc) = self.sessions.get(session).and_then(|s| s.tool_calls.get(tool)).cloned() else { continue };
-            let sources = source_stamps(&tc, host);
+            let sources = source_stamps(&tc, host, &*self.fs);
             let Some(p) = self.parked.remove(&old) else { continue };
             let Gated::AgentPermission { id, req } = p.gated else { continue };
             let d = self.describe_tool(&tc, host);
@@ -1962,19 +1962,20 @@ struct Described {
 }
 
 /// The stamps of the files a tool call's diffs are recomputed from.
-fn source_stamps(tc: &ToolCallFields, host: &mut dyn Host) -> Vec<SourceStamp> {
+fn source_stamps(tc: &ToolCallFields, host: &mut dyn Host, fs: &dyn FsProbe) -> Vec<SourceStamp> {
     tc.content
         .iter()
         .flatten()
         .filter_map(|c| match c {
-            ToolContent::Diff { path, .. } => Some(stamp_path(path, host)),
+            ToolContent::Diff { path, .. } => Some(stamp_path(path, host, fs)),
             _ => None,
         })
         .collect()
 }
 
-fn stamp_path(path: &Path, host: &mut dyn Host) -> SourceStamp {
-    let disk = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+fn stamp_path(path: &Path, host: &mut dyn Host, fs: &dyn FsProbe) -> SourceStamp {
+    // through the probe: the file is on the agent's host, not necessarily this machine
+    let disk = fs.disk_stamp(path);
     (path.to_path_buf(), host.doc_version(path), disk)
 }
 

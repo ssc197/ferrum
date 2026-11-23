@@ -95,7 +95,16 @@ pub struct Tracker {
     pub events_seen: u64,
     /// Files whose change landed before their document had loaded (not revertable here).
     pub late: std::collections::BTreeSet<PathBuf>,
+    /// A window on a remote host: documents whose reload was just judged (when, ms). The
+    /// reload comes through the document store's own watcher channel and the workspace
+    /// watcher's event for the same change through another, in no fixed order: an event
+    /// that arrives shortly AFTER its reload is that same change, not a new one.
+    reloaded: HashMap<DocId, u64>,
 }
+
+/// How long after a judged reload a watcher event for the same document is taken to be the
+/// same change (a remote window: two channels, see [`Tracker::reloaded`]).
+const SAME_CHANGE_MS: u64 = 2000;
 
 /// A reload being applied for the agent: what the edit path needs, and what to record.
 pub struct ReloadToken {
@@ -186,25 +195,48 @@ pub fn content_matches(new_disk: &str, diffs: &[(Option<String>, String)]) -> bo
     })
 }
 
-fn inside(root: &Path, p: &Path) -> bool {
-    p.starts_with(root) && !p.components().any(|c| c.as_os_str() == ".git")
+fn inside(rules: ferrum_agent::policy::PathRules, root: &Path, p: &Path) -> bool {
+    rules.rel(p, root).is_some_and(|rel| !rel.split('/').any(|c| c == ".git"))
+}
+
+/// Watcher events of a window on a remote host (the server's watcher: the same events,
+/// with the remote host's paths).
+pub fn remote_fs_events(wb: &mut Workbench, events: &[ferrum_remote::RemoteFsEvent]) {
+    if wb.agent.conns.is_empty() || super::hostfs::remote(wb).is_none() {
+        return;
+    }
+    let ev: Vec<ferrum_workspace::FsEvent> = events.iter().map(|e| ferrum_workspace::FsEvent { path: super::remote::from_remote(&e.path), kind: e.kind }).collect();
+    fs_events(wb, &ev);
 }
 
 /// Watcher events (called from the workbench's wake before the document store reacts).
 pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
     let now = ferrum_agent::util::now_ms();
     let Some((conn, turn)) = super::live_turn(wb, now) else { return };
-    let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()) else { return };
+    let Some(root) = super::hostfs::root_display(wb) else { return };
+    let rules = super::hostfs::rules(wb);
+    let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
+    let mut observe: Vec<PathBuf> = Vec::new();
     let mut arm = false;
     for e in events {
-        if !inside(&root, &e.path) {
+        if !inside(rules, &root, &e.path) {
             continue;
+        }
+        if remote.is_some() {
+            // what is there NOW is the server's to tell: asked for off the UI thread; the
+            // observation is processed when an answer newer than the event is here
+            observe.push(e.path.clone());
         }
         wb.agent.attribution.events_seen += 1;
         let obs = Observation { path: e.path.clone(), kind: e.kind, at_ms: now, conn: conn.clone(), turn };
-        let open = wb.docs.by_path(&e.path).and_then(|id| wb.docs.get(id).map(|d| (id, d.is_ready(), d.is_dirty() || d.conflict)));
+        let open = super::hostfs::doc_of(wb, &e.path).and_then(|id| wb.docs.get(id).map(|d| (id, d.is_ready(), d.is_dirty() || d.conflict)));
+        // (a remote path whose facts are on their way counts as still there: the store's
+        // own stat decides about the document)
         match open {
-            Some((id, true, dirty)) if e.kind != FsEventKind::Removed || e.path.exists() => {
+            // A remote folder: the reload of this change was already judged (it came through
+            // the document store's own channel before this event): the same change.
+            Some((id, true, false)) if remote.is_some() && wb.agent.attribution.reloaded.get(&id).is_some_and(|t| now.saturating_sub(*t) <= SAME_CHANGE_MS) => {}
+            Some((id, true, dirty)) if e.kind != FsEventKind::Removed || super::hostfs::exists_or(wb, &e.path, true) => {
                 if dirty {
                     // The store raises its conflict dialog; we flag the turn now.
                     let t = &mut wb.agent.attribution;
@@ -221,6 +253,9 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
             }
         }
     }
+    if let Some(r) = &remote {
+        r.want_observed(observe);
+    }
     if arm {
         wb.agent.want_work_timer = true;
     }
@@ -230,10 +265,33 @@ fn display(p: &Path) -> String {
     crate::pathfmt::escape(&p.display().to_string())
 }
 
+/// A window on a remote host: the document store is about to reload `doc` because its file
+/// changed on the remote host. While a chat turn is live that change is a candidate for the
+/// agent's (the same candidate a local watcher event makes), judged by [`reload_context`].
+pub fn remote_reload(wb: &mut Workbench, doc: DocId) {
+    if !super::hostfs::folder_is_remote(wb) || wb.agent.conns.is_empty() || wb.agent.attribution.expect.contains_key(&doc) {
+        return;
+    }
+    let now = ferrum_agent::util::now_ms();
+    let Some((conn, turn)) = super::live_turn(wb, now) else { return };
+    let (Some(root), Some(path)) = (super::hostfs::root_display(wb), wb.docs.get(doc).and_then(super::hostfs::doc_path)) else { return };
+    if !inside(super::hostfs::rules(wb), &root, &path) {
+        return;
+    }
+    wb.agent.attribution.events_seen += 1;
+    wb.agent.attribution.expect.insert(doc, Observation { path, kind: FsEventKind::Modified, at_ms: now, conn, turn });
+}
+
 /// The document store is about to apply a reload of `doc` (text `new`). Returns the
 /// agent context when the change is the agent's (see the module rules).
 pub fn reload_context(wb: &mut Workbench, doc: DocId, new: &str) -> Option<ReloadToken> {
     let obs = wb.agent.attribution.expect.remove(&doc)?;
+    if super::hostfs::folder_is_remote(wb) {
+        let now = ferrum_agent::util::now_ms();
+        let t = &mut wb.agent.attribution;
+        t.reloaded.retain(|_, at| now.saturating_sub(*at) <= SAME_CHANGE_MS);
+        t.reloaded.insert(doc, now);
+    }
     let verdict = {
         let rt = wb.agent.conns.get(&obs.conn).and_then(|c| c.rt.as_ref())?;
         let claims = claims_for(rt, obs.turn, &obs.path);
@@ -335,9 +393,22 @@ pub fn process(wb: &mut Workbench) -> bool {
     let ready: Vec<PathBuf> = t.pending.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 80).map(|(p, _)| p.clone()).take(BATCH).collect();
     t.max_batch = t.max_batch.max(ready.len());
     for p in ready {
+        // A remote folder: the facts asked for when the event came (fresh ones: fetched
+        // after it). Not here yet: the observation waits (bounded: after 10 s it is
+        // processed as unknown = still there, without a content check).
+        let exists = match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
+            Some(r) => {
+                let at = wb.agent.attribution.pending.get(&p).map_or(0, |o| o.at_ms);
+                match r.facts.get(&p) {
+                    Some(f) if f.at_ms >= at || at == 0 => f.present(),
+                    _ if now.saturating_sub(at) < 10_000 && at != 0 => continue,
+                    other => other.is_none_or(|f| f.present()),
+                }
+            }
+            None => super::hostfs::exists_or(wb, &p, true),
+        };
         let Some(obs) = wb.agent.attribution.pending.remove(&p) else { continue };
         wb.agent.attribution.processed += 1;
-        let exists = obs.path.exists();
         let Some(rt) = wb.agent.conns.get(&obs.conn).and_then(|c| c.rt.as_ref()) else { continue };
         let claims = claims_for(rt, obs.turn, &obs.path);
         let kind_s = if !exists {
@@ -347,7 +418,7 @@ pub fn process(wb: &mut Workbench) -> bool {
         } else {
             "modified"
         };
-        if claims.is_empty() && !exists && wb.docs.by_path(&obs.path).is_none() {
+        if claims.is_empty() && !exists && super::hostfs::doc_of(wb, &obs.path).is_none() {
             // Gone, never open, never named: a temporary file (an atomic write's), or a
             // deletion nobody here can attribute or review: not listed.
             continue;
@@ -380,7 +451,7 @@ pub fn process(wb: &mut Workbench) -> bool {
         if exists {
             let diffs: Vec<(Option<String>, String)> = claims.iter().flat_map(|c| c.1.clone()).collect();
             if !diffs.is_empty() {
-                let text = std::fs::metadata(&obs.path).ok().filter(|m| m.len() <= super::host::MAX_SYNC_READ).and_then(|_| std::fs::read_to_string(&obs.path).ok());
+                let text = super::hostfs::small_text(wb, &obs.path, super::host::MAX_SYNC_READ);
                 match text {
                     Some(t) if content_matches(&t, &diffs) => by_content = true,
                     Some(_) => {

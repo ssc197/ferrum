@@ -2,6 +2,7 @@
 //! processes while it runs (kill the reaper, stop the agent, count reapers).
 #![cfg(target_os = "linux")]
 
+#[path = "agent_env/mod.rs"]
 mod agent_env;
 
 use agent_env::*;

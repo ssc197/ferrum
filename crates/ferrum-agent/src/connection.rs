@@ -52,6 +52,24 @@ pub struct ConnectionConfig {
     pub min_wake_interval: Duration,
     /// Deadline for `initialize`.
     pub init_timeout: Duration,
+    /// Sees every complete line from the agent on the reader thread, BEFORE it is queued
+    /// for the UI (may block, bounded: the agent's output waits behind it). A window on a
+    /// remote host fetches the facts of the paths a message names here, so that the UI
+    /// thread's policy checks never wait on the link.
+    pub inspect: Option<Inspect>,
+}
+
+/// See [`ConnectionConfig::inspect`].
+#[derive(Clone)]
+pub struct Inspect(pub Arc<InspectFn>);
+
+/// What an [`Inspect`] runs on a line.
+pub type InspectFn = dyn Fn(&[u8]) + Send + Sync;
+
+impl std::fmt::Debug for Inspect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Inspect")
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -65,6 +83,7 @@ impl Default for ConnectionConfig {
             max_queue_events: 20_000,
             min_wake_interval: Duration::from_millis(16),
             init_timeout: Duration::from_secs(60),
+            inspect: None,
         }
     }
 }
@@ -245,7 +264,12 @@ impl AgentConnection {
             let mut r = LineReader::new(reader, rs.cfg.max_message_bytes);
             loop {
                 match r.next_line() {
-                    Ok(Some(Line::Message(bytes))) => rs.handle_line(&bytes),
+                    Ok(Some(Line::Message(bytes))) => {
+                        if let Some(f) = &rs.cfg.inspect {
+                            (f.0)(&bytes);
+                        }
+                        rs.handle_line(&bytes)
+                    }
                     Ok(Some(Line::TooLong(n))) => {
                         rs.protocol_error(format!("message of {n} bytes exceeds the {} byte limit; dropped", rs.cfg.max_message_bytes))
                     }
