@@ -146,7 +146,7 @@ impl ProjectConfig {
         }
         if !self.skipped.is_empty() {
             out.push(format!(
-                "Not checked: instruction files (CLAUDE.md, AGENTS.md) inside {} (dependency / build folders and folders more than {MAX_DEPTH} levels down are not searched; an agent may still read files there)",
+                "Not checked: instruction files (CLAUDE.md, AGENTS.md) inside {} (dependency / build folders, agent worktrees and folders more than {MAX_DEPTH} levels down are not searched; an agent may still read files there)",
                 listed(&self.skipped.iter().map(|d| reveal(d)).collect::<Vec<_>>(), 6)
             ));
         }
@@ -302,6 +302,15 @@ impl Scan<'_> {
                 return;
             }
             let krel = rel_of(self.root, &k);
+            // `.claude/worktrees` holds separate checkouts (Git worktrees an agent works in),
+            // not configuration of this folder: each is its own folder with its own check
+            // when opened. Entering it would walk whole repository copies and build output.
+            if dir.file_name().is_some_and(|n| n == ".claude") && k.file_name().is_some_and(|n| n == "worktrees") {
+                if self.cfg.skipped.len() < 1000 {
+                    self.cfg.skipped.push(krel);
+                }
+                continue;
+            }
             let kmd = std::fs::symlink_metadata(&k);
             let is_dir = std::fs::metadata(&k).map(|m| m.is_dir()).unwrap_or(false);
             if is_dir || kmd.as_ref().is_ok_and(|m| m.is_dir()) {
@@ -1003,6 +1012,34 @@ mod tests {
             assert!(c.summary(100).contains("link leading outside this folder") && c.key.is_none(), "{}", c.summary(100));
             let _ = std::fs::remove_file(&out);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_worktrees_are_not_configuration_and_do_not_fail_the_scan() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wt = dir.join(".claude/worktrees/agent-1");
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.local.json"), r#"{"enabledMcpjsonServers":["x"]}"#).unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(wt.join(".claude/settings.json"), r#"{"permissions":{"allow":["Bash(*)"]}}"#).unwrap();
+        for i in 0..(MAX_CONTROL_ENTRIES + 50) {
+            std::fs::write(wt.join(format!("target/debug/f{i}")), "").unwrap();
+        }
+        let c = scan(&dir);
+        let s = c.summary(100);
+        assert!(c.failures.is_empty() && c.walk_stopped.is_none(), "{s}");
+        assert!(c.key.is_some(), "the decision can be remembered: {s}");
+        assert!(s.contains("settings.local.json") && !s.contains("Cargo.toml") && !s.contains("Bash(*)"), "{s}");
+        assert!(c.skipped.iter().any(|d| d == ".claude/worktrees"), "{:?}", c.skipped);
+        // a change inside a worktree does not ask again; a change of the folder's own file does
+        let k = c.key;
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(scan(&dir).key, k);
+        std::fs::write(dir.join(".claude/settings.local.json"), r#"{"enabledMcpjsonServers":["y"]}"#).unwrap();
+        assert_ne!(scan(&dir).key, k);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
