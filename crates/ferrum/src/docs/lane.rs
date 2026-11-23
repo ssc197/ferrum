@@ -502,6 +502,12 @@ impl<P: Clone + PartialEq> MoveBook<P> {
             m.to = to;
             return MoveRequest::Composed(m.ticket);
         }
+        // The OLD name of a file whose rename is being performed right now: that name is
+        // going away (found by the model test: the duplicate request became a second move,
+        // and a later "rename back" was composed into it — and silently not done).
+        if self.moves.iter().any(|m| m.started && !m.delete && m.from == from) {
+            return MoveRequest::Refused;
+        }
         let ticket = self.next;
         self.next += 1;
         self.moves.push(Move { ticket, from, to, exec, docs, ready: Vec::new(), started: false, delete: false });
@@ -695,6 +701,10 @@ mod tests {
         let s = b.take_startable();
         assert_eq!(s.iter().find(|m| m.ticket == t).map(|m| m.to.as_str()), Some("d"));
         assert_eq!(b.started_from(&"a".to_string()), Some(t));
+        // (The old name of a file whose rename is being performed is going away: refused.)
+        assert_eq!(b.request("a".into(), "z".into(), MoveExec::Tree, vec![7], false), MoveRequest::Refused);
+        let x = b.started_from(&"d".to_string()).expect("the independent move of d started too");
+        assert!(b.finish(x).is_some());
         assert!(matches!(b.request("d".into(), "e".into(), MoveExec::Tree, vec![], true), MoveRequest::New(_)), "a started move is not composed");
         assert!(b.finish(t).is_some());
         let MoveRequest::New(d) = b.request_delete("q".into(), MoveExec::Tree, vec![9]) else { panic!() };

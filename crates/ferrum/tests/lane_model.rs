@@ -958,7 +958,8 @@ impl World {
                         for i in 0..self.docs.len() {
                             let id = self.docs[i].id;
                             // (Its path now, or the name a rename being performed gave it.)
-                            for p in [self.doc_path(id), self.doc_user_path(i)].into_iter().flatten() {
+                            let _ = id;
+                            for p in self.doc_names(i) {
                                 // (Also a name never written yet — a Save As whose write
                                 // the delete had cancelled: it is the document's path.)
                                 if gone.iter().any(|g| p.starts_with(g)) && !self.deletes.iter().any(|d| p.starts_with(d)) {
@@ -1559,7 +1560,10 @@ impl World {
                 if deleted != on_disk.is_none() && (deleted || believed.is_some()) {
                     return Err(format!("(a) '{title}': marked deleted = {deleted}, but its file {} at rest", if on_disk.is_some() { "exists" } else { "does not exist" }));
                 }
-                if !deleted && !conflict && self.read_failed && believed != real {
+                // (... or the application quit before the re-read of an external change ran:
+                // nothing is shown any more, nothing was written.)
+                let quit = self.wb.as_ref().is_some_and(|wb| wb.quit_requested);
+                if !deleted && !conflict && (self.read_failed || quit) && believed != real {
                     continue; // (an unobserved change after a failed re-read: the next save asks)
                 }
                 if !dirty && !deleted {

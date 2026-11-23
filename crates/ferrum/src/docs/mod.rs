@@ -1211,7 +1211,10 @@ impl DocStore {
             }
         }
         // A re-read dropped in favour of a save that is now cancelled is asked for again.
-        if l.take_recheck() && rereads.is_empty() && !reading && !l.has_save() {
+        // (Owed further while a save is still there — found by the model test: the flag was
+        // consumed here while a write was in flight; when that write failed nobody looked
+        // at the external change any more.)
+        if rereads.is_empty() && !reading && !l.has_save() && l.take_recheck() {
             self.next_token += 1;
             rereads.push((self.next_token, Req::Reload));
         }
@@ -2059,7 +2062,21 @@ impl DocStore {
         let Some(d) = self.docs.get(&id) else { return };
         let Some(p) = d.path() else { return };
         if d.disk.is_none() && !d.deleted_on_disk {
-            return; // never had a file (a new document)
+            // Never had a file (a new document, a Save As not written yet). A file at its
+            // name now is not the document's: "changed on disk" (found by the model test:
+            // the refusal of its Save As had been cancelled by a delete that then failed).
+            // (Not while a save of it is on its way: the file there may be its own.)
+            let saving = self.save_pending(id);
+            let there = self.fx.fs().metadata(p).ok().map(|m| stamp_of(&m));
+            if let (Some(now), Some(d)) = (there, self.docs.get_mut(&id))
+                && !d.conflict
+                && !saving
+                && d.saving.is_none()
+            {
+                d.conflict = true;
+                d.disk_now = Some(now);
+            }
+            return;
         }
         if missing(self.fx.fs(), p) {
             let mut out = std::mem::take(&mut self.deferred);
