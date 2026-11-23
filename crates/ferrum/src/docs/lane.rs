@@ -72,15 +72,20 @@ pub struct SaveReq {
     /// Save As target on the window's remote host.
     pub remote_target: Option<ferrum_remote::RemotePath>,
     /// The user chose "Overwrite" for a file that changed on disk (or confirmed replacing a
-    /// Save As target): the conflict check at the head accepts the file as it is then.
+    /// Save As target).
     pub overwrite: bool,
+    /// What that choice was made about: the file the user was shown —
+    /// `Some(None)`: no file was there. The save replaces only THAT file; anything else at
+    /// the path when the save gets there asks again. `None`: not known (a remote document):
+    /// the file as it is then.
+    pub overwrite_of: Option<Option<FileStamp>>,
     /// Prepared by the store itself (no workbench: tests, tools) — no participants.
     pub direct: bool,
 }
 
 impl SaveReq {
     pub fn new(kind: SaveKind) -> SaveReq {
-        SaveReq { kind, opts: ferrum_text::SaveOptions::new(), target: None, remote_target: None, overwrite: false, direct: false }
+        SaveReq { kind, opts: ferrum_text::SaveOptions::new(), target: None, remote_target: None, overwrite: false, overwrite_of: None, direct: false }
     }
     pub fn is_save_as(&self) -> bool {
         self.target.is_some() || self.remote_target.is_some()
@@ -88,6 +93,9 @@ impl SaveReq {
 }
 
 /// One operation on a document's file.
+// (A save request carries the stamps of its guard; requests are few and short-lived, so
+// boxing it would only add an allocation per save.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Req {
     /// The first read of the document (open; again after a reconnect).
@@ -216,7 +224,11 @@ impl Lane {
                         }
                         q.opts.allow_lossy |= s.opts.allow_lossy;
                         q.opts.overwrite_readonly |= s.opts.overwrite_readonly;
-                        q.overwrite |= s.overwrite;
+                        if s.overwrite {
+                            // (The newer answer is about what the user was shown last.)
+                            q.overwrite = true;
+                            q.overwrite_of = s.overwrite_of;
+                        }
                         q.direct &= s.direct;
                     }
                     return Pushed::Absorbed(*t);
@@ -322,23 +334,40 @@ impl Lane {
 /// What a Revert does when it reaches the head (pressed at version `at`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevertStart {
-    /// The document is clean (a save queued before it wrote exactly this text): reverting
-    /// to the file changes nothing — done, nothing said (VS Code: Revert after Save does
-    /// nothing visible).
-    NoOp,
-    /// The buffer changed since the press (typing): not run, the user is told (Revert Again).
+    /// The buffer has unsaved changes that are not the ones of the press (typing since):
+    /// not run, the user is told (Revert Again).
     Stale,
-    /// Read the file.
+    /// Read the file. Revert File ALWAYS reads it — also for a document
+    /// without unsaved changes (a save queued before it wrote this text; a document whose
+    /// stamp agrees with a file whose bytes do not): what lands replaces the buffer when the
+    /// file's text differs from it, whatever the stamps say.
     Read,
 }
 
 pub fn revert_start(dirty: bool, version: u64, at: u64) -> RevertStart {
+    if dirty && version != at { RevertStart::Stale } else { RevertStart::Read }
+}
+
+/// What a Revert's landed read does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertLanded {
+    /// Unsaved changes, exactly the ones of the press: they are replaced (the press lets
+    /// the recovery data go).
+    Apply,
+    /// No unsaved changes (now): nothing of the user's to discard — the file's text
+    /// replaces the buffer if it differs (like an external change of a clean document).
+    Refresh,
+    /// Edited since the press: nothing is replaced, the user is told.
+    Stale,
+}
+
+pub fn revert_landing(dirty: bool, version: u64, at: u64) -> RevertLanded {
     if !dirty {
-        RevertStart::NoOp
-    } else if version != at {
-        RevertStart::Stale
+        RevertLanded::Refresh
+    } else if version == at {
+        RevertLanded::Apply
     } else {
-        RevertStart::Read
+        RevertLanded::Stale
     }
 }
 
@@ -380,7 +409,9 @@ pub fn reload_landed(f: ReloadFacts) -> ReloadLanded {
         ReloadLanded::SaveResolved
     } else if f.same_stamp {
         ReloadLanded::Unchanged
-    } else if f.dirty || f.conflict {
+    } else if f.dirty {
+        // (A document flagged "changed on disk" that has NO unsaved changes any more — the
+        // user undid them — is a clean document with a pending external change: replaced.)
         ReloadLanded::Conflict { ask: !f.conflict }
     } else if f.version != f.version_at_read {
         ReloadLanded::Again
@@ -389,10 +420,6 @@ pub fn reload_landed(f: ReloadFacts) -> ReloadLanded {
     }
 }
 
-/// A Revert's read landed: applied only to the document as it was when Revert was pressed.
-pub fn revert_landed(version: u64, at: u64) -> bool {
-    version == at
-}
 
 // ---------------------------------------------------------------- the move book
 
@@ -419,6 +446,9 @@ pub struct Move<P> {
     pub ready: Vec<u32>,
     /// The rename on disk was started (it can no longer be composed).
     pub started: bool,
+    /// Not a move: `from` (a file, or a folder with everything below it) is deleted
+    /// (a delete through Ferrum waits for the lanes like a rename does).
+    pub delete: bool,
 }
 
 /// Renames / moves of files that open documents are bound to. A move waits until every
@@ -446,6 +476,9 @@ pub enum MoveRequest {
     New(u64),
     /// Composed into the waiting move with this ticket (its target is the new one now).
     Composed(u64),
+    /// It overlaps a move / delete that is still waiting and cannot be composed with it
+    /// (another executor, other documents, a delete): refused — the user is told.
+    Refused,
 }
 
 impl<P: Clone + PartialEq> MoveBook<P> {
@@ -453,18 +486,44 @@ impl<P: Clone + PartialEq> MoveBook<P> {
         self.moves.is_empty()
     }
 
-    /// Ask for a move of `from` to `to`. `docs`: the open documents that will be bound to
-    /// `from` or below it once the moves already waiting are done.
-    pub fn request(&mut self, from: P, to: P, exec: MoveExec, docs: Vec<u32>) -> MoveRequest {
-        // The file is still at the first move's source (it has not started): what the user
-        // renames is either the name they see (`from`) or the name they gave (`to`).
-        if let Some(m) = self.moves.iter_mut().find(|m| !m.started && (from == m.to || from == m.from)) {
+    /// Ask for a move of `from` to `to`. `docs`: the open documents the request is about.
+    /// `names_moved`: `from` is the TARGET name of a waiting move and nothing else is at that
+    /// name on disk — the user means the document being moved, by the name its tab already
+    /// shows. A request composes with a waiting move (a -> b, then b -> c = a -> c; F5) only
+    /// when it names the file being moved (its source name, which is still on disk, or —
+    /// `names_moved` — its target name), for the same documents and the same executor
+    /// Naming it otherwise it is refused; anything else is a new move.
+    pub fn request(&mut self, from: P, to: P, exec: MoveExec, docs: Vec<u32>, names_moved: bool) -> MoveRequest {
+        if let Some(m) = self.moves.iter_mut().find(|m| !m.started && (from == m.from || (from == m.to && names_moved))) {
+            let same_docs = m.docs.len() == docs.len() && m.docs.iter().all(|d| docs.contains(d));
+            if m.delete || m.exec != exec || !same_docs {
+                return MoveRequest::Refused;
+            }
             m.to = to;
             return MoveRequest::Composed(m.ticket);
         }
+        // The OLD name of a file whose rename is being performed right now: that name is
+        // going away (found by the model test: the duplicate request became a second move,
+        // and a later "rename back" was composed into it — and silently not done).
+        if self.moves.iter().any(|m| m.started && !m.delete && m.from == from) {
+            return MoveRequest::Refused;
+        }
         let ticket = self.next;
         self.next += 1;
-        self.moves.push(Move { ticket, from, to, exec, docs, ready: Vec::new(), started: false });
+        self.moves.push(Move { ticket, from, to, exec, docs, ready: Vec::new(), started: false, delete: false });
+        MoveRequest::New(ticket)
+    }
+
+    /// Ask for the deletion of `from` (it waits for the lanes of `docs` like a move).
+    /// Refused while a move / delete of that very name is still waiting.
+    pub fn request_delete(&mut self, from: P, exec: MoveExec, docs: Vec<u32>) -> MoveRequest {
+        // (Also while a delete of that very path is already being performed.)
+        if self.moves.iter().any(|m| (m.from == from || m.to == from) && (!m.started || m.delete)) {
+            return MoveRequest::Refused;
+        }
+        let ticket = self.next;
+        self.next += 1;
+        self.moves.push(Move { ticket, to: from.clone(), from, exec, docs, ready: Vec::new(), started: false, delete: true });
         MoveRequest::New(ticket)
     }
 
@@ -602,10 +661,12 @@ mod tests {
 
     #[test]
     fn revert_at_the_head_is_a_no_op_after_a_save_and_stale_after_any_change() {
-        assert_eq!(revert_start(false, 9, 5), RevertStart::NoOp);
+        assert_eq!(revert_start(false, 9, 5), RevertStart::Read, "always read: the file decides (R2)");
         assert_eq!(revert_start(true, 9, 5), RevertStart::Stale);
         assert_eq!(revert_start(true, 5, 5), RevertStart::Read);
-        assert!(revert_landed(5, 5) && !revert_landed(6, 5));
+        assert_eq!(revert_landing(true, 5, 5), RevertLanded::Apply);
+        assert_eq!(revert_landing(true, 6, 5), RevertLanded::Stale);
+        assert_eq!(revert_landing(false, 6, 5), RevertLanded::Refresh, "nothing of the user's to discard");
     }
 
     #[test]
@@ -615,6 +676,7 @@ mod tests {
         assert_eq!(reload_landed(ReloadFacts { same_stamp: true, ..f }), ReloadLanded::Unchanged);
         assert_eq!(reload_landed(ReloadFacts { dirty: true, ..f }), ReloadLanded::Conflict { ask: true });
         assert_eq!(reload_landed(ReloadFacts { dirty: true, conflict: true, ..f }), ReloadLanded::Conflict { ask: false });
+        assert_eq!(reload_landed(ReloadFacts { conflict: true, ..f }), ReloadLanded::Replace, "conflicted, then undone: a clean document with a pending change (R2)");
         assert_eq!(reload_landed(ReloadFacts { version: 5, ..f }), ReloadLanded::Again);
         assert_eq!(reload_landed(ReloadFacts { resolves_uncertain: true, dirty: true, ..f }), ReloadLanded::SaveResolved);
     }
@@ -622,18 +684,33 @@ mod tests {
     #[test]
     fn moves_wait_for_their_lanes_and_compose() {
         let mut b: MoveBook<String> = MoveBook::default();
-        let t = match b.request("a".into(), "b".into(), MoveExec::Tree, vec![7]) {
+        let t = match b.request("a".into(), "b".into(), MoveExec::Tree, vec![7], false) {
             MoveRequest::New(t) => t,
             x => panic!("{x:?}"),
         };
         assert!(b.take_startable().is_empty(), "waits for the lane of 7");
-        assert_eq!(b.request("b".into(), "c".into(), MoveExec::Tree, vec![]), MoveRequest::Composed(t), "a -> b -> c = a -> c");
-        assert_eq!(b.request("a".into(), "d".into(), MoveExec::Tree, vec![]), MoveRequest::Composed(t), "the name the user still sees");
+        assert_eq!(b.request("b".into(), "c".into(), MoveExec::Tree, vec![7], true), MoveRequest::Composed(t), "a -> b -> c = a -> c");
+        assert_eq!(b.request("a".into(), "d".into(), MoveExec::Tree, vec![7], false), MoveRequest::Composed(t), "the name still on disk");
+        // Another file at the target name is not the moved one: an independent move.
+        assert!(matches!(b.request("d".into(), "x".into(), MoveExec::Tree, vec![], false), MoveRequest::New(_)), "a different file named like the target");
+        // ... and the moved file named by another executor / for other documents: refused.
+        assert_eq!(b.request("a".into(), "y".into(), MoveExec::Lsp, vec![7], false), MoveRequest::Refused);
+        assert_eq!(b.request("d".into(), "y".into(), MoveExec::Tree, vec![], true), MoveRequest::Refused);
+        assert_eq!(b.request_delete("a".into(), MoveExec::Tree, vec![7]), MoveRequest::Refused, "a delete of a file whose rename waits");
         b.lane_ready(t, 7);
         let s = b.take_startable();
-        assert_eq!((s.len(), s[0].to.as_str()), (1, "d"));
+        assert_eq!(s.iter().find(|m| m.ticket == t).map(|m| m.to.as_str()), Some("d"));
         assert_eq!(b.started_from(&"a".to_string()), Some(t));
-        assert!(matches!(b.request("d".into(), "e".into(), MoveExec::Tree, vec![]), MoveRequest::New(_)), "a started move is not composed");
+        // (The old name of a file whose rename is being performed is going away: refused.)
+        assert_eq!(b.request("a".into(), "z".into(), MoveExec::Tree, vec![7], false), MoveRequest::Refused);
+        let x = b.started_from(&"d".to_string()).expect("the independent move of d started too");
+        assert!(b.finish(x).is_some());
+        assert!(matches!(b.request("d".into(), "e".into(), MoveExec::Tree, vec![], true), MoveRequest::New(_)), "a started move is not composed");
         assert!(b.finish(t).is_some());
+        let MoveRequest::New(d) = b.request_delete("q".into(), MoveExec::Tree, vec![9]) else { panic!() };
+        assert!(b.take_startable().iter().all(|m| m.ticket != d), "a delete waits for its lanes too");
+        assert_eq!(b.request("q".into(), "r".into(), MoveExec::Tree, vec![9], false), MoveRequest::Refused, "nothing composes into a delete");
+        b.lane_ready(d, 9);
+        assert!(b.take_startable().iter().any(|m| m.ticket == d && m.delete));
     }
 }

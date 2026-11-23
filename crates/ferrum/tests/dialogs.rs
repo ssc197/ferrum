@@ -75,7 +75,7 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("XDG_DATA_HOME", &e.xdg)
         .env("HOME", &e.root)
         .env("FERRUM_LOG", "warn")
@@ -258,8 +258,8 @@ fn our_dialogs_wait_behind_the_system_dialog() {
     let a = e.ws.join("a.txt");
     std::fs::write(&a, "one\n").unwrap();
     let script = format!(
-        "settle\nkey ctrl+end\ntype MINE\ncmd workbench.action.files.openFile\nwrite-file {} changed on disk\\n\nwait 600\nsettle\n\
-         assert-state /modal null\nwait-for 3000 /modalQueue != []\ndialog cancel\nsettle\nassert-state /modal/buttons [\"Reload\",\"Keep My Changes\"]",
+        "settle\nkey ctrl+end\ntype MINE\nwrite-file {} changed on disk\\n\nkey ctrl+s\ncmd workbench.action.files.openFile\nwait 600\nsettle\n\
+         assert-state /modal null\nwait-for 3000 /modalQueue != []\ndialog cancel\nsettle\nassert-state /modal/buttons [\"Overwrite\",\"Compare\",\"Cancel\"]",
         p(&a)
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);

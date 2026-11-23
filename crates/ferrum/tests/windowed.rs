@@ -40,7 +40,7 @@ fn real_window_presents_exactly_what_was_painted() {
         .arg("--windowed")
         .arg(&ws)
         .arg(ws.join("a.rs"))
-        .env("FERRUM_CONFIG_DIR", &cfg)
+        .env("FERRUM_CONFIG_DIR", &cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&cfg).join("state"))
         .env("FERRUM_RENDERER", "software")
         .env("FERRUM_LOG", "warn")
         );

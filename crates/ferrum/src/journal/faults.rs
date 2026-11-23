@@ -28,6 +28,21 @@ pub fn arm(point: Option<&str>) {
 }
 
 /// Is `point` armed? (One relaxed load when nothing is armed.)
+/// Tests (`FERRUM_TEST_SYNC_MARKS=<folder>`): after every fsync of a journal file the writer
+/// publishes the length that is DURABLE now (a small file named like the journal, replaced
+/// atomically). The power-loss harness cuts journals only at or above it.
+/// One `OnceLock` load when unset.
+pub fn sync_mark(journal: &std::path::Path, file: &std::fs::File) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("FERRUM_TEST_SYNC_MARKS").map(std::path::PathBuf::from)) else { return };
+    let (Some(name), Ok(len)) = (journal.file_name(), file.metadata().map(|m| m.len())) else { return };
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+    if std::fs::write(&tmp, len.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
+}
+
 pub fn armed(point: &str) -> bool {
     ANY.load(Ordering::Relaxed) && POINT.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(point)
 }

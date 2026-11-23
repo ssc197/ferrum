@@ -360,10 +360,17 @@ conflicted or deleted documents and never shows a dialog; Save All skips conflic
 `will_save` participants: `lsp::format_on_save` (bounded 750 ms wait; the LSP calls
 `wb.resume_save(cx, doc)`), then trim trailing whitespace / final newline via
 `apply_edits(.., EditOrigin::SaveHook, ..)` → conflict check (manual saves of a document
-unresolved) → `docs.start_write` on a worker, which checks the file's identity before it
-writes and before the rename into place (`ferrum_text::save::Guard`; a mismatch is
-`SaveFailure::Changed`: the file is not touched, the text of the save is kept in
-`<name>.ferrum-kept`) → `StoreEvent::Saved { recorded }` (the save's own journal proof).
+changed on disk ask Overwrite / Compare / Cancel; the external change itself is only a
+notification — `disk.changed.<doc>`, Compare / Reload — never a dialog) →
+`docs.start_write` on a worker, which checks the file's identity before it writes and
+before the rename into place (`ferrum_text::save::Guard`; a mismatch is
+`SaveFailure::Changed { written, found }`: the file is not touched and nothing is left
+next to it — the text is the document's own, in its recovery data), passes its commit gate
+(a cancel before it stops the save; after it the save completes) → `StoreEvent::Saved
+{ recorded }` (the save's own journal proof; the document's believed stamp is the one of
+the handle the save wrote through). Everything goes through the effects seam
+(`ferrum_platform::vfs`, `docs::effects`), which `tests/lane_model.rs` replaces by an
+in-memory file system and a job queue to run the real workbench, store and journal.
 Save As to an existing path confirms the overwrite (Cancel is the default; when the
 document open there has unsaved changes the dialog says so) and closes the document open
 there. A save of a document deleted on disk recreates the file and clears `(deleted)`.
@@ -477,7 +484,7 @@ Unsaved changes of every file and untitled document survive a crash or kill (VS 
 |---|---|---|
 | exact base match | "Restored unsaved changes to '<file>' from a previous session." (info; document dirty) | **Keep**, Discard (back to the disk text), Compare with Saved |
 | damaged journal | "Restored unsaved changes to '<file>' from a previous session. The recovery data was damaged: the last N change records could not be restored." (warning) | same |
-| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file changed on disk since. You can open them as a copy." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
+| file changed on disk since | "Unsaved changes to '<file>' from a previous session were not restored because the file on disk is not the one they were made to (it changed since, or a save of it was interrupted). You can open them as a copy." (the file is opened as it is) | **Open Recovered Copy** (untitled buffer), Discard |
 | file deleted / renamed | "'<file>' no longer exists. Its unsaved changes from a previous session can be opened as a copy." | **Open Recovered Copy**, Discard |
 | another session too | "Another Ferrum session also had unsaved changes to '<file>'. They were not applied to the file; you can open them as a copy." | **Open Recovered Copy**, Discard |
 | moved (Save As / rename) | "Unsaved changes from a previous session belong to '<new>' (it was renamed or saved under that name). You can open them as a copy." | **Open Recovered Copy**, Discard |
@@ -590,8 +597,19 @@ when its document closes / another folder opens. Input rules (widget properties)
    ends (no wrap), Tab / Shift+Tab cycle.
 3. A dialog raised by a background event (a wake, a timer — not the user's own key / click /
    command) and every dialog advanced from the queue takes Enter only after the guard, and
-   only on a SAFE focused button (Don't Trust, Keep My Changes, Cancel); a dangerous one
-   still needs the focus move. The button a bare Enter reaches is always flagged safe
+   only on a SAFE focused button (Don't Trust, Cancel); a dangerous one
+   still needs the focus move. The dialogs that can appear WITHOUT
+   the user's own input event: (a) none any more over an editor the user is typing in —
+   "'X' has changed on disk." is a notification (`disk.changed.<doc>`, Compare / Reload);
+   recovery (restored / copy / leftover) and remote-offline messages were notifications
+   already; (b) the delayed CONSEQUENCE of the user's own action, which may take the
+   keyboard when it arrives: the questions of a Save (changed on disk since you opened it —
+   when the save's worker found the change —, read-only, invalid characters, a Save As
+   target that became dirty), a language server's workspace-edit confirmation after the
+   user's rename / code action, an agent's start confirmation after the user sent a
+   message, the trust question after the user opened a folder (remote: after the
+   connection came up); (c) a timer: "Still saving N file(s)." 4 s into a quit that waits —
+   the window takes no edits then anyway. The button a bare Enter reaches is always flagged safe
    (`Modal::became_front` repairs a dialog built otherwise; `modal.rs` tests enumerate the builders).
 4. Mouse: press AND release on the same button, the press after the guard.
 5. Space / printable keys never activate; a dialog consumes every event. File drops and

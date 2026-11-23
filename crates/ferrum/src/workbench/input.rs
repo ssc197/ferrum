@@ -233,6 +233,25 @@ impl Workbench {
 
     /// Show the next queued dialog, dropping those whose document was closed meanwhile
     /// (their callback runs with the cancel choice).
+    /// The front dialog was answered with its button `i`: it closes, the next queued one (if
+    /// any) shows, and its callback runs (a dialog the callback opens queues behind).
+    pub fn choose_modal(&mut self, cx: &mut Cx, i: usize) {
+        let Some(cb) = self.modal.as_mut().map(|m| m.take_callback()) else { return };
+        self.modal = None;
+        self.next_modal(cx);
+        if let Some(cb) = cb {
+            cb(self, cx, i);
+        }
+    }
+
+    /// [`Workbench::choose_modal`] as the input event that answers a dialog does it: with
+    /// the bookkeeping that follows every input event (the lanes go on).
+    pub fn answer_modal(&mut self, cx: &mut Cx, i: usize) {
+        self.choose_modal(cx, i);
+        self.flush_doc_events();
+        self.after_event(cx);
+    }
+
     pub(crate) fn next_modal(&mut self, cx: &mut Cx) {
         while let Some(mut m) = self.modal_queue.pop_front() {
             if m.doc.is_some_and(|d| self.docs.get(d).is_none()) {
@@ -255,18 +274,17 @@ impl Workbench {
 
     fn dispatch_input(&mut self, ev: &Event, cx: &mut Cx) {
         self.clear_drag_if_blocked(cx);
+        // Quitting (the user decided; a write is landing): no input reaches
+        // the editors — only a dialog of the quit itself (Wait / Quit Anyway) is answered.
+        if self.quitting() && self.modal.is_none() {
+            cx.request_redraw();
+            return;
+        }
         // 1. Modal dialog captures everything.
         let now = self.clock.now();
         if let Some(m) = self.modal.as_mut() {
             if let ModalOutcome::Chosen(i) = m.event(ev, now) {
-                let cb = self.modal.as_mut().and_then(|m| m.take_callback());
-                // The next queued dialog (if any) shows; one opened by the callback
-                // queues behind it.
-                self.modal = None;
-                self.next_modal(cx);
-                if let Some(cb) = cb {
-                    cb(self, cx, i);
-                }
+                self.choose_modal(cx, i);
             }
             cx.request_redraw();
             return;

@@ -1143,7 +1143,10 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                     let (t, deadline) = match job.move_wait {
                         Some(w) => w,
                         None => {
-                            let w = (wb.request_move(cx, from, to, crate::docs::lane::MoveExec::Lsp), Instant::now() + OP_WAIT);
+                            let Some(t) = wb.request_move(cx, from, to, crate::docs::lane::MoveExec::Lsp) else {
+                                return fail(wb, job, format!("{} overlaps a rename or delete that is still waiting", describe_op(&op)));
+                            };
+                            let w = (t, Instant::now() + OP_WAIT);
                             job.move_wait = Some(w);
                             w
                         }

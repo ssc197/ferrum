@@ -369,6 +369,14 @@ impl SaveSnapshot {
         crate::save::write_file_gated(&self.path, opts, &|w| self.encode_into(w), Some(gate))
     }
 
+    /// [`SaveSnapshot::write_with_gate`] on the file system `fs` (the effects seam: the
+    /// operating system in production, an in-memory one in the model test). Returns the
+    /// stamp of the file WRITTEN, taken from the handle the bytes went through — what the
+    /// document adopts as "what I believe is on disk".
+    pub fn write_on(&self, fs: &dyn ferrum_platform::vfs::Vfs, opts: &SaveOptions, gate: Option<crate::save::CommitGate<'_>>) -> anyhow::Result<crate::save::FileStamp> {
+        crate::save::write_file_on(fs, &self.path, opts, &|w| self.encode_into(w), gate)
+    }
+
     /// Encode the text into `w` (BOM, line endings, encoding).
     pub fn write_to(&self, w: &mut dyn Write) -> anyhow::Result<()> {
         Ok(self.encode_into(w)?)
@@ -580,6 +588,12 @@ impl Buffer {
     /// [`Buffer::was_lossy`] (use [`Buffer::clear_lossy`] after an override save).
     pub fn mark_saved(&mut self, state_id: u64) {
         self.saved_state_id = Some(state_id);
+    }
+
+    /// No state of this buffer is known to be on disk (it was bound to another file — Save
+    /// As — that does not hold its text yet): it has unsaved changes until a save lands.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_state_id = None;
     }
 
     /// Save to the buffer's path (blocking) with default [`SaveOptions`]: fails with

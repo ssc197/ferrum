@@ -197,7 +197,11 @@ fn a_save_never_replaces_a_file_created_at_its_name_by_someone_else() {
     assert_eq!(doc(&d, "a.txt").map(|x| x["dirty"].clone()), Some(Value::Bool(true)), "not clean: a.txt does not hold its text");
     assert!(e.journals_contain("WORK_"), "its recovery data stays");
     let told: Vec<String> = toasts(&d).into_iter().filter(|t| t.contains("changed on disk while it was being saved")).collect();
-    assert_eq!(told.len(), 1, "told once: {:?}", toasts(&d));
+    // (On a loaded machine the save's worker may get to its first check only after the other
+    // program was done — nothing written yet: then the user is ASKED, the usual "changed on
+    // disk" question, instead of told afterwards. Either way exactly once.)
+    let asked = d["modal"]["message"].as_str().is_some_and(|m| m.contains("has changed on disk since you opened it"));
+    assert_eq!(told.len() + usize::from(asked), 1, "told (or asked) once: {:?} modal {:?}", toasts(&d), d["modal"]["message"]);
 }
 
 /// Two explorer renames while one save is written (a.txt -> b.txt -> c.txt): the moves
@@ -254,7 +258,7 @@ fn a_save_is_not_starved_by_a_file_rewritten_continuously() {
         }
     });
     let s = format!(
-        "settle\nwait-for 30000 /active/loaded == true\nkey ctrl+end\ntype TYPED_\nwrite-file {} go\nwait-for 20000 /modal/message != null\nadvance 1000\nkey enter\nkey ctrl+s\nwait 3000\nDUMP\ncrash\n",
+        "settle\nwait-for 30000 /active/loaded == true\nkey ctrl+end\ntype TYPED_\nwrite-file {} go\nwait-for 20000 /active/conflict == true\nkey ctrl+s\nwait 3000\nDUMP\ncrash\n",
         started.display()
     );
     let (code, err, d) = run(&e, &s, &[f.to_str().unwrap()]);

@@ -280,6 +280,25 @@ pub struct StartOptions {
     /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
     /// script, `FERRUM_EXIT_AFTER` (crash recovery: see `journal::Journal::for_run`).
     pub unattended: bool,
+    /// The model test: the workbench runs on simulated effects (see [`ModelMode`]).
+    pub model: Option<ModelMode>,
+}
+
+/// The workbench of the model test (`tests/lane_model.rs`): the REAL workbench, document
+/// store and journal on simulated effects — an in-memory file system and a job queue the
+/// test runs in the order it chooses (`docs::effects::Sim`), the journal below
+/// `journal_root`. No file watcher is started (the test delivers the events), no leftover
+/// scan runs (the test opens the files; recovery happens in the loader).
+#[derive(Clone)]
+pub struct ModelMode {
+    pub effects: Arc<dyn crate::docs::effects::Effects>,
+    pub journal_root: PathBuf,
+}
+
+impl std::fmt::Debug for ModelMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ModelMode({})", self.journal_root.display())
+    }
 }
 
 pub struct Workbench {
@@ -400,6 +419,8 @@ pub struct Workbench {
     /// The user answered the quit prompt (Don't Save); the quit waits only for a write that
     /// was already on its way.
     pub quit_decided: bool,
+    /// Results of the script executor's file operations (`files::ScriptOpDone`).
+    pub(crate) script_ops: (crossbeam_channel::Sender<files::ScriptOpDone>, crossbeam_channel::Receiver<files::ScriptOpDone>),
     /// A lane operation running longer than the threshold is shown in the status bar.
     pub lane_status_shown: bool,
     /// Kind of each save being written (failure handling: autosave never prompts).
@@ -442,7 +463,11 @@ impl Workbench {
             .unwrap_or(Size::new(1280.0, 800.0));
         // Headless / scripted runs never open a real dialog: a fake answers the script.
         let dialogs = crate::dialogs::Dialogs::new(&waker, start.headless || start.test_mode);
-        let journal = crate::journal::Journal::for_run(crate::journal::Config::from_settings(&settings), start.unattended || start.headless);
+        let journal = match &start.model {
+            Some(m) => crate::journal::Journal::with_root(crate::journal::Config::from_settings(&settings), m.journal_root.clone()),
+            None => crate::journal::Journal::for_run(crate::journal::Config::from_settings(&settings), start.unattended || start.headless),
+        };
+        let effects = start.model.as_ref().map_or_else(crate::docs::effects::os, |m| m.effects.clone());
         let mut wb = Workbench {
             size,
             theme,
@@ -453,7 +478,7 @@ impl Workbench {
             commands: CommandRegistry::with_builtins(),
             keymap,
             chord: Vec::new(),
-            docs: DocStore::new(waker.clone()),
+            docs: DocStore::with_effects(waker.clone(), effects),
             groups: vec![EditorGroup::new()],
             active_group: 0,
             group_weights: vec![1.0],
@@ -529,6 +554,7 @@ impl Workbench {
             save_requests: Default::default(),
             moves: Default::default(),
             quit_decided: false,
+            script_ops: crossbeam_channel::unbounded(),
             lane_status_shown: false,
             save_kinds: Default::default(),
             dialogs,
@@ -546,6 +572,7 @@ impl Workbench {
         }
         wb.bus.record = start.test_mode;
         match Watcher::new(wb.waker.clone()) {
+            Ok(_) if wb.start.model.is_some() => {} // (the model test delivers the events)
             Ok(w) => {
                 wb.settings.watch(&w);
                 w.watch_file(&keybindings_path());
@@ -558,8 +585,10 @@ impl Workbench {
         wb.load_ui_state_global();
         wb.open_start_paths(cx);
         // Leftover journals of an earlier session (a crash): found off the UI thread.
-        let w = wb.waker.clone();
-        wb.journal.start_scan(w);
+        if wb.start.model.is_none() {
+            let w = wb.waker.clone();
+            wb.journal.start_scan(w);
+        }
         wb.update_builtin_status();
         wb
     }
@@ -1142,18 +1171,7 @@ impl Workbench {
                     self.apply_settings(cx);
                     redraw = true;
                 }
-                let open: Vec<PathBuf> = self.docs.paths();
-                for e in &events {
-                    if open.contains(&e.path) {
-                        if e.kind == ferrum_workspace::FsEventKind::Removed && !e.path.exists() {
-                            // Deleted outside the explorer (git, shell): keep the buffer.
-                            self.files_deleted(&e.path);
-                            redraw = true;
-                        } else {
-                            self.docs.check_external(&e.path);
-                        }
-                    }
-                }
+                redraw |= self.doc_fs_events(&events);
             }
         }
         if let Some(ws) = self.workspace.as_mut() {
@@ -1178,7 +1196,7 @@ impl Workbench {
                     let msg = format!("{:?} failed for {}: {e}", o.op, crate::pathfmt::escape(&o.path.display()));
                     self.toasts.push(Level::Error, &msg);
                     log::error!("{msg}");
-                    if matches!(o.op, ferrum_workspace::tree::FileOp::Rename | ferrum_workspace::tree::FileOp::Move) {
+                    if matches!(o.op, ferrum_workspace::tree::FileOp::Rename | ferrum_workspace::tree::FileOp::Move | ferrum_workspace::tree::FileOp::Delete) {
                         // Nothing was renamed: the documents' lanes go on, bound as before.
                         let p = o.path.clone();
                         self.move_failed(&p);
@@ -1227,6 +1245,8 @@ impl Workbench {
                 redraw = true;
             }
         }
+        // File operations of the script executor that finished.
+        redraw |= self.drain_script_ops();
         // Documents: loads, saves, external changes.
         for ev in self.docs.poll() {
             redraw = true;
@@ -1338,7 +1358,36 @@ impl Workbench {
         changed
     }
 
+    /// File-watcher events about the files of open documents: a file that is gone marks its
+    /// document deleted (the buffer stays); anything else is an external change — a Reload
+    /// on the document's lane. Returns whether something visible changed.
+    pub fn doc_fs_events(&mut self, events: &[ferrum_workspace::FsEvent]) -> bool {
+        let mut redraw = false;
+        let open: Vec<PathBuf> = self.docs.paths();
+        for e in events {
+            if open.contains(&e.path) {
+                if e.kind == ferrum_workspace::FsEventKind::Removed && self.docs.fs().symlink_metadata(&e.path).is_err() {
+                    // Deleted outside the explorer (git, shell): keep the buffer.
+                    self.files_deleted(&e.path);
+                    redraw = true;
+                } else {
+                    self.docs.check_external(&e.path);
+                }
+            }
+        }
+        redraw
+    }
+
     fn handle_doc_event(&mut self, ev: StoreEvent, cx: &mut Cx) {
+        let about = ev.doc();
+        self.handle_doc_event_inner(ev, cx);
+        // The "changed on disk" notification lives exactly as long as that state.
+        if !self.toasts.list.is_empty() && !self.docs.get(about).is_some_and(|d| d.conflict) {
+            self.toasts.dismiss_key(&format!("disk.changed.{about}"));
+        }
+    }
+
+    fn handle_doc_event_inner(&mut self, ev: StoreEvent, cx: &mut Cx) {
         match ev {
             StoreEvent::Loaded(id) => {
                 self.apply_pending_view_state(id);
@@ -1384,7 +1433,8 @@ impl Workbench {
                     &format!("'{title}' is not valid UTF-8; undecodable bytes were replaced (saving will ask first)."),
                 );
             }
-            StoreEvent::Reloaded { doc, new, ident, revert, at } => {
+            StoreEvent::ConflictCleared(_) => {}
+            StoreEvent::Reloaded { doc, new, ident, revert, at, stamp } => {
                 log::info!("reloaded {} after external change", self.docs.get(doc).map(|d| d.title()).unwrap_or_default());
                 // Applied only while the document still has the version the read is for
                 // (checked again here: an earlier event of this poll may have edited it).
@@ -1405,10 +1455,10 @@ impl Workbench {
                 match crate::agent::reload_context(self, doc, &new) {
                     Some(token) => {
                         let ctx = token.ctx;
-                        self.with_edit_context(ctx, |wb| wb.apply_disk_text(doc, &new, why));
+                        self.with_edit_context(ctx, |wb| wb.apply_disk_text(doc, &new, why, stamp));
                         crate::agent::attribution::after_reload(self, doc, token);
                     }
-                    None => self.apply_disk_text(doc, &new, why),
+                    None => self.apply_disk_text(doc, &new, why, stamp),
                 }
             }
             StoreEvent::RevertFailed(id, why) => {
@@ -1442,29 +1492,26 @@ impl Workbench {
                 // The file the journal applies to changed under unsaved changes.
                 self.journal.base_at_risk(&mut self.docs, id);
                 crate::agent::attribution::external_conflict(self, id);
+                // NOT a dialog — it appeared without a user action and swallowed
+                // what the user was typing. Like VS Code: the editor keeps the user's edits,
+                // a notification says the file changed (Compare / Reload), auto-save leaves
+                // the file alone, and the blocking question (Overwrite / Compare / Cancel)
+                // comes only when the user saves. "Reload" is Revert File: a destructive
+                // intent for the buffer as it is at that press, on the document's lane.
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
-                self.show_modal(Modal::new(
-                    &format!("'{title}' has changed on disk."),
-                    "Reload it and discard your changes, or keep them: the file is then not saved automatically, and saving asks whether to overwrite or compare.",
-                    &["Reload", "Keep My Changes"],
-                    1,
-                    move |wb, cx, choice| {
-                        // Keeping my changes leaves the conflict unresolved until a save
-                        // (Overwrite / Compare) or a reload decides it.
-                        if choice == 0 {
-                            // Reload is a destructive intent like Revert File: a request on
-                            // the document's lane for the buffer as it is at this press —
-                            // never applied directly (a save being written lands first). The
-                            // document without unsaved changes is simply read again.
-                            if wb.docs.get(id).is_some_and(|d| !d.is_dirty()) {
-                                let _ = wb.docs.resolve_conflict(id, false);
-                            }
-                            wb.revert_doc(cx, id);
-                        }
-                    },
-                )
-                .irreversible(0)
-                .for_doc(id));
+                let msg = changed_on_disk_message(&title);
+                log::info!("{msg}");
+                self.toasts.push_keyed(
+                    &format!("disk.changed.{id}"),
+                    Level::Warning,
+                    &msg,
+                    vec![
+                        crate::notify::ToastAction::new("Compare", "workbench.files.action.compareWithSaved", serde_json::json!({"doc": id})),
+                        crate::notify::ToastAction::new("Reload", "workbench.action.files.revert", serde_json::json!({"doc": id})),
+                    ],
+                    true,
+                );
+                cx.request_redraw();
             }
         }
     }
@@ -1473,7 +1520,7 @@ impl Workbench {
     /// clean — only once its text IS the disk text (external change of a clean buffer,
     /// "Reload" in a conflict, "Revert File": `why`). If the replacement fails the document
     /// keeps its text and stays dirty; a revert says so.
-    pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer, why: crate::journal::ReloadWhy) {
+    pub(crate) fn apply_disk_text(&mut self, doc: DocId, new: &Buffer, why: crate::journal::ReloadWhy, stamp: Option<crate::docs::DiskStamp>) {
         let disk_text = crate::docs::TextIdent::of(new.rope());
         if let Err(e) = self.replace_text(doc, new.rope(), EditOrigin::Reload) {
             log::warn!("reload failed: {e}");
@@ -1488,9 +1535,16 @@ impl Workbench {
             // what is now on disk back the same way.
             d.buffer.set_encoding(new.encoding());
             d.conflict = false;
-            // The reload landed: this is the file's text now.
+            d.disk_now = None;
+            d.deleted_on_disk = false;
+            // The reload landed: this is the file's text now — and the buffer was loaded
+            // from the file with this stamp: what the document believes is on disk.
             d.disk_text = Some(disk_text);
+            if stamp.is_some() {
+                d.disk = stamp;
+            }
         }
+        let _ = self.docs.resolve_conflict(doc, false);
         if !self.docs.mark_clean(doc) {
             // (The edit path changed the text on the way: never "clean" then.)
             log::warn!("reload: the document's text is not the file's text; it stays unsaved");
@@ -1505,7 +1559,10 @@ impl Workbench {
     /// A revert ended without replacing anything: its press is forgotten — unless a later
     /// Revert is waiting on the lane (the registered press belongs to that one).
     fn forget_revert_press(&mut self, doc: DocId) {
-        if !self.docs.lane(doc).is_some_and(|l| l.revert_queued()) {
+        // (Not while a newer Revert waits or is already being read — found by the model
+        // test: the older press's skipped revert took the newer press with it; the newer
+        // revert then landed without its proof and its recovery data stayed.)
+        if !self.docs.lane(doc).is_some_and(|l| l.revert_queued() || l.head.as_ref().is_some_and(|h| matches!(h.req, crate::docs::lane::Req::Revert { .. }))) {
             self.journal.expire_revert(doc);
         }
     }
@@ -1663,10 +1720,17 @@ pub fn saved_elsewhere_message(saved_to: &str, now: &str, moved: bool) -> String
 }
 
 /// What the user is told when the file changed (or was replaced, or renamed away) while a
-/// save of it was being written: the file was not touched; the text of the save is kept in
-/// `kept`, a file next to it (exact text: tests and docs quote it).
-pub fn save_changed_message(title: &str, kept: &str) -> String {
-    format!("'{title}' changed on disk while it was being saved; the file on disk was not replaced. The text of this save is kept in '{kept}'. '{title}' still has your changes, not saved yet.")
+/// save of it was being written: the file was not touched, nothing was left next to it; the
+/// text is still in the editor, unsaved, and in its recovery data (exact text: tests and
+/// docs quote it).
+pub fn save_changed_message(title: &str) -> String {
+    format!("'{title}' changed on disk while it was being saved; the file on disk was not replaced. '{title}' still has your changes, not saved yet (they are also kept in the recovery data).")
+}
+
+/// The notification for a file that changed on disk under unsaved changes (exact text:
+/// tests and docs quote it).
+pub fn changed_on_disk_message(title: &str) -> String {
+    format!("'{title}' has changed on disk. Your changes are kept and it is not saved automatically; saving will ask whether to overwrite or compare.")
 }
 
 pub fn keybindings_path() -> PathBuf {

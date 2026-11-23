@@ -300,6 +300,9 @@ fn classify(e: &io::Error) -> Removal {
 /// parent directories go too (best effort; a folder still holding a delete-pending file is
 /// left for a later scan). The directory entries are fsynced afterwards.
 pub fn remove(targets: Vec<Target>, reason: &Reason, stats: &Stats) -> Vec<(PathBuf, Removal)> {
+    if let Some(audit) = stats.removals.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        audit.extend(targets.iter().map(|t| (reason.label(), t.path.clone())));
+    }
     let mut out = Vec::with_capacity(targets.len());
     let mut dirs: Vec<PathBuf> = Vec::new();
     for t in targets {

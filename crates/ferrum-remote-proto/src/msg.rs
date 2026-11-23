@@ -41,6 +41,11 @@ record! {
     /// system does not report one) and length: the identity used for external-change
     /// detection (`DiskStamp` / `FileStamp` on the client).
     pub struct Stamp { mtime: Option<(i64, u32)>, len: u64 }
+    ext {
+        /// (device, inode) of the file (protocol 4): a file REPLACED by another with the same
+        /// length and time is still another file.
+        id: Option<(u64, u64)> = None,
+    }
 }
 
 code_enum! { pub enum EntryKindW { File = 0, Dir = 1, Symlink = 2 } }
@@ -51,7 +56,11 @@ code_enum! {
     pub enum EncodingW { Utf8 = 0, Utf8Bom = 1, Utf16Le = 2, Utf16Be = 3 }
 }
 code_enum! { pub enum EolW { Lf = 0, Crlf = 1 } }
-code_enum! { pub enum SaveFailKind { ReadOnly = 0, Lossy = 1, Other = 2 } }
+code_enum! {
+    /// `Changed` (protocol 4, capability `save-guard`): the file is not the one the save was
+    /// prepared for; it was not touched.
+    pub enum SaveFailKind { ReadOnly = 0, Lossy = 1, Other = 2, Changed = 3 }
+}
 code_enum! { pub enum FileOpKind { CreateFile = 0, CreateDir = 1, Rename = 2, Delete = 3, Copy = 4, Move = 5 } }
 code_enum! {
     /// `Init` (protocol 3, capability `git-init`): `git init` in the channel's directory.
@@ -308,12 +317,32 @@ record! {
         /// saved record durable in between). Abort, cancel or a lost connection remove the
         /// temp file; the target is never touched.
         two_phase: bool = false,
+        /// The identity guard (protocol 4, capability `save-guard`): the server compares the
+        /// file with `believed` (what the client's document believes is on disk; `None`: no
+        /// file) before it writes and again right before the rename into place — a target
+        /// that was absent is created without ever replacing one; one that existed is
+        /// replaced only while it is still that file, unchanged. `overwrite`: the user chose
+        /// to replace the file — `only`: just the one they were shown (`only_stamp`; `None`:
+        /// none was there). A mismatch: nothing is touched, `SaveFailKind::Changed`.
+        guard: bool = false,
+        believed: Option<Stamp> = None,
+        overwrite: bool = false,
+        only: bool = false,
+        only_stamp: Option<Stamp> = None,
     }
 }
 record! { pub struct DocSaveData { id: u64, text: Bytes } }
 record! { pub struct DocSaveCommit { id: u64 } }
 record! { pub struct DocSaved { id: u64, stamp: Stamp } }
-record! { pub struct DocSaveFailed { id: u64, kind: SaveFailKind, message: String } }
+record! {
+    pub struct DocSaveFailed { id: u64, kind: SaveFailKind, message: String }
+    ext {
+        /// `Changed`: found after the bytes had been written to the temp file (the file
+        /// changed WHILE the save ran); what was found at the path instead (`None`: no file).
+        written: bool = false,
+        found: Option<Stamp> = None,
+    }
+}
 record! {
     /// The temp file of a two-phase save is written and synced: `len` / `hash` (`h1`, `h2` of
     /// `hash128`) identify exactly the bytes a commit makes the file.

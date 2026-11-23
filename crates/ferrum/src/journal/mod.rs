@@ -377,7 +377,7 @@ impl LeftoverStatus {
             LeftoverStatus::Unreadable => "recovery data damaged: nothing can be read".into(),
             LeftoverStatus::Unsaved => "unsaved changes".into(),
             LeftoverStatus::Damaged => "unsaved changes (recovery data damaged)".into(),
-            LeftoverStatus::Changed => "the file changed on disk since".into(),
+            LeftoverStatus::Changed => "the file on disk changed since (or a save of it was interrupted)".into(),
             LeftoverStatus::Missing => "the file no longer exists".into(),
             LeftoverStatus::NoCopy => "cannot be applied: the original file is gone".into(),
             LeftoverStatus::Unreachable(r) => format!("the file cannot be reached ({r})"),
@@ -1588,7 +1588,13 @@ impl Journal {
     /// `recorded`: the durable saved record of THE SAVE THAT LANDED (its own slot, carried
     /// by its lane operation's completion) — never another save's.
     pub fn disk_synced(&mut self, docs: &mut DocStore, id: DocId, recorded: Option<(u64, u128)>) {
-        let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded)).map(Reason::Saved);
+        // Without the save's own record (a save asked for while the document had no journal
+        // yet — it was clean — whose journal started during the write: type, Undo) the
+        // document may still be clean AS A FACT now (its text is the text this completed
+        // save confirmed on disk): the same proof a close uses. Found by the model test
+        // the journal was released instead, WITHOUT the undo that had not been
+        // flushed, and the next start "restored" the undone text.
+        let reason = docs.get(id).and_then(|d| SavedProof::of_save(d, recorded).map(Reason::Saved).or_else(|| Nothing::clean_document(d).map(Reason::Nothing)));
         self.retire_clean(docs, id, reason);
     }
 
@@ -2455,12 +2461,17 @@ pub fn classify_reach(path: Option<std::io::ErrorKind>, parent: Result<bool, std
 
 /// [`classify_reach`] of `p` on the real file system (two stats).
 pub fn restore_reach(p: &Path) -> Reach {
-    let path = std::fs::metadata(p).err().map(|e| e.kind());
+    restore_reach_on(&ferrum_platform::vfs::OsFs, p)
+}
+
+/// [`restore_reach`] on the file system `fs` (the store's effects seam).
+pub fn restore_reach_on(fs: &dyn ferrum_platform::vfs::Vfs, p: &Path) -> Reach {
+    let path = fs.metadata(p).err().map(|e| e.kind());
     if path.is_none() {
         return Reach::Present;
     }
     let parent = match p.parent() {
-        Some(par) if !par.as_os_str().is_empty() => std::fs::metadata(par).map(|m| m.is_dir()).map_err(|e| e.kind()),
+        Some(par) if !par.as_os_str().is_empty() => fs.metadata(par).map(|m| m.is_dir()).map_err(|e| e.kind()),
         _ => Ok(true),
     };
     classify_reach(path, parent)

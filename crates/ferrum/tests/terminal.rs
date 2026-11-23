@@ -80,7 +80,7 @@ fn run_env(e: &Env, script: &str, extra: &[&str], envs: &[(&str, &str)]) -> Out 
         .arg(&script_path)
         .args(extra)
         .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("FERRUM_LOG", "warn")
         .envs(envs.iter().copied())
         );

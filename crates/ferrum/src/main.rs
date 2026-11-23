@@ -106,6 +106,7 @@ fn main() {
             test_mode: opts.script.is_some(),
             remote: remote.clone(),
             unattended: true,
+            model: None,
         };
         let code = match script::run(opts, start) {
             Ok(c) => c,
@@ -140,6 +141,7 @@ fn main() {
         remote,
         // A windowed script or a timed exit is not a user at a window (crash recovery).
         unattended: windowed_script || std::env::var_os("FERRUM_EXIT_AFTER").is_some(),
+        model: None,
     };
     log::info!("pre-window setup {:?}", started.elapsed());
     let mut app = app::FerrumApp::new(start);

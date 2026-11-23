@@ -182,14 +182,8 @@ fn delete_file(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let trash = wb.settings.get_bool("files.enableTrash");
     // Folder or file: what the tree listed (never a local disk call for a remote path).
     let dir = wb.workspace.as_ref().and_then(|w| w.tree.entry_is_dir(&p)).or_else(|| p.as_local().map(Path::is_dir)).unwrap_or(false);
-    let doit = move |wb: &mut Workbench, _cx: &mut Cx| {
-        if let Some(ws) = wb.workspace.as_mut() {
-            if trash {
-                ws.tree.delete(&p);
-            } else {
-                ws.tree.delete_permanently(&p);
-            }
-        }
+    let doit = move |wb: &mut Workbench, cx: &mut Cx| {
+        wb.request_delete(cx, &p, crate::docs::lane::MoveExec::Tree);
     };
     let what = if dir { format!("'{name}' and its contents") } else { format!("'{name}'") };
     if trash && !wb.editor.confirm_delete {
@@ -280,7 +274,20 @@ pub fn register(r: &mut CommandRegistry) {
             wb.revert_doc(cx, id);
         }
     }));
-    r.register(c("workbench.action.files.cancelPendingOperations", "Cancel Pending File Operations", "File", |wb, cx, _| wb.cancel_pending_operations(cx)));
+    // The actions of the "changed on disk" notifications (`{"doc": id}`; else the active one).
+    r.register(c("workbench.files.action.compareWithSaved", "Compare Active File with Saved", "File", |wb, cx, args| {
+        let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
+        if let Some(id) = doc {
+            wb.compare_with_disk(cx, id);
+        }
+    }));
+    r.register(c("workbench.action.files.openUnsavedCopy", "Open Unsaved Changes as a Copy", "File", |wb, cx, args| {
+        let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
+        if let Some(id) = doc {
+            wb.open_unsaved_copy(cx, id);
+        }
+    }));
+    r.register(c("workbench.action.files.cancelPendingOperations","Cancel Pending File Operations", "File", |wb, cx, _| wb.cancel_pending_operations(cx)));
     r.register(c("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", |wb, _, _| {
         let next = if wb.editor.auto_save == "off" { "afterDelay" } else { "off" };
         if let Err(e) = wb.settings.set_user("files.autoSave", Value::String(next.into())) {

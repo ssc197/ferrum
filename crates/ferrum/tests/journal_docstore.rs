@@ -23,8 +23,9 @@ fn open_file(docs: &mut ferrum::docs::DocStore, p: &Path) -> ferrum::docs::DocId
 /// app a rename waits for the save). Its completion must NOT make the document —
 /// now bound to the NEW path — clean: the new path does not hold that text. The save
 /// the save also never recreates a file at the name its file was renamed away from: its
-/// text is kept next to it (`a.txt.ferrum-kept`) — unless the rename happened before the
-/// save's worker first looked (then it wrote the old name, reported as "saved elsewhere").
+/// text stays the document's (unsaved, in its recovery data; nothing is left in
+/// the folder) — unless the rename happened before the save's worker first looked (then it
+/// wrote the old name, reported as "saved elsewhere").
 #[test]
 fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     let tmp = tempfile::tempdir().unwrap();
@@ -42,14 +43,14 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     let t0 = std::time::Instant::now();
     let mut saved_event = false;
     let mut elsewhere = false;
-    let mut kept = None;
+    let mut refused = false;
     loop {
         let ev = docs.poll();
         saved_event |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::Saved { .. }));
         elsewhere |= ev.iter().any(|e| matches!(e, ferrum::docs::StoreEvent::SavedElsewhere { .. }));
         for e in &ev {
-            if let ferrum::docs::StoreEvent::SaveFailed(_, ferrum::docs::SaveFailure::Changed { kept: Some(k) }) = e {
-                kept = Some(k.clone());
+            if let ferrum::docs::StoreEvent::SaveFailed(_, ferrum::docs::SaveFailure::Changed { written: true, .. }) = e {
+                refused = true;
             }
         }
         if docs.get(id).is_some_and(|d| d.saving.is_none()) {
@@ -66,12 +67,14 @@ fn save_completing_after_a_rename_does_not_mark_the_new_path_clean() {
     assert_ne!(d.disk_text, Some(ferrum::docs::TextIdent::of(d.buffer.rope())), "never clean 'as a fact' for a path that does not hold it");
     assert_eq!(on_b, b"base\n", "its file holds the old bytes");
     assert!(!saved_event, "no Saved event for the new path");
-    match kept {
-        Some(k) => {
+    match refused {
+        true => {
             assert!(!a.exists(), "nothing was created at the name the file was renamed away from");
-            assert_eq!(std::fs::read_to_string(&k).unwrap(), format!("{big}base\n"), "the text of the save is kept in {}", k.display());
+            let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names, ["b.txt"], "nothing is left in the folder (no kept file, no temp file)");
+            assert_eq!(d.buffer.text(), format!("{big}base\n"), "the text is the document's");
         }
-        None => {
+        false => {
             assert!(elsewhere, "the save is reported as written elsewhere");
             assert!(a.exists());
         }

@@ -75,7 +75,7 @@ fn run_raw(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("XDG_DATA_HOME", &e.xdg)
         .env("FERRUM_LOG", "warn")
         );
@@ -161,8 +161,10 @@ fn open_folder_with_dirty_buffer_prompts_and_never_force_closes() {
 }
 
 
-/// A buffer whose file changed on disk is never written by autosave or Save All; manual
-/// save asks Overwrite / Compare / Cancel; Reload loads the newest disk text.
+/// A buffer whose file changed on disk is never written by autosave or Save All; nothing
+/// asks until the user saves (a notification, never a dialog that swallows
+/// typing); manual save asks Overwrite / Compare / Cancel; Reload (Revert File) loads the
+/// newest disk text.
 #[test]
 fn conflicted_document_is_not_autosaved_and_manual_save_asks() {
     let e = env_with(json!({ "files.autoSave": "onFocusChange" }));
@@ -170,19 +172,19 @@ fn conflicted_document_is_not_autosaved_and_manual_save_asks() {
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
         "settle\nkey ctrl+end\ntype MINE\nwrite-file {a} EXTERNAL\\n\n\
-         wait-for 5000 /modal/message contains \"changed on disk\"\n\
+         wait-for 5000 /active/conflict == true\nassert-state /modal null\ntype _TOO\nassert-text MINE_TOO\n\
          blur\nfocus\ncmd workbench.action.files.saveAll\nsettle\n\
-         assert-state /active/dirty true\nassert-state /active/conflict true",
+         assert-state /active/dirty true\nassert-state /active/conflict true\nassert-state /modal null",
         a = p(&a)
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
     assert_eq!(code, 0, "{err}\n{st}");
     assert_eq!(read(&a), "EXTERNAL\n", "autosave / save all overwrote the external change");
-    // Keep My Changes (Enter on the highlighted safe default of the background dialog),
-    // then a manual save asks; Cancel leaves the file alone, Overwrite writes.
+    // The changes are kept without a question; a manual save asks; Cancel leaves the file
+    // alone, Overwrite writes.
     let script = format!(
-        "settle\nkey ctrl+end\ntype MINE\nwrite-file {a} EXTERNAL\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
-         assert-state /modal/default \"Keep My Changes\"\nkey enter\nassert-state /modal null\nkey ctrl+s\n\
+        "settle\nkey ctrl+end\ntype MINE\nwrite-file {a} EXTERNAL\\n\nwait-for 5000 /active/conflict == true\n\
+         assert-state /modal null\nkey ctrl+s\n\
          assert-state /modal/buttons [\"Overwrite\",\"Compare\",\"Cancel\"]\nkey escape\nsettle\nassert-state /active/dirty true\n\
          key ctrl+s\nassert-state /modal/default \"Cancel\"\nkey left\nkey enter\nwait-for 3000 /active/title == \"a.txt (Disk \u{2194} Editor)\"\nassert-state /active/virtual true\n\
          cmd workbench.action.closeActiveEditor\nkey ctrl+s\nassert-state /modal/default \"Cancel\"\nkey tab\nkey enter\nwait-for 3000 /active/dirty == false",
@@ -195,8 +197,8 @@ fn conflicted_document_is_not_autosaved_and_manual_save_asks() {
     // Reload takes the newest disk text and leaves the buffer clean and equal to disk.
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
-        "settle\nkey ctrl+end\ntype MINE\nwrite-file {a} FIRST\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
-         write-file {a} SECOND\\n\nwait-for 5000 /active/diskBytes == 7\nassert-state /modalQueue []\nkey tab\nkey enter\nwait-for 3000 /active/dirty == false\nassert-text SECOND",
+        "settle\nkey ctrl+end\ntype MINE\nwrite-file {a} FIRST\\n\nwait-for 5000 /active/conflict == true\n\
+         write-file {a} SECOND\\n\nwait-for 5000 /active/diskBytes == 7\nassert-state /modal null\nassert-state /modalQueue []\ncmd workbench.action.files.revert\nwait-for 3000 /active/dirty == false\nassert-text SECOND",
         a = p(&a)
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
@@ -204,10 +206,10 @@ fn conflicted_document_is_not_autosaved_and_manual_save_asks() {
     assert_eq!(read(&a), "SECOND\n");
 }
 
-/// A second conflict dialog (another document) waits behind the first instead of replacing it;
-/// answering the first shows the second, and neither document's conflict is left unresolved.
+/// Two documents changed on disk under unsaved changes: two notifications, no dialog
+/// Revert File resolves each.
 #[test]
-fn two_conflict_dialogs_queue_and_both_resolve() {
+fn two_conflicts_are_notifications_and_both_resolve() {
     let e = env();
     let (a, b) = (e.ws.join("a.txt"), e.ws.join("b.txt"));
     std::fs::write(&a, "a\n").unwrap();
@@ -215,9 +217,9 @@ fn two_conflict_dialogs_queue_and_both_resolve() {
     let script = format!(
         "settle\ncmd workbench.action.quickOpen\ntype a.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype A\n\
          cmd workbench.action.quickOpen\ntype b.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype B\n\
-         write-file {a} XA\\n\nwrite-file {b} XB\\n\nwait-for 5000 /modalQueue/0 contains \"changed on disk\"\n\
-         key tab\nkey enter\nwait-for 3000 /modalQueue == []\nwait-for 3000 /modal/message contains \"has changed on disk\"\nkey tab\nkey enter\nsettle\n\
-         assert-state /modal null",
+         write-file {a} XA\\n\nwrite-file {b} XB\\n\nwait-for 5000 /active/conflict == true\nwait-for 5000 /toasts/1/message contains \"has changed on disk\"\n\
+         assert-state /modal null\nassert-state /modalQueue []\ncmd workbench.action.files.revert\nwait-for 3000 /active/dirty == false\nassert-text XB\n\
+         cmd workbench.action.files.revert {{\"doc\": 1}}\nsettle\nwait-for 3000 /docs/0/dirty == false\nassert-state /modal null",
         a = p(&a),
         b = p(&b)
     );
@@ -441,9 +443,10 @@ fn queued_dialog_of_a_closed_document_is_dropped() {
     let script = format!(
         "settle\ncmd workbench.action.quickOpen\ntype a.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype A\n\
          cmd workbench.action.quickOpen\ntype b.txt\nsettle\nkey enter\nsettle\nkey ctrl+end\ntype B\n\
-         write-file {a} XA\\n\nwait-for 5000 /modal/message contains \"a.txt\"\nwrite-file {b} XB\\n\nwait-for 5000 /modalQueue/0 contains \"b.txt\"\n\
-         cmd workbench.action.files.revert\nwait-for 5000 /active/dirty == false\ncmd workbench.action.closeActiveEditor\nsettle\nassert-state /docs/1 null\n\
-         key escape\nsettle\nassert-state /modal null\nassert-state /modalQueue []",
+         write-file {b} XB\\n\nkey ctrl+s\nwait-for 5000 /modal/message contains \"b.txt\"\n\
+         write-file {a} XA\\n\ncmd workbench.action.files.saveAll\nwait-for 5000 /modalQueue/0 contains \"a.txt\"\n\
+         cmd workbench.action.files.revert {{\"doc\": 1}}\nwait-for 5000 /docs/0/dirty == false\ncmd workbench.action.closeOtherEditors\nsettle\nassert-state /docs/1 null\n\
+         advance 600\nkey escape\nsettle\nassert-state /modal null\nassert-state /modalQueue []",
         a = p(&a),
         b = p(&b)
     );
@@ -491,9 +494,12 @@ fn autosave_of_a_read_only_file_shows_a_status_hint() {
 }
 
 
-/// Keys typed in the editor just as the background
-/// Reload and discard the unsaved work); after the guard Enter takes the highlighted SAFE
-/// default (Keep My Changes; the arrow does not wrap onto Reload), Reload needs a focus move.
+/// Keys typed in the editor just as a BACKGROUND dialog
+/// pops up never answer it. (The only "changed on disk" dialog is the
+/// question of a Save — raised in the background when the save's worker finds the change:
+/// another program wrote the file and the user pressed Ctrl+S before the watcher said so.)
+/// After the guard Enter takes the highlighted SAFE default (Cancel; the arrow does not
+/// wrap), Overwrite needs a focus move.
 #[test]
 fn keys_typed_as_a_background_dialog_appears_never_answer_it() {
     let e = env();
@@ -502,23 +508,23 @@ fn keys_typed_as_a_background_dialog_appears_never_answer_it() {
     for keys in ["key tab\ntype fn x() {}\nkey enter", "key right\nkey enter", "key left\nkey enter\nkey enter"] {
         std::fs::write(&a, "orig\n").unwrap();
         let script = format!(
-            "settle\ntype MY UNSAVED WORK \nsettle\nwrite-file {a} changed on disk\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+            "settle\ntype MY UNSAVED WORK \nsettle\nwrite-file {a} changed on disk\\n\nkey ctrl+s\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
              assert-state /modal/background true\nassert-state /modal/guarded true\n{keys}\n\
-             assert-state /modal/message \"'a.txt' has changed on disk.\"\nassert-state /modal/selected \"Keep My Changes\"\n\
+             assert-state /modal/message \"'a.txt' has changed on disk since you opened it.\"\nassert-state /modal/selected \"Cancel\"\n\
              assert-text MY UNSAVED WORK\nassert-state /active/dirty true\n\
-             advance 500\nassert-state /modal/guarded false\nkey right\nassert-state /modal/selected \"Keep My Changes\"\n\
+             advance 500\nassert-state /modal/guarded false\nkey right\nassert-state /modal/selected \"Cancel\"\n\
              key enter\nassert-state /modal null\nassert-text MY UNSAVED WORK\nassert-state /active/dirty true",
             a = p(&a)
         );
         let (code, err, st) = run_raw(&e, &script, &[&p(&e.ws), &p(&a)]);
         assert_eq!(code, 0, "{keys}: {err}\n{}", st["modal"]);
     }
-    // A deliberate answer after the guard still works: focus move to Reload, Enter.
+    // A deliberate answer after the guard still works: focus move to Overwrite, Enter.
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
-        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
-         advance 450\nkey tab\nassert-state /modal/selected \"Reload\"\nassert-state /modal/primary \"Reload\"\nkey enter\n\
-         wait-for 3000 /active/dirty == false\nassert-text changed on disk",
+        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nkey ctrl+s\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+         advance 450\nkey left\nkey left\nassert-state /modal/selected \"Overwrite\"\nassert-state /modal/primary \"Overwrite\"\nkey enter\n\
+         wait-for 3000 /active/dirty == false\nassert-text MINEorig",
         a = p(&a)
     );
     let (code, err, st) = run_raw(&e, &script, &[&p(&e.ws), &p(&a)]);
@@ -590,7 +596,7 @@ fn fast_enter_after_ctrl_w_saves_but_tab_then_enter_does_not() {
     // after the guard).
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
-        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nkey ctrl+s\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
          assert-state /modal/background true\nkey enter\nassert-state /modal/guarded true\nassert-state /active/dirty true\nassert-text MINE",
         a = p(&a)
     );
@@ -599,15 +605,15 @@ fn fast_enter_after_ctrl_w_saves_but_tab_then_enter_does_not() {
 }
 
 /// After the guard, Enter on the highlighted safe default of a background
-/// dialog answers it (Keep My Changes) instead of being ignored.
+/// dialog answers it (Cancel: nothing is replaced) instead of being ignored.
 #[test]
 fn background_dialog_takes_enter_on_its_safe_default_after_the_guard() {
     let e = env();
     let a = e.ws.join("a.txt");
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
-        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
-         advance 500\nassert-state /modal/selected \"Keep My Changes\"\nkey enter\nassert-state /modal null\nassert-text MINE\nassert-state /active/dirty true",
+        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nkey ctrl+s\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+         advance 500\nassert-state /modal/selected \"Cancel\"\nkey enter\nassert-state /modal null\nassert-text MINE\nassert-state /active/dirty true",
         a = p(&a)
     );
     let (code, err, st) = run_raw(&e, &script, &[&p(&e.ws), &p(&a)]);
@@ -622,10 +628,10 @@ fn regaining_focus_restarts_the_dialog_guard() {
     let a = e.ws.join("a.txt");
     std::fs::write(&a, "orig\n").unwrap();
     let script = format!(
-        "settle\ntype MINE \nsettle\nblur\nwrite-file {a} changed on disk\\n\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
+        "settle\ntype MINE \nsettle\nwrite-file {a} changed on disk\\n\nkey ctrl+s\nblur\nwait-for 5000 /modal/message contains \"changed on disk\"\n\
          advance 5000\nassert-state /modal/guarded false\nfocus\nassert-state /modal/guarded true\nkey tab\nkey enter\n\
-         assert-state /modal/message \"'a.txt' has changed on disk.\"\nassert-state /modal/selected \"Keep My Changes\"\nassert-text MINE\n\
-         advance 500\nassert-state /modal/guarded false\nkey tab\nassert-state /modal/selected \"Reload\"",
+         assert-state /modal/message \"'a.txt' has changed on disk since you opened it.\"\nassert-state /modal/selected \"Cancel\"\nassert-text MINE\n\
+         advance 500\nassert-state /modal/guarded false\nkey left\nassert-state /modal/selected \"Compare\"",
         a = p(&a)
     );
     let (code, err, st) = run_raw(&e, &script, &[&p(&e.ws), &p(&a)]);

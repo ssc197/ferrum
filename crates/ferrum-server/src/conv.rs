@@ -22,7 +22,35 @@ pub fn stamp_of(md: &std::fs::Metadata) -> Stamp {
             (-(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0), (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000)
         }
     });
-    Stamp { mtime, len: md.len() }
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        Some((md.dev(), md.ino()))
+    };
+    #[cfg(not(unix))]
+    let id = None;
+    Stamp { mtime, len: md.len(), id }
+}
+
+/// The wire form of a save's file stamp.
+pub fn stamp_of_file(s: &ferrum_text::FileStamp) -> Stamp {
+    let mtime = s.mtime.map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0), (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000)
+        }
+    });
+    Stamp { mtime, len: s.len, id: s.id }
+}
+
+/// A stamp the client sent (what its document believes), as the save's guard compares it.
+pub fn file_stamp_in(s: &Stamp) -> ferrum_text::FileStamp {
+    let mtime = s.mtime.and_then(|(secs, nanos)| {
+        let d = std::time::Duration::new(secs.unsigned_abs(), nanos.min(999_999_999));
+        if secs >= 0 { std::time::UNIX_EPOCH.checked_add(d) } else { std::time::UNIX_EPOCH.checked_sub(d) }
+    });
+    ferrum_text::FileStamp { id: s.id, len: s.len, mtime }
 }
 
 pub fn fs_kind(k: FsEventKind) -> FsKind {

@@ -84,7 +84,7 @@ fn run_raw(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
         .arg("--script")
         .arg(&script_path)
         .args(args)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("XDG_DATA_HOME", &e.xdg)
         .env("FERRUM_FAKE_LSP", &e.fake_cfg)
         .env("FERRUM_LOG", "warn")
@@ -847,7 +847,7 @@ fn trusting_home_or_the_root_is_refused() {
             })
             .arg(&notes)
             .env("HOME", &home)
-            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
             .env("XDG_DATA_HOME", &e.xdg)
             .env("FERRUM_LOG", "warn"),
     );

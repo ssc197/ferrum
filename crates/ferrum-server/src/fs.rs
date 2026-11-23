@@ -48,6 +48,8 @@ struct PendingSave {
     two_phase: bool,
     total: u64,
     buf: Vec<u8>,
+    /// The identity guard of the save (protocol 4): `Some((believed, overwrite, only))`.
+    guard: Option<(Option<ferrum_text::FileStamp>, bool, Option<Option<ferrum_text::FileStamp>>)>,
 }
 
 /// Save threads in flight (shutdown waits for them, bounded, so an aborted two-phase save
@@ -219,7 +221,7 @@ impl Drop for InFlightGuard {
 
 fn save(link: Link, chan: u32, id: u64, s: PendingSave, decision: Option<crossbeam_channel::Receiver<bool>>) {
     let fail = |kind: SaveFailKind, message: String| {
-        link.send(chan, &Msg::DocSaveFailed(msg::DocSaveFailed { id, kind, message }));
+        link.send(chan, &Msg::DocSaveFailed(msg::DocSaveFailed { id, kind, message, written: false, found: None }));
     };
     let text = match String::from_utf8(s.buf) {
         Ok(t) => t,
@@ -241,25 +243,41 @@ fn save(link: Link, chan: u32, id: u64, s: PendingSave, decision: Option<crossbe
         state_id: 0,
     };
     drop(text);
-    let opts = ferrum_text::SaveOptions::new().with_overwrite_readonly(s.overwrite_readonly);
+    let mut opts = ferrum_text::SaveOptions::new().with_overwrite_readonly(s.overwrite_readonly);
+    // The same identity guard as a local save — the file is compared with
+    // what the client's document believes before anything is written and again right
+    // before the rename into place (a new file never replaces one that appeared; an
+    // existing one is replaced only while it is still that file, unchanged). On a mismatch
+    // nothing is touched and nothing is left behind (the temp file is removed; the text is
+    // the client document's own, in its recovery data).
+    if let Some((believed, overwrite, only)) = s.guard {
+        opts = opts.with_guard_of(believed, overwrite, only);
+    }
+    let fs = ferrum_platform::vfs::OsFs;
     let result = match &decision {
         // Two-phase: report the prepared bytes, then wait for the client's decision.
-        Some(rx) => snap.write_with_gate(&opts, &|w: &ferrum_text::WrittenBytes| {
-            if !link.send(chan, &Msg::DocSavePrepared(msg::DocSavePrepared { id, len: w.len, hash: hash_pair(w.hash), in_place: w.in_place })) {
-                return false;
-            }
-            matches!(rx.recv_timeout(FINISH_WAIT), Ok(true))
-        }),
-        None => snap.write_with(&opts),
+        Some(rx) => snap.write_on(
+            &fs,
+            &opts,
+            Some(&|w: &ferrum_text::WrittenBytes| {
+                if !link.send(chan, &Msg::DocSavePrepared(msg::DocSavePrepared { id, len: w.len, hash: hash_pair(w.hash), in_place: w.in_place })) {
+                    return false;
+                }
+                matches!(rx.recv_timeout(FINISH_WAIT), Ok(true))
+            }),
+        ),
+        None => snap.write_on(&fs, &opts, None),
     };
     match result {
-        Ok(()) => match std::fs::metadata(&path) {
-            Ok(md) => {
-                link.send(chan, &Msg::DocSaved(msg::DocSaved { id, stamp: stamp_of(&md) }));
-            }
-            Err(e) => fail(SaveFailKind::Other, e.to_string()),
-        },
+        // The stamp the client's document will believe: the one of the handle this save
+        // WROTE through (never a stat of the path afterwards).
+        Ok(stamp) => {
+            link.send(chan, &Msg::DocSaved(msg::DocSaved { id, stamp: crate::conv::stamp_of_file(&stamp) }));
+        }
         Err(e) => match e.downcast_ref::<ferrum_text::SaveError>() {
+            Some(ferrum_text::SaveError::Changed { written, found, .. }) => {
+                link.send(chan, &Msg::DocSaveFailed(msg::DocSaveFailed { id, kind: SaveFailKind::Changed, message: format!("{e:#}"), written: *written, found: found.as_ref().map(crate::conv::stamp_of_file) }));
+            }
             Some(ferrum_text::SaveError::ReadOnly { .. }) => fail(SaveFailKind::ReadOnly, format!("{e:#}")),
             Some(ferrum_text::SaveError::LossyEncoding { .. }) => fail(SaveFailKind::Lossy, format!("{e:#}")),
             Some(ferrum_text::SaveError::Aborted { .. }) => fail(SaveFailKind::Other, "the save was aborted; the file was not changed".into()),
@@ -372,6 +390,7 @@ impl Service for Fs {
                         overwrite_readonly: b.overwrite_readonly,
                         create_parents: b.create_parents,
                         two_phase: b.two_phase,
+                        guard: b.guard.then(|| (b.believed.as_ref().map(crate::conv::file_stamp_in), b.overwrite, b.only.then(|| b.only_stamp.as_ref().map(crate::conv::file_stamp_in)))),
                         total: b.total_len,
                         buf: Vec::with_capacity((b.total_len as usize).min(64 * 1024 * 1024)),
                     },
