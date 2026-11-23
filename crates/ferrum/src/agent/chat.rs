@@ -30,7 +30,7 @@ use ferrum_agent::runtime::{Choice, TranscriptItem};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, ShapedLine, TextStyle};
 use serde_json::{Value, json};
 
-use super::{Avail, CardId, Extra, VIEW_ID};
+use super::{CardId, Extra, VIEW_ID};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::lsp::markdown;
@@ -738,7 +738,7 @@ impl SidebarView for ChatView {
         let ta = Rect::new(input_box.x + m.px(2.0), iy, input_box.w - m.px(4.0), ta_h - m.px(4.0));
         self.push(ta, Act::Input);
         let name = wb.agent.display_name(&sel);
-        self.input.placeholder = format!("Ask {name} (@ attaches a file, Shift+Enter for a new line)");
+        self.input.placeholder = format!("Ask {name} (@ attaches a file)");
         let mut style = view_kit::input_style(&th, &m);
         style.background = Color::TRANSPARENT;
         style.border = Color::TRANSPARENT;
@@ -1252,6 +1252,17 @@ impl ChatView {
         self.focus_at(at);
     }
 
+    /// A button of the welcome: like every button, with the dialogs' focus ring (2 px,
+    /// outside the button) so the focused primary button is told apart from its fill.
+    #[allow(clippy::too_many_arguments)]
+    fn welcome_button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, act: Act, primary: bool) {
+        let m = wb.m;
+        self.button(scene, cx, wb, r, label, act, primary, true);
+        if self.is_focus(self.acts.len() - 1) {
+            scene.border(Rect::new(r.x - m.px(3.0), r.y - m.px(3.0), r.w + m.px(6.0), r.h + m.px(6.0)), m.px(2.0), 5.0, wb.theme.focus_border);
+        }
+    }
+
     /// A link-styled action (underlined when hot). Returns its width.
     fn link(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, at: Point, label: &str, act: Act) -> f32 {
         let th = &wb.theme;
@@ -1308,7 +1319,7 @@ impl ChatView {
                 if *u == super::Unavailable::Restricted {
                     y += m.px(4.0);
                     let b = bw(cx, "Manage Workspace Trust");
-                    self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Manage Workspace Trust", Act::Trust, true, true);
+                    self.welcome_button(scene, cx, wb, Rect::new(x, y, b, bh), "Manage Workspace Trust", Act::Trust, true);
                     y += bh + m.px(16.0);
                     // no probe runs in Restricted Mode: the agents are not even looked for
                     para(cx, scene, &mut y, "Trust this folder to check agents. Until then Ferrum does not look for them or run anything of theirs.", th.desc_fg);
@@ -1348,15 +1359,15 @@ impl ChatView {
             Screen::SignIn(id) => {
                 let name = wb.agent.display_name(id);
                 title(cx, scene, &mut y, &format!("Sign in to {name}"));
-                para(cx, scene, &mut y, &format!("{name} signs you in itself: Ferrum runs its sign-in command in the terminal, where you follow its steps. When it finishes, Ferrum checks again and opens the chat."), th.desc_fg);
+                para(cx, scene, &mut y, &format!("{name} signs you in itself. Ferrum runs its sign-in in the terminal: follow the steps there."), th.desc_fg);
                 y += m.px(2.0);
                 let label = format!("Sign In to {name}");
                 let started = wb.agent.welcome.sign_ins > 0;
                 let b1 = bw(cx, &label);
-                self.button(scene, cx, wb, Rect::new(x, y, b1, bh), &label, Act::SignIn(id.clone()), !started, true);
+                self.welcome_button(scene, cx, wb, Rect::new(x, y, b1, bh), &label, Act::SignIn(id.clone()), !started);
                 let b2 = bw(cx, "I've Signed In");
                 let (bx2, by2) = if x + b1 + m.px(8.0) + b2 <= r.right() - pad { (x + b1 + m.px(8.0), y) } else { (x, y + bh + m.px(8.0)) };
-                self.button(scene, cx, wb, Rect::new(bx2, by2, b2, bh), "I've Signed In", Act::SignedIn(id.clone()), started, true);
+                self.welcome_button(scene, cx, wb, Rect::new(bx2, by2, b2, bh), "I've Signed In", Act::SignedIn(id.clone()), started);
                 y = by2 + bh + m.px(14.0);
                 if let Some(cmd) = ferrum_agent::registry::setup(id).map(|s| s.sign_in_command) {
                     para(cx, scene, &mut y, &format!("The command is `{cmd}`. Ferrum never sees, stores or forwards your credentials."), th.desc_fg);
@@ -1396,7 +1407,7 @@ impl ChatView {
                                 bx = x;
                                 y += bh + m.px(8.0);
                             }
-                            self.button(scene, cx, wb, Rect::new(bx, y, b, bh), label, act, primary, true);
+                            self.welcome_button(scene, cx, wb, Rect::new(bx, y, b, bh), label, act, primary);
                             bx += b + m.px(8.0);
                         }
                         y += bh + m.px(14.0);
@@ -1406,7 +1417,7 @@ impl ChatView {
                         let hint = wb.agent.entry(id).map(|e| e.install_hint.clone()).unwrap_or_default();
                         para(cx, scene, &mut y, &format!("{name} was not found on this computer. {hint}"), th.desc_fg);
                         let b = bw(cx, "Check Again");
-                        self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true, true);
+                        self.welcome_button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true);
                         y += bh + m.px(14.0);
                     }
                 }
@@ -1424,7 +1435,7 @@ impl ChatView {
                 };
                 para(cx, scene, &mut y, &why, th.desc_fg);
                 let b = bw(cx, "Check Again");
-                self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true, true);
+                self.welcome_button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true);
                 y += bh + m.px(14.0);
                 if let Some(n) = &wb.agent.welcome.note {
                     para(cx, scene, &mut y, n, th.fg);
@@ -1471,12 +1482,12 @@ impl ChatView {
             markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
             let name = wb.agent.display_name(&sel);
             let what = match phase {
-                super::send::Phase::Gating => "Checking this folder's agent configuration\u{2026}".to_string(),
+                super::send::Phase::Gating => "Checking this folder's configuration\u{2026}".to_string(),
                 super::send::Phase::Starting => format!("Starting {name}\u{2026}"),
                 _ => "Sending\u{2026}".to_string(),
             };
             status_glyph(scene, Rect::new(at.x, bubble.bottom() + m.px(6.0), m.px(14.0), m.px(14.0)), Status::Running, th);
-            let l = fit(cx, &format!("{what} Not sent yet: Stop puts it back in the message box."), m.ui_small + 1.0, th.desc_fg, w - m.px(20.0));
+            let l = fit(cx, &what, m.ui_small + 1.0, th.desc_fg, w - m.px(20.0));
             scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), bubble.bottom() + m.px(2.0)), m.px(22.0));
         }
         h
@@ -2517,13 +2528,8 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
         .entries
         .iter()
         .map(|e| {
-            let st = match wb.agent.avail.get(&e.id) {
-                Some(Avail::Ready { .. }) => "ready",
-                Some(Avail::NotInstalled { .. }) => "not installed",
-                Some(Avail::NotSignedIn { .. }) => "not signed in",
-                Some(Avail::Refused { .. }) => "refused",
-                _ => "checking",
-            };
+            // the same words as the welcome's rows
+            let st = super::welcome::row_state(wb, &e.id).label();
             QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
         })
         .collect();

@@ -457,7 +457,7 @@ fn b_the_dialog_is_short_and_details_hold_everything_by_keyboard() {
         bullets,
         vec![
             ("Not loaded: project settings, MCP servers (2 files)".to_string(), "normal".to_string()),
-            ("Claude Code may still read: instruction files, commands, agents and skills (2 files)".to_string(), "normal".to_string()),
+            ("May still be read: instruction files, commands, agents and skills (2 files)".to_string(), "normal".to_string()),
             ("For another agent: Codex configuration (1 file)".to_string(), "muted".to_string()),
         ],
         "{m}"
@@ -830,4 +830,54 @@ fn e_the_welcome_and_the_idle_chat_cost_zero_wakes() {
     }
     assert_eq!(state(&e, "s2.json")["agent"]["welcome"]["screen"], "signIn");
     assert_eq!(state(&e, "c2.json")["agent"]["welcome"]["screen"], Value::Null);
+}
+
+// ------------------------------------------------------------------ screenshots
+
+/// Rendered screenshots of the five surfaces (dark theme), written to `FERRUM_SHOTS`:
+/// `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_ux -- --ignored screenshots`.
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shots = |e: &Env, script: &str| {
+        let script_path = e.root.join("shots.txt");
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::create_dir_all(e.ws.join("src")).unwrap();
+        std::fs::write(e.ws.join("src/main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+        // a plain text file in the editor: no language-server notification over the chat
+        std::fs::write(e.ws.join("notes.txt"), "Greeter\n\nPrints a greeting. Ideas:\n- make the greeting friendlier\n- greet by name\n").unwrap();
+        let mut settings = user_settings(e);
+        settings["workbench.colorTheme"] = json!("Default Dark Modern");
+        std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--size")
+            .arg("1400x860")
+            .arg("--script")
+            .arg(&script_path)
+            .arg(&e.ws)
+            .arg(e.ws.join("notes.txt"))
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("HOME", e.root.join("home"))
+            .env("SHELL", "/bin/sh")
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+    let shot = |n: &str| format!("wait 200\nshot {}\n", dir.join(format!("{n}.png")).display());
+    // 1 + 2: the welcome (one Ready, one Sign-in needed), then the sign-in step
+    let e = first_run(true, false, json!([]));
+    on_path(&e, "claude", json!({}));
+    on_path(&e, "codex", json!({"logged_in": false}));
+    shots(&e, &format!("{OPEN_CHAT}{DETECTED}{}{}wait-for 5000 /agent/welcome/screen == \"signIn\"\n{}", shot("1-welcome"), welcome("pick", "codex"), shot("2-sign-in")));
+    // 3 + 4: the project-configuration dialog, collapsed and expanded
+    let e = env_claude(json!({"turns": [[{"text": "started"}]]}));
+    hostile_repo(&e.ws);
+    shots(&e, &format!("{OPEN_CLAUDE}type Make the greeting friendlier\nkey enter\nwait-for 15000 /modal != null\n{}advance 500\nkey tab\nkey tab\nkey enter\n{}", shot("3-gate-collapsed"), shot("4-gate-expanded")));
+    // 5: the chat's introduction
+    let e = env_claude(json!({"turns": [[{"text": "I'll update the greeting in `src/main.rs`.\n\nIt prints `hello` today; I will make it friendlier and check that it still compiles."}]]}));
+    shots(&e, &format!("{OPEN_CLAUDE}type Make the greeting friendlier\nkey enter\n{}{}", turn_done(0), shot("5-chat-intro")));
 }

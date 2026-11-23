@@ -109,7 +109,7 @@ saved per workspace in `ui-state.json`), commands `workbench.action.toggleAuxili
 `auxiliaryBarFocus`. An aux view paints its own title row above its content rect.
 
 ### AI agents (`agent/`)
-What Ferrum does and does not do with an agent (also in the chat's first-run panel):
+What Ferrum does and does not do with an agent (also behind the chat's "Learn more"):
 With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in
 this folder, and relays its questions to you. The agent reads files, writes files and runs
 commands itself, with your user's permissions, anywhere your account can reach; Ferrum
@@ -181,7 +181,21 @@ is laid out in the chat's own frames (`agent::chat_frame_due`: at most every 50 
 150 ms without a key, at least once a second, 4 ms thread-CPU budget each; a new permission
 card at once) by `agent::chat_layout::MdLayout` (prefix-stable units, equal to a one-shot
 layout for any delta chunking). Dump-state `/agent/{chatBehind,chatCatchUpMs,rssKb,gate}`.
-Measurements: `tests/agent_typing.rs` (software renderer, one raster thread). Tests: `tests/agent_{chat,follow,review,inline,energy,security}.rs`
+First run, sign-in, the configuration dialog's short form and the chat's send state
+transcript (`welcome::screen`: the agent list while `ferrum.agent.defaultAgent` is unset, an
+agent's sign-in / install / unusable step, or why agents cannot run here) and runs the
+agent's OWN sign-in command (`registry::setup`) through `terminal::run_task` (a tab that
+runs one program directly; its exit arrives in `wb.agent.task_exits` on the wake that
+brings it). `agent/send.rs` is the one place a message on its way lives
+(`wb.agent.send`): every site that moves or fails it reports an `Event` (`send::on` /
+`on_agent`), a failure returns it to the input box (`Outbox::restore`, taken by the chat
+view), and `send::reconcile` (every agent wake) restores a message nothing works on. Rules
+when you add a path that can fail between Send and the prompt: report the event, never keep
+the text in a slot of your own, never show "busy" as an error. A dialog with a long body
+uses `Modal::with_summary` (bullets, a footer, "Show Details"; expanding re-arms the guard).
+Dump-state `/agent/{send,welcome,intro,unsupported,unavailableKind}`, `/modal/{summary,
+focusOnDetailsToggle}`; test-only command `agent.test.welcome {"do", "agent"}`.
+Measurements: `tests/agent_typing.rs` (software renderer, one raster thread). Tests: `tests/agent_{chat,follow,review,inline,energy,security,ux}.rs`
 with `ferrum-fake-acp-agent` (the `ferrum-agent` fake, built here too) as a user-settings
 custom agent; screenshots `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_shots -- --ignored`.
 

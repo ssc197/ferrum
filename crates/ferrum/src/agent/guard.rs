@@ -229,7 +229,7 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         bullets.push((format!("Not loaded: {kinds} ({})", files(n)), Tone::Normal));
     }
     if let Some((kinds, n)) = group(Use::May) {
-        bullets.push((format!("{name} may still read: {kinds} ({})", files(n)), Tone::Normal));
+        bullets.push((format!("May still be read: {kinds} ({})", files(n)), Tone::Normal));
     }
     let unchecked = cfg.failures.len() + usize::from(cfg.walk_stopped.is_some());
     if unchecked > 0 {

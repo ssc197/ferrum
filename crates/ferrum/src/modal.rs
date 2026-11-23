@@ -470,7 +470,7 @@ impl Modal {
     /// expanded, and the button row with the disclosure at its left.
     fn paint_summary(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         let Some(mut sum) = self.summary.take() else { return };
-        let w = m.px(if sum.expanded { 700.0 } else { 560.0 }).min(area.w - m.px(40.0));
+        let w = m.px(if sum.expanded { 720.0 } else { 640.0 }).min(area.w - m.px(40.0));
         let text_w = w - m.px(64.0) - m.px(24.0);
         let lh = m.px(20.0);
         let msg_lh = m.px(24.0);
