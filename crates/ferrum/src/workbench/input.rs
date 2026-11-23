@@ -50,6 +50,10 @@ impl Workbench {
                     self.timers.cancel(cx, super::TIMER_BLINK);
                     self.blink.on = true;
                 }
+                if *f {
+                    // the user is back (from a browser sign-in): the chat's welcome checks again
+                    crate::agent::welcome::window_focused(self);
+                }
                 if *f && let Some(m) = self.modal.as_mut() {
                     // The click that brings the window back (or the key typed right after)
                     // must not answer a dialog that appeared while the window was unfocused:

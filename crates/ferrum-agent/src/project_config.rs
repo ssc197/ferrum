@@ -144,11 +144,8 @@ impl ProjectConfig {
         for f in &self.failures {
             out.push(format!("Not checked: {f}"));
         }
-        if !self.skipped.is_empty() {
-            out.push(format!(
-                "Not checked: instruction files (CLAUDE.md, AGENTS.md) inside {} (dependency / build folders, agent worktrees and folders more than {MAX_DEPTH} levels down are not searched; an agent may still read files there)",
-                listed(&self.skipped.iter().map(|d| reveal(d)).collect::<Vec<_>>(), 6)
-            ));
+        if let Some((what, why)) = self.skipped_note() {
+            out.push(format!("Not checked: {what} ({why})"));
         }
         if let Some(w) = &self.walk_stopped {
             out.push(w.clone());
@@ -159,6 +156,18 @@ impl ProjectConfig {
             out.push(format!("\u{2026} and {} more lines", total - max_lines));
         }
         out.join("\n")
+    }
+
+    /// The folders the search for nested instruction files did not enter: (what was not
+    /// searched, why), for the dialog.
+    pub fn skipped_note(&self) -> Option<(String, String)> {
+        if self.skipped.is_empty() {
+            return None;
+        }
+        Some((
+            format!("instruction files (CLAUDE.md, AGENTS.md) inside {}", listed(&self.skipped.iter().map(|d| reveal(d)).collect::<Vec<_>>(), 6)),
+            format!("dependency / build folders, agent worktrees and folders more than {MAX_DEPTH} levels down are not searched; an agent may still read files there"),
+        ))
     }
 
     /// Hex of the key (stored with the decision).
@@ -853,6 +862,11 @@ pub struct SpawnGate {
     /// The user accepted a scan that could not be remembered (it failed closed: no key):
     /// the next spawn whose scan also fails closed passes once.
     once: std::sync::atomic::AtomicBool,
+    /// The chat message that waited for that same decision may still be sent: the user
+    /// accepted "start the agent for this message" in one dialog, so the check before that
+    /// one prompt ([`SpawnGate::peek`]) passes although the spawn already used up `once`.
+    /// Cleared by [`SpawnGate::message_sent`]; it never lets a process start.
+    message: std::sync::atomic::AtomicBool,
     /// Scans made by [`SpawnGate::check`] / [`SpawnGate::peek`] (tests, diagnostics).
     pub checks: std::sync::atomic::AtomicU64,
     /// Spawns refused (tests, diagnostics).
@@ -869,6 +883,7 @@ impl SpawnGate {
             profile,
             accepted: std::sync::Mutex::new(None),
             once: std::sync::atomic::AtomicBool::new(false),
+            message: std::sync::atomic::AtomicBool::new(false),
             checks: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicU64::new(0),
             last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
@@ -887,6 +902,13 @@ impl SpawnGate {
     pub fn accept(&self, key: Option<[u8; 32]>, once: bool) {
         *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = key;
         self.once.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
+        self.message.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The message the unremembered decision was made for is on its way (or was given up):
+    /// the next prompt is checked again.
+    pub fn message_sent(&self) {
+        self.message.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// May a process start now? Called right before EVERY spawn. Blocking and bounded (one
@@ -916,7 +938,7 @@ impl SpawnGate {
         let ok = match (c.key, accepted) {
             (Some(k), Some(a)) => k == a,
             (None, _) if consume => self.once.swap(false, std::sync::atomic::Ordering::SeqCst),
-            (None, _) => self.once.load(std::sync::atomic::Ordering::SeqCst),
+            (None, _) => self.once.load(std::sync::atomic::Ordering::SeqCst) || self.message.load(std::sync::atomic::Ordering::SeqCst),
             (Some(_), None) => false,
         };
         if ok {
@@ -954,22 +976,61 @@ pub enum Family {
     Other,
 }
 
+/// What the agent about to start does with one found item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// Not loaded because of the agent's launch (verified).
+    NotLoaded,
+    /// Read by this agent.
+    Applies,
+    /// Whether this agent reads it with the current launch is not verified.
+    May,
+    /// For another agent.
+    OtherAgent,
+}
+
+/// What an agent of `family` does with a finding of `kind` (the one table behind the
+/// dialog's summary, its details and [`ProjectConfig::applies`]).
+pub fn use_of(family: Family, kind: Kind) -> Use {
+    match (family, kind) {
+        (Family::ClaudeBridge { limits: true }, Kind::ClaudeSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
+        (Family::ClaudeBridge { limits: true }, Kind::ClaudeInstructions | Kind::ClaudeItems | Kind::AgentsInstructions | Kind::AgentsDir) => Use::May,
+        (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::Codex) => Use::OtherAgent,
+        (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::AgentsInstructions | Kind::AgentsDir) => Use::May,
+        (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, _) => Use::Applies,
+        (Family::CodexBridge | Family::CodexAdapter, Kind::Codex | Kind::AgentsInstructions) => Use::Applies,
+        (Family::CodexBridge | Family::CodexAdapter, Kind::AgentsDir) => Use::May,
+        (Family::CodexBridge | Family::CodexAdapter, _) => Use::OtherAgent,
+        (Family::Other, _) => Use::May,
+    }
+}
+
+impl Kind {
+    /// The kind in plain words (plural), for the dialog's one-line summary.
+    pub fn plain(&self) -> &'static str {
+        match self {
+            Kind::ClaudeSettings => "project settings",
+            Kind::ClaudeHook => "hooks",
+            Kind::ClaudeMcp | Kind::McpScript => "MCP servers",
+            Kind::ClaudeInstructions | Kind::AgentsInstructions => "instruction files",
+            Kind::ClaudeItems => "commands, agents and skills",
+            Kind::Codex => "Codex configuration",
+            Kind::AgentsDir => "agent files",
+        }
+    }
+}
+
 impl ProjectConfig {
     /// Sort the findings for `family` (see [`Applies`]).
     pub fn applies(&self, family: Family) -> Applies {
         let mut a = Applies::default();
         for f in &self.findings {
             let name = f.file.clone();
-            let bucket = match (family, f.kind) {
-                (Family::ClaudeBridge { limits: true }, Kind::ClaudeSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => &mut a.not_loaded,
-                (Family::ClaudeBridge { limits: true }, Kind::ClaudeInstructions | Kind::ClaudeItems | Kind::AgentsInstructions | Kind::AgentsDir) => &mut a.may,
-                (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::Codex) => &mut a.other_agent,
-                (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::AgentsInstructions | Kind::AgentsDir) => &mut a.may,
-                (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, _) => &mut a.applies,
-                (Family::CodexBridge | Family::CodexAdapter, Kind::Codex | Kind::AgentsInstructions) => &mut a.applies,
-                (Family::CodexBridge | Family::CodexAdapter, Kind::AgentsDir) => &mut a.may,
-                (Family::CodexBridge | Family::CodexAdapter, _) => &mut a.other_agent,
-                (Family::Other, _) => &mut a.may,
+            let bucket = match use_of(family, f.kind) {
+                Use::NotLoaded => &mut a.not_loaded,
+                Use::Applies => &mut a.applies,
+                Use::May => &mut a.may,
+                Use::OtherAgent => &mut a.other_agent,
             };
             if !bucket.contains(&name) {
                 bucket.push(name);
@@ -1012,6 +1073,36 @@ mod tests {
             assert!(c.summary(100).contains("link leading outside this folder") && c.key.is_none(), "{}", c.summary(100));
             let _ = std::fs::remove_file(&out);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A decision about a scan that failed closed is never remembered: it lets ONE process
+    /// start and the ONE message that waited for it be sent; every later start and every
+    /// later prompt is refused until the user is asked again.
+    #[cfg(unix)]
+    #[test]
+    fn an_unremembered_decision_covers_one_start_and_the_message_it_was_made_for() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let out = std::env::temp_dir().join(format!("ferrum-projcfg-once-out-{}", std::process::id()));
+        std::fs::write(&out, "{}").unwrap();
+        std::os::unix::fs::symlink(&out, dir.join(".claude/settings.local.json")).unwrap();
+        assert!(scan(&dir).key.is_none(), "the scan fails closed");
+        let g = SpawnGate::new(dir.clone(), LaunchProfile::default());
+        assert!(g.peek().is_err() && g.check().is_err(), "nothing accepted: nothing passes");
+        g.accept(None, true);
+        assert!(g.peek().is_ok(), "the waiting message may be sent");
+        assert!(g.check().is_ok(), "the one start the decision was for");
+        assert!(g.check().is_err(), "a second start asks again");
+        assert!(g.peek().is_ok(), "the message that waited for the decision is still sent");
+        g.message_sent();
+        assert!(g.peek().is_err(), "the next message asks again");
+        assert!(g.check().is_err());
+        // a decision that can be remembered never uses either flag
+        g.accept(Some([7; 32]), true);
+        assert!(g.peek().is_err() && g.check().is_err(), "an unverifiable scan never matches a key");
+        let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

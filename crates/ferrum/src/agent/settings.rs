@@ -37,6 +37,9 @@ pub enum FollowDefault {
 pub struct AgentSettings {
     pub enabled: bool,
     pub default_agent: String,
+    /// The user chose an agent (`ferrum.agent.defaultAgent` is set in the user settings):
+    /// until then the chat shows its welcome.
+    pub default_chosen: bool,
     /// The `ferrum.agent` object of the user layer (nested form), for the readers of the nested form
     /// (`PolicyConfig::from_user_settings`, `registry::with_user_agents`) as `{"agent": ..}`.
     pub raw: Value,
@@ -58,7 +61,7 @@ pub struct AgentSettings {
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false }
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), default_chosen: false, raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false }
     }
 }
 
@@ -73,6 +76,7 @@ impl AgentSettings {
         }
         if let Some(a) = get("ferrum.agent.defaultAgent").and_then(|v| v.as_str().map(str::to_string)).filter(|a| !a.is_empty() && a.len() <= 64) {
             out.default_agent = a;
+            out.default_chosen = true;
         }
         out.follow = match get("ferrum.agent.follow").and_then(|v| v.as_str().map(str::to_string)).as_deref() {
             Some("side") => FollowDefault::Side,

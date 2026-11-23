@@ -65,7 +65,17 @@ enum Act {
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
     Copy(String),
-    Refresh,
+    /// The welcome: an agent's row, its own sign-in command, checking again, the vendor's
+    /// install page, back to the list, Manage Workspace Trust.
+    Agent(String),
+    SignIn(String),
+    SignedIn(String),
+    CheckAgain(String),
+    InstallPage(String),
+    Back,
+    Trust,
+    /// The full statement of what Ferrum does and does not control.
+    LearnMore,
     ToggleActivity,
     CatchupToggle,
     CatchupDismiss,
@@ -150,6 +160,10 @@ pub struct ChatView {
     shown_cards: Vec<Value>,
     /// Agent-supplied paths checked for links (policy + regular file), per session.
     link_ok: HashMap<PathBuf, bool>,
+    /// The welcome is shown instead of the chat (no input box): what it showed last, so
+    /// the row Enter starts with is focused when the page or the detection state changes.
+    welcome_showing: bool,
+    welcome_key: Option<String>,
 }
 
 impl ChatView {
@@ -191,6 +205,8 @@ impl ChatView {
             session_seen: None,
             shown_cards: Vec::new(),
             link_ok: HashMap::new(),
+            welcome_showing: false,
+            welcome_key: None,
         }
     }
 }
@@ -199,6 +215,25 @@ impl ChatView {
     /// Put `t` into the input (Inline Chat: Open in Chat).
     pub fn set_input(&mut self, t: &str) {
         self.input.set_text(t);
+        self.focus = None;
+    }
+
+    /// A message that could not be sent comes back into the input box (before anything
+    /// typed since), with its attachments.
+    fn take_back(&mut self, wb: &mut Workbench) {
+        let Some((text, attachments)) = wb.agent.send.restore.take() else { return };
+        let cur = self.input.text().to_string();
+        if cur.trim().is_empty() {
+            self.input.set_text(&text);
+        } else if cur != text {
+            self.input.set_text(&format!("{text}\n{cur}"));
+        }
+        for a in attachments.into_iter().rev() {
+            if !self.attachments.contains(&a) {
+                self.attachments.insert(0, a);
+            }
+        }
+        self.hist_pos = None;
         self.focus = None;
     }
 }
@@ -421,11 +456,6 @@ fn provenance_label(e: &Entry) -> &'static str {
 /// What Ferrum does and does not do with an agent (first-run panel, README).
 pub const PLAIN_STATEMENT: &str = "With Claude Code and Codex, Ferrum starts the agent you installed with your own login, in this folder, and relays its questions to you. The agent reads files, writes files and runs commands itself, with your user's permissions, anywhere your account can reach; Ferrum cannot confine it to this folder (Codex's own sandbox does limit it in its Read-only, Ask and Auto-edit modes). A permission card is the agent asking: allowing lets it act, denying relies on the agent honouring the answer. A project can ship its own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/): Ferrum shows what it found before every start of the agent. Claude Code through Ferrum's bridge starts without the project's settings, MCP servers and hooks (where the installed claude supports those switches); its instruction files may still be read, and Codex still reads AGENTS.md and, once it trusts the project, parts of .codex/config.toml: open agents only in repositories whose configuration you have read. Ferrum observes the files the agent changes in this folder and lets you review and revert them in the editor; it cannot see changes outside the folder, cannot undo commands, and reverting changes the editor buffers until you save. Ferrum stores no key. What you type and attach, plus whatever the agent reads, goes to the agent's provider.";
 
-/// Copyable commands in a hint (`backtick` spans).
-fn commands_in(hint: &str) -> Vec<String> {
-    hint.split('`').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).filter(|s| !s.is_empty()).collect()
-}
-
 /// Displayed permission options: (label, choice, needs a deliberate action), in the
 /// prompt's order, which option KINDS decide (Deny first; never the agent's order or
 /// labels). "Always Allow" is never offered for a dangerous action.
@@ -617,6 +647,7 @@ impl SidebarView for ChatView {
             wb.agent.focus_input = false;
             self.focus = None;
         }
+        self.take_back(wb);
         self.input.set_focused(focused && self.focus.is_none());
         let th = wb.theme.clone();
         let m = wb.m;
@@ -661,8 +692,26 @@ impl SidebarView for ChatView {
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
 
+        // ---- the welcome (no agent chosen yet, or the chosen one cannot be used): the whole
+        // view, no input box
+        if let Some(screen) = super::welcome::screen(wb) {
+            self.welcome_showing = true;
+            self.input.set_focused(false);
+            self.transcript_rect = rect;
+            self.content_h = 0.0;
+            scene.push_clip(rect);
+            self.paint_welcome(wb, scene, cx, rect, &screen);
+            scene.pop_clip();
+            self.welcome_focus(wb, &screen);
+            self.mirror(wb, Some(&screen));
+            return;
+        }
+        self.welcome_showing = false;
+        self.welcome_key = None;
+
         // ---- bottom: input
         let sel = wb.agent.selected.clone();
+        let pending = wb.agent.send.pending_for(&sel).is_some();
         let running = wb.agent.current().is_some_and(|(_, rt, s)| rt.running_turn().is_some_and(|t| t.session == s));
         let lh = (m.ui * 1.45).round();
         let att_h = if self.attachments.is_empty() { 0.0 } else { m.px(26.0) };
@@ -738,7 +787,7 @@ impl SidebarView for ChatView {
         }
         let sb = m.px(24.0);
         let send = Rect::new(input_box.right() - sb - m.px(4.0), ty + (tool_h - sb) * 0.5, sb, sb);
-        if running {
+        if running || pending {
             self.icon_act(scene, wb, send, Act::Stop, false, |s, r, c| s.fill_rect(r.inset(r.w * 0.15), c));
         } else {
             self.icon_act(scene, wb, send, Act::Send, false, |s, r, c| {
@@ -834,21 +883,14 @@ impl SidebarView for ChatView {
         let tr = Rect::new(rect.x, rect.y, rect.w, (bottom - rect.y).max(0.0));
         self.transcript_rect = tr;
         scene.push_clip(tr);
-        let blocked = super::unavailable_reason(wb);
-        let has_session = wb.agent.current().is_some();
-        let ready_avail = matches!(wb.agent.avail.get(&sel), Some(Avail::Ready { .. }));
-        if blocked.is_some() || (!has_session && !ready_avail && !wb.agent.conns.contains_key(&sel)) {
-            self.paint_first_run(wb, scene, cx, tr, blocked);
-        } else {
-            self.paint_transcript(wb, scene, cx, tr, now);
-            wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
-            if self.skipped_for_key {
-                // the key won this frame: the chat frame follows once typing pauses
-                super::arm_chat_frame(wb, cx, super::TYPING_QUIET_MS);
-            } else if self.layout_now && wb.agent.chat_behind > 0 {
-                // the frame's budget ran out: the rest in the next chat frame
-                super::arm_chat_frame(wb, cx, super::REPAINT_MS);
-            }
+        self.paint_transcript(wb, scene, cx, tr, now);
+        wb.agent.last_key_ms = wb.agent.last_key_ms.max(self.key_seen_ms);
+        if self.skipped_for_key {
+            // the key won this frame: the chat frame follows once typing pauses
+            super::arm_chat_frame(wb, cx, super::TYPING_QUIET_MS);
+        } else if self.layout_now && wb.agent.chat_behind > 0 {
+            // the frame's budget ran out: the rest in the next chat frame
+            super::arm_chat_frame(wb, cx, super::REPAINT_MS);
         }
         scene.pop_clip();
 
@@ -865,22 +907,12 @@ impl SidebarView for ChatView {
             self.focus = None;
             self.input.set_focused(focused);
         }
-        // mirror for dump-state
-        wb.agent.view_state = json!({
-            "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
-            "focus": self.focus.as_ref().map(Act::label),
-            "input": self.input.text(),
-            "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
-            "scroll": self.scroll,
-            "contentHeight": self.content_h,
-            "activityOpen": self.activity_open,
-            "cards": self.shown_cards,
-            "history": self.history.len(),
-        });
+        self.mirror(wb, None);
     }
 
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         let now = wb.clock.now();
+        self.take_back(wb);
         match ev {
             Event::MouseMove { pos, .. } => {
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
@@ -934,6 +966,8 @@ impl SidebarView for ChatView {
             Event::KeyDown { key, mods, .. } => {
                 let n = self.acts.len();
                 match key {
+                    // the welcome has no input box and nothing to stop
+                    Key::Escape if self.welcome_showing => return true,
                     Key::Escape => {
                         // Stops the turn only from the input (a picker, toast or dialog took
                         // its Escape before it got here); on a focused button or card it only
@@ -992,6 +1026,10 @@ impl SidebarView for ChatView {
                     cx.request_redraw();
                     return true;
                 }
+                if self.welcome_showing {
+                    // no input box: nothing is typed anywhere
+                    return true;
+                }
                 // the input
                 match key {
                     Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
@@ -1037,7 +1075,7 @@ impl SidebarView for ChatView {
                 }
             }
             Event::TextInput(t) => {
-                if self.focus.is_some() {
+                if self.focus.is_some() || self.welcome_showing {
                     return true;
                 }
                 self.input.set_focused(true);
@@ -1159,7 +1197,13 @@ impl ChatView {
                 wb.agent.chat_dirty = true;
             }
             Act::Copy(t) => cx.clipboard_set(t),
-            Act::Refresh => super::ensure_detect(wb, true),
+            Act::Agent(id) => super::welcome::pick(wb, &id),
+            Act::SignIn(id) => super::welcome::sign_in(wb, cx, &id),
+            Act::SignedIn(id) | Act::CheckAgain(id) => super::welcome::check_again(wb, &id),
+            Act::InstallPage(id) => super::welcome::open_install_page(wb, &id),
+            Act::Back => super::welcome::back(wb),
+            Act::Trust => wb.manage_trust(),
+            Act::LearnMore => learn_more(wb, cx),
             Act::ToggleActivity => self.activity_open = !self.activity_open,
             Act::CatchupToggle => self.catchup_open = !self.catchup_open,
             Act::CatchupDismiss => wb.agent.catchup = None,
@@ -1168,61 +1212,274 @@ impl ChatView {
         cx.request_redraw();
     }
 
-    fn paint_first_run(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, blocked: Option<String>) {
-        let th = &wb.theme;
-        let m = wb.m;
-        let pad = m.px(16.0);
-        let w = r.w - pad * 2.0;
-        let mut y = r.y + m.px(18.0);
-        let st = markdown::Style { th, m: &m, fg: th.fg, default_lang: None };
-        let head = shape_bold(cx, "Chat with a coding agent", m.ui + 2.0, th.fg);
-        scene.draw_text_line(&head, Point::new(r.x + pad, y), m.px(24.0));
-        y += m.px(30.0);
-        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str, fg: Color| {
-            let st = markdown::Style { fg, ..markdown::Style { th, m: &m, fg, default_lang: None } };
-            let l = markdown::layout(cx, &markdown::parse(text), &st, w);
-            markdown::paint(scene, &l, Point::new(r.x + pad, *y), 0.0, r);
-            *y += l.height + m.px(10.0);
-        };
-        let _ = st;
-        if let Some(why) = blocked {
-            para(cx, scene, &mut y, &why, th.fg);
+    /// Mirror of the view for dump-state.
+    fn mirror(&mut self, wb: &mut Workbench, welcome: Option<&super::welcome::Screen>) {
+        wb.agent.view_state = json!({
+            "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
+            "focus": self.focus.as_ref().map(Act::label),
+            "input": self.input.text(),
+            "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
+            "scroll": self.scroll,
+            "contentHeight": self.content_h,
+            "activityOpen": self.activity_open,
+            "cards": self.shown_cards,
+            "history": self.history.len(),
+            "welcome": welcome.map(|s| s.name()),
+            "inputShown": welcome.is_none(),
+        });
+    }
+
+    /// The action Enter starts with on a welcome page: focused when the page appears or
+    /// what it shows changes (detection finished), and whenever nothing is focused (there
+    /// is no input box to fall back to).
+    fn welcome_focus(&mut self, wb: &Workbench, screen: &super::welcome::Screen) {
+        use super::welcome::Screen;
+        let key = format!("{}:{}:{}:{}", screen.name(), screen.agent().unwrap_or(""), wb.agent.detect_rx.is_some(), wb.agent.welcome.sign_ins);
+        let gone = self.focus.is_none() || self.focus_index().is_none();
+        if self.welcome_key.as_deref() == Some(key.as_str()) && !gone {
             return;
         }
-        para(cx, scene, &mut y, PLAIN_STATEMENT, th.desc_fg);
-        for e in wb.agent.entries.clone() {
-            let state = wb.agent.avail.get(&e.id).cloned().unwrap_or(Avail::Unknown);
-            let (status, hint, ok) = match &state {
-                Avail::Unknown | Avail::Detecting => ("checking\u{2026}".to_string(), String::new(), false),
-                Avail::Ready { note, .. } => ("ready".to_string(), note.clone().map(|n| format!("Installed ({n}).")).unwrap_or_else(|| "Installed and signed in.".into()), true),
-                Avail::NotInstalled { hint } => ("not found".to_string(), hint.clone(), false),
-                Avail::NotSignedIn { hint } => ("not signed in".to_string(), hint.clone(), false),
-                Avail::Refused { reason } => ("refused".to_string(), reason.clone(), false),
-            };
-            let line = shape_bold(cx, &format!("{} \u{2014} {status}", e.display_name), m.ui, if ok { th.fg } else { th.warning_icon });
-            scene.draw_text_line(&line, Point::new(r.x + pad, y), m.px(22.0));
-            y += m.px(24.0);
-            if !hint.is_empty() {
-                para(cx, scene, &mut y, &hint, th.desc_fg);
-                for c in commands_in(&hint).into_iter().filter(|c| c.contains(' ') || c.starts_with("npm") || c == "claude" || c == "codex").take(3) {
-                    let l = fit(cx, &c, m.ui_small + 1.0, th.fg, w - m.px(70.0));
-                    let box_r = Rect::new(r.x + pad, y, w, m.px(24.0));
-                    scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.05)));
-                    scene.draw_text_line(&l, Point::new(box_r.x + m.px(6.0), box_r.y), box_r.h);
-                    let br = Rect::new(box_r.right() - m.px(52.0), box_r.y + m.px(2.0), m.px(48.0), box_r.h - m.px(4.0));
-                    self.button(scene, cx, wb, br, "Copy", Act::Copy(c.clone()), false, true);
-                    y += m.px(30.0);
+        self.welcome_key = Some(key);
+        let want = match screen {
+            Screen::List => super::welcome::preselected(&super::welcome::rows(wb)).map(|r| Act::Agent(r.id.clone())),
+            Screen::SignIn(a) if wb.agent.welcome.sign_ins > 0 => Some(Act::SignedIn(a.clone())),
+            Screen::SignIn(a) => Some(Act::SignIn(a.clone())),
+            Screen::Install(a) | Screen::Unusable(a) => Some(Act::CheckAgain(a.clone())),
+            Screen::Blocked(super::Unavailable::Restricted) => Some(Act::Trust),
+            Screen::Blocked(_) => None,
+        };
+        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::History | Act::Follow | Act::Review | Act::ReviewTab)));
+        self.focus_at(at);
+    }
+
+    /// A link-styled action (underlined when hot). Returns its width.
+    fn link(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, at: Point, label: &str, act: Act) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let col = th.get("textLink.foreground", Color::rgb(0x3794ff));
+        let l = shape(cx, label, m.ui, col);
+        let r = Rect::new(at.x, at.y, l.width(), m.px(20.0));
+        let i = self.push(r, act);
+        scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
+        if self.is_hot(i) {
+            scene.fill_rect(Rect::new(r.x, r.bottom() - m.px(3.0), r.w, 1.0), col);
+        }
+        if self.is_focus(i) {
+            scene.border(r.inset(-m.px(2.0)), 1.0, 2.0, th.focus_border);
+        }
+        l.width()
+    }
+
+    /// The first-run flow (`welcome.rs`): a short title, one sentence, and the agents with
+    /// their state; or the step of one agent (its own sign-in, how to install it, why it
+    /// cannot be used here); or why agents cannot run in this window.
+    fn paint_welcome(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, screen: &super::welcome::Screen) {
+        use super::welcome::{RowState, Screen};
+        let th = &wb.theme;
+        let m = wb.m;
+        let pad = m.px(20.0);
+        let x = r.x + pad;
+        let w = (r.w - pad * 2.0).max(m.px(120.0));
+        let mut y = r.y + m.px(22.0);
+        let green = th.get("testing.iconPassed", Color::rgb(0x73c991));
+        let title = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str| {
+            let st = markdown::Style { th, m: &m, fg: th.fg, default_lang: None };
+            let _ = st;
+            for line in crate::modal::wrap_detail(text, w, |t| shape_bold(cx, t, m.ui + 3.0, th.fg).width()) {
+                let l = shape_bold(cx, &line, m.ui + 3.0, th.fg);
+                scene.draw_text_line(&l, Point::new(x, *y), m.px(26.0));
+                *y += m.px(26.0);
+            }
+            *y += m.px(6.0);
+        };
+        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str, fg: Color| {
+            let st = markdown::Style { th, m: &m, fg, default_lang: None };
+            let l = markdown::layout(cx, &markdown::parse(text), &st, w);
+            markdown::paint(scene, &l, Point::new(x, *y), 0.0, r);
+            *y += l.height + m.px(10.0);
+        };
+        let bw = |cx: &mut Cx, t: &str| shape(cx, t, m.ui, th.fg).width() + m.px(26.0);
+        let bh = m.px(28.0);
+        match screen {
+            Screen::Blocked(u) => {
+                let (head, text) = u.text();
+                title(cx, scene, &mut y, head);
+                para(cx, scene, &mut y, text, th.desc_fg);
+                if *u == super::Unavailable::Restricted {
+                    y += m.px(4.0);
+                    let b = bw(cx, "Manage Workspace Trust");
+                    self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Manage Workspace Trust", Act::Trust, true, true);
+                    y += bh + m.px(16.0);
+                    // no probe runs in Restricted Mode: the agents are not even looked for
+                    para(cx, scene, &mut y, "Trust this folder to check agents. Until then Ferrum does not look for them or run anything of theirs.", th.desc_fg);
                 }
             }
-            if e.id == "codex" && ok && matches!(e.kind, ferrum_agent::registry::AgentKind::Native { .. }) {
-                para(cx, scene, &mut y, "Codex starts in mode Ask: it asks before every edit and every command it does not know to be read-only. Read-only and Auto-edit (edits this folder without asking) are in the mode picker; Ferrum never offers full access.", th.desc_fg);
-            } else if e.id == "codex" && ok {
-                para(cx, scene, &mut y, "Codex starts in mode Read-only (it reads and runs read-only commands without asking; its sandbox keeps it from editing). Choose Workspace in the mode picker to let it edit: it then edits and runs sandboxed commands without asking.", th.desc_fg);
+            Screen::List => {
+                title(cx, scene, &mut y, "Choose an agent");
+                para(cx, scene, &mut y, "Ferrum works with the coding agent you already use. Pick one to start chatting.", th.desc_fg);
+                y += m.px(2.0);
+                let rh = m.px(52.0);
+                for row in super::welcome::rows(wb) {
+                    let rr = Rect::new(x, y, w, rh);
+                    let i = self.push(rr, Act::Agent(row.id.clone()));
+                    let hot = self.is_hot(i);
+                    scene.fill_rounded(rr, 4.0, if hot { th.list_hover_bg.lerp(th.fg, 0.04) } else { th.input_bg.lerp(th.sidebar_bg, 0.5) });
+                    scene.border(rr, 1.0, 4.0, if self.is_focus(i) { th.focus_border } else { th.widget_border });
+                    let (col, strong) = match row.state {
+                        RowState::Ready => (green, true),
+                        RowState::SignInNeeded | RowState::NotUsable(_) => (th.warning_icon, true),
+                        RowState::NotInstalled | RowState::Checking => (th.desc_fg, false),
+                    };
+                    let pl = shape(cx, row.state.label(), m.ui_small, col);
+                    let pr = Rect::new(rr.right() - pl.width() - m.px(26.0), rr.y + (rh - m.px(20.0)) * 0.5, pl.width() + m.px(14.0), m.px(20.0));
+                    scene.fill_rounded(pr, 10.0, col.fade(if strong { 0.16 } else { 0.10 }));
+                    scene.draw_text_line(&pl, Point::new(pr.x + m.px(7.0), pr.y), pr.h);
+                    let tw = pr.x - rr.x - m.px(24.0);
+                    let nl = fit(cx, &row.name, m.ui, th.fg, tw);
+                    let nl = if nl.width() <= tw { shape_bold(cx, &row.name, m.ui, th.fg) } else { nl };
+                    scene.draw_text_line(&nl, Point::new(rr.x + m.px(12.0), rr.y + m.px(7.0)), m.px(20.0));
+                    let dl = fit(cx, &row.state.detail(), m.ui_small, th.desc_fg, tw);
+                    scene.draw_text_line(&dl, Point::new(rr.x + m.px(12.0), rr.y + m.px(27.0)), m.px(18.0));
+                    y += rh + m.px(8.0);
+                }
+                y += m.px(6.0);
+                para(cx, scene, &mut y, "You can switch agents later with the agent picker under the message box.", th.desc_fg);
             }
-            y += m.px(6.0);
+            Screen::SignIn(id) => {
+                let name = wb.agent.display_name(id);
+                title(cx, scene, &mut y, &format!("Sign in to {name}"));
+                para(cx, scene, &mut y, &format!("{name} signs you in itself: Ferrum runs its sign-in command in the terminal, where you follow its steps. When it finishes, Ferrum checks again and opens the chat."), th.desc_fg);
+                y += m.px(2.0);
+                let label = format!("Sign In to {name}");
+                let started = wb.agent.welcome.sign_ins > 0;
+                let b1 = bw(cx, &label);
+                self.button(scene, cx, wb, Rect::new(x, y, b1, bh), &label, Act::SignIn(id.clone()), !started, true);
+                let b2 = bw(cx, "I've Signed In");
+                let (bx2, by2) = if x + b1 + m.px(8.0) + b2 <= r.right() - pad { (x + b1 + m.px(8.0), y) } else { (x, y + bh + m.px(8.0)) };
+                self.button(scene, cx, wb, Rect::new(bx2, by2, b2, bh), "I've Signed In", Act::SignedIn(id.clone()), started, true);
+                y = by2 + bh + m.px(14.0);
+                if let Some(cmd) = ferrum_agent::registry::setup(id).map(|s| s.sign_in_command) {
+                    para(cx, scene, &mut y, &format!("The command is `{cmd}`. Ferrum never sees, stores or forwards your credentials."), th.desc_fg);
+                } else {
+                    para(cx, scene, &mut y, "Ferrum never sees, stores or forwards your credentials.", th.desc_fg);
+                }
+                if let Some(n) = &wb.agent.welcome.note {
+                    para(cx, scene, &mut y, n, th.fg);
+                }
+                self.link(scene, cx, wb, Point::new(x, y), "Choose Another Agent", Act::Back);
+            }
+            Screen::Install(id) => {
+                let name = wb.agent.display_name(id);
+                title(cx, scene, &mut y, &format!("Install {name}"));
+                match ferrum_agent::registry::setup(id) {
+                    Some(setup) => {
+                        para(cx, scene, &mut y, &format!("{name} is not installed on this computer. Install it with its own installer, then check again:"), th.desc_fg);
+                        let code = (m.editor_font - 1.0).max(9.0);
+                        let lines = crate::modal::wrap_detail(setup.install_command, w - m.px(20.0), |t| cx.text().shape(t, FontId::MONO, code, th.fg).width());
+                        let lh = m.px(20.0);
+                        let box_r = Rect::new(x, y, w, lh * lines.len().max(1) as f32 + m.px(14.0));
+                        scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.05)));
+                        scene.border(box_r, 1.0, 3.0, th.widget_border.fade(0.6));
+                        for (k, l) in lines.iter().enumerate() {
+                            let sl = cx.text().shape(l, FontId::MONO, code, th.fg);
+                            scene.draw_text_line(&sl, Point::new(box_r.x + m.px(10.0), box_r.y + m.px(7.0) + lh * k as f32), lh);
+                        }
+                        y = box_r.bottom() + m.px(12.0);
+                        let mut bx = x;
+                        for (label, act, primary) in [
+                            ("Copy Command", Act::Copy(setup.install_command.to_string()), false),
+                            ("Open Install Page", Act::InstallPage(id.clone()), false),
+                            ("Check Again", Act::CheckAgain(id.clone()), true),
+                        ] {
+                            let b = bw(cx, label);
+                            if bx + b > r.right() - pad && bx > x {
+                                bx = x;
+                                y += bh + m.px(8.0);
+                            }
+                            self.button(scene, cx, wb, Rect::new(bx, y, b, bh), label, act, primary, true);
+                            bx += b + m.px(8.0);
+                        }
+                        y += bh + m.px(14.0);
+                        para(cx, scene, &mut y, "Ferrum does not download or run installers.", th.desc_fg);
+                    }
+                    None => {
+                        let hint = wb.agent.entry(id).map(|e| e.install_hint.clone()).unwrap_or_default();
+                        para(cx, scene, &mut y, &format!("{name} was not found on this computer. {hint}"), th.desc_fg);
+                        let b = bw(cx, "Check Again");
+                        self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true, true);
+                        y += bh + m.px(14.0);
+                    }
+                }
+                if let Some(n) = &wb.agent.welcome.note {
+                    para(cx, scene, &mut y, n, th.fg);
+                }
+                self.link(scene, cx, wb, Point::new(x, y), "Choose Another Agent", Act::Back);
+            }
+            Screen::Unusable(id) => {
+                let name = wb.agent.display_name(id);
+                title(cx, scene, &mut y, &format!("{name} cannot be used here"));
+                let why = match super::welcome::row_state(wb, id) {
+                    RowState::NotUsable(w) => ferrum_agent::policy::reveal_text(&w),
+                    _ => String::new(),
+                };
+                para(cx, scene, &mut y, &why, th.desc_fg);
+                let b = bw(cx, "Check Again");
+                self.button(scene, cx, wb, Rect::new(x, y, b, bh), "Check Again", Act::CheckAgain(id.clone()), true, true);
+                y += bh + m.px(14.0);
+                if let Some(n) = &wb.agent.welcome.note {
+                    para(cx, scene, &mut y, n, th.fg);
+                }
+                self.link(scene, cx, wb, Point::new(x, y), "Choose Another Agent", Act::Back);
+            }
         }
-        let br = Rect::new(r.x + pad, y, m.px(110.0), m.px(26.0));
-        self.button(scene, cx, wb, br, "Check Again", Act::Refresh, true, true);
+    }
+
+    /// The top of a chat: the agent and its mode in one plain line, what Ferrum adds in a
+    /// second, and "Learn more" (the full statement). Returns the height used.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_intro(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let sel = wb.agent.selected.clone();
+        let text = format!("{}\n{}", super::intro(wb, &sel), super::INTRO_FERRUM);
+        let st = markdown::Style { th, m: &m, fg: th.desc_fg, default_lang: None };
+        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w);
+        if paint {
+            markdown::paint(scene, &lay, Point::new(at.x, at.y + m.px(6.0)), 0.0, clip);
+            self.link(scene, cx, wb, Point::new(at.x, at.y + m.px(8.0) + lay.height), "Learn more", Act::LearnMore);
+        }
+        m.px(8.0) + lay.height + m.px(20.0) + m.px(10.0)
+    }
+
+    /// The message that is on its way (not with the agent yet), with what it waits for.
+    /// Returns the height used.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pending(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let sel = wb.agent.selected.clone();
+        let Some((text, phase)) = wb.agent.send.pending_for(&sel).map(|(t, p)| (t.to_string(), p)) else { return 0.0 };
+        let st = markdown::Style { th, m: &m, fg: th.fg.fade(0.75), default_lang: None };
+        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w - m.px(16.0));
+        let h = m.px(32.0) + lay.height + m.px(12.0) + m.px(24.0);
+        if paint {
+            let hl = shape_bold(cx, "You", m.ui, th.fg.fade(0.75));
+            scene.draw_text_line(&hl, Point::new(at.x, at.y + m.px(8.0)), m.px(22.0));
+            let bubble = Rect::new(at.x, at.y + m.px(32.0), w, lay.height + m.px(12.0));
+            scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.5));
+            scene.border(bubble, 1.0, 4.0, th.widget_border.fade(0.7));
+            markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
+            let name = wb.agent.display_name(&sel);
+            let what = match phase {
+                super::send::Phase::Gating => "Checking this folder's agent configuration\u{2026}".to_string(),
+                super::send::Phase::Starting => format!("Starting {name}\u{2026}"),
+                _ => "Sending\u{2026}".to_string(),
+            };
+            status_glyph(scene, Rect::new(at.x, bubble.bottom() + m.px(6.0), m.px(14.0), m.px(14.0)), Status::Running, th);
+            let l = fit(cx, &format!("{what} Not sent yet: Stop puts it back in the message box."), m.ui_small + 1.0, th.desc_fg, w - m.px(20.0));
+            scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), bubble.bottom() + m.px(2.0)), m.px(22.0));
+        }
+        h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1327,19 +1584,29 @@ impl ChatView {
         let sel = wb.agent.selected.clone();
         let name = wb.agent.display_name(&sel);
         let Some((_, rt, sid)) = wb.agent.current() else {
-            // agent starting / not started: a hint row
-            let l = fit(cx, &format!("Ask {name} anything about this folder. It starts when you send the first message."), m.ui, th.desc_fg, cw);
-            scene.draw_text_line(&l, Point::new(tr.x + pad, tr.y + m.px(16.0)), m.px(22.0));
+            // no chat yet (the agent starts with the first message): the introduction, the
+            // message on its way, and what happened to earlier attempts
+            let _ = &name;
+            let mut y = tr.y + m.px(4.0);
+            y += self.paint_intro(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
             let extras = wb.agent.extras.get(&super::extras_key(&sel, &format!("~{sel}"))).cloned().unwrap_or_default();
-            let mut y = tr.y + m.px(44.0);
-            for (_, e) in extras {
-                if let Extra::Error(t) | Extra::Notice(t) = e {
-                    let st = markdown::Style { th: &th, m: &m, fg: th.error_fg, default_lang: None };
-                    let lay = markdown::layout(cx, &markdown::plain(&t), &st, cw);
-                    markdown::paint(scene, &lay, Point::new(tr.x + pad, y), 0.0, tr);
-                    y += lay.height + gap;
-                }
+            // the newest few (older attempts scroll out of this short list)
+            let skip = extras.len().saturating_sub(4);
+            for (_, e) in extras.into_iter().skip(skip) {
+                let (t, c) = match e {
+                    Extra::Error(t) => (t, th.error_icon),
+                    Extra::Notice(t) => (t, th.info_icon),
+                    _ => continue,
+                };
+                let st = markdown::Style { th: &th, m: &m, fg: th.fg, default_lang: None };
+                let lay = markdown::layout(cx, &markdown::plain(&t), &st, cw - m.px(24.0));
+                let rr = Rect::new(tr.x + pad, y + m.px(2.0), cw, lay.height + m.px(8.0));
+                scene.fill_rounded(rr, 3.0, c.fade(0.12));
+                scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
+                markdown::paint(scene, &lay, Point::new(rr.x + m.px(12.0), rr.y + m.px(4.0)), 0.0, tr);
+                y += rr.h + gap;
             }
+            self.paint_pending(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
             self.content_h = 0.0;
             return;
         };
@@ -1354,7 +1621,7 @@ impl ChatView {
         let Some(sess) = rt.session(&sid) else { return };
         let extras = wb.agent.extras.get(&super::extras_key(&sel, &sid)).cloned().unwrap_or_default();
         let running = rt.running_turn().is_some_and(|t| t.session == sid);
-        let caps = super::caps(wb, &sel);
+        let has_pending = wb.agent.send.pending_for(&sel).is_some();
         // Rows: (kind, height) computed first (heights cached), then painted when visible.
         enum Row {
             Banner,
@@ -1363,6 +1630,8 @@ impl ChatView {
             Extra(Extra),
             Plan,
             Working,
+            /// The message on its way (not with the agent yet).
+            Pending,
         }
         // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
         // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
@@ -1409,6 +1678,9 @@ impl ChatView {
         if running {
             rows.push(Row::Working);
         }
+        if has_pending {
+            rows.push(Row::Pending);
+        }
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
@@ -1418,11 +1690,8 @@ impl ChatView {
         for (ri, r) in rows.iter().enumerate() {
             let h = match r {
                 Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
-                Row::Caps => {
-                    let l = self.md(cx, wb, (format!("caps:{sel}"), 0), &caps.summary, cw, th.desc_fg, true);
-                    laid.insert(ri, l.clone());
-                    Self::md_height(&l, gap, code_pad) + m.px(12.0)
-                }
+                Row::Caps => self.paint_intro(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
+                Row::Pending => self.paint_pending(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
                 Row::Item(i) => match &sess.transcript[*i] {
                     TranscriptItem::User(t) => {
                         prev_agent = false;
@@ -1529,9 +1798,10 @@ impl ChatView {
                         }
                     }
                     Row::Caps => {
-                        if let Some(l) = laid.get(&ri) {
-                            Self::paint_md(scene, wb, l, x, y + m.px(6.0), cw, gap, code_pad, tr);
-                        }
+                        self.paint_intro(wb, scene, cx, Point::new(x, y), cw, tr, true);
+                    }
+                    Row::Pending => {
+                        self.paint_pending(wb, scene, cx, Point::new(x, y), cw, tr, true);
                     }
                     Row::Item(i) => match &sess.transcript[*i] {
                         TranscriptItem::User(_) => {
@@ -2182,7 +2452,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             _ => blocks.push(json!({"type": "resource_link", "uri": uri, "name": a.label})),
         }
     }
-    match super::submit(wb, &text, blocks) {
+    match super::submit_with(wb, &text, blocks, v.attachments.clone()) {
         Ok(()) => {
             v.history.retain(|h| *h != text);
             v.history.push(text);
@@ -2192,8 +2462,15 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             v.stick_bottom = true;
         }
         Err(e) => {
+            // The text is still in the input box. "Wait a moment" is said once, quietly;
+            // everything else is an error.
             let sel = wb.agent.selected.clone();
-            super::push_extra(wb, &sel, Extra::Error(e));
+            let wait = e == super::send::BUSY || e.contains("is still working on your previous message");
+            let key = super::extras_key(&sel, &wb.agent.conns.get(&sel).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{sel}")));
+            let said = wb.agent.extras.get(&key).and_then(|x| x.last()).is_some_and(|(_, x)| matches!(x, Extra::Notice(t) | Extra::Error(t) if *t == e));
+            if !said {
+                super::push_extra(wb, &sel, if wait { Extra::Notice(e) } else { Extra::Error(e) });
+            }
         }
     }
     cx.request_redraw();
@@ -2348,6 +2625,37 @@ pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let att = Attachment { label, path, lines: Some(a..z + 1), text };
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
     super::open_chat(wb, cx);
+}
+
+/// "Learn more": the full statement of what Ferrum does and does not control, what the
+/// chosen agent does in its current mode, and where the settings are, as a read-only page
+/// in the editor (nothing of it is shortened).
+pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
+    let sel = wb.agent.selected.clone();
+    let name = wb.agent.display_name(&sel);
+    let caps = super::caps(wb, &sel);
+    let notes: Vec<String> = wb.agent.entry(&sel).map(|e| e.quirks.notes.iter().map(|n| format!("- {n}")).collect()).unwrap_or_default();
+    let mut text = String::new();
+    text.push_str("About agents in Ferrum\n======================\n\n");
+    text.push_str("What Ferrum does and does not control\n-------------------------------------\n\n");
+    text.push_str(&PLAIN_STATEMENT.replace(". ", ".\n"));
+    text.push_str(&format!("\n\n{name} in this chat\n{}\n\n", "-".repeat(name.chars().count() + 13)));
+    text.push_str(&format!("{}\n{}\n\n", super::intro(wb, &sel), super::INTRO_FERRUM));
+    text.push_str(&caps.summary.replace(". ", ".\n"));
+    if !notes.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&notes.join("\n"));
+    }
+    text.push_str("\n\nThis folder's own agent configuration\n-------------------------------------\n\n");
+    text.push_str("A folder can ship configuration for agents (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/).\nBefore every start of an agent Ferrum checks it and, when there is any, shows what it found and asks.\nClaude Code through Ferrum starts without the folder's settings, MCP servers and hooks; the user setting\n`ferrum.agent.claude.projectSettings: true` loads them (and hooks).\nInstruction files may still be read by the agent.\n");
+    text.push_str("\nSettings (user settings only; a folder cannot set them)\n-------------------------------------------------------\n\n");
+    text.push_str("ferrum.agent.enabled            turn agents off\nferrum.agent.defaultAgent       the agent you chose (Chat: Choose Agent... changes it)\nferrum.agent.agents.<id>.mode   the mode an agent starts in\nferrum.agent.claude.projectSettings   load this folder's Claude Code settings, MCP servers and hooks\nferrum.agent.customAgents       your own ACP agents\n");
+    let id = wb.docs.open_virtual("agent-about", "About Agents in Ferrum", "Read-only");
+    let _ = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), crate::docs::bus::EditOrigin::Virtual);
+    wb.docs.mark_clean(id);
+    wb.open_doc(cx, id, OpenOptions { preview: false, focus: true, ..Default::default() });
+    wb.agent.learn_more_opened += 1;
+    cx.request_redraw();
 }
 
 pub fn dump_view(wb: &Workbench) -> Value {

@@ -17,8 +17,10 @@ pub mod guard;
 pub mod host;
 pub mod inline;
 pub mod review;
+pub mod send;
 pub mod settings;
 mod status;
+pub mod welcome;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,7 +168,7 @@ pub struct AgentService {
     pub settings: AgentSettings,
     pub entries: Vec<AgentEntry>,
     pub avail: BTreeMap<String, Avail>,
-    detect_rx: Option<Receiver<Vec<(String, Detection)>>>,
+    detect_rx: Option<Receiver<Vec<Detected>>>,
     pub detect_runs: u64,
     pub conns: BTreeMap<String, Conn>,
     /// The agent picked in the chat.
@@ -229,6 +231,62 @@ pub struct AgentService {
     /// when, how): a turn's Review attributes such a change with certainty when the file
     /// still has exactly that stamp.
     pub saves: std::collections::VecDeque<SavedByFerrum>,
+    /// The message on its way to the agent and its phase (see `send.rs`).
+    pub send: send::Outbox,
+    /// The first-run flow (see `welcome.rs`).
+    pub welcome: welcome::Welcome,
+    /// Installed agents this window cannot start, with the reason (an installed `claude`
+    /// that lacks the launch limits): found by the detection thread, shown by the welcome.
+    pub unsupported: BTreeMap<String, String>,
+    /// Commands Ferrum started in a terminal tab that exited: (tag, exit code).
+    pub task_exits: Vec<(String, Option<i32>)>,
+    /// "Learn more" pages opened (tests, diagnostics).
+    pub learn_more_opened: u64,
+}
+
+/// One agent's detection result: (id, what was found, why it cannot be started here).
+type Detected = (String, Detection, Option<String>);
+
+/// Why agents cannot run in this window at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// `ferrum.agent.enabled` is false.
+    Off,
+    NoFolder,
+    /// A WSL window (no remote spawn yet).
+    Wsl,
+    /// Restricted Mode: the folder is not trusted.
+    Restricted,
+}
+
+impl Unavailable {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Unavailable::Off => "off",
+            Unavailable::NoFolder => "noFolder",
+            Unavailable::Wsl => "wsl",
+            Unavailable::Restricted => "restricted",
+        }
+    }
+
+    /// A short title and the explanation.
+    pub fn text(&self) -> (&'static str, &'static str) {
+        match self {
+            Unavailable::Off => ("Agents are turned off", "Agents are turned off (`ferrum.agent.enabled` is false in your user settings)."),
+            Unavailable::NoFolder => (
+                "Open a folder to chat with an agent",
+                "Open a folder to work with an agent. The agent starts in that folder, but it reads, writes and runs commands with your user's permissions anywhere your account can reach.",
+            ),
+            Unavailable::Wsl => (
+                "Agents are not available in a WSL window yet",
+                "Agents are not available in a WSL window yet: an agent started here would run on Windows and see Windows paths, not the distribution's files and login. Reopen the folder from a Linux window (or use the agent in the distribution's terminal).",
+            ),
+            Unavailable::Restricted => (
+                "Agents need a trusted folder",
+                "Agents need a trusted folder, and this one is in Restricted Mode. An agent reads, changes and runs code in the folder it works in: trust the folder first if you trust its authors.",
+            ),
+        }
+    }
 }
 
 /// One write of Ferrum's save pipeline.
@@ -288,6 +346,11 @@ impl Default for AgentService {
             next_conn_seq: 1,
             wake_events_max: 0,
             saves: std::collections::VecDeque::new(),
+            send: Default::default(),
+            welcome: Default::default(),
+            unsupported: BTreeMap::new(),
+            task_exits: Vec::new(),
+            learn_more_opened: 0,
         }
     }
 }
@@ -359,23 +422,23 @@ pub fn reload_settings(wb: &mut Workbench) {
 // ---------------------------------------------------------------- availability
 
 /// Why agents cannot run in this window at all (no folder, Restricted Mode, WSL, off).
-pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
+pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
     if !wb.agent.settings.enabled {
-        return Some("Agents are turned off (`ferrum.agent.enabled` is false in your user settings).".into());
+        return Some(Unavailable::Off);
     }
-    let Some(ws) = wb.workspace.as_ref() else {
-        return Some("Open a folder to work with an agent. The agent starts in that folder, but it reads, writes and runs commands with your user's permissions anywhere your account can reach.".into());
-    };
+    let Some(ws) = wb.workspace.as_ref() else { return Some(Unavailable::NoFolder) };
     if ws.root.is_remote() {
-        return Some(
-            "Agents are not available in a WSL window yet: an agent started here would run on Windows and see Windows paths, not the distribution's files and login. Reopen the folder from a Linux window (or use the agent in the distribution's terminal)."
-                .into(),
-        );
+        return Some(Unavailable::Wsl);
     }
     if !wb.is_trusted() {
-        return Some("Agents are disabled in Restricted Mode. An agent reads, changes and runs code in this folder; trust the folder first (Manage Workspace Trust) if you trust its authors.".into());
+        return Some(Unavailable::Restricted);
     }
     None
+}
+
+/// [`unavailable`] as the sentence shown to the user.
+pub fn unavailable_reason(wb: &Workbench) -> Option<String> {
+    unavailable(wb).map(|u| u.text().1.to_string())
 }
 
 /// Start detection (once; `force` re-runs it). Runs on a short-lived thread. Never in a
@@ -391,12 +454,29 @@ pub fn ensure_detect(wb: &mut Workbench, force: bool) {
     for e in &entries {
         wb.agent.avail.insert(e.id.clone(), Avail::Detecting);
     }
+    // The Claude bridge refuses an installed `claude` that lacks the launch limits: found
+    // here too (its `--help`, in the user's home, on this thread) so the welcome can say so.
+    let claude_limits: BTreeMap<String, registry::LaunchLimits> = entries
+        .iter()
+        .filter(|e| matches!(e.kind, registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }))
+        .map(|e| (e.id.clone(), wb.agent.settings.claude_options(&e.id).limits))
+        .collect();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     wb.agent.detect_rx = Some(rx);
     wb.agent.detect_runs += 1;
     let spawned = std::thread::Builder::new().name("ferrum-agent-detect".into()).spawn(move || {
-        let out: Vec<(String, Detection)> = entries.iter().map(|e| (e.id.clone(), registry::detect(e, &roots, &registry::resolve_program, &registry::StdRunner))).collect();
+        let out: Vec<Detected> = entries
+            .iter()
+            .map(|e| {
+                let d = registry::detect(e, &roots, &registry::resolve_program, &registry::StdRunner);
+                let unsupported = match (&d.installed, claude_limits.get(&e.id)) {
+                    (Installed::Yes { program }, Some(limits)) => ferrum_agent::bridge::claude::limits_probe_blocking(program, limits).err(),
+                    _ => None,
+                };
+                (e.id.clone(), d, unsupported)
+            })
+            .collect();
         let _ = tx.send(out);
         waker();
     });
@@ -573,8 +653,23 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.review.invalidate();
     // What was detected belongs to the old folder / trust state.
     wb.agent.avail.clear();
+    wb.agent.unsupported.clear();
     wb.agent.detect_rx = None;
+    // The message on its way is dropped with the rest (a caller that stays in the same
+    // folder puts it back into the input box: `stop_keeping_message`).
+    wb.agent.send = Default::default();
+    let w = &mut wb.agent.welcome;
+    (w.step, w.note, w.proceed, w.signing_in) = (None, None, None, None);
     wb.agent.chat_dirty = true;
+}
+
+/// [`stop_all`] for a change that keeps the folder (trust, availability): a message that
+/// was on its way goes back into the input box instead of being lost.
+fn stop_keeping_message(wb: &mut Workbench, why: &str) {
+    let held = wb.agent.send.phase().holds_message();
+    let back = wb.agent.send.message.take().filter(|_| held).map(|m| (m.text, m.attachments)).or(wb.agent.send.restore.take());
+    stop_all(wb, why);
+    wb.agent.send.restore = back;
 }
 
 /// Quit, step 1: close every agent's stdin now (they stop while the rest shuts down).
@@ -603,7 +698,7 @@ pub fn finish_shutdown(rts: Vec<AgentRuntime>, deadline: std::time::Instant) {
 pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
     // Either way the per-folder agent state starts over (nothing decided or queued under
     // the other trust state carries over).
-    stop_all(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
+    stop_keeping_message(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
     sync_trust(wb);
 }
 
@@ -734,34 +829,62 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
 /// Submit a prompt from the chat input. `blocks`: attached context (resource links /
 /// embedded resources).
 pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), String> {
+    submit_with(wb, text, blocks, Vec::new())
+}
+
+/// [`submit`] with the attachments the blocks were made from (they come back into the
+/// input box with the text when the message cannot be sent). `Err`: nothing was taken, the
+/// text is still in the input box.
+pub fn submit_with(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachments: Vec<chat::Attachment>) -> Result<(), String> {
     let id = wb.agent.selected.clone();
     if text.trim().is_empty() {
         return Ok(());
     }
-    if let Err(e) = start(wb, &id) {
+    send::allowed(wb, &id)?;
+    let message = send::Message { agent: id.clone(), text: text.to_string(), blocks: blocks.clone(), attachments };
+    if !send::begin(wb, message, false) {
+        return Err(send::BUSY.into());
+    }
+    match drive(wb, &id, text, blocks) {
+        Ok(()) => {
+            send::reconcile(wb);
+            Ok(())
+        }
+        Err(e) => {
+            // an immediate failure: the text never left the input box
+            send::abandon(wb);
+            Err(e)
+        }
+    }
+}
+
+/// Move the message on its way one step further: the configuration gate, the process, the
+/// session, the prompt. `Err`: this attempt is over (the caller restores the message).
+fn drive(wb: &mut Workbench, id: &str, text: &str, blocks: Vec<Value>) -> Result<(), String> {
+    if let Err(e) = start(wb, id) {
         if e.starts_with(guard::GATE_PENDING) {
             // sent once the user decided about the folder's agent configuration
             wb.agent.project.queued = Some((text.to_string(), blocks));
-            wb.agent.chat_dirty = true;
+            send::on(wb, send::Event::GateWaits, None);
             return Ok(());
         }
         return Err(e);
     }
-    let c = wb.agent.conns.get_mut(&id).ok_or("the agent is not running")?;
+    send::on(wb, send::Event::GatePassed, None);
+    let c = wb.agent.conns.get_mut(id).ok_or("the agent is not running")?;
     if let Some(e) = &c.exited {
         return Err(e.clone());
     }
     match c.session.clone() {
         Some(sid) if c.ready => {
-            let r = guard::send_prompt(wb, &id, &sid, text.to_string(), blocks);
-            wb.agent.chat_dirty = true;
-            r
+            send::on(wb, send::Event::SessionReady, None);
+            guard::send_prompt(wb, id, &sid, text.to_string(), blocks)
         }
         _ => {
             c.queued = Some((text.to_string(), blocks));
             let need = c.ready && !c.creating_session;
             if need {
-                create_session(wb, &id);
+                create_session(wb, id)?;
             }
             wb.agent.chat_dirty = true;
             Ok(())
@@ -769,23 +892,42 @@ pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), 
     }
 }
 
-fn create_session(wb: &mut Workbench, id: &str) {
+/// The user's decision about the folder's configuration (or a fresh scan with nothing to
+/// ask) lets the waiting message go on. A failure puts it back into the input box.
+pub(crate) fn resume(wb: &mut Workbench, text: String, blocks: Vec<Value>) {
+    let id = wb.agent.send.message.as_ref().map(|m| m.agent.clone()).unwrap_or_else(|| wb.agent.selected.clone());
+    if wb.agent.send.message.is_none() {
+        // a message that waited without being recorded (not expected): recorded now, so a
+        // failure still returns it to the input box
+        wb.agent.send.machine = Default::default();
+        send::begin(wb, send::Message { agent: id.clone(), text: text.clone(), blocks: blocks.clone(), attachments: Vec::new() }, false);
+    }
+    if let Err(e) = drive(wb, &id, &text, blocks) {
+        push_extra(wb, &id, Extra::Error(e));
+        send::on(wb, send::Event::StartFailed, None);
+    }
+}
+
+fn create_session(wb: &mut Workbench, id: &str) -> Result<(), String> {
     if root(wb).is_none() || wb.agent.rt(id).is_none() {
-        return;
+        return Err("the agent is not running".into());
     }
-    match guard::new_session(wb, id, Purpose::Chat) {
-        Ok(()) => {
-            if let Some(c) = wb.agent.conns.get_mut(id) {
-                c.creating_session = true;
-            }
-        }
-        Err(e) => push_extra(wb, id, Extra::Error(e)),
+    guard::new_session(wb, id, Purpose::Chat)?;
+    if let Some(c) = wb.agent.conns.get_mut(id) {
+        c.creating_session = true;
     }
+    Ok(())
 }
 
 /// Stop the selected agent's running turn (Escape / Stop button / Agent: Stop).
 pub fn cancel(wb: &mut Workbench) -> bool {
     let id = wb.agent.selected.clone();
+    // A message that is not with the agent yet: the attempt ends, the text is back in the
+    // input box (the process that was starting keeps starting; nothing is sent).
+    if wb.agent.send.phase().holds_message() {
+        send::on(wb, send::Event::Cancel, None);
+        return true;
+    }
     let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return false };
     let running = wb.agent.rt(&id).is_some_and(|rt| rt.running_turn().is_some_and(|t| t.session == sid));
     if !running {
@@ -873,7 +1015,39 @@ pub struct Caps {
     pub gated: bool,
     /// The mode lets the agent edit files at all.
     pub can_edit: bool,
+    /// The full explanation (shown by "Learn more").
     pub summary: String,
+}
+
+/// The second line of every chat's introduction.
+pub const INTRO_FERRUM: &str = "Ferrum shows what it does and lets you review or undo its changes.";
+
+/// The first line of a chat's introduction: the agent, its mode, and the one thing that
+/// matters about that mode, in plain words. The full statement is [`Caps::summary`].
+pub fn intro(wb: &Workbench, id: &str) -> String {
+    let e = wb.agent.entry(id);
+    let name = e.map(|e| e.display_name.clone()).unwrap_or_else(|| id.to_string());
+    if e.is_some_and(|e| e.quirks.uses_client_fs) {
+        return format!("{name} \u{2014} its edits arrive in your editor as unsaved changes, and you can pause it before any action.");
+    }
+    let sess = wb.agent.conns.get(id).and_then(|c| c.rt.as_ref().zip(c.session.as_ref())).and_then(|(rt, s)| rt.session(s));
+    let mode = sess.and_then(|s| s.mode.clone()).or_else(|| wb.agent.settings.mode_for(id)).or_else(|| e.and_then(|e| e.quirks.preferred_mode.clone()));
+    let shown = |m: &str| -> String {
+        let n = sess.and_then(|s| s.mode_names.iter().find(|(i, _)| i == m).map(|(_, n)| n.clone())).unwrap_or_else(|| m.to_string());
+        ferrum_agent::policy::reveal(&n)
+    };
+    let native_codex = id == "codex" && e.is_some_and(|e| matches!(e.kind, registry::AgentKind::Native { .. }));
+    match (id, mode.as_deref()) {
+        ("claude-code", Some("default") | None) => "Claude Code \u{00b7} Ask mode \u{2014} it asks before editing files or running commands.".into(),
+        ("claude-code", Some("plan")) => "Claude Code \u{00b7} Plan mode \u{2014} it reads and plans, and changes nothing.".into(),
+        ("claude-code", Some(m)) => format!("Claude Code \u{00b7} {} mode \u{2014} it may act WITHOUT asking you. Only Stop interrupts it.", shown(m)),
+        ("codex", Some("read-only")) if native_codex => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands, and asks before anything else.".into(),
+        ("codex", Some("auto-edit")) if native_codex => "Codex \u{00b7} Auto-edit mode \u{2014} it edits files and runs sandboxed commands WITHOUT asking you.".into(),
+        ("codex", _) if native_codex => "Codex \u{00b7} Ask mode \u{2014} it asks before editing files or running commands that could change something.".into(),
+        ("codex", Some("read-only") | None) => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands without asking, and cannot edit.".into(),
+        ("codex", Some(m)) => format!("Codex \u{00b7} {} mode \u{2014} it edits and runs commands WITHOUT asking you. Only Stop interrupts it.", shown(m)),
+        _ => format!("{name} \u{2014} it works on the files itself."),
+    }
 }
 
 pub fn caps(wb: &Workbench, id: &str) -> Caps {
@@ -977,18 +1151,26 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut visible = false;
     if !wb.agent.conns.is_empty() {
         if unavailable_reason(wb).is_some() {
-            stop_all(wb, "agents became unavailable in this window");
+            stop_keeping_message(wb, "agents became unavailable in this window");
         } else {
             sync_trust(wb);
         }
+    }
+    for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
+        welcome::task_exited(wb, &tag, code);
     }
     if let Some(rx) = &wb.agent.detect_rx
         && let Ok(results) = rx.try_recv()
     {
         wb.agent.detect_rx = None;
-        for (id, d) in results {
+        for (id, d, unsupported) in results {
+            match unsupported {
+                Some(why) => wb.agent.unsupported.insert(id.clone(), why),
+                None => wb.agent.unsupported.remove(&id),
+            };
             wb.agent.avail.insert(id, avail_of(d));
         }
+        welcome::detected(wb);
         wb.agent.chat_dirty = true;
     }
     let ids: Vec<String> = wb.agent.conns.keys().cloned().collect();
@@ -1050,6 +1232,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         wb.agent.decor_dirty = false;
         visible |= follow::refresh_decor(wb);
     }
+    send::reconcile(wb);
     status::update(wb, cx);
     if wb.agent.chat_dirty {
         if chat_visible(wb) {
@@ -1242,15 +1425,22 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     c.ready = true;
                 }
                 let queued = wb.agent.conns.get(id).is_some_and(|c| c.queued.is_some() || c.session.is_none());
-                if queued {
-                    create_session(wb, id);
+                if queued && let Err(e) = create_session(wb, id) {
+                    // no session: a message that waited for it comes back
+                    let waiting = wb.agent.conns.get_mut(id).is_some_and(|c| c.queued.take().is_some());
+                    push_extra(wb, id, Extra::Error(e));
+                    if waiting {
+                        send::on_agent(wb, id, send::Event::StartFailed, Some(NOT_SENT.into()));
+                    }
                 }
             }
             RuntimeEvent::Failed(e) => {
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.exited = Some(e.clone());
+                    c.creating_session = false;
                 }
                 push_extra(wb, id, Extra::Error(e));
+                send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
             }
             RuntimeEvent::SessionReady { session } => {
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
@@ -1287,6 +1477,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                             c.held = Some((text, blocks));
                             c.held_mode = reported;
                         }
+                        send::on_agent(wb, id, send::Event::Held, None);
                         let (wanted, mode) = (ferrum_agent::policy::reveal(&wanted), ferrum_agent::policy::reveal(&mode));
                         push_extra(
                             wb,
@@ -1296,6 +1487,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                             )),
                         );
                     } else {
+                        send::on_agent(wb, id, send::Event::SessionReady, None);
                         send_queued(wb, id, &session, text, blocks);
                     }
                 }
@@ -1310,7 +1502,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 if error.contains(ferrum_agent::project_config::GATE_CHANGED) {
                     // The bridge refused to start a process: ask again; the message is
                     // sent after the decision.
-                    push_extra(wb, id, Extra::Notice(format!("{} Ferrum shows it again before anything starts.", ferrum_agent::project_config::GATE_CHANGED)));
+                    let name = wb.agent.display_name(id);
+                    push_extra(wb, id, Extra::Notice(format!("This folder's agent configuration is not the one you accepted, so Ferrum asks you again before it starts {name}.")));
                     if wb.agent.inline.pending && queued.is_none() {
                         inline::failed(wb, id, "Not started: this folder's agent configuration changed. Send again to review it.");
                     }
@@ -1319,6 +1512,9 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 inline::failed(wb, id, &error);
                 push_extra(wb, id, Extra::Error(error));
+                if queued.is_some() {
+                    send::on_agent(wb, id, send::Event::StartFailed, Some(NOT_SENT.into()));
+                }
             }
             RuntimeEvent::TurnStarted { turn, .. } => {
                 wb.agent.follow.turn_started(turn);
@@ -1341,7 +1537,23 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     (Some(ferrum_agent::protocol::StopReason::Other(o)), _) => (format!("Stopped: {o}"), false),
                     (None, None) => ("Done".to_string(), true),
                 };
+                send::on_agent(wb, id, send::Event::TurnEnded, None);
                 if error.as_deref().is_some_and(|e| e.contains(ferrum_agent::project_config::GATE_CHANGED)) {
+                    // The agent process was not restarted for this prompt: the message was
+                    // not delivered. It goes back into the input box; the configuration is
+                    // shown again, and the user sends it after deciding.
+                    let text = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| {
+                        s.transcript.iter().rev().find_map(|t| if let ferrum_agent::runtime::TranscriptItem::User(u) = t { Some(u.clone()) } else { None })
+                    });
+                    if let Some(t) = text
+                        && wb.agent.send.restore.is_none()
+                        && !wb.agent.send.phase().holds_message()
+                    {
+                        wb.agent.send.restore = Some((t, Vec::new()));
+                        wb.agent.send.restored += 1;
+                    }
+                    let name = wb.agent.display_name(id);
+                    push_extra(wb, id, Extra::Notice(format!("{name} was not restarted because this folder's agent configuration is not the one you accepted. Your message was not delivered and is back in the message box.")));
                     guard::regate(wb, id, None);
                 }
                 wb.agent.turn_ended_ms = Some(ferrum_agent::util::now_ms());
@@ -1372,7 +1584,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     c.mode_refused = None;
                     c.held_mode = None;
                     if let Some((text, blocks)) = c.held.take() {
-                        send_queued(wb, id, &session, text, blocks);
+                        send_released(wb, id, &session, text, blocks);
                     }
                 }
                 wb.agent.chat_dirty = true;
@@ -1459,16 +1671,39 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 inline::failed(wb, id, &msg);
                 push_extra(wb, id, Extra::Error(msg));
+                if let Some(c) = wb.agent.conns.get_mut(id) {
+                    c.creating_session = false;
+                    c.creating_inline = false;
+                }
+                send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
                 wb.agent.terms.kill_all();
             }
         }
     }
 }
 
+/// What the chat says when a message that was on its way comes back.
+pub const NOT_SENT: &str = "Your message was not sent. It is back in the message box.";
+
 fn send_queued(wb: &mut Workbench, id: &str, session: &str, text: String, blocks: Vec<Value>) {
     if let Err(e) = guard::send_prompt(wb, id, session, text, blocks) {
         push_extra(wb, id, Extra::Error(e));
+        send::on_agent(wb, id, send::Event::PromptFailed, None);
     }
+}
+
+/// A held message the user released (a mode picked and confirmed, or Send Held Message):
+/// it is on its way like any other. With another message already on its way it stays held.
+fn send_released(wb: &mut Workbench, id: &str, session: &str, text: String, blocks: Vec<Value>) {
+    let message = send::Message { agent: id.to_string(), text: text.clone(), blocks: blocks.clone(), attachments: Vec::new() };
+    if !send::begin(wb, message, true) {
+        if let Some(c) = wb.agent.conns.get_mut(id) {
+            c.held = Some((text, blocks));
+        }
+        push_extra(wb, id, Extra::Notice("Your previous message is still being sent. The held message stays held: release it again when the first is on its way.".into()));
+        return;
+    }
+    send_queued(wb, id, session, text, blocks);
 }
 
 /// Send a chat prompt now (`guard::send_prompt` calls this once the folder snapshot that
@@ -1481,13 +1716,15 @@ pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str
             if let Some(m) = before {
                 guard::note_before(wb, id, turn, m);
             }
+            // the message the user's once-only decision was for is with the agent
+            if let Some(g) = wb.agent.gates.get(id) {
+                g.message_sent();
+            }
+            send::on_agent(wb, id, send::Event::PromptSent, None);
             wb.agent.chat_dirty = true;
             Ok(())
         }
-        Err(e) => {
-            push_extra(wb, id, Extra::Error(e.clone()));
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1517,7 +1754,7 @@ pub fn send_held(wb: &mut Workbench) {
     c.mode_refused = None;
     c.release_held = None;
     c.held_mode = None;
-    send_queued(wb, &id, &sid, text, blocks);
+    send_released(wb, &id, &sid, text, blocks);
 }
 
 /// A chat turn ended: context audit, review data, follow / presence dimming.
@@ -1586,6 +1823,23 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.chooseAgent", "Choose Agent...", |wb, cx, _| welcome::reopen(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.learnMore", "Learn More About Agents in Ferrum", |wb, cx, _| chat::learn_more(wb, cx)).category("Chat"));
+    c.register(
+        Command::new("agent.test.welcome", "Welcome Action (test)", |wb, cx, a| {
+            // Scripted tests: the welcome's actions by name (the view's buttons call the same functions).
+            let id = a.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
+            match a.get("do").and_then(Value::as_str).unwrap_or("") {
+                "pick" => welcome::pick(wb, &id),
+                "signIn" => welcome::sign_in(wb, cx, &id),
+                "signedIn" | "checkAgain" => welcome::check_again(wb, &id),
+                "installPage" => welcome::open_install_page(wb, &id),
+                "back" => welcome::back(wb),
+                _ => {}
+            }
+        })
+        .test_only(),
+    );
     c.register(Command::new("workbench.action.chat.selectMode", "Select Mode...", |wb, cx, _| chat::pick_mode(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectModel", "Select Model...", |wb, cx, _| chat::pick_model(wb, cx)).category("Chat"));
     c.register(
@@ -1794,6 +2048,12 @@ pub fn dump(wb: &Workbench) -> Value {
             "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
         }),
         "turnsStarted": a.turns_started,
+        "send": send::dump(wb),
+        "welcome": welcome::dump(wb),
+        "unavailableKind": unavailable(wb).map(|u| u.name()),
+        "unsupported": a.unsupported,
+        "intro": a.entries.iter().map(|e| (e.id.clone(), Value::from(intro(wb, &e.id)))).collect::<serde_json::Map<String, Value>>(),
+        "learnMoreOpened": a.learn_more_opened,
         "threadsAlive": a.conns.len(),
         // Threads of this process that belong to agents (Linux; read only when dumped).
         "agentThreads": std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("acp-") || c.starts_with("ferrum-agent"))).count()).unwrap_or(0),

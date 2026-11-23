@@ -59,6 +59,16 @@ impl ProjectGate {
     pub fn busy(&self) -> bool {
         self.job.is_some() || self.asking
     }
+
+    /// The start attempt the scan was for is over (cancelled, failed): its scan (running
+    /// or finished) is forgotten, so the next attempt scans afresh, and a decision that
+    /// was not used yet is not kept for a later start. A dialog that is up stays.
+    pub fn forget_attempt(&mut self) {
+        self.job = None;
+        self.cfg = None;
+        self.pass_once = None;
+        self.queued = None;
+    }
 }
 
 fn decisions_file() -> PathBuf {
@@ -189,9 +199,101 @@ fn claude_probe_input(wb: &Workbench, id: &str) -> Option<(PathBuf, ferrum_agent
     Some((program, wb.agent.settings.claude_options(id).limits))
 }
 
+/// The dialog in its short form: the one-line message, at most three lines that matter for
+/// the decision (what Ferrum's launch limits keep out / what is loaded, what may still be
+/// read, what could not be checked), one plain sentence about being asked again, and
+/// behind "Show Details" every file with what it does and what this agent does with it,
+/// every item that was not checked, and the full statement about the launch.
+pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: Option<bool>) -> (String, crate::modal::Summary) {
+    use crate::modal::{DetailRow, Tone};
+    use ferrum_agent::project_config::Use;
+    let message = format!("This folder contains agent configuration that {name} may use.");
+    let group = |u: Use| -> Option<(String, usize)> {
+        let found: Vec<&project_config::Finding> = cfg.findings.iter().filter(|f| project_config::use_of(family, f.kind) == u).collect();
+        if found.is_empty() {
+            return None;
+        }
+        // always in the same order, whatever the files' order
+        const ORDER: [&str; 7] = ["project settings", "hooks", "MCP servers", "instruction files", "commands, agents and skills", "Codex configuration", "agent files"];
+        let kinds: Vec<&'static str> = ORDER.into_iter().filter(|k| found.iter().any(|f| f.kind.plain() == *k)).collect();
+        Some((kinds.join(", "), found.len()))
+    };
+    let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    let mut bullets: Vec<(String, Tone)> = Vec::new();
+    if let Some((kinds, n)) = group(Use::Applies) {
+        // nothing keeps these out: the most important line
+        let verb = if matches!(family, Family::CodexBridge) { "Read by" } else { "Loaded by" };
+        bullets.push((format!("{verb} {name}: {kinds} ({}). They can approve actions and run commands for you.", files(n)), Tone::Warning));
+    }
+    if let Some((kinds, n)) = group(Use::NotLoaded) {
+        bullets.push((format!("Not loaded: {kinds} ({})", files(n)), Tone::Normal));
+    }
+    if let Some((kinds, n)) = group(Use::May) {
+        bullets.push((format!("{name} may still read: {kinds} ({})", files(n)), Tone::Normal));
+    }
+    let unchecked = cfg.failures.len() + usize::from(cfg.walk_stopped.is_some());
+    if unchecked > 0 {
+        bullets.truncate(2);
+        bullets.push((format!("Could not check: {unchecked} item{}", if unchecked == 1 { "" } else { "s" }), Tone::Warning));
+    } else if bullets.len() < 3
+        && let Some((kinds, n)) = group(Use::OtherAgent)
+    {
+        bullets.push((format!("For another agent: {kinds} ({})", files(n)), Tone::Muted));
+    } else if bullets.len() < 3 && !cfg.skipped.is_empty() {
+        let n = cfg.skipped.len();
+        bullets.push((format!("Not searched: {n} dependency or build folder{}", if n == 1 { "" } else { "s" }), Tone::Muted));
+    }
+    bullets.truncate(3);
+    let closed = cfg.key.is_none();
+    let footer = if closed { "Ferrum will ask again next time because some items could not be checked." } else { "Ferrum asks again only if these files change." };
+    // ---- details: nothing the long form said is dropped
+    let mut rows: Vec<DetailRow> = Vec::new();
+    for f in &cfg.findings {
+        let tag = match project_config::use_of(family, f.kind) {
+            Use::NotLoaded => ("Not loaded", Tone::Good),
+            Use::Applies => ("Loaded", Tone::Warning),
+            Use::May => ("May be read", Tone::Normal),
+            Use::OtherAgent => ("Another agent's", Tone::Muted),
+        };
+        let head = if f.outside { format!("{} (outside this folder, also read by the agent)", f.file) } else { f.file.clone() };
+        rows.push(DetailRow::head(head, Some(tag)));
+        for l in &f.lines {
+            rows.push(DetailRow::line(l.clone(), Tone::Muted));
+        }
+    }
+    for f in &cfg.failures {
+        rows.push(DetailRow::head(f.clone(), Some(("Not checked", Tone::Warning))));
+    }
+    if let Some(w) = &cfg.walk_stopped {
+        rows.push(DetailRow::head(w.clone(), Some(("Not checked", Tone::Warning))));
+    }
+    if let Some((what, why)) = cfg.skipped_note() {
+        let mut c = what.chars();
+        let what = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+        rows.push(DetailRow::head(what, Some(("Not searched", Tone::Muted))));
+        rows.push(DetailRow::line(why, Tone::Muted));
+    }
+    rows.push(DetailRow::para(""));
+    for p in agent_sentences(name, family, cfg, verified) {
+        rows.push(DetailRow::para(p));
+    }
+    rows.push(DetailRow::para("Start the agent only if you have read these files and trust them."));
+    rows.push(DetailRow::para(if closed {
+        "Ferrum could not check everything (the items marked Not checked): this decision is not remembered, and Ferrum asks again before the next start."
+    } else {
+        "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
+    }));
+    (message, crate::modal::Summary::new(bullets, footer, rows))
+}
+
 /// The paragraph of the dialog about what the agent about to start does with the found
 /// items. `verified`: the probe of the installed claude (Some(true): it lists every limit).
 fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig, verified: Option<bool>) -> String {
+    agent_sentences(name, family, cfg, verified).join(" ")
+}
+
+/// [`agent_paragraph`], one statement per item.
+fn agent_sentences(name: &str, family: Family, cfg: &ProjectConfig, verified: Option<bool>) -> Vec<String> {
     let a = cfg.applies(family);
     let list = |v: &[String]| v.join(", ");
     let mut out = Vec::new();
@@ -241,7 +343,7 @@ fn agent_paragraph(name: &str, family: Family, cfg: &ProjectConfig, verified: Op
     if !a.other_agent.is_empty() {
         out.push(format!("For another agent (not read by {name}): {}.", list(&a.other_agent)));
     }
-    out.join(" ")
+    out
 }
 
 fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectConfig>) {
@@ -259,14 +361,15 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             if super::root(wb).as_ref() != Some(&r2) {
                 return;
             }
-            if let Some((text, _)) = wb.agent.project.queued.take() {
-                crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.set_input(&text));
-            }
+            let waiting = wb.agent.project.queued.take().is_some();
             if wb.agent.inline.pending {
                 wb.agent.inline.pending = false;
                 super::inline::failed(wb, &sel, "Not started: the installed claude does not support Ferrum's launch limits.");
             }
-            super::push_extra(wb, &sel, super::Extra::Notice("Not started: the installed claude does not support Ferrum's launch limits. Your message was not sent.".into()));
+            let name = wb.agent.display_name(&sel);
+            let back = if waiting { " Your message was not sent and is back in the message box." } else { "" };
+            super::push_extra(wb, &sel, super::Extra::Notice(format!("{name} was not started: the installed version does not support the limits Ferrum starts it with.{back}")));
+            super::send::on_agent(wb, &sel, super::send::Event::GateFailed, None);
             wb.agent.chat_dirty = true;
         })
         .for_folder(root);
@@ -287,8 +390,9 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     );
     let key = cfg.key;
     let r2 = root.clone();
+    let (message, summary) = gate_summary(&name, family, &cfg, verified);
     let m = crate::modal::Modal::new(
-        "This folder has its own agent configuration",
+        &message,
         &detail,
         &["Start Agent", "Cancel"],
         1,
@@ -305,25 +409,25 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
                 allow_next(wb, &id, key);
-                if let Some((text, blocks)) = wb.agent.project.queued.take()
-                    && let Err(e) = super::submit(wb, &text, blocks)
-                {
-                    super::push_extra(wb, &sel, super::Extra::Error(e));
+                if let Some((text, blocks)) = wb.agent.project.queued.take() {
+                    super::resume(wb, text, blocks);
                 }
             } else {
-                if let Some((text, _)) = wb.agent.project.queued.take() {
-                    crate::workbench::views::with_aux_of::<super::chat::ChatView, _>(wb, super::VIEW_ID, |v, _| v.set_input(&text));
-                }
+                let waiting = wb.agent.project.queued.take().is_some();
                 if wb.agent.inline.pending {
                     wb.agent.inline.pending = false;
                     super::inline::failed(wb, &sel, "Not started: you cancelled because of this folder's agent configuration.");
                 }
-                super::push_extra(wb, &sel, super::Extra::Notice("Not started: the agent was not started because of this folder's agent configuration. Your message was not sent.".into()));
+                let name = wb.agent.display_name(&sel);
+                let back = if waiting { " Your message was not sent and is back in the message box." } else { "" };
+                super::push_extra(wb, &sel, super::Extra::Notice(format!("{name} was not started: you chose Cancel.{back}")));
+                super::send::on_agent(wb, &sel, super::send::Event::GateDeclined, None);
             }
             wb.agent.chat_dirty = true;
             let _ = cx;
         },
     )
+    .with_summary(summary)
     .for_folder(root);
     wb.show_modal(m);
 }
@@ -334,6 +438,8 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
 pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>) {
     if queued.is_some() {
         wb.agent.project.queued = queued;
+        // the message waits for the question again
+        super::send::on_agent(wb, id, super::send::Event::ConfigChanged, None);
     }
     wb.agent.project.cfg = None;
     let _ = project_gate(wb, id);
@@ -364,10 +470,8 @@ pub fn poll_gate(wb: &mut Workbench) {
         && let Ok(key) = project_gate(wb, &id)
     {
         allow_next(wb, &id, key);
-        if let Some((text, blocks)) = wb.agent.project.queued.take()
-            && let Err(e) = super::submit(wb, &text, blocks)
-        {
-            super::push_extra(wb, &id, super::Extra::Error(e));
+        if let Some((text, blocks)) = wb.agent.project.queued.take() {
+            super::resume(wb, text, blocks);
         }
     }
     wb.agent.chat_dirty = true;
@@ -406,6 +510,20 @@ impl TurnScans {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+
+    /// A `session/new` waits for its configuration check (the Claude Code adapter).
+    pub fn session_gate_busy(&self) -> bool {
+        self.session_gate.is_some()
+    }
+
+    /// The prompt of `agent` that waited for its snapshot / check is given up: nothing is
+    /// sent when they finish.
+    pub fn forget_prompt(&mut self, agent: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.0 == agent) {
+            self.pending = None;
+            self.gate = None;
+        }
+    }
 }
 
 /// Does a `session/new` of agent `id` start a process Ferrum does not see? The Claude Code
@@ -426,7 +544,7 @@ pub fn new_session(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime:
         && let Some(g) = wb.agent.gates.get(id).cloned()
     {
         if wb.agent.scans.session_gate.is_some() {
-            return Err("the agent is still preparing the previous session".into());
+            return Err("The agent is still starting. Try again in a moment.".into());
         }
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
@@ -465,7 +583,9 @@ fn poll_session_gate(wb: &mut Workbench) {
                 c.creating_inline = false;
                 c.queued.take()
             });
-            super::push_extra(wb, &id, super::Extra::Notice(format!("{e} Ferrum shows the configuration again before anything starts.")));
+            log::info!("session/new of {id} refused by the configuration gate: {e}");
+            let name = wb.agent.display_name(&id);
+            super::push_extra(wb, &id, super::Extra::Notice(format!("This folder's agent configuration is not the one you accepted, so Ferrum asks you again before it starts {name}.")));
             if inline {
                 super::inline::failed(wb, &id, "Not started: this folder's agent configuration changed. Send again to review it.");
             }
@@ -478,10 +598,14 @@ fn poll_session_gate(wb: &mut Workbench) {
     {
         c.creating_session = false;
         c.creating_inline = false;
+        let waiting = !inline && c.queued.take().is_some();
         if inline {
             super::inline::failed(wb, &id, &e);
         }
         super::push_extra(wb, &id, super::Extra::Error(e));
+        if waiting {
+            super::send::on_agent(wb, &id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+        }
     }
     wb.agent.chat_dirty = true;
 }
@@ -509,7 +633,7 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         return super::prompt_now(wb, id, session, &text, blocks, None);
     }
     if wb.agent.scans.pending.is_some() {
-        return Err("the agent is still preparing the previous request".into());
+        return Err(super::send::BUSY.into());
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
     // Claude Code (bridge or adapter): a prompt can start a `claude` process (a resume)
@@ -564,14 +688,22 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
                 gate_failed = r.err();
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {}
-            Err(_) => wb.agent.scans.gate = None,
+            Err(_) => {
+                // the check did not finish (its thread died): never "no answer = allowed"
+                wb.agent.scans.gate = None;
+                if let Some((id, _, _, _)) = wb.agent.scans.pending.take() {
+                    super::push_extra(wb, &id, super::Extra::Error("Ferrum could not check this folder's agent configuration before sending.".into()));
+                    super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
+                }
+            }
         }
     }
     if let Some(e) = gate_failed
         && let Some((id, _, text, blocks)) = wb.agent.scans.pending.take()
     {
         // never a prompt that may start a process for a configuration the user did not accept
-        super::push_extra(wb, &id, super::Extra::Notice(format!("{e} Your message was not sent yet: Ferrum shows the configuration again.")));
+        log::info!("prompt of {id} held back by the configuration gate: {e}");
+        super::push_extra(wb, &id, super::Extra::Notice("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again. Your message is sent once you choose Start Agent.".into()));
         regate(wb, &id, Some((text, blocks)));
     }
     if wb.agent.scans.gate.is_none()
@@ -592,8 +724,11 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             }
             wb.agent.review.invalidate();
         }
-        if let Some((id, session, text, blocks)) = wb.agent.scans.pending.take() {
-            let _ = super::prompt_now(wb, &id, &session, &text, blocks, Some(m));
+        if let Some((id, session, text, blocks)) = wb.agent.scans.pending.take()
+            && let Err(e) = super::prompt_now(wb, &id, &session, &text, blocks, Some(m))
+        {
+            super::push_extra(wb, &id, super::Extra::Error(e));
+            super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
         }
         wb.agent.chat_dirty = true;
     }

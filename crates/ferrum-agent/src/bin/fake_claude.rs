@@ -262,6 +262,31 @@ pub fn main() {
             println!("Usage: claude auth [options] [command]\n\nCommands:\n  login\n  logout\n  status");
             return;
         }
+        ["auth", "login", ..] => {
+            // The user's own sign-in, run in a terminal (Ferrum's welcome): `"login": "ok"`
+            // (default) signs in (the script then reports signed in), `"fail"` exits 1,
+            // `"wait"` waits for a line on stdin first (a sign-in the user can abandon).
+            // Each run is appended to `<argv0>.login.log` with its working directory.
+            let how = script.get("login").and_then(Value::as_str).unwrap_or("ok").to_string();
+            let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.login.log")) {
+                let _ = writeln!(f, "auth login cwd={cwd} args={}", args.join(" "));
+            }
+            println!("Opening the browser to sign in...");
+            if how == "wait" {
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+            }
+            if how == "fail" {
+                eprintln!("Login failed.");
+                std::process::exit(1);
+            }
+            let mut s = script.clone();
+            s["logged_in"] = json!(true);
+            let _ = std::fs::write(&script_path, s.to_string());
+            println!("Login successful.");
+            return;
+        }
         ["auth", "status", ..] => {
             println!("{}", json!({"loggedIn": script.get("logged_in").and_then(Value::as_bool).unwrap_or(true)}));
             return;

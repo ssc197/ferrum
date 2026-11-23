@@ -21,6 +21,7 @@ mod cmds;
 mod grid;
 mod input;
 
+pub use input::open_uri as open_external;
 pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, screen_text, shutdown_all, skip_shell_filter, take_terminals};
 
 use crate::icons::{self, Icon};
@@ -151,6 +152,37 @@ pub(crate) struct Tab {
     pub reported: Option<ferrum_term::MouseButton>,
     pub wheel_accum: f32,
     pub find_match: Option<SearchMatch>,
+    /// This tab runs one command instead of a shell ([`Task`]): its tag. The exit of the
+    /// command is reported to whoever asked for it (`Workbench::task_exits`).
+    pub task: Option<String>,
+}
+
+/// One command run in a terminal tab of its own, in front of the user (an agent's own
+/// sign-in command): the program is started directly, never through a shell, and what the
+/// user types goes to that program only. When it exits, `(tag, exit code)` is pushed to
+/// `Workbench::task_exits` on the wake that brings the exit (no polling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    /// Absolute path of the program.
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: std::path::PathBuf,
+    /// The tab's title.
+    pub title: String,
+    pub tag: String,
+}
+
+/// Show the terminal panel, focus it and run `task` in a new tab.
+pub fn run_task(wb: &mut Workbench, cx: &mut Cx, task: Task) -> bool {
+    let Some(i) = wb.panel.index_of(ID) else { return false };
+    wb.panel.active = i;
+    wb.focus_panel(cx);
+    cmds::with_view(wb, |v, _| {
+        v.user_started = true;
+        v.spawn_failed = false;
+        v.tasks.push(task);
+    })
+    .is_some()
 }
 
 impl Tab {
@@ -199,6 +231,8 @@ pub struct TerminalView {
     want_new: u32,
     /// Lines `runSelectedText` asked for before any shell existed: sent once it is spawned.
     pending_text: Vec<String>,
+    /// Commands waiting for a tab of their own (spawned by the next paint).
+    tasks: Vec<Task>,
     spawn_failed: bool,
     /// The next new terminal is a LOCAL shell even on a remote host.
     want_local: bool,
@@ -242,6 +276,7 @@ impl TerminalView {
             active: 0,
             want_new: 0,
             pending_text: Vec::new(),
+            tasks: Vec::new(),
             spawn_failed: false,
             want_local: false,
             user_started: false,
@@ -467,6 +502,25 @@ impl TerminalView {
         }
     }
 
+    /// A tab that runs `task`'s program directly (always on this machine).
+    fn spawn_task(&mut self, wb: &mut Workbench, cols: u16, rows: u16, task: Task) {
+        let cfg = TerminalConfig { shell: Some(task.program.clone()), args: task.args.clone(), cwd: Some(task.cwd.clone()), cols, rows, scrollback_lines: self.settings.scrollback, ..TerminalConfig::default() };
+        match HostTerminal::spawn_local(cfg, wb.waker.clone()) {
+            Ok(term) => {
+                term.set_palette(self.style.pal.clone());
+                self.push_tab(term, task.title.clone(), cols, rows, 0);
+                if let Some(t) = self.tabs.last_mut() {
+                    t.task = Some(task.tag);
+                }
+            }
+            Err(e) => {
+                wb.notify(Level::Error, &format!("Could not start `{}`: {e:#}", task.title));
+                wb.agent.task_exits.push((task.tag, None));
+                (wb.waker)();
+            }
+        }
+    }
+
     fn push_tab(&mut self, term: HostTerminal, shell_name: String, cols: u16, rows: u16, generation: u64) {
         self.tabs.push(Tab {
             term,
@@ -489,6 +543,7 @@ impl TerminalView {
             reported: None,
             wheel_accum: 0.0,
             find_match: None,
+            task: None,
         });
         self.active = self.tabs.len() - 1;
         self.touch();
@@ -500,6 +555,11 @@ impl TerminalView {
             return;
         }
         let t = self.tabs.remove(i); // dropping the Terminal hangs up the shell without blocking
+        if let Some(tag) = t.task.clone().filter(|_| t.exited.is_none()) {
+            // a command tab closed before its command ended: whoever asked for it is told
+            wb.agent.task_exits.push((tag, None));
+            (wb.waker)();
+        }
         drop(t);
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len().saturating_sub(1));
@@ -587,10 +647,15 @@ impl TerminalView {
                         tab.bell_until = Some(Instant::now() + BELL_FLASH);
                         wb.timers.request(cx, BELL_FLASH + Duration::from_millis(50), TIMER_BELL);
                     }
-                    HostTermEvent::Exit(code) => match code {
-                        Some(0) | None => to_close.push(i),
-                        Some(_) => tab.exited = Some(code),
-                    },
+                    HostTermEvent::Exit(code) => {
+                        if let Some(tag) = tab.task.take() {
+                            wb.agent.task_exits.push((tag, code));
+                        }
+                        match code {
+                            Some(0) | None => to_close.push(i),
+                            Some(_) => tab.exited = Some(code),
+                        }
+                    }
                     // The connection is gone: keep the tab (its last screen) marked, so the
                     // user sees what happened; a reconnect closes it.
                     HostTermEvent::Failed(why) => {
@@ -861,6 +926,7 @@ impl PanelView for TerminalView {
                 "visibility": format!("{:?}", t.term.visibility()),
                 "title": t.display_title(),
                 "exited": t.exited.map(|c| c.unwrap_or(-1)),
+                "task": t.task,
                 "cols": t.buf.cols,
                 "rows": t.buf.rows,
                 "ptyCols": t.dims.0,
@@ -910,6 +976,10 @@ impl PanelView for TerminalView {
 
         // Lazy creation: nothing is spawned until the user opened the terminal and the
         // panel is painted (a restored layout alone shows the placeholder).
+        for task in std::mem::take(&mut self.tasks) {
+            self.spawn_task(wb, cols, rows, task);
+        }
+        // a tab that runs a command is not a shell: no extra shell next to it
         if self.tabs.is_empty() && !self.spawn_failed && wb.panel.visible && self.user_started {
             self.want_new = self.want_new.max(1);
         }

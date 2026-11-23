@@ -1179,6 +1179,8 @@ impl Workbench {
                 "guarded": m.guarded(self.clock.now()),
                 "primary": m.buttons.get(m.selected),
                 "rects": m.button_rects(),
+                "summary": m.summary.as_ref().map(|s| s.dump()),
+                "focusOnDetailsToggle": m.toggle_slot() == Some(m.selected),
             })),
             "modalQueue": self.modal_queue.iter().map(|m| m.message.clone()).collect::<Vec<_>>(),
             "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided },

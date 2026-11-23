@@ -78,6 +78,119 @@ pub struct Modal {
     on_result: Option<ModalCallback>,
     hits: Vec<(Rect, usize)>,
     pub hover: Option<usize>,
+    /// A structured body (short bullets, a footer line and a "Show Details" disclosure with
+    /// a scrollable list) painted instead of `detail`; `detail` keeps the full text.
+    pub summary: Option<Summary>,
+}
+
+/// How a line of a structured dialog body is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    Muted,
+    Warning,
+    Good,
+}
+
+impl Tone {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Tone::Normal => "normal",
+            Tone::Muted => "muted",
+            Tone::Warning => "warning",
+            Tone::Good => "good",
+        }
+    }
+
+    fn color(&self, th: &UiTheme) -> ferrum_gfx::Color {
+        match self {
+            Tone::Normal => th.fg,
+            Tone::Muted => th.desc_fg,
+            Tone::Warning => th.warning_icon,
+            Tone::Good => th.get("testing.iconPassed", ferrum_gfx::Color::rgb(0x73c991)),
+        }
+    }
+}
+
+/// One row of the Details list: a text (wrapped), an optional state tag at the right of
+/// its first line, an indent level, and whether it is a heading (a path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailRow {
+    pub text: String,
+    pub tag: Option<(String, Tone)>,
+    pub indent: u8,
+    pub strong: bool,
+    pub tone: Tone,
+}
+
+impl DetailRow {
+    pub fn head(text: impl Into<String>, tag: Option<(&str, Tone)>) -> DetailRow {
+        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), indent: 0, strong: true, tone: Tone::Normal }
+    }
+    pub fn line(text: impl Into<String>, tone: Tone) -> DetailRow {
+        DetailRow { text: text.into(), tag: None, indent: 1, strong: false, tone }
+    }
+    pub fn para(text: impl Into<String>) -> DetailRow {
+        DetailRow { text: text.into(), tag: None, indent: 0, strong: false, tone: Tone::Muted }
+    }
+}
+
+/// One laid-out line of the details: (row index, text, first line of the row).
+type WrappedLine = (usize, String, bool);
+
+/// The structured body of a consequential confirmation (VS Code: a one-line message, what
+/// matters for the decision, and the rest behind "Show Details").
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    /// At most three short lines.
+    pub bullets: Vec<(String, Tone)>,
+    /// One plain sentence under the bullets.
+    pub footer: String,
+    pub details: Vec<DetailRow>,
+    pub expanded: bool,
+    /// Scroll offset of the details list, in lines.
+    pub scroll: usize,
+    /// Laid-out lines of the details for a text width.
+    wrapped: Option<(u32, Vec<WrappedLine>)>,
+    /// Lines the list showed in the last paint, and its rectangle.
+    visible: usize,
+    list_rect: Rect,
+    toggle_rect: Rect,
+}
+
+impl Summary {
+    pub fn new(bullets: Vec<(String, Tone)>, footer: &str, details: Vec<DetailRow>) -> Summary {
+        Summary { bullets, footer: footer.to_string(), details, ..Default::default() }
+    }
+
+    fn toggle_label(&self) -> &'static str {
+        if self.expanded { "Hide Details" } else { "Show Details" }
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.wrapped.as_ref().map_or(0, |w| w.1.len()).saturating_sub(self.visible.max(1))
+    }
+
+    fn scroll_by(&mut self, lines: i64) {
+        let to = (self.scroll as i64 + lines).clamp(0, self.max_scroll() as i64);
+        self.scroll = to as usize;
+    }
+
+    /// For dump-state: everything the dialog can show, and what it shows now.
+    pub fn dump(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bullets": self.bullets.iter().map(|(t, c)| serde_json::json!({"text": t, "tone": c.name()})).collect::<Vec<_>>(),
+            "footer": self.footer,
+            "expanded": self.expanded,
+            "toggle": self.toggle_label(),
+            "toggleRect": [self.toggle_rect.x, self.toggle_rect.y, self.toggle_rect.w, self.toggle_rect.h],
+            "listRect": [self.list_rect.x, self.list_rect.y, self.list_rect.w, self.list_rect.h],
+            "scroll": self.scroll,
+            "maxScroll": self.max_scroll(),
+            "visibleLines": self.visible,
+            "details": self.details.iter().map(|r| serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "indent": r.indent, "heading": r.strong})).collect::<Vec<_>>(),
+        })
+    }
 }
 
 pub enum ModalOutcome {
@@ -116,7 +229,42 @@ impl Modal {
             on_result: Some(Box::new(on_result)),
             hits: Vec::new(),
             hover: None,
+            summary: None,
         }
+    }
+
+    /// Paint `summary` (bullets, footer, "Show Details") instead of the running `detail`
+    /// text. The disclosure button is safe and sits in the Tab order right before the cancel
+    /// button (so Tab from the default still reaches the first action button first).
+    pub fn with_summary(mut self, summary: Summary) -> Modal {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// The focus slot of the "Show Details" disclosure (one past the buttons), if any.
+    pub fn toggle_slot(&self) -> Option<usize> {
+        self.summary.as_ref().map(|_| self.buttons.len())
+    }
+
+    /// The Tab order: the buttons by index, the disclosure right before the cancel button.
+    fn tab_order(&self) -> Vec<usize> {
+        let mut seq: Vec<usize> = (0..self.buttons.len()).collect();
+        if let Some(t) = self.toggle_slot() {
+            let at = seq.iter().position(|i| *i == self.cancel).unwrap_or(seq.len());
+            seq.insert(at, t);
+        }
+        seq
+    }
+
+    /// Expand / collapse the details. The dialog's size and its buttons' places change, so
+    /// the input guard starts over and the focus returns to the safe default, exactly as
+    /// when the dialog appeared.
+    fn toggle_details(&mut self, now: Duration) {
+        if let Some(s) = self.summary.as_mut() {
+            s.expanded = !s.expanded;
+            s.scroll = 0;
+        }
+        self.became_front(now);
     }
 
     /// Declare button `i` safe (not destructive): Enter may activate it without a focus move.
@@ -227,6 +375,11 @@ impl Modal {
             Event::KeyDown { key, mods, .. } => match key {
                 Key::Escape => return ModalOutcome::Chosen(self.cancel),
                 Key::Enter if !mods.ctrl && !mods.alt && !mods.meta => {
+                    if Some(self.selected) == self.toggle_slot() {
+                        // The disclosure decides nothing: it shows or hides the details.
+                        self.toggle_details(now);
+                        return ModalOutcome::None;
+                    }
                     // A dangerous button is never what Enter hits first: it needs a
                     // deliberate focus move (the default is always safe). That holds for
                     // background dialogs too: Enter on a SAFE button (the default, or one
@@ -235,26 +388,40 @@ impl Modal {
                         return ModalOutcome::Chosen(self.selected);
                     }
                 }
-                Key::Tab if !mods.shift => {
-                    self.selected = (self.selected + 1) % self.buttons.len().max(1);
-                    self.focus_moved = true;
-                }
                 Key::Tab => {
-                    let n = self.buttons.len().max(1);
-                    self.selected = (self.selected + n - 1) % n;
+                    let seq = self.tab_order();
+                    let n = seq.len().max(1);
+                    let at = seq.iter().position(|i| *i == self.selected).unwrap_or(0);
+                    let to = if mods.shift { (at + n - 1) % n } else { (at + 1) % n };
+                    self.selected = seq.get(to).copied().unwrap_or(self.selected);
                     self.focus_moved = true;
                 }
                 // Arrow keys stop at the ends (no wrap from the safe rightmost button to
-                // the dangerous leftmost one: "Right, Enter" must not trust a folder).
-                Key::Right => {
+                // the dangerous leftmost one: "Right, Enter" must not trust a folder). They
+                // move among the buttons only (the disclosure is reached with Tab).
+                Key::Right if self.selected < self.buttons.len() => {
                     let to = (self.selected + 1).min(self.buttons.len().saturating_sub(1));
                     self.focus_moved |= to != self.selected;
                     self.selected = to;
                 }
-                Key::Left => {
+                Key::Left if self.selected < self.buttons.len() => {
                     let to = self.selected.saturating_sub(1);
                     self.focus_moved |= to != self.selected;
                     self.selected = to;
+                }
+                // The details list scrolls with the keyboard wherever the focus is.
+                Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End => {
+                    if let Some(s) = self.summary.as_mut().filter(|s| s.expanded) {
+                        let page = s.visible.saturating_sub(1).max(1) as i64;
+                        match key {
+                            Key::Up => s.scroll_by(-1),
+                            Key::Down => s.scroll_by(1),
+                            Key::PageUp => s.scroll_by(-page),
+                            Key::PageDown => s.scroll_by(page),
+                            Key::Home => s.scroll = 0,
+                            _ => s.scroll = s.max_scroll(),
+                        }
+                    }
                 }
                 // Space, printable keys and everything else: ignored (discarded).
                 _ => {}
@@ -270,7 +437,17 @@ impl Modal {
                 if let Some(i) = self.hit(*pos)
                     && pressed == Some(i)
                 {
+                    if Some(i) == self.toggle_slot() {
+                        self.toggle_details(now);
+                        return ModalOutcome::None;
+                    }
                     return ModalOutcome::Chosen(i);
+                }
+            }
+            Event::Scroll { delta, pos, .. } => {
+                if let Some(s) = self.summary.as_mut().filter(|s| s.expanded && s.list_rect.contains(*pos)) {
+                    let lines = (delta.y / 20.0).round() as i64;
+                    s.scroll_by(if lines == 0 { delta.y.signum() as i64 } else { lines });
                 }
             }
             _ => {}
@@ -280,7 +457,7 @@ impl Modal {
 
     /// Painted button rectangles `[x, y, w, h]` by button index (for scripted tests).
     pub fn button_rects(&self) -> Vec<[f32; 4]> {
-        let mut v: Vec<(usize, [f32; 4])> = self.hits.iter().map(|(r, i)| (*i, [r.x, r.y, r.w, r.h])).collect();
+        let mut v: Vec<(usize, [f32; 4])> = self.hits.iter().filter(|(_, i)| *i < self.buttons.len()).map(|(r, i)| (*i, [r.x, r.y, r.w, r.h])).collect();
         v.sort_by_key(|(i, _)| *i);
         v.into_iter().map(|(_, r)| r).collect()
     }
@@ -289,10 +466,195 @@ impl Modal {
         self.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i)
     }
 
+    /// The structured form: message (wrapped), bullets, footer, the details list when
+    /// expanded, and the button row with the disclosure at its left.
+    fn paint_summary(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
+        let Some(mut sum) = self.summary.take() else { return };
+        let w = m.px(if sum.expanded { 700.0 } else { 560.0 }).min(area.w - m.px(40.0));
+        let text_w = w - m.px(64.0) - m.px(24.0);
+        let lh = m.px(20.0);
+        let msg_lh = m.px(24.0);
+        let msg_lines = wrap_detail(&self.message, text_w, |t| cx.text().shape(t, FontId::UI, m.ui + 1.0, th.fg).width());
+        let bullet_in = m.px(14.0);
+        let bullets: Vec<(Vec<String>, Tone)> =
+            sum.bullets.iter().map(|(t, tone)| (wrap_detail(t, text_w - bullet_in, |x| cx.text().shape(x, FontId::UI, m.ui, th.fg).width()), *tone)).collect();
+        let footer = wrap_detail(&sum.footer, text_w, |t| cx.text().shape(t, FontId::UI, m.ui, th.desc_fg).width());
+        // the details list: wrapped once per width
+        let row_h = m.px(19.0);
+        let list_pad = m.px(8.0);
+        let list_w = text_w;
+        let inner_w = list_w - list_pad * 2.0 - m.px(8.0);
+        if sum.expanded && sum.wrapped.as_ref().is_none_or(|c| c.0 != inner_w as u32) {
+            let mut lines = Vec::new();
+            for (i, row) in sum.details.iter().enumerate() {
+                let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| cx.text().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
+                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w).max(m.px(80.0));
+                let wrapped = wrap_detail(&row.text, avail, |t| cx.text().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width());
+                if wrapped.is_empty() {
+                    lines.push((i, String::new(), true));
+                }
+                for (k, l) in wrapped.into_iter().enumerate() {
+                    lines.push((i, l, k == 0));
+                }
+            }
+            sum.wrapped = Some((inner_w as u32, lines));
+        }
+        let head_h = m.px(18.0) + msg_lh * msg_lines.len().max(1) as f32 + m.px(6.0);
+        let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
+        let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
+        let bh = m.px(28.0);
+        let buttons_h = m.px(18.0) + bh + m.px(16.0);
+        let fixed = head_h + bullets_h + footer_h + buttons_h;
+        let total_lines = sum.wrapped.as_ref().map_or(0, |c| c.1.len());
+        let visible = if sum.expanded {
+            let room = ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize;
+            total_lines.clamp(1, room.min(18))
+        } else {
+            0
+        };
+        sum.visible = visible;
+        sum.scroll = sum.scroll.min(sum.max_scroll());
+        let list_h = if sum.expanded { m.px(12.0) + list_pad * 2.0 + row_h * visible as f32 } else { 0.0 };
+        let h = fixed + list_h;
+        let y = (area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0))).min((area.bottom() - h - m.px(20.0)).max(area.y + m.px(8.0)));
+        let r = Rect::new(area.x + (area.w - w) * 0.5, y, w, h);
+        scene.shadow_rounded(r.translate(Point::new(0.0, 4.0)), 6.0, m.px(18.0), th.shadow);
+        scene.rect(r, RectStyle { fill: th.widget_bg, border_color: th.widget_border, border_width: 1.0, radius: 6.0 });
+        let is = m.px(28.0);
+        crate::icons::draw(scene, crate::icons::Icon::Warning, Rect::new(r.x + m.px(20.0), r.y + m.px(20.0), is, is), th.warning_icon);
+        let tx = r.x + m.px(64.0);
+        let mut yy = r.y + m.px(18.0);
+        for l in &msg_lines {
+            let sl = cx.text().shape(l, FontId::UI, m.ui + 1.0, th.fg);
+            scene.draw_text_line(&sl, Point::new(tx, yy), msg_lh);
+            yy += msg_lh;
+        }
+        yy += m.px(6.0);
+        for (lines, tone) in &bullets {
+            let col = tone.color(th);
+            let dot = m.px(4.0);
+            scene.fill_rounded(Rect::new(tx + m.px(2.0), yy + (lh - dot) * 0.5, dot, dot), dot * 0.5, col);
+            for l in lines {
+                let sl = cx.text().shape(l, FontId::UI, m.ui, col);
+                scene.draw_text_line(&sl, Point::new(tx + bullet_in, yy), lh);
+                yy += lh;
+            }
+        }
+        if !bullets.is_empty() {
+            yy += m.px(4.0);
+        }
+        if !footer.is_empty() {
+            yy += m.px(6.0);
+            for l in &footer {
+                let sl = cx.text().shape(l, FontId::UI, m.ui, th.desc_fg);
+                scene.draw_text_line(&sl, Point::new(tx, yy), lh);
+                yy += lh;
+            }
+        }
+        sum.list_rect = Rect::ZERO;
+        if sum.expanded {
+            let lr = Rect::new(tx, yy + m.px(12.0), list_w, list_pad * 2.0 + row_h * visible as f32);
+            sum.list_rect = lr;
+            scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.widget_border, border_width: 1.0, radius: 3.0 });
+            scene.push_clip(lr.inset(1.0));
+            if let Some((_, lines)) = &sum.wrapped {
+                let mut ly = lr.y + list_pad;
+                for (i, text, first) in lines.iter().skip(sum.scroll).take(visible) {
+                    let row = &sum.details[*i];
+                    let x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
+                    let col = if row.strong { th.fg } else { row.tone.color(th) };
+                    let sl = cx.text().shape(text, FontId::UI, m.ui_small + 1.0, col);
+                    scene.draw_text_line(&sl, Point::new(x, ly), row_h);
+                    if *first && let Some((tag, tone)) = &row.tag {
+                        let tl = cx.text().shape(tag, FontId::UI, m.ui_small, tone.color(th));
+                        let tr = Rect::new(lr.right() - list_pad - m.px(8.0) - tl.width() - m.px(10.0), ly + m.px(1.0), tl.width() + m.px(10.0), row_h - m.px(2.0));
+                        scene.fill_rounded(tr, 3.0, tone.color(th).fade(0.14));
+                        scene.draw_text_line(&tl, Point::new(tr.x + m.px(5.0), tr.y), tr.h);
+                    }
+                    ly += row_h;
+                }
+            }
+            scene.pop_clip();
+            let max = sum.max_scroll();
+            if max > 0 {
+                let track = Rect::new(lr.right() - m.px(7.0), lr.y + m.px(3.0), m.px(4.0), lr.h - m.px(6.0));
+                let frac = visible as f32 / total_lines.max(1) as f32;
+                let th_h = (track.h * frac).max(m.px(18.0));
+                let ty = track.y + (track.h - th_h) * (sum.scroll as f32 / max as f32);
+                scene.fill_rounded(Rect::new(track.x, ty, track.w, th_h), 2.0, th.desc_fg.fade(0.45));
+            }
+        }
+        // buttons: the disclosure at the left, the choices at the right
+        let by = r.bottom() - bh - m.px(16.0);
+        let slot = self.buttons.len();
+        let tl = cx.text().shape(sum.toggle_label(), FontId::UI, m.ui, th.button_secondary_fg);
+        let tb = Rect::new(tx, by, tl.width() + m.px(28.0), bh);
+        let focused = self.selected == slot;
+        if focused {
+            scene.rect(
+                Rect::new(tb.x - m.px(3.0), tb.y - m.px(3.0), tb.w + m.px(6.0), tb.h + m.px(6.0)),
+                RectStyle { fill: ferrum_gfx::Color::TRANSPARENT, border_color: th.focus_border, border_width: m.px(2.0), radius: 5.0 },
+            );
+        }
+        let bg = if self.hover == Some(slot) { th.button_secondary_bg.lerp(ferrum_gfx::Color::WHITE, 0.08) } else { th.button_secondary_bg };
+        scene.rect(tb, RectStyle { fill: bg, border_color: th.widget_border, border_width: 1.0, radius: 3.0 });
+        scene.draw_text_line(&tl, Point::new(tb.x + (tb.w - tl.width()) * 0.5, tb.y), tb.h);
+        self.hits.push((tb, slot));
+        sum.toggle_rect = tb;
+        self.summary = Some(sum);
+        self.paint_buttons(scene, cx, r, th, m);
+    }
+
+    fn paint_buttons(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect, th: &UiTheme, m: &Metrics) {
+        let bh = m.px(28.0);
+        let mut bx = r.right() - m.px(16.0);
+        let by = r.bottom() - bh - m.px(16.0);
+        for i in (0..self.buttons.len()).rev() {
+            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, th.button_fg);
+            let bw = (l.width() + m.px(28.0)).max(m.px(80.0));
+            bx -= bw;
+            let b = Rect::new(bx, by, bw, bh);
+            // The FOCUSED button carries the primary (filled) style and a focus ring; every
+            // other button is secondary, so the style always shows what Enter would do.
+            let focused = i == self.selected;
+            let (bg, fg) = if focused {
+                (th.button_bg, th.button_fg)
+            } else {
+                (th.button_secondary_bg, th.button_secondary_fg)
+            };
+            let bg = if self.hover == Some(i) { bg.lerp(ferrum_gfx::Color::WHITE, 0.08) } else { bg };
+            if focused {
+                // 2 px ring, 2 px outside the button.
+                scene.rect(
+                    Rect::new(b.x - m.px(3.0), b.y - m.px(3.0), b.w + m.px(6.0), b.h + m.px(6.0)),
+                    RectStyle { fill: ferrum_gfx::Color::TRANSPARENT, border_color: th.focus_border, border_width: m.px(2.0), radius: 5.0 },
+                );
+            }
+            scene.rect(
+                b,
+                RectStyle {
+                    fill: bg,
+                    border_color: if focused { th.button_fg.fade(0.6) } else { th.widget_border },
+                    border_width: 1.0,
+                    radius: 3.0,
+                },
+            );
+            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, fg);
+            scene.draw_text_line(&l, Point::new(b.x + (b.w - l.width()) * 0.5, b.y), b.h);
+            self.hits.push((b, i));
+            bx -= m.px(8.0);
+        }
+    }
+
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.hits.clear();
         scene.push_layer();
         scene.fill_rect(area, ferrum_gfx::Color::rgba(0x0000004d));
+        if self.summary.is_some() {
+            self.paint_summary(scene, cx, area, th, m);
+            scene.pop_layer();
+            return;
+        }
         let w = m.px(520.0).min(area.w - m.px(40.0));
         let msg = cx.text().shape(&self.message, FontId::UI, m.ui + 1.0, th.fg);
         // Word-wrap the detail to the text column.
@@ -332,44 +694,7 @@ impl Modal {
             scene.draw_text_line(&det, Point::new(tx, r.y + m.px(46.0) + lh * i as f32), lh);
         }
         scene.pop_clip();
-        let bh = m.px(28.0);
-        let mut bx = r.right() - m.px(16.0);
-        let by = r.bottom() - bh - m.px(16.0);
-        for i in (0..self.buttons.len()).rev() {
-            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, th.button_fg);
-            let bw = (l.width() + m.px(28.0)).max(m.px(80.0));
-            bx -= bw;
-            let b = Rect::new(bx, by, bw, bh);
-            // The FOCUSED button carries the primary (filled) style and a focus ring; every
-            // other button is secondary, so the style always shows what Enter would do.
-            let focused = i == self.selected;
-            let (bg, fg) = if focused {
-                (th.button_bg, th.button_fg)
-            } else {
-                (th.button_secondary_bg, th.button_secondary_fg)
-            };
-            let bg = if self.hover == Some(i) { bg.lerp(ferrum_gfx::Color::WHITE, 0.08) } else { bg };
-            if focused {
-                // 2 px ring, 2 px outside the button.
-                scene.rect(
-                    Rect::new(b.x - m.px(3.0), b.y - m.px(3.0), b.w + m.px(6.0), b.h + m.px(6.0)),
-                    RectStyle { fill: ferrum_gfx::Color::TRANSPARENT, border_color: th.focus_border, border_width: m.px(2.0), radius: 5.0 },
-                );
-            }
-            scene.rect(
-                b,
-                RectStyle {
-                    fill: bg,
-                    border_color: if focused { th.button_fg.fade(0.6) } else { th.widget_border },
-                    border_width: 1.0,
-                    radius: 3.0,
-                },
-            );
-            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, fg);
-            scene.draw_text_line(&l, Point::new(b.x + (b.w - l.width()) * 0.5, b.y), b.h);
-            self.hits.push((b, i));
-            bx -= m.px(8.0);
-        }
+        self.paint_buttons(scene, cx, r, th, m);
         scene.pop_layer();
     }
 }
@@ -605,6 +930,63 @@ mod tests {
         m.default = 0;
         m.became_front(Duration::ZERO);
         assert_eq!((m.default, m.selected), (1, 1));
+    }
+
+    /// The "Show Details" disclosure: reached with Tab right before the cancel button (Tab
+    /// from the default still lands on the first action button), decides nothing, and
+    /// expanding re-arms the guard and returns the focus to the safe default.
+    #[test]
+    fn the_details_disclosure_is_safe_and_rearms_the_guard() {
+        let sum = Summary::new(vec![("Not loaded: hooks (1 file)".into(), Tone::Normal)], "Ferrum asks again when these files change.", vec![DetailRow::head("CLAUDE.md", Some(("May be read", Tone::Warning)))]);
+        let mk = || shown(Modal::new("q", "full text", &["Start Agent", "Cancel"], 1, |_, _, _| {}).with_summary(sum.clone()));
+        let mut m = mk();
+        assert_eq!((m.default, m.selected, m.toggle_slot()), (1, 1, Some(2)));
+        // Tab from Cancel: Start Agent first (as without a disclosure), then Show Details.
+        assert_eq!(chosen(&mut m, key(Key::Tab)), None);
+        assert_eq!(m.selected, 0);
+        assert_eq!(chosen(&mut m, key(Key::Tab)), None);
+        assert_eq!(m.selected, 2);
+        // Enter on it expands; nothing is chosen; the guard starts over, focus on Cancel.
+        assert_eq!(chosen(&mut m, key(Key::Enter)), None);
+        assert!(m.summary.as_ref().unwrap().expanded);
+        assert_eq!(m.selected, 1, "focus is back on the safe default");
+        assert!(m.guarded(LATER + Duration::from_millis(399)) && !m.guarded(LATER + INPUT_GUARD));
+        // inside the new guard nothing is taken: not Tab + Enter onto Start Agent
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER + Duration::from_millis(100)), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER + Duration::from_millis(200)), None);
+        assert_eq!(m.selected, 1);
+        // after it: Enter is Cancel; Start Agent still needs the deliberate move
+        let after = LATER + INPUT_GUARD;
+        let mut m2 = mk();
+        chosen(&mut m2, Event::KeyDown { key: Key::Tab, mods: Modifiers::SHIFT, text: None, repeat: false });
+        assert_eq!(m2.selected, 2, "Shift+Tab from Cancel reaches the disclosure");
+        chosen(&mut m2, key(Key::Enter));
+        assert_eq!(chosen_at(&mut m2, key(Key::Enter), after), Some(1));
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), after), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), after), Some(0));
+        // arrows never land on the disclosure; Space never activates it
+        let mut m = mk();
+        chosen(&mut m, key(Key::Right));
+        assert_eq!(m.selected, 1);
+        chosen(&mut m, key(Key::Tab));
+        chosen(&mut m, key(Key::Tab));
+        assert_eq!(chosen(&mut m, key(Key::Space)), None);
+        assert!(!m.summary.as_ref().unwrap().expanded);
+        // mouse: press + release on the disclosure toggles, a press inside the guard does not
+        let mut m = mk();
+        let r = Rect::new(10.0, 10.0, 90.0, 20.0);
+        m.hits = vec![(r, 2)];
+        let at = Point::new(20.0, 20.0);
+        let down = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let up = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        assert_eq!(chosen_at(&mut m, down.clone(), Duration::from_millis(50)), None);
+        assert_eq!(chosen_at(&mut m, up.clone(), LATER), None);
+        assert!(!m.summary.as_ref().unwrap().expanded, "a press inside the guard is not a click");
+        m.hits = vec![(r, 2)];
+        chosen_at(&mut m, down, LATER);
+        assert_eq!(chosen_at(&mut m, up, LATER), None);
+        assert!(m.summary.as_ref().unwrap().expanded);
+        assert_eq!(m.button_rects().len(), 0, "the disclosure is not a choice");
     }
 
     /// Arrows stop at the ends; Tab / Shift+Tab cycle.

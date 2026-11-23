@@ -430,6 +430,35 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
     entries
 }
 
+/// How the user sets a built-in agent up, in the agent's own words: the arguments of its
+/// OWN sign-in command (run by the user in a terminal: Ferrum never sees what is typed
+/// there), and the vendor's install command and page. Read from the CLIs' help
+/// (`claude auth --help`: "login  Sign in to your Anthropic account"; `codex login --help`:
+/// "Manage login") and the vendors' install pages; nothing here is run automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// Arguments after the agent's program: `claude auth login`, `codex login`.
+    pub sign_in_args: &'static [&'static str],
+    /// The same as text, for display and copying.
+    pub sign_in_command: &'static str,
+    pub install_command: &'static str,
+    pub install_url: &'static str,
+}
+
+/// The setup facts of a built-in agent (`None` for user-defined agents).
+pub fn setup(id: &str) -> Option<Setup> {
+    match id {
+        "claude-code" => Some(Setup {
+            sign_in_args: &["auth", "login"],
+            sign_in_command: "claude auth login",
+            install_command: if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
+            install_url: "https://code.claude.com/docs/en/setup",
+        }),
+        "codex" => Some(Setup { sign_in_args: &["login"], sign_in_command: "codex login", install_command: "npm install -g @openai/codex", install_url: "https://github.com/openai/codex" }),
+        _ => None,
+    }
+}
+
 /// A program resolver: (command, workspace roots) -> absolute path.
 pub type ResolveFn = dyn Fn(&str, &[PathBuf]) -> Result<PathBuf, String>;
 
