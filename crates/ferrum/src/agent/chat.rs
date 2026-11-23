@@ -1294,8 +1294,6 @@ impl ChatView {
         let mut y = r.y + m.px(22.0);
         let green = th.get("testing.iconPassed", Color::rgb(0x73c991));
         let title = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str| {
-            let st = markdown::Style { th, m: &m, fg: th.fg, default_lang: None };
-            let _ = st;
             for line in crate::modal::wrap_detail(text, w, |t| shape_bold(cx, t, m.ui + 3.0, th.fg).width()) {
                 let l = shape_bold(cx, &line, m.ui + 3.0, th.fg);
                 scene.draw_text_line(&l, Point::new(x, *y), m.px(26.0));
@@ -1597,7 +1595,6 @@ impl ChatView {
         let Some((_, rt, sid)) = wb.agent.current() else {
             // no chat yet (the agent starts with the first message): the introduction, the
             // message on its way, and what happened to earlier attempts
-            let _ = &name;
             let mut y = tr.y + m.px(4.0);
             y += self.paint_intro(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
             let extras = wb.agent.extras.get(&super::extras_key(&sel, &format!("~{sel}"))).cloned().unwrap_or_default();

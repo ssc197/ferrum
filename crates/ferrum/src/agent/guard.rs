@@ -408,8 +408,16 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
-                allow_next(wb, &id, key);
-                if let Some((text, blocks)) = wb.agent.project.queued.take() {
+                // The decision is for what waits for it: the message (or the inline request),
+                // or the live agent's next process. With nothing waiting any more (the user
+                // took the message back with Stop meanwhile) it is not kept for a later
+                // start, which scans afresh.
+                let queued = wb.agent.project.queued.take();
+                let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
+                if queued.is_some() || live || wb.agent.inline.pending {
+                    allow_next(wb, &id, key);
+                }
+                if let Some((text, blocks)) = queued {
                     super::resume(wb, text, blocks);
                 }
             } else {
