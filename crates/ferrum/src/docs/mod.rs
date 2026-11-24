@@ -1298,10 +1298,16 @@ impl DocStore {
     /// Drop the saves and reverts QUEUED on every lane (not what is running): the user
     /// decided to quit without saving — no save starts any more. Renames / deletes the user
     /// asked for stay (the quit waits for them).
+    /// A re-read that is owed (dropped for a save that is now not going to run) stays owed:
+    /// it is queued (it was forgotten — when a failed save then stopped the
+    /// quit, a clean document kept its old text and the change was never told).
     pub fn cancel_queued_all(&mut self) {
         for l in self.lanes.values_mut() {
             l.queue.retain(|(_, r)| matches!(r, Req::Reload | Req::Rebind { .. }));
-            l.recheck = false;
+            if !l.has_save() && l.take_recheck() {
+                self.next_token += 1;
+                l.push(self.next_token, Req::Reload);
+            }
         }
         self.lanes.retain(|_, l| !l.is_empty());
     }

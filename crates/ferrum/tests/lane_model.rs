@@ -2141,7 +2141,6 @@ fn a_rename_onto_a_pending_save_as_target_is_refused() {
 
 /// F7 (CE-B / CE-C): a quit stopped by a failed save leaves the external change re-read.
 #[test]
-#[ignore = "fixed in a later commit"]
 fn a_quit_stopped_by_a_failed_save_keeps_the_owed_re_read() {
     case_holds(13084039981764429957).unwrap();
     case_holds(3915135634170558664).unwrap();
