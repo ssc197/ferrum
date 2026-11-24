@@ -261,9 +261,25 @@ fn answer(sh: &Shared, m: Msg) -> Msg {
             msg::AgentStatDone { id: q.id, facts }.into()
         }
         Msg::AgentRead(q) => {
-            // only inside this channel's folder, whatever roots the client names
-            let roots: Vec<PathBuf> = q.roots.iter().map(np).filter(|r| r.starts_with(&sh.root) || std::fs::canonicalize(r).is_ok_and(|c| c.starts_with(&sh.root))).collect();
-            match RootsFileView.read(&roots, &np(&q.path), q.max.min(8 << 20)) {
+            // only inside this channel's folder, whatever roots the client names: every root
+            // by its REAL path (a link inside the folder pointing out is not a root), and the
+            // read is judged against those real paths
+            let roots: Vec<PathBuf> = q.roots.iter().map(np).filter(|r| r.is_absolute()).filter_map(|r| std::fs::canonicalize(r).ok()).filter(|c| c.starts_with(&sh.root)).collect();
+            let path = np(&q.path);
+            let lexical = path.is_absolute() && !path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir));
+            // the client's spelling must be inside a root it named (as before), the real
+            // path inside a root's real path (the file view checks both again)
+            let named = lexical && q.roots.iter().map(np).any(|r| path.starts_with(&r));
+            let read = if !named {
+                Err(NotRead::Outside)
+            } else {
+                match std::fs::canonicalize(&path) {
+                    Ok(real) => RootsFileView.read(&roots, &real, q.max.min(8 << 20)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NotRead::Missing),
+                    Err(e) => Err(NotRead::Refused(e.to_string())),
+                }
+            };
+            match read {
                 Ok(text) => msg::AgentReadDone { id: q.id, kind: 0, text, why: String::new() }.into(),
                 Err(NotRead::Missing) => msg::AgentReadDone { id: q.id, kind: 2, text: String::new(), why: NotRead::Missing.why() }.into(),
                 Err(e) => msg::AgentReadDone { id: q.id, kind: 1, text: String::new(), why: e.why() }.into(),
