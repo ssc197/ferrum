@@ -805,6 +805,15 @@ impl Workbench {
             self.notify(Level::Warning, &format!("'{name}' is open in another editor; close that editor first. Nothing was renamed."));
             return None;
         }
+        // A Save As that is still waiting (also held by format on save) will write a file at
+        // the source or the target: the rename would take that file away, or bring another
+        // file to the name the user chose (the moved document could not be
+        // bound to the target and its next save re-created the old name). Refused.
+        if let Some((_, t)) = self.docs.pending_save_as_targets().into_iter().map(|(d, t)| (d, move_key(&t))).find(|(_, t)| t.starts_with(&to) || t.starts_with(&from)) {
+            let name = crate::pathfmt::middle(&crate::pathfmt::escape(&t.file_name().unwrap_or_default()), 60);
+            self.notify(Level::Warning, &format!("'{name}' is about to be written by a Save As that has not finished; nothing was renamed. Try again when it is done."));
+            return None;
+        }
         let ticket = match self.moves.request(from.clone(), to, exec, docs.clone(), names_moved) {
             MoveRequest::New(t) => {
                 for d in docs {
@@ -1065,7 +1074,16 @@ impl Workbench {
             if let Some(other) = self.docs.by_path(&new)
                 && other != id
             {
+                // One path, one document: it cannot follow its file. It is not left looking
+                // bound to a name whose file is gone: marked deleted (auto-save
+                // skips it; an explicit Save creates the old name again), and the user is told.
                 log::warn!("not rebinding {}: {} is already open", old.display(), new.display());
+                let gone = self.docs.fs().symlink_metadata(&old).is_err();
+                if gone && let Some(d) = self.docs.get_mut(id).filter(|d| !d.deleted_on_disk) {
+                    d.deleted_on_disk = true;
+                    let (o, n) = (crate::pathfmt::escape(&old.file_name().unwrap_or_default().to_string_lossy()), crate::pathfmt::escape(&new.file_name().unwrap_or_default().to_string_lossy()));
+                    self.notify(Level::Warning, &format!("'{o}' was moved to '{n}', which is open in another editor; the editor of '{o}' now shows a deleted file."));
+                }
                 continue;
             }
             let (old_h, new_h) = (HostPath::Local(old.clone()), HostPath::Local(new.clone()));
@@ -1588,6 +1606,19 @@ impl Workbench {
             self.docs.finish_op(doc_id, token);
             self.ask_replace_dirty_target(cx, doc_id, o, req);
             return true;
+        }
+        // The Save As target is being renamed / deleted through Ferrum NOW (a move asked for
+        // while this save waited): the same refusal as when Save As was chosen — checked again
+        // here, right before the document is bound to it.
+        let target = req.target.clone().map(HostPath::Local).or_else(|| req.remote_target.clone().map(HostPath::Remote));
+        if let Some(key) = target.map(|t| move_key(&t))
+            && self.moves.moves.iter().any(|m| key.starts_with(&m.from) || key.starts_with(&m.to))
+        {
+            self.docs.finish_op(doc_id, token);
+            let name = crate::pathfmt::middle(&crate::pathfmt::escape(&key.file_name().unwrap_or_default()), 60);
+            self.notify(Level::Warning, &format!("'{name}' is being renamed or deleted; nothing was saved there. Choose Save As again when that is done."));
+            self.save_cancelled(doc_id);
+            return false;
         }
         if let Some(p) = req.remote_target.clone() {
             self.bind_save_as_remote(doc_id, &p);

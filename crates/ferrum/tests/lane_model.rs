@@ -2135,7 +2135,6 @@ fn overwrite_of_a_deleted_file_never_replaces_a_file_that_appeared() {
 /// F8 (CE-A): a rename onto the name a waiting Save As will write is refused; a document is
 /// never left bound to a name whose file moved away.
 #[test]
-#[ignore = "fixed in a later commit"]
 fn a_rename_onto_a_pending_save_as_target_is_refused() {
     case_holds(14778552644022055357).unwrap();
 }

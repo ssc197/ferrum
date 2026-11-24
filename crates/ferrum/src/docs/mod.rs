@@ -1069,6 +1069,25 @@ impl DocStore {
         self.lanes.get(&id).is_some_and(Lane::has_save)
     }
 
+    /// The Save As targets waiting in a lane or at its head (also one held in its Prepare
+    /// phase by format on save): (document, target).
+    pub fn pending_save_as_targets(&self) -> Vec<(DocId, HostPath)> {
+        let mut v = Vec::new();
+        for (id, l) in &self.lanes {
+            for r in l.head.iter().map(|h| &h.req).chain(l.queue.iter().map(|(_, r)| r)) {
+                if let Req::Save(s) = r {
+                    if let Some(p) = &s.target {
+                        v.push((*id, HostPath::Local(p.clone())));
+                    }
+                    if let Some(p) = &s.remote_target {
+                        v.push((*id, HostPath::Remote(p.clone())));
+                    }
+                }
+            }
+        }
+        v
+    }
+
     /// Some document has an operation running or queued.
     pub fn any_lane(&self) -> bool {
         !self.lanes.is_empty()
