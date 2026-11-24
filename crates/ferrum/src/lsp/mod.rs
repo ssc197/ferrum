@@ -92,7 +92,7 @@ pub fn install(wb: &mut Workbench) {
         s.limits = Some(compute_limits(wb, &tables));
         s.colors = diagnostics::Colors::from_theme(&wb.theme);
         // One watcher for the whole app: the LSP only adds directories to the workbench's.
-        s.fs_watcher = wb.watcher.clone();
+        s.fs_watcher = wb.watcher.as_ref().map(ferrum_workspace::Watcher::scoped);
     }
     wb.add_extension(Box::new(sync::LspExtension { lsp: rc.clone() }));
     wb.subscribe(Rc::new(sync::LspSync { lsp: rc.clone() }));

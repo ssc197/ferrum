@@ -4,6 +4,12 @@
 //! with [`Watcher::watch_file`] are observed; there is never a recursive watch.
 //! Events are coalesced for ~100 ms, then pushed to a channel and the waker is
 //! called. The UI drains them with [`Watcher::poll`].
+//!
+//! Lifetime: the OS watcher (an inotify instance on Linux) and the debounce thread live as
+//! long as any handle of the watcher; when the last one is dropped the OS watcher is closed,
+//! which ends the thread. A [`Watcher::scoped`] handle shares them but owns its own watches:
+//! when its last clone is dropped, exactly the paths it registered (and no other handle's)
+//! are unwatched — a folder's services drop theirs when the folder is closed or switched.
 
 use crate::Waker;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
@@ -11,6 +17,7 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,17 +37,46 @@ pub struct FsEvent {
     pub kind: FsEventKind,
 }
 
+/// The desired watches, each with the handles ([`Watcher::scoped`]) that registered it.
 #[derive(Default)]
 struct Filter {
-    dirs: HashSet<PathBuf>,
-    files: HashSet<PathBuf>,
+    dirs: HashMap<PathBuf, HashSet<u64>>,
+    files: HashMap<PathBuf, HashSet<u64>>,
 }
 
 impl Filter {
     fn accepts(&self, p: &Path) -> bool {
-        self.files.contains(p)
-            || self.dirs.contains(p)
-            || p.parent().is_some_and(|par| self.dirs.contains(par))
+        self.files.contains_key(p)
+            || self.dirs.contains_key(p)
+            || p.parent().is_some_and(|par| self.dirs.contains_key(par))
+    }
+
+    fn add(set: &mut HashMap<PathBuf, HashSet<u64>>, p: &Path, owner: u64) {
+        set.entry(p.to_path_buf()).or_default().insert(owner);
+    }
+
+    fn remove(set: &mut HashMap<PathBuf, HashSet<u64>>, p: &Path, owner: u64) {
+        if let Some(o) = set.get_mut(p) {
+            o.remove(&owner);
+            if o.is_empty() {
+                set.remove(p);
+            }
+        }
+    }
+
+    /// Forget everything `owner` registered.
+    fn drop_owner(&mut self, owner: u64) {
+        for set in [&mut self.dirs, &mut self.files] {
+            set.retain(|_, o| {
+                o.remove(&owner);
+                !o.is_empty()
+            });
+        }
+    }
+
+    /// The directories that must be watched in the OS.
+    fn needed(&self) -> HashSet<PathBuf> {
+        self.dirs.keys().cloned().chain(self.files.keys().filter_map(|p| p.parent().map(Path::to_path_buf))).collect()
     }
 }
 
@@ -48,20 +84,51 @@ impl Filter {
 /// the kernel); the *desired* set lives in [`Filter`] (`dirs` and the parents
 /// of `files`). [`reconcile`] drives active towards desired.
 struct Os {
-    watcher: RecommendedWatcher,
+    /// `None` once the last handle is gone: dropping it closes the OS instance, and its event
+    /// callback — which holds the debounce thread's sender — goes with it, so the thread ends.
+    watcher: Option<RecommendedWatcher>,
     watched: HashSet<PathBuf>,
 }
 
-struct Inner {
+/// Shared by every handle of one watcher.
+struct Core {
     filter: Arc<Mutex<Filter>>,
     os: Arc<Mutex<Os>>,
     rx: Receiver<Vec<FsEvent>>,
+    next_owner: AtomicU64,
 }
 
-/// Cheaply cloneable handle.
+impl Drop for Core {
+    fn drop(&mut self) {
+        // The debounce thread holds `os` too (an Arc), so the OS watcher is taken out here:
+        // otherwise the thread waits for events forever and the instance is never closed
+        let w = self.os.lock().ok().and_then(|mut o| {
+            o.watched.clear();
+            o.watcher.take()
+        });
+        drop(w);
+    }
+}
+
+/// One owner of watches (see the module docs).
+struct Scope {
+    core: Arc<Core>,
+    owner: u64,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.core.filter.lock() {
+            f.drop_owner(self.owner);
+        }
+        reconcile(&self.core.filter, &self.core.os);
+    }
+}
+
+/// Cheaply cloneable handle (clones share their watches; see [`Watcher::scoped`]).
 #[derive(Clone)]
 pub struct Watcher {
-    inner: Arc<Inner>,
+    inner: Arc<Scope>,
 }
 
 fn merge(old: FsEventKind, new: FsEventKind) -> FsEventKind {
@@ -130,25 +197,35 @@ impl Watcher {
         })?;
         let filter = Arc::new(Mutex::new(Filter::default()));
         let (out_tx, out_rx) = unbounded();
-        let os = Arc::new(Mutex::new(Os { watcher, watched: HashSet::new() }));
+        let os = Arc::new(Mutex::new(Os { watcher: Some(watcher), watched: HashSet::new() }));
         let (f2, o2) = (filter.clone(), os.clone());
         std::thread::Builder::new()
             .name("ferrum-watcher".into())
             .spawn(move || debounce_loop(raw_rx, out_tx, f2, o2, waker, debounce))?;
-        Ok(Watcher { inner: Arc::new(Inner { filter, os, rx: out_rx }) })
+        let core = Arc::new(Core { filter, os, rx: out_rx, next_owner: AtomicU64::new(1) });
+        Ok(Watcher { inner: Arc::new(Scope { core, owner: 0 }) })
+    }
+
+    /// A handle on the same watcher (same OS instance, same events) that owns its own
+    /// watches: when its last clone is dropped, the paths it registered are unwatched
+    /// (unless another handle registered them too).
+    pub fn scoped(&self) -> Watcher {
+        let core = self.inner.core.clone();
+        let owner = core.next_owner.fetch_add(1, Ordering::Relaxed);
+        Watcher { inner: Arc::new(Scope { core, owner }) }
     }
 
     /// Watch the direct children of `dir` (non-recursive).
     pub fn watch_dir(&self, dir: &Path) {
-        if let Ok(mut f) = self.inner.filter.lock() {
-            f.dirs.insert(dir.to_path_buf());
+        if let Ok(mut f) = self.inner.core.filter.lock() {
+            Filter::add(&mut f.dirs, dir, self.inner.owner);
         }
         self.reconcile();
     }
 
     pub fn unwatch_dir(&self, dir: &Path) {
-        if let Ok(mut f) = self.inner.filter.lock() {
-            f.dirs.remove(dir);
+        if let Ok(mut f) = self.inner.core.filter.lock() {
+            Filter::remove(&mut f.dirs, dir, self.inner.owner);
         }
         self.reconcile();
     }
@@ -156,15 +233,15 @@ impl Watcher {
     /// Watch a single file (implemented by watching its parent directory so
     /// that atomic-replace saves are still seen).
     pub fn watch_file(&self, file: &Path) {
-        if let Ok(mut f) = self.inner.filter.lock() {
-            f.files.insert(file.to_path_buf());
+        if let Ok(mut f) = self.inner.core.filter.lock() {
+            Filter::add(&mut f.files, file, self.inner.owner);
         }
         self.reconcile();
     }
 
     pub fn unwatch_file(&self, file: &Path) {
-        if let Ok(mut f) = self.inner.filter.lock() {
-            f.files.remove(file);
+        if let Ok(mut f) = self.inner.core.filter.lock() {
+            Filter::remove(&mut f.files, file, self.inner.owner);
         }
         self.reconcile();
     }
@@ -172,7 +249,7 @@ impl Watcher {
     /// Drain all pending debounced events.
     pub fn poll(&self) -> Vec<FsEvent> {
         let mut out = Vec::new();
-        while let Ok(mut batch) = self.inner.rx.try_recv() {
+        while let Ok(mut batch) = self.inner.core.rx.try_recv() {
             out.append(&mut batch);
         }
         out
@@ -180,11 +257,19 @@ impl Watcher {
 
     /// Number of OS-level watches currently registered.
     pub fn watch_count(&self) -> usize {
-        self.inner.os.lock().map(|o| o.watched.len()).unwrap_or(0)
+        self.inner.core.os.lock().map(|o| o.watched.len()).unwrap_or(0)
+    }
+
+    /// Whether the existing file or folder `p` is being watched (it is registered, directly
+    /// or through its parent, and the OS accepted the watch). False after the OS refused
+    /// (the per-user watch limit, a removed mount): its changes are not seen.
+    pub fn is_watched(&self, p: &Path) -> bool {
+        let Ok(o) = self.inner.core.os.lock() else { return false };
+        o.watched.contains(p) || p.parent().is_some_and(|d| o.watched.contains(d))
     }
 
     fn reconcile(&self) {
-        reconcile(&self.inner.filter, &self.inner.os);
+        reconcile(&self.inner.core.filter, &self.inner.core.os);
     }
 }
 
@@ -193,28 +278,25 @@ impl Watcher {
 /// reconcile, which runs on every watch/unwatch call, whenever a watched
 /// directory is removed, and whenever a desired path is (re)created).
 fn reconcile(filter: &Mutex<Filter>, os: &Mutex<Os>) {
-    let needed: HashSet<PathBuf> = match filter.lock() {
-        Ok(f) => f
-            .dirs
-            .iter()
-            .cloned()
-            .chain(f.files.iter().filter_map(|p| p.parent().map(Path::to_path_buf)))
-            .collect(),
+    let needed = match filter.lock() {
+        Ok(f) => f.needed(),
         Err(_) => return,
     };
     let Ok(mut os) = os.lock() else {
         return;
     };
-    let stale: Vec<PathBuf> = os.watched.difference(&needed).cloned().collect();
+    let Os { watcher, watched } = &mut *os;
+    let Some(watcher) = watcher.as_mut() else { return };
+    let stale: Vec<PathBuf> = watched.difference(&needed).cloned().collect();
     for p in stale {
-        let _ = os.watcher.unwatch(&p);
-        os.watched.remove(&p);
+        let _ = watcher.unwatch(&p);
+        watched.remove(&p);
     }
     for p in needed {
-        if !os.watched.contains(&p) {
-            match os.watcher.watch(&p, RecursiveMode::NonRecursive) {
+        if !watched.contains(&p) {
+            match watcher.watch(&p, RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    os.watched.insert(p);
+                    watched.insert(p);
                 }
                 Err(e) => log::debug!("watch {} failed: {e}", p.display()),
             }
@@ -245,6 +327,17 @@ fn classify(ev: &notify::Event, out: &mut Vec<(PathBuf, FsEventKind)>) {
         }
         EventKind::Access(_) | EventKind::Other => {}
     }
+}
+
+/// Forget the OS watch of `p` (the kernel dropped it, or it must be re-established).
+fn forget(o: &mut Os, p: &Path) -> bool {
+    if !o.watched.remove(p) {
+        return false;
+    }
+    if let Some(w) = o.watcher.as_mut() {
+        let _ = w.unwatch(p);
+    }
+    true
 }
 
 fn debounce_loop(
@@ -285,8 +378,7 @@ fn debounce_loop(
                     && let Ok(mut o) = os.lock()
                 {
                     for (p, k) in &scratch {
-                        if *k == FsEventKind::Removed && o.watched.remove(p) {
-                            let _ = o.watcher.unwatch(p);
+                        if *k == FsEventKind::Removed && forget(&mut o, p) {
                             dirty = true;
                         }
                     }
@@ -302,7 +394,7 @@ fn debounce_loop(
                 // here and re-established by `reconcile`.
                 let mut rewatch: Vec<PathBuf> = Vec::new();
                 for (p, k) in scratch.drain(..) {
-                    if k == FsEventKind::Created && f.dirs.contains(&p) {
+                    if k == FsEventKind::Created && f.dirs.contains_key(&p) {
                         dirty = true;
                         if cfg!(windows) {
                             rewatch.push(p.clone());
@@ -321,9 +413,7 @@ fn debounce_loop(
                     && let Ok(mut o) = os.lock()
                 {
                     for p in &rewatch {
-                        if o.watched.remove(p) {
-                            let _ = o.watcher.unwatch(p);
-                        }
+                        forget(&mut o, p);
                     }
                 }
                 if any {
@@ -357,6 +447,7 @@ fn flush(pending: &mut Pending, out: &Sender<Vec<FsEvent>>, waker: &Waker) {
         waker();
     }
 }
+
 
 #[cfg(test)]
 mod tests {

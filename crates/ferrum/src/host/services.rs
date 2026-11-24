@@ -54,8 +54,9 @@ fn r(p: &HostPath) -> Option<&RemotePath> {
 impl HostTree {
     pub fn local(root: PathBuf, cfg: FileTreeConfig, waker: Waker, watcher: Option<&Watcher>) -> HostTree {
         let mut t = FileTree::new(root, cfg, waker);
+        // Its own watches: dropped with the tree (a folder switch leaves none behind).
         if let Some(w) = watcher {
-            t.set_watcher(w.clone());
+            t.set_watcher(w.scoped());
         }
         HostTree::Local(t)
     }
@@ -535,7 +536,8 @@ pub enum HostGit {
 
 impl HostGit {
     pub fn local(root: PathBuf, waker: Waker, watcher: Option<&Watcher>) -> HostGit {
-        HostGit::Local { svc: GitService::new(root, waker, watcher.cloned()), state: None, seen: None }
+        HostGit::Local { svc: GitService::new(root, waker, watcher.map(Watcher::scoped)), state: None, seen: None }
+
     }
 
     pub fn remote(svc: ferrum_remote::RemoteGit) -> HostGit {
