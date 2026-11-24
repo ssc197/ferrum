@@ -10,11 +10,15 @@
 //!   the editor's policy, and bounded file reads inside the workspace roots. Every request
 //!   runs on a short-lived thread (a scan can take seconds); the channel worker never blocks.
 //! * [`AgentChild`] (`OpenAgentChild`, one channel per agent process): the open message is
-//!   the spawn request. The server resolves the program ITSELF (the client names an agent
-//!   kind or a user-settings command, never a path it could not have got from here), runs
+//!   the spawn request. The server resolves the program ITSELF (a built-in agent by its
+//!   fixed name; a user-defined one only as an absolute path outside the folder), runs
 //!   the project-configuration scan and compares it with the key the client accepted, and
 //!   spawns — one step on one thread, so nothing can change between the check and the
 //!   spawn. Then it relays stdin / stdout / stderr as opaque bytes and reports the exit.
+//!   Protocol 6 (`agent-guard`): the
+//!   gate is required, a once-only decision passes once per id, the child gets the folder
+//!   and trust of the agent host channel it names, the forbidden permission flags are
+//!   refused and only allow-listed environment variables pass.
 //!
 //! Containment: every agent runs under the agent reaper (this binary in
 //! `--ferrum-agent-reaper` mode: a child subreaper with a parent-death signal), in its own
