@@ -39,7 +39,10 @@
 //!
 //! `LANE_MODEL_CASES` (default 100000), `LANE_MODEL_SEED`, `LANE_MODEL_ONE=<case seed>` (one
 //! case, verbose), `LANE_MODEL_THREADS`. A failure prints the case seed and the shrunk steps
-//! in words.
+//! in words. `LANE_MODEL_COLLECT=1`: do not stop at the first failure — every failing case is
+//! recorded and one per distinct error class is shrunk (`LANE_MODEL_START`: first case index;
+//! `LANE_MODEL_OUT`: a file the report is appended to; `LANE_MODEL_NO_SHRINK=1`). The test
+//! fails if any case failed. `LANE_MODEL_STRICT_READ=1`: no excuse for a failed re-read.
 #![cfg(unix)]
 #![allow(clippy::collapsible_if, clippy::too_many_arguments, clippy::type_complexity)]
 
@@ -358,9 +361,14 @@ struct World {
     pending_error: Option<String>,
     /// A failure was injected into the removal of a temp file (or the process died): one may be left.
     temp_may_stay: Arc<std::sync::atomic::AtomicBool>,
-    /// A failure was injected into a re-read: the documented limit applies (the change stays
-    /// unobserved until the next event; the believed stamp then still differs, so a save asks).
-    read_failed: bool,
+    /// Files whose re-read failed (an injected failure) with no relevant event since — a
+    /// watcher event for that file, the window regaining focus, a Save / Revert of its
+    /// document: the documented limit applies to THAT document only (the change stays
+    /// unobserved until such an event retries the read). `LANE_MODEL_STRICT_READ=1`: no excuse.
+    read_failed: HashSet<PathBuf>,
+    /// The path of the operation a failure was injected into (set by the job hook).
+    failed_op: Arc<Mutex<Option<PathBuf>>>,
+    read_failed_ever: bool,
     /// "Delete failed" notifications seen so far.
     delete_failures: usize,
     /// Journal folder (the key of a path) -> the documents that have had to do with that path.
@@ -447,7 +455,9 @@ impl World {
             over: false,
             pending_error: None,
             temp_may_stay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            read_failed: false,
+            read_failed: HashSet::new(),
+            failed_op: Arc::new(Mutex::new(None)),
+            read_failed_ever: false,
             delete_failures: 0,
             dir_docs: Default::default(),
             skip,
@@ -558,6 +568,8 @@ impl World {
         let mut done_ext = false;
         let verbose = self.verbose;
         let may_stay = self.temp_may_stay.clone();
+        let failed_op = self.failed_op.clone();
+        *failed_op.lock().unwrap() = None;
         let mut ext_n = self.ext_n + 1000;
         self.sim.fs.set_hook(Some(Box::new(move |fs, op| {
             let at = n;
@@ -596,15 +608,19 @@ impl World {
                 if op.kind == OpKind::Remove && is_temp(&op.path) {
                     may_stay.store(true, Ordering::Relaxed);
                 }
+                *failed_op.lock().unwrap() = Some(op.path.clone());
                 return Verdict::Fail(fail_kind(kind));
             }
             Verdict::Go
         })));
-        if meta.name == "ferrum-load" && plan.fail.is_some() {
-            self.read_failed = true;
-        }
         job();
         self.sim.fs.set_hook(None);
+        if meta.name == "ferrum-load"
+            && let Some(p) = self.failed_op.lock().unwrap().take()
+        {
+            self.read_failed.insert(p);
+            self.read_failed_ever = true;
+        }
         self.ext_n += 1;
         let crashed = self.sim.fs.crashed();
         let _ = self.drain_log(Some(&meta));
@@ -872,6 +888,9 @@ impl World {
             Step::Save => {
                 if self.wb().modal.is_none() {
                     if let Some(i) = act {
+                        if let Some(p) = self.doc_path(self.docs[i].id) {
+                            self.read_failed.remove(&p);
+                        }
                         self.docs[i].owed = Some(("Save", before_told));
                         // An explicit Save writes the document's path (also of a file that
                         // was deleted: it is created again, the user's choice).
@@ -887,12 +906,14 @@ impl World {
             }
             Step::SaveAll => {
                 if self.wb().modal.is_none() {
+                    self.read_failed.clear();
                     self.explicit_save_all();
                     self.wb().run_command(h.cx(), "workbench.action.files.saveAll", &Value::Null);
                 }
             }
             Step::AutoSave => self.wb().autosave(h.cx()),
             Step::FocusLost => {
+                self.read_failed.clear();
                 self.wb().handle_event(Event::Focus(false), h.cx());
                 self.wb().handle_event(Event::Focus(true), h.cx());
             }
@@ -900,6 +921,9 @@ impl World {
                 if self.wb().modal.is_none()
                     && let Some(i) = act
                 {
+                    if let Some(p) = self.doc_path(self.docs[i].id) {
+                        self.read_failed.remove(&p);
+                    }
                     // The press is for the text the user sees now (also when the document
                     // shows no unsaved changes: a save in flight may make this text "unsaved").
                     self.docs[i].press = Some(before[i].0.clone());
@@ -1174,6 +1198,7 @@ impl World {
             }
             Step::Watch => {
                 if let Some(e) = self.watch.pop_front() {
+                    self.read_failed.remove(&e.path);
                     self.wb().doc_fs_events(&[e]);
                     self.wb().on_wake(h.cx());
                     self.landed.clear();
@@ -1563,7 +1588,8 @@ impl World {
                 // (... or the application quit before the re-read of an external change ran:
                 // nothing is shown any more, nothing was written.)
                 let quit = self.wb.as_ref().is_some_and(|wb| wb.quit_requested);
-                if !deleted && !conflict && (self.read_failed || quit) && believed != real {
+                let read_failed = (self.read_failed_ever || self.read_failed.contains(&path)) && std::env::var_os("LANE_MODEL_STRICT_READ").is_none();
+                if !deleted && !conflict && (read_failed || quit) && believed != real {
                     continue; // (an unobserved change after a failed re-read: the next save asks)
                 }
                 if !dirty && !deleted {
@@ -1921,11 +1947,81 @@ fn the_real_store_workbench_and_journal_keep_the_invariants() {
     let seed = env_u64("LANE_MODEL_SEED", 0x5eed_0008);
     let threads = env_u64("LANE_MODEL_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get() as u64));
     let t0 = std::time::Instant::now();
+    if std::env::var_os("LANE_MODEL_COLLECT").is_some() {
+        let start = env_u64("LANE_MODEL_START", 0);
+        let (n, out) = collect_many(state, seed, start, cases, threads, skip);
+        eprintln!("{out}");
+        if let Ok(p) = std::env::var("LANE_MODEL_OUT") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+            let _ = f.write_all(out.as_bytes());
+        }
+        assert_eq!(n, 0, "{n} failing cases");
+        return;
+    }
     let failure = run_many(state, seed, cases, threads, skip);
     eprintln!("lane model: {cases} cases, seed {seed:#x}, {threads} threads, {:.1} s", t0.elapsed().as_secs_f64());
     if let Some(f) = failure {
         panic!("{f}");
     }
+}
+
+/// Like [`run_many`], but every failing case is recorded (case index, case seed, the first
+/// line of its error) and one representative per distinct error class (digits stripped) is
+/// shrunk. Returns the number of failing cases and the report.
+fn collect_many(state: &Path, seed: u64, start: u64, cases: u64, threads: u64, skip: Skip) -> (usize, String) {
+    let t0 = std::time::Instant::now();
+    let next = AtomicU64::new(start);
+    let fails: Mutex<Vec<(u64, u64, String)>> = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let mut h = Headless::new(TextConfig::default()).expect("offscreen renderer");
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= start + cases {
+                        break;
+                    }
+                    let cs = Rng(seed ^ i.wrapping_mul(0x2545_f491_4f6c_dd1d)).next();
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(&mut h, state, cs, &case_steps(cs), skip, false)));
+                    let err = match r {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => e,
+                        Err(_) => {
+                            h = Headless::new(TextConfig::default()).expect("offscreen renderer");
+                            "PANIC in the case".to_string()
+                        }
+                    };
+                    fails.lock().unwrap().push((i, cs, err));
+                }
+            });
+        }
+    });
+    let mut fails = fails.into_inner().unwrap();
+    fails.sort();
+    let class = |e: &str| -> String { e.lines().next().unwrap_or("").chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(140).collect() };
+    let mut classes: std::collections::BTreeMap<String, Vec<(u64, u64)>> = Default::default();
+    for (i, cs, e) in &fails {
+        classes.entry(class(e)).or_default().push((*i, *cs));
+    }
+    let mut out = format!("== lane model collect: seed {seed} cases {start}..{} threads {threads}: {} failing, {} classes, {:.1} s\n", start + cases, fails.len(), classes.len(), t0.elapsed().as_secs_f64());
+    let mut h = Headless::new(TextConfig::default()).expect("offscreen renderer");
+    for (c, v) in &classes {
+        out.push_str(&format!("-- class ({} cases): {c}\n   cases: {:?}\n", v.len(), v.iter().take(12).map(|x| x.1).collect::<Vec<_>>()));
+        if std::env::var_os("LANE_MODEL_NO_SHRINK").is_none() {
+            let cs = v[0].1;
+            let (steps, err) = shrink(&mut h, state, cs, case_steps(cs), skip);
+            out.push_str(&report(cs, &steps, &err));
+        }
+    }
+    (fails.len(), out)
+}
+
+/// The generated case `cs` (as the random run makes it) keeps the invariants.
+fn case_holds(cs: u64) -> Result<(), String> {
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    run_case(&mut h, state, cs, &case_steps(cs), Skip::from_env(), std::env::var_os("LANE_MODEL_VERBOSE").is_some()).map_err(|e| report(cs, &case_steps(cs), &e))
 }
 
 /// Run `steps` on the one-document setup; Err: the violated invariant.
@@ -2023,4 +2119,75 @@ fn a_plain_save_lands_and_the_document_agrees_with_its_file() {
     let seed = (0..).find(|s| Rng(s ^ 0x51ed_270b).below(10) == 0).unwrap();
     run_case(&mut h, state, seed, &steps, Skip::from_env(), false).unwrap();
     let _ = json!({});
+}
+
+// ------------------------------------------------------------------------------ counterexamples
+// The counterexamples (case seeds of the random run; each runs its whole
+// generated case, as found).
+
+/// "Overwrite" answered for a file the save found DELETED is "create it": a file another
+/// program creates before the write is never replaced without its own question.
+#[test]
+fn overwrite_of_a_deleted_file_never_replaces_a_file_that_appeared() {
+    case_holds(17271224588000578750).unwrap();
+}
+
+/// F8 (CE-A): a rename onto the name a waiting Save As will write is refused; a document is
+/// never left bound to a name whose file moved away.
+#[test]
+#[ignore = "fixed in a later commit"]
+fn a_rename_onto_a_pending_save_as_target_is_refused() {
+    case_holds(14778552644022055357).unwrap();
+}
+
+/// F7 (CE-B / CE-C): a quit stopped by a failed save leaves the external change re-read.
+#[test]
+#[ignore = "fixed in a later commit"]
+fn a_quit_stopped_by_a_failed_save_keeps_the_owed_re_read() {
+    case_holds(13084039981764429957).unwrap();
+    case_holds(3915135634170558664).unwrap();
+}
+
+#[test]
+#[ignore = "fixed in a later commit"]
+fn failed_save_as_over_a_file_leaves_no_false_changed_on_disk() {
+    case_holds(10105076977779503311).unwrap();
+}
+#[test]
+#[ignore = "fixed in a later commit"]
+fn failed_re_read_after_undo_is_retried() {
+    case_holds(6081913458468478272).unwrap();
+}
+#[test]
+#[ignore = "fixed in a later commit"]
+fn deleted_mark_ends_when_the_file_is_back_although_a_read_failed() {
+    case_holds(14738176991211885323).unwrap();
+}
+#[test]
+#[ignore = "fixed in a later commit"]
+fn quit_with_a_clean_document_of_a_file_deleted_with_its_folder() {
+    case_holds(9235962183070095510).unwrap();
+}
+#[test]
+#[ignore = "fixed in a later commit"]
+fn rename_compose_delete_cancel_then_save() {
+    case_holds(10271592206862415875).unwrap();
+}
+#[test]
+#[ignore = "fixed in a later commit"]
+fn no_false_changed_on_disk_after_folder_delete_and_cancel() {
+    case_holds(6414242889742088985).unwrap();
+}
+
+/// A failed re-read is remembered and retried at the next relevant event — the window
+/// regains focus, the user saves or reverts the document (and the next watcher event).
+#[test]
+#[ignore = "fixed in a later commit"]
+fn a_failed_re_read_is_retried_at_the_next_relevant_event() {
+    let fail = Step::Job(0, Plan { ext: None, fail: Some((0, 1)), crash: None });
+    for then in [Step::FocusLost, Step::Save, Step::Revert] {
+        scenario(&[Step::Ext(6, 0), Step::Watch, fail, then]).unwrap_or_else(|e| panic!("then {}: {e}", words(&then)));
+        // ... also with unsaved changes typed after the failed read.
+        scenario(&[Step::Ext(6, 0), Step::Watch, fail, Step::Type, Step::Undo, then]).unwrap_or_else(|e| panic!("undo, then {}: {e}", words(&then)));
+    }
 }

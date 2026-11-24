@@ -1488,8 +1488,15 @@ impl DocStore {
         // version of (a Revert / reload landed between the answer and this save; found by the
         // model test: the save was refused as "changed on disk" although the document
         // believed exactly the file there): the answer is outdated — an ordinary guarded save.
+        // (Also an answer about a file that was GONE while the document now believes one is
+        // there.)
         let outdated = self.docs.get(&id).is_some_and(|d| {
-            !d.conflict && matches!((overwrite_of, d.disk), (Some(Some(o)), Some(b)) if !ferrum_text::save::same_file(&o, &b.file_stamp()))
+            !d.conflict
+                && match (overwrite_of, d.disk) {
+                    (Some(Some(o)), Some(b)) => !ferrum_text::save::same_file(&o, &b.file_stamp()),
+                    (Some(None), Some(_)) => true,
+                    _ => false,
+                }
         });
         let (overwrite, overwrite_of) = if outdated { (false, None) } else { (overwrite, overwrite_of) };
         let r = if !self.is_head(id, token) {

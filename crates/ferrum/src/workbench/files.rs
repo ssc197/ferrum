@@ -1906,10 +1906,18 @@ impl Workbench {
     fn ask_conflict(&mut self, cx: &mut Cx, doc_id: DocId, kind: SaveKind, opts: SaveOptions) {
         let title = self.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
         let asked_at = self.docs.get(doc_id).map(|d| d.path_gen);
+        // The file was found GONE (deleted or moved away): the question says so, and its
+        // "Save" creates the file — never replaces one that appears meanwhile.
+        let gone = self.docs.get(doc_id).is_some_and(|d| d.conflict && d.disk_now.is_none());
+        let (message, detail, first) = if gone {
+            (format!("'{title}' was deleted on disk since you opened it."), "Save your version to create the file again, compare it with the empty file first, or cancel the save.", "Save")
+        } else {
+            (format!("'{title}' has changed on disk since you opened it."), "Overwrite the file with your version, compare both versions first, or cancel the save.", "Overwrite")
+        };
         self.show_modal(Modal::new(
-            &format!("'{title}' has changed on disk since you opened it."),
-            "Overwrite the file with your version, compare both versions first, or cancel the save.",
-            &["Overwrite", "Compare", "Cancel"],
+            &message,
+            detail,
+            &[first, "Compare", "Cancel"],
             2,
             move |wb, cx, c| match c {
                 // The question was about the file the document was bound to THEN (found by
@@ -1928,9 +1936,16 @@ impl Workbench {
                     // Overwrite: the save (prepared anew at the head of the lane) replaces
                     // the file the user was TOLD about — the one last observed
                     // if yet another file is there by then, it asks again. The
-                    // (No observation recorded: whatever is there when the save runs.)
-                    let of = wb.docs.get(doc_id).and_then(|d| d.disk_now).map(|s| Some(s.file_stamp()));
-                    wb.request_save(cx, doc_id, SaveReq { opts, overwrite: true, overwrite_of: of, ..SaveReq::new(kind) });
+                    // Told "deleted" (no file observed): the save creates the file and never
+                    // replaces one another program creates before it is written — that file
+                    // gets its own question (it was "whatever is there").
+                    // The "changed on disk" state ended meanwhile (a re-read found the file
+                    // the document believes): an ordinary guarded save.
+                    let req = match wb.docs.get(doc_id) {
+                        Some(d) if d.conflict => SaveReq { opts, overwrite: true, overwrite_of: Some(d.disk_now.map(|s| s.file_stamp())), ..SaveReq::new(kind) },
+                        _ => SaveReq { opts, ..SaveReq::new(kind) },
+                    };
+                    wb.request_save(cx, doc_id, req);
                 }
                 1 => {
                     wb.compare_with_disk(cx, doc_id);
