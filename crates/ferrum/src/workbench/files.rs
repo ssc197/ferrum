@@ -963,7 +963,10 @@ impl Workbench {
                     self.move_failed(path);
                 }
             }
-            MoveExec::Script | MoveExec::Lsp => match path {
+            // A language server's delete: its edit job runs the file operation (to the trash,
+            // contained in the workspace) once it sees the move started (`move_started`).
+            MoveExec::Lsp => {}
+            MoveExec::Script => match path {
                 HostPath::Local(p) => {
                     let (fx, tx, p, from) = (self.docs.effects().clone(), self.script_ops.0.clone(), p.clone(), path.clone());
                     self.docs.effects().run_inline(

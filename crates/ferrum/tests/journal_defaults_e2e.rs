@@ -119,3 +119,65 @@ fn without_a_file_watcher_the_user_is_told_and_files_are_checked_on_focus() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "SECOND\n");
     assert_eq!(toasts(&d).iter().filter(|t| t.contains("Unable to watch")).count(), 1, "still once");
 }
+
+/// A workspace whose Rust language server is the fake one, answering a hover with a
+/// `workspace/applyEdit` that deletes `a.rs`.
+fn lsp_delete_env(settings: Value) -> (Env, PathBuf, PathBuf) {
+    let e = env(json!({}));
+    let a = e.ws.join("a.rs");
+    let fake_cfg = e.root.join("fake.json");
+    let docs = e.root.join("lspdocs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let dc = json!([{ "kind": "delete", "uri": format!("file://{}", a.display()) }]);
+    let mut fake = json!({ "on": { "textDocument/hover": [ { "send": { "jsonrpc": "2.0", "id": "auto", "method": "workspace/applyEdit", "params": { "label": "del", "edit": { "documentChanges": dc } } } } ] } });
+    fake["doc_dir"] = json!(docs.to_string_lossy());
+    std::fs::write(&fake_cfg, fake.to_string()).unwrap();
+    let mut s = json!({ "ferrum.lsp.servers": { "rust": { "command": env!("CARGO_BIN_EXE_ferrum-fake-lsp"), "args": [] } }, "files.enableTrash": false });
+    if let Value::Object(extra) = settings {
+        for (k, v) in extra {
+            s[k] = v;
+        }
+    }
+    std::fs::write(e.cfg.join("settings.json"), s.to_string()).unwrap();
+    let _ = std::fs::remove_file(e.cfg.join("workspace-trust.json"));
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, true).unwrap();
+    (e, a, fake_cfg)
+}
+
+/// A language server deletes a file whose save is pending (held in its Prepare phase /
+/// waiting for a slow formatter): the user is asked (the editor has unsaved changes); after
+/// Apply the pending save never creates the file again and the editor keeps its text,
+/// marked deleted. Cancel deletes nothing.
+#[test]
+fn a_language_servers_delete_goes_through_the_lane_and_asks_for_unsaved_changes() {
+    for (mode, apply) in [("held-prepare", true), ("format-on-save-slow", true), ("held-prepare", false)] {
+        let settings = if mode == "format-on-save-slow" { json!({"editor.formatOnSave": true}) } else { json!({}) };
+        let (e, a, fc) = lsp_delete_env(settings);
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        if mode == "format-on-save-slow" {
+            let mut f: Value = serde_json::from_str(&std::fs::read_to_string(&fc).unwrap()).unwrap();
+            f["responses"] = json!({ "textDocument/formatting": { "delay_ms": 3000, "result": [] } });
+            std::fs::write(&fc, f.to_string()).unwrap();
+        }
+        let d1 = e.root.join("d1.json");
+        let hold = if mode == "held-prepare" { "cmd workbench.test.holdSaves\n" } else { "" };
+        let resume = if mode == "held-prepare" { "cmd workbench.test.resumeSaves\n" } else { "" };
+        let answer = if apply { "advance 1000\nkey left\nkey enter\n" } else { "advance 1000\nkey enter\n" };
+        let s = format!(
+            "settle\nwait-for 30000 /active/loaded == true\nwait-for 10000 /lsp/servers/0/status == \"Ready\"\nkey ctrl+home\ntype WORK_\n{hold}key ctrl+s\ncmd editor.action.showHover\nsettle\nwait-for 10000 /modal/message != null\ndump-state {}\n{answer}settle\nwait 500\nsettle\n{resume}settle\nwait 3500\nsettle\nDUMP\ncrash\n",
+            d1.display()
+        );
+        let (err, d) = run_with(&e, &s, &[e.ws.to_str().unwrap(), a.to_str().unwrap()], &[("FERRUM_FAKE_LSP", fc.to_str().unwrap())]);
+        let asked = modals(&rd(&d1));
+        assert!(asked.iter().any(|m| m.contains("deletes 1 file with unsaved changes")), "{mode}: asked first: {asked:?} ({err})");
+        let x = doc(&d, "a.rs").unwrap_or_else(|| panic!("{mode}: the editor stays: {d}"));
+        assert!(x["text"].as_str().is_some_and(|t| t.contains("WORK_")), "{mode}: the editor keeps the unsaved text: {x}");
+        if apply {
+            assert!(!a.exists(), "{mode}: the file is deleted and the pending save did not create it again: {:?} {:?} {x} {err}", std::fs::read_to_string(&a), toasts(&d));
+            assert_eq!(x["deleted"], json!(true), "{mode}: marked deleted: {x}");
+            assert_eq!(x["dirty"], json!(true), "{mode}: still unsaved: {x}");
+        } else {
+            assert!(a.exists(), "{mode}: Cancel deletes nothing");
+        }
+    }
+}

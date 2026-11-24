@@ -440,6 +440,8 @@ pub fn apply_workspace_edit_at(
     let mut outside: Vec<HostPath> = Vec::new();
     let mut sensitive: Vec<HostPath> = Vec::new();
     let mut linked: Vec<HostPath> = Vec::new();
+    // Open documents with unsaved changes that a delete removes the file of.
+    let mut unsaved_deleted: Vec<HostPath> = Vec::new();
     let mut destructive = false;
     let mut first_res = None;
     for (i, st) in steps.iter().enumerate() {
@@ -463,6 +465,16 @@ pub fn apply_workspace_edit_at(
                     }
                 }
                 destructive |= op.is_destructive();
+                if matches!(op, HostOp::Local(fsops::ResourceOp::Delete { .. }) | HostOp::Remote(ferrum_remote::RemoteResourceOp::Delete { .. })) {
+                    for p in op.paths() {
+                        let p = p.normalized();
+                        for d in wb.docs.iter().filter(|d| d.is_dirty()) {
+                            if let Some(h) = d.host_path().filter(|h| h.starts_with(&p)) {
+                                unsaved_deleted.push(h);
+                            }
+                        }
+                    }
+                }
             }
             Step::Text { path, version, .. } => {
                 files.push(path.clone());
@@ -483,7 +495,7 @@ pub fn apply_workspace_edit_at(
     }
     files.sort();
     files.dedup();
-    for l in [&mut outside, &mut sensitive, &mut linked] {
+    for l in [&mut outside, &mut sensitive, &mut linked, &mut unsaved_deleted] {
         l.sort();
         l.dedup();
     }
@@ -544,6 +556,11 @@ pub fn apply_workspace_edit_at(
     }
     if multi_destructive {
         asks.push(Ask::Destructive(files));
+    }
+    // A delete of a file whose editor has unsaved changes is never done without telling
+    // (one file or several; the editors keep their text, marked deleted).
+    if !unsaved_deleted.is_empty() {
+        asks.push(Ask::DeletesUnsaved(unsaved_deleted));
     }
     if asks.is_empty() {
         return start_job(wb, cx, job);
@@ -752,6 +769,8 @@ enum Ask {
     HardLinked(Vec<HostPath>),
     /// Deletes / overwrites across several files.
     Destructive(Vec<HostPath>),
+    /// Deletes files open with unsaved changes.
+    DeletesUnsaved(Vec<HostPath>),
 }
 
 /// Ask the `asks` one after another (each lists its paths: escaped, middle-truncated,
@@ -788,6 +807,11 @@ fn confirm_job(wb: &mut Workbench, cx: &mut Cx, mut job: EditJob, mut asks: Vec<
             format!("'{label}' deletes or overwrites files across {} files. Apply it?", p.len()),
             format!("{}\nDeleted and overwritten files go to the trash.", crate::pathfmt::path_lines(&shown(p), 6)),
         ),
+        Ask::DeletesUnsaved(p) => (
+            format!("'{label}' deletes {} file{} with unsaved changes. Apply it?", p.len(), plural(p.len())),
+            format!("{}\nThe files go to the trash; their editors keep your unsaved changes, marked deleted.", crate::pathfmt::path_lines(&shown(p), 6)),
+        ),
+
     };
     if let Ask::Outside(p) = &ask {
         job.allowed_outside = p.clone();
@@ -1139,11 +1163,25 @@ fn advance(wb: &mut Workbench, cx: &mut Cx, job: &mut EditJob) -> bool {
                 // A rename goes through the move book: it waits for the lanes of the open
                 // documents it moves (a save being written finishes first), bounded.
                 let renames = matches!(op, HostOp::Local(fsops::ResourceOp::Rename { .. }) | HostOp::Remote(ferrum_remote::RemoteResourceOp::Rename { .. }));
-                if renames && let [from, to, ..] = op.paths().as_slice() {
+                // A delete too: the saves of the documents it removes that
+                // are waiting are cancelled (they would create the file again), one being
+                // written finishes first, and the documents are marked deleted after it.
+                let deletes = matches!(op, HostOp::Local(fsops::ResourceOp::Delete { .. }) | HostOp::Remote(ferrum_remote::RemoteResourceOp::Delete { .. }));
+                let paths = op.paths();
+                let through_lane = match paths.as_slice() {
+                    [from, to, ..] if renames => Some((from.clone(), Some(to.clone()))),
+                    [p] if deletes => Some((p.clone(), None)),
+                    _ => None,
+                };
+                if let Some((from, to)) = through_lane {
                     let (t, deadline) = match job.move_wait {
                         Some(w) => w,
                         None => {
-                            let Some(t) = wb.request_move(cx, from, to, crate::docs::lane::MoveExec::Lsp) else {
+                            let t = match &to {
+                                Some(to) => wb.request_move(cx, &from, to, crate::docs::lane::MoveExec::Lsp),
+                                None => wb.request_delete(cx, &from, crate::docs::lane::MoveExec::Lsp),
+                            };
+                            let Some(t) = t else {
                                 return fail(wb, job, format!("{} overlaps a rename or delete that is still waiting", describe_op(&op)));
                             };
                             let w = (t, Instant::now() + OP_WAIT);
