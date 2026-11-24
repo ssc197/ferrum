@@ -20,8 +20,17 @@
 //!   a program Ferrum does not know gives a neutral "Not known to Ferrum: … runs a program
 //!   Ferrum does not know" (it is not called safe, and not called dangerous); "Dangerous"
 //!   is reserved for what is known to be destructive, writes outside the folder, runs code
-//!   Ferrum cannot inspect (inline interpreter code, `awk` `system()`), or depends on the
-//!   shell. A line of known commands joined by `;`, `&&`, `||`, `|` with redirections only
+//!   Ferrum cannot inspect that plainly deletes / writes / runs programs / connects (inline
+//!   interpreter code with such words, `awk` `system()`, an interpreter reading its program
+//!   from its input: `curl … | python3`), joins a program to a connection (`nc -e`,
+//!   `socat exec:`, `/dev/tcp`), sends a file from outside the folder or one that looks like
+//!   a secret to another host (`scp`, `rsync host:`, `curl -F @` / `-d @` / `-T`), installs
+//!   outside the folder (`npm -g`, `cargo install`, `pip --user`, `go install`, system
+//!   package managers), or depends on the shell. Other inline code is "not known" (code
+//!   Ferrum cannot inspect, neutral). `xargs` running a read-only program, the build / test
+//!   sub-commands of known tools (`cargo nextest`), `bundle exec <known>` and the project's
+//!   build wrappers (`./gradlew`, `./mvnw`: like the tool they wrap, which runs project code
+//!   anyway) give no fact. A line of known commands joined by `;`, `&&`, `||`, `|` with redirections only
 //!   to `/dev/null` or between descriptors (`2>&1`) is not a "shell line" (what runs is
 //!   exactly its segments: `cd x && cargo test 2>&1 | tail -20`).
 //! * What Ferrum cannot tell (the program name is computed at run time, control
@@ -62,7 +71,7 @@ pub const KNOWN: &[&str] = &[
     "ninja", "meson", "go", "rustc", "rustfmt", "cargo", "tsc", "eslint", "prettier", "black", "ruff", "mypy", "flake8", "pylint", "pytest", "gofmt",
     "golangci-lint", "clang", "clang++", "gcc", "g++", "cc", "c++", "javac", "mkdir", "xxd", "hexdump", "od", "nl", "column", "paste", "join", "fold",
     "expand", "seq", "sleep", "tac", "rev", "strings", "sha256sum", "sha1sum", "md5sum", "shasum", "b2sum", "cksum", "base64", "ps", "free", "uptime",
-    "nproc", "lscpu", "jest", "vitest", "mocha", "tox", "nox", "bazel", "buck2", "zig", "swift", "swiftc", "kotlinc", "deno", "time",
+    "nproc", "lscpu", "jest", "vitest", "mocha", "tox", "nox", "bazel", "buck2", "zig", "swift", "swiftc", "kotlinc", "deno", "time", "rspec", "rubocop",
     "get-childitem", "gci", "get-content", "gc", "select-string", "sls", "write-output", "write-host", "get-location", "set-location", "sl",
     "measure-object", "test-path", "get-item", "gi", "resolve-path", "sort-object", "select-object", "where-object", "format-table", "ft",
 ];
@@ -79,7 +88,36 @@ const HANDLED: &[&str] = &[
     "telnet", "ftp", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer", "invoke-expression", "iex", "invoke-command", "icm",
     "start-process", "saps", "start", "kill", "killall", "pkill", "taskkill", "shutdown", "reboot", "systemctl", "launchctl", "crontab", "at", "schtasks",
     "stop-process", "spps", "stop-service", "restart-computer", "stop-computer", "set-executionpolicy", "set-itemproperty", "new-itemproperty",
-    "remove-itemproperty", "reg", "sp", "rp", "ssh-keygen",
+    "remove-itemproperty", "reg", "sp", "rp", "ssh-keygen", "netcat", "socat", "bundle", "brew", "apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk",
+    "snap", "flatpak", "port", "winget", "choco", "scoop",
+];
+
+/// Read-only programs: `xargs` running one of them (with nothing risky in its arguments)
+/// only reads.
+const READ_ONLY: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "file", "stat", "du", "sort", "uniq", "cut", "tr",
+    "diff", "cmp", "basename", "dirname", "realpath", "readlink", "jq", "sha256sum", "sha1sum", "md5sum", "b2sum", "cksum", "nl", "strings", "test", "true",
+];
+
+/// Sub-commands of the package / build tools that only build, check or test the folder
+/// (their other arguments are not read as `install`, `run`, …: `cargo nextest run`).
+const BUILD_SUBCOMMANDS: &[&str] = &["test", "nextest", "build", "check", "clippy", "doc", "bench", "fmt", "tree", "metadata", "lint", "verify", "compile", "vet"];
+
+/// Build-tool wrapper scripts kept in a project (`./gradlew`, `./mvnw`): treated like the
+/// tool they wrap, which also runs the project's own build code.
+const BUILD_WRAPPERS: &[(&str, &str)] = &[("gradlew", "gradle"), ("gradlew.bat", "gradle"), ("mvnw", "mvn"), ("mvnw.cmd", "mvn")];
+
+/// System package managers: installing with them changes the whole system or user account.
+const SYSTEM_PACKAGERS: &[&str] = &["brew", "apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk", "snap", "flatpak", "port", "winget", "choco", "scoop"];
+
+/// Words of inline interpreter code that delete or write files, run programs, open
+/// connections or reach outside the folder: such inline code is Dangerous; other inline code
+/// is "not known" (code Ferrum cannot inspect).
+const INLINE_RISKY: &[&str] = &[
+    "rmtree", "remove(", "unlink", "rmdir", "rmSync", "rm -", "system(", "exec(", "execSync", "execFile", "spawn", "subprocess", "child_process", "popen",
+    "socket", "/dev/tcp", "urllib", "requests", "http", "fetch(", "Net::", "IO::Socket", "LWP", "eval(", "chmod", "chown", "kill", "write", "shutil",
+    "environ", "process.env", "ENV[", "$ENV", "HOME", "~", "`", "glob(", "rename", "truncate", "'w'", "\"w\"", "'a'", "\"a\"", "'wb'", "\"wb\"", "File.open",
+    "open(\"|", "qx", "fork", "import os", "require 'open3'", "Open3", "pty", "ctypes", "__import__",
 ];
 
 /// Interpreters: inline code is code Ferrum cannot inspect; a script file is a program
@@ -581,6 +619,12 @@ fn simple_risks(c: &Simple, ctx: &Ctx, depth: usize) -> Vec<Risk> {
         words = &words[1..];
     }
     for (op, target) in &c.redirs {
+        if let Some(t) = target
+            && (t.text.starts_with("/dev/tcp/") || t.text.starts_with("/dev/udp/"))
+        {
+            out.push(Risk::Dangerous(format!("opens a network connection from the shell (`{}`): a remote shell can be built this way", crate::policy::reveal(&t.text))));
+            continue;
+        }
         let writes = op.contains('>');
         if op.starts_with("<<") && op != "<<<" {
             out.push(Risk::Unknown("a here-document: its text is input Ferrum does not inspect".into()));
@@ -678,12 +722,19 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
         };
     }
     // a program file from the folder (or relative to it): its content decides
+    let mut prog = prog;
     if first.contains('/') || first.contains('\\') {
         let relative = !is_absolute_word(first) && first.get(1..3) != Some(":\\");
         let p = resolve(first, false, ctx);
         if relative || p.as_ref().is_some_and(|p| inside(p, ctx)) {
-            out.push(Risk::Unknown(format!("it runs `{}`, a program file in this folder: its content decides what it does", crate::policy::reveal(first))));
-            return out;
+            match BUILD_WRAPPERS.iter().find(|(w, _)| *w == prog) {
+                // `./gradlew test`: the build tool it wraps (which runs project code too)
+                Some((_, tool)) => prog = tool.to_string(),
+                None => {
+                    out.push(Risk::Unknown(format!("it runs `{}`, a program file in this folder: its content decides what it does", crate::policy::reveal(first))));
+                    return out;
+                }
+            }
         }
     }
     match prog.as_str() {
@@ -752,9 +803,16 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
             }
         }
         "xargs" => {
-            d!("runs a program on every input line");
             let i = skip_opts(&args, &["-a", "-d", "-E", "-e", "-I", "-L", "-l", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--replace"], true);
-            inner(&mut out, 1 + i);
+            let mut sub = Vec::new();
+            inner(&mut sub, 1 + i);
+            // a read-only program on every input line (`| xargs wc -l`, `| xargs grep -n x`)
+            // only reads; anything else runs once per line of input Ferrum does not see
+            let reads_only = argv.get(1 + i).is_none_or(|p| READ_ONLY.contains(&prog_name(p).as_str())) && sub.is_empty();
+            if !reads_only {
+                d!("runs a program on every input line");
+            }
+            out.extend(sub);
         }
         "watch" => {
             d!("runs a command repeatedly");
@@ -923,10 +981,33 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
             }
         }
         "chmod" | "chown" | "chgrp" | "icacls" | "takeown" if short_flags('R') || has("--recursive") || has("/T") => d!("changes permissions recursively"),
+        "chmod" | "chown" | "chgrp" => {
+            // the first positional is the mode / owner; the rest are files
+            for (k, a) in args.iter().enumerate().filter(|(_, a)| !a.starts_with('-')).skip(1) {
+                if let Some(p) = resolve(a, targs.get(k).copied().unwrap_or(false), ctx)
+                    && !ctx.roots.is_empty()
+                    && !inside(&p, ctx)
+                {
+                    d!(format!("changes permissions outside the folder: {}", crate::policy::reveal(a)));
+                }
+            }
+        }
         // ---- writes with a destination
         "cp" | "mv" | "install" | "ln" | "copy-item" | "move-item" | "cpi" | "mi" | "copy" | "move" | "rsync" | "scp" => {
             if matches!(prog.as_str(), "rsync" | "scp") {
                 out.push(Risk::Network("may transfer data over the network".into()));
+                // sources sent to another host (`host:path`, `rsync://`): one from outside
+                // the folder, or one that looks like a secret, leaves this machine
+                let positional: Vec<(usize, &String)> = args.iter().enumerate().filter(|(_, a)| !a.starts_with('-')).collect();
+                if let Some((_, dst)) = positional.last()
+                    && is_remote_spec(dst)
+                {
+                    for (k, src) in &positional[..positional.len() - 1] {
+                        if !is_remote_spec(src) {
+                            out.extend(sent_file_risk(src, targs.get(*k).copied().unwrap_or(false), ctx, "sends", "to another host"));
+                        }
+                    }
+                }
             }
             let opts_with_arg: &[&str] = &["-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group", "-e", "--rsh"];
             let mut dests: Vec<(String, bool)> = Vec::new();
@@ -1022,19 +1103,85 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
         "git" => out.extend(git_risks(&args, ctx)),
         // ---- packages and network
         "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "twine" | "gem" | "poetry" | "dotnet" | "mvn" | "gradle" | "docker" | "podman" | "helm" | "flit" | "hatch" | "uv" => {
+            let sub = subcommand(&args);
+            let installs = args.iter().any(|a| matches!(a.as_str(), "install" | "add" | "i" | "link"));
+            let global = has("-g") || has("--global") || has("--location=global") || (prog == "yarn" && sub == Some("global"));
             if args.iter().any(|a| matches!(a.as_str(), "publish" | "upload" | "push" | "release" | "deploy" | "yank" | "owner" | "login" | "adduser")) {
                 d!("publishes or changes a package registry / remote");
+            } else if (installs && global) || (matches!(prog.as_str(), "cargo" | "gem") && sub == Some("install")) {
+                d!(GLOBAL_INSTALL);
+            } else if matches!(prog.as_str(), "docker" | "podman") && matches!(sub, Some("run" | "create")) {
+                out.push(Risk::Network("may download and run a container image".into()));
+                out.extend(container_risks(&args, targs, ctx));
+            } else if sub.is_some_and(|s| BUILD_SUBCOMMANDS.contains(&s)) {
+                // builds / tests the folder (`cargo nextest run`): nothing more to say
             } else if args.iter().any(|a| matches!(a.as_str(), "install" | "add" | "i" | "update" | "upgrade" | "ci" | "fetch" | "pull" | "run" | "exec" | "dlx" | "x")) {
                 out.push(Risk::Network("may download and run package code".into()));
             }
         }
         "npx" | "bunx" | "pipx" | "uvx" => d!("downloads and runs package code"),
-        "pip" | "pip3" if has("install") => out.push(Risk::Network("downloads and installs packages".into())),
-        "curl" | "wget" | "ssh" | "sftp" | "nc" | "ncat" | "telnet" | "ftp" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "start-bitstransfer" => {
+        "pip" | "pip3" if has("install") => {
+            out.push(Risk::Network("downloads and installs packages".into()));
+            let outside = |x: &str, t: bool| resolve(x, t, ctx).is_none_or(|p| ctx.roots.is_empty() || !inside(&p, ctx));
+            let mut target_out = false;
+            for (k, a) in args.iter().enumerate() {
+                if matches!(a.as_str(), "--target" | "-t" | "--prefix" | "--root") {
+                    target_out |= args.get(k + 1).is_some_and(|x| outside(x, targs.get(k + 1).copied().unwrap_or(false)));
+                } else if let Some(x) = ["--target=", "--prefix=", "--root="].iter().find_map(|o| a.strip_prefix(o)) {
+                    target_out |= outside(x, x.starts_with('~'));
+                }
+            }
+            if has("--user") || has("--break-system-packages") || target_out {
+                d!(GLOBAL_INSTALL);
+            }
+        }
+        "go" if subcommand(&args) == Some("install") => d!(GLOBAL_INSTALL),
+        "bundle" => match subcommand(&args) {
+            // `bundle exec rspec`: what runs is the inner command
+            Some("exec") => {
+                let at = args.iter().position(|a| a == "exec").unwrap_or(0);
+                inner(&mut out, 2 + at);
+            }
+            Some("install" | "update" | "add") => out.push(Risk::Network("may download and run package code".into())),
+            _ => {}
+        },
+        p if SYSTEM_PACKAGERS.contains(&p) => {
+            let sub = subcommand(&args);
+            if matches!(sub, Some("install" | "reinstall" | "upgrade" | "add" | "remove" | "uninstall" | "purge" | "autoremove" | "dist-upgrade" | "full-upgrade" | "tap"))
+                || (p == "pacman" && args.iter().any(|a| a.starts_with("-S") || a.starts_with("-U") || a.starts_with("-R")))
+            {
+                d!("installs or removes system packages (outside the folder)");
+            }
+        }
+        "curl" | "wget" | "ssh" | "sftp" | "nc" | "ncat" | "netcat" | "telnet" | "ftp" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "start-bitstransfer" | "socat" => {
             out.push(Risk::Network("transfers data over the network".into()));
+            // a program's input and output joined to a connection: a remote shell
+            let joins = match prog.as_str() {
+                "nc" | "ncat" | "netcat" => args.iter().any(|a| matches!(a.as_str(), "-e" | "-c" | "--exec" | "--sh-exec" | "--lua-exec") || a.starts_with("--exec=") || a.starts_with("--sh-exec=")),
+                "socat" => args.iter().any(|a| {
+                    let l = a.to_ascii_lowercase();
+                    l.contains("exec:") || l.contains("system:")
+                }),
+                _ => false,
+            };
+            if joins {
+                d!("connects a program's input and output to the network (a remote shell)");
+            }
             let mut k = 0;
             while k < args.len() {
                 let a = args[k].as_str();
+                // files sent: `-F name=@file`, `-d @file`, `-T file`, `--post-file=file`
+                let sent: Option<(String, bool)> = match a {
+                    "-F" | "--form" => args.get(k + 1).and_then(|v| v.split_once('=')).and_then(|(_, x)| x.strip_prefix('@').or_else(|| x.strip_prefix('<'))).map(|x| (x.split(';').next().unwrap_or(x).to_string(), x.starts_with('~'))),
+                    "-d" | "--data" | "--data-binary" | "--data-urlencode" | "--data-ascii" | "--json" => args.get(k + 1).and_then(|v| v.strip_prefix('@').or_else(|| v.split_once("=@").map(|x| x.1))).map(|x| (x.to_string(), x.starts_with('~'))),
+                    "-T" | "--upload-file" | "--post-file" | "--body-file" => args.get(k + 1).map(|x| (x.clone(), targs.get(k + 1).copied().unwrap_or(false))),
+                    _ => ["--post-file=", "--body-file=", "--upload-file="].iter().find_map(|o| a.strip_prefix(o)).map(|x| (x.to_string(), x.starts_with('~'))),
+                };
+                if let Some((f, t)) = sent
+                    && f != "-"
+                {
+                    out.extend(sent_file_risk(&f, t, ctx, "sends", "over the network"));
+                }
                 if matches!(a, "-o" | "-O" | "--output" | "--output-document" | "-OutFile" | "-outfile") {
                     d!("writes downloaded data to a file");
                     if let Some(x) = args.get(k + 1)
@@ -1060,11 +1207,21 @@ fn argv_risks(argv: &[String], tilde: &[bool], ctx: &Ctx, depth: usize) -> Vec<R
         _ => {}
     }
     let interp = INTERPRETERS.iter().any(|i| i.eq_ignore_ascii_case(&prog));
+    let info_only = args.iter().any(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h" | "-v" | "-version" | "--check"));
     if let Some(i) = args.iter().position(|a| a == "-c" || a == "-e" || a == "--eval" || a == "-E" || a == "-p" || a == "--print")
         && interp
         && i + 1 < args.len()
     {
-        d!("runs inline code (code Ferrum cannot inspect)");
+        // inline code is code Ferrum cannot inspect: neutral, unless it plainly deletes,
+        // writes, runs programs, opens connections or reaches outside the folder
+        let code = &args[i + 1];
+        match INLINE_RISKY.iter().find(|w| code.contains(**w)) {
+            Some(w) => d!(format!("runs inline code that uses `{}` (it can delete or write files, run programs or open connections; code Ferrum cannot inspect)", crate::policy::reveal(w))),
+            None => out.push(Risk::Unfamiliar("runs inline code (code Ferrum cannot inspect)".into())),
+        }
+    } else if interp && !matches!(prog.as_str(), "deno" | "bun") && !info_only && !args.iter().any(|a| a == "-m") && args.iter().all(|a| a.starts_with('-')) {
+        // no script and no inline code: the program is its INPUT (`curl … | python3`)
+        d!("runs the code of its input (code Ferrum cannot inspect)");
     } else if interp && !matches!(prog.as_str(), "deno" | "bun") {
         // `python -m pytest` (a known tool) / `python --version`: known; a script file: not
         let m = args.iter().position(|a| a == "-m").and_then(|i| args.get(i + 1));
@@ -1235,6 +1392,78 @@ fn git_risks(args: &[String], ctx: &Ctx) -> Vec<Risk> {
         "filter-branch" | "filter-repo" | "rebase" | "update-ref" | "reflog" | "gc" | "prune" => out.push(Risk::Dangerous("rewrites or prunes history".into())),
         "fetch" | "pull" | "clone" | "ls-remote" | "submodule" => out.push(Risk::Network("contacts a remote".into())),
         _ => {}
+    }
+    out
+}
+
+/// The text of a global / system install.
+const GLOBAL_INSTALL: &str = "installs packages or programs outside the folder (for the whole user account or system)";
+
+/// The sub-command of a tool: its first argument that is not an option (values of the
+/// common value-taking options are skipped).
+fn subcommand(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-C" | "--config" | "--manifest-path" | "-Z" | "--color" | "--prefix" | "--cwd" | "--dir" | "-f" | "--file" | "--project") {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') && !a.starts_with('+') {
+            return Some(a);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `host:path`, `user@host:path`, `rsync://…` (not a Windows drive `C:\x`, not `./a:b`).
+fn is_remote_spec(a: &str) -> bool {
+    if a.starts_with("rsync://") {
+        return true;
+    }
+    match a.find(':') {
+        Some(i) => i > 1 && !a[..i].contains('/') && !a[..i].contains('\\'),
+        None => false,
+    }
+}
+
+/// A file a command sends away: Dangerous when it is outside the folder or looks like a
+/// secret.
+fn sent_file_risk(f: &str, tilde: bool, ctx: &Ctx, verb: &str, whereto: &str) -> Option<Risk> {
+    let shown = crate::policy::reveal(f);
+    let p = resolve(f, tilde, ctx);
+    if p.as_ref().is_none_or(|p| !ctx.roots.is_empty() && !inside(p, ctx)) {
+        return Some(Risk::Dangerous(format!("{verb} {shown} {whereto} (a file outside the folder)")));
+    }
+    crate::policy::looks_secret(f).map(|g| Risk::Dangerous(format!("{verb} {shown} {whereto} (it may contain secrets: matches `{g}`)")))
+}
+
+/// `docker run` / `podman run`: a privileged container, the host's namespaces, or a mount
+/// of a path outside the folder.
+fn container_risks(args: &[String], targs: &[bool], ctx: &Ctx) -> Vec<Risk> {
+    let mut out = Vec::new();
+    for (k, a) in args.iter().enumerate() {
+        if a == "--privileged" || a.starts_with("--pid=host") || a.starts_with("--net=host") || a.starts_with("--network=host") || a.starts_with("--cap-add") {
+            out.push(Risk::Dangerous("gives the container access to this machine (privileged, host namespaces or capabilities)".into()));
+        }
+        let spec = match a.as_str() {
+            "-v" | "--volume" | "--mount" => args.get(k + 1).map(|x| (x.as_str(), targs.get(k + 1).copied().unwrap_or(false))),
+            _ => a.strip_prefix("--volume=").or_else(|| a.strip_prefix("--mount=")).map(|x| (x, x.starts_with('~'))),
+        };
+        if let Some((v, t)) = spec {
+            let src = if v.contains("source=") || v.contains("src=") {
+                v.split(',').find_map(|kv| kv.strip_prefix("source=").or_else(|| kv.strip_prefix("src="))).unwrap_or("")
+            } else {
+                v.split(':').next().unwrap_or("")
+            };
+            // a named volume (no `/`, `~`, `.`) stays inside the container engine
+            if (src.starts_with('/') || src.starts_with('~') || src.starts_with('.') || src.get(1..3) == Some(":\\"))
+                && resolve(src, t || src.starts_with('~'), ctx).is_none_or(|p| ctx.roots.is_empty() || !inside(&p, ctx))
+            {
+                out.push(Risk::Dangerous(format!("gives the container {} from outside the folder", crate::policy::reveal(src))));
+            }
+        }
     }
     out
 }

@@ -324,6 +324,14 @@ const SECRET_GLOBS: &[&str] = &[
     "*.tfvars", "*.tfstate", ".dockercfg",
 ];
 
+/// Does a path (any spelling, `/` or `\`) look like it holds credentials or secrets (its
+/// name matches one of the secret patterns)? The pattern it matches.
+pub fn looks_secret(path: &str) -> Option<&'static str> {
+    let p = path.replace('\\', "/");
+    let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    SECRET_GLOBS.iter().copied().find(|g| glob::matches(g, name, true))
+}
+
 /// Files that control execution or approval (write needs permission, dangerous).
 const CONTROL_GLOBS: &[&str] = &[
     ".vscode/**", ".ferrum/**", ".claude/**", ".codex/**", ".cursor/**", ".zed/**", ".mcp.json", "mcp.json",
