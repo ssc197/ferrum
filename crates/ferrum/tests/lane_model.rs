@@ -928,7 +928,6 @@ impl World {
                 {
                     if let Some(p) = self.doc_path(self.docs[i].id) {
                         self.read_failed.remove(&p);
-                        self.read_failed_new.remove(&p);
                     }
                     // The press is for the text the user sees now (also when the document
                     // shows no unsaved changes: a save in flight may make this text "unsaved").
@@ -2206,6 +2205,13 @@ fn a_failed_re_read_is_retried_at_the_next_relevant_event() {
         // ... also with unsaved changes typed after the failed read.
         scenario(&[Step::Ext(6, 0), Step::Watch, fail, Step::Deliver, Step::Type, Step::Undo, then]).unwrap_or_else(|e| panic!("undo, then {}: {e}", words(&then)));
     }
+}
+
+/// Found by the random run (seed 7): a re-read failed, then Revert File read the file but was
+/// stale (typed since): what it read is an observation — "changed on disk".
+#[test]
+fn a_stale_revert_still_observes_the_changed_file() {
+    case_holds(18161244631213592215).unwrap();
 }
 
 /// Three failed re-reads in a row are shown (a notification with Retry, while the

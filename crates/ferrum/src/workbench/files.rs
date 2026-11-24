@@ -1168,6 +1168,9 @@ impl Workbench {
         // press — and its recovery data must go with it, not stay as a leftover). A revert
         // that discards nothing forgets the press (`StoreEvent::RevertSkipped`).
         self.journal.revert_pressed(&self.docs, doc);
+        // An owed re-read (it failed) is tried again first: a Revert that turns out stale
+        // (typed since) reads nothing.
+        self.docs.retry_reread(doc);
         if let Err(why) = self.docs.revert(doc) {
             self.journal.expire_revert(doc);
             self.revert_failed(doc, &why);

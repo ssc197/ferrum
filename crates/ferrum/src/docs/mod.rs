@@ -1846,7 +1846,24 @@ impl DocStore {
                                     out.push(StoreEvent::Reloaded { doc: id, new: Box::new(l.buffer), ident: l.ident, revert: false, at, stamp: l.stamp });
                                 }
                             }
-                            lane::RevertLanded::Stale => out.push(StoreEvent::RevertStale(id)),
+                            lane::RevertLanded::Stale => {
+                                out.push(StoreEvent::RevertStale(id));
+                                // Not applied (typed since), but what it read is an
+                                // observation of the file: one that is not the file the
+                                // document believes puts it in the "changed on disk" state
+                                // like a re-read would (dropping it would also drop
+                                // the re-read this read stood for).
+                                if d.disk != l.stamp && d.is_dirty() {
+                                    let first = !d.conflict;
+                                    d.conflict = true;
+                                    d.disk_now = l.stamp;
+                                    self.pending_reload.insert(id, l.buffer);
+                                    self.pending_ident.insert(id, l.ident);
+                                    if first {
+                                        out.push(StoreEvent::ExternalConflict(id));
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
