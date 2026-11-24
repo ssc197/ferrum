@@ -2001,6 +2001,14 @@ impl DocStore {
                         // No state of the buffer is known to be the file any more (also
                         // not the one it was loaded from: Undo back to it is NOT "saved").
                         d.buffer.mark_unsaved();
+                        // The file the "changed on disk" state was about (a Save As over an
+                        // existing file, an Overwrite) was rewritten by this save: what is
+                        // there now is what the document believes — not "changed on disk"
+                        // (a false notification and question remained).
+                        d.conflict = false;
+                        d.disk_now = None;
+                        self.pending_reload.remove(&s.doc);
+                        self.pending_ident.remove(&s.doc);
                     }
                     if let (SaveFailure::RemoteIncomplete { maybe_written: true, .. }, Some(u)) = (&e, d.save_uncertain.as_mut()) {
                         u.3 = s.recorded;

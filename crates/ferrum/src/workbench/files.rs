@@ -1099,6 +1099,11 @@ impl Workbench {
             let (old_h, new_h) = (HostPath::Local(old.clone()), HostPath::Local(new.clone()));
             self.docs.rebind(id, &new);
             self.finish_local_move(id, &old, &new);
+            // Marked deleted at the old name meanwhile (a cancel that came after the rename
+            // was done on disk): the file is here — one look decides.
+            if self.docs.get(id).is_some_and(|d| d.deleted_on_disk) {
+                self.docs.recheck_file(&new);
+            }
             for c in &mut self.closed_stack {
                 if c.path == old_h {
                     c.path = new_h.clone();
