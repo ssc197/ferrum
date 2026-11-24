@@ -98,6 +98,11 @@ pub fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
     if remote() {
         return run_remote(e, script, args, &[]);
     }
+    run_local(e, script, args)
+}
+
+/// [`run`] with the folder on this machine, whatever binary the suite runs in.
+pub fn run_local(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));

@@ -712,6 +712,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
         Some(r) => Box::new(remote::RemoteFs { agents: r.clone(), blocking: false }),
         None => Box::new(StdFs),
     };
+    if let Some(r) = &remote {
+        r.set_policy(policy_config(wb, &root));
+    }
     let rt = AgentRuntime::new(conn, Policy::new(policy_config(wb, &root)), fs, rc);
     let seq = wb.agent.next_conn_seq;
     wb.agent.next_conn_seq += 1;

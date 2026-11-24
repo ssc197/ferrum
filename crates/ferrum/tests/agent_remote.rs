@@ -29,6 +29,24 @@ mod claude_suite;
 mod codex_suite;
 #[path = "agent_review.rs"]
 mod review_suite;
+#[path = "agent_ux.rs"]
+mod ux_suite;
+#[path = "agent_security.rs"]
+mod security_suite;
+#[path = "agent_hardening.rs"]
+mod hardening_suite;
+#[path = "agent_process_containment.rs"]
+mod process_containment_suite;
+#[path = "agent_follow.rs"]
+mod follow_suite;
+#[path = "agent_inline.rs"]
+mod inline_suite;
+#[path = "agent_typing.rs"]
+mod typing_suite;
+#[path = "agent_energy.rs"]
+mod energy_suite;
+#[path = "agent_native_energy.rs"]
+mod native_energy_suite;
 
 use agent_env::*;
 use serde_json::{Value, json};
@@ -188,4 +206,188 @@ fn an_idle_remote_agent_costs_nothing_on_either_side() {
     eprintln!("idle remote agent, 4 s: {wakes} wakes, {redraws} redraws, {link} bytes on the link, {server} server context switches");
     assert_eq!((wakes, redraws, link), (0, 0, 0), "client side");
     assert!(server <= 2, "the server woke up {server} times");
+}
+
+/// The scripted scenario for the native Windows build (`scripts/wsl-e2e/remote-agent.txt`
+/// with `fixture-agent.sh`), run here through the local server harness: the same script
+/// text (only the fixture's folder and the output folder are substituted), the same
+/// fixture layout (the fake `claude` in a private directory named by a USER-layer
+/// `customAgents` command; no login, no quota).
+#[test]
+fn the_windows_scenario_passes_through_the_local_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (proj, bin, cfg, out) = (root.join("proj"), root.join("bin"), root.join("cfg"), root.join("out"));
+    for d in [&proj, &bin, &cfg, &out, &root.join("home")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(proj.join("a.txt"), "hello\n").unwrap();
+    std::fs::write(proj.join("notes.txt"), "notes\n").unwrap();
+    std::fs::copy(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    // the fixture's files, taken from the fixture script itself (one source)
+    let fixture = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/wsl-e2e/fixture-agent.sh")).unwrap();
+    let between = |a: &str, b: &str| {
+        let i = fixture.find(a).unwrap_or_else(|| panic!("no {a} in the fixture")) + a.len();
+        fixture[i..i + fixture[i..].find(b).unwrap()].to_string()
+    };
+    std::fs::write(bin.join("claude.json"), between("claude.json\" <<'EOF'\n", "\nEOF")).unwrap();
+    let settings = between("settings.json\" <<EOF\n", "\nEOF").replace("$D", &root.to_string_lossy());
+    assert!(settings.contains("customAgents") && settings.contains("claude-code"), "{settings}");
+    std::fs::write(cfg.join("settings.json"), settings).unwrap();
+    let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/wsl-e2e/remote-agent.txt")).unwrap();
+    let script = script.replace("/tmp/ferrum-win-e2e-agent", &root.to_string_lossy()).replace("OUT\\", &format!("{}/", out.display()));
+    std::fs::write(root.join("script.txt"), script).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--script").arg(root.join("script.txt")).arg("--remote").arg("test+direct:Ubuntu").arg(&proj);
+    cmd.env("FERRUM_CONFIG_DIR", &cfg)
+        .env("FERRUM_STATE_DIR", root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("FERRUM_TEST_SERVER", server_bin())
+        .env("HOME", root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", root.join("xdg"))
+        // the fake is NOT on the PATH: only the user setting names it
+        .env("PATH", "/usr/bin:/bin");
+    let o = common::output(&mut cmd);
+    assert_eq!(o.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let st = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(out.join(n)).unwrap_or_default()).unwrap_or(Value::Null) };
+    // what the lead checks in the dumps of the Windows run
+    let w = st("agent-welcome.json");
+    assert!(w["agent"]["welcome"]["rows"].to_string().contains("Ready (WSL: Ubuntu)"), "{}", w["agent"]["welcome"]);
+    let c = st("agent-card-write.json");
+    let card = &c["agent"]["cards"][0];
+    assert!(card["facts"].to_string().contains("a.txt") && card["facts"].to_string().contains("inside the workspace"), "{card}");
+    let t1 = st("agent-turn-1.json");
+    let tr = transcript(&t1);
+    assert!(tr.contains("parent:ferrum-server") && tr.contains("written"), "{tr}");
+    assert_eq!(t1["agent"]["cards"][0]["answer"], "Allow Once");
+    assert_eq!(t1["agent"]["attribution"]["records"][0]["verdict"], "agent", "{}", t1["agent"]["attribution"]);
+    assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "changed by the agent\n", "written inside the host");
+    let cc = st("agent-card-command.json");
+    assert!(cc["agent"]["cards"].to_string().contains("rm -rf build"), "{}", cc["agent"]["cards"]);
+    let t2 = st("agent-turn-2.json");
+    assert!(transcript(&t2).contains("not run"), "Enter on the default (Deny): {}", transcript(&t2));
+    assert_eq!(t2["agent"]["remote"]["factMisses"], 0);
+    let (i0, i1) = (st("agent-idle-0.json"), st("agent-idle-1.json"));
+    let n = |v: &Value, ptr: &str| v.pointer(ptr).and_then(Value::as_u64).unwrap_or(u64::MAX);
+    assert_eq!((n(&i1, "/wakes") - n(&i0, "/wakes"), n(&i1, "/redraws") - n(&i0, "/redraws")), (0, 0), "idle with a connected agent");
+    assert_eq!(n(&i1, "/remote/linkBytes/sent") + n(&i1, "/remote/linkBytes/received"), n(&i0, "/remote/linkBytes/sent") + n(&i0, "/remote/linkBytes/received"), "no byte on the link while idle");
+    // after Close Remote Connection: the stalled agent and its detached grandchild are gone
+    let stalled = transcript(&st("agent-stalled.json"));
+    let pids: Vec<u32> = [("agentpid:", true), ("detached:", false)]
+        .iter()
+        .map(|(t, last)| {
+            let at = if *last { stalled.rfind(t) } else { stalled.find(t) }.unwrap_or_else(|| panic!("no {t} in {stalled}"));
+            pid_after(&stalled[at..], t).unwrap()
+        })
+        .collect();
+    let gone: Vec<bool> = pids.iter().map(|p| gone_within(*p, 3000)).collect();
+    assert!(gone.iter().all(|g| *g), "after the remote connection was closed: {gone:?}");
+    let log = std::fs::read_to_string(bin.join("claude.log")).unwrap_or_default();
+    assert!(log.contains("--setting-sources") && log.contains("--session-id"), "{log}");
+}
+
+/// Time from Send to the first text of the reply with the fake agent, local and through the
+/// server (a measurement: printed, bounded loosely).
+#[test]
+fn time_to_first_token_local_and_remote_is_measured() {
+    let measure = |remote: bool| -> Vec<f64> {
+        (0..5)
+            .map(|_| {
+                let e = env_claude(json!({"turns": [[{"text": "first"}]]}));
+                let s = format!("{OPEN_CLAUDE}{}{SUBMIT}wait-for 15000 /agent/conns/0/transcript contains \"first\"\n{}", dump(&e, "t0.json"), dump(&e, "t1.json"));
+                let (code, out) = if remote { run_remote(&e, &s, &[&p(&e.ws)], &[]) } else { run_local(&e, &s, &[&p(&e.ws)]) };
+                assert_eq!(code, 0, "{out}");
+                let t = |n: &str| std::fs::metadata(e.root.join(n)).unwrap().modified().unwrap();
+                t("t1.json").duration_since(t("t0.json")).unwrap().as_secs_f64() * 1000.0
+            })
+            .collect()
+    };
+    let med = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let (l, r) = (med(measure(false)), med(measure(true)));
+    eprintln!("time from Send to the first text (fake claude, median of 5): local {l:.1} ms, through the server {r:.1} ms (overhead {:.1} ms)", r - l);
+    assert!(r < l + 1500.0, "the remote start took {r:.0} ms against {l:.0} ms locally");
+}
+
+/// The bridges' file reads and the policy's facts for a folder on a remote host, against
+/// a real server: never outside the folder (also through a link), never a sensitive path,
+/// and the UI-thread probe never asks the link (a path it does not have is refused and
+/// fetched in the background).
+#[test]
+fn the_remote_file_view_and_path_facts_follow_the_policy() {
+    use ferrum::agent::remote::{RemoteAgents, RemoteFs, RemoteView, to_remote};
+    use ferrum_agent::bridge::paths::{FileView, NotRead};
+    use ferrum_agent::policy::{FsProbe, PathRules, Policy, PolicyConfig, Verdict};
+    use std::path::{Path, PathBuf};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (ws, home) = (root.join("ws"), root.join("home"));
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(ws.join(".env"), "TOKEN=secret\n").unwrap();
+    std::fs::write(root.join("outside.txt"), "outside\n").unwrap();
+    std::fs::write(home.join(".ssh/id_rsa"), "key\n").unwrap();
+    std::os::unix::fs::symlink(root.join("outside.txt"), ws.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(&home, ws.join("homelink")).unwrap();
+    let wakes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let w2 = wakes.clone();
+    let waker: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+        w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let spec = ferrum_remote::SpawnSpec::direct(server_bin()).with_env("HOME", &home).with_env("SHELL", "/bin/sh").with_env("XDG_DATA_HOME", root.join("xdg"));
+    let conn = ferrum_remote::Connection::spawn(spec, waker.clone()).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !conn.is_connected() {
+        assert!(Instant::now() < end, "the server did not answer");
+        std::thread::yield_now();
+    }
+    let host = ferrum_remote::RemoteAgentHost::open(&conn, &to_remote(&ws).unwrap(), true);
+    let agents = RemoteAgents::new(host, 1, "WSL: Test".into(), Some(home.clone()), waker);
+    let cfg = PolicyConfig { trusted: true, roots: vec![ws.clone()], home: Some(home.clone()), rules: PathRules::Posix, ..Default::default() };
+    let view = RemoteView { agents: agents.clone(), cfg: cfg.clone() };
+    let roots = [ws.clone()];
+    let read = |p: &Path| view.read(&roots, p, 1 << 20);
+    assert_eq!(read(&ws.join("src/a.rs")).unwrap(), "fn a() {}\n");
+    // outside the folder: directly, through `..`, through a link inside the folder
+    assert!(matches!(read(&root.join("outside.txt")), Err(NotRead::Refused(_))), "{:?}", read(&root.join("outside.txt")));
+    assert!(read(&PathBuf::from(format!("{}/../outside.txt", ws.display()))).is_err());
+    assert!(matches!(read(&ws.join("link.txt")), Err(NotRead::Refused(_))), "a link out of the folder: {:?}", read(&ws.join("link.txt")));
+    assert!(read(&ws.join("homelink/.ssh/id_rsa")).is_err(), "a credential store through a link");
+    assert!(read(&home.join(".ssh/id_rsa")).is_err());
+    // a sensitive path inside the folder is not read without the user
+    assert!(matches!(read(&ws.join(".env")), Err(NotRead::Refused(why)) if why.contains("sensitive")), "{:?}", read(&ws.join(".env")));
+    assert!(matches!(read(&ws.join("nope.rs")), Err(NotRead::Missing)));
+    // the real directory of a link (Claude's "add directory" suggestion): resolved by the host
+    assert_eq!(view.real_dir(&ws.join("homelink")), Some(home.clone()));
+    assert_eq!(view.real_dir(&ws.join("src")), Some(ws.join("src")));
+    assert_eq!(view.real_dir(&ws.join("src/a.rs")), None, "a file is not a directory");
+    assert_eq!(view.rules(), PathRules::Posix);
+    // The UI thread's probe: answers from the facts, never asks the link itself.
+    let ui = RemoteFs { agents: agents.clone(), blocking: false };
+    let policy = Policy::new(cfg);
+    let fresh = ws.join("src/never-asked.rs");
+    assert!(policy.resolve(&ui, &fresh).is_err_and(|e| e.contains("has not reported")), "refused, not fetched on this thread");
+    assert_eq!(agents.facts.misses.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // ... the background fetch brings it (and wakes the UI)
+    let end = Instant::now() + Duration::from_secs(20);
+    while agents.facts.get(&fresh).is_none() {
+        assert!(Instant::now() < end, "the fact was not fetched");
+        std::thread::yield_now();
+    }
+    assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let f = policy.resolve(&ui, &fresh).unwrap();
+    assert!(!f.exists && f.root.as_ref().is_some_and(|r| r.1 == "src/never-asked.rs"), "{f:?}");
+    // facts the reader thread fetched: the policy's verdicts are the local policy's
+    agents.fetch(&[ws.join("link.txt"), ws.join(".env"), ws.join("src/a.rs"), root.join("outside.txt")]);
+    assert!(matches!(policy.check_write(&ui, &ws.join("link.txt"), 1).0, Verdict::Deny(why) if why.contains("outside")), "a write through a link out of the folder");
+    assert!(matches!(policy.check_read(&ui, &ws.join(".env")).0, Verdict::Ask { dangerous: true, .. }));
+    assert!(policy.check_read(&ui, &ws.join("src/a.rs")).0.is_allow());
+    assert!(!policy.may_show(&ui, &root.join("outside.txt")));
+    assert!(ui.disk_stamp(&ws.join("src/a.rs")).is_some_and(|s| s.0 == 10));
+    drop((view, agents));
+    conn.shutdown();
 }

@@ -32,11 +32,13 @@ advance 500
 key enter
 wait-for 60000 /agent/conns/0/turns/1/running == false
 wait-for 10000 /agent/conns/0/transcript contains "not run"
+wait-for 30000 /agent/conns/0/turns/1/scanned == true
 cmd agent.reviewLastTurn
 wait 500
 dump-state OUT\agent-turn-2.json
 assert-state /agent/remote/factMisses 0
-wait 1500
+wait 5000
+settle
 dump-state OUT\agent-idle-0.json
 wait 4000
 dump-state OUT\agent-idle-1.json

@@ -186,6 +186,7 @@ pub struct RemoteAgents {
     jobs: crossbeam_channel::Sender<Job>,
     /// Paths asked for and not fetched yet (no duplicate jobs).
     wanted: Mutex<std::collections::HashSet<PathBuf>>,
+    policy: Mutex<Option<PolicyConfig>>,
 }
 
 impl RemoteAgents {
@@ -203,6 +204,7 @@ impl RemoteAgents {
             programs: Mutex::new(HashMap::new()),
             jobs: tx,
             wanted: Mutex::new(Default::default()),
+            policy: Mutex::new(None),
         });
         // The fetch thread: blocks on its queue (no wakeup when idle), ends when the last
         // handle to this host is dropped.
@@ -214,7 +216,15 @@ impl RemoteAgents {
                     Job::Stat(paths) => {
                         me.fetch(&paths);
                     }
-                    Job::Observe(paths) => me.observe(&paths),
+                    Job::Observe(paths) => {
+                        // text only where the policy lets Ferrum read it without asking
+                        let (read, stat): (Vec<PathBuf>, Vec<PathBuf>) = {
+                            me.fetch(&paths);
+                            paths.into_iter().partition(|p| me.read_allowed(p))
+                        };
+                        let _ = stat;
+                        me.observe(&read)
+                    }
                 }
                 drop(me);
                 waker();
@@ -293,18 +303,53 @@ impl RemoteAgents {
         }
     }
 
-    /// The connection's line inspector: fetches the facts of every path a message of the
-    /// agent names (members called `path` and `cwd`, at any depth) on the reader thread,
-    /// before the message reaches the UI.
+    /// The connection's inspector: fetches the facts of every path the agent's messages
+    /// name (members called `path` and `cwd`, at any depth) before the messages reach the
+    /// UI: one round trip for a whole batch of lines (a flood of tool reports costs a few
+    /// round trips, not one per message). For the path of a diff the file's text comes
+    /// along when Ferrum's policy lets it be read (the card's diff is recomputed against
+    /// it).
     pub fn inspector(self: &Arc<Self>) -> ferrum_agent::connection::Inspect {
         let me = Arc::downgrade(self);
-        ferrum_agent::connection::Inspect(Arc::new(move |line: &[u8]| {
+        ferrum_agent::connection::Inspect(Arc::new(move |lines: &[Vec<u8>]| {
             let Some(me) = me.upgrade() else { return };
-            let paths = paths_in_message(line);
+            let (mut paths, mut texts): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+            for line in lines {
+                let (p, t) = paths_in_message_with_diffs(line);
+                for x in p {
+                    if !paths.contains(&x) && paths.len() < INSPECT_MAX {
+                        paths.push(x);
+                    }
+                }
+                for x in t {
+                    if !texts.contains(&x) && texts.len() < 64 {
+                        texts.push(x);
+                    }
+                }
+            }
             if !paths.is_empty() {
                 me.fetch(&paths);
             }
+            let readable: Vec<PathBuf> = texts.into_iter().filter(|p| me.read_allowed(p)).collect();
+            if !readable.is_empty() {
+                me.observe(&readable);
+            }
         }))
+    }
+
+    /// The policy of this window's agents (set when one starts): which files' text the
+    /// inspector and the attribution may fetch.
+    pub fn set_policy(&self, cfg: PolicyConfig) {
+        *lock(&self.policy) = Some(cfg);
+    }
+
+    /// May the text of `path` be read without asking, by Ferrum's policy (inside the
+    /// folder, not denied, not a sensitive path)? On the facts already fetched.
+    fn read_allowed(self: &Arc<Self>, path: &Path) -> bool {
+        let Some(cfg) = lock(&self.policy).clone() else { return false };
+        let fs = RemoteFs { agents: self.clone(), blocking: true };
+        let p = Policy::new(cfg);
+        p.may_show(&fs, path) && matches!(p.check_read(&fs, path).0, Verdict::Allow)
     }
 
     /// The gate's scanner: the same scan, run by the server.
@@ -397,20 +442,26 @@ fn located_of(f: &AgentPathW) -> Result<Located, String> {
 /// The absolute paths a JSON message names under members called `path` or `cwd` (what the
 /// runtime hands to the policy), bounded.
 pub fn paths_in_message(line: &[u8]) -> Vec<PathBuf> {
+    paths_in_message_with_diffs(line).0
+}
+
+/// [`paths_in_message`], and those of them that are the path of a diff (`"type": "diff"`).
+pub fn paths_in_message_with_diffs(line: &[u8]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     fn has(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
     }
     if !has(line, b"\"path\"") && !has(line, b"\"cwd\"") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { return Vec::new() };
-    let mut out: Vec<PathBuf> = Vec::new();
-    fn walk(v: &serde_json::Value, out: &mut Vec<PathBuf>, depth: usize) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { return (Vec::new(), Vec::new()) };
+    let (mut out, mut diffs): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    fn walk(v: &serde_json::Value, out: &mut Vec<PathBuf>, diffs: &mut Vec<PathBuf>, depth: usize) {
         if depth > 24 || out.len() >= INSPECT_MAX {
             return;
         }
         match v {
             serde_json::Value::Object(m) => {
+                let is_diff = m.get("type").and_then(|t| t.as_str()) == Some("diff");
                 for (k, x) in m {
                     if (k == "path" || k == "cwd")
                         && let Some(s) = x.as_str()
@@ -418,19 +469,22 @@ pub fn paths_in_message(line: &[u8]) -> Vec<PathBuf> {
                         && s.len() <= 4096
                     {
                         let p = PathBuf::from(s);
+                        if is_diff && k == "path" && !diffs.contains(&p) {
+                            diffs.push(p.clone());
+                        }
                         if !out.contains(&p) {
                             out.push(p);
                         }
                     }
-                    walk(x, out, depth + 1);
+                    walk(x, out, diffs, depth + 1);
                 }
             }
-            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out, depth + 1)),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out, diffs, depth + 1)),
             _ => {}
         }
     }
-    walk(&v, &mut out, 0);
-    out
+    walk(&v, &mut out, &mut diffs, 0);
+    (out, diffs)
 }
 
 // ---------------------------------------------------------------- programs and probes
@@ -686,6 +740,7 @@ mod tests {
         let mut found = paths_in_message(line);
         found.sort();
         assert_eq!(found, vec![PathBuf::from("/w/a.rs"), PathBuf::from("/w/b.rs"), PathBuf::from("/w/c.rs")]);
+        assert_eq!(paths_in_message_with_diffs(line).1, vec![PathBuf::from("/w/c.rs")], "the diff's path: its text is fetched too");
         let cwd = br#"{"id":1,"method":"terminal/create","params":{"command":"ls","cwd":"/w/sub"}}"#;
         assert_eq!(paths_in_message(cwd), vec![PathBuf::from("/w/sub")]);
         // text deltas cost nothing

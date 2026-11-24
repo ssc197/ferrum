@@ -52,10 +52,14 @@ pub struct ConnectionConfig {
     pub min_wake_interval: Duration,
     /// Deadline for `initialize`.
     pub init_timeout: Duration,
-    /// Sees every complete line from the agent on the reader thread, BEFORE it is queued
-    /// for the UI (may block, bounded: the agent's output waits behind it). A window on a
-    /// remote host fetches the facts of the paths a message names here, so that the UI
-    /// thread's policy checks never wait on the link.
+    /// Sees the agent's complete lines BEFORE they are queued for the UI, on a thread of
+    /// its own (`acp-facts`), in batches: every line that arrived while the previous batch
+    /// was being looked at (at most [`INSPECT_BATCH`]). It may block (bounded): the lines
+    /// are delivered in order after it returned, and the agent's output waits behind it (the
+    /// queue to it is bounded). A window on a remote host fetches the facts of the paths
+    /// the messages name here, in ONE round trip per batch, so that the UI thread's policy
+    /// checks never wait on the link and a flood of messages costs a few round trips, not
+    /// one each.
     pub inspect: Option<Inspect>,
 }
 
@@ -63,8 +67,11 @@ pub struct ConnectionConfig {
 #[derive(Clone)]
 pub struct Inspect(pub Arc<InspectFn>);
 
-/// What an [`Inspect`] runs on a line.
-pub type InspectFn = dyn Fn(&[u8]) + Send + Sync;
+/// What an [`Inspect`] runs on a batch of lines.
+pub type InspectFn = dyn Fn(&[Vec<u8>]) + Send + Sync;
+
+/// Most lines one [`ConnectionConfig::inspect`] call sees (also the queue in front of it).
+pub const INSPECT_BATCH: usize = 256;
 
 impl std::fmt::Debug for Inspect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -259,17 +266,51 @@ impl AgentConnection {
                 }
             })?;
         }
+        // The inspection stage (see `ConnectionConfig::inspect`): a bounded queue and one
+        // thread that blocks on it when idle (no wakeups).
+        let stage_done = Arc::new((Mutex::new(shared.cfg.inspect.is_none()), std::sync::Condvar::new()));
+        let stage = match shared.cfg.inspect.clone() {
+            Some(f) => {
+                let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(INSPECT_BATCH);
+                let (ss, done) = (shared.clone(), stage_done.clone());
+                std::thread::Builder::new().name("acp-facts".into()).spawn(move || {
+                    let mut batch: Vec<Vec<u8>> = Vec::new();
+                    while let Ok(first) = rx.recv() {
+                        batch.clear();
+                        batch.push(first);
+                        while batch.len() < INSPECT_BATCH {
+                            match rx.try_recv() {
+                                Ok(l) => batch.push(l),
+                                Err(_) => break,
+                            }
+                        }
+                        (f.0)(&batch);
+                        for l in &batch {
+                            ss.handle_line(l);
+                        }
+                    }
+                    // the reader is done and every line was delivered
+                    *lock(&done.0) = true;
+                    done.1.notify_all();
+                    ss.on_exit();
+                })?;
+                Some(tx)
+            }
+            None => None,
+        };
         let rs = shared.clone();
         std::thread::Builder::new().name("acp-read".into()).spawn(move || {
             let mut r = LineReader::new(reader, rs.cfg.max_message_bytes);
             loop {
                 match r.next_line() {
-                    Ok(Some(Line::Message(bytes))) => {
-                        if let Some(f) = &rs.cfg.inspect {
-                            (f.0)(&bytes);
+                    Ok(Some(Line::Message(bytes))) => match &stage {
+                        Some(tx) => {
+                            if tx.send(bytes).is_err() {
+                                break;
+                            }
                         }
-                        rs.handle_line(&bytes)
-                    }
+                        None => rs.handle_line(&bytes),
+                    },
                     Ok(Some(Line::TooLong(n))) => {
                         rs.protocol_error(format!("message of {n} bytes exceeds the {} byte limit; dropped", rs.cfg.max_message_bytes))
                     }
@@ -280,13 +321,24 @@ impl AgentConnection {
                     }
                 }
             }
-            rs.on_exit();
+            match stage {
+                // the stage reports the exit after it delivered what is queued
+                Some(tx) => drop(tx),
+                None => rs.on_exit(),
+            }
         })?;
         if let Some(sup) = supervisor {
             let ws = shared.clone();
             std::thread::Builder::new().name("acp-wait".into()).spawn(move || {
                 sup.wait_exit();
                 // give the reader a moment to deliver what the agent wrote before exiting
+                // (with an inspection stage: until it delivered its queue, bounded)
+                let d = lock(&stage_done.0);
+                if !*d {
+                    let _ = stage_done.1.wait_timeout_while(d, Duration::from_secs(3), |done| !*done);
+                } else {
+                    drop(d);
+                }
                 std::thread::sleep(Duration::from_millis(100));
                 ws.on_exit();
             })?;
