@@ -458,7 +458,8 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
         // The agent runs INSIDE the remote host (started and supervised by the Ferrum
         // server there): it needs the connection and a server that hosts agents.
         let Some(conn) = wb.host.conn() else { return Some(Unavailable::RemoteOffline) };
-        if !conn.server_has(ferrum_remote::version::CAP_AGENTS) {
+        // protocol 6: the server enforces its own rules on agent spawns
+        if !conn.server_has(ferrum_remote::version::CAP_AGENTS) || !conn.server_has(ferrum_remote::version::CAP_AGENT_GUARD) {
             return Some(Unavailable::RemoteTooOld);
         }
         if wb.agent.remote_error.is_some() || wb.agent.remote.as_ref().is_some_and(|r| r.host.dead().is_some()) {

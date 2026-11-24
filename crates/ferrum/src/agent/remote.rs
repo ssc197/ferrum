@@ -587,11 +587,17 @@ impl Spawner for RemoteSpawner {
                 ferrum_remote::wire::Bytes(b)
             })
             .collect();
-        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).collect();
+        // only what the server accepts (it drops everything else too): the variables the
+        // ACP adapters need, never a loader / start-up variable
+        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).filter(|(k, _)| ferrum_agent::launchguard::env_allowed(k)).collect();
+        let argv: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if let Some(bad) = ferrum_agent::launchguard::forbidden_in(&argv) {
+            return Err(fail(format!("refused: `{bad}` is never passed to an agent")));
+        }
         // The decision goes WITH the spawn: the server scans, compares and spawns in one step.
         let ticket = gate.map(|g| {
-            let (accepted, once) = g.ticket();
-            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once }
+            let (accepted, once, decision) = g.ticket();
+            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once, decision }
         });
         let open = OpenAgentChild {
             program: program_w(&self.program),
@@ -603,6 +609,8 @@ impl Spawner for RemoteSpawner {
             root: a.root_remote.clone(),
             trusted: a.host.trusted(),
             gate: ticket,
+            // set by `RemoteAgentHost::spawn` (its own channel)
+            host: 0,
         };
         match a.host.spawn(open, Duration::from_secs(60)) {
             Ok(child) => {

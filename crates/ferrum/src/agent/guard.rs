@@ -412,14 +412,24 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     } else {
         "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
     };
+    // the exact program Ferrum starts (as resolved at detection; a remote host re-resolves
+    // it at the spawn and refuses another one)
+    let program = match wb.agent.avail.get(&id) {
+        Some(super::Avail::Ready { program, .. }) => format!("Ferrum starts: {}{}", program.display(), if super::hostfs::folder_is_remote(wb) { format!(" (in {})", wb.host.label()) } else { String::new() }),
+        _ => String::new(),
+    };
     let detail = format!(
-        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}",
+        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}{}{program}",
         cfg.summary(40),
-        agent_paragraph(&name, family, &cfg, verified)
+        agent_paragraph(&name, family, &cfg, verified),
+        if program.is_empty() { "" } else { "\n\n" }
     );
     let key = cfg.key;
     let r2 = root.clone();
-    let (message, summary) = gate_summary(&name, family, &cfg, verified);
+    let (message, mut summary) = gate_summary(&name, family, &cfg, verified);
+    if !program.is_empty() {
+        summary.details.push(crate::modal::DetailRow::para(program.clone()));
+    }
     let m = crate::modal::Modal::new(
         &message,
         &detail,

@@ -946,6 +946,9 @@ pub struct SpawnGate {
     /// The user accepted a scan that could not be remembered (it failed closed: no key):
     /// the next spawn whose scan also fails closed passes once.
     once: std::sync::atomic::AtomicBool,
+    /// The id of that once-only decision (a host that spawns in one step remembers the ids
+    /// it let pass: a replay of the same decision is refused there too).
+    decision: std::sync::atomic::AtomicU64,
     /// The chat message that waited for that same decision may still be sent: the user
     /// accepted "start the agent for this message" in one dialog, so the check before that
     /// one prompt ([`SpawnGate::peek`]) passes although the spawn already used up `once`.
@@ -993,6 +996,7 @@ impl SpawnGate {
             profile,
             accepted: std::sync::Mutex::new(None),
             once: std::sync::atomic::AtomicBool::new(false),
+            decision: std::sync::atomic::AtomicU64::new(0),
             message: std::sync::atomic::AtomicBool::new(false),
             checks: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicU64::new(0),
@@ -1014,10 +1018,11 @@ impl SpawnGate {
     /// For a host that scans, compares and spawns in ONE step (a remote host: the check
     /// and the spawn must not be two round trips): what the user accepted, to send along
     /// with the spawn request — (the remembered key, whether an unremembered decision may
-    /// be used once). Follow with [`Self::settle`].
-    pub fn ticket(&self) -> (Option<[u8; 32]>, bool) {
+    /// be used once, and that decision's id). Follow with [`Self::settle`].
+    pub fn ticket(&self) -> (Option<[u8; 32]>, bool, u64) {
         self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (*self.accepted.lock().unwrap_or_else(|e| e.into_inner()), self.once.load(std::sync::atomic::Ordering::SeqCst))
+        let once = self.once.load(std::sync::atomic::Ordering::SeqCst);
+        (*self.accepted.lock().unwrap_or_else(|e| e.into_inner()), once, if once { self.decision.load(std::sync::atomic::Ordering::SeqCst) } else { 0 })
     }
 
     /// The outcome of the step [`Self::ticket`] was sent with.
@@ -1045,6 +1050,9 @@ impl SpawnGate {
     /// spawn compares a fresh scan with it.
     pub fn accept(&self, key: Option<[u8; 32]>, once: bool) {
         *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = key;
+        // every decision gets its own id (process-wide, never 0)
+        static NEXT_DECISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.decision.store(NEXT_DECISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         self.once.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
         self.message.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
     }

@@ -110,6 +110,12 @@ pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (b
     if !p.user_defined && !ferrum_agent::registry::BUILTIN_PROGRAMS.contains(&name) {
         return Err((true, format!("refused: `{name}` is not a built-in agent program")));
     }
+    // a user-defined agent (the client took its command from the USER settings layer): only
+    // as an absolute path, never a name looked up on PATH (any program there would do), and
+    // never inside the folder (below)
+    if p.user_defined && !name.starts_with('/') {
+        return Err((true, format!("refused: a user-defined agent on this host must name its program by an absolute path in your user settings (`{name}` is not one)")));
+    }
     let path = resolve_command(name, roots)?;
     let resolve = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
     let launch = match ferrum_agent::registry::resolve_interpreter(&path, roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))? {
@@ -140,9 +146,12 @@ fn stamp_w(s: &manifest::Stamp) -> AgentStampW {
 
 // ---------------------------------------------------------------- the agent host channel
 
-struct Shared {
+/// One agent host channel: its folder (canonical) and trust, as opened; what it answers;
+/// the once-only decisions an agent spawn of this connection already used.
+pub struct HostShared {
     root: PathBuf,
     trusted: bool,
+    once_used: Mutex<std::collections::HashSet<u64>>,
     slots: Mutex<HashMap<u32, Arc<Manifest>>>,
     running: AtomicUsize,
     /// Requests answered (tests, diagnostics).
@@ -150,21 +159,32 @@ struct Shared {
 }
 
 pub struct AgentHost {
-    sh: Arc<Shared>,
+    sh: Arc<HostShared>,
 }
 
 impl AgentHost {
-    pub fn open(o: msg::OpenAgentHost) -> Result<AgentHost, (u16, String)> {
+    /// Registered with the connection (`Host::agent_hosts`) until the channel closes: agent
+    /// child channels name it and get its folder and trust.
+    pub fn open(cx: &Cx, o: msg::OpenAgentHost) -> Result<AgentHost, (u16, String)> {
         let root = np(&o.root);
         if !root.is_absolute() || !root.is_dir() {
             return Err((code::NOT_FOUND, format!("{} is not a folder", root.display())));
         }
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
-        Ok(AgentHost { sh: Arc::new(Shared { root, trusted: o.trusted, slots: Mutex::new(HashMap::new()), running: AtomicUsize::new(0), done: AtomicU64::new(0) }) })
+        let root = std::fs::canonicalize(&root).map_err(|e| (code::NOT_FOUND, format!("{}: {e}", root.display())))?;
+        let sh = Arc::new(HostShared {
+            root,
+            trusted: o.trusted,
+            once_used: Mutex::new(std::collections::HashSet::new()),
+            slots: Mutex::new(HashMap::new()),
+            running: AtomicUsize::new(0),
+            done: AtomicU64::new(0),
+        });
+        lock(&cx.host.agent_hosts).insert(cx.chan, sh.clone());
+        Ok(AgentHost { sh })
     }
 }
 
-fn answer(sh: &Shared, m: Msg) -> Msg {
+fn answer(sh: &HostShared, m: Msg) -> Msg {
     let roots = std::slice::from_ref(&sh.root);
     match m {
         Msg::AgentResolve(q) => match resolve_program(&q.program, roots) {
@@ -351,13 +371,19 @@ impl AgentChild {
             cx.send(msg::AgentRefused { gate, message: message.clone() });
             (code::REFUSED, message)
         };
-        if !o.trusted {
+        // The folder and its trust are the AGENT HOST CHANNEL's (this connection's), never
+        // the request's word alone: the request must name an open one, and its own `root`
+        // must be that folder.
+        let Some(sh) = (o.host != 0).then(|| lock(&cx.host.agent_hosts).get(&o.host).cloned()).flatten() else {
+            return Err(refuse(cx, false, "refused: the spawn names no open agent host channel of this connection".into()));
+        };
+        if !sh.trusted || !o.trusted {
             return Err(refuse(cx, false, "refused: the folder is not trusted".into()));
         }
-        let root = np(&o.root);
-        let Ok(root) = std::fs::canonicalize(&root).and_then(|r| if r.is_dir() { Ok(r) } else { Err(std::io::Error::other("not a folder")) }) else {
-            return Err(refuse(cx, false, format!("{} is not a folder", root.display())));
-        };
+        let root = sh.root.clone();
+        if !std::fs::canonicalize(np(&o.root)).is_ok_and(|r| r == root) {
+            return Err(refuse(cx, false, format!("refused: {} is not the folder of this agent host channel ({})", np(&o.root).display(), root.display())));
+        }
         let cwd = np(&o.cwd);
         let cwd_ok = cwd.is_absolute() && std::fs::canonicalize(&cwd).is_ok_and(|c| c.is_dir() && c.starts_with(&root));
         if !cwd_ok {
@@ -366,6 +392,15 @@ impl AgentChild {
         if o.args.iter().any(|a| a.0.contains(&0)) || o.env.iter().any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0')) {
             return Err(refuse(cx, false, "refused: an argument or environment variable is malformed".into()));
         }
+        // the permission flags no bridge ever passes (one list: `ferrum_agent::launchguard`)
+        let argv: Vec<String> = o.args.iter().map(|a| String::from_utf8_lossy(&a.0).into_owned()).collect();
+        if let Some(bad) = ferrum_agent::launchguard::forbidden_in(&argv) {
+            return Err(refuse(cx, false, format!("refused: `{bad}` is never passed to an agent")));
+        }
+        // every agent process passes the project-configuration gate here (none without it)
+        let Some(g) = &o.gate else {
+            return Err(refuse(cx, true, format!("{}: the spawn request carries no project-configuration check; nothing was started", project_config::GATE_CHANGED)));
+        };
         let roots = std::slice::from_ref(&root);
         // The server starts only what it resolves itself, now.
         let found = match resolve_program(&o.program, roots) {
@@ -377,31 +412,43 @@ impl AgentChild {
         {
             return Err(refuse(cx, false, format!("refused: `{}` now resolves to {}, not to {} as when it was detected; check the installed agents again", o.program.name, found.path.display(), np(e).display())));
         }
+        // the environment: only the allow-listed variables (the paths of the CLIs the ACP
+        // adapters wrap, resolved here); everything else the request names is dropped
+        let allowed = ferrum_agent::launchguard::env_allowed;
         let mut env_extra: Vec<(String, String)> = Vec::new();
         for (var, p) in &o.env_programs {
-            if let Ok(f) = resolve_program(p, roots) {
+            if allowed(var)
+                && let Ok(f) = resolve_program(p, roots)
+            {
                 env_extra.push((var.clone(), f.path.to_string_lossy().into_owned()));
             }
         }
-        env_extra.extend(o.env.iter().cloned());
-        // The project-configuration gate: a fresh scan compared with what the user accepted,
-        // right here, right before the spawn (same thread, nothing in between).
-        let mut used_once = false;
-        if let Some(g) = &o.gate {
-            let accepted = match &g.accepted {
-                Some(Bytes(b)) => match <[u8; 32]>::try_from(b.as_slice()) {
-                    Ok(k) => Some(k),
-                    Err(_) => return Err(refuse(cx, true, format!("{}: the accepted key is malformed", project_config::GATE_CHANGED))),
-                },
-                None => None,
-            };
-            let scan = project_config::scan_with(&root, &LaunchProfile { tag: g.tag.clone() }, project_config::MAX_WALK, project_config::MAX_TIME);
-            let (ok, once) = project_config::decide(&scan, accepted, g.once);
-            if !ok {
-                return Err(refuse(cx, true, project_config::SpawnGate::refusal()));
-            }
-            used_once = once;
+        let dropped: Vec<&str> = o.env.iter().map(|(k, _)| k.as_str()).chain(o.env_programs.iter().map(|(k, _)| k.as_str())).filter(|k| !allowed(k)).collect();
+        if !dropped.is_empty() {
+            log::info!("agent spawn: environment variables dropped (not allow-listed): {}", dropped.join(", "));
         }
+        env_extra.extend(o.env.iter().filter(|(k, _)| allowed(k)).cloned());
+        // The project-configuration gate: a fresh scan compared with what the user accepted,
+        // right here, right before the spawn (same thread, nothing in between). A once-only
+        // decision passes ONE spawn per decision id on this host channel (a replay: refused).
+        let accepted = match &g.accepted {
+            Some(Bytes(b)) => match <[u8; 32]>::try_from(b.as_slice()) {
+                Ok(k) => Some(k),
+                Err(_) => return Err(refuse(cx, true, format!("{}: the accepted key is malformed", project_config::GATE_CHANGED))),
+            },
+            None => None,
+        };
+        let mut once_used = lock(&sh.once_used);
+        let once = g.once && g.decision != 0 && !once_used.contains(&g.decision);
+        let scan = project_config::scan_with(&root, &LaunchProfile { tag: g.tag.clone() }, project_config::MAX_WALK, project_config::MAX_TIME);
+        let (ok, used_once) = project_config::decide(&scan, accepted, once);
+        if !ok {
+            return Err(refuse(cx, true, project_config::SpawnGate::refusal()));
+        }
+        if used_once {
+            once_used.insert(g.decision);
+        }
+        drop(once_used);
         let (program, pre) = found.launch.split_first().expect("launch is never empty");
         let mut args: Vec<OsString> = pre.to_vec();
         args.extend(o.args.iter().map(|a| OsString::from_vec(a.0.clone())));

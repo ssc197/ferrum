@@ -586,6 +586,12 @@ record! {
     /// profile's tag (part of the key), the accepted key (32 bytes) and whether a decision
     /// that could not be remembered may be used once.
     pub struct AgentGateW { tag: String, accepted: Option<Bytes>, once: bool }
+    ext {
+        /// Protocol 6 (`agent-guard`): the id of the once-only decision (unique per user
+        /// decision, never 0). The server lets each id pass ONE spawn on its host channel;
+        /// a replay (or `once` without an id) is refused.
+        decision: u64 = 0,
+    }
 }
 record! {
     /// One `lstat` identity (`ferrum_agent::manifest::Stamp`): `kind` is `f`, `l`, `d`, `o`.
@@ -622,9 +628,17 @@ record! {
         /// Environment variables set to the resolved path of another program.
         env_programs: Vec<(String, AgentProgramW)>,
         cwd: RemotePath,
+        /// The folder as the client knows it: must be the host channel's (protocol 6).
         root: RemotePath,
         trusted: bool,
+        /// Protocol 6 (`agent-guard`): required.
         gate: Option<AgentGateW>,
+    }
+    ext {
+        /// Protocol 6 (`agent-guard`): the agent host channel of this connection whose
+        /// folder (canonical) and trust the child gets; the server refuses a spawn without
+        /// an open one, or whose `root` / `cwd` is not inside that folder.
+        host: u32 = 0,
     }
 }
 record! { pub struct AgentResolve { id: u64, program: AgentProgramW } }

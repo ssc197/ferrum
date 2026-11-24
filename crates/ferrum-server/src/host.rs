@@ -100,6 +100,9 @@ pub struct Host {
     /// Channels (finder / git opened with `server_events`) fed with the fs events of every
     /// watcher channel of this connection, in process: no client round trip.
     fs_subs: Mutex<Vec<FsSub>>,
+    /// The open agent host channels of this connection (channel -> its folder, trust and
+    /// once-only decisions used): an agent child channel names one and gets its folder.
+    pub agent_hosts: Mutex<HashMap<u32, Arc<crate::agent::HostShared>>>,
 }
 
 /// One server-side subscriber to watcher events: its queue and its worker's waker.
@@ -289,6 +292,7 @@ fn worker(host: Arc<Host>, link: Link, chan: u32, open: Msg, open_size: u32, tx:
 
 fn finish(cx: &Cx, failure: Option<(u16, String)>, reason: &str) {
     cx.host.unsubscribe_fs(cx.chan);
+    lock(&cx.host.agent_hosts).remove(&cx.chan);
     lock(&cx.host.chans).remove(&cx.chan);
     cx.link.set_drained_notify(cx.chan, None);
     if let Some((c, m)) = failure {
@@ -323,6 +327,7 @@ pub fn run() -> i32 {
         stopping: AtomicBool::new(false),
         temps: Mutex::new(Vec::new()),
         fs_subs: Mutex::new(Vec::new()),
+        agent_hosts: Mutex::new(HashMap::new()),
     });
     let link = match Link::start(input, output, Arc::new(HostHandler(host.clone())), LinkOptions::default()) {
         Ok(l) => l,
