@@ -249,11 +249,29 @@ pub fn reopen(wb: &mut Workbench, cx: &mut Cx) {
     wb.agent.chat_dirty = true;
 }
 
+/// The setup facts of `id` for the host the agent runs on: a WSL window's agent runs in
+/// the distribution (Linux), whatever this machine is.
+pub fn agent_setup(wb: &Workbench, id: &str) -> Option<registry::Setup> {
+    registry::setup_for(id, cfg!(windows) && !super::hostfs::folder_is_remote(wb))
+}
+
+/// Where a sign-in runs: `Ok(None)` this machine (a local folder); `Ok(Some(home))` the
+/// remote host's terminal, in the user's home there (a WSL window: ALWAYS there, the agent
+/// and its credentials live in the distribution); `Err` (a plain message) when the remote
+/// home is not known: nothing is run on this machine instead.
+pub fn sign_in_place(remote: bool, home: Option<ferrum_remote::RemotePath>, label: &str) -> Result<Option<ferrum_remote::RemotePath>, String> {
+    match (remote, home) {
+        (false, _) => Ok(None),
+        (true, Some(h)) => Ok(Some(h)),
+        (true, None) => Err(format!("Ferrum does not know your home folder in {label} yet, so it did not start the sign-in. Open a terminal in {label}, run the command below there, then press I've Signed In.")),
+    }
+}
+
 /// The agent's own sign-in command: (program, arguments), resolved with Ferrum's program
 /// policy (outside the folder; an `env` script through its resolved interpreter), exactly
 /// as the detection probe is.
 pub fn sign_in_command(wb: &Workbench, id: &str) -> Result<(std::path::PathBuf, Vec<String>), String> {
-    let setup = registry::setup(id).ok_or("this agent has no sign-in command Ferrum knows; use the agent's own instructions")?;
+    let setup = agent_setup(wb, id).ok_or("this agent has no sign-in command Ferrum knows; use the agent's own instructions")?;
     let entry = wb.agent.entry(id).ok_or("unknown agent")?;
     let program = match (&entry.sign_in, &entry.kind) {
         (Some(p), _) => p.program.clone(),
@@ -289,6 +307,17 @@ pub fn sign_in(wb: &mut Workbench, cx: &mut Cx, id: &str) {
         return;
     }
     let name = wb.agent.display_name(id);
+    // a WSL window: always in the distribution's terminal, in the user's home there
+    let remote = super::hostfs::folder_is_remote(wb);
+    let home = super::hostfs::remote(wb).and_then(|r| r.home.as_deref().and_then(super::remote::to_remote));
+    let remote_cwd = match sign_in_place(remote, home, &wb.host.label()) {
+        Ok(c) => c,
+        Err(why) => {
+            wb.agent.welcome.note = Some(why);
+            wb.agent.chat_dirty = true;
+            return;
+        }
+    };
     match sign_in_command(wb, id) {
         Ok((program, args)) => {
             let task = crate::terminal::Task {
@@ -299,8 +328,7 @@ pub fn sign_in(wb: &mut Workbench, cx: &mut Cx, id: &str) {
                 cwd: registry::neutral_dir(),
                 title: format!("Sign in: {name}"),
                 tag: format!("agent.signin.{id}"),
-                // a WSL window: in the distribution's terminal, in the user's home there
-                remote_cwd: super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).and_then(|r| r.home.as_deref().and_then(super::remote::to_remote)),
+                remote_cwd,
             };
             if crate::terminal::run_task(wb, cx, task) {
                 wb.agent.welcome.signing_in = Some(id.to_string());
@@ -387,7 +415,7 @@ pub fn detected(wb: &mut Workbench) {
 /// "Open Install Page": the vendor's page, after the user confirms the address (it leaves
 /// Ferrum for the browser). Only `https` addresses from `registry::setup`.
 pub fn open_install_page(wb: &mut Workbench, id: &str) {
-    let Some(setup) = registry::setup(id) else { return };
+    let Some(setup) = agent_setup(wb, id) else { return };
     let url = setup.install_url.to_string();
     let shown = url.clone();
     let m = crate::modal::Modal::new("Do you want Ferrum to open the external website?", &shown, &["Open", "Copy", "Cancel"], 2, move |wb, cx, choice| match choice {
@@ -421,8 +449,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "opened": w.opened,
         "preselected": preselected(&rows).map(|r| r.id.clone()),
         "rows": rows.iter().map(|r| json!({"id": r.id, "name": r.name, "state": r.state.label(), "shown": r.shown, "detail": r.state.detail()})).collect::<Vec<_>>(),
-        "signInCommand": sc.as_ref().and_then(|s| s.agent()).and_then(registry::setup).map(|s| s.sign_in_command),
-        "installCommand": sc.as_ref().and_then(|s| s.agent()).and_then(registry::setup).map(|s| s.install_command),
+        "signInCommand": sc.as_ref().and_then(|s| s.agent()).and_then(|a| agent_setup(wb, a)).map(|s| s.sign_in_command),
+        "installCommand": sc.as_ref().and_then(|s| s.agent()).and_then(|a| agent_setup(wb, a)).map(|s| s.install_command),
     })
 }
 
@@ -466,5 +494,26 @@ mod tests {
             assert!(!s.install_command.is_empty());
         }
         assert!(registry::setup("my-agent").is_none(), "a user-defined agent has no built-in setup");
+    }
+
+    /// The install command is the one of the host the agent runs on (a WSL window of
+    /// the Windows editor: the distribution's Linux command, never PowerShell).
+    #[test]
+    fn the_install_command_is_the_agent_hosts() {
+        assert_eq!(registry::setup_for("claude-code", true).unwrap().install_command, "irm https://claude.ai/install.ps1 | iex");
+        let linux = registry::setup_for("claude-code", false).unwrap().install_command;
+        assert_eq!(linux, "curl -fsSL https://claude.ai/install.sh | bash");
+        assert_eq!(registry::setup("claude-code").unwrap().install_command, if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { linux });
+    }
+
+    /// In a WSL window the sign-in ALWAYS runs in the distribution's terminal; with
+    /// the remote home unknown nothing runs on this machine, a plain message says what to do.
+    #[test]
+    fn a_remote_sign_in_never_runs_on_this_machine() {
+        let home = ferrum_remote::RemotePath::parse("/home/me").unwrap();
+        assert_eq!(sign_in_place(false, None, "WSL: Ubuntu"), Ok(None));
+        assert_eq!(sign_in_place(true, Some(home.clone()), "WSL: Ubuntu"), Ok(Some(home)));
+        let e = sign_in_place(true, None, "WSL: Ubuntu").unwrap_err();
+        assert!(e.contains("did not start the sign-in") && e.contains("Open a terminal in WSL: Ubuntu"), "{e}");
     }
 }

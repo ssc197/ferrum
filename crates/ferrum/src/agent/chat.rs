@@ -1370,7 +1370,7 @@ impl ChatView {
                 let (bx2, by2) = if x + b1 + m.px(8.0) + b2 <= r.right() - pad { (x + b1 + m.px(8.0), y) } else { (x, y + bh + m.px(8.0)) };
                 self.welcome_button(scene, cx, wb, Rect::new(bx2, by2, b2, bh), "I've Signed In", Act::SignedIn(id.clone()), started);
                 y = by2 + bh + m.px(14.0);
-                if let Some(cmd) = ferrum_agent::registry::setup(id).map(|s| s.sign_in_command) {
+                if let Some(cmd) = super::welcome::agent_setup(wb, id).map(|s| s.sign_in_command) {
                     para(cx, scene, &mut y, &format!("The command is `{cmd}`. Ferrum never sees, stores or forwards your credentials."), th.desc_fg);
                 } else {
                     para(cx, scene, &mut y, "Ferrum never sees, stores or forwards your credentials.", th.desc_fg);
@@ -1383,9 +1383,10 @@ impl ChatView {
             Screen::Install(id) => {
                 let name = wb.agent.display_name(id);
                 title(cx, scene, &mut y, &format!("Install {name}"));
-                match ferrum_agent::registry::setup(id) {
+                match super::welcome::agent_setup(wb, id) {
                     Some(setup) => {
-                        para(cx, scene, &mut y, &format!("{name} is not installed on this computer. Install it with its own installer, then check again:"), th.desc_fg);
+                        let place = if super::hostfs::folder_is_remote(wb) { format!("in {} (where this window's agents run): run this in a terminal there", wb.host.label()) } else { "on this computer. Install it with its own installer".to_string() };
+                        para(cx, scene, &mut y, &format!("{name} is not installed {place}, then check again:"), th.desc_fg);
                         let code = (m.editor_font - 1.0).max(9.0);
                         let lines = crate::modal::wrap_detail(setup.install_command, w - m.px(20.0), |t| cx.text().shape(t, FontId::MONO, code, th.fg).width());
                         let lh = m.px(20.0);
