@@ -181,3 +181,25 @@ fn a_language_servers_delete_goes_through_the_lane_and_asks_for_unsaved_changes(
         }
     }
 }
+
+/// Crash recovery is on by default (no setting): unsaved work comes back after a crash, and
+/// the first time it does a single note (a notification, no dialog) says what happened and
+/// how to turn it off — never again after that.
+#[test]
+fn recovery_is_on_by_default_and_the_first_recovery_is_explained_once() {
+    let e = env(json!({}));
+    let a = e.ws.join("a.txt");
+    std::fs::write(&a, "base\n").unwrap();
+    let args = [e.ws.to_str().unwrap(), a.to_str().unwrap()];
+    let note = |d: &Value| toasts(d).iter().filter(|t| t.contains("Ferrum keeps a recovery journal of unsaved changes")).count();
+    let (_, d0) = run_with(&e, "settle\nwait-for 10000 /active/loaded == true\ntype WORK_\ncmd workbench.test.journalFlush\nDUMP\ncrash\n", &args, &[]);
+    assert_eq!(note(&d0), 0, "nothing to say before a recovery");
+    let recover = "settle\nwait-for 10000 /journal/scanDone == true\nsettle\nwait 800\nsettle\nDUMP\ncrash\n";
+    let (_, d1) = run_with(&e, recover, &args, &[]);
+    assert_eq!(doc(&d1, "a.txt").and_then(|v| v["text"].as_str()), Some("WORK_base\n"), "restored by default: {:?}", toasts(&d1));
+    assert_eq!(note(&d1), 1, "the first recovery is explained: {:?}", toasts(&d1));
+    assert!(modals(&d1).is_empty(), "no dialog: {:?}", modals(&d1));
+    let (_, d2) = run_with(&e, recover, &args, &[]);
+    assert_eq!(doc(&d2, "a.txt").and_then(|v| v["text"].as_str()), Some("WORK_base\n"));
+    assert_eq!(note(&d2), 0, "explained once: {:?}", toasts(&d2));
+}

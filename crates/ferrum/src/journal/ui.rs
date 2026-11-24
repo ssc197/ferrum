@@ -145,6 +145,7 @@ pub fn register(c: &mut CommandRegistry) {
             Action::Leftover(_) => {} // (the unreachable notice offers no Discard)
         }
     }).hidden());
+    c.register(Command::new("ferrum.journal.learnMore", "Crash Recovery: Learn More", |wb, cx, _| learn_more(wb, cx)).category("File"));
     c.register(Command::new("ferrum.journal.compare", "Compare Restored Changes with Saved", |wb, cx, args| {
         if let Some(doc) = token_arg(args).and_then(|t| wb.journal.doc_of(t)) {
             wb.compare_with_disk(cx, doc);
@@ -460,10 +461,12 @@ fn leftovers_toast(wb: &mut Workbench) {
             wb.toasts.dismiss_key("journal.leftovers");
         } else {
             let text: Vec<String> = remote.iter().map(|(d, n)| remote_pending_line(d, *n)).collect();
+            first_recovery_note(wb);
             wb.toasts.push_keyed("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
         }
         return;
     }
+    first_recovery_note(wb);
     wb.toasts.push_keyed("journal.leftovers", Level::Info, &leftovers_message(n), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
 }
 
@@ -700,7 +703,57 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     log::info!("{msg}");
 }
 
+/// The "don't show" key of the note shown the first time work is recovered.
+pub const FIRST_RECOVERY_NOTE: &str = "recovery.firstNote";
+
+/// The note shown once (per user state folder), the first time work from an earlier
+/// session is recovered: what happened and how to turn crash recovery off. Not a dialog:
+/// a notification that goes on its own.
+pub fn first_recovery_message() -> &'static str {
+    "Ferrum keeps a recovery journal of unsaved changes, so they come back after a crash or power loss (on by default; the setting ferrum.journal.enabled turns it off)."
+}
+
+fn first_recovery_note(wb: &mut Workbench) {
+    if wb.store.state.dont_show.iter().any(|k| k == FIRST_RECOVERY_NOTE) {
+        return;
+    }
+    wb.store.state.dont_show.push(FIRST_RECOVERY_NOTE.into());
+    wb.store.save_in_background();
+    wb.toasts.push_keyed(FIRST_RECOVERY_NOTE, Level::Info, first_recovery_message(), vec![ToastAction::new("Learn More", "ferrum.journal.learnMore", json!({}))], false);
+}
+
+/// "Learn More" of the first-recovery note: a read-only page of what crash recovery does.
+fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
+    let text = "Crash recovery\n\
+\n\
+Ferrum keeps a recovery journal of every document with unsaved changes (files, Untitled\n\
+documents, and files of a WSL window). If Ferrum crashes, is killed or the machine loses\n\
+power, the next start reopens them with their unsaved changes. At most about the last\n\
+second of typing can be lost (ferrum.journal.flushIntervalMs, default 1000).\n\
+\n\
+- Nothing is written to your files until you decide: a restored document stays marked\n\
+  restored until you choose Keep, type in it or save it; auto-save skips it.\n\
+- Recovery data is removed only when the work is on disk (a completed, durable save), when\n\
+  you discard it (Don't Save, Discard, Revert File), or when it provably holds nothing.\n\
+- If the file changed on disk since, the changes are not applied to it: they are offered\n\
+  as a copy.\n\
+- It is stored only in your state folder (never in the project); deleting it does not\n\
+  erase the disk blocks it used.\n\
+\n\
+To turn it off, set \"ferrum.journal.enabled\": false in your user settings (a workspace's\n\
+settings can change it only for a trusted folder). Turning it off stops new journals;\n\
+existing recovery data is still offered.\n";
+    let id = wb.docs.open_virtual("help:crash-recovery", "Crash Recovery", "Help");
+    let new = ferrum_text::Rope::from(text);
+    if let Err(e) = wb.replace_text(id, &new, EditOrigin::Virtual) {
+        log::warn!("crash recovery help: {e}");
+    }
+    wb.docs.mark_clean(id);
+    wb.open_doc(cx, id, OpenOptions { preview: true, ..Default::default() });
+}
+
 fn record(wb: &mut Workbench, title: &str, r: &Restored, msg: &str) {
+    first_recovery_note(wb);
     let lost = r.recovery.as_ref().and_then(|x| x.lost.as_ref()).map(|l| format!("{:?}", l.kind));
     let ops = r.recovery.as_ref().map_or(0, |x| x.ops.len());
     wb.journal.restored.push(json!({

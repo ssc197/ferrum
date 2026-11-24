@@ -415,6 +415,11 @@ callback runs with the cancel choice).
 
 ### Crash recovery (`journal/`)
 Unsaved changes of every file and untitled document survive a crash or kill (VS Code's "hot
+On by default (`ferrum.journal.enabled`, default `true`; user layer, or a trusted
+workspace): for local files, Untitled documents and WSL documents. The first recovery shows
+one note (`journal::ui::first_recovery_message`, key `recovery.firstNote` in the state's
+`dont_show`, so once per state folder) with Learn More (`ferrum.journal.learnMore`); no
+Not yet verified on Windows (harnesses run on Linux only).
 
 - **Edit path**: `notify_edit` calls `wb.journal.note_edit(doc)` (a `Vec` check). The first
   unjournaled edit arms ONE timer (`TIMER_JOURNAL`, `ferrum.journal.flushIntervalMs`, default
