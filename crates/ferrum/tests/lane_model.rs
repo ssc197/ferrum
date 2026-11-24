@@ -366,9 +366,11 @@ struct World {
     /// document: the documented limit applies to THAT document only (the change stays
     /// unobserved until such an event retries the read). `LANE_MODEL_STRICT_READ=1`: no excuse.
     read_failed: HashSet<PathBuf>,
+    /// Failed re-reads whose completion the application has not received yet (the next wake
+    /// delivers it): a relevant event before that cannot retry what it does not know about.
+    read_failed_new: HashSet<PathBuf>,
     /// The path of the operation a failure was injected into (set by the job hook).
     failed_op: Arc<Mutex<Option<PathBuf>>>,
-    read_failed_ever: bool,
     /// "Delete failed" notifications seen so far.
     delete_failures: usize,
     /// Journal folder (the key of a path) -> the documents that have had to do with that path.
@@ -456,8 +458,8 @@ impl World {
             pending_error: None,
             temp_may_stay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read_failed: HashSet::new(),
+            read_failed_new: HashSet::new(),
             failed_op: Arc::new(Mutex::new(None)),
-            read_failed_ever: false,
             delete_failures: 0,
             dir_docs: Default::default(),
             skip,
@@ -618,8 +620,7 @@ impl World {
         if meta.name == "ferrum-load"
             && let Some(p) = self.failed_op.lock().unwrap().take()
         {
-            self.read_failed.insert(p);
-            self.read_failed_ever = true;
+            self.read_failed_new.insert(p);
         }
         self.ext_n += 1;
         let crashed = self.sim.fs.crashed();
@@ -923,6 +924,7 @@ impl World {
                 {
                     if let Some(p) = self.doc_path(self.docs[i].id) {
                         self.read_failed.remove(&p);
+                        self.read_failed_new.remove(&p);
                     }
                     // The press is for the text the user sees now (also when the document
                     // shows no unsaved changes: a save in flight may make this text "unsaved").
@@ -1194,13 +1196,17 @@ impl World {
             }
             Step::Deliver => {
                 self.wb().on_wake(h.cx());
+                self.read_failed.extend(self.read_failed_new.drain());
                 self.landed.clear();
             }
             Step::Watch => {
                 if let Some(e) = self.watch.pop_front() {
+                    // (A re-read in flight is followed by the one this event asks for.)
                     self.read_failed.remove(&e.path);
+                    self.read_failed_new.remove(&e.path);
                     self.wb().doc_fs_events(&[e]);
                     self.wb().on_wake(h.cx());
+                    self.read_failed.extend(self.read_failed_new.drain());
                     self.landed.clear();
                 }
             }
@@ -1225,6 +1231,7 @@ impl World {
                     }
                     self.wb().resume_save(h.cx(), id);
                     self.wb().on_wake(h.cx());
+                    self.read_failed.extend(self.read_failed_new.drain());
                     self.landed.clear();
                 }
             }
@@ -1588,7 +1595,7 @@ impl World {
                 // (... or the application quit before the re-read of an external change ran:
                 // nothing is shown any more, nothing was written.)
                 let quit = self.wb.as_ref().is_some_and(|wb| wb.quit_requested);
-                let read_failed = (self.read_failed_ever || self.read_failed.contains(&path)) && std::env::var_os("LANE_MODEL_STRICT_READ").is_none();
+                let read_failed = (self.read_failed.contains(&path) || self.read_failed_new.contains(&path)) && std::env::var_os("LANE_MODEL_STRICT_READ").is_none();
                 if !deleted && !conflict && (read_failed || quit) && believed != real {
                     continue; // (an unobserved change after a failed re-read: the next save asks)
                 }
@@ -2130,6 +2137,9 @@ fn a_plain_save_lands_and_the_document_agrees_with_its_file() {
 #[test]
 fn overwrite_of_a_deleted_file_never_replaces_a_file_that_appeared() {
     case_holds(17271224588000578750).unwrap();
+    // (Found after the fix: a re-read landed between the question and the answer; the answer
+    // is bound to what the question said.)
+    case_holds(3731198599727706701).unwrap();
 }
 
 /// F8 (CE-A): a rename onto the name a waiting Save As will write is refused; a document is
@@ -2180,12 +2190,42 @@ fn no_false_changed_on_disk_after_folder_delete_and_cancel() {
 /// A failed re-read is remembered and retried at the next relevant event — the window
 /// regains focus, the user saves or reverts the document (and the next watcher event).
 #[test]
-#[ignore = "fixed in a later commit"]
 fn a_failed_re_read_is_retried_at_the_next_relevant_event() {
     let fail = Step::Job(0, Plan { ext: None, fail: Some((0, 1)), crash: None });
     for then in [Step::FocusLost, Step::Save, Step::Revert] {
-        scenario(&[Step::Ext(6, 0), Step::Watch, fail, then]).unwrap_or_else(|e| panic!("then {}: {e}", words(&then)));
+        scenario(&[Step::Ext(6, 0), Step::Watch, fail, Step::Deliver, then]).unwrap_or_else(|e| panic!("then {}: {e}", words(&then)));
         // ... also with unsaved changes typed after the failed read.
-        scenario(&[Step::Ext(6, 0), Step::Watch, fail, Step::Type, Step::Undo, then]).unwrap_or_else(|e| panic!("undo, then {}: {e}", words(&then)));
+        scenario(&[Step::Ext(6, 0), Step::Watch, fail, Step::Deliver, Step::Type, Step::Undo, then]).unwrap_or_else(|e| panic!("undo, then {}: {e}", words(&then)));
     }
+}
+
+/// Three failed re-reads in a row are shown (a notification with Retry, while the
+/// re-read is owed); Retry reads again and the notification goes when a read lands.
+#[test]
+fn repeated_re_read_failures_are_shown_with_retry() {
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    let seed = (0u64..)
+        .find(|s| {
+            let mut r = Rng(s ^ 0x51ed_270b);
+            r.below(10) == 0 && !r.chance(25) && !r.chance(15) && !r.chance(15)
+        })
+        .unwrap();
+    let mut w = World::new(&mut h, seed, state, Skip::from_env(), false);
+    let fail = Step::Job(0, Plan { ext: None, fail: Some((0, 1)), crash: None });
+    let shown = |w: &mut World| w.wb().toasts.list.iter().any(|t| t.key.as_deref().is_some_and(|k| k.starts_with("disk.reread.")) && t.actions.iter().any(|a| a.label == "Retry"));
+    for n in 1..=3 {
+        assert!(!shown(&mut w), "told before {n} failures");
+        for s in [Step::Ext(6, 0), Step::Watch, fail, Step::Deliver] {
+            w.step(&mut h, s).unwrap();
+        }
+    }
+    assert!(shown(&mut w), "three failed re-reads in a row are shown with Retry");
+    let id = w.docs[0].id;
+    w.wb().run_command(h.cx(), "workbench.files.action.rereadFromDisk", &json!({"doc": id}));
+    w.settle(&mut h).unwrap();
+    w.check_rest().unwrap();
+    assert!(!shown(&mut w), "the notification goes when a read lands");
+    drop(w.wb.take());
+    let _ = std::fs::remove_dir_all(&w.jroot);
 }

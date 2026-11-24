@@ -281,6 +281,15 @@ pub fn register(r: &mut CommandRegistry) {
             wb.compare_with_disk(cx, id);
         }
     }));
+    // "Retry" of the "could not re-read" notification: read the file again now.
+    r.register(c("workbench.files.action.rereadFromDisk", "Read the File Again from Disk", "File", |wb, cx, args| {
+        let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
+        if let Some(id) = doc {
+            wb.toasts.dismiss_key(&format!("disk.reread.{id}"));
+            wb.docs.check_external_doc(id);
+            wb.pump_lanes(cx);
+        }
+    }));
     r.register(c("workbench.action.files.openUnsavedCopy", "Open Unsaved Changes as a Copy", "File", |wb, cx, args| {
         let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
         if let Some(id) = doc {

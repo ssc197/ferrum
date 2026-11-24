@@ -1486,7 +1486,19 @@ impl Workbench {
 
     /// Put a save on the document's lane and let the lane go on (an idle lane prepares and
     /// starts it within this call).
+    /// The window regained focus: re-reads of changed files that failed are tried again
+    /// (never a timer).
+    pub(crate) fn window_focused_files(&mut self, cx: &mut Cx) {
+        self.docs.retry_failed_rereads();
+        self.pump_lanes(cx);
+    }
+
     pub fn request_save(&mut self, cx: &mut Cx, doc_id: DocId, req: SaveReq) -> bool {
+        // A re-read of this document's changed file that failed is tried first (the save's
+        // own identity check then sees the file as it is).
+        if !req.kind.silent() {
+            self.docs.retry_reread(doc_id);
+        }
         let r = self.docs.request(doc_id, Req::Save(req));
         self.pump_lanes(cx);
         r != crate::docs::lane::Pushed::Dropped
@@ -1940,6 +1952,8 @@ impl Workbench {
         // The file was found GONE (deleted or moved away): the question says so, and its
         // "Save" creates the file — never replaces one that appears meanwhile.
         let gone = self.docs.get(doc_id).is_some_and(|d| d.conflict && d.disk_now.is_none());
+        // What the question is about: the file observed now (an answer binds to it).
+        let told = self.docs.get(doc_id).and_then(|d| d.disk_now);
         let (message, detail, first) = if gone {
             (format!("'{title}' was deleted on disk since you opened it."), "Save your version to create the file again, compare it with the empty file first, or cancel the save.", "Save")
         } else {
@@ -1965,15 +1979,17 @@ impl Workbench {
                 0 => {
                     wb.journal.expire_presses(&[doc_id]);
                     // Overwrite: the save (prepared anew at the head of the lane) replaces
-                    // the file the user was TOLD about — the one last observed
-                    // if yet another file is there by then, it asks again. The
+                    // the file the user was TOLD about — the one observed when the question
+                    // was asked; if another file is there by then (also one
+                    // observed after the question), it asks again. The "changed on disk"
+                    // state ends when that save lands.
                     // Told "deleted" (no file observed): the save creates the file and never
                     // replaces one another program creates before it is written — that file
                     // gets its own question (it was "whatever is there").
                     // The "changed on disk" state ended meanwhile (a re-read found the file
                     // the document believes): an ordinary guarded save.
                     let req = match wb.docs.get(doc_id) {
-                        Some(d) if d.conflict => SaveReq { opts, overwrite: true, overwrite_of: Some(d.disk_now.map(|s| s.file_stamp())), ..SaveReq::new(kind) },
+                        Some(d) if d.conflict => SaveReq { opts, overwrite: true, overwrite_of: Some(told.map(|s| s.file_stamp())), ..SaveReq::new(kind) },
                         _ => SaveReq { opts, ..SaveReq::new(kind) },
                     };
                     wb.request_save(cx, doc_id, req);

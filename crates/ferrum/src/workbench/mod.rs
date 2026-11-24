@@ -1385,6 +1385,10 @@ impl Workbench {
         if !self.toasts.list.is_empty() && !self.docs.get(about).is_some_and(|d| d.conflict) {
             self.toasts.dismiss_key(&format!("disk.changed.{about}"));
         }
+        // ... and the "could not re-read" one as long as the re-read is owed.
+        if !self.toasts.list.is_empty() && self.docs.reread_failure(about).is_none() {
+            self.toasts.dismiss_key(&format!("disk.reread.{about}"));
+        }
     }
 
     fn handle_doc_event_inner(&mut self, ev: StoreEvent, cx: &mut Cx) {
@@ -1467,6 +1471,22 @@ impl Workbench {
             StoreEvent::RevertFailed(id, why) => {
                 self.forget_revert_press(id);
                 self.revert_failed(id, &why);
+            }
+            StoreEvent::RereadFailed(id, why) => {
+                // The file changed on disk and could not be read several times in a row: the
+                // editor may show old text. Told once (it ends when a read lands); Retry reads
+                // again now (the window regaining focus or a save also retries).
+                let title = self.docs.get(id).map(|d| crate::pathfmt::escape(&d.title())).unwrap_or_default();
+                let msg = format!("'{title}' changed on disk but could not be read again ({why}). The editor may not show the file's current contents.");
+                log::warn!("{msg}");
+                self.toasts.push_keyed(
+                    &format!("disk.reread.{id}"),
+                    Level::Warning,
+                    &msg,
+                    vec![crate::notify::ToastAction::new("Retry", "workbench.files.action.rereadFromDisk", serde_json::json!({"doc": id}))],
+                    true,
+                );
+                cx.request_redraw();
             }
             StoreEvent::RevertStale(id) => self.revert_stale(id),
             StoreEvent::SavedElsewhere { doc, saved_to } => self.saved_elsewhere(cx, doc, saved_to),

@@ -53,6 +53,8 @@ impl Workbench {
                 if *f {
                     // the user is back (from a browser sign-in): the chat's welcome checks again
                     crate::agent::welcome::window_focused(self);
+                    // Re-reads of changed files that failed are tried again.
+                    self.window_focused_files(cx);
                 }
                 if *f && let Some(m) = self.modal.as_mut() {
                     // The click that brings the window back (or the key typed right after)

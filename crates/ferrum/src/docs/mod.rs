@@ -51,6 +51,8 @@ pub const LARGE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const LOAD_STABLE_TRIES: u32 = 3;
 /// Files above this size are refused.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Failed re-reads in a row after which the user is told ([`StoreEvent::RereadFailed`]).
+pub const REREAD_FAILURES_SHOWN: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadState {
@@ -437,6 +439,10 @@ pub enum StoreEvent {
     /// "Revert File" could not read the file (why): nothing changed, the document keeps
     /// its unsaved changes (and stays dirty).
     RevertFailed(DocId, String),
+    /// The re-read after an external change failed [`REREAD_FAILURES_SHOWN`] times in a row:
+    /// the editor may not show the file's current contents (the workbench says so, with
+    /// Retry). The state ends when a read lands ([`DocStore::reread_failure`]).
+    RereadFailed(DocId, String),
     ExternalConflict(DocId),
     /// Loaded, but invalid bytes were replaced with U+FFFD.
     LoadedLossy(DocId),
@@ -464,6 +470,7 @@ impl StoreEvent {
             | StoreEvent::RevertSkipped(d)
             | StoreEvent::RevertStale(d)
             | StoreEvent::RevertFailed(d, _)
+            | StoreEvent::RereadFailed(d, _)
             | StoreEvent::ExternalConflict(d)
             | StoreEvent::LoadedLossy(d)
             | StoreEvent::RemoteDeleted(d)
@@ -595,6 +602,11 @@ pub struct DocStore {
     lanes: HashMap<DocId, Lane>,
     /// Reverts that failed without a load answer (not connected): reported by the next poll.
     revert_failed: Vec<(DocId, String)>,
+    /// Re-reads after an external change that FAILED (consecutive failures, the last error):
+    /// owed — retried at the next relevant event ([`DocStore::retry_reread`]: a watcher event
+    /// for the file, the window regaining focus, a save or revert of the document; never a
+    /// timer). Cleared by any read that lands.
+    reread_failed: HashMap<DocId, (u32, String)>,
     /// Events produced when an operation started outside `poll` (a request on an idle lane):
     /// handed out by the next [`DocStore::pump`] / [`DocStore::poll`].
     deferred: Vec<StoreEvent>,
@@ -828,6 +840,7 @@ impl DocStore {
             resource_results: HashMap::new(),
             lanes: HashMap::new(),
             revert_failed: Vec::new(),
+            reread_failed: HashMap::new(),
             deferred: Vec::new(),
             next_token: 0,
             remote_key_alias: HashMap::new(),
@@ -1420,9 +1433,43 @@ impl DocStore {
         }
     }
 
+    /// A re-read of `id` failed and is owed: (failures in a row, the last error).
+    pub fn reread_failure(&self, id: DocId) -> Option<&(u32, String)> {
+        self.reread_failed.get(&id)
+    }
+
+    /// Ask again for the owed re-read of `id` (a relevant event: the window regained focus,
+    /// the user saves or reverts it, Retry). Nothing when none is owed.
+    pub fn retry_reread(&mut self, id: DocId) {
+        if !self.reread_failed.contains_key(&id) {
+            return;
+        }
+        if !self.docs.get(&id).is_some_and(|d| d.is_ready()) {
+            self.reread_failed.remove(&id);
+            return;
+        }
+        self.request(id, Req::Reload);
+    }
+
+    /// Re-read the file of `id` (the user's Retry; a re-check while no watcher works).
+    pub fn check_external_doc(&mut self, id: DocId) {
+        if self.docs.get(&id).is_some_and(|d| d.is_ready() && d.is_file()) {
+            self.request(id, Req::Reload);
+        }
+    }
+
+    /// [`DocStore::retry_reread`] for every document that owes one.
+    pub fn retry_failed_rereads(&mut self) {
+        let ids: Vec<DocId> = self.reread_failed.keys().copied().collect();
+        for id in ids {
+            self.retry_reread(id);
+        }
+    }
+
     /// Re-read a file after an external change notification: a Reload on its lane (dropped
     /// there while a save is running or queued: the save checks the file itself).
     pub fn check_external(&mut self, path: &Path) {
+
         let path = normalize_path(path);
         if let Some(&id) = self.by_path.get(&path)
             && self.docs.get(&id).is_some_and(|d| d.is_ready())
@@ -1726,7 +1773,10 @@ impl DocStore {
                     let gone = self.docs.get(&id).and_then(|d| d.path()).is_some_and(|p| missing(self.fx.fs(), p));
                     let Some(d) = self.docs.get_mut(&id) else { continue };
                     let l = match res {
-                        Ok(l) => l,
+                        Ok(l) => {
+                            self.reread_failed.remove(&id);
+                            l
+                        }
                         Err(e) => {
                             log::debug!("reload failed: {e}");
                             if revert_at.is_some() {
@@ -1734,10 +1784,21 @@ impl DocStore {
                             } else if gone {
                                 // The file is gone: the document is marked deleted (its text
                                 // stays).
+                                self.reread_failed.remove(&id);
                                 self.mark_remote_deleted(id, &mut out);
+                            } else {
+                                // Any other read error: the re-read stays OWED
+                                // old text, untold). Retried at the next relevant event;
+                                // after a few failures in a row the user is told.
+                                let f = self.reread_failed.entry(id).or_insert((0, String::new()));
+                                f.0 += 1;
+                                f.1 = e.clone();
+                                let n = f.0;
+                                log::warn!("re-reading a changed file failed ({n} in a row): {e}");
+                                if n == REREAD_FAILURES_SHOWN {
+                                    out.push(StoreEvent::RereadFailed(id, e));
+                                }
                             }
-                            // (Any other read error: the change stays unobserved until the
-                            // next event; the next save's identity check sees it.)
                             continue;
                         }
                     };
