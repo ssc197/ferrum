@@ -33,7 +33,7 @@ pub mod tools;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -247,6 +247,8 @@ pub struct Counters {
     pub unknown_requests: u64,
     /// Permission requests the bridge denied itself (too large, needs an interaction).
     pub denied_by_bridge: u64,
+    /// Edits the bridge allowed itself under a kept "Always" rule.
+    pub allowed_by_held_rule: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -285,6 +287,8 @@ struct Perm {
     remember: Vec<Value>,
     /// The mode an allowed `remember` switches the CLI to.
     remember_mode: Option<Mode>,
+    /// Edit rules the bridge keeps itself when "Always" is chosen (`Remembered::held`).
+    held: Vec<(String, Option<String>)>,
     /// The mode an allow-once leads to (ExitPlanMode: leaving plan mode).
     allow_mode: Option<Mode>,
 }
@@ -331,6 +335,9 @@ struct Sess {
     danger_noted: bool,
     /// An unknown request from the CLI was noted to the user.
     noted_unknown: bool,
+    /// "Always allow" rules of the file-editing tools, kept HERE for this session (never
+    /// handed to the CLI): (tool, path pattern). See [`ClaudeBridge::held_allows`].
+    held_edits: Vec<(String, Option<String>)>,
 }
 
 /// A process that switches into an unattended mode this often is stopped: a CLI that
@@ -344,6 +351,42 @@ fn forget_unattended(s: &mut Sess, sid: &str, out: &mut Vec<ClaudeOut>) {
         s.mode = Mode::Ask;
         out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": Mode::Ask.id() })));
     }
+}
+
+/// Does a kept "Always" rule (`held`: tool, path pattern) cover this edit request? Only an
+/// edit of a file inside the session's folders, judged by where the write REALLY lands
+/// (links resolved on the files' host), that is not a control file
+/// ([`crate::policy::always_excluded`]) by its spelled or its real path; a pattern is
+/// matched against the path relative to the session's directory (a pattern anchored
+/// elsewhere, `/x`, `//x`, `~/x`, covers nothing). Anything not certain: no (it asks).
+fn held_allows(held: &[(String, Option<String>)], tool: &str, input: &Value, cwd: &Path, roots: &[PathBuf], view: &dyn paths::FileView) -> bool {
+    let rules_for_tool: Vec<&Option<String>> = held.iter().filter(|(t, _)| t == tool).map(|(_, p)| p).collect();
+    if rules_for_tool.is_empty() || !remember::EDIT_TOOLS.contains(&tool) {
+        return false;
+    }
+    let Some(spelled) = str_of(input, "file_path").or_else(|| str_of(input, "notebook_path")) else { return false };
+    let n = paths::normalize(cwd, spelled);
+    if !n.ok {
+        return false;
+    }
+    let rules = view.rules();
+    let rel_in = |p: &Path, roots: &[PathBuf]| -> Option<String> {
+        let r = roots.iter().find(|r| rules.is_within(p, r))?;
+        Some(p.strip_prefix(r).ok()?.to_string_lossy().replace('\\', "/"))
+    };
+    let Some(rel_spelled) = rel_in(&n.path, roots) else { return false };
+    let Some(real) = view.real_target(&n.path) else { return false };
+    let real_roots: Vec<PathBuf> = roots.iter().map(|r| view.real_dir(r).unwrap_or_else(|| r.clone())).collect();
+    let Some(rel_real) = rel_in(&real, &real_roots) else { return false };
+    if crate::policy::always_excluded(&rel_spelled).is_some() || crate::policy::always_excluded(&rel_real).is_some() {
+        return false;
+    }
+    let rel_cwd = n.path.strip_prefix(cwd).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
+    rules_for_tool.iter().any(|p| match p {
+        None => true,
+        Some(p) if p.starts_with('/') || p.starts_with('~') || p.starts_with('\\') => false,
+        Some(p) => rel_cwd.as_deref().is_some_and(|r| crate::glob::matches(p.trim_start_matches("./"), r, false)),
+    })
 }
 
 /// The bridge.
@@ -769,6 +812,7 @@ impl ClaudeBridge {
                 flips: 0,
                 danger_noted: false,
                 noted_unknown: false,
+                held_edits: Vec::new(),
             },
         );
         self.spawn(&sid, out);
@@ -908,15 +952,26 @@ impl ClaudeBridge {
                 control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{},"toolUseID":{tuid},"decisionClassification":"user_temporary"}}"#, perm.input_raw)),
                 perm.allow_mode,
             ),
+            // edit rules: kept by the bridge (`held_allows`), never handed to the CLI
+            Some("allow_always") if perm.remember.is_empty() && !perm.held.is_empty() => {
+                s.held_edits.extend(perm.held.iter().cloned());
+                (
+                    control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{},"toolUseID":{tuid},"decisionClassification":"user_permanent"}}"#, perm.input_raw)),
+                    perm.remember_mode.or(perm.allow_mode),
+                )
+            }
             Some("allow_always") if !perm.remember.is_empty() => (
-                control_answer_raw(
+                {
+                    s.held_edits.extend(perm.held.iter().cloned());
+                    control_answer_raw(
                     &rid,
                     &format!(
                         r#"{{"behavior":"allow","updatedInput":{},"updatedPermissions":{},"toolUseID":{tuid},"decisionClassification":"user_permanent"}}"#,
                         perm.input_raw,
                         Value::Array(perm.remember.clone())
                     ),
-                ),
+                    )
+                },
                 perm.remember_mode.or(perm.allow_mode),
             ),
             Some("reject") => (control_answer(&rid, deny("The user denied this in the editor.", false, &perm.tool_use_id)), None),
@@ -1180,6 +1235,14 @@ impl ClaudeBridge {
         let mcp = req.get("mcp_server").map(|m| (one_line(str_of(m, "name").unwrap_or("?"), 80), one_line(str_of(m, "source").unwrap_or("unknown source"), 40)));
         let roots: Vec<PathBuf> = std::iter::once(s.cwd.clone()).chain(s.add_dirs.iter().cloned()).collect();
         let view = self.cfg.file_view.clone();
+        // an edit a kept "Always" rule covers: allowed here, as the CLI would have (never
+        // a control file, never outside the folders: those still ask)
+        if req.get("matched_ask_rule").is_none() && req.get("default_to_no").and_then(Value::as_bool) != Some(true) && held_allows(&s.held_edits, &tool_name, &input, &s.cwd, &roots, &*view) {
+            self.counters.allowed_by_held_rule += 1;
+            let tuid = json!(tool_use_id).to_string();
+            out.push(ClaudeOut::ToChild { child, line: control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{input_raw},"toolUseID":{tuid},"decisionClassification":"user_permanent"}}"#)) });
+            return;
+        }
         let reader = tools::Reader { view: &*view, roots: &roots };
         let mapped = tools::map_tool_use_with(&tool_use_id, &tool_name, &input, &s.cwd, None, Some(&reader));
         let mut tool_call = match &mapped {
@@ -1265,9 +1328,9 @@ impl ClaudeBridge {
         };
         let remembered = if suppress { None } else { remembered(req.get("permission_suggestions"), &ctx) };
         let mut options = vec![json!({ "optionId": "allow", "name": "Allow once", "kind": "allow_once" })];
-        let (remember, label, remember_mode) = match remembered {
-            Some(r) => (r.echo, Some(r.label), r.mode),
-            None => (Vec::new(), None, None),
+        let (remember, held, label, remember_mode) = match remembered {
+            Some(r) => (r.echo, r.held, Some(r.label), r.mode),
+            None => (Vec::new(), Vec::new(), None, None),
         };
         if let Some(l) = label {
             options.push(json!({ "optionId": "allow_always", "name": l, "kind": "allow_always" }));
@@ -1277,7 +1340,7 @@ impl ClaudeBridge {
         self.next_req += 1;
         let client_id = format!("claude-perm-{n}");
         let allow_mode = exit_plan.then_some(Mode::Ask);
-        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input_raw, remember, remember_mode, allow_mode });
+        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input_raw, remember, remember_mode, allow_mode, held });
         self.client_reqs.insert(client_id.clone(), (sid.to_string(), rid));
         out.push(ClaudeOut::ToClient(json!({
             "jsonrpc": "2.0",

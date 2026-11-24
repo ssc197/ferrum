@@ -332,6 +332,26 @@ pub fn looks_secret(path: &str) -> Option<&'static str> {
     SECRET_GLOBS.iter().copied().find(|g| glob::matches(g, name, true))
 }
 
+/// Files an "Always allow" for edits never covers: a write to them still asks. The
+/// relative path (`/` or `\`) inside a folder; the reason. Git's own directory (all of
+/// `.git/`), what [`crate::manifest::control_reason`] names (Git configuration, hooks,
+/// attributes, submodules, `.envrc`, `.vscode/{tasks,launch,settings}.json`, agent
+/// configuration) and the other files that control what runs or is approved
+/// ([`CONTROL_GLOBS`]: CI workflows, pre-commit hooks, `.cargo/config`, dev containers,
+/// `CLAUDE.md` / `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, …). Ordinary build files
+/// (`Makefile`, `package.json`, `build.rs`) are NOT excluded: an agent edits them all the
+/// time, and they run only when the user builds (the Review lists every changed file).
+pub fn always_excluded(rel: &str) -> Option<&'static str> {
+    let s = rel.replace('\\', "/");
+    if s.split('/').any(|c| c.eq_ignore_ascii_case(".git")) {
+        return Some("Git's own directory: its configuration and hooks decide what Git runs");
+    }
+    if let Some(r) = crate::manifest::control_reason(Path::new(&s)) {
+        return Some(r);
+    }
+    CONTROL_GLOBS.iter().any(|g| glob::matches(g, &s, true)).then_some("it controls what runs or is approved (CI, hooks, editor or agent configuration)")
+}
+
 /// Files that control execution or approval (write needs permission, dangerous).
 const CONTROL_GLOBS: &[&str] = &[
     ".vscode/**", ".ferrum/**", ".claude/**", ".codex/**", ".cursor/**", ".zed/**", ".mcp.json", "mcp.json",

@@ -725,6 +725,19 @@ impl FileView for RemoteView {
         Some(l.real)
     }
 
+    fn real_target(&self, path: &Path) -> Option<PathBuf> {
+        self.agents.fetch(std::slice::from_ref(&path.to_path_buf()));
+        let l = self.agents.facts.get(path)?.located.ok()?;
+        // a final link must lead to something that exists (a dangling one: not known)
+        if l.meta.is_some_and(|m| m.is_symlink) {
+            self.agents.fetch(std::slice::from_ref(&l.real));
+            if !self.agents.facts.get(&l.real).is_some_and(|f| f.located.as_ref().is_ok_and(|x| x.meta.is_some())) {
+                return None;
+            }
+        }
+        Some(l.real)
+    }
+
     fn rules(&self) -> PathRules {
         PathRules::Posix
     }

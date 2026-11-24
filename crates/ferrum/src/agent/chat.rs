@@ -2310,6 +2310,13 @@ fn card_items_uncached(wb: &Workbench, c: &super::Card, name: &str) -> Vec<CardI
             format!("Why you are asked: {name} asks before this kind of action in its current mode. If you allow it, {name} performs the action itself; if you deny it, Ferrum relies on {name} honouring the answer."),
             TextKind::Note,
         ));
+        // what "Always Allow" would keep, in the agent's (bridge's) own words: what it
+        // covers, what still asks (control files), whether it opens network access
+        if !p.dangerous {
+            for o in p.options.iter().filter(|o| matches!(o.choice, Choice::Agent { kind: PermissionKind::AllowAlways, .. })) {
+                out.push(CardItem::Text(format!("\u{201c}Always Allow\u{201d}: {}", cap_text(&short(&o.label), ex, &mut hid_chars)), TextKind::Note));
+            }
+        }
     } else {
         for cl in &p.claims {
             out.push(CardItem::Text(format!("\u{2022} {}", cap_text(cl, ex, &mut hid_chars)), TextKind::Claim));

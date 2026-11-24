@@ -421,3 +421,29 @@ fn mode_change_mid_turn_applies_to_the_next_turn_start() {
     assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly");
     assert_eq!(ts["params"]["approvalPolicy"], "on-request");
 }
+
+/// A session-wide approval never covers a control file: changes to `.git/hooks`,
+/// `.envrc`, agent configuration (or with a write root) get no "for the rest of this
+/// session" option, and choosing it anyway is a decline.
+#[test]
+fn no_session_approval_for_changes_to_control_files() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = ready(d.path());
+    prompt(&mut b, 5, "edit");
+    for (i, rel) in [".git/hooks/pre-commit", ".envrc", ".claude/settings.json", "src/ok.rs"].iter().enumerate() {
+        let f = d.path().join(rel);
+        let started = json!({"method": "item/started", "params": {"threadId": "thr-1", "turnId": "turn-1", "startedAtMs": 1, "item": {"type": "fileChange", "id": format!("c{i}"), "status": "inProgress",
+            "changes": [{"path": f, "kind": {"type": "add"}, "diff": "x\n"}]}}});
+        b.on_agent_line(&started.to_string());
+        let o = b.on_agent_line(&json!({"id": format!("s{i}"), "method": "item/fileChange/requestApproval", "params": {"threadId": "thr-1", "turnId": "turn-1", "itemId": format!("c{i}"), "startedAtMs": 2}}).to_string());
+        let req = client(&o).into_iter().find(|v| v["method"] == "session/request_permission").unwrap();
+        let kinds: Vec<&str> = req["params"]["options"].as_array().unwrap().iter().map(|o| o["kind"].as_str().unwrap()).collect();
+        if *rel == "src/ok.rs" {
+            assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"], "{rel}");
+            continue;
+        }
+        assert_eq!(kinds, ["allow_once", "reject_once"], "{rel}: no session approval");
+        let o = b.on_client(json!({"id": req["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow-session"}}}));
+        assert_eq!(agent(&o)[0]["result"]["decision"], "decline", "{rel}");
+    }
+}

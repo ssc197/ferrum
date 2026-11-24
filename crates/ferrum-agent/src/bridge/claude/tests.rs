@@ -66,10 +66,15 @@ const MODELS: &str = r#"[{"value":"default","displayName":"Default (recommended)
 
 /// initialize + session/new + the CLI's initialize answer.
 fn ready_with(cfg: ClaudeConfig) -> (T, Vec<ClaudeOut>) {
+    ready_in(cfg, "/w")
+}
+
+/// [`ready_with`] in the folder `cwd`.
+fn ready_in(cfg: ClaudeConfig, cwd: &str) -> (T, Vec<ClaudeOut>) {
     let mut b = ClaudeBridge::new(cfg);
     let init = b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
     assert_eq!(response(&init, 1)["result"]["protocolVersion"], 1);
-    let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}));
+    let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}));
     assert!(values(&out).is_empty(), "session/new waits for the CLI: {out:?}");
     let (child, spec) = spawns(&out).pop().unwrap();
     let a = args(&spec);
@@ -330,15 +335,15 @@ fn allow_always_only_with_suggestions_and_echoed() {
         c.allow_persistent_rules = persistent;
         let (mut t, _) = ready_with(c);
         edit_turn(&mut t);
-        let out = t.cli(can_use("r1", json!({"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Edit"}],"behavior":"allow","destination":"localSettings"}]})));
+        let out = t.cli(can_use("r1", json!({"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Read"}],"behavior":"allow","destination":"localSettings"}]})));
         let p = perm_request(&out);
         let l = answer(&mut t, &p, selected("allow_always"));
         let dest = &l[0].1["response"]["response"]["updatedPermissions"][0]["destination"];
         if persistent {
-            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Edit call in this project (saved to /w/.claude/settings.local.json)");
+            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Read call in this project (saved to /w/.claude/settings.local.json)");
             assert_eq!(dest, "localSettings");
         } else {
-            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Edit call for this session");
+            assert_eq!(p["params"]["options"][1]["name"], "Always allow every Read call for this session");
             assert_eq!(dest, "session");
         }
     }
@@ -847,7 +852,7 @@ fn replay_of_the_live_write_deny_turn() {
             assert_eq!(p["params"]["toolCall"]["toolCallId"], "toolu_W1");
             assert_eq!(p["params"]["toolCall"]["content"][0], json!({"type":"diff","path":"/w/a.txt","newText":"hi\n"}));
             let names: Vec<&str> = p["params"]["options"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
-            assert_eq!(names, ["Allow once", "Always allow edits without asking (switches to Auto-edit) for this session", "Deny"]);
+            assert_eq!(names, ["Allow once", "Always allow edits of any file without asking, control files included (switches to Auto-edit) for this session", "Deny"]);
             let l = answer(&mut t, &p, selected("reject"));
             assert_eq!(l[0].1["response"]["request_id"], "11111111-aaaa-4bbb-8ccc-000000000001");
             assert_eq!(l[0].1["response"]["response"]["behavior"], "deny");
@@ -868,4 +873,73 @@ fn replay_of_the_live_write_deny_turn() {
     assert_eq!(usage["size"], 1_000_000);
     assert_eq!(response(&all, pid)["result"]["stopReason"], "end_turn");
     assert_eq!(t.b.counters.unknown_messages, 0, "every message type of the live run is known");
+}
+
+/// "Always allow" for edits is kept by the bridge for this session (never handed to
+/// the CLI), says what it covers, and never covers a control file (by its spelled or its
+/// real path), a file outside the folder, or another tool. "Always" for WebFetch says it
+/// opens network access.
+#[cfg(unix)]
+#[test]
+fn always_allow_for_edits_is_kept_by_the_bridge_and_never_covers_control_files() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(td.path()).unwrap().join("w");
+    for d in ["src", ".git/hooks"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    std::fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(ws.join(".git/hooks"), ws.join("src/hooks_link")).unwrap();
+    std::os::unix::fs::symlink(ws.join(".git/hooks/pre-commit"), ws.join("src/pc")).unwrap();
+    let w = ws.to_string_lossy().into_owned();
+    let (mut t, _) = ready_in(cfg(), &w);
+    t.prompt("edit things");
+    let edit = |rid: &str, tool: &str, path: &str, sugg: Value| {
+        json!({"type":"control_request","request_id":rid,"request":{"subtype":"can_use_tool","tool_name":tool,
+            "input":{"file_path":path,"old_string":"a","new_string":"b","content":"x"},"tool_use_id":format!("tu-{rid}"),"permission_suggestions":sugg}})
+    };
+    let edit_rule = json!([{"type":"addRules","rules":[{"toolName":"Edit"}],"behavior":"allow","destination":"userSettings"}]);
+    let out = t.cli(edit("r1", "Edit", &format!("{w}/a.txt"), edit_rule));
+    let p = perm_request(&out);
+    let label = p["params"]["options"][1]["name"].as_str().unwrap().to_string();
+    assert!(
+        label.contains("every Edit call except control files") && label.contains(".git/") && label.contains("which still ask") && label.contains("for this session (kept by Ferrum)"),
+        "{label}"
+    );
+    let l = answer(&mut t, &p, selected("allow_always"));
+    let r = &l[0].1["response"]["response"];
+    assert_eq!(r["behavior"], "allow");
+    assert!(r.get("updatedPermissions").is_none(), "an edit rule is never handed to the CLI: {r}");
+    // covered: allowed by the bridge, no card
+    let out = t.cli(edit("r2", "Edit", &format!("{w}/src/b.txt"), json!([])));
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"), "{out:?}");
+    let l = lines(&out);
+    assert_eq!(l[0].1["response"]["response"]["behavior"], "allow", "{l:?}");
+    assert_eq!(t.b.counters.allowed_by_held_rule, 1);
+    // never covered: control files (spelled or real), outside, another tool
+    let asks = [
+        ("Edit", format!("{w}/.git/hooks/pre-commit")),
+        ("Edit", format!("{w}/.git/config")),
+        ("Edit", format!("{w}/.envrc")),
+        ("Edit", format!("{w}/.vscode/tasks.json")),
+        ("Edit", format!("{w}/.claude/settings.json")),
+        ("Edit", format!("{w}/CLAUDE.md")),
+        ("Edit", format!("{w}/.github/workflows/ci.yml")),
+        ("Edit", format!("{w}/src/hooks_link/pre-commit")),
+        ("Edit", format!("{w}/src/pc")),
+        ("Edit", format!("{w}/../outside.txt")),
+        ("Edit", "/etc/hosts".to_string()),
+        ("Write", format!("{w}/src/c.txt")),
+    ];
+    for (i, (tool, path)) in asks.iter().enumerate() {
+        let out = t.cli(edit(&format!("q{i}"), tool, path, json!([])));
+        assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{tool} {path}: asked");
+    }
+    assert_eq!(t.b.counters.allowed_by_held_rule, 1);
+    // WebFetch: the label says it opens network access
+    let (mut t, _) = ready_in(cfg(), &w);
+    t.prompt("fetch");
+    let out = t.cli(json!({"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"WebFetch",
+        "input":{"url":"https://example.com","prompt":"x"},"tool_use_id":"tf","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"WebFetch"}],"behavior":"allow","destination":"session"}]}}));
+    let label = perm_request(&out)["params"]["options"][1]["name"].as_str().unwrap().to_string();
+    assert!(label.ends_with("Network: the agent then fetches from the internet without asking"), "{label}");
 }

@@ -52,6 +52,11 @@ pub struct RememberCtx<'a> {
 pub struct Remembered {
     /// Exactly what the label shows, in the CLI's shape.
     pub echo: Vec<Value>,
+    /// Rules for the file-editing tools: KEPT BY THE BRIDGE for this session, never handed
+    /// to the CLI (tool, path pattern): a later edit they cover is allowed by the bridge,
+    /// except an edit of a control file ([`crate::policy::always_excluded`]), outside the
+    /// session's folders, or whose real location cannot be told — those still ask.
+    pub held: Vec<(String, Option<String>)>,
     pub label: String,
     /// The mode an allowed `setMode` switches to.
     pub mode: Option<Mode>,
@@ -75,6 +80,9 @@ fn where_label(dest: &str, cwd: &Path) -> String {
         _ => "for this session".into(),
     }
 }
+
+/// The tools that edit files: their "Always" rules are kept by the bridge.
+pub const EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
 /// A case variant of a known non-executing tool (`read`): not that tool.
 fn known_non_executing_ci(tool: &str) -> bool {
@@ -104,6 +112,9 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
     let mut parts: Vec<(String, String)> = Vec::new();
     let mut items = 0usize;
     let mut mode = None;
+    let mut held: Vec<(String, Option<String>)> = Vec::new();
+    let mut held_shown: Vec<String> = Vec::new();
+    let mut network = false;
     for sug in list {
         let dest = match sug.get("destination").and_then(Value::as_str).unwrap_or("session") {
             "session" | "cliArg" => "session",
@@ -141,14 +152,23 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
                     if exec_request && !exec_tool {
                         continue;
                     }
+                    let text = match content {
+                        Some(c) => format!("{tool}({c})"),
+                        None => format!("every {tool} call"),
+                    };
+                    if EDIT_TOOLS.contains(&tool) {
+                        // kept by the bridge, for this session only (whatever the destination)
+                        held.push((tool.to_string(), content.map(str::to_string)));
+                        held_shown.push(text);
+                        items += 1;
+                        continue;
+                    }
+                    network |= matches!(tool, "WebFetch" | "WebSearch");
                     let mut v = json!({ "toolName": tool });
                     if let Some(c) = content {
                         v["ruleContent"] = json!(c);
                     }
-                    shown.push(match content {
-                        Some(c) => format!("{tool}({c})"),
-                        None => format!("every {tool} call"),
-                    });
+                    shown.push(text);
                     kept.push(v);
                 }
                 if kept.is_empty() {
@@ -169,7 +189,7 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
                 mode = Some(m);
                 echo.push(json!({ "type": "setMode", "mode": m.id(), "destination": dest }));
                 let what = match m {
-                    Mode::AutoEdit => "edits without asking (switches to Auto-edit)".to_string(),
+                    Mode::AutoEdit => "edits of any file without asking, control files included (switches to Auto-edit)".to_string(),
                     m => format!("switching to {}", m.name()),
                 };
                 parts.push((what, where_label(dest, ctx.cwd)));
@@ -205,7 +225,10 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
             return None;
         }
     }
-    if echo.is_empty() {
+    if !held_shown.is_empty() {
+        parts.push((format!("{} except control files (.git/, .envrc, .vscode/, agent configuration such as .claude/ and CLAUDE.md, CI and hook files), which still ask", held_shown.join(", ")), "for this session (kept by Ferrum)".into()));
+    }
+    if echo.is_empty() && held.is_empty() {
         return None;
     }
     // "Always allow A for this session; B in all your projects (saved to …)"
@@ -216,11 +239,14 @@ pub fn remembered(suggestions: Option<&Value>, ctx: &RememberCtx<'_>) -> Option<
             None => groups.push((wh, vec![what])),
         }
     }
-    let label = format!("Always allow {}", groups.iter().map(|(wh, w)| format!("{} {wh}", w.join("; "))).collect::<Vec<_>>().join("; and "));
+    let mut label = format!("Always allow {}", groups.iter().map(|(wh, w)| format!("{} {wh}", w.join("; "))).collect::<Vec<_>>().join("; and "));
+    if network {
+        label.push_str(". Network: the agent then fetches from the internet without asking");
+    }
     if label.chars().count() > MAX_LABEL {
         return None;
     }
-    Some(Remembered { echo, label, mode })
+    Some(Remembered { echo, held, label, mode })
 }
 
 #[cfg(test)]
@@ -253,14 +279,14 @@ mod tests {
         assert_eq!(m.echo, vec![json!({"type":"setMode","mode":"acceptEdits","destination":"session"})]);
         assert_eq!(m.mode, Some(Mode::AutoEdit));
         // persistent with the user setting: kept, the label names the file
-        let p = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Edit"}]}]), true).unwrap();
+        let p = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Read"}]}]), true).unwrap();
         assert_eq!(p.echo[0]["destination"], "userSettings");
         assert!(p.label.contains("saved to ~/.claude/settings.json"), "{}", p.label);
         // project destinations need project settings on, even with the user setting
-        let q = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"projectSettings","rules":[{"toolName":"Edit"}]}]), true).unwrap();
+        let q = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"projectSettings","rules":[{"toolName":"Read"}]}]), true).unwrap();
         assert_eq!(q.echo[0]["destination"], "session");
         // cliArg -> session
-        let c = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"cliArg","rules":[{"toolName":"Edit"}]}]), true).unwrap();
+        let c = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"cliArg","rules":[{"toolName":"Read"}]}]), true).unwrap();
         assert_eq!(c.echo[0]["destination"], "session");
         // directories: inside the workspace only (real paths: see the test below)
         assert!(r("edit", json!([{"type":"addDirectories","directories":["/"],"destination":"session"}]), false).is_none());
@@ -275,8 +301,8 @@ mod tests {
         assert!(r("edit", json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[{"ruleContent":"no tool"}]}]), false).is_none());
         assert!(r("edit", json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Edit","ruleContent":"a\u{202e}b"}]}]), false).is_none());
         // extra fields are never echoed
-        let e = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"session","x":1,"rules":[{"toolName":"Edit","ruleContent":"a","y":2}]}]), false).unwrap();
-        assert_eq!(e.echo, vec![json!({"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Edit","ruleContent":"a"}]})]);
+        let e = r("edit", json!([{"type":"addRules","behavior":"allow","destination":"session","x":1,"rules":[{"toolName":"Read","ruleContent":"a","y":2}]}]), false).unwrap();
+        assert_eq!(e.echo, vec![json!({"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Read","ruleContent":"a"}]})]);
     }
 
     /// Only KNOWN non-executing tools get a rule without a specifier; every other tool
