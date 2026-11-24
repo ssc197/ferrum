@@ -395,13 +395,22 @@ enum Atomic {
     Fatal(anyhow::Error),
 }
 
-/// Removes the temp file on drop unless disarmed.
-struct TempGuard<'a>(&'a dyn Vfs, Option<PathBuf>);
+/// Removes the temp file on drop unless disarmed — through a handle on its folder taken
+/// before the temp file was created, so it is removed even when the folder was renamed or
+/// moved during the save (it was left there, with the user's text); by path
+/// where the file system has no folder handles.
+struct TempGuard<'a>(&'a dyn Vfs, Option<PathBuf>, Option<Box<dyn ferrum_platform::vfs::VDir>>);
 
 impl Drop for TempGuard<'_> {
     fn drop(&mut self) {
         if let Some(p) = self.1.take() {
-            self.0.remove_file(&p).ok();
+            let by_handle = match (&self.2, p.file_name()) {
+                (Some(d), Some(n)) => d.remove_file(n).is_ok(),
+                _ => false,
+            };
+            if !by_handle {
+                self.0.remove_file(&p).ok();
+            }
         }
     }
 }
@@ -457,9 +466,11 @@ fn write_atomic(
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mode = meta.map(|m| m.mode).filter(|m| *m != 0);
+    let dir_handle = fs.open_dir(dir).ok();
     let (mut file, tmp) = create_temp(fs, dir, &base, mode)?;
     // (Dropped — the temp file removed — on every early return below.)
-    let mut guard = TempGuard(fs, Some(tmp.clone()));
+    let mut guard = TempGuard(fs, Some(tmp.clone()), dir_handle);
+
     let fatal = |op, e| Atomic::Fatal(io_err(&tmp, op, e));
 
     if let Some(m) = meta {

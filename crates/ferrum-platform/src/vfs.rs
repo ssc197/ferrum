@@ -72,6 +72,14 @@ impl Meta {
 /// Why the atomic replace failed (see `fsx::ReplaceError`).
 pub use crate::fsx::ReplaceError;
 
+/// A handle on a folder, held while a file in it is being made: the names inside stay
+/// reachable through it even if the folder is renamed or moved meanwhile (a save's temp
+/// file is removed from wherever its folder went).
+pub trait VDir: Send + Sync {
+    /// Remove the file `name` of this folder (wherever the folder is now).
+    fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()>;
+}
+
 /// An open file.
 pub trait VFile: io::Write + Send {
     /// The stat of THIS open file (not of whatever its path names now).
@@ -106,6 +114,12 @@ pub trait Vfs: Send + Sync {
     /// `link(2)`; `Unsupported` / `PermissionDenied` where the file system has no hard links.
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_file(&self, p: &Path) -> io::Result<()>;
+    /// A handle on the folder `dir` ([`VDir`]); `Unsupported` where there is none (the
+    /// caller then removes by path).
+    fn open_dir(&self, dir: &Path) -> io::Result<Box<dyn VDir>> {
+        let _ = dir;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
     /// Remove a file, or a folder with everything below it.
     fn remove_all(&self, p: &Path) -> io::Result<()>;
@@ -298,6 +312,9 @@ impl Vfs for OsFs {
     fn remove_file(&self, p: &Path) -> io::Result<()> {
         std::fs::remove_file(p)
     }
+    fn open_dir(&self, dir: &Path) -> io::Result<Box<dyn VDir>> {
+        os_dir::open(dir).map(|d| Box::new(d) as Box<dyn VDir>)
+    }
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         std::fs::create_dir_all(p)
     }
@@ -318,7 +335,84 @@ impl Vfs for OsFs {
     }
 }
 
+/// [`VDir`] of the real file system: Unix `unlinkat` on the folder's descriptor; Windows:
+/// the folder's current path from its handle (`GetFinalPathNameByHandleW`), then the name.
+mod os_dir {
+    use super::*;
+
+    pub struct OsDir(std::fs::File);
+
+    #[cfg(unix)]
+    pub fn open(dir: &Path) -> io::Result<OsDir> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(dir).map(OsDir)
+    }
+
+    #[cfg(unix)]
+    impl VDir for OsDir {
+        fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::AsRawFd;
+            let c = std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: a valid directory descriptor (owned by `self.0`) and a NUL-terminated
+            // name that outlives the call.
+            let r = unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) };
+            if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn open(dir: &Path) -> io::Result<OsDir> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem as fs;
+        // Shared for read, write and delete: holding it never stops anyone renaming the folder.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+            .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .map(OsDir)
+    }
+
+    #[cfg(windows)]
+    impl VDir for OsDir {
+        fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+            use std::os::windows::ffi::OsStringExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem as fs;
+            let mut buf = vec![0u16; 1024];
+            loop {
+                // SAFETY: a valid handle owned by `self.0`; `buf` is writable for its length.
+                let n = unsafe { fs::GetFinalPathNameByHandleW(self.0.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+                if n == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if n < buf.len() {
+                    buf.truncate(n);
+                    break;
+                }
+                buf.resize(n + 1, 0);
+            }
+            let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf));
+            std::fs::remove_file(dir.join(name))
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn open(_dir: &Path) -> io::Result<OsDir> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    impl VDir for OsDir {
+        fn remove_file(&self, _name: &std::ffi::OsStr) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+}
+
 pub mod mem {
+
     //! An in-memory, deterministic [`Vfs`] for tests (see the module docs above).
     use super::*;
     use std::collections::{BTreeMap, BTreeSet, HashMap};

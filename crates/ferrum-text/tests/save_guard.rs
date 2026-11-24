@@ -106,6 +106,34 @@ fn a_file_replaced_while_the_save_is_written_is_not_replaced_and_nothing_is_left
     assert_eq!(names(d.path()), ["a.txt", "b.txt"]);
 }
 
+/// The FOLDER of the file is renamed (moved) while the save is being written:
+/// the save fails, and its temp file — the user's text — is not left in the moved folder.
+#[test]
+fn a_parent_folder_renamed_during_the_save_keeps_no_temp_file() {
+    for recreate in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "base\n").unwrap();
+        let believed = stamp(&p);
+        let snap = buffer(&p, "WORK\n").save_snapshot().unwrap();
+        let (from, to) = (dir.clone(), d.path().join("moved"));
+        let r = snap.write_with_hook(&SaveOptions::new().with_guard(believed, false), &move |_: &WrittenBytes| {
+            std::fs::rename(&from, &to).unwrap();
+            if recreate {
+                std::fs::create_dir(&from).unwrap();
+            }
+        });
+        assert!(r.is_err(), "recreate {recreate}: the save does not land");
+        assert_eq!(names(&d.path().join("moved")), ["a.txt"], "recreate {recreate}: no temp file in the moved folder");
+        assert_eq!(std::fs::read_to_string(d.path().join("moved/a.txt")).unwrap(), "base\n");
+        if recreate {
+            assert!(names(&dir).is_empty(), "nothing created in the new folder of that name");
+        }
+    }
+}
+
 #[test]
 fn a_file_renamed_away_during_the_save_is_not_recreated() {
     let d = tempfile::tempdir().unwrap();
