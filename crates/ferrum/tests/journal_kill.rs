@@ -384,8 +384,28 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
     if strict_lost {
         out.note = format!("{} STRICT idx={idx} typed_n={typed_n}", out.note);
     }
+    // Work offered as a copy (not restored in place) is checked too: the
+    // copy's text must be one the user typed (or saved) — opened through its button.
+    let offers_copy = d["toasts"].as_array().is_some_and(|a| a.iter().any(|t| t["buttons"].as_array().is_some_and(|b| b.iter().any(|x| x == "Open Recovered Copy"))));
+    if !other.is_empty() && offers_copy {
+        let dc2 = e.root.join("copy.json");
+        let mut c4 = spawn(&e, &format!("{RECHECK}click-toast Open Recovered Copy\nsettle\nwait 1500\nsettle\ndump-state {}\ncrash\n", dc2.display()), "4", &[&fs]);
+        let _ = wait_exit(&mut c4, Duration::from_secs(90));
+        let copy = read_json(&dc2).and_then(|d| d["docs"].as_array().and_then(|a| a.iter().rev().find(|x| x["path"].is_null() && x["virtual"] != json!(true)).and_then(|x| x["text"].as_str().map(str::to_string))));
+        match copy {
+            Some(c) if allowed.contains(&c) || st.iter().any(|s| s.0 == c) => out.note = format!("{other:?} copy ok"),
+            Some(c) => {
+                out.category = "CRITICAL:wrong-copy-text".into();
+                out.note = format!("{:?}", c.chars().take(120).collect::<String>());
+                return out;
+            }
+            None => out.note = format!("{other:?} copy not opened"),
+        }
+    }
     out.category = if !other.is_empty() {
-        out.note = format!("{other:?}");
+        if !offers_copy {
+            out.note = format!("{other:?}");
+        }
         "declined".into()
     } else if restored && dirty {
         if idx == typed_n { "restored-latest".into() } else { "restored-older".into() }
