@@ -48,7 +48,7 @@ pub fn open(cx: &Cx, m: Msg) -> OpenResult {
         Msg::OpenAgentHost(_) | Msg::OpenAgentChild(_) if std::env::var("FERRUM_SERVER_WITHOUT_CAPS").is_ok_and(|w| w.split(',').any(|c| c == "agents")) => {
             return Err((code::UNSUPPORTED, "this server does not host agents".into()));
         }
-        Msg::OpenAgentHost(o) => (Box::new(crate::agent::AgentHost::open(o)?), 0),
+        Msg::OpenAgentHost(o) => (Box::new(crate::agent::AgentHost::open(cx, o)?), 0),
         // Answers `AgentStarted` / `AgentRefused` itself (the spawn is the open).
         Msg::OpenAgentChild(o) => return Ok(Box::new(crate::agent::AgentChild::open(cx, o)?)),
         _ => return Err((code::INVALID, "not an open message".into())),

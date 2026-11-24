@@ -182,6 +182,8 @@ fn every_request_the_bridge_sends_is_schema_valid() {
 fn answer_of(method: &str, params: Value, answer: Option<Value>) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let (mut b, _) = running(dir.path(), "ask");
+    // `$CWD`: the session's folder (a session approval is offered only for files inside it)
+    let params: Value = serde_json::from_str(&params.to_string().replace("$CWD", &dir.path().to_string_lossy())).unwrap();
     let out = b.on_agent_line(&json!({"id":"srv-1","method":method,"params":params}).to_string());
     let direct: Vec<Value> = agent_lines(&out).into_iter().filter(|l| l["id"] == "srv-1").collect();
     if let Some(d) = direct.into_iter().next() {
@@ -198,7 +200,7 @@ fn answer_of(method: &str, params: Value, answer: Option<Value>) -> Value {
 #[test]
 fn every_answer_the_bridge_can_send_is_schema_valid() {
     let exec = json!({"conversationId":"th1","callId":"c1","command":["ls","-la"],"cwd":"/","parsedCmd":[]});
-    let patch = json!({"conversationId":"th1","callId":"c2","fileChanges":{"/w/a.txt":{"type":"add","content":"x"}}});
+    let patch = json!({"conversationId":"th1","callId":"c2","fileChanges":{"$CWD/a.txt":{"type":"add","content":"x"}}});
     let cmd = json!({"threadId":"th1","turnId":"tu1","itemId":"i1","startedAtMs":1,"command":"ls","cwd":"/"});
     let file = json!({"threadId":"th1","turnId":"tu1","itemId":"i2","startedAtMs":1});
     let sel = |o: &str| Some(json!({"outcome":{"outcome":"selected","optionId":o}}));

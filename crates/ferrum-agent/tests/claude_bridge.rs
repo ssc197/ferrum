@@ -242,7 +242,7 @@ fn edit_with_permission_allow() {
     let facts = p.facts.join("\n");
     assert!(facts.contains("a.txt"), "{facts}");
     let labels: Vec<&str> = p.options.iter().map(|o| o.label.as_str()).collect();
-    assert!(labels.iter().any(|l| l.contains("Always allow every Edit call for this session")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.contains("Always allow every Edit call except control files") && l.contains("for this session (kept by Ferrum)")), "{labels:?}");
     // the card belongs to the tool call the transcript shows, with its diff
     let tc = h.rt.session(&sid).unwrap().tool_calls.get("toolu_e1").cloned().expect("tool call row");
     assert!(matches!(&tc.content.as_ref().unwrap()[0], ferrum_agent::protocol::ToolContent::Diff { new_text, .. } if new_text == "goodbye world\n"), "the whole file, read by Ferrum: {:?}", tc.content);

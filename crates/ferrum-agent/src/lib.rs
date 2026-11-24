@@ -37,6 +37,7 @@ pub mod host;
 pub mod hostops;
 pub mod inline_edit;
 pub mod jsonrpc;
+pub mod launchguard;
 pub mod manifest;
 pub mod pathrules;
 pub mod policy;

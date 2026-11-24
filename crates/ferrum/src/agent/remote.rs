@@ -587,11 +587,17 @@ impl Spawner for RemoteSpawner {
                 ferrum_remote::wire::Bytes(b)
             })
             .collect();
-        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).collect();
+        // only what the server accepts (it drops everything else too): the variables the
+        // ACP adapters need, never a loader / start-up variable
+        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).filter(|(k, _)| ferrum_agent::launchguard::env_allowed(k)).collect();
+        let argv: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if let Some(bad) = ferrum_agent::launchguard::forbidden_in(&argv) {
+            return Err(fail(format!("refused: `{bad}` is never passed to an agent")));
+        }
         // The decision goes WITH the spawn: the server scans, compares and spawns in one step.
         let ticket = gate.map(|g| {
-            let (accepted, once) = g.ticket();
-            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once }
+            let (accepted, once, decision) = g.ticket();
+            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once, decision }
         });
         let open = OpenAgentChild {
             program: program_w(&self.program),
@@ -603,6 +609,8 @@ impl Spawner for RemoteSpawner {
             root: a.root_remote.clone(),
             trusted: a.host.trusted(),
             gate: ticket,
+            // set by `RemoteAgentHost::spawn` (its own channel)
+            host: 0,
         };
         match a.host.spawn(open, Duration::from_secs(60)) {
             Ok(child) => {
@@ -719,6 +727,19 @@ impl FileView for RemoteView {
         if l.real != path {
             self.agents.fetch(std::slice::from_ref(&l.real));
             if !self.agents.facts.get(&l.real).is_some_and(|f| f.dir()) {
+                return None;
+            }
+        }
+        Some(l.real)
+    }
+
+    fn real_target(&self, path: &Path) -> Option<PathBuf> {
+        self.agents.fetch(std::slice::from_ref(&path.to_path_buf()));
+        let l = self.agents.facts.get(path)?.located.ok()?;
+        // a final link must lead to something that exists (a dangling one: not known)
+        if l.meta.is_some_and(|m| m.is_symlink) {
+            self.agents.fetch(std::slice::from_ref(&l.real));
+            if !self.agents.facts.get(&l.real).is_some_and(|f| f.located.as_ref().is_ok_and(|x| x.meta.is_some())) {
                 return None;
             }
         }

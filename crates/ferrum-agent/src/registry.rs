@@ -449,13 +449,20 @@ pub struct Setup {
     pub install_url: &'static str,
 }
 
-/// The setup facts of a built-in agent (`None` for user-defined agents).
+/// The setup facts of a built-in agent on THIS machine (`None` for user-defined agents).
 pub fn setup(id: &str) -> Option<Setup> {
+    setup_for(id, cfg!(windows))
+}
+
+/// The setup facts of a built-in agent for the machine the agent runs on: `windows` is
+/// whether THAT host is Windows (a WSL window of the Windows editor: the distribution, a
+/// Linux host, so the Linux install command).
+pub fn setup_for(id: &str, windows: bool) -> Option<Setup> {
     match id {
         "claude-code" => Some(Setup {
             sign_in_args: &["auth", "login"],
             sign_in_command: "claude auth login",
-            install_command: if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
+            install_command: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
             install_url: "https://code.claude.com/docs/en/setup",
         }),
         "codex" => Some(Setup { sign_in_args: &["login"], sign_in_command: "codex login", install_command: "npm install -g @openai/codex", install_url: "https://github.com/openai/codex" }),

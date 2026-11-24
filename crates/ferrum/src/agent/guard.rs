@@ -52,6 +52,8 @@ pub struct ProjectGate {
     pub scans: u64,
     /// Project-configuration dialogs shown (tests, diagnostics).
     pub dialogs: u64,
+    /// Dialogs withdrawn because their message was taken back (tests, diagnostics).
+    pub withdrawn: u64,
 }
 
 impl ProjectGate {
@@ -410,14 +412,24 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     } else {
         "Ferrum checks these files again before every start of the agent and asks again when any of them changed."
     };
+    // the exact program Ferrum starts (as resolved at detection; a remote host re-resolves
+    // it at the spawn and refuses another one)
+    let program = match wb.agent.avail.get(&id) {
+        Some(super::Avail::Ready { program, .. }) => format!("Ferrum starts: {}{}", program.display(), if super::hostfs::folder_is_remote(wb) { format!(" (in {})", wb.host.label()) } else { String::new() }),
+        _ => String::new(),
+    };
     let detail = format!(
-        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}",
+        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}{}{program}",
         cfg.summary(40),
-        agent_paragraph(&name, family, &cfg, verified)
+        agent_paragraph(&name, family, &cfg, verified),
+        if program.is_empty() { "" } else { "\n\n" }
     );
     let key = cfg.key;
     let r2 = root.clone();
-    let (message, summary) = gate_summary(&name, family, &cfg, verified);
+    let (message, mut summary) = gate_summary(&name, family, &cfg, verified);
+    if !program.is_empty() {
+        summary.details.push(crate::modal::DetailRow::para(program.clone()));
+    }
     let m = crate::modal::Modal::new(
         &message,
         &detail,
@@ -435,14 +447,16 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
-                // The decision is for what waits for it: the message (or the inline request),
-                // or the live agent's next process. With nothing waiting any more (the user
-                // took the message back with Stop meanwhile) it is not kept for a later
-                // start, which scans afresh.
+                // The decision is for what waits for it: the message (or the inline request).
+                // A remembered key also serves the live agent's next process (every start
+                // compares a fresh scan with it). A decision that cannot be remembered (the
+                // scan failed closed) covers the one process start and the one message that
+                // waited for it: with no message waiting any more it is not kept at all.
                 let queued = wb.agent.project.queued.take();
                 let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
-                if queued.is_some() || live || wb.agent.inline.pending {
-                    allow_next(wb, &id, key);
+                let waits = queued.is_some() || wb.agent.inline.pending;
+                if waits || (live && key.is_some()) {
+                    allow_next(wb, &id, key, waits);
                 }
                 if let Some((text, blocks)) = queued {
                     super::resume(wb, text, blocks);
@@ -463,8 +477,38 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
         },
     )
     .with_summary(summary)
+    .with_tag(GATE_DIALOG)
     .for_folder(root);
     wb.show_modal(m);
+}
+
+/// The tag of the project-configuration dialog.
+pub const GATE_DIALOG: &str = "agent-project-config";
+
+/// The message the project-configuration dialog was for is gone (Stop, the agent's exit
+/// during the start, a trust change): the dialog has nothing left to authorise and closes
+/// WITHOUT running its callback (no decision is made). Not while an inline request still
+/// waits for it. Returns whether a dialog was withdrawn.
+pub fn withdraw_dialog(wb: &mut Workbench) -> bool {
+    if wb.agent.inline.pending {
+        return false;
+    }
+    let tagged = |m: &crate::modal::Modal| m.tag == Some(GATE_DIALOG);
+    let before = wb.modal_queue.len();
+    wb.modal_queue.retain(|m| !tagged(m));
+    let mut gone = before != wb.modal_queue.len();
+    if wb.modal.as_ref().is_some_and(tagged) {
+        wb.modal = None;
+        gone = true;
+        if let Some(next) = wb.modal_queue.pop_front() {
+            wb.set_front_modal(next);
+        }
+    }
+    if gone {
+        wb.agent.project.asking = false;
+        wb.agent.project.withdrawn += 1;
+    }
+    gone
 }
 
 /// A bridge refused to start a process because the configuration changed since the user
@@ -482,10 +526,12 @@ pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>
 
 /// The start (or, for a live connection, the bridge's next process) the user's decision /
 /// the fresh scan was for may go ahead once.
-fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>) {
+/// `for_message`: a message (or inline request) waits for this decision: an unremembered
+/// decision may then be used once (by the start, and by the check before that message).
+fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: bool) {
     if wb.agent.conns.get(id).is_some_and(|c| c.exited.is_none()) {
         if let Some(g) = wb.agent.gates.get(id) {
-            g.accept(key, true);
+            g.accept(key, for_message);
         }
     } else {
         wb.agent.project.pass_once = Some((id.to_string(), key));
@@ -504,7 +550,8 @@ pub fn poll_gate(wb: &mut Workbench) {
     if (wb.agent.project.queued.is_some() || (live && !wb.agent.inline.pending))
         && let Ok(key) = project_gate(wb, &id)
     {
-        allow_next(wb, &id, key);
+        let waits = wb.agent.project.queued.is_some();
+        allow_next(wb, &id, key, waits);
         if let Some((text, blocks)) = wb.agent.project.queued.take() {
             super::resume(wb, text, blocks);
         }

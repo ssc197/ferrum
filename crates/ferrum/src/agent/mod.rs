@@ -458,7 +458,8 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
         // The agent runs INSIDE the remote host (started and supervised by the Ferrum
         // server there): it needs the connection and a server that hosts agents.
         let Some(conn) = wb.host.conn() else { return Some(Unavailable::RemoteOffline) };
-        if !conn.server_has(ferrum_remote::version::CAP_AGENTS) {
+        // protocol 6: the server enforces its own rules on agent spawns
+        if !conn.server_has(ferrum_remote::version::CAP_AGENTS) || !conn.server_has(ferrum_remote::version::CAP_AGENT_GUARD) {
             return Some(Unavailable::RemoteTooOld);
         }
         if wb.agent.remote_error.is_some() || wb.agent.remote.as_ref().is_some_and(|r| r.host.dead().is_some()) {
@@ -1111,6 +1112,9 @@ pub fn cancel(wb: &mut Workbench) -> bool {
     // input box (the process that was starting keeps starting; nothing is sent).
     if wb.agent.send.phase().holds_message() {
         send::on(wb, send::Event::Cancel, None);
+        // the project-configuration dialog waited for this message: nothing is left to
+        // authorise (a Start Agent pressed now must not carry over to a later message)
+        guard::withdraw_dialog(wb);
         return true;
     }
     let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return false };
@@ -2265,6 +2269,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "lastError": a.last_error,
         "gate": json!({
             "dialogs": a.project.dialogs,
+            "withdrawn": a.project.withdrawn,
             "scans": a.project.scans,
             "spawnChecks": a.gates.values().map(|g| g.checks.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
             "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),

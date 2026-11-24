@@ -192,6 +192,28 @@ pub trait FileView: Send + Sync {
         std::fs::canonicalize(path).ok().filter(|r| r.is_dir())
     }
 
+    /// Where a write to `path` lands: the longest existing prefix with links resolved
+    /// (a final link too), plus the rest. `None` when it cannot be told.
+    fn real_target(&self, path: &Path) -> Option<PathBuf> {
+        let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut cur = path;
+        loop {
+            if let Ok(r) = std::fs::canonicalize(cur) {
+                let mut out = r;
+                for c in rest.iter().rev() {
+                    out.push(c);
+                }
+                return Some(out);
+            }
+            // a dangling link: where it points is not known
+            if std::fs::symlink_metadata(cur).is_ok() {
+                return None;
+            }
+            rest.push(cur.file_name()?);
+            cur = cur.parent()?;
+        }
+    }
+
     /// The path rules of the host the files are on.
     fn rules(&self) -> crate::pathrules::PathRules {
         crate::pathrules::PathRules::Host

@@ -1060,6 +1060,7 @@ impl CodexBridge {
             None
         };
         let mut out = Vec::new();
+        let cwd = self.sessions.get(&sid).map(|s| s.cwd.clone()).unwrap_or_default();
         let Some(t) = self.turn_mut(&sid) else { return vec![Self::native_response(&id, json!({ "decision": deny }))] };
         let tool = t.tools.entry(call_id.clone()).or_default();
         let (kind, title) = if is_cmd {
@@ -1114,11 +1115,25 @@ impl CodexBridge {
         }
         let what = if is_cmd { "this command" } else { "changes to these files" };
         let (once, always) = if legacy { (json!("approved"), json!("approved_for_session")) } else { (json!("accept"), json!("acceptForSession")) };
-        let options = json!([
-            { "optionId": "allow", "name": "Allow once", "kind": "allow_once" },
-            { "optionId": "allow-session", "name": format!("Allow {what} for the rest of this Codex session"), "kind": "allow_always" },
-            { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
-        ]);
+        // A session-wide approval of file changes never covers a control file (or a
+        // file outside the folder, or a write root Codex asks for): no session option then
+        let control = !is_cmd
+            && (p.get("grantRoot").is_some_and(|v| !v.is_null())
+                || tool.locations.iter().filter_map(|l| l.get("path").and_then(Value::as_str)).any(|lp| {
+                    std::path::Path::new(lp).strip_prefix(&cwd).ok().is_none_or(|rel| crate::policy::always_excluded(&rel.to_string_lossy()).is_some())
+                }));
+        let options = if control {
+            json!([
+                { "optionId": "allow", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
+            ])
+        } else {
+            json!([
+                { "optionId": "allow", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "allow-session", "name": format!("Allow {what} for the rest of this Codex session"), "kind": "allow_always" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
+            ])
+        };
         let acp_id = self.next_acp;
         self.next_acp += 1;
         self.counters.approvals += 1;
@@ -1128,7 +1143,7 @@ impl CodexBridge {
                 native_id: id,
                 session: sid.clone(),
                 kind: if legacy { ApprovalKind::Legacy } else if is_cmd { ApprovalKind::Command } else { ApprovalKind::FileChange },
-                allow: vec![("allow".into(), once), ("allow-session".into(), always)],
+                allow: if control { vec![("allow".into(), once)] } else { vec![("allow".into(), once), ("allow-session".into(), always)] },
             },
         );
         out.push(BridgeOut::ToClient(request(&json!(acp_id), "session/request_permission", json!({ "sessionId": sid, "toolCall": tc, "options": options }))));

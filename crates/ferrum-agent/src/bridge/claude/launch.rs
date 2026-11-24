@@ -66,10 +66,9 @@ impl Mode {
     }
 }
 
-/// Mode values that must never reach the CLI.
-pub const FORBIDDEN_MODES: [&str; 3] = ["bypassPermissions", "dontAsk", "auto"];
-/// Flags that must never reach the CLI.
-pub const FORBIDDEN_FLAGS: [&str; 3] = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--bare"];
+/// Mode values and flags that must never reach the CLI: one list for the bridges and the
+/// server (`crate::launchguard`).
+pub use crate::launchguard::{FORBIDDEN_FLAGS, FORBIDDEN_MODES};
 
 /// What the installed CLI supports, read from `claude --help` (and `claude auth --help`).
 #[derive(Clone, Debug, PartialEq, Eq)]

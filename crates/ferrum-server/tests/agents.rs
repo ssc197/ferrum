@@ -1,4 +1,4 @@
-//! Agents inside the distribution (protocol 5), client and server as separate processes over
+//! Agents inside the distribution (protocols 5 and 6), client and server as separate processes over
 //! pipes: program resolution and probes by the server's own policy, the trust refusal, the
 //! project-configuration scan / snapshots / path facts / bounded reads, the spawn with the
 //! gate in the same step, the stdio relay with backpressure in both directions, exit, kill,
@@ -68,12 +68,15 @@ fn sh(t: &T, code: &str, gate: Option<AgentGateW>) -> OpenAgentChild {
         program: prog("/bin/sh", true),
         expect: None,
         args: vec![ferrum_remote_proto::wire::Bytes(b"-c".to_vec()), ferrum_remote_proto::wire::Bytes(code.as_bytes().to_vec())],
-        env: vec![("FOO".into(), "bar".into())],
+        // only allow-listed variables reach the agent (protocol 6); FOO is dropped
+        env: vec![("CODEX_PATH".into(), "bar".into()), ("FOO".into(), "dropped".into())],
         env_programs: vec![],
         cwd: rp_of(&t.ws),
         root: rp_of(&t.ws),
         trusted: true,
-        gate,
+        // protocol 6: every spawn carries the gate (an empty folder's scan passes)
+        gate: gate.or_else(|| Some(AgentGateW { tag: "test".into(), accepted: None, once: false, decision: 0 })),
+        host: 0,
     }
 }
 
@@ -287,7 +290,7 @@ fn scan_snapshot_path_facts_and_reads_run_on_the_server() {
 fn a_spawned_agent_relays_stdio_and_reports_its_exit() {
     let t = setup();
     let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
-    let mut c = h.spawn(sh(&t, "echo cwd:$(pwd) foo:$FOO; read x; echo got:$x; echo oops >&2; exit 7", None), Duration::from_secs(20)).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut c = h.spawn(sh(&t, "echo cwd:$(pwd) foo:$CODEX_PATH$FOO; read x; echo got:$x; echo oops >&2; exit 7", None), Duration::from_secs(20)).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(c.control.pid() > 0);
     let first = read_until(&mut c.stdout, "foo:");
     assert!(first.contains(&format!("cwd:{}", t.ws.display())) && first.contains("foo:bar"), "{first}");
@@ -334,7 +337,7 @@ fn the_gate_is_checked_in_the_same_step_as_the_spawn() {
     let tag = "claude-code claude-bridge";
     let marker = t.ws.parent().unwrap().join("started");
     let code = format!("echo x >> {}; echo up", marker.display());
-    let gate = |accepted: Option<[u8; 32]>, once: bool| Some(AgentGateW { tag: tag.into(), accepted: accepted.map(|k| ferrum_remote_proto::wire::Bytes(k.to_vec())), once });
+    let gate = |accepted: Option<[u8; 32]>, once: bool| Some(AgentGateW { tag: tag.into(), accepted: accepted.map(|k| ferrum_remote_proto::wire::Bytes(k.to_vec())), once, decision: if once { 7 } else { 0 } });
     let starts = || std::fs::read_to_string(&marker).map(|s| s.lines().count()).unwrap_or(0);
     // nothing accepted: no process
     let r = h.spawn(sh(&t, &code, gate(None, false)), Duration::from_secs(20));

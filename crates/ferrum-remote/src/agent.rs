@@ -44,6 +44,10 @@ struct HostSink {
     dead: Mutex<Option<String>>,
     /// Requests sent / answered (tests, diagnostics).
     sent: AtomicU64,
+    /// The server answered the open (`Opened`): the channel is registered there, so an agent
+    /// child channel may name it (protocol 6). Signalled with `opened_cv` (also on failure).
+    opened: Mutex<bool>,
+    opened_cv: Condvar,
 }
 
 fn answer_id(m: &Msg) -> Option<u64> {
@@ -66,6 +70,7 @@ impl HostSink {
             *d = Some(why.to_string());
         }
         drop(d);
+        self.opened_cv.notify_all();
         for (id, tx) in lock(&self.pending).drain() {
             let _ = tx.send(Msg::Error(msg::Error { id, code, message: why.to_string() }));
         }
@@ -78,6 +83,11 @@ impl Sink for HostSink {
             link.consumed(chan, size);
         }
         match &m {
+            Msg::Opened(_) => {
+                *lock(&self.opened) = true;
+                self.opened_cv.notify_all();
+                return;
+            }
             Msg::ChannelError(e) => return self.fail_all(&e.message, code::REFUSED),
             Msg::Closed(c) => return self.fail_all(&format!("closed by the server: {}", c.reason), code::DISCONNECTED),
             _ => {}
@@ -142,7 +152,7 @@ impl RemoteAgentHost {
     /// Open the channel for `root`. `trusted`: the client's trust decision for that folder
     /// (the server refuses every request of an untrusted one).
     pub fn open(conn: &Connection, root: &RemotePath, trusted: bool) -> RemoteAgentHost {
-        let sink = Arc::new(HostSink { pending: Mutex::new(HashMap::new()), dead: Mutex::new(None), sent: AtomicU64::new(0) });
+        let sink = Arc::new(HostSink { pending: Mutex::new(HashMap::new()), dead: Mutex::new(None), sent: AtomicU64::new(0), opened: Mutex::new(false), opened_cv: Condvar::new() });
         let (chan, link) = conn.register(sink.clone(), None);
         if let Some(l) = &link {
             l.send(chan, &Msg::OpenAgentHost(msg::OpenAgentHost { root: root.clone(), trusted }));
@@ -266,7 +276,26 @@ impl RemoteAgentHost {
     /// Start an agent process on the server: `open` is the spawn request (the server
     /// resolves the program itself, checks the gate and spawns in one step). Blocks until
     /// the server answered (bounded by `timeout`: the gate's scan can take seconds).
-    pub fn spawn(&self, open: msg::OpenAgentChild, timeout: Duration) -> Result<RemoteChild, SpawnRefused> {
+    pub fn spawn(&self, mut open: msg::OpenAgentChild, timeout: Duration) -> Result<RemoteChild, SpawnRefused> {
+        // the child gets THIS channel's folder and trust (protocol 6: the server pins it):
+        // the server must have opened this channel first (no wait once it has: the app opens
+        // it at detection, long before a spawn)
+        open.host = self.inner.chan;
+        let end = Instant::now() + timeout;
+        {
+            let s = &self.inner.sink;
+            let mut g = lock(&s.opened);
+            while !*g && lock(&s.dead).is_none() {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(SpawnRefused::Other("the agent host channel was not opened in time".into()));
+                }
+                g = s.opened_cv.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if let Some(d) = lock(&s.dead).clone() {
+                return Err(SpawnRefused::Other(d));
+            }
+        }
         let conn = &self.inner.conn;
         let st = Arc::new(ChildState::new());
         let sink: Arc<dyn Sink> = st.clone();
@@ -277,7 +306,6 @@ impl RemoteAgentHost {
             conn.unregister(chan);
             return Err(SpawnRefused::Other("not connected".into()));
         }
-        let end = Instant::now() + timeout;
         let mut g = lock(&st.m);
         loop {
             if let Some(s) = g.started {

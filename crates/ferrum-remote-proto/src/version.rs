@@ -29,7 +29,15 @@
 /// `AgentStarted` / `AgentRefused`, `AgentStdin`, `AgentStdinClose`, `AgentStdout`,
 /// `AgentStderr`, `AgentExit`, `AgentKill`, `AgentGateUsed`). A server without it: agents
 /// are unavailable in that window and the chat says why.
-pub const PROTOCOL_VERSION: u16 = 5;
+/// 6 = the server's own guard on agent spawns (additive, behind
+/// [`CAP_AGENT_GUARD`]): `OpenAgentChild.host` (the agent host channel whose folder and
+/// trust the child gets) and `AgentGateW.decision` (the id of a once-only decision the server
+/// lets pass once). With it the server REQUIRES a gate on every spawn, pins the child to the
+/// host channel's folder, refuses the forbidden permission flags, accepts a user-defined
+/// program only as an absolute path outside the folder, and passes only allow-listed
+/// environment variables. A client needs it for agents (an older server: agents are
+/// unavailable in that window, reconnect to update; client and server ship together).
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -57,7 +65,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_LSP_LIMITS,
     CAP_LSP_TRUST_ROOTS,
     CAP_AGENTS,
+    CAP_AGENT_GUARD,
 ];
+
+/// The server enforces its own rules on agent spawns (protocol 6, see [`PROTOCOL_VERSION`]).
+pub const CAP_AGENT_GUARD: &str = "agent-guard";
 
 /// The server hosts agents: the agent host channel and agent child channels (protocol 5).
 pub const CAP_AGENTS: &str = "agents";
