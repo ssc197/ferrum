@@ -290,6 +290,7 @@ pub fn register(r: &mut CommandRegistry) {
             wb.pump_lanes(cx);
         }
     }));
+    r.register(c("workbench.action.files.fileWatchingHelp", "File Watching: Learn More", "File", |wb, cx, _| wb.show_file_watching_help(cx)));
     r.register(c("workbench.action.files.openUnsavedCopy", "Open Unsaved Changes as a Copy", "File", |wb, cx, args| {
         let doc = args.get("doc").and_then(Value::as_u64).map(|d| d as crate::docs::DocId).or_else(|| wb.active_doc_id());
         if let Some(id) = doc {

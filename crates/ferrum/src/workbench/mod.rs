@@ -55,6 +55,8 @@ pub const TIMER_QUIT_WAIT: u64 = 8;
 pub const TIMER_LANE_STATUS: u64 = 9;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;
+/// The "Unable to watch for file changes" notification.
+pub const WATCH_UNAVAILABLE_KEY: &str = "files.watchUnavailable";
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// The caret stops blinking (stays solid) after this much inactivity.
@@ -436,6 +438,8 @@ pub struct Workbench {
     pub window_title: String,
     /// AI agents (chat, activity, follow, review, inline chat); see `crate::agent`.
     pub agent: crate::agent::AgentService,
+    /// "Unable to watch for file changes" was said this session.
+    pub watch_unavailable_told: bool,
 }
 
 impl Workbench {
@@ -563,6 +567,7 @@ impl Workbench {
             remote_ui: Default::default(),
             window_title: "Ferrum".into(),
             agent: Default::default(),
+            watch_unavailable_told: false,
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -571,14 +576,9 @@ impl Workbench {
             crate::journal::ui::register_test(&mut wb.commands);
         }
         wb.bus.record = start.test_mode;
-        match Watcher::new(wb.waker.clone()) {
-            Ok(_) if wb.start.model.is_some() => {} // (the model test delivers the events)
-            Ok(w) => {
-                wb.settings.watch(&w);
-                w.watch_file(&keybindings_path());
-                wb.watcher = Some(w);
-            }
-            Err(e) => log::warn!("file watcher unavailable: {e:#}"),
+        if wb.start.model.is_none() {
+            // (The model test delivers the watcher events itself: no watcher.)
+            wb.try_start_watcher();
         }
         wb.register_builtin_views();
         wb.apply_settings(cx);
@@ -1356,6 +1356,78 @@ impl Workbench {
         }
         self.syntax_seen = seen;
         changed
+    }
+
+    /// Start the file watcher if there is none (at start; again when a folder is opened and
+    /// when the window regains focus while watching is unavailable). On
+    /// failure the user is told once (VS Code: "Unable to watch for file changes"), and open
+    /// documents are checked against their files whenever the window regains focus.
+    pub(crate) fn try_start_watcher(&mut self) {
+        if self.watcher.is_some() || self.start.model.is_some() {
+            return;
+        }
+        // Scripted tests simulate a system without watches (inotify instances exhausted).
+        let simulated = self.start.test_mode && std::env::var_os("FERRUM_TEST_NO_WATCHER").is_some();
+        let r = if simulated { Err(anyhow::anyhow!("simulated: too many open files")) } else { Watcher::new(self.waker.clone()) };
+        match r {
+            Ok(w) => {
+                self.settings.watch(&w);
+                w.watch_file(&keybindings_path());
+                for p in self.docs.paths() {
+                    w.watch_file(&p);
+                }
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.tree.set_local_watcher(&w);
+                }
+                if self.watch_unavailable_told {
+                    log::info!("file watcher started");
+                    self.toasts.dismiss_key(WATCH_UNAVAILABLE_KEY);
+                }
+                self.watcher = Some(w);
+            }
+            Err(e) => {
+                log::warn!("file watcher unavailable: {e:#}");
+                self.watching_unavailable();
+            }
+        }
+    }
+
+    /// Watching for file changes does not work (no watcher, or the system refused a watch):
+    /// told once per session, with Learn More.
+    pub(crate) fn watching_unavailable(&mut self) {
+        if std::mem::replace(&mut self.watch_unavailable_told, true) {
+            return;
+        }
+        self.toasts.push_keyed(
+            WATCH_UNAVAILABLE_KEY,
+            Level::Warning,
+            "Unable to watch for file changes. Ferrum checks open files for changes made by other programs when its window regains focus.",
+            vec![crate::notify::ToastAction::new("Learn More", "workbench.action.files.fileWatchingHelp", Value::Null)],
+            true,
+        );
+    }
+
+    /// The window regained focus while some open files are not watched (no watcher, or a
+    /// watch the system refused): each is compared with the file on disk (one stat), and a
+    /// changed or missing one is read again — what a watcher event would have done.
+    pub(crate) fn recheck_unwatched_docs(&mut self) {
+        if self.start.model.is_some() {
+            return;
+        }
+        if self.watcher.is_none() {
+            self.try_start_watcher();
+        }
+        let w = self.watcher.clone();
+        let unwatched: Vec<PathBuf> = self.docs.paths().into_iter().filter(|p| w.as_ref().is_none_or(|w| !w.is_watched(p))).collect();
+        if unwatched.is_empty() {
+            return;
+        }
+        if w.is_some() && unwatched.iter().any(|p| p.parent().is_some_and(|d| self.docs.fs().metadata(d).is_ok())) {
+            self.watching_unavailable();
+        }
+        for p in unwatched {
+            self.docs.recheck_file(&p);
+        }
     }
 
     /// File-watcher events about the files of open documents: a file that is gone marks its

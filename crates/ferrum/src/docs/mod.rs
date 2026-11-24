@@ -2151,6 +2151,27 @@ impl DocStore {
     /// `id` was just rebound to a file moved to a new name, which nothing watched until now:
     /// one stat decides whether the file there is still what the document believes; if
     /// not, it is read again (the usual external-change flow).
+    /// The file of an open document is not watched (no watcher, or the system refused the
+    /// watch): one stat decides what its watcher event would have — gone: marked deleted;
+    /// not the file the document believes (nor the one last observed): read again.
+    pub fn recheck_file(&mut self, path: &Path) {
+        let path = normalize_path(path);
+        let Some(&id) = self.by_path.get(&path) else { return };
+        let Some(d) = self.docs.get(&id).filter(|d| d.is_ready() && d.disk.is_some()) else { return };
+        if missing(self.fx.fs(), &path) {
+            if !d.deleted_on_disk {
+                let mut out = std::mem::take(&mut self.deferred);
+                self.mark_remote_deleted(id, &mut out);
+                self.deferred = out;
+            }
+            return;
+        }
+        let now = self.fx.fs().metadata(&path).ok().map(|m| stamp_of(&m));
+        if now != d.disk && !(d.conflict && now == d.disk_now) || d.deleted_on_disk {
+            self.request(id, Req::Reload);
+        }
+    }
+
     pub fn recheck_after_move(&mut self, id: DocId) {
         let Some(d) = self.docs.get(&id) else { return };
         let Some(p) = d.path() else { return };

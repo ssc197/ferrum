@@ -244,6 +244,8 @@ impl Workbench {
         let trusted = decision == crate::trust::Decision::Trusted;
         self.trust = crate::trust::TrustState { root: Some(crate::host::HostPath::Local(root.clone())), trusted, decided: decision != crate::trust::Decision::Undecided };
         self.settings = crate::trust::load_settings(Some(&root), trusted);
+        // No watcher yet (it could not be created): try again for this folder.
+        self.try_start_watcher();
         if let Some(w) = &self.watcher {
             self.settings.watch(w);
         }
@@ -403,6 +405,11 @@ impl Workbench {
         self.recent_files.truncate(30);
         if let Some(w) = &self.watcher {
             w.watch_file(&norm);
+            // The system refused the watch (its watch limit, a removed mount): told once;
+            // the file is checked when the window regains focus.
+            if !w.is_watched(&norm) && norm.parent().is_some_and(|d| self.docs.fs().metadata(d).is_ok()) {
+                self.watching_unavailable();
+            }
         }
         self.reveal_in_explorer(&norm);
         vid
@@ -1490,6 +1497,8 @@ impl Workbench {
     /// (never a timer).
     pub(crate) fn window_focused_files(&mut self, cx: &mut Cx) {
         self.docs.retry_failed_rereads();
+        // Files nobody watches (no watcher, or a watch the system refused): checked now
+        self.recheck_unwatched_docs();
         self.pump_lanes(cx);
     }
 
@@ -2050,6 +2059,37 @@ impl Workbench {
             log::warn!("compare view: {e}");
         }
         self.docs.set_language(id, lang);
+        self.docs.mark_clean(id);
+        self.open_doc(cx, id, OpenOptions { preview: true, ..Default::default() });
+    }
+
+    /// "Learn More" of "Unable to watch for file changes": a read-only page explaining it.
+    pub fn show_file_watching_help(&mut self, cx: &mut Cx) {
+        let text = "File watching\n\
+\n\
+Ferrum asks the operating system to report changes that other programs make to the files\n\
+you have open and to the folders shown in the Explorer. The system refused (on Linux the\n\
+usual cause is the per-user limit of inotify instances or watches: other editors, IDEs and\n\
+tools use them too; a removed network mount also ends its watches).\n\
+\n\
+Meanwhile:\n\
+- open files are compared with the files on disk whenever the Ferrum window regains focus;\n\
+  a changed file is read again and a deleted one is marked deleted;\n\
+- saving is unaffected: every save checks the file on disk first and asks before replacing\n\
+  a file another program changed;\n\
+- the Explorer may not show new or removed files until you refresh it.\n\
+\n\
+Ferrum tries to start watching again when you open a folder or the window regains focus.\n\
+\n\
+Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
+/etc/sysctl.d/ to keep them):\n\
+  sysctl fs.inotify.max_user_instances=1024\n\
+  sysctl fs.inotify.max_user_watches=524288\n";
+        let id = self.docs.open_virtual("help:file-watching", "File Watching", "Help");
+        let new = ferrum_text::Rope::from(text);
+        if let Err(e) = self.replace_text(id, &new, EditOrigin::Virtual) {
+            log::warn!("file watching help: {e}");
+        }
         self.docs.mark_clean(id);
         self.open_doc(cx, id, OpenOptions { preview: true, ..Default::default() });
     }

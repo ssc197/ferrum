@@ -61,6 +61,14 @@ impl HostTree {
         HostTree::Local(t)
     }
 
+    /// A watcher became available after the folder was opened (it could not be created
+    /// then): the explorer of a local folder starts using it.
+    pub fn set_local_watcher(&mut self, w: &Watcher) {
+        if let HostTree::Local(t) = self {
+            t.set_watcher(w.scoped());
+        }
+    }
+
     pub fn remote(conn: &Connection, root: RemotePath, cfg: FileTreeConfig, waker: Waker, watcher: Option<&ferrum_remote::RemoteWatcher>) -> HostTree {
         let mut t = ferrum_remote::RemoteFileTree::new(conn, root, cfg, waker);
         if let Some(w) = watcher {
