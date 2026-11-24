@@ -684,7 +684,7 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
     wb.open_doc(cx, id, OpenOptions { preview: false, ..Default::default() });
     let lost = r.lost_records;
     let msg = if partial { restored_message(&title, lost, true) } else { untitled_message(&title) };
-    record(wb, &title, &r, &msg);
+    record_silent(wb, &title, &r, &msg);
     if quiet && copy_key.is_none() {
         if let Some(Action::Restored { doc, .. }) = wb.journal.take_action(token) {
             wb.journal.decide(doc);
@@ -692,6 +692,7 @@ fn restore_untitled(wb: &mut Workbench, cx: &mut Cx, mut r: Restored) {
         log::info!("'{title}' (emptied, with history) was restored quietly");
         return;
     }
+    first_recovery_note(wb);
     let key = format!("journal.restore.{id}");
     wb.toasts.push_keyed(
         &key,
@@ -754,6 +755,11 @@ existing recovery data is still offered.\n";
 
 fn record(wb: &mut Workbench, title: &str, r: &Restored, msg: &str) {
     first_recovery_note(wb);
+    record_silent(wb, title, r, msg);
+}
+
+/// [`record`] without the first-recovery note (a quiet restore tells nothing).
+fn record_silent(wb: &mut Workbench, title: &str, r: &Restored, msg: &str) {
     let lost = r.recovery.as_ref().and_then(|x| x.lost.as_ref()).map(|l| format!("{:?}", l.kind));
     let ops = r.recovery.as_ref().map_or(0, |x| x.ops.len());
     wb.journal.restored.push(json!({
