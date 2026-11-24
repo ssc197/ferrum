@@ -81,6 +81,9 @@ pub struct Modal {
     /// A structured body (short bullets, a footer line and a "Show Details" disclosure with
     /// a scrollable list) painted instead of `detail`; `detail` keeps the full text.
     pub summary: Option<Summary>,
+    /// What the dialog is (so its owner can withdraw it when there is nothing left to
+    /// decide, e.g. the agent project-configuration dialog after Stop).
+    pub tag: Option<&'static str>,
 }
 
 /// How a line of a structured dialog body is coloured.
@@ -230,7 +233,13 @@ impl Modal {
             hits: Vec::new(),
             hover: None,
             summary: None,
+            tag: None,
         }
+    }
+
+    pub fn with_tag(mut self, tag: &'static str) -> Modal {
+        self.tag = Some(tag);
+        self
     }
 
     /// Paint `summary` (bullets, footer, "Show Details") instead of the running `detail`

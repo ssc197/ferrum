@@ -1055,6 +1055,14 @@ impl SpawnGate {
         self.message.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The message an unremembered decision was made for was taken back (Stop) or did not
+    /// go (a failure): the decision is over, also for a process start it was not used for
+    /// yet. The next start or prompt is checked (and asked about) again.
+    pub fn revoke_once(&self) {
+        self.once.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.message.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// May a process start now? Called right before EVERY spawn. Blocking and bounded (one
     /// scan: [`MAX_WALK`] entries / [`MAX_TIME`]): never on the UI thread.
     pub fn check(&self) -> Result<(), String> {

@@ -1111,6 +1111,9 @@ pub fn cancel(wb: &mut Workbench) -> bool {
     // input box (the process that was starting keeps starting; nothing is sent).
     if wb.agent.send.phase().holds_message() {
         send::on(wb, send::Event::Cancel, None);
+        // the project-configuration dialog waited for this message: nothing is left to
+        // authorise (a Start Agent pressed now must not carry over to a later message)
+        guard::withdraw_dialog(wb);
         return true;
     }
     let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return false };
@@ -2265,6 +2268,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "lastError": a.last_error,
         "gate": json!({
             "dialogs": a.project.dialogs,
+            "withdrawn": a.project.withdrawn,
             "scans": a.project.scans,
             "spawnChecks": a.gates.values().map(|g| g.checks.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
             "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),

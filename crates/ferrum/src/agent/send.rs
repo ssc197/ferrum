@@ -273,7 +273,17 @@ pub fn on(wb: &mut Workbench, ev: Event, notice: Option<String>) -> Effect {
             }
             wb.agent.send.restore = None;
         }
-        Effect::Release => wb.agent.send.message = None,
+        Effect::Release => {
+            // delivered: an unremembered decision made for this message is used up (it
+            // covered the one start and this one message; the next start or message asks)
+            if ev == Event::PromptSent
+                && let Some(m) = &wb.agent.send.message
+                && let Some(g) = wb.agent.gates.get(&m.agent)
+            {
+                g.revoke_once();
+            }
+            wb.agent.send.message = None
+        }
         Effect::None | Effect::Take | Effect::Busy => {}
     }
     if !wb.agent.send.phase().holds_message() {
@@ -292,7 +302,7 @@ pub fn on_agent(wb: &mut Workbench, agent: &str, ev: Event, notice: Option<Strin
 
 /// The message no longer travels: every slot that carried it is emptied, the scan and
 /// check it waited for are forgotten (their threads finish and are ignored), and the
-/// once-only decision made for it is over.
+/// once-only decision made for it is over (also for a process start it was not used for).
 fn clear_transport(wb: &mut Workbench, agent: &str) {
     wb.agent.project.forget_attempt();
     if let Some(c) = wb.agent.conns.get_mut(agent) {
@@ -300,7 +310,7 @@ fn clear_transport(wb: &mut Workbench, agent: &str) {
     }
     wb.agent.scans.forget_prompt(agent);
     if let Some(g) = wb.agent.gates.get(agent) {
-        g.message_sent();
+        g.revoke_once();
     }
 }
 
