@@ -97,6 +97,8 @@ pub struct CustomView {
     /// Selectable rows in order (keys / headers) for the keyboard.
     order: Vec<Hit>,
     focused: bool,
+    /// Characters of a detail line (wrapping the reason under the selected item).
+    wrap_chars: usize,
 }
 
 impl CustomView {
@@ -120,6 +122,7 @@ impl CustomView {
             rows_len: 0,
             order: Vec::new(),
             focused: false,
+            wrap_chars: 40,
         }
     }
 
@@ -196,7 +199,30 @@ impl CustomView {
                 }
             }
         }
-        out
+        // detail lines wrap (by characters: no text shaping here)
+        let n = self.wrap_chars.max(10);
+        let mut wrapped = Vec::with_capacity(out.len());
+        for r in out {
+            match r {
+                Row::Detail(t, c) => {
+                    let mut line = String::new();
+                    for word in t.split(' ') {
+                        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > n {
+                            wrapped.push(Row::Detail(std::mem::take(&mut line), c));
+                        }
+                        if !line.is_empty() {
+                            line.push(' ');
+                        }
+                        line.push_str(word);
+                    }
+                    if !line.is_empty() {
+                        wrapped.push(Row::Detail(line, c));
+                    }
+                }
+                other => wrapped.push(other),
+            }
+        }
+        wrapped
     }
 
     fn actions_for(it: &Item, st: &State) -> Vec<Act> {
@@ -473,6 +499,7 @@ impl SidebarView for CustomView {
         // ---- the list
         let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
         self.list_rect = body;
+        self.wrap_chars = ((body.w - m.px(58.0)) / (m.ui_small * 0.55)).max(10.0) as usize;
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
         self.order = rows
@@ -519,7 +546,7 @@ impl SidebarView for CustomView {
                     scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
                     self.hits.push((rr, Hit::Header(*sec)));
                     let bw = if *count > 0 { view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), yy + row_h * 0.5, *count) } else { 0.0 };
-                    if (hovered || self.focused) && Self::header_add(*sec).is_some() {
+                    if hovered && Self::header_add(*sec).is_some() {
                         let b = Rect::new(rr.right() - m.px(8.0) - bw - m.px(4.0) - btn, by, btn, btn);
                         view_kit::icon_button(scene, &th, b, self.hover == Some(Hit::HeaderAdd(*sec)), |sc, r, c| icons::draw(sc, Icon::Add, r, c));
                         self.hits.push((b, Hit::HeaderAdd(*sec)));
@@ -771,6 +798,11 @@ fn wrap(cx: &mut Cx, text: &str, size: f32, w: f32) -> Vec<String> {
 }
 
 impl CustomView {
+    /// Select an item (scripted tests, screenshots).
+    pub fn select(&mut self, key: &str) {
+        self.selected = Some(key.to_string());
+    }
+
     fn row_item(&self, wb: &Workbench, r: usize) -> Option<(Item, State)> {
         match self.build_rows(wb).into_iter().nth(r)? {
             Row::Item(i, s) => Some((i, s)),
@@ -943,11 +975,11 @@ impl CustomView {
             }
         }
         if !f.def.literal_secrets().is_empty() {
-            let s = cx.text().shape("Secrets are masked; Team (.mcp.json) gets a ${VAR} reference unless you choose otherwise.", FontId::UI, m.ui_small, th.desc_fg);
-            scene.push_clip(Rect::new(x0, y, w, m.px(18.0)));
-            scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
-            scene.pop_clip();
-            y += m.px(18.0);
+            for l in wrap(cx, "Secrets are masked. Saved for the team (.mcp.json), they become ${VAR} references and the value stays yours.", m.ui_small, w) {
+                let s = cx.text().shape(&l, FontId::UI, m.ui_small, th.desc_fg);
+                scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
+                y += m.px(18.0);
+            }
         }
         // buttons
         let bw = (w - gap * 2.0) / 3.0;

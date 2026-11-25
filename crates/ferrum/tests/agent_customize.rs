@@ -423,11 +423,11 @@ fn screenshots() {
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let shot = |n: &str| format!("wait 300\nshot {}\n", dir.join(format!("{n}.png")).display());
     let s = format!(
-        "{SCANNED}{}{}{}{}wait-for 15000 /agent/customize/items/0/test != null\nwait 1500\n{}{}{}wait-for 20000 /agent/customize/form/test/state == \"ok\"\n{}{}cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\nwait 500\n{}",
+        "{SCANNED}{}{}{}{}wait 2500\n{}{}{}wait-for 20000 /agent/customize/form/test/state == \"ok\"\n{}{}cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\ncmd notifications.clearAll\nwait 500\n{}",
         cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:github"})),
         cmd("agentCustomizations.disable", json!({"key": "claude:local:mcp:pg"})),
         cmd("agentCustomizations.test", json!({"key": "claude:project:mcp:github"})),
-        "move 120 140\n",
+        "cmd agentCustomizations.test.select {\"key\": \"claude:project:mcp:docs\"}\ncmd notifications.clearAll\nmove 120 230\n",
         shot("1-view"),
         cmd("workbench.mcp.addConfiguration", json!({"paste": format!("GITHUB_TOKEN=ghp_abcdefghijklmnop1234 {FAKE_MCP} --tools 3")})),
         cmd("agentCustomizations.test", json!({"key": "form"})),

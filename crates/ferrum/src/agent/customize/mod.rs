@@ -1449,6 +1449,13 @@ pub fn install(wb: &mut Workbench) {
     );
     c.register(Command::new("agentCustomizations.form.save", "Save Server", save_form).category("MCP"));
     c.register(
+        Command::new("agentCustomizations.test.select", "Select Item (test)", |wb, _cx, a| {
+            let k = key_arg(a);
+            crate::workbench::views::with_sidebar_of::<view::CustomView, _>(wb, VIEW_ID, |v, _| v.select(&k));
+        })
+        .test_only(),
+    );
+    c.register(
         Command::new("agentCustomizations.form.cancel", "Cancel", |wb, _cx, _| {
             wb.agent.custom.form = None;
         })
