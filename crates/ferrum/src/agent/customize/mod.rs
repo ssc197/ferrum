@@ -243,6 +243,8 @@ pub struct Custom {
     pub form: Option<Form>,
     /// CLI commands and tests run (tests, diagnostics).
     pub runs: u64,
+    /// CLI commands answered.
+    pub cli_done: u64,
     pub show: Show,
     pub filter: String,
     /// `.mcp.json` edits waiting for their document to load.
@@ -280,6 +282,7 @@ impl Default for Custom {
             ctx: Arc::new(Mutex::new(LaunchCtx::default())),
             form: None,
             runs: 0,
+            cli_done: 0,
             show: Show::All,
             filter: String::new(),
             pending_edits: Vec::new(),
@@ -627,6 +630,7 @@ fn done(wb: &mut Workbench, cx: &mut Cx, d: Done) {
             }
         }
         Tag::Cli { what, channel, key, after } => {
+            wb.agent.custom.cli_done += 1;
             if let Some(k) = &key {
                 wb.agent.custom.busy.remove(k);
             }
@@ -1518,7 +1522,7 @@ pub fn dump(wb: &Workbench) -> Value {
     json!({
         "scanned": c.inv.is_some(), "scanning": c.scanning, "scans": c.scans, "error": c.error, "items": items,
         "problems": c.inv.as_ref().map(|i| i.problems.iter().map(|(p, w)| json!([p.to_string_lossy(), w])).collect::<Vec<_>>()),
-        "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "show": c.show.name(), "filter": c.filter,
+        "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
         "visible": visible(wb), "ctx": ctx,
         "pendingEdits": c.pending_edits.len(),
     })

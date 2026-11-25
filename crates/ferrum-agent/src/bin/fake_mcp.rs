@@ -15,7 +15,7 @@ pub fn main() {
         let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
         names.sort();
         let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        let _ = writeln!(f, "{}", json!({"argv": args, "cwd": cwd, "env": names, "token_set": std::env::var("FAKE_TOKEN").is_ok_and(|v| !v.is_empty())}));
+        let _ = f.write_all(format!("{}\n", json!({"argv": args, "cwd": cwd, "env": names, "token_set": std::env::var("FAKE_TOKEN").is_ok_and(|v| !v.is_empty())})).as_bytes());
     }
     if args.iter().any(|a| a == "--exit") {
         eprintln!("fake-mcp: exiting on request");

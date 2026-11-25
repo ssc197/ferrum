@@ -383,7 +383,7 @@ mod cli {
             let _ = std::io::stdin().read_to_string(&mut stdin);
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.cli.log")) {
-            let _ = writeln!(f, "{}", json!({"args": a, "cwd": cwd, "stdin": stdin}));
+            let _ = f.write_all(format!("{}\n", json!({"args": a, "cwd": cwd, "stdin": stdin})).as_bytes());
         }
         let (dir, cj) = dirs();
         let scope = opt(a, "--scope").unwrap_or_else(|| "local".into());

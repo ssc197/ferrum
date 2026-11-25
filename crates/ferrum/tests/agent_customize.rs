@@ -325,7 +325,7 @@ fn new_skill_command_and_subagent_from_templates_and_frontmatter_problems() {
 fn plugins_install_disable_uninstall_through_the_cli() {
     let e = setup(true, false);
     let s = format!(
-        "{SCANNED}{}wait-for 15000 /agent/customize/runs == 1\nwait 300\nwait-for 15000 /agent/customize/scanning == false\n{}{}wait 300\nwait-for 15000 /agent/customize/scanning == false\n{}{}{}wait 300\nwait-for 15000 /agent/customize/scanning == false\n{}",
+        "{SCANNED}{}wait-for 15000 /agent/customize/cliDone == 1\nwait-for 15000 /agent/customize/scanning == false\n{}{}wait-for 15000 /agent/customize/cliDone == 2\nwait-for 15000 /agent/customize/scanning == false\n{}{}{}wait-for 15000 /agent/customize/cliDone == 4\nwait-for 15000 /agent/customize/scanning == false\n{}",
         cmd("agentCustomizations.installPlugin", json!({"name": "demo@m", "scope": "user"})),
         dump(&e, "installed.json"),
         cmd("agentCustomizations.disable", json!({"key": "claude:user:plugins:demo@m"})),
