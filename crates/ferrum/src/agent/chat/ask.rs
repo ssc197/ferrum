@@ -208,7 +208,7 @@ fn glyph(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, multi: bool, o
     let th = &wb.theme;
     let radius = if multi { 3.0 } else { r.w * 0.5 };
     scene.fill_rounded(r, radius, th.input_bg);
-    scene.border(r, 1.0, radius, if on { th.button_bg } else { th.input_border });
+    scene.border(r, 1.0, radius, if on { th.button_bg } else { th.desc_fg });
     if on {
         if multi {
             scene.fill_rounded(r, radius, th.button_bg);

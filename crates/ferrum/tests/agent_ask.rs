@@ -201,3 +201,25 @@ fn a_pending_question_costs_zero_wakes() {
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(b["timers"], a["timers"], "no timer armed while the question waits: {}", b["timers"]);
 }
+
+/// Screenshots of the question card (run by hand, then look at the PNGs):
+/// `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test agent_ask -- --ignored`.
+#[test]
+#[ignore]
+fn question_card_screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-ask-shots".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = env_claude(json!({"turns": [[ask("q1", "AskUserQuestion", input())]]}));
+    let script = format!(
+        "{OPEN_CLAUDE}{SUBMIT}{CARD}cmd agent.showPermission {{\"id\": 1}}\nadvance 600\nwait 300\nshot {}\nkey space\nkey tab\nkey space\nkey down\nkey space\nkey tab\nwait 200\nshot {}\nkey enter\nwait 300\nshot {}\n",
+        dir.join("question-card.png").display(),
+        dir.join("question-card-filled.png").display(),
+        dir.join("question-card-answered.png").display()
+    );
+    let script_path = e.root.join("shots.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--size").arg("1000x760").arg("--script").arg(&script_path).arg(&e.ws).env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn").env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
