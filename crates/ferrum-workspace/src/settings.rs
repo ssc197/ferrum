@@ -100,6 +100,12 @@ pub fn parse_jsonc(src: &str) -> Result<Value> {
 pub fn default_settings() -> Value {
     json!({
         "editor.fontSize": 14,
+        // Git sync (VS Code's `extensions/git/package.json` defaults).
+        "git.confirmSync": true,
+        "git.rebaseWhenSync": false,
+        "git.autofetch": false,
+        "git.autofetchPeriod": 180,
+        "git.showActionButton": { "commit": true, "publish": true, "sync": true },
         "editor.fontFamily": "'Droid Sans Mono', 'monospace', monospace",
         "editor.fontWeight": "normal",
         "editor.lineHeight": 0,

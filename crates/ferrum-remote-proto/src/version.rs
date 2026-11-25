@@ -37,12 +37,16 @@
 /// program only as an absolute path outside the folder, and passes only allow-listed
 /// environment variables. A client needs it for agents (an older server: agents are
 /// unavailable in that window, reconnect to update; client and server ship together).
-/// 7 = agent customizations (additive, behind [`CAP_AGENT_CUSTOMIZE`]): `AgentCustomize` /
+/// 7 = git sync (additive, behind [`CAP_GIT_SYNC`]): `GitNetReq` / `GitNetCancel` /
+/// `GitNetDone` (fetch, pull, push, sync, publish on the server's git, cancellable), and
+/// `BranchW.remotes`. A server without it: the window offers no Synchronize Changes / Publish
+/// Branch item and the commands say to reconnect to update.
+/// 8 = agent customizations (additive, behind [`CAP_AGENT_CUSTOMIZE`]): `AgentCustomize` /
 /// `AgentCustomizeDone` on the agent host channel (the Agent Customizations view: scan,
 /// fixed CLI commands, MCP test, private launch files, customization files; a scan is
 /// answered also for an untrusted folder, everything else is refused there). Without it the
 /// view says to reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -71,10 +75,14 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_LSP_TRUST_ROOTS,
     CAP_AGENTS,
     CAP_AGENT_GUARD,
+    CAP_GIT_SYNC,
     CAP_AGENT_CUSTOMIZE,
 ];
 
-/// The agent host channel answers `AgentCustomize` (protocol 7).
+/// The server runs git network operations (protocol 7, see [`PROTOCOL_VERSION`]).
+pub const CAP_GIT_SYNC: &str = "git-sync";
+
+/// The agent host channel answers `AgentCustomize` (protocol 8).
 pub const CAP_AGENT_CUSTOMIZE: &str = "agent-customize";
 
 /// The server enforces its own rules on agent spawns (protocol 6, see [`PROTOCOL_VERSION`]).

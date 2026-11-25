@@ -1316,7 +1316,7 @@ fn install_plugin(wb: &mut Workbench, args: &Value) {
         });
         return;
     };
-    crate::output::show_channel(wb, PLUGINS_OUTPUT);
+    crate::output::show_named(wb, PLUGINS_OUTPUT);
     cli(wb, &format!("Install plugin {id}"), Cli::PluginInstall { id: id.clone(), scope }, None, Some(format!("plugin:{id}")), After::Nothing);
 }
 
@@ -1338,7 +1338,7 @@ fn add_marketplace(wb: &mut Workbench, args: &Value) {
         });
         return;
     };
-    crate::output::show_channel(wb, PLUGINS_OUTPUT);
+    crate::output::show_named(wb, PLUGINS_OUTPUT);
     cli(wb, &format!("Add marketplace {src}"), Cli::MarketplaceAdd { source: src, scope: Scope::User }, None, None, After::Nothing);
 }
 
@@ -1426,7 +1426,7 @@ pub fn install(wb: &mut Workbench) {
     c.register(
         Command::new("agentCustomizations.update", "Update", |wb, _cx, a| {
             with_item(wb, a, |wb, it| {
-                crate::output::show_channel(wb, PLUGINS_OUTPUT);
+                crate::output::show_named(wb, PLUGINS_OUTPUT);
                 if it.marketplace {
                     cli(wb, &format!("Update marketplace {}", it.name), Cli::MarketplaceUpdate { name: Some(it.name.clone()) }, None, Some(it.key()), After::Nothing)
                 } else {
@@ -1449,7 +1449,7 @@ pub fn install(wb: &mut Workbench) {
     c.register(
         Command::new("agentCustomizations.showOutput", "Show Output", |wb, _cx, a| {
             let ch = a.get("channel").and_then(Value::as_str).unwrap_or(OUTPUT).to_string();
-            crate::output::show_channel(wb, &ch);
+            crate::output::show_named(wb, &ch);
         })
         .category("Agent Customizations"),
     );

@@ -759,6 +759,37 @@ sockets / devices and reports them (`OpOutcome::skipped`).
 Explorer file decorations (git colors / badges): `wb.file_decorations.push(Box::new(provider))`
 implementing `FileDecorationProvider`.
 
+### Source Control (`scm/`)
+`scm::install` wires the Source Control view (`scm/view.rs`), the gutter, explorer decorations,
+the branch item and the git commands; the repository state comes from the host's git service
+(`host::services::HostGit`: `ferrum_workspace::git::GitService` locally, the server's inside
+WSL). User operations (stage / commit / checkout / ...) go through `scm::run_op`.
+
+**Git sync** (`scm/sync.rs`, VS Code's `extensions/git` `SyncStatusBar`, `commands.ts`,
+`actionButton.ts`, `autofetch.ts`):
+
+| VS Code | Ferrum |
+|---|---|
+| Sync item right of the branch: `$(sync)` + `{behind}↓ {ahead}↑` when either is non-zero, tooltip `syncTooltip` ("Pull 2 and push 1 commits between origin/main", "Synchronize Changes"), runs `git.sync` | `status.scm.sync` (priority 99, right of `status.scm.branch`); the branch item has no counts any more |
+| While a sync / pull / push runs: `$(sync~spin)`, no command, "Synchronizing Changes..." | the same (fetch too, except autofetch); the spinner is a 125 ms timer armed only while an operation runs; the SCM view shows a progress bar under its title |
+| No upstream: `$(cloud-upload)` "Publish Branch" → `git.publish` | only when the repository has a remote (Ferrum cannot publish to GitHub); detached HEAD, unborn branch, no remote, Restricted Mode, an unreachable host, a WSL server without `git-sync`: no item |
+| `git.sync` confirmation "This action will pull and push commits from and to 'origin/main'." OK / OK, Don't Show Again / Cancel (`git.confirmSync`) | the same modal: Cancel is the default, OK needs the deliberate focus move; "Don't Show Again" writes `"git.confirmSync": false` to the USER settings |
+| Sync = pull (`git pull [--rebase] --tags <remote> <branch>`, `git.rebaseWhenSync`, the user's `pull.rebase` honoured) then push (`git push <remote> <branch>:<upstream>`) when the branch was ahead | the same; a failed pull stops (nothing is pushed) |
+| Errors: `handleError` messages ("There are merge conflicts...", "Please clean your repository working tree before checkout.", "Can't push refs to remote. Try running "Pull" first to integrate your changes.", "Git: <first line>") with "Open Git Log" | the same, sticky; the log is the Output panel's "Git" channel (`scm/gitlog.rs`; the channel picker at the panel's top right); conflicts also "Show Changes"; success and Cancel are silent |
+| `git.pull`, `git.pullRebase`, `git.push` (no upstream: "The branch 'x' has no remote branch. Would you like to publish this branch?"), `git.fetch`, `git.publish` (several remotes: a pick), `git.showOutput` | the same ids and titles ("Git: Pull", ...); the view's "..." menu: Pull, Push, Checkout to..., Fetch, Commit, Pull, Push ›, Create Branch..., Show Git Output; "Pull, Push ›" opens Sync / Pull / Pull (Rebase) / Push / Fetch |
+| Action button "Sync Changes 1↓ 2↑" / "Publish Branch" in place of Commit when nothing is to be committed (`git.showActionButton`) | the same |
+| `git.autofetch` (default false), `git.autofetchPeriod` (180 s) | one one-shot timer (`TIMER_AUTOFETCH`), armed only while the setting is on, the folder trusted and a repository: zero wakes while off; autofetch is silent |
+| askpass | none yet: `GIT_TERMINAL_PROMPT=0`, the askpass programs fail, ssh gets `-o BatchMode=yes` unless the user set an SSH command; credential helpers keep working. An authentication failure: "Git: Authentication failed for '<url>'. Configure a credential helper or SSH key, or run the command in the terminal." with **Open in Terminal** (a new terminal — the distribution's in a WSL window — with `git push` etc. typed, not run) |
+
+Operations run in `ferrum_workspace::git::net` (module docs: trusted only, hooks run as for
+every trusted user operation, no timeout, Cancel kills the process group / Job Object, URL
+credentials stripped from every message and log line), one at a time; a progress
+notification with **Cancel** appears after 2 s. In a WSL window the server runs them
+`autofetches`, `autofetchArmedMs`, `last`: op, ok, error kind, message, url). Tests:
+`tests/git_sync.rs` (local bare repositories as origin, a loopback 401 server for
+authentication, a fake ssh for cancellation; the same flows through the local server
+harness), `ferrum_workspace::git::net` unit tests.
+
 ### Energy: what a wake may repaint
 `Workbench::on_wake` starts with "nothing changed". Views / panels / extensions return `true` from
 `on_wake` only for a VISIBLE change (an LSP log line with the Output panel hidden, a progress update that leaves

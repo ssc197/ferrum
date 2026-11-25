@@ -5,6 +5,7 @@ use crate::watch::{RemoteFsEvent, events_out};
 use crate::Waker;
 use ferrum_remote_proto::msg::{self, GitKindW, GitOpKind, Msg};
 use ferrum_remote_proto::RemotePath;
+use ferrum_workspace::git::net::{NetError, NetErrorKind, NetOp, NetOutcome};
 use ferrum_workspace::git::{BranchEntry, BranchInfo, GitOp, GitStatusKind, UntrackedPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,6 +76,42 @@ pub enum RemoteGitEvent {
     OpDone { op: GitOp, result: Result<(), String> },
     /// `git init` finished (protocol 3, [`RemoteGit::init`]).
     InitDone { result: Result<(), String> },
+    /// A network operation ended (protocol 7, [`RemoteGit::net`]).
+    NetDone { id: u64, outcome: NetOutcome },
+}
+
+/// The wire form of a network operation.
+pub fn net_op_out(op: &NetOp) -> (msg::GitNetOpW, bool, String) {
+    match op {
+        NetOp::Fetch => (msg::GitNetOpW::Fetch, false, String::new()),
+        NetOp::Pull { rebase } => (msg::GitNetOpW::Pull, *rebase, String::new()),
+        NetOp::Push => (msg::GitNetOpW::Push, false, String::new()),
+        NetOp::Sync { rebase } => (msg::GitNetOpW::Sync, *rebase, String::new()),
+        NetOp::Publish { remote } => (msg::GitNetOpW::Publish, false, remote.clone()),
+    }
+}
+
+fn net_err_in(k: msg::GitNetErrW) -> NetErrorKind {
+    match k {
+        msg::GitNetErrW::Auth => NetErrorKind::Auth,
+        msg::GitNetErrW::Conflict => NetErrorKind::Conflict,
+        msg::GitNetErrW::DirtyWorkTree => NetErrorKind::DirtyWorkTree,
+        msg::GitNetErrW::PushRejected => NetErrorKind::PushRejected,
+        msg::GitNetErrW::NoUpstream => NetErrorKind::NoUpstream,
+        msg::GitNetErrW::Cancelled => NetErrorKind::Cancelled,
+        msg::GitNetErrW::Restricted => NetErrorKind::Restricted,
+        msg::GitNetErrW::Other => NetErrorKind::Other,
+    }
+}
+
+fn net_done_in(d: msg::GitNetDone) -> (u64, NetOutcome) {
+    // Defence in depth: whatever the server sends is shown without credentials.
+    let strip = ferrum_workspace::git::net::strip_credentials;
+    let result = match d.error {
+        None => Ok(()),
+        Some(k) => Err(NetError { kind: net_err_in(k), message: strip(&d.message), url: d.url.as_deref().map(strip) }),
+    };
+    (d.id, NetOutcome { result, log: d.log.iter().map(|l| strip(l)).collect() })
 }
 
 fn kind_in(k: GitKindW) -> GitStatusKind {
@@ -183,6 +220,7 @@ impl RemoteGit {
                             upstream: s.branch.upstream,
                             ahead: s.branch.ahead,
                             behind: s.branch.behind,
+                            remotes: s.branch.remotes,
                         },
                         statuses: s
                             .statuses
@@ -212,6 +250,10 @@ impl RemoteGit {
                     b.list.into_iter().map(|e| BranchEntry { name: e.name, is_current: e.is_current, is_remote: e.is_remote }).collect(),
                 )),
                 Msg::GitHeadContent(h) => v.push(RemoteGitEvent::HeadContent { path: h.path, content: h.content }),
+                Msg::GitNetDone(d) => {
+                    let (id, outcome) = net_done_in(d);
+                    v.push(RemoteGitEvent::NetDone { id, outcome });
+                }
                 Msg::GitOpDone(d) => {
                     let result = d.error.map_or(Ok(()), Err);
                     v.push(match op_in(d.op) {
@@ -262,6 +304,16 @@ impl RemoteGit {
     /// `git-init` capability (`Connection::server_has`). Result: [`RemoteGitEvent::InitDone`].
     pub fn init(&self) {
         self.op(GitOpKind::Init, vec![], "", None)
+    }
+    /// Run a network operation on the server (needs the `git-sync` capability). Result:
+    /// [`RemoteGitEvent::NetDone`] with `id`.
+    pub fn net(&self, id: u64, op: &NetOp) {
+        let (op, rebase, remote) = net_op_out(op);
+        self.chan.send(msg::GitNetReq { id, op, rebase, remote });
+    }
+    /// Cancel network operation `id` (the server kills its git process tree).
+    pub fn cancel_net(&self, id: u64) {
+        self.chan.send(msg::GitNetCancel { id });
     }
     pub fn list_branches(&self) {
         self.chan.send(msg::GitListBranches {});

@@ -1,6 +1,6 @@
 //! The operations the Agent Customizations view asks of the agent's host, as JSON requests
 //! (one shape for a local window, where they run on a background thread of the editor, and
-//! a WSL window, where `ferrum-server` runs them: `AgentCustomize`, protocol 7).
+//! a WSL window, where `ferrum-server` runs them: `AgentCustomize`, protocol 8).
 //!
 //! Rules held HERE (so the server enforces them too):
 //! * Restricted Mode (`trusted == false`): only `scan` (a bounded read); no process, no

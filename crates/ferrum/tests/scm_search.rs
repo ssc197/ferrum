@@ -671,10 +671,13 @@ fn status_bar_shows_ahead_behind_counts() {
     git(&e.ws, &["push", "-q", "-u", "origin", "master"]);
     std::fs::write(e.ws.join("a.txt"), "2\n").unwrap();
     git(&e.ws, &["commit", "-q", "-am", "local"]);
-    let (code, err, st) = run(&e, &format!("settle\nwait-state {SCM}/branch \"master\"\nsettle"), &[&p(&e.ws)]);
+    // VS Code: the counts are on the Synchronize Changes item right of the branch item
+    // (git is disabled in Restricted Mode: trust the folder).
+    record_trust(&e.cfg, &e.ws, true);
+    let (code, err, st) = run(&e, &format!("settle\nwait-state {SCM}/branch \"master\"\nwait-for 20000 /statusById/status.scm.sync == \"0\u{2193} 1\u{2191}\"\nsettle"), &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}");
-    let status = st["status"].to_string();
-    assert!(status.contains("master \u{2191}1"), "{status}");
+    assert_eq!(st["statusById"]["status.scm.branch"], "master");
+    assert_eq!(st["statusById"]["status.scm.sync"], "0\u{2193} 1\u{2191}");
 }
 
 #[test]

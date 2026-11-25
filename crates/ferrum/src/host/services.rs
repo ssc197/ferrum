@@ -535,6 +535,8 @@ pub enum HostGitResult {
     HeadContent { path: HostPath, content: Option<String> },
     /// Remote `git init` finished.
     Init(Result<(), String>),
+    /// A remote network operation ended (`scm::sync`).
+    Net { id: u64, outcome: ferrum_workspace::git::net::NetOutcome },
 }
 
 pub enum HostGit {
@@ -613,6 +615,7 @@ impl HostGit {
                         ferrum_remote::RemoteGitEvent::OpDone { op, result } => results.push(HostGitResult::Op { op, result }),
                         ferrum_remote::RemoteGitEvent::Branches(b) => results.push(HostGitResult::Branches(b)),
                         ferrum_remote::RemoteGitEvent::InitDone { result } => results.push(HostGitResult::Init(result)),
+                        ferrum_remote::RemoteGitEvent::NetDone { id, outcome } => results.push(HostGitResult::Net { id, outcome }),
                         ferrum_remote::RemoteGitEvent::HeadContent { path, content } => {
                             results.push(HostGitResult::HeadContent { path: HostPath::Remote(path), content })
                         }

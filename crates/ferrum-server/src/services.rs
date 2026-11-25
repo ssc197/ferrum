@@ -343,6 +343,11 @@ pub struct GitSvc {
     dir: PathBuf,
     /// A running `git init` (worker thread; result polled on wake).
     init: Option<Receiver<Result<(), String>>>,
+    /// Running network operations (protocol 7): id -> its cancel handle. Each runs on a
+    /// thread of its own (no timeout: cancellable instead) and reports on `net_rx`.
+    net: std::collections::HashMap<u64, ferrum_workspace::git::net::Cancel>,
+    net_tx: crossbeam_channel::Sender<(u64, ferrum_workspace::git::net::NetOutcome)>,
+    net_rx: Receiver<(u64, ferrum_workspace::git::net::NetOutcome)>,
 }
 
 impl GitSvc {
@@ -370,7 +375,17 @@ impl GitSvc {
             g.set_trusted(true);
         }
         let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
-        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None }
+        let (net_tx, net_rx) = crossbeam_channel::unbounded();
+        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None, net: Default::default(), net_tx, net_rx }
+    }
+}
+
+impl Drop for GitSvc {
+    /// The channel closed (window closed, connection gone): its network operations stop.
+    fn drop(&mut self) {
+        for c in self.net.values() {
+            c.cancel();
+        }
     }
 }
 
@@ -405,6 +420,37 @@ impl Service for GitSvc {
             Msg::GitListBranches(_) => self.g.list_branches(),
             Msg::GitHead(h) => self.g.head_content(&np(&h.path)),
             Msg::GitFsEvents(e) => self.g.handle_fs_events(&events_in(&e.events)),
+            Msg::GitNetReq(r) => {
+                use ferrum_workspace::git::net;
+                // The trust flag is the channel's (the client's decision, `GitSetTrusted`):
+                // `net::run` refuses untrusted work itself.
+                let op = conv::net_op(r.op, r.rebase, r.remote);
+                let cancel = net::Cancel::new();
+                let (dir, waker, tx, trusted, id) = (self.dir.clone(), cx.waker.clone(), self.net_tx.clone(), self.g.is_trusted(), r.id);
+                let c2 = cancel.clone();
+                let spawned = std::thread::Builder::new().name("ferrum-git-net".into()).spawn(move || {
+                    let out = ferrum_workspace::git::with_env(crate::loginenv::git_env(), || net::run(&dir, &op, trusted, &c2));
+                    let _ = tx.send((id, out));
+                    waker();
+                });
+                match spawned {
+                    Ok(_) => {
+                        self.net.insert(id, cancel);
+                    }
+                    Err(e) => {
+                        let out = net::NetOutcome {
+                            result: Err(net::NetError { kind: net::NetErrorKind::Other, message: format!("Git: {e}"), url: None }),
+                            log: Vec::new(),
+                        };
+                        self.out.push(conv::net_done(id, &out));
+                    }
+                }
+            }
+            Msg::GitNetCancel(c) => {
+                if let Some(h) = self.net.get(&c.id) {
+                    h.cancel();
+                }
+            }
             Msg::GitOpReq(o) => {
                 let paths: Vec<PathBuf> = o.paths.iter().map(np).collect();
                 match o.op {
@@ -441,6 +487,11 @@ impl Service for GitSvc {
         if let Some(r) = self.init.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.init = None;
             self.out.push(msg::GitOpDone { op: msg::GitOpKind::Init, error: r.err() });
+            self.g.refresh();
+        }
+        while let Ok((id, out)) = self.net_rx.try_recv() {
+            self.net.remove(&id);
+            self.out.push(conv::net_done(id, &out));
             self.g.refresh();
         }
         if let Some(w) = &self.w {

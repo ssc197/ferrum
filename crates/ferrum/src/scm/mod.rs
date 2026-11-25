@@ -12,8 +12,10 @@
 //! report through the workbench wake.
 
 pub mod diffdoc;
+pub mod gitlog;
 pub mod gutter;
 pub mod jobs;
+pub mod sync;
 pub mod view;
 
 use crate::commands::Command;
@@ -143,6 +145,8 @@ pub struct ScmShared {
     pub remote_heads_pending: std::collections::HashSet<ferrum_remote::RemotePath>,
     /// The window's host is unreachable (`Host::offline`): views show nothing that looks live.
     pub offline: bool,
+    /// Fetch / pull / push / sync / publish ([`sync`]).
+    pub net: sync::NetState,
 }
 
 /// The two halves of a remote diff view (`None` = not here yet; `Some(None)` = absent).
@@ -198,12 +202,14 @@ pub fn install(wb: &mut Workbench) {
         remote_heads_wanted: Default::default(),
         remote_heads_pending: Default::default(),
         offline: false,
+        net: sync::NetState::default(),
     }));
     wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
     wb.add_extension(Box::new(Controller { s: shared.clone() }));
     wb.subscribe(Rc::new(GutterSync { s: shared.clone() }));
     wb.file_decorations.push(Box::new(Provider { s: shared.clone() }));
     register_commands(wb, &shared);
+    sync::register_commands(wb, &shared);
 }
 
 // ---------------------------------------------------------------------------------- provider
@@ -457,6 +463,12 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             sh.remote_diff = None;
             sh.remote_heads.clear();
             sh.remote_heads_pending.clear();
+            // An operation of the previous folder / connection: its answer is ignored.
+            if let Some(r) = sh.net.running.take()
+                && let Some(c) = &r.cancel
+            {
+                c.cancel();
+            }
             // Locally a `.git` up the tree says "repository"; remotely the server's first
             // answer decides (no local disk call for a remote path).
             sh.is_repo = root.as_ref().and_then(HostPath::as_local).map(|r| r.ancestors().any(|a| a.join(".git").exists()));
@@ -580,6 +592,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 }
                 results.push(JobResult::Branches(Ok(b)));
             }
+            HostGitResult::Net { id, outcome } => results.push(JobResult::Net { id, outcome }),
             HostGitResult::Init(result) => {
                 {
                     let mut sh = shared.borrow_mut();
@@ -673,8 +686,10 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             JobResult::Branches(Ok(list)) => open_branch_picker(wb, shared, list),
             JobResult::Branches(Err(e)) => wb.notify(Level::Error, &format!("Git: {e}")),
             JobResult::Diff { path, head, work } => diffdoc::open_diff(wb, cx, shared, &path, head, work),
+            JobResult::Net { id, outcome } => sync::finished(wb, cx, shared, id, outcome),
         }
     }
+    redraw |= sync::tick(wb, cx, shared);
     redraw
 }
 
@@ -716,31 +731,23 @@ pub fn dump(wb: &mut Workbench) -> Value {
         "gitContentReads": ferrum_workspace::git::content_reads(),
         "gutterEntries": sh.docs.len(),
         "gutterWorkerDocs": sh.jobs.worker_docs.load(std::sync::atomic::Ordering::SeqCst),
+        "sync": sync::dump(&sh),
     })
 }
 
 // ---------------------------------------------------------------------------------- status bar
 
-/// Called from `Workbench::update_builtin_status`: makes the branch item clickable and
-/// adds ahead/behind counts (the "Restricted Mode" item belongs to `crate::trust`).
+/// Called from `Workbench::update_builtin_status`: makes the branch item clickable, and sets
+/// the Synchronize Changes / Publish Branch item next to it ([`sync`]; VS Code shows the
+/// ahead / behind counts there, not on the branch item). The "Restricted Mode" item belongs
+/// to `crate::trust`.
 pub fn decorate_status(wb: &mut Workbench) {
-    let Some(ws) = wb.workspace.as_ref() else {
-        return;
-    };
-    if wb.host.offline().is_some() {
+    sync::decorate_status(wb);
+    if wb.workspace.is_none() || wb.host.offline().is_some() {
         return;
     }
-    let ab = ws.git.state().map(|s| (s.branch.ahead, s.branch.behind)).unwrap_or((0, 0));
     if let Some(item) = wb.status.get("status.scm.branch").cloned() {
         let mut it = item;
-        if !it.text.contains('\u{2193}') && !it.text.contains('\u{2191}') {
-            if ab.1 > 0 {
-                it.text.push_str(&format!(" \u{2193}{}", ab.1));
-            }
-            if ab.0 > 0 {
-                it.text.push_str(&format!(" \u{2191}{}", ab.0));
-            }
-        }
         it.command = Some("git.checkout".into());
         it.tooltip = "Checkout branch/tag...".into();
         wb.status.set(it);
