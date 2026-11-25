@@ -156,6 +156,15 @@ const SEND_AND_ACCEPT: &str = "cmd workbench.action.chat.open\nwait-for 15000 /a
 fn turning_on_one_project_server_launches_claude_with_exactly_it_and_a_change_asks_again() {
     let e = setup(true, false);
     let gh_key = "claude:project:mcp:github";
+    // the folder's configuration accepted once with no project server on: remembered
+    let s0 = format!("{SEND_AND_ACCEPT}wait-for 20000 /agent/conns/0/turns/0/running == false\n");
+    let (code, out) = run_c(&e, &s0, false);
+    assert_eq!(code, 0, "{out}");
+    let first = launches(&e).iter().find_map(|x| x.get("mcp_config").cloned()).unwrap();
+    assert!(first["mcpServers"].get("github").is_none() && first["mcpServers"].get("memory").is_some(), "{first}");
+    let _ = std::fs::remove_file(e.root.join("bin/claude.log"));
+    // turning a server on is part of the decision: the same files, and the dialog comes again
+    // (`SEND_AND_ACCEPT` waits for it)
     let s = format!(
         "{SCANNED}{}wait-for 5000 /agent/customize/items/2/state != null\n{}{SEND_AND_ACCEPT}wait-for 20000 /agent/conns/0/turns/0/running == false\n{}",
         cmd("agentCustomizations.turnOn", json!({"key": gh_key})),
@@ -254,6 +263,15 @@ fn save_to_local_and_to_the_team_with_a_secret_reference() {
     );
     let (code, out) = run_c(&e, &s, false);
     assert_eq!(code, 0, "{out}");
+    // remove a project server: through the editor too, the rest of the file stays
+    let s2 = format!("{SCANNED}{}wait 300
+wait-for 15000 /agent/customize/pendingEdits == 0
+wait 500
+", cmd("agentCustomizations.remove", json!({"key": "claude:project:mcp:docs"})));
+    let (code, out) = run_c(&e, &s2, false);
+    assert_eq!(code, 0, "{out}");
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(e.ws.join(".mcp.json")).unwrap()).unwrap();
+    assert!(after["mcpServers"].get("docs").is_none() && after["mcpServers"].get("github").is_some() && after["mcpServers"].get("gh").is_some(), "{after}");
     let log = cli_log(&e);
     let loc = log.iter().find(|l| l["args"][2] == "loc").unwrap();
     assert_eq!(loc["args"], json!(["mcp", "add-json", "loc", "-", "--scope", "local"]));

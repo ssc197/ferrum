@@ -506,7 +506,9 @@ fn submit(wb: &mut Workbench, req: Request, tag: Tag) {
 /// user's choices, computed on the bridge's spawn thread right before each `claude` starts.
 pub fn mcp_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::claude::launch::McpSource> {
     refresh_ctx(wb);
-    let ctx = wb.agent.custom.ctx.clone();
+    // the user's choices as of this connection's start: the same ones the gate's profile
+    // was made from (a change applies from the next start, which asks again)
+    let ctx = Arc::new(Mutex::new(launch_ctx(wb)));
     let scan: Box<dyn Fn() -> Option<Inventory> + Send + Sync> = match host(wb, true) {
         HostKind::Local { root, .. } => Box::new(move || Some(ferrum_agent::customize::scan(root.as_deref(), Homes::from_env().as_ref()))),
         HostKind::Remote(r) => Box::new(move || {
@@ -782,7 +784,7 @@ pub fn turn_on(wb: &mut Workbench, it: &Item) {
     }
     if set_enabled(wb, &it.name, Some(&def.hash())) {
         out(OUTPUT, &format!("Turned on `{}` for this project (definition {}: {})", it.name, &def.hash()[..12], def.summary()));
-        wb.notify(Level::Info, &format!("{} is on for this project. Claude Code loads it from its next start (Ferrum asks to confirm the folder's configuration again).", it.name));
+        wb.notify(Level::Info, &format!("{} is on for this project. Claude Code loads it from its next start (Ferrum asks to confirm the folder's configuration again; a running chat keeps its servers until you stop it).", it.name));
     }
 }
 
