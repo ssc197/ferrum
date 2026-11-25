@@ -284,6 +284,13 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
                 .collect();
             msg::AgentStatDone { id: q.id, facts }.into()
         }
+        Msg::AgentCustomize(q) => {
+            let answer = match serde_json::from_str::<serde_json::Value>(&q.json).ok().as_ref().and_then(ferrum_agent::customize::ops::Request::from_json) {
+                Some(req) => customize(sh, &req),
+                None => serde_json::json!({"ok": false, "error": "refused: not a request this server knows"}),
+            };
+            msg::AgentCustomizeDone { id: q.id, json: answer.to_string() }.into()
+        }
         Msg::AgentRead(q) => {
             // only inside this channel's folder, whatever roots the client names: every root
             // by its REAL path (a link inside the folder pointing out is not a root), and the
@@ -316,14 +323,56 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
     }
 }
 
+/// The Agent Customizations view's requests, with this server's program policy and the
+/// user's login environment (`ferrum_agent::customize::ops` holds the rules).
+fn customize(sh: &HostShared, req: &ferrum_agent::customize::ops::Request) -> serde_json::Value {
+    let resolve = |name: &str, roots: &[PathBuf]| -> Result<Vec<OsString>, (bool, String)> {
+        let builtin = ferrum_agent::registry::BUILTIN_PROGRAMS.contains(&name);
+        let p = AgentProgramW { name: name.to_string(), user_defined: false };
+        if builtin {
+            return resolve_program(&p, roots).map(|f| f.launch);
+        }
+        // an MCP server's program by name: the same policy (login PATH, never the folder)
+        let path = resolve_command(name, roots)?;
+        let r = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
+        match ferrum_agent::registry::resolve_interpreter(&path, roots, &r).map_err(|e| (true, e))? {
+            Some((interp, pre)) => {
+                let mut v = vec![interp.into_os_string()];
+                v.extend(pre.into_iter().map(OsString::from));
+                v.push(path.into_os_string());
+                Ok(v)
+            }
+            None => Ok(vec![path.into_os_string()]),
+        }
+    };
+    let trash = |p: &Path| -> Result<(), String> {
+        let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        ferrum_workspace::fsops::apply(&ferrum_workspace::fsops::ResourceOp::Delete { path: p.to_path_buf(), recursive: true, ignore_if_not_exists: true }, &[base]).map(|_| ())
+    };
+    let env_vars = agent_env(&[]);
+    let lookup = |k: &str| env_vars.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let env = ferrum_agent::customize::ops::Env {
+        root: Some(sh.root.clone()),
+        trusted: sh.trusted,
+        homes: ferrum_agent::customize::Homes::from_vars(&lookup),
+        resolve: &resolve,
+        base_env: env_vars.clone(),
+        private_dir: ferrum_agent::customize::ops::default_private_dir(),
+        trash: &trash,
+    };
+    ferrum_agent::customize::ops::serve(&env, req)
+}
+
 impl Service for AgentHost {
     fn on_msg(&mut self, cx: &Cx, m: Msg) {
         let Some(id) = m.request_id() else { return };
         if matches!(m, Msg::Cancel(_)) {
             return;
         }
-        // No probe, scan, snapshot or read for a folder the client has not marked trusted.
-        if !self.sh.trusted {
+        // No probe, scan, snapshot or read for a folder the client has not marked trusted
+        // (the customizations scan is a bounded read of configuration files and is answered
+        // there too: `customize::ops::serve` refuses everything else of an untrusted one).
+        if !self.sh.trusted && !matches!(m, Msg::AgentCustomize(_)) {
             cx.error(id, code::REFUSED, format!("refused: the folder {} is not trusted", self.sh.root.display()));
             return;
         }

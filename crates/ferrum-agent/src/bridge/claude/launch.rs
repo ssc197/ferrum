@@ -76,22 +76,34 @@ pub const MCP_CONFIG_SLOT: &str = "\u{0}ferrum-mcp-config";
 
 /// The `--mcp-config` document of new `claude` processes (`{"mcpServers": {...}}`), set by
 /// the app from the user's choices (`customize::mcp::claude_launch_config`) and read at
-/// every spawn. Empty: no MCP server (with `--strict-mcp-config`).
+/// every spawn. Empty: no MCP server (with `--strict-mcp-config`). The app sets a SOURCE:
+/// called on the bridge's spawn thread right before each `claude` starts (it may scan the
+/// configuration again, blocking is fine there), so what is passed is computed from the
+/// files as they are at that moment.
 #[derive(Clone, Default)]
-pub struct McpCell(pub std::sync::Arc<std::sync::Mutex<Option<String>>>);
+pub struct McpCell(pub std::sync::Arc<std::sync::Mutex<Option<McpSource>>>);
+
+/// Computes the `--mcp-config` document (`None`: no server).
+pub type McpSource = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 impl McpCell {
+    /// A fixed document (tests).
     pub fn set(&self, json: Option<String>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = json;
+        self.set_source(json.map(|j| std::sync::Arc::new(move || Some(j.clone())) as McpSource));
     }
+    pub fn set_source(&self, s: Option<McpSource>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+    /// The document now (runs the source; never on a UI thread).
     pub fn get(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        s.and_then(|f| f())
     }
 }
 
 impl std::fmt::Debug for McpCell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "McpCell({})", if self.get().is_some() { "servers" } else { "none" })
+        write!(f, "McpCell({})", if self.0.lock().map(|g| g.is_some()).unwrap_or(false) { "source" } else { "none" })
     }
 }
 

@@ -569,6 +569,23 @@ impl Supervisor for RemoteSupervisor {
 }
 
 impl Spawner for RemoteSpawner {
+    /// The launch file is written by the server, in ITS user's private folder (the child
+    /// runs there).
+    fn write_private(&self, name: &str, text: &str) -> Result<PathBuf, String> {
+        let req = ferrum_agent::customize::ops::Request::WritePrivate { name: name.to_string(), text: text.to_string() };
+        let a = self.agents.host.customize(&req.to_json().to_string(), Duration::from_secs(30))?;
+        let v: serde_json::Value = serde_json::from_str(&a).map_err(|e| e.to_string())?;
+        match v.get("path").and_then(serde_json::Value::as_str) {
+            Some(p) if v["ok"] == true => Ok(PathBuf::from(p)),
+            _ => Err(v.get("error").and_then(serde_json::Value::as_str).unwrap_or("the server did not write it").to_string()),
+        }
+    }
+
+    fn remove_private(&self, name: &str) {
+        let req = ferrum_agent::customize::ops::Request::RemovePrivate { name: name.to_string() };
+        let _ = self.agents.host.customize(&req.to_json().to_string(), Duration::from_secs(10));
+    }
+
     fn spawn(&self, spec: &SpawnSpec, gate: Option<&SpawnGate>, _cancelled: &dyn Fn() -> bool) -> Result<Transport, SpawnError> {
         let a = &self.agents;
         let fail = |m: String| SpawnError::Failed(format!("{m} ({})", a.label));

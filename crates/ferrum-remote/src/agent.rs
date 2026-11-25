@@ -58,6 +58,7 @@ fn answer_id(m: &Msg) -> Option<u64> {
         Msg::AgentSnapshotDone(x) => x.id,
         Msg::AgentStatDone(x) => x.id,
         Msg::AgentReadDone(x) => x.id,
+        Msg::AgentCustomizeDone(x) => x.id,
         Msg::Error(x) => x.id,
         _ => return None,
     })
@@ -237,6 +238,15 @@ impl RemoteAgentHost {
     pub fn scan(&self, tag: &str) -> Result<String, String> {
         match self.call(|id| msg::AgentScan { id, tag: tag.to_string() }.into(), Duration::from_secs(30))? {
             Msg::AgentScanDone(d) => Ok(d.json),
+            m => Err(format!("unexpected answer {}", m.name())),
+        }
+    }
+
+    /// One request of the Agent Customizations view (JSON in, JSON out; see
+    /// `ferrum_agent::customize::ops`). Blocking: a CLI command may take minutes.
+    pub fn customize(&self, json: &str, timeout: Duration) -> Result<String, String> {
+        match self.call(|id| msg::AgentCustomize { id, json: json.to_string() }.into(), timeout)? {
+            Msg::AgentCustomizeDone(d) => Ok(d.json),
             m => Err(format!("unexpected answer {}", m.name())),
         }
     }

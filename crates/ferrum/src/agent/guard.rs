@@ -118,7 +118,8 @@ pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) => {
             let l = wb.agent.settings.claude_options(id).limits;
             let limits = l.user_settings_only && l.no_hooks;
-            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}", l.user_settings_only, l.no_hooks))
+            // the project MCP servers the user turned on are part of the decision
+            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}{}", l.user_settings_only, l.no_hooks, super::customize::gate_tag(wb)))
         }
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. }) => (Family::CodexBridge, "codex-bridge".to_string()),
         _ if id == "claude-code" => (Family::ClaudeAdapter, "claude-adapter".to_string()),
@@ -427,6 +428,14 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     let key = cfg.key;
     let r2 = root.clone();
     let (message, mut summary) = gate_summary(&name, family, &cfg, verified);
+    if matches!(family, Family::ClaudeBridge { limits: true })
+        && let Some(l) = super::customize::gate_line(wb)
+    {
+        summary.details.push(crate::modal::DetailRow::para(l.clone()));
+        if summary.bullets.len() < 3 {
+            summary.bullets.push((l, crate::modal::Tone::Normal));
+        }
+    }
     if !program.is_empty() {
         summary.details.push(crate::modal::DetailRow::para(program.clone()));
     }

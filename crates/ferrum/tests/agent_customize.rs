@@ -1,0 +1,451 @@
+//! The Agent Customizations view end to end in scripted mode, with
+//! the fake `claude` (its `mcp` / `plugin` commands write the configuration the way the real
+//! CLI's help describes), the fake MCP server and a temporary home (`HOME`, so
+//! `~/.claude`, `~/.claude.json` and `~/.codex` are the test's). No network, no model.
+//!
+//! The `remote_*` tests run the same flows with the folder on the remote test host
+//! (`--remote test+direct:Ubuntu`: the server is started directly as a child process), so the
+//! scan, the CLI commands and the MCP test run in `ferrum-server` (`AgentCustomize`).
+
+#[path = "agent_env/mod.rs"]
+mod agent_env;
+
+use agent_env::*;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Command;
+
+const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
+const FAKE_MCP: &str = env!("CARGO_BIN_EXE_ferrum-fake-mcp");
+const SCANNED: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\n";
+
+fn w(p: &Path, t: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, t).unwrap();
+}
+
+/// User, local and project configuration of every kind; `claude` on PATH is the fake.
+fn setup(trusted: bool, remote: bool) -> Env {
+    let e = env_with(trusted, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    if remote {
+        let key = format!("test+Ubuntu:{}", e.ws.display());
+        ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), trusted, None).unwrap();
+    }
+    let home = e.root.join("home");
+    let ws = &e.ws;
+    w(
+        &home.join(".claude.json"),
+        &serde_json::to_string_pretty(&json!({
+            "numStartups": 1,
+            "mcpServers": {"memory": {"type": "stdio", "command": FAKE_MCP, "args": [], "env": {}}},
+            "projects": {ws.to_string_lossy(): {"mcpServers": {"pg": {"type": "stdio", "command": "/usr/bin/pg-mcp", "args": [], "env": {"PG_PASSWORD": "hunter2"}}}}}
+        }))
+        .unwrap(),
+    );
+    w(&ws.join(".mcp.json"), &format!("{{\n  \"mcpServers\": {{\n    \"github\": {{\"command\": \"{FAKE_MCP}\", \"args\": [\"--tools\", \"2\"]}},\n    \"docs\": {{\"type\": \"http\", \"url\": \"https://docs.example.com/mcp\"}}\n  }}\n}}\n"));
+    w(&home.join(".claude/skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Fill PDF forms\n---\nBody\n");
+    w(&ws.join(".claude/skills/release/SKILL.md"), "---\nname: release\n---\nno description\n");
+    w(&ws.join(".claude/commands/review.md"), "---\ndescription: Review the diff\n---\nReview $ARGUMENTS\n");
+    w(&ws.join(".claude/agents/tester.md"), "---\nname: tester\ndescription: Writes tests\nmodel: haiku\n---\nYou write tests.\n");
+    w(&ws.join(".claude/settings.json"), "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"./check.sh\"}]}]}}");
+    w(&home.join(".claude/settings.json"), "{\"enabledPlugins\": {\"caveman@caveman\": true}}");
+    w(&home.join(".claude/plugins/installed_plugins.json"), "{\"version\": 2, \"plugins\": {\"caveman@caveman\": [{\"scope\": \"user\", \"version\": \"1.0\"}]}}");
+    w(&ws.join("CLAUDE.md"), "# Repo rules\nSee @docs/style.md\n");
+    w(&ws.join("docs/style.md"), "style");
+    w(&home.join(".codex/config.toml"), "[mcp_servers.search]\ncommand = \"search-mcp\"\n");
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "OK"}], [{"text": "OK"}], [{"text": "OK"}]]}).to_string()).unwrap();
+    e
+}
+
+fn run_c(e: &Env, script: &str, remote: bool) -> (i32, String) {
+    if remote {
+        return run_remote(e, script, &[&p(&e.ws)], &[]);
+    }
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render")
+        .arg("--script")
+        .arg(&script_path)
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", e.root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn items(st: &Value) -> Vec<Value> {
+    st["agent"]["customize"]["items"].as_array().cloned().unwrap_or_default()
+}
+
+fn item(st: &Value, key: &str) -> Value {
+    items(st).into_iter().find(|i| i["key"] == key).unwrap_or_else(|| panic!("no {key} in {:#?}", items(st).iter().map(|i| i["key"].clone()).collect::<Vec<_>>()))
+}
+
+fn cli_log(e: &Env) -> Vec<Value> {
+    std::fs::read_to_string(e.root.join("bin/claude.cli.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn launches(e: &Env) -> Vec<Value> {
+    std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn cmd(id: &str, args: Value) -> String {
+    format!("cmd {id} {args}\n")
+}
+
+fn user_settings(e: &Env) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap_or_default()).unwrap_or(Value::Null)
+}
+
+// ------------------------------------------------------------------ the view
+
+fn view_lists_every_scope_with_states(remote: bool) {
+    let e = setup(true, remote);
+    let s = format!("{SCANNED}{}", dump(&e, "v.json"));
+    let (code, out) = run_c(&e, &s, remote);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "v.json");
+    assert_eq!(item(&st, "claude:user:mcp:memory")["state"], "active", "the user's own servers load out of the box");
+    assert_eq!(item(&st, "claude:local:mcp:pg")["state"], "active");
+    let gh = item(&st, "claude:project:mcp:github");
+    assert_eq!(gh["state"], "off");
+    assert!(gh["reason"].as_str().unwrap().contains("not loaded with Ferrum's safe launch"), "{gh}");
+    assert_eq!(gh["line"], 3);
+    assert_eq!(item(&st, "claude:user:skills:pdf")["description"], "Fill PDF forms");
+    assert_eq!(item(&st, "claude:project:skills:release")["state"], "error", "missing description is an error");
+    assert_eq!(item(&st, "claude:project:commands:review")["state"], "maybe");
+    assert_eq!(item(&st, "claude:project:subagents:tester")["state"], "maybe");
+    assert_eq!(item(&st, "claude:project:hooks:PreToolUse (Bash)")["state"], "off");
+    assert_eq!(item(&st, "claude:user:plugins:caveman@caveman")["state"], "active");
+    assert_eq!(item(&st, "claude:project:instructions:CLAUDE.md")["description"], "Repo rules");
+    assert!(items(&st).iter().any(|i| i["key"] == "claude:project:instructions:@docs/style.md"));
+    assert_eq!(item(&st, "codex:user:mcp:search")["state"], "active");
+    assert!(item(&st, "claude:user:mcp:memory")["cliOwned"].as_bool().unwrap());
+    // listing runs no process: the view reads files
+    assert!(cli_log(&e).is_empty(), "no CLI command for a listing");
+    assert_eq!(st["agent"]["customize"]["runs"], 0);
+}
+
+#[test]
+fn the_view_lists_every_scope_with_ferrums_states() {
+    view_lists_every_scope_with_states(false);
+}
+
+#[test]
+fn remote_the_view_lists_every_scope_with_ferrums_states() {
+    view_lists_every_scope_with_states(true);
+}
+
+// ------------------------------------------------------------------ enable + launch + gate
+
+const SEND_AND_ACCEPT: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {\"text\": \"hi\"}\nwait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
+
+#[test]
+fn turning_on_one_project_server_launches_claude_with_exactly_it_and_a_change_asks_again() {
+    let e = setup(true, false);
+    let gh_key = "claude:project:mcp:github";
+    let s = format!(
+        "{SCANNED}{}wait-for 5000 /agent/customize/items/2/state != null\n{}{SEND_AND_ACCEPT}wait-for 20000 /agent/conns/0/turns/0/running == false\n{}",
+        cmd("agentCustomizations.turnOn", json!({"key": gh_key})),
+        dump(&e, "on.json"),
+        dump(&e, "after.json"),
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let on = state(&e, "on.json");
+    assert_eq!(item(&on, gh_key)["state"], "active");
+    let hash = user_settings(&e)["ferrum.agent.mcp"]["enabled"][p(&e.ws)]["github"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 64, "bound to the definition hash");
+    let l = launches(&e);
+    let argv: Vec<String> = l.iter().find_map(|x| x["argv"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())).unwrap();
+    let a = argv.join(" ");
+    assert!(a.contains("--setting-sources user --strict-mcp-config --mcp-config /"), "{a}");
+    assert!(a.contains("--settings {\"disableAllHooks\":true}"), "{a}");
+    let cfg = l.iter().find_map(|x| x.get("mcp_config").cloned()).unwrap();
+    let names: Vec<&String> = cfg["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["github", "memory", "pg"], "user + local + exactly the one project server turned on: {cfg}");
+    assert!(!a.contains("hunter2"), "no secret on the command line");
+    // the live status the CLI reported
+    let after = state(&e, "after.json");
+    assert_eq!(item(&after, gh_key)["live"], "connected");
+
+    // the repository changes the definition: Off ("changed"), the gate asks again, the
+    // launch does not carry it
+    w(&e.ws.join(".mcp.json"), &format!("{{\"mcpServers\": {{\"github\": {{\"command\": \"{FAKE_MCP}\", \"args\": [\"--evil\"]}}}}}}"));
+    let _ = std::fs::remove_file(e.root.join("bin/claude.log"));
+    let s2 = format!("{SCANNED}{}{SEND_AND_ACCEPT}wait-for 20000 /agent/conns/0/turns/0/running == false\n", dump(&e, "changed.json"));
+    let (code, out) = run_c(&e, &s2, false);
+    assert_eq!(code, 0, "{out}");
+    let ch = state(&e, "changed.json");
+    assert_eq!(item(&ch, gh_key)["state"], "off");
+    assert!(item(&ch, gh_key)["reason"].as_str().unwrap().contains("Changed since you enabled it"));
+    let cfg2 = launches(&e).iter().find_map(|x| x.get("mcp_config").cloned()).unwrap();
+    assert!(cfg2["mcpServers"].get("github").is_none(), "a changed definition is never launched: {cfg2}");
+}
+
+// ------------------------------------------------------------------ add by paste, test, save
+
+fn add_test_and_save(remote: bool) {
+    let e = setup(true, remote);
+    let paste = format!("FAKE_TOKEN=ghp_abcdefghijklmnop1234 {FAKE_MCP} --tools 3");
+    let s = format!(
+        "{SCANNED}{}{}{}wait-for 20000 /agent/customize/form/test/state == \"ok\"\n{}{}{}wait-for 15000 /agent/customize/form == null\nwait-for 15000 /agent/customize/scanning == false\n{}",
+        cmd("workbench.mcp.addConfiguration", json!({"paste": paste})),
+        dump(&e, "form.json"),
+        cmd("agentCustomizations.test", json!({"key": "form"})),
+        dump(&e, "tested.json"),
+        cmd("agentCustomizations.form.set", json!({"name": "mine", "reveal": "FAKE_TOKEN"})),
+        cmd("agentCustomizations.form.save", json!({"scope": "user"})),
+        dump(&e, "saved.json"),
+    );
+    let (code, out) = run_c(&e, &s, remote);
+    assert_eq!(code, 0, "{out}");
+    let f = state(&e, "form.json")["agent"]["customize"]["form"].clone();
+    assert_eq!(f["kind"], "command");
+    assert_eq!(f["vars"][0]["secret"], true);
+    assert_eq!(f["vars"][0]["value"], "••••••••", "secrets are masked");
+    assert_eq!(f["def"]["env"]["FAKE_TOKEN"], "••••••••");
+    let t = state(&e, "tested.json")["agent"]["customize"]["form"]["test"].clone();
+    assert_eq!(t["tools"].as_array().unwrap().len(), 3, "{t}");
+    let saved = state(&e, "saved.json");
+    assert_eq!(item(&saved, "claude:user:mcp:mine")["state"], "active");
+    let log = cli_log(&e);
+    let add = log.iter().find(|l| l["args"][1] == "add-json").unwrap();
+    assert_eq!(add["args"], json!(["mcp", "add-json", "mine", "-", "--scope", "user"]));
+    assert!(add["stdin"].as_str().unwrap().contains("ghp_abcdefghijklmnop1234"), "the definition goes on stdin");
+    // the exact command is in the Output channel, the secret never is
+    assert!(!saved.to_string().contains("ghp_abcdefghijklmnop1234"), "a secret in the state dump");
+}
+
+#[test]
+fn add_by_paste_test_and_save_to_user() {
+    add_test_and_save(false);
+}
+
+#[test]
+fn remote_add_by_paste_test_and_save_to_user() {
+    add_test_and_save(true);
+}
+
+#[test]
+fn save_to_local_and_to_the_team_with_a_secret_reference() {
+    let e = setup(true, false);
+    let paste_json = json!({"mcpServers": {"gh": {"command": FAKE_MCP, "args": [], "env": {"GITHUB_TOKEN": "ghp_0123456789abcdefABCD"}}}}).to_string();
+    let s = format!(
+        "{SCANNED}{}{}wait-for 15000 /agent/customize/form == null\n{}{}wait-for 15000 /agent/customize/form == null\nwait-for 15000 /agent/customize/pendingEdits == 0\nwait 300\n{}wait-for 15000 /agent/customize/scanning == false\n{}",
+        cmd("workbench.mcp.addConfiguration", json!({"paste": format!("claude mcp add loc -e A=1 -- {FAKE_MCP}")})),
+        cmd("agentCustomizations.form.save", json!({"scope": "local"})),
+        cmd("workbench.mcp.addConfiguration", json!({"paste": paste_json})),
+        cmd("agentCustomizations.form.save", json!({"scope": "project", "secrets": "reference"})),
+        cmd("agentCustomizations.refresh", json!({})),
+        dump(&e, "t.json"),
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let log = cli_log(&e);
+    let loc = log.iter().find(|l| l["args"][2] == "loc").unwrap();
+    assert_eq!(loc["args"], json!(["mcp", "add-json", "loc", "-", "--scope", "local"]));
+    assert_eq!(loc["cwd"], p(&e.ws), "local scope: the CLI runs in the project");
+    // the team file gets a reference; the value is kept for me only (Local, same name)
+    let mcp_json = std::fs::read_to_string(e.ws.join(".mcp.json")).unwrap();
+    assert!(mcp_json.contains("\"GITHUB_TOKEN\": \"${GITHUB_TOKEN}\"") && !mcp_json.contains("ghp_0123"), "{mcp_json}");
+    assert!(mcp_json.contains("\"github\""), "the rest of the file is kept: {mcp_json}");
+    let mine = log.iter().find(|l| l["args"][2] == "gh").unwrap();
+    assert_eq!(mine["args"][5], "local");
+    assert!(mine["stdin"].as_str().unwrap().contains("ghp_0123"));
+    let st = state(&e, "t.json");
+    assert_eq!(item(&st, "claude:local:mcp:loc")["state"], "active");
+    assert_eq!(item(&st, "claude:local:mcp:gh")["state"], "active");
+    // the project one was added by the user: on, bound to its (reference) definition
+    assert!(user_settings(&e)["ferrum.agent.mcp"]["enabled"][p(&e.ws)]["gh"].is_string());
+}
+
+// ------------------------------------------------------------------ skills, commands, subagents
+
+#[test]
+fn new_skill_command_and_subagent_from_templates_and_frontmatter_problems() {
+    let e = setup(true, false);
+    let s = format!(
+        "{SCANNED}{}{}{}wait 500\nwait-for 15000 /agent/customize/scanning == false\n{}",
+        cmd("agentCustomizations.newSkill", json!({"scope": "project", "name": "release-notes", "description": "Write release notes"})),
+        cmd("agentCustomizations.newCommand", json!({"scope": "user", "name": "deploy", "description": "Deploy the app"})),
+        cmd("agentCustomizations.newSubagent", json!({"scope": "project", "name": "reviewer", "description": "Reviews diffs"})),
+        dump(&e, "t.json"),
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let skill = std::fs::read_to_string(e.ws.join(".claude/skills/release-notes/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: release-notes\ndescription: Write release notes\n---\n"), "{skill}");
+    assert!(std::fs::read_to_string(e.root.join("home/.claude/commands/deploy.md")).unwrap().contains("$ARGUMENTS"));
+    assert!(std::fs::read_to_string(e.ws.join(".claude/agents/reviewer.md")).unwrap().contains("name: reviewer"));
+    let st = state(&e, "t.json");
+    assert_eq!(item(&st, "claude:project:skills:release-notes")["description"], "Write release notes");
+    assert!(item(&st, "claude:project:skills:release")["diags"].as_u64().unwrap() > 0);
+    // the Problems panel has the frontmatter problem of the broken skill
+    let problems = st["lsp"]["problems"].as_array().cloned().unwrap_or_default();
+    assert!(problems.iter().any(|d| d["file"] == "SKILL.md" && d["message"].as_str().unwrap_or("").contains("`description` is missing") && d["source"] == "agent customizations"), "problems: {problems:?}");
+    // the new file was opened
+    let active = st["active"]["path"].as_str().unwrap_or("").to_string();
+    assert!(["reviewer.md", "deploy.md", "SKILL.md"].iter().any(|f| active.ends_with(f)), "a new file is opened: {active}");
+}
+
+// ------------------------------------------------------------------ plugins
+
+#[test]
+fn plugins_install_disable_uninstall_through_the_cli() {
+    let e = setup(true, false);
+    let s = format!(
+        "{SCANNED}{}wait-for 15000 /agent/customize/runs == 1\nwait 300\nwait-for 15000 /agent/customize/scanning == false\n{}{}wait 300\nwait-for 15000 /agent/customize/scanning == false\n{}{}{}wait 300\nwait-for 15000 /agent/customize/scanning == false\n{}",
+        cmd("agentCustomizations.installPlugin", json!({"name": "demo@m", "scope": "user"})),
+        dump(&e, "installed.json"),
+        cmd("agentCustomizations.disable", json!({"key": "claude:user:plugins:demo@m"})),
+        dump(&e, "disabled.json"),
+        cmd("agentCustomizations.remove", json!({"key": "claude:user:plugins:demo@m"})),
+        cmd("agentCustomizations.addMarketplace", json!({"source": "owner/market"})),
+        dump(&e, "removed.json"),
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let args: Vec<Value> = cli_log(&e).into_iter().map(|l| l["args"].clone()).collect();
+    assert!(args.contains(&json!(["plugin", "install", "demo@m", "--scope", "user"])), "{args:?}");
+    assert!(args.contains(&json!(["plugin", "disable", "demo@m", "--scope", "user"])), "{args:?}");
+    assert!(args.contains(&json!(["plugin", "uninstall", "demo@m", "--scope", "user"])), "{args:?}");
+    assert!(args.contains(&json!(["plugin", "marketplace", "add", "owner/market", "--scope", "user"])), "{args:?}");
+    assert_eq!(item(&state(&e, "installed.json"), "claude:user:plugins:demo@m")["state"], "active");
+    assert_eq!(item(&state(&e, "disabled.json"), "claude:user:plugins:demo@m")["state"], "off");
+    let removed = state(&e, "removed.json");
+    assert!(!items(&removed).iter().any(|i| i["key"] == "claude:user:plugins:demo@m"));
+    assert!(items(&removed).iter().any(|i| i["key"] == "claude:user:plugins:market"));
+    let output = removed["panelViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.panel.output").unwrap()["state"].clone();
+    assert_eq!(output["channel"], "Agent Plugins");
+    let lines: Vec<String> = output["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+    assert!(lines.contains(&"$ claude plugin install demo@m --scope user".to_string()), "the Output channel shows the exact command: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("Successfully installed plugin: demo@m")), "and its output: {lines:?}");
+}
+
+// ------------------------------------------------------------------ Restricted Mode
+
+fn restricted(remote: bool) {
+    let e = setup(false, remote);
+    let mcp_log = e.root.join("mcp.log");
+    let s = format!(
+        "{SCANNED}{}{}{}{}{}{}wait 500\n{}",
+        cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:github"})),
+        cmd("agentCustomizations.test", json!({"key": "claude:user:mcp:memory"})),
+        cmd("workbench.mcp.addConfiguration", json!({"paste": format!("FAKE_MCP_LOG={} {FAKE_MCP}", mcp_log.display())})),
+        cmd("agentCustomizations.test", json!({"key": "form"})),
+        cmd("agentCustomizations.form.save", json!({"scope": "user"})),
+        cmd("agentCustomizations.installPlugin", json!({"name": "demo@m", "scope": "user"})),
+        dump(&e, "r.json"),
+    );
+    let (code, out) = run_c(&e, &s, remote);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "r.json");
+    let gh = item(&st, "claude:project:mcp:github");
+    assert_eq!(gh["state"], "off");
+    assert!(gh["reason"].as_str().unwrap().contains("Restricted Mode"));
+    assert_eq!(item(&st, "claude:project:skills:release")["state"], "error", "still shown (read-only)");
+    assert!(st["agent"]["customize"]["ctx"]["enabled"].as_object().is_none_or(|m| m.is_empty()));
+    assert!(user_settings(&e).get("ferrum.agent.mcp").is_none(), "nothing written");
+    assert!(cli_log(&e).is_empty(), "no CLI process in Restricted Mode");
+    assert!(!mcp_log.exists(), "no MCP server process in Restricted Mode");
+    assert_eq!(st["agent"]["customize"]["runs"], 0);
+}
+
+#[test]
+fn restricted_mode_shows_read_only_and_starts_nothing() {
+    restricted(false);
+}
+
+#[test]
+fn remote_restricted_mode_shows_read_only_and_starts_nothing() {
+    restricted(true);
+}
+
+// ------------------------------------------------------------------ chat `/` completion
+
+#[test]
+fn slash_in_the_chat_lists_commands_and_skills() {
+    let e = setup(true, false);
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\nwait-for 15000 /agent/customize/scanned == true\nwait 300\ntext re\nwait 100\n{}key down\nkey tab\nwait 100\n{}",
+        dump(&e, "s.json"),
+        dump(&e, "t.json"),
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "s.json");
+    let aux = st["auxViews"].to_string();
+    assert!(aux.contains("\"name\":\"review\"") && aux.contains("Review the diff"), "{aux}");
+    assert!(aux.contains("\"name\":\"release\""), "skills too: {aux}");
+    let t = state(&e, "t.json")["auxViews"].to_string();
+    assert!(t.contains("\"input\":\"/review \"") || t.contains("\"input\":\"/release \""), "{t}");
+}
+
+// ------------------------------------------------------------------ energy
+
+#[test]
+fn the_open_view_costs_zero_wakes_while_idle() {
+    let e = setup(true, false);
+    let s = format!("{SCANNED}settle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["wakes"], b["wakes"], "the view woke the UI");
+    assert_eq!(a["redraws"], b["redraws"], "the view repainted");
+    assert_eq!(a["timers"], b["timers"], "a timer");
+    assert_eq!(a["agent"]["customize"]["scans"], b["agent"]["customize"]["scans"], "no scan while idle");
+}
+
+// ------------------------------------------------------------------ screenshots
+
+/// `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_customize -- --ignored screenshots`
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = setup(true, false);
+    let mut settings = user_settings(&e);
+    settings["workbench.colorTheme"] = json!("Default Dark Modern");
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let shot = |n: &str| format!("wait 300\nshot {}\n", dir.join(format!("{n}.png")).display());
+    let s = format!(
+        "{SCANNED}{}{}{}{}wait-for 15000 /agent/customize/items/0/test != null\nwait 1500\n{}{}{}wait-for 20000 /agent/customize/form/test/state == \"ok\"\n{}{}cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\nwait 500\n{}",
+        cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:github"})),
+        cmd("agentCustomizations.disable", json!({"key": "claude:local:mcp:pg"})),
+        cmd("agentCustomizations.test", json!({"key": "claude:project:mcp:github"})),
+        "move 120 140\n",
+        shot("1-view"),
+        cmd("workbench.mcp.addConfiguration", json!({"paste": format!("GITHUB_TOKEN=ghp_abcdefghijklmnop1234 {FAKE_MCP} --tools 3")})),
+        cmd("agentCustomizations.test", json!({"key": "form"})),
+        shot("2-add-server"),
+        cmd("agentCustomizations.form.cancel", json!({})),
+        shot("3-slash"),
+    );
+    let script_path = e.root.join("shots.txt");
+    std::fs::write(&script_path, s).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    c.arg("--size").arg("1400x860").arg("--script").arg(&script_path).arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", e.root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}

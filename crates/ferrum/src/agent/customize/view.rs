@@ -1,0 +1,983 @@
+//! The "AGENT CUSTOMIZATIONS" side bar view: a filter box and a Show selector, the
+//! Restricted Mode banner, the Add MCP Server form, then one collapsible section per kind
+//! (MCP Servers, Skills, Plugins, Commands, Subagents, Hooks, Instructions) with each item's
+//! agent, scope and state, inline actions on hover and a context menu — styled like the
+//! Extensions and Source Control views.
+
+use super::{Custom, Form, Show, TestState, rows};
+use crate::icons::{self, Icon};
+use crate::keymap::ContextKeys;
+use crate::menu::MenuEntry;
+use crate::view_kit::{self, Glyph};
+use crate::workbench::Workbench;
+use crate::workbench::views::SidebarView;
+use ferrum_agent::customize::{Agent, Item, Scope, Section, State};
+use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
+use serde_json::{Value, json};
+use std::any::Any;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    TurnOn,
+    TurnOff,
+    Disable,
+    Enable,
+    Test,
+    Open,
+    More,
+}
+
+impl Act {
+    fn command(self) -> &'static str {
+        match self {
+            Act::TurnOn => "agentCustomizations.turnOn",
+            Act::TurnOff => "agentCustomizations.turnOff",
+            Act::Disable => "agentCustomizations.disable",
+            Act::Enable => "agentCustomizations.enable",
+            Act::Test => "agentCustomizations.test",
+            Act::Open => "agentCustomizations.open",
+            Act::More => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Filter,
+    Name,
+    Target,
+    Args,
+    Var,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    Field(Field),
+    ShowPick,
+    Trust,
+    Header(Section),
+    HeaderAdd(Section),
+    Row(usize),
+    RowAct(usize, Act),
+    FormAgent,
+    FormTest,
+    FormSave,
+    FormCancel,
+    VarReveal(usize),
+    VarRemove(usize),
+}
+
+#[derive(Clone, Debug)]
+enum Row {
+    Header(Section, usize),
+    Item(Item, State),
+    /// The reason / test result under the selected item.
+    Detail(String, Color),
+    Empty(&'static str),
+}
+
+pub struct CustomView {
+    filter: TextInput,
+    name: TextInput,
+    target: TextInput,
+    args: TextInput,
+    var: TextInput,
+    focus: Option<Field>,
+    form_rev: u64,
+    collapsed: Vec<Section>,
+    selected: Option<String>,
+    hover: Option<Hit>,
+    hits: Vec<(Rect, Hit)>,
+    list_rect: Rect,
+    scroll: f32,
+    scrollbar: Scrollbar,
+    row_h: f32,
+    rows_len: usize,
+    /// Selectable rows in order (keys / headers) for the keyboard.
+    order: Vec<Hit>,
+    focused: bool,
+}
+
+impl CustomView {
+    pub fn new() -> CustomView {
+        CustomView {
+            filter: TextInput::new().with_placeholder("Filter (e.g. github, skill, hook)"),
+            name: TextInput::new().with_placeholder("name"),
+            target: TextInput::new().with_placeholder("command or URL"),
+            args: TextInput::new().with_placeholder("arguments"),
+            var: TextInput::new().with_placeholder("add KEY=value"),
+            focus: None,
+            form_rev: 0,
+            collapsed: Vec::new(),
+            selected: None,
+            hover: None,
+            hits: Vec::new(),
+            list_rect: Rect::ZERO,
+            scroll: 0.0,
+            scrollbar: Scrollbar::vertical(),
+            row_h: 22.0,
+            rows_len: 0,
+            order: Vec::new(),
+            focused: false,
+        }
+    }
+
+    fn input(&mut self, f: Field) -> &mut TextInput {
+        match f {
+            Field::Filter => &mut self.filter,
+            Field::Name => &mut self.name,
+            Field::Target => &mut self.target,
+            Field::Args => &mut self.args,
+            Field::Var => &mut self.var,
+        }
+    }
+
+    fn set_focus(&mut self, f: Option<Field>) {
+        for x in [Field::Filter, Field::Name, Field::Target, Field::Args, Field::Var] {
+            let on = Some(x) == f;
+            self.input(x).set_focused(on);
+        }
+        self.focus = f;
+    }
+
+    fn sync_form(&mut self, c: &Custom) {
+        let Some(f) = &c.form else {
+            self.form_rev = 0;
+            return;
+        };
+        if f.rev != self.form_rev {
+            self.form_rev = f.rev;
+            self.name.set_text(f.name.clone());
+            self.target.set_text(f.target());
+            self.args.set_text(f.args_text());
+        }
+    }
+
+    fn build_rows(&self, wb: &Workbench) -> Vec<Row> {
+        let all = rows(wb);
+        let live = super::live(wb, Agent::Claude);
+        let mut out = Vec::new();
+        for sec in Section::ALL {
+            let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
+            out.push(Row::Header(sec, items.len()));
+            if self.collapsed.contains(&sec) {
+                continue;
+            }
+            if items.is_empty() {
+                out.push(Row::Empty(match sec {
+                    Section::Mcp => "No MCP servers. Add one with +.",
+                    Section::Skills => "No skills. Create one with +.",
+                    Section::Plugins => "No plugins installed.",
+                    Section::Commands => "No slash commands.",
+                    Section::Subagents => "No subagents.",
+                    Section::Hooks => "No hooks.",
+                    Section::Instructions => "No CLAUDE.md or AGENTS.md.",
+                }));
+            }
+            for (it, st) in items {
+                out.push(Row::Item(it.clone(), st.clone()));
+                if self.selected.as_deref() == Some(&it.key()) {
+                    let th_err = Color::rgb(0xf48771);
+                    if let Some(t) = wb.agent.custom.tests.get(&it.key()) {
+                        let (text, col) = test_text(t);
+                        out.push(Row::Detail(text, col.unwrap_or(Color::rgb(0x9d9d9d))));
+                    }
+                    if let Some((s, e)) = live.get(&it.name).filter(|_| it.section == Section::Mcp && it.agent == Agent::Claude) {
+                        out.push(Row::Detail(format!("Running agent: {s}{}", if e.is_empty() { String::new() } else { format!(" — {e}") }), if s == "failed" { th_err } else { Color::rgb(0x9d9d9d) }));
+                    }
+                    let reason = st.reason();
+                    if !reason.is_empty() {
+                        out.push(Row::Detail(reason.to_string(), if matches!(st, State::Error(_)) { th_err } else { Color::rgb(0x9d9d9d) }));
+                    }
+                    if !it.detail.is_empty() && it.section != Section::Mcp {
+                        out.push(Row::Detail(it.detail.clone(), Color::rgb(0x9d9d9d)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn actions_for(it: &Item, st: &State) -> Vec<Act> {
+        let mut v = Vec::new();
+        match it.section {
+            Section::Mcp => {
+                if it.agent == Agent::Claude && it.scope == Scope::Project {
+                    v.push(if *st == State::Active { Act::TurnOff } else { Act::TurnOn });
+                } else if it.agent == Agent::Claude {
+                    v.push(if *st == State::Disabled { Act::Enable } else { Act::Disable });
+                }
+                if it.mcp.as_ref().is_some_and(|d| d.is_stdio()) {
+                    v.push(Act::Test);
+                }
+            }
+            Section::Plugins if !it.marketplace => v.push(if it.agent_enabled == Some(false) { Act::Enable } else { Act::Disable }),
+            _ => {}
+        }
+        v.push(Act::Open);
+        v.push(Act::More);
+        v
+    }
+
+    fn context_menu(it: &Item, st: &State) -> Vec<MenuEntry> {
+        let a = json!({"key": it.key()});
+        let e = |l: &str, c: &str| MenuEntry::with_args(l, c, a.clone());
+        let mut v = Vec::new();
+        match it.section {
+            Section::Mcp => {
+                if it.agent == Agent::Claude && it.scope == Scope::Project {
+                    v.push(if *st == State::Active { e("Turn Off for This Project", "agentCustomizations.turnOff") } else { e("Turn On for This Project", "agentCustomizations.turnOn") });
+                } else if it.agent == Agent::Claude {
+                    v.push(if *st == State::Disabled { e("Enable", "agentCustomizations.enable") } else { e("Disable", "agentCustomizations.disable") });
+                }
+                if it.mcp.as_ref().is_some_and(|d| d.is_stdio()) {
+                    v.push(e("Test Server", "agentCustomizations.test"));
+                }
+                v.push(MenuEntry::item("Show Output", "agentCustomizations.showOutput"));
+                v.push(MenuEntry::Separator);
+                v.push(e("Open Configuration", "agentCustomizations.open"));
+                v.push(e("Remove Server", "agentCustomizations.remove"));
+            }
+            Section::Skills | Section::Commands | Section::Subagents => {
+                v.push(e("Open", "agentCustomizations.open"));
+                v.push(e("Rename...", "agentCustomizations.rename"));
+                v.push(MenuEntry::Separator);
+                if it.scope == Scope::User {
+                    v.push(e("Copy to Project", "agentCustomizations.copyToProject"));
+                } else {
+                    v.push(e("Copy to User", "agentCustomizations.copyToUser"));
+                }
+                v.push(MenuEntry::Separator);
+                v.push(e("Delete", "agentCustomizations.delete"));
+            }
+            Section::Plugins if it.marketplace => {
+                v.push(e("Update Marketplace", "agentCustomizations.update"));
+                v.push(e("Remove Marketplace", "agentCustomizations.remove"));
+            }
+            Section::Plugins => {
+                v.push(if it.agent_enabled == Some(false) { e("Enable", "agentCustomizations.enable") } else { e("Disable", "agentCustomizations.disable") });
+                v.push(e("Update", "agentCustomizations.update"));
+                v.push(e("Uninstall", "agentCustomizations.remove"));
+                v.push(MenuEntry::Separator);
+                v.push(MenuEntry::item("Show Output", "agentCustomizations.showOutput"));
+            }
+            Section::Hooks | Section::Instructions => v.push(e("Open", "agentCustomizations.open")),
+        }
+        v
+    }
+
+    fn header_add(sec: Section) -> Option<(&'static str, &'static str)> {
+        Some(match sec {
+            Section::Mcp => ("workbench.mcp.addConfiguration", "Add Server..."),
+            Section::Skills => ("agentCustomizations.newSkill", "New Skill..."),
+            Section::Commands => ("agentCustomizations.newCommand", "New Command..."),
+            Section::Subagents => ("agentCustomizations.newSubagent", "New Subagent..."),
+            Section::Plugins => ("agentCustomizations.installPlugin", "Install Plugin..."),
+            Section::Instructions => ("agentCustomizations.createClaudeMd", "Create CLAUDE.md"),
+            Section::Hooks => return None,
+        })
+    }
+}
+
+impl Default for CustomView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn test_text(t: &TestState) -> (String, Option<Color>) {
+    match t {
+        TestState::Running => ("Testing: starting the server and asking for its tools...".into(), None),
+        TestState::Confirm(p) => (format!("Waiting for your answer: the program is inside this folder ({p})"), Some(Color::rgb(0xcca700))),
+        TestState::Done(o) if o.ok => (
+            format!("✓ {} tool{}: {}", o.tools.len(), if o.tools.len() == 1 { "" } else { "s" }, o.tools.iter().map(|t| t.0.as_str()).take(12).collect::<Vec<_>>().join(", ")),
+            Some(Color::rgb(0x73c991)),
+        ),
+        TestState::Done(o) => (format!("✗ Test failed: {}", o.error), Some(Color::rgb(0xf48771))),
+    }
+}
+
+fn state_color(wb: &Workbench, st: &State) -> Color {
+    let th = &wb.theme;
+    match st {
+        State::Active => th.get("testing.iconPassed", Color::rgb(0x73c991)),
+        State::Error(_) => th.error_fg,
+        State::Maybe(_) => th.warning_icon,
+        State::Off(_) | State::Disabled => th.desc_fg,
+    }
+}
+
+fn draw_state(scene: &mut Scene, r: Rect, st: &State, c: Color) {
+    let d = r.w.min(r.h) * 0.5;
+    let cr = Rect::new(r.x + (r.w - d) * 0.5, r.y + (r.h - d) * 0.5, d, d);
+    match st {
+        State::Active => scene.fill_rounded(cr, d * 0.5, c),
+        State::Error(_) => {
+            scene.fill_rounded(cr, d * 0.5, c);
+        }
+        State::Maybe(_) => {
+            scene.border(cr, 1.5, d * 0.5, c);
+            scene.fill_rounded(Rect::new(cr.x, cr.y + d * 0.5, d, d * 0.5), d * 0.25, c);
+        }
+        State::Off(_) => scene.border(cr, 1.2, d * 0.5, c),
+        State::Disabled => {
+            scene.border(cr, 1.2, d * 0.5, c);
+            scene.line(Point::new(cr.x + d * 0.15, cr.bottom() - d * 0.15), Point::new(cr.right() - d * 0.15, cr.y + d * 0.15), 1.2, c);
+        }
+    }
+}
+
+fn act_glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
+    let lw = (s / 14.0).clamp(1.0, 2.0);
+    match act {
+        Act::Open => view_kit::draw_glyph(sc, Glyph::OpenFile, r, c),
+        Act::TurnOn | Act::Enable => {
+            // power: a ring open at the top and a bar through the gap
+            let steps = 14;
+            for i in 0..steps {
+                let a0 = 0.6 + i as f32 * (std::f32::consts::TAU - 1.2) / steps as f32;
+                let a1 = a0 + (std::f32::consts::TAU - 1.2) / steps as f32;
+                sc.line(p(0.3 * a0.sin(), -0.3 * a0.cos()), p(0.3 * a1.sin(), -0.3 * a1.cos()), lw, c);
+            }
+            sc.line(p(0.0, -0.38), p(0.0, -0.04), lw, c);
+        }
+        Act::TurnOff | Act::Disable => {
+            let d = s * 0.6;
+            let cr = Rect::new(cx - d * 0.5, cy - d * 0.5, d, d);
+            sc.border(cr, lw, d * 0.5, c);
+            sc.line(p(-0.2, 0.2), p(0.2, -0.2), lw, c);
+        }
+        Act::Test => {
+            // play
+            sc.line(p(-0.2, -0.3), p(-0.2, 0.3), lw, c);
+            sc.line(p(-0.2, -0.3), p(0.3, 0.0), lw, c);
+            sc.line(p(-0.2, 0.3), p(0.3, 0.0), lw, c);
+        }
+        Act::More => {
+            for x in [-0.24, 0.0, 0.24] {
+                let o = p(x, 0.0);
+                sc.fill_rounded(Rect::new(o.x - lw, o.y - lw, lw * 2.0, lw * 2.0), lw, c);
+            }
+        }
+    }
+}
+
+
+fn shape_clip(scene: &mut Scene, cx: &mut Cx, text: &str, size: f32, col: Color, at: Point, max_w: f32, h: f32) -> f32 {
+    let l = cx.text().shape(text, FontId::UI, size, col);
+    let w = l.width().min(max_w.max(0.0));
+    scene.push_clip(Rect::new(at.x, at.y, max_w.max(0.0), h));
+    scene.draw_text_line(&l, at, h);
+    scene.pop_clip();
+    w
+}
+
+impl SidebarView for CustomView {
+    fn id(&self) -> &'static str {
+        super::VIEW_ID
+    }
+    fn title(&self) -> String {
+        "Agent Customizations".into()
+    }
+    fn icon(&self) -> Icon {
+        Icon::Customize
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn actions(&self) -> Vec<(Icon, &'static str, &'static str)> {
+        vec![(Icon::Add, "workbench.mcp.addConfiguration", "Add MCP Server..."), (Icon::Refresh, "agentCustomizations.refresh", "Refresh"), (Icon::Collapse, "agentCustomizations.show", "Show...")]
+    }
+    fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.set_focus(None);
+        }
+    }
+    fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
+        if focused {
+            keys.set("agentCustomizationsFocus", true);
+            if self.focus.is_some() {
+                keys.set("inputFocus", true);
+            } else {
+                keys.set("listFocus", true);
+            }
+        }
+    }
+    fn on_wake(&mut self, _wb: &mut Workbench, _cx: &mut Cx) -> bool {
+        // answers repaint through `customize::on_wake`
+        false
+    }
+    fn dump_state(&self) -> Value {
+        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len })
+    }
+
+    fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+        self.focused = focused;
+        // first time on screen (or something changed while hidden): scan
+        if wb.agent.custom.dirty && !wb.agent.custom.scanning {
+            super::rescan(wb);
+        }
+        self.sync_form(&wb.agent.custom);
+        self.hits.clear();
+        let m = wb.m;
+        let th = wb.theme.clone();
+        let row_h = m.px(22.0);
+        self.row_h = row_h;
+        let pad = m.px(8.0);
+        let st = view_kit::input_style(&th, &m);
+        for f in [Field::Filter, Field::Name, Field::Target, Field::Args, Field::Var] {
+            self.input(f).style = st;
+        }
+        let mut y = rect.y + m.px(6.0);
+        // ---- filter + Show
+        let show_label = format!("{} \u{25be}", wb.agent.custom.show.name());
+        let sl = cx.text().shape(&show_label, FontId::UI, m.ui_small, th.desc_fg);
+        let show_w = sl.width() + m.px(12.0);
+        let fr = Rect::new(rect.x + pad, y, rect.w - pad * 3.0 - show_w, m.px(24.0));
+        self.filter.paint(scene, cx, fr);
+        self.hits.push((fr, Hit::Field(Field::Filter)));
+        let sr = Rect::new(fr.right() + pad, y, show_w, m.px(24.0));
+        if self.hover == Some(Hit::ShowPick) {
+            scene.fill_rounded(sr, 3.0, th.list_hover_bg);
+        }
+        scene.draw_text_line(&sl, Point::new(sr.x + m.px(6.0), sr.y), sr.h);
+        self.hits.push((sr, Hit::ShowPick));
+        y = fr.bottom() + m.px(6.0);
+        // ---- Restricted Mode
+        let restricted = wb.workspace.is_some() && !wb.is_trusted();
+        if restricted {
+            let text = "Restricted Mode: this folder's customizations are shown read-only. Nothing runs and nothing changes here.";
+            let lines = wrap(cx, text, m.ui_small, rect.w - pad * 3.0);
+            let bh = lines.len() as f32 * m.px(16.0) + m.px(40.0);
+            let br = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, bh);
+            scene.fill_rounded(br, 3.0, th.get("inputValidation.warningBackground", Color::rgb(0x352a05)));
+            scene.border(br, 1.0, 3.0, th.warning_icon);
+            for (i, l) in lines.iter().enumerate() {
+                let s = cx.text().shape(l, FontId::UI, m.ui_small, th.fg);
+                scene.draw_text_line(&s, Point::new(br.x + m.px(8.0), br.y + m.px(4.0) + i as f32 * m.px(16.0)), m.px(16.0));
+            }
+            let b = Rect::new(br.x + m.px(8.0), br.bottom() - m.px(30.0), br.w - m.px(16.0), m.px(24.0));
+            view_kit::paint_button(scene, cx, &th, &m, b, "Trust this folder to use them", self.hover == Some(Hit::Trust), true);
+            self.hits.push((b, Hit::Trust));
+            y = br.bottom() + m.px(6.0);
+        }
+        // ---- the Add MCP Server form
+        if let Some(f) = wb.agent.custom.form.clone() {
+            y = self.paint_form(wb, scene, cx, &f, Rect::new(rect.x, y, rect.w, rect.bottom() - y), restricted);
+        }
+        // ---- the list
+        let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
+        self.list_rect = body;
+        let rows = self.build_rows(wb);
+        self.rows_len = rows.len();
+        self.order = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| match r {
+                Row::Header(s, _) => Some(Hit::Header(*s)),
+                Row::Item(..) => Some(Hit::Row(i)),
+                _ => None,
+            })
+            .collect();
+        let n = rows.len();
+        let content_h = n as f32 * row_h;
+        self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
+        let range = visible_range(self.scroll, body.h, row_h, n, 1);
+        scene.push_clip(body);
+        if wb.agent.custom.inv.is_none() {
+            let msg = wb.agent.custom.error.clone().unwrap_or_else(|| "Looking for MCP servers, skills, plugins...".into());
+            for (i, l) in wrap(cx, &msg, m.ui, body.w - m.px(40.0)).iter().enumerate() {
+                let s = cx.text().shape(l, FontId::UI, m.ui, if wb.agent.custom.error.is_some() { th.error_fg } else { th.desc_fg });
+                scene.draw_text_line(&s, Point::new(body.x + m.px(20.0), body.y + m.px(4.0) + i as f32 * row_h), row_h);
+            }
+            scene.pop_clip();
+            return;
+        }
+        let sel_bg = if focused && self.focus.is_none() { th.list_active_bg } else { th.list_inactive_bg };
+        let busy = wb.agent.custom.busy.clone();
+        let live = super::live(wb, Agent::Claude);
+        for vi in range {
+            let yy = body.y + vi as f32 * row_h - self.scroll;
+            let rr = Rect::new(body.x, yy, body.w - m.px(10.0), row_h);
+            let btn = m.px(20.0);
+            let by = yy + (row_h - btn) * 0.5;
+            match &rows[vi] {
+                Row::Header(sec, count) => {
+                    scene.fill_rect(rr, th.section_header_bg);
+                    let hovered = matches!(self.hover, Some(Hit::Header(s)) | Some(Hit::HeaderAdd(s)) if s == *sec);
+                    let isz = m.px(16.0);
+                    let ic = if self.collapsed.contains(sec) { Icon::ChevronRight } else { Icon::ChevronDown };
+                    icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), yy + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
+                    let title = sec.title().to_uppercase();
+                    let sty = TextStyle::color(th.section_header_fg).bold();
+                    let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
+                    scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
+                    self.hits.push((rr, Hit::Header(*sec)));
+                    let bw = if *count > 0 { view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), yy + row_h * 0.5, *count) } else { 0.0 };
+                    if (hovered || self.focused) && Self::header_add(*sec).is_some() {
+                        let b = Rect::new(rr.right() - m.px(8.0) - bw - m.px(4.0) - btn, by, btn, btn);
+                        view_kit::icon_button(scene, &th, b, self.hover == Some(Hit::HeaderAdd(*sec)), |sc, r, c| icons::draw(sc, Icon::Add, r, c));
+                        self.hits.push((b, Hit::HeaderAdd(*sec)));
+                    }
+                }
+                Row::Empty(t) => {
+                    let s = cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg);
+                    scene.draw_text_line(&s, Point::new(rr.x + m.px(28.0), yy), row_h);
+                }
+                Row::Detail(t, col) => {
+                    shape_clip(scene, cx, t, m.ui_small, *col, Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
+                }
+                Row::Item(it, stt) => {
+                    let key = it.key();
+                    let selected = self.selected.as_deref() == Some(key.as_str());
+                    let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAct(i, _)) if i == vi);
+                    if selected {
+                        scene.fill_rect(rr, sel_bg);
+                        if focused && self.focus.is_none() {
+                            scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                        }
+                    } else if hovered {
+                        scene.fill_rect(rr, th.list_hover_bg);
+                    }
+                    self.hits.push((rr, Hit::Row(vi)));
+                    let col = state_color(wb, stt);
+                    draw_state(scene, Rect::new(rr.x + m.px(20.0), yy, m.px(14.0), row_h), stt, col);
+                    // right side: actions on hover, else agent · scope and the state
+                    let mut right = rr.right() - m.px(4.0);
+                    if hovered || selected {
+                        for act in Self::actions_for(it, stt).into_iter().rev() {
+                            let b = Rect::new(right - btn, by, btn, btn);
+                            view_kit::icon_button(scene, &th, b, self.hover == Some(Hit::RowAct(vi, act)), |sc, r, c| act_glyph(sc, act, r, c));
+                            self.hits.push((b, Hit::RowAct(vi, act)));
+                            right -= btn + m.px(2.0);
+                        }
+                    }
+                    if !(hovered || selected) {
+                        let mut tag = String::new();
+                        if let Some(b) = busy.get(&key) {
+                            tag = format!("{b}...");
+                        } else if let Some(TestState::Done(o)) = wb.agent.custom.tests.get(&key) {
+                            tag = if o.ok { format!("{} tools", o.tools.len()) } else { "Test failed".into() };
+                        } else if let Some((s, _)) = live.get(&it.name).filter(|_| it.section == Section::Mcp && it.agent == Agent::Claude) {
+                            tag = match s.as_str() {
+                                "connected" => "Connected".into(),
+                                "failed" => "Failed".into(),
+                                other => other.to_string(),
+                            };
+                        } else if !matches!(stt, State::Active) {
+                            tag = stt.label().to_string();
+                        }
+                        let scope = format!("{}{}", if it.agent == Agent::Codex { "Codex · " } else { "" }, if it.marketplace { "Marketplace" } else { it.scope.name() });
+                        let sw = cx.text().shape(&scope, FontId::UI, m.ui_small, th.desc_fg).width();
+                        let sx = right - sw - m.px(4.0);
+                        shape_clip(scene, cx, &scope, m.ui_small, th.desc_fg, Point::new(sx, yy), sw + 1.0, row_h);
+                        right = sx - m.px(8.0);
+                        if !tag.is_empty() {
+                            let tcol = if matches!(stt, State::Error(_)) || tag == "Failed" || tag == "Test failed" { th.error_fg } else if tag == "Connected" || tag.ends_with("tools") { state_color(wb, &State::Active) } else { th.desc_fg };
+                            let tw = cx.text().shape(&tag, FontId::UI, m.ui_small, tcol).width();
+                            let tx = right - tw;
+                            shape_clip(scene, cx, &tag, m.ui_small, tcol, Point::new(tx, yy), tw + 1.0, row_h);
+                            right = tx - m.px(8.0);
+                        }
+                    }
+                    let x = rr.x + m.px(40.0);
+                    let fg = if selected && focused && self.focus.is_none() { th.list_active_fg } else { th.sidebar_fg };
+                    let nw = shape_clip(scene, cx, &it.name, m.ui, fg, Point::new(x, yy), right - x, row_h);
+                    let desc = if it.section == Section::Mcp { it.detail.clone() } else { it.description.clone() };
+                    if !desc.is_empty() && x + nw + m.px(8.0) < right {
+                        shape_clip(scene, cx, &desc, m.ui_small, th.desc_fg, Point::new(x + nw + m.px(8.0), yy), right - x - nw - m.px(8.0), row_h);
+                    }
+                }
+            }
+        }
+        scene.pop_clip();
+        let track = Rect::new(body.right() - m.px(10.0), body.y, m.px(10.0), body.h);
+        let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
+        let style = crate::editor::paint_style(&th);
+        self.scrollbar.paint(scene, track, sm, &style);
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        // text fields
+        if let Some(f) = self.focus {
+            match ev {
+                Event::KeyDown { key: Key::Escape, .. } => {
+                    self.set_focus(None);
+                    cx.request_redraw();
+                    return true;
+                }
+                Event::KeyDown { key: Key::Enter, .. } if f == Field::Var => {
+                    let t = self.var.text().to_string();
+                    if !t.trim().is_empty() {
+                        wb.run_command(cx, "agentCustomizations.form.set", &json!({"addVar": t}));
+                        self.var.set_text("");
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                Event::KeyDown { key: Key::Enter, .. } if f != Field::Filter => {
+                    wb.run_command(cx, "agentCustomizations.form.save", &json!({}));
+                    return true;
+                }
+                Event::KeyDown { key: Key::Tab, mods, .. } => {
+                    let order = [Field::Filter, Field::Name, Field::Target, Field::Args, Field::Var];
+                    let have_form = wb.agent.custom.form.is_some();
+                    let i = order.iter().position(|x| *x == f).unwrap_or(0) as i32;
+                    let next = if !have_form { None } else { order.get((i + if mods.shift { -1 } else { 1 }).rem_euclid(5) as usize).copied() };
+                    self.set_focus(next);
+                    cx.request_redraw();
+                    return true;
+                }
+                Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. } => {
+                    let r = self.input(f).event(ev, cx);
+                    if r.changed {
+                        let t = self.input(f).text().to_string();
+                        match f {
+                            Field::Filter => wb.agent.custom.filter = t,
+                            Field::Name => {
+                                if let Some(x) = wb.agent.custom.form.as_mut() {
+                                    x.name = t;
+                                }
+                            }
+                            Field::Target => {
+                                if let Some(x) = wb.agent.custom.form.as_mut() {
+                                    x.set_target(&t);
+                                }
+                            }
+                            Field::Args => {
+                                if let Some(x) = wb.agent.custom.form.as_mut() {
+                                    x.error = x.set_args(&t).err();
+                                }
+                            }
+                            Field::Var => {}
+                        }
+                        cx.request_redraw();
+                    }
+                    return r.handled || r.changed;
+                }
+                _ => {}
+            }
+        }
+        match ev {
+            Event::KeyDown { key, .. } => {
+                let cur = self.order.iter().position(|h| match (h, &self.selected) {
+                    (Hit::Row(i), Some(_)) => self.row_key(wb, *i) == self.selected,
+                    _ => false,
+                });
+                match key {
+                    Key::Down | Key::Up => {
+                        let n = self.order.len() as i64;
+                        if n == 0 {
+                            return false;
+                        }
+                        let d = if *key == Key::Down { 1 } else { -1 };
+                        let i = cur.map(|c| (c as i64 + d).clamp(0, n - 1)).unwrap_or(0) as usize;
+                        if let Some(Hit::Row(r)) = self.order.get(i).copied() {
+                            self.selected = self.row_key(wb, r);
+                        }
+                    }
+                    Key::Enter => {
+                        if let Some(k) = self.selected.clone() {
+                            wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                        }
+                    }
+                    _ => return false,
+                }
+                cx.request_redraw();
+                true
+            }
+            Event::MouseMove { pos, .. } => {
+                let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
+                let h = match h {
+                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Header(_) | Hit::HeaderAdd(_)) if !self.list_rect.contains(*pos) => None,
+                    other => other,
+                };
+                if h != self.hover {
+                    self.hover = h;
+                    cx.request_redraw();
+                }
+                false
+            }
+            Event::MouseLeave => {
+                self.hover = None;
+                cx.request_redraw();
+                false
+            }
+            Event::Scroll { delta, pos, .. } if rect.contains(*pos) => {
+                let max = (self.rows_len as f32 * self.row_h - self.list_rect.h).max(0.0);
+                self.scroll = (self.scroll + delta.y).clamp(0.0, max);
+                cx.request_redraw();
+                true
+            }
+            Event::MouseDown { button, pos, click_count, .. } => {
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Header(_) | Hit::HeaderAdd(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                if *button == MouseButton::Right {
+                    if let Some(Hit::Row(r) | Hit::RowAct(r, _)) = hit
+                        && let Some((it, st)) = self.row_item(wb, r)
+                    {
+                        self.selected = Some(it.key());
+                        wb.open_context_menu(*pos, Self::context_menu(&it, &st));
+                        cx.request_redraw();
+                        return true;
+                    }
+                    return hit.is_some();
+                }
+                if *button != MouseButton::Left {
+                    return hit.is_some();
+                }
+                match hit {
+                    Some(Hit::Field(f)) => {
+                        self.set_focus(Some(f));
+                        let _ = self.input(f).event(ev, cx);
+                    }
+                    Some(h) => {
+                        self.set_focus(None);
+                        self.click(wb, cx, h, *pos, *click_count);
+                    }
+                    None => {
+                        self.set_focus(None);
+                        return false;
+                    }
+                }
+                cx.request_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn wrap(cx: &mut Cx, text: &str, size: f32, w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let t = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if cx.text().shape(&t, FontId::UI, size, Color::rgb(0)).width() > w && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            line = word.to_string();
+        } else {
+            line = t;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+impl CustomView {
+    fn row_item(&self, wb: &Workbench, r: usize) -> Option<(Item, State)> {
+        match self.build_rows(wb).into_iter().nth(r)? {
+            Row::Item(i, s) => Some((i, s)),
+            _ => None,
+        }
+    }
+
+    fn row_key(&self, wb: &Workbench, r: usize) -> Option<String> {
+        self.row_item(wb, r).map(|(i, _)| i.key())
+    }
+
+    fn click(&mut self, wb: &mut Workbench, cx: &mut Cx, h: Hit, pos: Point, clicks: u32) {
+        match h {
+            Hit::ShowPick => {
+                wb.run_command(cx, "agentCustomizations.show", &json!({}));
+            }
+            Hit::Trust => {
+                wb.run_command(cx, "workbench.trust.manage", &json!({}));
+            }
+            Hit::Header(s) => {
+                if let Some(i) = self.collapsed.iter().position(|x| *x == s) {
+                    self.collapsed.remove(i);
+                } else {
+                    self.collapsed.push(s);
+                }
+            }
+            Hit::HeaderAdd(s) => {
+                if let Some((c, _)) = Self::header_add(s) {
+                    wb.run_command(cx, c, &json!({}));
+                }
+            }
+            Hit::Row(r) => {
+                if let Some((it, _)) = self.row_item(wb, r) {
+                    let k = it.key();
+                    if clicks >= 2 {
+                        wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                    }
+                    self.selected = if self.selected.as_deref() == Some(&k) && clicks < 2 { None } else { Some(k) };
+                }
+            }
+            Hit::RowAct(r, act) => {
+                if let Some((it, st)) = self.row_item(wb, r) {
+                    self.selected = Some(it.key());
+                    if act == Act::More {
+                        wb.open_context_menu(pos, Self::context_menu(&it, &st));
+                    } else {
+                        wb.run_command(cx, act.command(), &json!({"key": it.key()}));
+                    }
+                }
+            }
+            Hit::FormAgent => {
+                let next = match wb.agent.custom.form.as_ref().map(|f| f.agent) {
+                    Some(Agent::Claude) => "codex",
+                    _ => "claude",
+                };
+                wb.run_command(cx, "agentCustomizations.form.set", &json!({"agent": next}));
+            }
+            Hit::FormTest => {
+                wb.run_command(cx, "agentCustomizations.test", &json!({"key": "form"}));
+            }
+            Hit::FormSave => {
+                wb.run_command(cx, "agentCustomizations.form.save", &json!({}));
+            }
+            Hit::FormCancel => {
+                wb.run_command(cx, "agentCustomizations.form.cancel", &json!({}));
+            }
+            Hit::VarReveal(i) | Hit::VarRemove(i) => {
+                let Some(k) = wb.agent.custom.form.as_ref().and_then(|f| f.vars().get(i).map(|v| v.0.clone())) else { return };
+                let a = if matches!(h, Hit::VarReveal(_)) { json!({"reveal": k}) } else { json!({"removeVar": k}) };
+                wb.run_command(cx, "agentCustomizations.form.set", &a);
+            }
+            Hit::Field(_) => {}
+        }
+    }
+
+    /// The form; returns the y below it.
+    fn paint_form(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, f: &Form, area: Rect, restricted: bool) -> f32 {
+        let m = wb.m;
+        let th = wb.theme.clone();
+        let pad = m.px(8.0);
+        let lh = m.px(24.0);
+        let gap = m.px(6.0);
+        let x0 = area.x + pad;
+        let w = area.w - pad * 2.0;
+        let label_w = m.px(70.0);
+        let mut y = area.y;
+        // header strip
+        let hr = Rect::new(area.x, y, area.w, m.px(22.0));
+        scene.fill_rect(hr, th.section_header_bg);
+        let title = format!("ADD MCP SERVER{}", if f.queue.is_empty() { String::new() } else { format!(" (1 of {})", f.queue.len() + 1) });
+        let sty = TextStyle::color(th.section_header_fg).bold();
+        let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
+        scene.draw_text_line(&l, Point::new(hr.x + m.px(20.0), hr.y), hr.h);
+        let kind = cx.text().shape(&format!("from {}", f.kind), FontId::UI, m.ui_small, th.desc_fg);
+        scene.draw_text_line(&kind, Point::new(hr.right() - kind.width() - m.px(10.0), hr.y), hr.h);
+        y = hr.bottom() + gap;
+        let label = |scene: &mut Scene, cx: &mut Cx, t: &str, y: f32| {
+            let s = cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg);
+            scene.draw_text_line(&s, Point::new(x0, y), lh);
+        };
+        let fields: Vec<(&str, Field)> = if f.def.is_stdio() { vec![("Name", Field::Name), ("Command", Field::Target), ("Arguments", Field::Args)] } else { vec![("Name", Field::Name), ("URL", Field::Target)] };
+        for (t, fld) in fields {
+            label(scene, cx, t, y);
+            let r = Rect::new(x0 + label_w, y, w - label_w, lh);
+            self.input(fld).paint(scene, cx, r);
+            self.hits.push((r, Hit::Field(fld)));
+            y += lh + gap;
+        }
+        // agent
+        label(scene, cx, "For", y);
+        let ag = format!("{} \u{25be}", f.agent.name());
+        let s = cx.text().shape(&ag, FontId::UI, m.ui, th.fg);
+        let ar = Rect::new(x0 + label_w, y, s.width() + m.px(16.0), lh);
+        scene.fill_rounded(ar, 2.0, if self.hover == Some(Hit::FormAgent) { th.list_hover_bg } else { th.input_bg });
+        scene.border(ar, 1.0, 2.0, th.input_border);
+        scene.draw_text_line(&s, Point::new(ar.x + m.px(8.0), ar.y), lh);
+        self.hits.push((ar, Hit::FormAgent));
+        let tr = cx.text().shape(&format!("transport: {}", f.def.transport()), FontId::UI, m.ui_small, th.desc_fg);
+        scene.draw_text_line(&tr, Point::new(ar.right() + m.px(10.0), y), lh);
+        y += lh + gap;
+        // variables
+        label(scene, cx, if f.def.is_stdio() { "Environment" } else { "Headers" }, y);
+        for (i, (k, v, secret)) in f.vars().iter().enumerate() {
+            let rr = Rect::new(x0 + label_w, y, w - label_w, lh);
+            let text = format!("{k} = {v}");
+            let col = if *secret { th.warning_icon } else { th.fg };
+            shape_clip(scene, cx, &text, m.ui_small + 1.0, col, Point::new(rr.x + m.px(4.0), rr.y), rr.w - m.px(52.0), lh);
+            let b = m.px(20.0);
+            let rm = Rect::new(rr.right() - b, rr.y + (lh - b) * 0.5, b, b);
+            view_kit::icon_button(scene, &th, rm, self.hover == Some(Hit::VarRemove(i)), |sc, r, c| icons::draw(sc, Icon::Close, r, c));
+            self.hits.push((rm, Hit::VarRemove(i)));
+            if *secret {
+                let rv = Rect::new(rm.x - b - m.px(2.0), rm.y, b, b);
+                let revealed = f.revealed.contains(k);
+                view_kit::icon_button(scene, &th, rv, self.hover == Some(Hit::VarReveal(i)), |sc, r, c| {
+                    // an eye (struck through when revealed)
+                    let cxx = r.x + r.w * 0.5;
+                    let cyy = r.y + r.h * 0.5;
+                    let d = r.w * 0.36;
+                    sc.border(Rect::new(cxx - d, cyy - d * 0.55, d * 2.0, d * 1.1), 1.2, d * 0.55, c);
+                    sc.fill_rounded(Rect::new(cxx - d * 0.3, cyy - d * 0.3, d * 0.6, d * 0.6), d * 0.3, c);
+                    if revealed {
+                        sc.line(Point::new(r.x + 2.0, r.bottom() - 2.0), Point::new(r.right() - 2.0, r.y + 2.0), 1.2, c);
+                    }
+                });
+                self.hits.push((rv, Hit::VarReveal(i)));
+            }
+            y += lh;
+        }
+        let vr = Rect::new(x0 + label_w, y, w - label_w, lh);
+        self.var.placeholder = if f.def.is_stdio() { "add KEY=value, Enter".into() } else { "add Header: value, Enter".into() };
+        self.var.paint(scene, cx, vr);
+        self.hits.push((vr, Hit::Field(Field::Var)));
+        y += lh + gap;
+        // test result
+        if let Some(t) = &f.test {
+            let (text, col) = test_text(t);
+            for l in wrap(cx, &text, m.ui_small, w).into_iter().take(3) {
+                let s = cx.text().shape(&l, FontId::UI, m.ui_small, col.unwrap_or(th.desc_fg));
+                scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
+                y += m.px(18.0);
+            }
+            y += m.px(2.0);
+        }
+        if let Some(e) = &f.error {
+            for l in wrap(cx, e, m.ui_small, w).into_iter().take(3) {
+                let s = cx.text().shape(&l, FontId::UI, m.ui_small, th.error_fg);
+                scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
+                y += m.px(18.0);
+            }
+        }
+        if !f.def.literal_secrets().is_empty() {
+            let s = cx.text().shape("Secrets are masked; Team (.mcp.json) gets a ${VAR} reference unless you choose otherwise.", FontId::UI, m.ui_small, th.desc_fg);
+            scene.push_clip(Rect::new(x0, y, w, m.px(18.0)));
+            scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
+            scene.pop_clip();
+            y += m.px(18.0);
+        }
+        // buttons
+        let bw = (w - gap * 2.0) / 3.0;
+        let bh = m.px(26.0);
+        let can_test = f.def.is_stdio() && !restricted && !matches!(f.test, Some(TestState::Running));
+        let tb = Rect::new(x0, y, bw, bh);
+        secondary_button(scene, cx, &th, &m, tb, "Test", self.hover == Some(Hit::FormTest), can_test);
+        self.hits.push((tb, Hit::FormTest));
+        let sb = Rect::new(tb.right() + gap, y, bw, bh);
+        view_kit::paint_button(scene, cx, &th, &m, sb, if f.saving { "Saving..." } else { "Save..." }, self.hover == Some(Hit::FormSave), !restricted && !f.saving);
+        self.hits.push((sb, Hit::FormSave));
+        let cb = Rect::new(sb.right() + gap, y, bw, bh);
+        secondary_button(scene, cx, &th, &m, cb, "Cancel", self.hover == Some(Hit::FormCancel), true);
+        self.hits.push((cb, Hit::FormCancel));
+        y += bh + m.px(10.0);
+        scene.fill_rect(Rect::new(area.x, y - m.px(4.0), area.w, 1.0), th.input_border);
+        y
+    }
+}
+
+fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &crate::workbench::Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
+    let bg = th.get("button.secondaryBackground", Color::rgb(0x3a3d41));
+    let bg = if hover && enabled { th.get("button.secondaryHoverBackground", Color::rgb(0x45494e)) } else { bg };
+    scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+    let fg = th.get("button.secondaryForeground", Color::rgb(0xcccccc));
+    let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { fg } else { fg.fade(0.6) });
+    scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+}
+
+#[allow(dead_code)]
+fn show_name(s: Show) -> &'static str {
+    s.name()
+}

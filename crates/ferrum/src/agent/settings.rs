@@ -23,6 +23,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.claude",
     "ferrum.agent.claude.allowPersistentRules",
     "ferrum.agent.codex.transport",
+    "ferrum.agent.mcp",
 ];
 
 /// How following starts in a new window (the chat header toggle changes it per window).
@@ -122,7 +123,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, allow_persistent_rules: self.claude_allow_persistent_rules }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

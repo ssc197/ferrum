@@ -111,6 +111,8 @@ type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Opt
 
 pub struct ChatView {
     input: TextArea,
+    /// `/` suggestions (slash commands and skills).
+    slash: super::customize::slash::Slash,
     scroll: f32,
     stick_bottom: bool,
     content_h: f32,
@@ -197,6 +199,7 @@ impl ChatView {
             last_frame: 0,
             history: Vec::new(),
             hist_pos: None,
+            slash: Default::default(),
             attachments: Vec::new(),
             card_moved: None,
             card_layout: HashMap::new(),
@@ -745,6 +748,13 @@ impl SidebarView for ChatView {
         style.focus_border = Color::TRANSPARENT;
         self.input.style = style;
         self.input.paint(scene, cx, ta, lh);
+        if self.focus.is_none() {
+            let txt = self.input.text().to_string();
+            self.slash.paint(wb, scene, cx, input_box, &txt);
+        } else {
+            self.slash.shown.clear();
+            self.slash.hits.clear();
+        }
         // toolbar: agent / mode / model pickers, usage, attach, send/stop
         let ty = input_box.bottom() - tool_h;
         let mut tx = input_box.x + m.px(4.0);
@@ -923,6 +933,17 @@ impl SidebarView for ChatView {
                 false
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                if let Some(k) = self.slash.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k) {
+                    self.slash.selected = k;
+                    if let Some(t) = self.slash.accept() {
+                        self.input.set_text(&t);
+                    }
+                    self.slash.shown.clear();
+                    self.slash.hits.clear();
+                    self.input.set_focused(true);
+                    cx.request_redraw();
+                    return true;
+                }
                 let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
                 match hit {
                     Some(i) if self.acts[i].1 == Act::Input => {
@@ -964,6 +985,35 @@ impl SidebarView for ChatView {
                 true
             }
             Event::KeyDown { key, mods, .. } => {
+                // the `/` suggestions take the keys they need while they are open
+                if self.focus.is_none() && !self.welcome_showing && self.slash.open(self.input.text()) {
+                    match key {
+                        Key::Up => {
+                            self.slash.selected = self.slash.selected.saturating_sub(1);
+                            cx.request_redraw();
+                            return true;
+                        }
+                        Key::Down => {
+                            self.slash.selected += 1;
+                            cx.request_redraw();
+                            return true;
+                        }
+                        Key::Tab | Key::Enter if !mods.shift => {
+                            if let Some(t) = self.slash.accept() {
+                                self.input.set_text(&t);
+                            }
+                            self.slash.shown.clear();
+                            cx.request_redraw();
+                            return true;
+                        }
+                        Key::Escape => {
+                            self.slash.dismissed = Some(self.input.text().to_string());
+                            cx.request_redraw();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 let n = self.acts.len();
                 match key {
                     // the welcome has no input box and nothing to stop
@@ -1081,6 +1131,10 @@ impl SidebarView for ChatView {
                 self.input.set_focused(true);
                 let before = self.input.text()[..self.input.cursor()].to_string();
                 self.input.event(ev, cx);
+                if t == "/" && before.is_empty() && wb.agent.custom.inv.is_none() {
+                    // the command and skill files join the agent's own list
+                    super::customize::rescan(wb);
+                }
                 if t == "@" && (before.is_empty() || before.ends_with(char::is_whitespace)) {
                     // `@` opens the file picker; the chosen file becomes an attachment.
                     let mut s = self.input.text().to_string();
@@ -1105,7 +1159,7 @@ impl SidebarView for ChatView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label) })
+        json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

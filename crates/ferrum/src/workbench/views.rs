@@ -151,6 +151,15 @@ pub fn with_panel<R>(
     Some(r)
 }
 
+/// Run `f` on the panel view of concrete type `T`.
+pub fn with_panel_of<T: 'static, R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut T, &mut Workbench) -> R) -> Option<R> {
+    let i = wb.panel.index_of(id)?;
+    let mut v = wb.panel.take(i)?;
+    let r = v.as_any_mut().downcast_mut::<T>().map(|t| f(t, wb));
+    wb.panel.put(i, v);
+    r
+}
+
 /// Run `f` on the sidebar view of concrete type `T` (e.g. the Explorer from a command).
 pub fn with_sidebar_of<T: 'static, R>(
     wb: &mut Workbench,

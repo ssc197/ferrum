@@ -11,6 +11,7 @@
 pub mod attribution;
 pub mod chat;
 pub mod chat_layout;
+pub mod customize;
 pub mod follow;
 pub mod perf;
 pub mod guard;
@@ -252,6 +253,8 @@ pub struct AgentService {
     pub remote: Option<std::sync::Arc<remote::RemoteAgents>>,
     /// Why the remote host's agent service failed, when it did (shown in the chat).
     pub remote_error: Option<String>,
+    /// The Agent Customizations view (`customize`).
+    pub custom: customize::Custom,
 }
 
 /// One agent's detection result: (id, what was found, why it cannot be started here).
@@ -378,6 +381,7 @@ impl Default for AgentService {
             learn_more_opened: 0,
             remote: None,
             remote_error: None,
+            custom: Default::default(),
         }
     }
 }
@@ -426,6 +430,7 @@ pub fn install(wb: &mut Workbench) {
     wb.file_decorations.insert(0, Box::new(follow::AgentFileDecorations::new(wb.agent.decor.clone())));
     wb.add_extension(Box::new(follow::AgentDecorations::new(wb.agent.decor.clone())));
     register_commands(wb);
+    customize::install(wb);
 }
 
 /// User settings changed (or first read): registry, selection.
@@ -690,6 +695,11 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
             let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            // the MCP servers of each `claude`: the user's own and the project servers they
+            // turned on, computed from a fresh scan right before it starts (`customize`)
+            if matches!(bridge, ferrum_agent::bridge::BridgeKind::Claude) {
+                opts.claude.mcp.set_source(customize::mcp_source(wb));
+            }
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
         }
         registry::AgentKind::Acp => {
@@ -1337,7 +1347,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     if !wb.agent.installed {
         return false;
     }
-    let mut visible = false;
+    let mut visible = customize::on_wake(wb, cx);
     if !wb.agent.conns.is_empty() {
         if unavailable_reason(wb).is_some() {
             stop_keeping_message(wb, "agents became unavailable in this window");
@@ -2276,6 +2286,7 @@ pub fn dump(wb: &Workbench) -> Value {
         }),
         "turnsStarted": a.turns_started,
         "send": send::dump(wb),
+        "customize": customize::dump(wb),
         "welcome": welcome::dump(wb),
         "unavailableKind": unavailable(wb).map(|u| u.name()),
         "unsupported": a.unsupported,

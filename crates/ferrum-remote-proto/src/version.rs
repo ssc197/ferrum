@@ -37,7 +37,12 @@
 /// program only as an absolute path outside the folder, and passes only allow-listed
 /// environment variables. A client needs it for agents (an older server: agents are
 /// unavailable in that window, reconnect to update; client and server ship together).
-pub const PROTOCOL_VERSION: u16 = 6;
+/// 7 = agent customizations (additive, behind [`CAP_AGENT_CUSTOMIZE`]): `AgentCustomize` /
+/// `AgentCustomizeDone` on the agent host channel (the Agent Customizations view: scan,
+/// fixed CLI commands, MCP test, private launch files, customization files; a scan is
+/// answered also for an untrusted folder, everything else is refused there). Without it the
+/// view says to reconnect to update the server.
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -66,7 +71,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_LSP_TRUST_ROOTS,
     CAP_AGENTS,
     CAP_AGENT_GUARD,
+    CAP_AGENT_CUSTOMIZE,
 ];
+
+/// The agent host channel answers `AgentCustomize` (protocol 7).
+pub const CAP_AGENT_CUSTOMIZE: &str = "agent-customize";
 
 /// The server enforces its own rules on agent spawns (protocol 6, see [`PROTOCOL_VERSION`]).
 pub const CAP_AGENT_GUARD: &str = "agent-guard";

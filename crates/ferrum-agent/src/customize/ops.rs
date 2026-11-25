@@ -205,6 +205,7 @@ pub enum Request {
     /// A file only this user can read (the `--mcp-config` of a launch): `name` in the
     /// private folder.
     WritePrivate { name: String, text: String },
+    RemovePrivate { name: String },
     CreateFile { path: PathBuf, text: String },
     Rename { from: PathBuf, to: PathBuf },
     Copy { from: PathBuf, to: PathBuf },
@@ -219,6 +220,7 @@ impl Request {
             Request::Cli { cli, stdin } => json!({"op": "cli", "cli": cli.to_json(), "stdin": stdin}),
             Request::McpTest { def, allow_in_workspace, timeout_ms } => json!({"op": "mcpTest", "def": def, "allowInWorkspace": allow_in_workspace, "timeoutMs": timeout_ms}),
             Request::WritePrivate { name, text } => json!({"op": "writePrivate", "name": name, "text": text}),
+            Request::RemovePrivate { name } => json!({"op": "removePrivate", "name": name}),
             Request::CreateFile { path, text } => json!({"op": "createFile", "path": p(path), "text": text}),
             Request::Rename { from, to } => json!({"op": "rename", "from": p(from), "to": p(to)}),
             Request::Copy { from, to } => json!({"op": "copy", "from": p(from), "to": p(to)}),
@@ -234,6 +236,7 @@ impl Request {
             "cli" => Request::Cli { cli: Cli::from_json(v.get("cli")?)?, stdin: s("stdin") },
             "mcpTest" => Request::McpTest { def: v.get("def")?.clone(), allow_in_workspace: v.get("allowInWorkspace").and_then(Value::as_bool).unwrap_or(false), timeout_ms: v.get("timeoutMs").and_then(Value::as_u64).unwrap_or(30_000) },
             "writePrivate" => Request::WritePrivate { name: s("name")?, text: s("text")? },
+            "removePrivate" => Request::RemovePrivate { name: s("name")? },
             "createFile" => Request::CreateFile { path: pb("path")?, text: s("text")? },
             "rename" => Request::Rename { from: pb("from")?, to: pb("to")? },
             "copy" => Request::Copy { from: pb("from")?, to: pb("to")? },
@@ -288,6 +291,10 @@ pub fn serve(env: &Env<'_>, req: &Request) -> Value {
             Ok(p) => json!({"ok": true, "path": p.to_string_lossy()}),
             Err(e) => refused(e),
         },
+        Request::RemovePrivate { name } => {
+            remove_private(&env.private_dir, name);
+            json!({"ok": true})
+        }
         Request::CreateFile { path, text } => match allowed(env, path).and_then(|p| create_file(&p, text)) {
             Ok(()) => json!({"ok": true, "path": path.to_string_lossy()}),
             Err(e) => refused(e),

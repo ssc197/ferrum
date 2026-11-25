@@ -1136,6 +1136,9 @@ impl Workbench {
                     .unwrap_or(Value::Null)
             })
             .collect();
+        let aux_views: Vec<Value> = (0..self.aux.views.len())
+            .map(|i| crate::workbench::views::with_aux(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() })).unwrap_or(Value::Null))
+            .collect();
         let panel_views: Vec<Value> = (0..self.panel.views.len())
             .map(|i| {
                 crate::workbench::views::with_panel(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() }))
@@ -1230,6 +1233,7 @@ impl Workbench {
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
         out["auxVisible"] = Value::from(self.aux.visible);
+        out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);
         out
     }

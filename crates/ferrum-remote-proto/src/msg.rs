@@ -668,6 +668,14 @@ record! {
     /// large: `why`), 2 missing / unreadable (`why`).
     pub struct AgentReadDone { id: u64, kind: u8, text: String, why: String }
 }
+record! {
+    /// Protocol 7 (`agent-customize`): one request of the Agent Customizations view, as the
+    /// JSON of `ferrum_agent::customize::ops::Request` (scan, a CLI command from the fixed
+    /// list, an MCP test, a private launch file, customization files). The server runs it
+    /// with ITS rules (Restricted Mode: scan only; programs by its own policy).
+    pub struct AgentCustomize { id: u64, json: String }
+}
+record! { pub struct AgentCustomizeDone { id: u64, json: String } }
 record! { pub struct AgentStarted { pid: u32, cgroup: bool, program: RemotePath } }
 record! {
     /// The spawn did not happen. `gate`: the project configuration is not the accepted one
@@ -923,6 +931,8 @@ messages! {
     0x0A0A => AgentStatDone,
     0x8A0B => AgentRead,
     0x0A0C => AgentReadDone,
+    0x8A0D => AgentCustomize,
+    0x0A0E => AgentCustomizeDone,
     0x0A10 => AgentStarted,
     0x0A11 => AgentRefused,
     0x0A12 => AgentStdin,

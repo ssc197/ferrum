@@ -40,6 +40,10 @@ pub enum Icon {
     Symbol(u8),
     /// The remote indicator (two offset chevrons, `><`).
     Remote,
+    /// Agent Customizations (codicon `tools`-like: a wrench beside a spark).
+    Customize,
+    /// `+` (codicon `add`).
+    Add,
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -107,6 +111,23 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
             scene.line(p(-0.13, -0.13), p(0.13, 0.13), lw, c);
             scene.line(p(0.13, -0.13), p(-0.13, 0.13), lw, c);
+        }
+        Icon::Customize => {
+            // a wrench: a ring at the upper right, its handle down-left
+            let rr = 0.13 * s;
+            let o = p(0.17, -0.17);
+            scene.border(Rect::new(o.x - rr, o.y - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            scene.line(p(0.08, -0.08), p(-0.3, 0.3), lw * 1.6, c);
+            // a spark at the lower right (agents)
+            scene.line(p(0.24, 0.12), p(0.24, 0.4), lw, c);
+            scene.line(p(0.1, 0.26), p(0.38, 0.26), lw, c);
+            // a spark at the upper left
+            scene.line(p(-0.3, -0.38), p(-0.3, -0.16), lw, c);
+            scene.line(p(-0.41, -0.27), p(-0.19, -0.27), lw, c);
+        }
+        Icon::Add => {
+            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
+            scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
         }
         Icon::Remote => {
             // `>` upper left, `<` lower right, like VS Code's remote indicator.
