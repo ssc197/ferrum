@@ -131,10 +131,27 @@ your own sign-in (`claude` then `/login`, or `claude auth login`) and talks to i
 Claude Code's stream-JSON mode with a translator built into Ferrum (`ferrum-agent`
 `bridge::claude`); no Node.js, no adapter download. Ferrum never handles credentials and
 carries no Claude or Anthropic branding in its name or UI chrome. By default the folder's
-`.claude/settings*.json`, `.mcp.json` and all hooks are not loaded; user settings
+`.claude/settings*.json`, `.mcp.json` and all hooks are not loaded; your own User and Local
+MCP servers are (passed with `--mcp-config`), and a project MCP server loads once you turn
+it on for the folder in the Agent Customizations view; user settings
 `ferrum.agent.claude.projectSettings: true` loads them, and
 `ferrum.agent.claude.transport: "acp-adapter"` (hidden fallback) uses the Node adapter
 `claude-agent-acp` instead.
+
+Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
+instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
+state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by
+you; Error; May load) and the actions a developer needs without editing a config file:
+MCP: Add Server... (paste a command, URL, `claude mcp add` line or JSON; Test runs the
+`initialize` + `tools/list` handshake; Save to User / Local through `claude mcp add-json -`,
+to the team's `.mcp.json` through the editor with secrets as `${VAR}` references), Turn On
+for This Project (one project server, bound to its definition hash, passed with
+`--mcp-config` while `--strict-mcp-config` and the other limits stay), New Skill / Command
+/ Subagent, plugins and marketplaces through `claude plugin`, Open Configuration at the
+exact line (`~/.claude.json` read-only), `/` suggestions in the chat. Choices are the USER
+setting `ferrum.agent.mcp` (`enabled` per folder, `disabled`). Restricted Mode: read-only,
+no process. Output channels "Agent Customizations" and "Agent Plugins" show every command
+line.
 
 Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
