@@ -21,6 +21,8 @@
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
+#[path = "agent_ask.rs"]
+mod ask_suite;
 #[path = "agent_chat.rs"]
 mod chat_suite;
 #[path = "agent_claude.rs"]

@@ -1282,7 +1282,7 @@ impl AgentRuntime {
         if inline {
             return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
         }
-        let what = format!("{} asks you a question", self.cfg.agent_name);
+        let what = format!("{} is asking you a question", self.cfg.agent_name);
         let older: Vec<PromptId> = self
             .parked
             .iter()
