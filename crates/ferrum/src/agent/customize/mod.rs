@@ -719,7 +719,7 @@ pub fn rows(wb: &Workbench) -> Vec<(Item, State)> {
         .filter(|i| f.is_empty() || i.name.to_lowercase().contains(&f) || i.description.to_lowercase().contains(&f) || i.detail.to_lowercase().contains(&f))
         .map(|i| (i.clone(), state_of(inv, i, &ctx)))
         .collect();
-    v.sort_by(|a, b| (a.0.section, a.0.scope != Scope::User, a.0.agent, a.0.name.to_lowercase()).cmp(&(b.0.section, b.0.scope != Scope::User, b.0.agent, b.0.name.to_lowercase())));
+    v.sort_by_key(|a| (a.0.section, a.0.scope != Scope::User, a.0.agent, a.0.name.to_lowercase()));
     v
 }
 
@@ -1483,10 +1483,10 @@ pub fn install(wb: &mut Workbench) {
             if let Some(k) = a.get("removeVar").and_then(Value::as_str) {
                 f.remove_var(k);
             }
-            if let Some(k) = a.get("reveal").and_then(Value::as_str) {
-                if !f.revealed.remove(k) {
-                    f.revealed.insert(k.to_string());
-                }
+            if let Some(k) = a.get("reveal").and_then(Value::as_str)
+                && !f.revealed.remove(k)
+            {
+                f.revealed.insert(k.to_string());
             }
             f.error = err;
             f.rev += 1;

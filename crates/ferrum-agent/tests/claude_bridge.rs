@@ -828,7 +828,9 @@ fn mcp_servers_are_passed_in_a_private_file_and_reported_live() {
     assert!(a.contains("--settings {\"disableAllHooks\":true}"), "{a}");
     assert!(!a.contains("ghp_secret"), "no secret on the command line: {a}");
     let logged = h.cli_log().into_iter().find_map(|l| l.get("mcp_config").cloned()).unwrap();
-    assert_eq!(logged, servers);
+    let mut expect = servers.clone();
+    expect["mcpServers"]["github"]["env"]["GITHUB_TOKEN"] = json!("<redacted>");
+    assert_eq!(logged, expect, "exactly these servers (the fake logs env values redacted)");
     let path = h.cli_log().into_iter().find_map(|l| l.get("mcp_config_path").and_then(Value::as_str).map(PathBuf::from)).unwrap();
     #[cfg(unix)]
     {

@@ -393,6 +393,7 @@ fn act_glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn shape_clip(scene: &mut Scene, cx: &mut Cx, text: &str, size: f32, col: Color, at: Point, max_w: f32, h: f32) -> f32 {
     let l = cx.text().shape(text, FontId::UI, size, col);
     let w = l.width().min(max_w.max(0.0));
@@ -1000,6 +1001,7 @@ impl CustomView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &crate::workbench::Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = th.get("button.secondaryBackground", Color::rgb(0x3a3d41));
     let bg = if hover && enabled { th.get("button.secondaryHoverBackground", Color::rgb(0x45494e)) } else { bg };

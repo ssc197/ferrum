@@ -78,8 +78,7 @@ pub fn parse(text: &str) -> Frontmatter {
     let mut f = Frontmatter::default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
-    let body_from;
-    if lines.first().map(|l| l.trim_end()) == Some("---") {
+    let body_from = if lines.first().map(|l| l.trim_end()) == Some("---") {
         f.present = true;
         let end = lines.iter().enumerate().skip(1).find(|(_, l)| l.trim_end() == "---" || l.trim_end() == "...").map(|(i, _)| i);
         let Some(end) = end else {
@@ -139,10 +138,10 @@ pub fn parse(text: &str) -> Frontmatter {
             }
             f.fields.push((k, value, n));
         }
-        body_from = end + 1;
+        end + 1
     } else {
-        body_from = 0;
-    }
+        0
+    };
     f.body_line = body_from as u32 + 1;
     f.body_first = lines.iter().skip(body_from).map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("").trim_start_matches('#').trim().chars().take(200).collect();
     f

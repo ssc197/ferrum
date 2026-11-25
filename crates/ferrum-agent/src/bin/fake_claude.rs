@@ -315,7 +315,21 @@ pub fn main() {
     // `system/init` (a name containing "fail" as failed)
     if let Some(p) = after("--mcp-config") {
         let cfg: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        f.log(json!({ "mcp_config": cfg, "mcp_config_path": p }));
+        // env / header VALUES are never logged (a test run without its own HOME passes the
+        // user's real servers): names only
+        let mut shown = cfg.clone();
+        if let Some(m) = shown.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            for d in m.values_mut() {
+                for k in ["env", "headers"] {
+                    if let Some(o) = d.get_mut(k).and_then(Value::as_object_mut) {
+                        for v in o.values_mut() {
+                            *v = json!("<redacted>");
+                        }
+                    }
+                }
+            }
+        }
+        f.log(json!({ "mcp_config": shown, "mcp_config_path": p }));
         f.mcp_servers = cfg
             .get("mcpServers")
             .and_then(Value::as_object)
