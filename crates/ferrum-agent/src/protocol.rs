@@ -514,6 +514,72 @@ impl PermissionRequest {
     }
 }
 
+/// One option of an [`AskedQuestion`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AskedOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// One question of a `_ferrum/ask_questions` request (the agent's own words).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AskedQuestion {
+    pub question: String,
+    pub header: String,
+    pub multi: bool,
+    pub options: Vec<AskedOption>,
+}
+
+/// `_ferrum/ask_questions` params: an agent asks the user multiple-choice questions (an
+/// ACP extension method; Claude Code's `AskUserQuestion`). The answer is
+/// `{"outcome":{"outcome":"answered","answers":[{"selected":[<label>...],"other":<text>}...]}}`
+/// (one entry per question, in order) or an outcome of `declined` / `cancelled`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionRequest {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub questions: Vec<AskedQuestion>,
+}
+
+pub const MAX_ASKED_QUESTIONS: usize = 8;
+pub const MAX_ASKED_OPTIONS: usize = 16;
+const MAX_ASKED_TEXT: usize = 4096;
+
+impl QuestionRequest {
+    /// Strict: a question that does not parse in full is not shown at all (the request is
+    /// refused), never shown cut.
+    pub fn parse(p: &Value) -> Option<QuestionRequest> {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| s.len() <= MAX_ASKED_TEXT).map(str::to_string);
+        let qs = p.get("questions")?.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_ASKED_QUESTIONS)?;
+        let mut questions = Vec::new();
+        for q in qs {
+            let opts = q.get("options")?.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_ASKED_OPTIONS)?;
+            let mut options = Vec::new();
+            for o in opts {
+                let label = text(o.get("label")).filter(|l| !l.trim().is_empty())?;
+                if options.iter().any(|x: &AskedOption| x.label == label) {
+                    return None;
+                }
+                options.push(AskedOption { label, description: text(o.get("description")).unwrap_or_default() });
+            }
+            questions.push(AskedQuestion {
+                question: text(q.get("question")).filter(|t| !t.trim().is_empty())?,
+                header: text(q.get("header")).unwrap_or_default(),
+                multi: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+                options,
+            });
+        }
+        Some(QuestionRequest { session_id: short(p.get("sessionId"))?, tool_call_id: short(p.pointer("/toolCall/toolCallId"))?, questions })
+    }
+}
+
+/// The user's answer to one question: the labels ticked and their own text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct QuestionAnswer {
+    pub selected: Vec<String>,
+    pub other: Option<String>,
+}
+
 /// `fs/read_text_file` params.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsReadParams {
