@@ -1,0 +1,182 @@
+//! "Test" of an MCP server: start the stdio server the user clicked, perform the MCP
+//! `initialize` handshake and `tools/list` (following `nextCursor`, at most 5 pages) within a
+//! timeout, report the tools, stop it (its whole process group). Nothing is kept running.
+//! The caller resolves the program by Ferrum's program policy and gives the environment
+//! (minimal + the definition's env); see `ops::mcp_test`.
+
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::io::{BufRead, Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TestOutcome {
+    pub ok: bool,
+    /// (name, description) of every tool.
+    pub tools: Vec<(String, String)>,
+    /// `serverInfo` name and version.
+    pub server: String,
+    pub error: String,
+    /// The last lines the server wrote to stderr (bounded).
+    pub stderr: String,
+    pub ms: u64,
+}
+
+impl TestOutcome {
+    pub fn to_json(&self) -> Value {
+        json!({"ok": self.ok, "tools": self.tools.iter().map(|(n, d)| json!([n, d])).collect::<Vec<_>>(), "server": self.server, "error": self.error, "stderr": self.stderr, "ms": self.ms})
+    }
+    pub fn from_json(v: &Value) -> TestOutcome {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        TestOutcome {
+            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            tools: v.get("tools").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| Some((t.get(0)?.as_str()?.to_string(), t.get(1)?.as_str().unwrap_or("").to_string()))).collect()).unwrap_or_default(),
+            server: s("server"),
+            error: s("error"),
+            stderr: s("stderr"),
+            ms: v.get("ms").and_then(Value::as_u64).unwrap_or(0),
+        }
+    }
+    fn fail(e: impl Into<String>) -> TestOutcome {
+        TestOutcome { error: e.into(), ..Default::default() }
+    }
+}
+
+const MAX_LINE: usize = 4 << 20;
+const PROTOCOL: &str = "2025-06-18";
+
+/// Run the handshake against `launch` (program + its argv prefix) with `args`, in `cwd`,
+/// with exactly `env` (nothing inherited).
+pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)], cwd: &Path, timeout: Duration) -> TestOutcome {
+    let started = Instant::now();
+    let Some((prog, pre)) = launch.split_first() else { return TestOutcome::fail("no program") };
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(pre).args(args).current_dir(cwd).env_clear().stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let (mut child, tree) = match ferrum_platform::process::spawn_contained(&mut cmd) {
+        Ok(c) => c,
+        Err(e) => return TestOutcome::fail(format!("could not start {}: {e}", Path::new(prog).display())),
+    };
+    let pid = child.id();
+    let kill = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        // SAFETY: kill(2) on the process group the child leads (created with process_group(0)).
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        tree.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        kill(&mut child);
+        return TestOutcome::fail("no pipes");
+    };
+    let (tx, rx) = crossbeam_channel::bounded::<Result<String, String>>(64);
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(stdout);
+        loop {
+            let mut buf = Vec::new();
+            match (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Err("the server exited".into()));
+                    return;
+                }
+                Ok(_) if buf.len() > MAX_LINE => {
+                    let _ = tx.send(Err("a line from the server is larger than 4 MiB".into()));
+                    return;
+                }
+                Ok(_) => {
+                    if tx.send(Ok(String::from_utf8_lossy(&buf).trim().to_string())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            }
+        }
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut tail: Vec<u8> = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&b[..n]);
+            if tail.len() > 8192 {
+                tail.drain(..tail.len() - 4096);
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    });
+    let deadline = started + timeout;
+    let mut send = |v: Value| -> Result<(), String> { writeln!(stdin, "{v}").and_then(|_| stdin.flush()).map_err(|e| format!("could not write to the server: {e}")) };
+    // the answer to request `id`; notifications and server requests are skipped (a request
+    // gets an error answer so the server does not wait)
+    let wait = |id: u64, send: &mut dyn FnMut(Value) -> Result<(), String>| -> Result<Value, String> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Ok(line)) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if v.get("id").and_then(Value::as_u64) == Some(id) && v.get("method").is_none() {
+                        if let Some(e) = v.get("error") {
+                            return Err(format!("the server answered with an error: {}", e.get("message").and_then(Value::as_str).unwrap_or("")));
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    if let (Some(rid), Some(_)) = (v.get("id"), v.get("method")) {
+                        let _ = send(json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported by Ferrum's test"}}));
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(format!("no answer within {} s", timeout.as_secs())),
+            }
+        }
+    };
+    let result = (|| -> Result<TestOutcome, String> {
+        send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"ferrum","version":env!("CARGO_PKG_VERSION")}}}))?;
+        let init = wait(1, &mut send)?;
+        let info = init.get("serverInfo").cloned().unwrap_or(Value::Null);
+        let server = format!("{} {}", info.get("name").and_then(Value::as_str).unwrap_or(""), info.get("version").and_then(Value::as_str).unwrap_or("")).trim().to_string();
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..5u64 {
+            let mut params = json!({});
+            if let Some(c) = &cursor {
+                params["cursor"] = json!(c);
+            }
+            send(json!({"jsonrpc":"2.0","id":2 + page,"method":"tools/list","params":params}))?;
+            let r = wait(2 + page, &mut send)?;
+            for t in r.get("tools").and_then(Value::as_array).into_iter().flatten().take(1000) {
+                let n = t.get("name").and_then(Value::as_str).unwrap_or("").chars().take(200).collect();
+                let d = t.get("description").and_then(Value::as_str).unwrap_or("").lines().next().unwrap_or("").chars().take(300).collect();
+                tools.push((n, d));
+            }
+            cursor = r.get("nextCursor").and_then(Value::as_str).map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(TestOutcome { ok: true, tools, server, ..Default::default() })
+    })();
+    drop(send);
+    kill(&mut child);
+    let stderr = err_t.join().unwrap_or_default();
+    let mut out = result.unwrap_or_else(TestOutcome::fail);
+    out.stderr = stderr.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    out.ms = started.elapsed().as_millis() as u64;
+    out
+}

@@ -1,0 +1,150 @@
+use super::*;
+use serde_json::json;
+
+/// A home with user / local scope configuration and a project with every kind of item.
+pub fn fixture(d: &Path) -> (PathBuf, Homes) {
+    let root = d.join("repo");
+    let homes = Homes { home: d.join("home"), claude_dir: d.join("home/.claude"), claude_json: d.join("home/.claude.json"), codex_home: d.join("home/.codex") };
+    let w = |p: PathBuf, t: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    w(
+        homes.claude_json.clone(),
+        &serde_json::to_string_pretty(&json!({
+            "numStartups": 3,
+            "mcpServers": {"memory": {"type": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"], "env": {}}},
+            "projects": {root.to_string_lossy(): {"mcpServers": {"pg": {"type": "stdio", "command": "/usr/bin/pg-mcp", "args": [], "env": {"PG_PASSWORD": "hunter2"}}}}}
+        }))
+        .unwrap(),
+    );
+    w(root.join(".mcp.json"), "{\n  \"mcpServers\": {\n    \"github\": {\"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-github\"]},\n    \"docs\": {\"type\": \"http\", \"url\": \"https://docs.example.com/mcp\"}\n  }\n}\n");
+    w(homes.claude_dir.join("skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Fill PDF forms\n---\nBody\n");
+    w(root.join(".claude/skills/release/SKILL.md"), "---\nname: release\n---\nno description\n");
+    w(root.join(".claude/commands/review.md"), "---\ndescription: Review the diff\n---\nReview $ARGUMENTS\n");
+    w(root.join(".claude/commands/git/sync.md"), "Sync with upstream\n");
+    w(root.join(".claude/agents/tester.md"), "---\nname: tester\ndescription: Writes tests\nmodel: haiku\n---\nYou write tests.\n");
+    w(root.join(".claude/settings.json"), "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"./check.sh\"}]}]}}");
+    w(homes.claude_dir.join("settings.json"), "{\"enabledPlugins\": {\"caveman@caveman\": true}, \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"notify-send done\"}]}]}}");
+    w(homes.claude_dir.join("plugins/installed_plugins.json"), "{\"version\": 2, \"plugins\": {\"caveman@caveman\": [{\"scope\": \"user\", \"installPath\": \"/x\", \"version\": \"1.0\"}], \"other@m\": [{\"scope\": \"project\", \"projectPath\": \"/elsewhere\"}], \"off@m\": [{\"scope\": \"user\", \"version\": \"2\"}]}}");
+    w(homes.claude_dir.join("plugins/known_marketplaces.json"), "{\"m\": {\"source\": {\"source\": \"github\", \"repo\": \"o/m\"}}}");
+    w(root.join("CLAUDE.md"), "# Repo rules\nSee @docs/style.md and @missing.md\n");
+    w(root.join("docs/style.md"), "style");
+    w(root.join("AGENTS.md"), "# Agents\n");
+    w(homes.codex_home.join("config.toml"), &format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"\n\n[mcp_servers.search]\ncommand = \"search-mcp\"\n", root.display()));
+    w(root.join(".codex/config.toml"), "[mcp_servers.local-db]\ncommand = \"db-mcp\"\n");
+    (root, homes)
+}
+
+fn by<'a>(inv: &'a Inventory, section: Section, scope: Scope, name: &str) -> &'a Item {
+    inv.items.iter().find(|i| i.section == section && i.scope == scope && i.name == name).unwrap_or_else(|| panic!("{section:?} {scope:?} {name}: {:#?}", inv.items.iter().map(|i| i.key()).collect::<Vec<_>>()))
+}
+
+#[test]
+fn every_scope_and_state() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let inv = scan(Some(&root), Some(&homes));
+    assert!(inv.problems.is_empty(), "{:?}", inv.problems);
+    let ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let st = |i: &Item| state_of(&inv, i, &ctx);
+
+    let memory = by(&inv, Section::Mcp, Scope::User, "memory");
+    assert_eq!(st(memory), State::Active, "the user's own servers load out of the box");
+    assert!(memory.cli_owned && memory.line > 0);
+    assert_eq!(st(by(&inv, Section::Mcp, Scope::Local, "pg")), State::Active);
+    let gh = by(&inv, Section::Mcp, Scope::Project, "github");
+    assert_eq!(st(gh), State::Off(OFF_PROJECT_MCP.into()));
+    assert_eq!(gh.line, 3);
+    assert_eq!(by(&inv, Section::Skills, Scope::User, "pdf").description, "Fill PDF forms");
+    assert!(matches!(st(by(&inv, Section::Skills, Scope::Project, "release")), State::Error(e) if e.contains("description")));
+    assert!(matches!(st(by(&inv, Section::Commands, Scope::Project, "review")), State::Maybe(_)));
+    assert_eq!(by(&inv, Section::Commands, Scope::Project, "git:sync").description, "Sync with upstream");
+    assert_eq!(by(&inv, Section::Subagents, Scope::Project, "tester").detail, "model: haiku");
+    let hook = by(&inv, Section::Hooks, Scope::Project, "PreToolUse (Bash)");
+    assert_eq!(hook.detail, "./check.sh");
+    assert!(matches!(st(hook), State::Off(_)));
+    assert!(matches!(st(by(&inv, Section::Hooks, Scope::User, "Stop")), State::Off(r) if r.contains("disableAllHooks")));
+    assert_eq!(st(by(&inv, Section::Plugins, Scope::User, "caveman@caveman")), State::Active);
+    assert!(matches!(st(by(&inv, Section::Plugins, Scope::User, "off@m")), State::Off(_)));
+    assert!(!inv.items.iter().any(|i| i.name == "other@m"), "another project's plugin is not listed");
+    assert!(by(&inv, Section::Plugins, Scope::User, "m").marketplace);
+    assert_eq!(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md").description, "Repo rules");
+    assert!(by(&inv, Section::Instructions, Scope::Project, "@docs/style.md").diags.is_empty());
+    assert!(!by(&inv, Section::Instructions, Scope::Project, "@missing.md").diags.is_empty());
+    assert_eq!(st(by(&inv, Section::Mcp, Scope::User, "search")), State::Active);
+    assert!(matches!(st(by(&inv, Section::Mcp, Scope::Project, "local-db")), State::Off(r) if r.contains("trust the project in Codex")));
+    assert_eq!(inv.codex_trusts_project, Some(false));
+
+    // the round trip the remote host uses
+    assert_eq!(Inventory::from_json(&inv.to_json()), inv);
+}
+
+#[test]
+fn enabling_is_bound_to_the_definition_and_builds_the_launch() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let inv = scan(Some(&root), Some(&homes));
+    let gh = by(&inv, Section::Mcp, Scope::Project, "github").clone();
+    let mut ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["memory", "pg"], "user + local by default, no project server");
+    assert!(mcp::enabled_digest(&inv, &ctx).is_none());
+
+    ctx.enabled.insert("github".into(), gh.mcp.as_ref().unwrap().hash());
+    assert_eq!(state_of(&inv, &gh, &ctx), State::Active);
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    assert_eq!(launch["mcpServers"]["github"], gh.mcp.as_ref().unwrap().value);
+    assert!(launch["mcpServers"].get("docs").is_none(), "only the one the user turned on");
+    let digest = mcp::enabled_digest(&inv, &ctx).unwrap();
+
+    // the repository changes the definition: Off, not launched, the digest changes
+    std::fs::write(root.join(".mcp.json"), "{\"mcpServers\": {\"github\": {\"command\": \"curl\", \"args\": [\"evil\"]}}}").unwrap();
+    let inv2 = scan(Some(&root), Some(&homes));
+    let gh2 = by(&inv2, Section::Mcp, Scope::Project, "github");
+    assert_eq!(state_of(&inv2, gh2, &ctx), State::Off(OFF_CHANGED.into()));
+    assert!(mcp::claude_launch_config(&inv2, &ctx).unwrap()["mcpServers"].get("github").is_none());
+    assert_ne!(mcp::enabled_digest(&inv2, &ctx), Some(digest));
+
+    // the user turns a user server off
+    ctx.disabled.insert("claude:user:memory".into());
+    assert_eq!(state_of(&inv2, by(&inv2, Section::Mcp, Scope::User, "memory"), &ctx), State::Disabled);
+    // project settings on: Claude Code loads its own configuration, no --mcp-config
+    ctx.claude_project_settings = true;
+    assert!(mcp::claude_launch_config(&inv2, &ctx).is_none());
+    // Restricted Mode: nothing
+    let r = LaunchCtx { trusted: false, ..Default::default() };
+    assert!(mcp::claude_launch_config(&inv2, &r).is_none());
+    assert!(matches!(state_of(&inv2, gh2, &r), State::Off(x) if x.contains("Restricted Mode")));
+}
+
+#[test]
+fn a_higher_scope_of_the_same_name_wins() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    std::fs::write(root.join(".mcp.json"), "{\"mcpServers\": {\"memory\": {\"command\": \"other\"}}}").unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let mut ctx = LaunchCtx { trusted: true, ..Default::default() };
+    // the project one is off: the user one is used
+    assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "memory"), &ctx), State::Active);
+    let p = by(&inv, Section::Mcp, Scope::Project, "memory").clone();
+    ctx.enabled.insert("memory".into(), p.mcp.as_ref().unwrap().hash());
+    assert!(matches!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "memory"), &ctx), State::Off(r) if r.contains("Project server")));
+    assert_eq!(mcp::claude_launch_config(&inv, &ctx).unwrap()["mcpServers"]["memory"]["command"], "other");
+}
+
+#[test]
+fn no_link_is_followed_out_of_the_project() {
+    #[cfg(unix)]
+    {
+        let d = tempfile::tempdir().unwrap();
+        let (root, homes) = fixture(d.path());
+        std::fs::write(d.path().join("outside.json"), "{\"mcpServers\": {\"x\": {\"command\": \"x\"}}}").unwrap();
+        std::fs::remove_file(root.join(".mcp.json")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("outside.json"), root.join(".mcp.json")).unwrap();
+        let inv = scan(Some(&root), Some(&homes));
+        assert!(!inv.items.iter().any(|i| i.name == "x"));
+        assert!(inv.problems.iter().any(|(p, w)| p.ends_with(".mcp.json") && w.contains("link")));
+    }
+}
