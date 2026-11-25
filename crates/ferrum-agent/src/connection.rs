@@ -575,7 +575,7 @@ impl Shared {
             }
             Incoming::Request { id, method, params } => match method.as_str() {
                 "fs/read_text_file" | "fs/write_text_file" | "terminal/create" | "terminal/output" | "terminal/release"
-                | "terminal/wait_for_exit" | "terminal/kill" | "session/request_permission" => {
+                | "terminal/wait_for_exit" | "terminal/kill" | "session/request_permission" | "_ferrum/ask_questions" => {
                     if *lock(&self.phase) != Phase::Ready {
                         self.send(&jsonrpc::response(&id, Err(RpcError::new(codes::INVALID_REQUEST, "not initialized"))));
                     } else {

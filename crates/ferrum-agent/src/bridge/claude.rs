@@ -22,6 +22,7 @@
 //! The wire shapes were taken from the Agent SDK's type definitions (0.3.328) and checked
 //! against the installed CLI (2.1.329).
 
+pub mod ask;
 pub mod launch;
 pub mod prompt;
 pub mod raw;
@@ -291,6 +292,9 @@ struct Perm {
     held: Vec<(String, Option<String>)>,
     /// The mode an allow-once leads to (ExitPlanMode: leaving plan mode).
     allow_mode: Option<Mode>,
+    /// An `AskUserQuestion` asked of the client: the questions (the answer is checked
+    /// against them; no allow without the user's own selections).
+    ask: Option<Vec<ask::Question>>,
 }
 
 #[derive(Debug)]
@@ -947,6 +951,16 @@ impl ClaudeBridge {
         // `updatedInput` is the input EXACTLY as received (raw text, byte for byte): what
         // runs is what was shown. Claude Code requires no field changed.
         let tuid = json!(perm.tool_use_id).to_string();
+        if let Some(qs) = &perm.ask {
+            // only the user's own selections, checked against the questions, are an answer;
+            // anything else (declined, cancelled, garbage) is the user declining
+            let line = match result.and_then(|r| ask::answers_from_client(qs, r)).and_then(|sel| ask::answered_input(&perm.input_raw, qs, &sel)) {
+                Some(updated) => control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{updated},"toolUseID":{tuid},"decisionClassification":"user_temporary"}}"#)),
+                None => control_answer(&rid, deny("The user declined to answer.", false, &perm.tool_use_id)),
+            };
+            out.push(ClaudeOut::ToChild { child, line });
+            return out;
+        }
         let (line, new_mode) = match selected {
             Some("allow") => (
                 control_answer_raw(&rid, &format!(r#"{{"behavior":"allow","updatedInput":{},"toolUseID":{tuid},"decisionClassification":"user_temporary"}}"#, perm.input_raw)),
@@ -1179,6 +1193,50 @@ impl ClaudeBridge {
         out.push(notice(sid, &format!("Ferrum denied Claude Code's {} request without asking: {why}.", one_line(tool, 80))));
     }
 
+    /// An interactive tool Ferrum cannot present: the CLI is told the user declined (never
+    /// an allow), the user is told to reply in the chat.
+    fn cannot_show(&mut self, sid: &str, rid: &str, tool_use_id: &str, tool: &str, out: &mut Vec<ClaudeOut>) {
+        let Some(child) = self.sessions.get(sid).and_then(|s| s.child) else { return };
+        self.counters.denied_by_bridge += 1;
+        out.push(ClaudeOut::ToChild {
+            child,
+            line: control_answer(rid, deny("The user declined: Ferrum cannot show this interaction. The user will reply in the chat instead.", false, tool_use_id)),
+        });
+        out.push(notice(
+            sid,
+            &format!("Claude Code asked for input Ferrum cannot show yet ('{}'). It was told you declined; reply in the chat instead.", one_line(&strip_ansi(tool), 80)),
+        ));
+    }
+
+    /// `AskUserQuestion`: the questions go to the client as `_ferrum/ask_questions`; only
+    /// the user's own selections ever become an answer.
+    fn ask_user_question(&mut self, sid: &str, rid: &str, tool_use_id: &str, input: &Value, input_raw: String, out: &mut Vec<ClaudeOut>) {
+        let questions = match ask::parse(input) {
+            ask::Parsed::Ok(q) => q,
+            ask::Parsed::Unparseable => return self.cannot_show(sid, rid, tool_use_id, "AskUserQuestion", out),
+            ask::Parsed::TooLarge(why) => return self.bridge_deny(sid, rid, tool_use_id, "AskUserQuestion", &why, out),
+        };
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let n = self.next_req;
+        self.next_req += 1;
+        let client_id = format!("claude-ask-{n}");
+        s.perms.insert(
+            rid.to_string(),
+            Perm { client_id: client_id.clone(), tool_use_id: tool_use_id.to_string(), input_raw, remember: Vec::new(), remember_mode: None, allow_mode: None, held: Vec::new(), ask: Some(questions.clone()) },
+        );
+        self.client_reqs.insert(client_id.clone(), (sid.to_string(), rid.to_string()));
+        out.push(ClaudeOut::ToClient(json!({
+            "jsonrpc": "2.0",
+            "id": client_id,
+            "method": ask::METHOD,
+            "params": {
+                "sessionId": sid,
+                "toolCall": { "toolCallId": tool_use_id, "title": "Claude Code is asking you a question" },
+                "questions": ask::to_client(&questions),
+            }
+        })));
+    }
+
     fn cli_control_request(&mut self, sid: &str, v: &Value, line: &str, out: &mut Vec<ClaudeOut>) {
         let Some(rid) = str_of(v, "request_id").filter(|r| !r.is_empty() && r.len() <= 256).map(str::to_string) else {
             self.counters.invalid_lines += 1;
@@ -1219,17 +1277,13 @@ impl ClaudeBridge {
         if let Some(why) = tools::input_too_large(&tool_name, &input) {
             return self.bridge_deny(sid, &rid, &tool_use_id, &tool_name, &why, out);
         }
+        if tool_name == "AskUserQuestion" {
+            return self.ask_user_question(sid, &rid, &tool_use_id, &input, input_raw, out);
+        }
         if req.get("requires_user_interaction").and_then(Value::as_bool) == Some(true) {
-            // the approval card IS the interaction (e.g. a question to answer): Ferrum
-            // cannot present it, and never answers it by itself
-            return self.bridge_deny(
-                sid,
-                &rid,
-                &tool_use_id,
-                &tool_name,
-                "it needs an interaction Ferrum cannot present (answer it in Claude Code itself, in a terminal)",
-                out,
-            );
+            // the approval card IS the interaction: Ferrum cannot present it, and never
+            // answers it by itself
+            return self.cannot_show(sid, &rid, &tool_use_id, &tool_name, out);
         }
         let agent = str_of(&req, "agent_id").map(|a| one_line(a, 80));
         let mcp = req.get("mcp_server").map(|m| (one_line(str_of(m, "name").unwrap_or("?"), 80), one_line(str_of(m, "source").unwrap_or("unknown source"), 40)));
@@ -1340,7 +1394,7 @@ impl ClaudeBridge {
         self.next_req += 1;
         let client_id = format!("claude-perm-{n}");
         let allow_mode = exit_plan.then_some(Mode::Ask);
-        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input_raw, remember, remember_mode, allow_mode, held });
+        s.perms.insert(rid.clone(), Perm { client_id: client_id.clone(), tool_use_id, input_raw, remember, remember_mode, allow_mode, held, ask: None });
         self.client_reqs.insert(client_id.clone(), (sid.to_string(), rid));
         out.push(ClaudeOut::ToClient(json!({
             "jsonrpc": "2.0",
