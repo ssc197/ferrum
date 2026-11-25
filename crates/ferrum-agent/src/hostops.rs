@@ -55,6 +55,17 @@ pub trait Spawner: Send + Sync {
     fn host_label(&self) -> Option<String> {
         None
     }
+
+    /// Write a file only this user can read on the processes' host (the `--mcp-config` of
+    /// a launch): its path there.
+    fn write_private(&self, name: &str, text: &str) -> Result<PathBuf, String> {
+        crate::customize::ops::write_private(&crate::customize::ops::default_private_dir(), name, text)
+    }
+
+    /// Remove a file [`Self::write_private`] wrote (best effort).
+    fn remove_private(&self, name: &str) {
+        crate::customize::ops::remove_private(&crate::customize::ops::default_private_dir(), name);
+    }
 }
 
 /// This machine: [`SpawnGate::check`] (a fresh scan), then [`crate::transport::spawn_local`].

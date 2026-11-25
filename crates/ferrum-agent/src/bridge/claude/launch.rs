@@ -70,6 +70,38 @@ impl Mode {
 /// server (`crate::launchguard`).
 pub use crate::launchguard::{FORBIDDEN_FLAGS, FORBIDDEN_MODES};
 
+/// Placeholder after `--mcp-config` in a launch plan: the seam replaces it with the path of
+/// a private file holding [`McpCell`]'s document, or drops both words.
+pub const MCP_CONFIG_SLOT: &str = "\u{0}ferrum-mcp-config";
+
+/// The `--mcp-config` document of new `claude` processes (`{"mcpServers": {...}}`), set by
+/// the app from the user's choices (`customize::mcp::claude_launch_config`) and read at
+/// every spawn. Empty: no MCP server (with `--strict-mcp-config`).
+#[derive(Clone, Default)]
+pub struct McpCell(pub std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl McpCell {
+    pub fn set(&self, json: Option<String>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = json;
+    }
+    pub fn get(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl std::fmt::Debug for McpCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "McpCell({})", if self.get().is_some() { "servers" } else { "none" })
+    }
+}
+
+impl PartialEq for McpCell {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+impl Eq for McpCell {}
+
 /// What the installed CLI supports, read from `claude --help` (and `claude auth --help`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliFeatures {
@@ -83,6 +115,8 @@ pub struct CliFeatures {
     pub append_system_prompt: bool,
     pub add_dir: bool,
     pub settings: bool,
+    /// `--mcp-config` (the MCP servers Ferrum passes with the safe launch).
+    pub mcp_config: bool,
     pub model: bool,
     /// `claude auth login` exists.
     pub auth_login: bool,
@@ -174,6 +208,7 @@ impl Default for CliFeatures {
             append_system_prompt: true,
             add_dir: true,
             settings: true,
+            mcp_config: true,
             model: true,
             auth_login: true,
             detected: false,
@@ -224,6 +259,7 @@ impl CliFeatures {
             append_system_prompt: has("--append-system-prompt"),
             add_dir: has("--add-dir"),
             settings: has("--settings"),
+            mcp_config: has("--mcp-config"),
             model: has("--model"),
             auth_login,
             detected: true,
@@ -316,6 +352,11 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
         }
         if features.strict_mcp_config {
             a.push("--strict-mcp-config".into());
+            // the servers the user's choices make Active (the seam fills the slot with a
+            // private file, or removes it when there are none)
+            if features.mcp_config {
+                a.extend(["--mcp-config".into(), MCP_CONFIG_SLOT.into()]);
+            }
         } else {
             notes.push("This Claude Code version cannot be told to skip the repository's .mcp.json: its MCP servers may start.".into());
         }
@@ -480,7 +521,7 @@ Commands:
             [
                 "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio",
                 "--permission-prompts", "host", "--include-partial-messages", "--permission-mode", "manual", "--session-id",
-                "11111111-2222-4333-8444-555555555555", "--setting-sources", "user", "--strict-mcp-config", "--settings",
+                "11111111-2222-4333-8444-555555555555", "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", MCP_CONFIG_SLOT, "--settings",
                 "{\"disableAllHooks\":true}"
             ]
         );

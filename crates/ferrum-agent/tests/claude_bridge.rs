@@ -804,3 +804,54 @@ fn gate_scan_cost_on_a_large_folder() {
     }
 }
 
+
+// ------------------------------------------------- MCP servers with the safe launch
+
+#[test]
+fn mcp_servers_are_passed_in_a_private_file_and_reported_live() {
+    let servers = json!({"mcpServers": {"memory": {"type": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}, "github": {"command": "npx", "env": {"GITHUB_TOKEN": "ghp_secret"}}, "will-fail": {"command": "nope"}}});
+    let cell = ferrum_agent::bridge::claude::launch::McpCell::default();
+    cell.set(Some(servers.to_string()));
+    let c2 = cell.clone();
+    let mut h = start(json!({}), move |c| {
+        c.features.mcp_config = true;
+        c.mcp = c2;
+    });
+    let sid = h.session();
+    h.rt.prompt(&sid, "hi").unwrap();
+    let (stop, err) = h.turn_end();
+    assert_eq!(stop, Some(StopReason::EndTurn), "{err:?}");
+    let argv = h.launches().remove(0);
+    let a = argv.join(" ");
+    // exactly these servers, still strict, hooks still off, project settings still off
+    assert!(a.contains("--setting-sources user --strict-mcp-config --mcp-config /"), "{a}");
+    assert!(a.contains("--settings {\"disableAllHooks\":true}"), "{a}");
+    assert!(!a.contains("ghp_secret"), "no secret on the command line: {a}");
+    let logged = h.cli_log().into_iter().find_map(|l| l.get("mcp_config").cloned()).unwrap();
+    assert_eq!(logged, servers);
+    let path = h.cli_log().into_iter().find_map(|l| l.get("mcp_config_path").and_then(Value::as_str).map(PathBuf::from)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // the CLI's init reports them: live status in the session
+    let s = h.rt.session(&sid).unwrap();
+    let st: Vec<(&str, &str)> = s.mcp_status.iter().map(|(n, s, _)| (n.as_str(), s.as_str())).collect();
+    assert!(st.contains(&("memory", "connected")) && st.contains(&("will-fail", "failed")), "{st:?}");
+    // the slash commands come with their descriptions
+    assert!(s.commands.iter().any(|(n, d, _)| n == "review" && d.contains("Review")), "{:?}", s.commands);
+    // no servers: no --mcp-config at all (strict = none)
+    cell.set(None);
+    let _inline = h.session_for(Purpose::InlineEdit);
+    let l = h.launches();
+    let a2 = l.last().unwrap().join(" ");
+    assert!(a2.contains("--strict-mcp-config") && !a2.contains("--mcp-config"), "{a2}");
+    drop(h);
+    // the launch file goes when the connection's children are gone
+    let end = Instant::now() + Duration::from_secs(10);
+    while path.exists() && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(!path.exists(), "the launch file is removed");
+}

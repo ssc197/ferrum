@@ -301,8 +301,10 @@ pub struct SessionState {
     pub config_options: Vec<crate::protocol::ConfigOption>,
     /// The agent's title for the session (`session_info_update`).
     pub title: Option<String>,
-    /// Slash commands the agent advertises.
-    pub commands: Vec<String>,
+    /// Slash commands / skills the agent advertises: (name, description, argument hint).
+    pub commands: Vec<(String, String, String)>,
+    /// MCP servers the agent reports: (name, status, error) (bridges only; no polling).
+    pub mcp_status: Vec<(String, String, String)>,
     /// Document versions the agent knows (last read or own write), for stale-write checks.
     known_versions: HashMap<PathBuf, u64>,
     message_entry: Option<(bool, Option<String>, EntryId)>,
@@ -1108,7 +1110,15 @@ impl AgentRuntime {
                 }
             }
             SessionUpdate::SessionInfo { title: Some(t) } => s.title = Some(reveal(&t)),
-            SessionUpdate::AvailableCommands(c) => s.commands = c.into_iter().take(200).collect(),
+            SessionUpdate::AvailableCommands(c) => s.commands = c.into_iter().take(500).collect(),
+            SessionUpdate::McpStatus(m) => {
+                for (n, st, e) in m.into_iter().take(200) {
+                    match s.mcp_status.iter_mut().find(|x| x.0 == n) {
+                        Some(x) => *x = (n, st, e),
+                        None => s.mcp_status.push((n, st, e)),
+                    }
+                }
+            }
             SessionUpdate::Notice { title, .. } => self.out.push(RuntimeEvent::Notice(reveal(&title))),
             _ => {}
         }

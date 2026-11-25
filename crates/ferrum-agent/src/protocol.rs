@@ -363,7 +363,11 @@ pub enum SessionUpdate {
     ToolCall(ToolCallFields),
     ToolCallUpdate(ToolCallFields),
     Plan(Vec<PlanEntry>),
-    AvailableCommands(Vec<String>),
+    /// (name, description, argument hint) of each slash command / skill.
+    AvailableCommands(Vec<(String, String, String)>),
+    /// Ferrum's own update from the bridges: the MCP servers the agent reports (name,
+    /// status: connected / failed / pending / ..., error text).
+    McpStatus(Vec<(String, String, String)>),
     CurrentMode(String),
     ConfigOptions(Value),
     SessionInfo { title: Option<String> },
@@ -398,7 +402,26 @@ impl SessionUpdate {
                     .collect(),
             ),
             "available_commands_update" => {
-                SessionUpdate::AvailableCommands(list(u.get("availableCommands")).iter().filter_map(|c| short(c.get("name"))).collect())
+                SessionUpdate::AvailableCommands(
+                    list(u.get("availableCommands"))
+                        .iter()
+                        .filter_map(|c| {
+                            Some((
+                                short(c.get("name"))?,
+                                short(c.get("description")).unwrap_or_default(),
+                                short(c.pointer("/input/hint")).unwrap_or_default(),
+                            ))
+                        })
+                        .collect(),
+                )
+            }
+            "ferrum_mcp_status" => {
+                SessionUpdate::McpStatus(
+                    list(u.get("servers"))
+                        .iter()
+                        .filter_map(|c| Some((short(c.get("name"))?, short(c.get("status")).unwrap_or_default(), short(c.get("error")).unwrap_or_default())))
+                        .collect(),
+                )
             }
             "current_mode_update" => SessionUpdate::CurrentMode(short(u.get("currentModeId")).unwrap_or_default()),
             "config_option_update" => SessionUpdate::ConfigOptions(raw(u.get("configOptions")).unwrap_or(Value::Null)),

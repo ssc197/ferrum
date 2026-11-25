@@ -800,6 +800,23 @@ impl CodexBridge {
                     "Codex reviewed an approval request automatically (auto-review). This Ferrum does not support auto-review: it shows only the approvals Codex sends to it.",
                 )
             }
+            "mcpServer/startupStatus/updated" => {
+                // `{name, status: starting|ready|failed|cancelled, error, threadId}`: to the
+                // thread's session, or every session when it names none (startup)
+                let Some(name) = p.get("name").and_then(Value::as_str) else { return vec![] };
+                let status = match p.get("status").and_then(Value::as_str).unwrap_or("") {
+                    "ready" => "connected",
+                    "starting" => "pending",
+                    other => other,
+                };
+                let e: String = p.get("error").and_then(Value::as_str).unwrap_or("").chars().take(300).collect();
+                let item = json!({ "name": name.chars().take(100).collect::<String>(), "status": status, "error": e });
+                let targets: Vec<String> = match &sid {
+                    Some(s) => vec![s.clone()],
+                    None => self.sessions.keys().cloned().collect(),
+                };
+                targets.into_iter().map(|s| BridgeOut::ToClient(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": s, "update": {"sessionUpdate": "ferrum_mcp_status", "servers": [item.clone()]}}}))).collect()
+            }
             m if IGNORED_NOTIFICATIONS.contains(&m) || IGNORED_PREFIXES.iter().any(|p| m.starts_with(p)) => {
                 self.counters.ignored_notifications += 1;
                 vec![]

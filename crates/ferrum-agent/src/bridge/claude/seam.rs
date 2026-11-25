@@ -148,6 +148,10 @@ struct Inner {
     /// To the `claude-spawn` thread: the children to start, in order. Dropped (the thread
     /// ends) once the client closed and every child is gone.
     spawn_tx: Mutex<Option<Sender<(ChildId, LaunchSpec)>>>,
+    /// The MCP servers of new processes (`--mcp-config`).
+    mcp: super::launch::McpCell,
+    /// Private launch files written for this connection (removed when it closes).
+    private_files: Mutex<Vec<String>>,
 }
 
 impl Inner {
@@ -268,6 +272,33 @@ impl Inner {
         }
     }
 
+    /// Fill the `--mcp-config` slot of a plan: the servers of [`super::launch::McpCell`] in a
+    /// file only this user can read (on the children's host; never on the command line,
+    /// where other users could read env values), or no `--mcp-config` at all.
+    fn mcp_args(&self, args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+        let slot = std::ffi::OsStr::new(super::launch::MCP_CONFIG_SLOT);
+        let Some(i) = args.iter().position(|a| a == slot) else { return args };
+        let mut args = args;
+        let sid = args.iter().position(|a| a == "--session-id" || a == "--resume").and_then(|j| args.get(j + 1)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name: String = format!("mcp-{sid}.json").chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+        match self.mcp.get().map(|json| self.spawner.write_private(&name, &json)) {
+            Some(Ok(path)) => {
+                args[i] = path.into_os_string();
+                let mut f = lock(&self.private_files);
+                if !f.contains(&name) {
+                    f.push(name);
+                }
+            }
+            other => {
+                if let Some(Err(e)) = other {
+                    log::warn!("claude bridge: the MCP servers could not be passed ({e}); starting without any");
+                }
+                args.drain(i - 1..=i);
+            }
+        }
+        args
+    }
+
     /// Start one child whose slot is reserved (on the `claude-spawn` thread, no lock held
     /// across the spawn): then the lines that waited for it, then its reader thread.
     fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
@@ -275,7 +306,7 @@ impl Inner {
         env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
-        args.extend(l.args);
+        args.extend(self.mcp_args(l.args));
         let spec = SpawnSpec {
             program: l.program,
             args,
@@ -625,6 +656,7 @@ pub fn transport_with_capture(
     let program = cfg.program.clone();
     let gate = cfg.gate.clone();
     let (spawner, runner) = (cfg.spawner.clone(), cfg.runner.clone());
+    let mcp = cfg.mcp.clone();
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
@@ -645,6 +677,8 @@ pub fn transport_with_capture(
         spawner,
         runner,
         spawn_tx: Mutex::new(Some(spawn_tx)),
+        mcp,
+        private_files: Mutex::new(Vec::new()),
     });
     // Every `claude` is started on this thread: it lives until the client closed and every
     // child is gone (on Linux a child dies with the thread that spawned it), blocks on its
@@ -653,6 +687,10 @@ pub fn transport_with_capture(
     std::thread::Builder::new().name("claude-spawn".into()).spawn(move || {
         while let Ok((child, spec)) = spawn_rx.recv() {
             me.spawn_one(child, spec);
+        }
+        // every child is gone: their launch files go too
+        for name in std::mem::take(&mut *lock(&me.private_files)) {
+            me.spawner.remove_private(&name);
         }
     })?;
     let sup: Arc<dyn Supervisor> = Arc::new(ChildrenSupervisor { inner: inner.clone() });

@@ -115,6 +115,8 @@ pub struct ClaudeConfig {
     pub runner: Arc<dyn crate::registry::ProbeRunner + Send + Sync>,
     /// The path rules of that host (the session's `cwd` and every tool path follow them).
     pub rules: crate::pathrules::PathRules,
+    /// The `--mcp-config` document of new processes (see [`launch::McpCell`]).
+    pub mcp: launch::McpCell,
 }
 
 impl ClaudeConfig {
@@ -133,6 +135,7 @@ impl ClaudeConfig {
             spawner: Arc::new(crate::hostops::LocalSpawner),
             runner: Arc::new(crate::registry::StdRunner),
             rules: crate::pathrules::PathRules::Host,
+            mcp: launch::McpCell::default(),
         }
     }
 }
@@ -147,6 +150,8 @@ pub struct ClaudeOptions {
     pub model: Option<String>,
     /// USER setting `ferrum.agent.claude.allowPersistentRules` (default false).
     pub allow_persistent_rules: bool,
+    /// The MCP servers of new `claude` processes (the app keeps it current).
+    pub mcp: launch::McpCell,
 }
 
 /// Start a Claude Code connection from the registry's spawn spec for the user's own
@@ -188,6 +193,7 @@ pub fn spawn_on(
     cfg.initial_mode = opts.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Ask);
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
     cfg.allow_persistent_rules = opts.allow_persistent_rules;
+    cfg.mcp = opts.mcp.clone();
     if let Some(v) = view {
         cfg.file_view = v;
     }
@@ -321,7 +327,8 @@ struct Sess {
     streamed: HashSet<String>,
     stream_msg: Option<String>,
     models: Vec<(String, String)>,
-    commands: Vec<String>,
+    /// (name, description, argument hint).
+    commands: Vec<(String, String, String)>,
     notes: Vec<String>,
     last_used: u64,
     /// Waiting for a process slot or for its previous process to be gone before it starts.
@@ -1114,7 +1121,12 @@ impl ClaudeBridge {
                 s.commands = body
                     .get("commands")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().take(MAX_COMMANDS).filter_map(|c| str_of(c, "name")).map(|n| one_line(n, 100)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .take(MAX_COMMANDS)
+                            .filter_map(|c| Some((one_line(str_of(c, "name")?, 100), one_line(str_of(c, "description").unwrap_or(""), 300), one_line(str_of(c, "argumentHint").unwrap_or(""), 100))))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 self.became_ready(sid, out);
             }
@@ -1162,7 +1174,11 @@ impl ClaudeBridge {
                 out.push(notice(sid, n));
             }
             if !s.commands.is_empty() {
-                let cmds: Vec<Value> = s.commands.iter().map(|c| json!({ "name": c, "description": "" })).collect();
+                let cmds: Vec<Value> = s
+                    .commands
+                    .iter()
+                    .map(|(n, d, h)| if h.is_empty() { json!({ "name": n, "description": d }) } else { json!({ "name": n, "description": d, "input": { "hint": h } }) })
+                    .collect();
                 out.push(update(sid, json!({ "sessionUpdate": "available_commands_update", "availableCommands": cmds })));
             }
         }
@@ -1438,6 +1454,17 @@ impl ClaudeBridge {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         match str_of(v, "subtype").unwrap_or("") {
             "init" | "status" => {
+                // the MCP servers the CLI connected (or failed to): shown live in the view
+                if let Some(servers) = v.get("mcp_servers").and_then(Value::as_array) {
+                    let list: Vec<Value> = servers
+                        .iter()
+                        .take(200)
+                        .filter_map(|m| Some(json!({ "name": one_line(str_of(m, "name")?, 100), "status": one_line(str_of(m, "status").unwrap_or(""), 40), "error": one_line(str_of(m, "error").unwrap_or(""), 300) })))
+                        .collect();
+                    if !list.is_empty() {
+                        out.push(update(sid, json!({ "sessionUpdate": "ferrum_mcp_status", "servers": list })));
+                    }
+                }
                 if str_of(v, "subtype") == Some("init") && s.proc == Proc::Starting {
                     // A CLI that did not answer `initialize`: init means it runs.
                     self.became_ready(sid, out);

@@ -42,6 +42,8 @@ struct Fake {
     msg: u64,
     /// Started with `--resume` (uses `resume_turns` when the script has them).
     resumed: bool,
+    /// `system/init` `mcp_servers`.
+    mcp_servers: Vec<Value>,
 }
 
 enum Wait {
@@ -163,7 +165,7 @@ impl Fake {
                         Value::Object(o) if o.contains_key("exit") => std::process::exit(o["exit"].as_i64().unwrap_or(1) as i32),
                         _ => self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
                             "models":[{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}],
-                            "commands":[{"name":"compact","description":"x"}],
+                            "commands":[{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>"},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}],
                             "account":{"email":"fake@example.invalid"},
                             "current_permission_mode":"default"}}})),
                     },
@@ -213,7 +215,8 @@ impl Fake {
                 self.result_sent = false;
                 if self.turn == 1 {
                     self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":"default",
-                        "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":[],"uuid":"u"}));
+                        "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":self.mcp_servers.clone(),
+                        "slash_commands":["compact","review","pdf"],"skills":["pdf"],"uuid":"u"}));
                 }
                 self.steps(steps);
             }
@@ -230,6 +233,7 @@ Options:
   --append-system-prompt <prompt>       Add text to the end of the default
   --disallowedTools, --disallowed-tools <tools...>
   --include-partial-messages            Include partial message chunks
+  --mcp-config <configs...>             Load MCP servers from JSON files or
   --model <model>                       Model for the current session
   --output-format <format>              Output format (only works with --print)
   --permission-mode <mode>              Permission mode to use for the session
@@ -297,16 +301,190 @@ pub fn main() {
             println!("{}", json!({"loggedIn": script.get("logged_in").and_then(Value::as_bool).unwrap_or(true)}));
             return;
         }
+        ["mcp", ..] | ["plugin", ..] => {
+            std::process::exit(cli::run(&argv0, &a));
+        }
         _ => {}
     }
     let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));
     let log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume") };
+    let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume"), mcp_servers: Vec::new() };
     f.log(json!({ "argv": args, "pid": std::process::id() }));
+    // the MCP servers Ferrum passed (`--mcp-config <file>`): logged, and reported in
+    // `system/init` (a name containing "fail" as failed)
+    if let Some(p) = after("--mcp-config") {
+        let cfg: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        f.log(json!({ "mcp_config": cfg, "mcp_config_path": p }));
+        f.mcp_servers = cfg
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().map(|k| json!({"name": k, "status": if k.contains("fail") { "failed" } else { "connected" }})).collect())
+            .unwrap_or_default();
+    }
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         f.on_line(line.trim_end());
+    }
+}
+
+/// `claude mcp …` / `claude plugin …` as the installed CLI's help describes them, against
+/// the configuration in `$CLAUDE_CONFIG_DIR` (else `$HOME/.claude` + `$HOME/.claude.json`).
+/// Every run is appended to `<argv0>.cli.log` (args, cwd, stdin).
+mod cli {
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+
+    fn dirs() -> (PathBuf, PathBuf) {
+        match std::env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(d) => (PathBuf::from(&d), PathBuf::from(d).join(".claude.json")),
+            None => {
+                let h = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                (h.join(".claude"), h.join(".claude.json"))
+            }
+        }
+    }
+
+    fn load(p: &PathBuf) -> Value {
+        std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+    }
+
+    fn save(p: &PathBuf, v: &Value) {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, serde_json::to_string_pretty(v).unwrap_or_default());
+    }
+
+    fn opt(a: &[&str], f: &str) -> Option<String> {
+        a.iter().position(|x| *x == f || (f == "--scope" && *x == "-s")).and_then(|i| a.get(i + 1)).map(|s| s.to_string())
+    }
+
+    pub fn run(argv0: &str, a: &[&str]) -> i32 {
+        let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut stdin = String::new();
+        if a.get(1) == Some(&"add-json") && a.get(3) == Some(&"-") {
+            let _ = std::io::stdin().read_to_string(&mut stdin);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.cli.log")) {
+            let _ = writeln!(f, "{}", json!({"args": a, "cwd": cwd, "stdin": stdin}));
+        }
+        let (dir, cj) = dirs();
+        let scope = opt(a, "--scope").unwrap_or_else(|| "local".into());
+        match a {
+            ["mcp", "add-json", name, "-", ..] => {
+                let Ok(def) = serde_json::from_str::<Value>(&stdin) else {
+                    eprintln!("Invalid JSON");
+                    return 1;
+                };
+                let mut v = load(&cj);
+                if scope == "user" {
+                    v["mcpServers"][*name] = def;
+                } else if scope == "local" {
+                    v["projects"][&cwd]["mcpServers"][*name] = def;
+                } else {
+                    eprintln!("fake: project scope is written by the editor");
+                    return 1;
+                }
+                save(&cj, &v);
+                println!("Added stdio MCP server {name} to {scope} config");
+                0
+            }
+            ["mcp", "remove", name, ..] => {
+                let mut v = load(&cj);
+                let removed = if scope == "user" {
+                    v["mcpServers"].as_object_mut().and_then(|m| m.remove(*name)).is_some()
+                } else {
+                    v["projects"][&cwd]["mcpServers"].as_object_mut().and_then(|m| m.remove(*name)).is_some()
+                };
+                save(&cj, &v);
+                if removed {
+                    println!("Removed MCP server {name} from {scope} config");
+                    0
+                } else {
+                    eprintln!("No MCP server found with name: {name}");
+                    1
+                }
+            }
+            ["mcp", "list"] => {
+                eprintln!("fake: mcp list would start servers; Ferrum must never run it");
+                2
+            }
+            ["plugin", "list", "--json"] => {
+                let inst = load(&dir.join("plugins/installed_plugins.json"));
+                let on = load(&dir.join("settings.json"));
+                let list: Vec<Value> = inst["plugins"]
+                    .as_object()
+                    .map(|m| m.iter().map(|(id, e)| json!({"id": id, "scope": e[0]["scope"], "enabled": on["enabledPlugins"][id].as_bool().unwrap_or(false), "version": e[0]["version"]})).collect())
+                    .unwrap_or_default();
+                println!("{}", Value::Array(list));
+                0
+            }
+            ["plugin", "install", id, ..] => {
+                if id.starts_with("fail") {
+                    eprintln!("Plugin {id} not found in any marketplace");
+                    return 1;
+                }
+                let p = dir.join("plugins/installed_plugins.json");
+                let mut inst = load(&p);
+                inst["version"] = json!(2);
+                inst["plugins"][*id] = json!([{"scope": scope, "version": "1.0.0", "installPath": dir.join("plugins/cache").join(id).to_string_lossy(), "projectPath": if scope == "user" { Value::Null } else { json!(cwd) }}]);
+                save(&p, &inst);
+                let s = dir.join("settings.json");
+                let mut on = load(&s);
+                on["enabledPlugins"][*id] = json!(true);
+                save(&s, &on);
+                println!("Installing plugin {id}...\n✔ Successfully installed plugin: {id} (scope: {scope})");
+                0
+            }
+            ["plugin", "uninstall", id, ..] => {
+                let p = dir.join("plugins/installed_plugins.json");
+                let mut inst = load(&p);
+                let had = inst["plugins"].as_object_mut().and_then(|m| m.remove(*id)).is_some();
+                save(&p, &inst);
+                println!("{}", if had { "✔ Uninstalled" } else { "not installed" });
+                if had { 0 } else { 1 }
+            }
+            ["plugin", verb @ ("enable" | "disable"), id, ..] => {
+                let s = dir.join("settings.json");
+                let mut on = load(&s);
+                on["enabledPlugins"][*id] = json!(*verb == "enable");
+                save(&s, &on);
+                println!("✔ {verb}d {id}");
+                0
+            }
+            ["plugin", "marketplace", "add", src, ..] => {
+                let p = dir.join("plugins/known_marketplaces.json");
+                let mut m = load(&p);
+                let name = src.rsplit('/').next().unwrap_or(src).to_string();
+                m[&name] = json!({"source": {"source": "github", "repo": src}});
+                save(&p, &m);
+                println!("✔ Successfully added marketplace: {name}");
+                0
+            }
+            ["plugin", "marketplace", "remove", name, ..] => {
+                let p = dir.join("plugins/known_marketplaces.json");
+                let mut m = load(&p);
+                if let Some(o) = m.as_object_mut() {
+                    o.remove(*name);
+                }
+                save(&p, &m);
+                0
+            }
+            ["plugin", "marketplace", "list", ..] => {
+                println!("{}", load(&dir.join("plugins/known_marketplaces.json")));
+                0
+            }
+            ["plugin", "update", ..] | ["plugin", "marketplace", "update", ..] => {
+                println!("✔ up to date");
+                0
+            }
+            _ => {
+                eprintln!("fake claude: unknown command {}", a.join(" "));
+                1
+            }
+        }
     }
 }
