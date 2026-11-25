@@ -528,6 +528,7 @@ pub fn run(launch: &[OsString], args: &[String], stdin: Option<&str>, cwd: &Path
         }
         b
     });
+    #[cfg(unix)]
     let pid = child.id();
     let (dtx, drx) = crossbeam_channel::bounded::<Option<i32>>(1);
     let waiter = std::thread::spawn(move || {

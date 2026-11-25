@@ -65,6 +65,7 @@ pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)]
         Ok(c) => c,
         Err(e) => return TestOutcome::fail(format!("could not start {}: {e}", Path::new(prog).display())),
     };
+    #[cfg(unix)]
     let pid = child.id();
     let kill = |child: &mut std::process::Child| {
         #[cfg(unix)]
