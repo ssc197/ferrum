@@ -551,8 +551,10 @@ pub fn more_actions_entries(pos: Point) -> Vec<MenuEntry> {
     ]
 }
 
+type Handler = dyn Fn(&mut Workbench, &mut Cx, &Shared);
+
 pub fn register_commands(wb: &mut Workbench, shared: &Shared) {
-    let reg = |wb: &mut Workbench, id: &str, title: &str, f: Box<dyn Fn(&mut Workbench, &mut Cx, &Shared)>| {
+    let reg = |wb: &mut Workbench, id: &str, title: &str, f: Box<Handler>| {
         let sh = shared.clone();
         wb.commands.register(Command::new(id, title, move |wb, cx, _| f(wb, cx, &sh)).category("Git"));
     };

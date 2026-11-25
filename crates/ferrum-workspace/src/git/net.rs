@@ -286,8 +286,8 @@ impl Run<'_> {
         let out_rx = child.stdout.take().map(drain);
         let err_rx = child.stderr.take().map(drain);
         let status = child.wait();
-        let running = self.cancel.0.running.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(running);
+        // Done: a later Cancel must not signal a process group that no longer is ours.
+        self.cancel.0.running.lock().unwrap_or_else(|e| e.into_inner()).take();
         // A helper that outlived git may hold the pipes: do not wait for it forever.
         let grab = |rx: Option<crossbeam_channel::Receiver<Vec<u8>>>| {
             rx.and_then(|r| r.recv_timeout(Duration::from_secs(2)).ok()).unwrap_or_default()
