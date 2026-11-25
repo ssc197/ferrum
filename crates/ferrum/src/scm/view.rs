@@ -70,6 +70,10 @@ enum RowKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Refresh,
+    /// The "..." (More Actions) button of the view's header.
+    More,
+    /// The Sync Changes / Publish Branch action button (in place of Commit).
+    Action,
     Input,
     Commit,
     Init,
@@ -505,6 +509,7 @@ impl SidebarView for ScmView {
             "badge": sh.status_count(),
             "gutter": gutter,
             "busy": sh.jobs.in_flight,
+            "sync": super::sync::dump(&sh),
             "diffDocs": sh.diffs.len(),
             "decorations": sh.deco.iter().filter_map(|(p, (k, agg))| {
                 let rel = sh.state.as_ref().and_then(|s| p.relative_to(&s.root))?;
@@ -577,19 +582,34 @@ impl SidebarView for ScmView {
         let is = m.px(16.0);
         icons::draw(scene, Icon::Branch, Rect::new(header.x + m.px(6.0), header.y + (header.h - is) * 0.5, is, is), th.section_header_fg);
         let mut label = branch;
-        if behind > 0 {
-            label.push_str(&format!(" \u{2193}{behind}"));
-        }
-        if ahead > 0 {
-            label.push_str(&format!(" \u{2191}{ahead}"));
+        // The counts as the status bar's sync item shows them (VS Code's `syncLabel`).
+        let counts = super::sync::sync_label(ahead, behind);
+        if !counts.is_empty() {
+            label.push(' ');
+            label.push_str(&counts);
         }
         let st = TextStyle::color(th.section_header_fg).bold();
         let l = cx.text().shape_line(&label, FontId::UI, m.ui_small, &[(0..label.len(), st)]);
         scene.draw_text_line(&l, Point::new(header.x + m.px(26.0), header.y), header.h);
-        let rb = Rect::new(header.right() - m.px(28.0), header.y + (header.h - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+        let mb = Rect::new(header.right() - m.px(28.0), header.y + (header.h - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+        let rb = Rect::new(mb.x - m.px(24.0), mb.y, m.px(22.0), m.px(22.0));
         let hov = self.hover == Some(Hit::Refresh);
         view_kit::icon_button(scene, &th, rb, hov, |sc, r, c| icons::draw(sc, Icon::Refresh, r, c));
         self.hits.push((rb, Hit::Refresh));
+        let hov = self.hover == Some(Hit::More);
+        view_kit::icon_button(scene, &th, mb, hov, |sc, r, c| icons::draw(sc, Icon::Ellipsis, r, c));
+        self.hits.push((mb, Hit::More));
+        // A running sync / pull / push / fetch: VS Code's progress bar under the view's title.
+        let (busy, spin) = {
+            let s = self.s.borrow();
+            (s.net.running.as_ref().is_some_and(|r| !r.silent), s.net.spin)
+        };
+        if busy {
+            let bw = (rest.w * 0.25).max(m.px(20.0));
+            let x = rest.x + (rest.w + bw) * (spin as f32 / 12.0) - bw;
+            let bar = Rect::new(x.max(rest.x), rest.y, (x + bw).min(rest.right()) - x.max(rest.x), m.px(2.0));
+            scene.fill_rect(bar, th.progress);
+        }
         // ---- message box + commit button
         let lh = m.px(18.0);
         let box_h = self.msg.height(lh, 3.0).max(m.px(26.0));
@@ -600,7 +620,21 @@ impl SidebarView for ScmView {
         self.msg.paint(scene, cx, input_r, lh);
         self.hits.push((input_r, Hit::Input));
         let btn_r = Rect::new(input_r.x, input_r.bottom() + m.px(6.0), input_r.w, m.px(26.0));
-        {
+        let nothing_to_commit = n_staged == 0 && self.groups[Section::Changes.idx()].is_empty() && self.groups[Section::Merge.idx()].is_empty();
+        let action = if nothing_to_commit { super::sync::action_button(wb, &self.s.borrow()) } else { None };
+        if let Some((label, icon, _, enabled)) = action {
+            let hov = self.hover == Some(Hit::Action);
+            let bg = if hov && enabled { th.button_hover_bg } else { th.button_bg };
+            scene.fill_rounded(btn_r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+            let fg = if enabled { th.button_fg } else { th.button_fg.fade(0.6) };
+            let l = cx.text().shape(&label, FontId::UI, m.ui, fg);
+            let gw = m.px(14.0);
+            let total = gw + m.px(6.0) + l.width();
+            let x0 = btn_r.x + (btn_r.w - total) * 0.5;
+            icons::draw(scene, icon, Rect::new(x0, btn_r.y + (btn_r.h - gw) * 0.5, gw, gw), fg);
+            scene.draw_text_line(&l, Point::new(x0 + gw + m.px(6.0), btn_r.y), btn_r.h);
+            self.hits.push((btn_r, Hit::Action));
+        } else {
             let hov = self.hover == Some(Hit::Commit);
             let enabled = n_staged > 0 || !self.groups[Section::Changes.idx()].is_empty();
             let bg = if hov && enabled { th.button_hover_bg } else { th.button_bg };
@@ -613,8 +647,8 @@ impl SidebarView for ScmView {
             let x0 = btn_r.x + (btn_r.w - total) * 0.5;
             view_kit::draw_glyph(scene, Glyph::Check, Rect::new(x0, btn_r.y + (btn_r.h - gw) * 0.5, gw, gw), fg);
             scene.draw_text_line(&l, Point::new(x0 + gw + m.px(6.0), btn_r.y), btn_r.h);
+            self.hits.push((btn_r, Hit::Commit));
         }
-        self.hits.push((btn_r, Hit::Commit));
         let body = Rect::new(rest.x, btn_r.bottom() + m.px(8.0), rest.w, (rect.bottom() - btn_r.bottom() - m.px(8.0)).max(0.0));
         self.list_rect = body;
         // ---- list
@@ -856,6 +890,17 @@ impl SidebarView for ScmView {
                         }
                     }
                     Some(Hit::Commit) => self.try_commit(wb, cx),
+                    Some(Hit::More) => {
+                        let r = self.hits.iter().find(|(_, h)| *h == Hit::More).map(|(r, _)| *r).unwrap_or(Rect::ZERO);
+                        let at = Point::new(r.x, r.bottom());
+                        wb.open_context_menu(at, super::sync::more_actions_entries(at));
+                    }
+                    Some(Hit::Action) => {
+                        let action = super::sync::action_button(wb, &self.s.borrow());
+                        if let Some((_, _, command, true)) = action {
+                            wb.run_command(cx, command, &Value::Null);
+                        }
+                    }
                     Some(Hit::Init) => {
                         let s = self.s.clone();
                         run_op(wb, &s, Op::Init);

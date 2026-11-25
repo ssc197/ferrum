@@ -63,6 +63,14 @@ code_enum! {
 }
 code_enum! { pub enum FileOpKind { CreateFile = 0, CreateDir = 1, Rename = 2, Delete = 3, Copy = 4, Move = 5 } }
 code_enum! {
+    /// A network operation (protocol 7, capability `git-sync`; `ferrum_workspace::git::net`).
+    pub enum GitNetOpW { Fetch = 0, Pull = 1, Push = 2, Sync = 3, Publish = 4 }
+}
+code_enum! {
+    /// Why a network operation failed (`ferrum_workspace::git::net::NetErrorKind`).
+    pub enum GitNetErrW { Auth = 0, Conflict = 1, DirtyWorkTree = 2, PushRejected = 3, NoUpstream = 4, Cancelled = 5, Restricted = 6, Other = 7 }
+}
+code_enum! {
     /// `Init` (protocol 3, capability `git-init`): `git init` in the channel's directory.
     pub enum GitOpKind { Stage = 0, Unstage = 1, Discard = 2, Commit = 3, Checkout = 4, CreateBranch = 5, Init = 6 }
 }
@@ -98,6 +106,11 @@ record! {
         upstream: Option<String>,
         ahead: u32,
         behind: u32,
+    }
+    ext {
+        /// The repository's remotes (protocol 7), filled only for a named branch without an
+        /// upstream (`BranchInfo::remotes`).
+        remotes: Vec<String> = Vec::new(),
     }
 }
 record! {
@@ -451,6 +464,21 @@ record! {
 record! { pub struct GitBranches { list: Vec<BranchEntryW>, error: Option<String> } }
 record! { pub struct GitHeadContent { path: RemotePath, content: Option<String> } }
 record! { pub struct GitOpDone { op: GitOpKind, error: Option<String> } }
+record! {
+    /// Run a network operation (protocol 7, capability `git-sync`) under the channel's trust
+    /// flag (the server refuses it untrusted). `rebase` for Pull / Sync, `remote` for
+    /// Publish. Answered by `GitNetDone` with the same `id`.
+    pub struct GitNetReq { id: u64, op: GitNetOpW, rebase: bool, remote: String }
+}
+record! {
+    /// Cancel the operation `id`: the server kills its git process tree.
+    pub struct GitNetCancel { id: u64 }
+}
+record! {
+    /// A network operation ended: `error` `None` = success. `message` / `url` are free of
+    /// credentials; `log` holds the lines for the client's "Git" output channel.
+    pub struct GitNetDone { id: u64, error: Option<GitNetErrW>, message: String, url: Option<String>, log: Vec<String> }
+}
 
 // ---- lsp ---------------------------------------------------------------------------------------
 
@@ -870,11 +898,14 @@ messages! {
     0x0704 => GitListBranches,
     0x0705 => GitHead,
     0x0706 => GitFsEvents,
+    0x0707 => GitNetReq,
+    0x0708 => GitNetCancel,
     0x0710 => GitRepo,
     0x0711 => GitState,
     0x0712 => GitBranches,
     0x0713 => GitHeadContent,
     0x0714 => GitOpDone,
+    0x0715 => GitNetDone,
 
     0x0801 => LspSetConfigs,
     0x0802 => LspSetSettings,

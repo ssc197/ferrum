@@ -118,7 +118,44 @@ pub fn branch(b: &BranchInfo) -> BranchW {
         upstream: b.upstream.clone(),
         ahead: b.ahead,
         behind: b.behind,
+        remotes: b.remotes.clone(),
     }
+}
+
+/// A network operation from the wire.
+pub fn net_op(op: ferrum_remote_proto::msg::GitNetOpW, rebase: bool, remote: String) -> ferrum_workspace::git::net::NetOp {
+    use ferrum_remote_proto::msg::GitNetOpW as W;
+    use ferrum_workspace::git::net::NetOp;
+    match op {
+        W::Fetch => NetOp::Fetch,
+        W::Pull => NetOp::Pull { rebase },
+        W::Push => NetOp::Push,
+        W::Sync => NetOp::Sync { rebase },
+        W::Publish => NetOp::Publish { remote },
+    }
+}
+
+/// The wire answer for `outcome` of network operation `id`.
+pub fn net_done(id: u64, outcome: &ferrum_workspace::git::net::NetOutcome) -> ferrum_remote_proto::msg::GitNetDone {
+    use ferrum_remote_proto::msg::GitNetErrW as W;
+    use ferrum_workspace::git::net::NetErrorKind as K;
+    let (error, message, url) = match &outcome.result {
+        Ok(()) => (None, String::new(), None),
+        Err(e) => {
+            let k = match e.kind {
+                K::Auth => W::Auth,
+                K::Conflict => W::Conflict,
+                K::DirtyWorkTree => W::DirtyWorkTree,
+                K::PushRejected => W::PushRejected,
+                K::NoUpstream => W::NoUpstream,
+                K::Cancelled => W::Cancelled,
+                K::Restricted => W::Restricted,
+                K::Other => W::Other,
+            };
+            (Some(k), e.message.clone(), e.url.clone())
+        }
+    };
+    ferrum_remote_proto::msg::GitNetDone { id, error, message, url, log: outcome.log.clone() }
 }
 
 pub fn repo(r: &RepoInfo) -> RepoInfoW {

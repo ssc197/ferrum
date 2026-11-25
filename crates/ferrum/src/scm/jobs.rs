@@ -30,6 +30,8 @@ pub enum JobResult {
     Op { kind: OpKind, result: Result<(), String> },
     Branches(Result<Vec<BranchEntry>, String>),
     Diff { path: crate::host::HostPath, head: Option<String>, work: Option<String> },
+    /// A network operation (`scm::sync`) ended.
+    Net { id: u64, outcome: git::net::NetOutcome },
 }
 
 pub enum GutterMsg {

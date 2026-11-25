@@ -25,6 +25,11 @@
 //!   `GIT_WORK_TREE`, `GIT_INDEX_FILE` from the environment;
 //! * enforces a timeout and kills a hung process.
 //!
+//! Network operations (fetch / pull / push, [`net`]) of a TRUSTED workspace are the one
+//! exception to three of these rules: the user's credential helpers are not cleared, the
+//! user's `GIT_SSH_COMMAND` / `GIT_SSH` stay (else `ssh -o BatchMode=yes`), and there is no
+//! timeout (they are cancellable instead). Prompts stay impossible; see [`net`].
+//!
 //! Environment: git inherits this process's environment, optionally with a *base*
 //! environment on top ([`GitService::new_with_env`] / [`GitService::set_env`], or
 //! [`with_env`] around the blocking functions; e.g. a remote server's captured login-shell
@@ -55,6 +60,8 @@
 //! files using them can show as modified. Mark the workspace trusted with
 //! [`GitService::set_trusted`] to restore hooks (user operations only) and
 //! filters.
+
+pub mod net;
 
 use crate::watcher::{FsEvent, Watcher};
 use crate::Waker;
@@ -168,6 +175,10 @@ pub struct BranchInfo {
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// The repository's remotes (`git remote`). Read only when it decides something: a
+    /// named branch without an upstream (the "Publish Branch" item needs to know whether
+    /// there is a remote to publish to); empty otherwise.
+    pub remotes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,15 +392,18 @@ struct Mode {
     trusted: bool,
     /// A user-initiated mutating operation (vs. an automatic read).
     user_op: bool,
+    /// A network operation (fetch / pull / push) of a trusted workspace ([`net`]): the
+    /// user's credential helpers and SSH command stay in force (see [`net`]).
+    net: bool,
 }
 
 impl Mode {
-    const AUTO: Mode = Mode { trusted: false, user_op: false };
+    const AUTO: Mode = Mode { trusted: false, user_op: false, net: false };
     fn auto(trusted: bool) -> Mode {
-        Mode { trusted, user_op: false }
+        Mode { trusted, user_op: false, net: false }
     }
     fn op(trusted: bool) -> Mode {
-        Mode { trusted, user_op: true }
+        Mode { trusted, user_op: true, net: false }
     }
     fn timeout(self) -> Duration {
         if self.user_op { OP_TIMEOUT } else { AUTO_TIMEOUT }
@@ -415,6 +429,10 @@ fn hardening(mode: Mode) -> Vec<String> {
         "protocol.ext.allow=never",
     ]
     .iter()
+    // A network operation of a trusted workspace keeps the user's credential helpers
+    // (Git Credential Manager, store, cache, osxkeychain, libsecret): no prompt is ever
+    // shown on a terminal (`GIT_TERMINAL_PROMPT=0`, the askpass programs fail).
+    .filter(|s| !(mode.net && s.starts_with("credential.helper")))
     .map(|s| s.to_string())
     .collect();
     if !(mode.trusted && mode.user_op) {
@@ -546,8 +564,6 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
         .env("LC_ALL", "C");
     for k in [
         "GIT_EXTERNAL_DIFF",
-        "GIT_SSH_COMMAND",
-        "GIT_SSH",
         "GIT_PROXY_COMMAND",
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -556,6 +572,12 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
         "GIT_CONFIG_PARAMETERS",
     ] {
         c.env_remove(k);
+    }
+    if !mode.net {
+        c.env_remove("GIT_SSH_COMMAND").env_remove("GIT_SSH");
+    } else if let Some(ssh) = net::ssh_command_for(cwd) {
+        // The user set no SSH command of their own: ssh never asks on a terminal.
+        c.env("GIT_SSH_COMMAND", ssh);
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(c)
@@ -726,8 +748,18 @@ pub fn read_state_with(root: &Path, include_ignored: bool, trusted: bool) -> Res
         args.push(os("--ignored=traditional"));
     }
     let out = exec(root, &args, Mode::auto(trusted))?;
-    let (branch, statuses) = parse_status_v2(&out, root);
+    let (mut branch, statuses) = parse_status_v2(&out, root);
+    if branch.upstream.is_none() && branch.name.is_some() {
+        branch.remotes = list_remotes(root);
+    }
     Ok(RepoState { root: root.to_path_buf(), opened_root: None, branch, statuses })
+}
+
+/// Blocking: the repository's remote names (`git remote`; empty on error).
+pub fn list_remotes(root: &Path) -> Vec<String> {
+    git_raw(root, &["remote"])
+        .map(|o| String::from_utf8_lossy(&o).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
 }
 
 /// Path of `p` relative to `root`, accepting either spelling of the root
@@ -1170,7 +1202,9 @@ impl GitService {
         let relevant = events.iter().any(|e| {
             if let Ok(rel) = e.path.strip_prefix(&repo.git_dir) {
                 let s = rel.to_string_lossy();
-                s == "HEAD" || s == "index" || s.starts_with("refs")
+                // FETCH_HEAD: a `git fetch` (also one run in a terminal) moved the
+                // remote-tracking branches: the ahead / behind counts change.
+                s == "HEAD" || s == "index" || s == "FETCH_HEAD" || s.starts_with("refs")
             } else {
                 e.path.starts_with(&repo.root)
                     || repo.opened_root.as_ref().is_some_and(|o| e.path.starts_with(o))

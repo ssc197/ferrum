@@ -1,6 +1,10 @@
-//! Output panel view: the application log.
+//! Output panel view: the application log ("Window" channel) and the "Git" channel
+//! (`scm::gitlog`). A channel picker at the top right switches between them, like VS Code's
+//! channel dropdown.
 
 use crate::applog;
+use crate::menu::MenuEntry;
+use crate::scm::gitlog;
 use crate::workbench::Workbench;
 use crate::workbench::views::PanelView;
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, visible_range};
@@ -14,7 +18,62 @@ pub fn is_showing(wb: &Workbench) -> bool {
     wb.panel.visible && wb.panel.active_id() == Some(ID)
 }
 
+/// An output channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// The application log.
+    Window,
+    /// Git (`scm::gitlog`).
+    Git,
+}
+
+impl Channel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Channel::Window => "Window",
+            Channel::Git => "Git",
+        }
+    }
+    fn len(self) -> usize {
+        match self {
+            Channel::Window => applog::len(),
+            Channel::Git => gitlog::len(),
+        }
+    }
+    fn lines(self, a: usize, b: usize) -> Vec<String> {
+        match self {
+            Channel::Window => applog::lines(a, b),
+            Channel::Git => gitlog::lines(a, b),
+        }
+    }
+    fn version(self) -> u64 {
+        match self {
+            Channel::Window => applog::version(),
+            Channel::Git => gitlog::version(),
+        }
+    }
+}
+
+/// Show the Output panel with `channel` selected (Git: "Open Git Log", `git.showOutput`).
+pub fn show_channel(wb: &mut Workbench, cx: &mut Cx, channel: Channel) {
+    let Some(i) = wb.panel.index_of(ID) else { return };
+    wb.panel.active = i;
+    wb.panel.visible = true;
+    if let Some(mut v) = wb.panel.take(i) {
+        if let Some(o) = v.as_any_mut().downcast_mut::<OutputView>() {
+            o.channel = channel;
+            o.follow = true;
+            o.seen = u64::MAX;
+        }
+        wb.panel.put(i, v);
+    }
+    cx.request_redraw();
+}
+
 pub struct OutputView {
+    pub channel: Channel,
+    /// Where the channel picker was painted.
+    picker: Rect,
     scroll: f32,
     /// Stick to the bottom as new lines arrive.
     follow: bool,
@@ -34,6 +93,8 @@ impl Default for OutputView {
 impl OutputView {
     pub fn new() -> OutputView {
         OutputView {
+            channel: Channel::Window,
+            picker: Rect::ZERO,
             scroll: 0.0,
             follow: true,
             scrollbar: Scrollbar::vertical(),
@@ -46,7 +107,7 @@ impl OutputView {
     fn metrics(&self) -> ScrollMetrics {
         ScrollMetrics {
             viewport: self.rect.h,
-            content: applog::len() as f32 * self.line_h + 8.0,
+            content: self.channel.len() as f32 * self.line_h + 8.0,
             offset: self.scroll,
         }
     }
@@ -65,7 +126,7 @@ impl PanelView for OutputView {
 
     fn on_wake(&mut self, wb: &mut Workbench, _cx: &mut Cx) -> bool {
         // New log lines repaint the panel only while it is showing.
-        let v = applog::version();
+        let v = self.channel.version();
         let changed = v != self.seen;
         if is_showing(wb) {
             self.seen = v;
@@ -74,20 +135,26 @@ impl PanelView for OutputView {
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, _focused: bool) {
-        self.seen = applog::version();
+        self.seen = self.channel.version();
         let m = wb.m;
         let th = &wb.theme;
+        // The channel picker (top right, over the scrollbar's left).
+        let label = format!("{}  \u{25BE}", self.channel.label());
+        let pl = cx.text().shape(&label, FontId::UI, m.ui_small, th.editor_fg);
+        let pw = pl.width() + m.px(16.0);
+        self.picker = Rect::new(rect.right() - m.px(18.0) - pw, rect.y + m.px(2.0), pw, m.px(20.0));
+        let rect = Rect::new(rect.x, rect.y + m.px(24.0), rect.w, (rect.h - m.px(24.0)).max(0.0));
         self.rect = rect;
         let fs = (m.editor_font - 1.0).max(8.0);
         self.line_h = (fs * 1.4).round();
-        let n = applog::len();
+        let n = self.channel.len();
         let max = (n as f32 * self.line_h + 8.0 - rect.h).max(0.0);
         if self.follow {
             self.scroll = max;
         }
         self.scroll = self.scroll.clamp(0.0, max);
         let range = visible_range(self.scroll, rect.h, self.line_h, n, 0);
-        let lines = applog::lines(range.start, range.end);
+        let lines = self.channel.lines(range.start, range.end);
         scene.push_clip(rect);
         for (k, text) in lines.iter().enumerate() {
             let i = range.start + k;
@@ -107,9 +174,28 @@ impl PanelView for OutputView {
         let track = Rect::new(rect.right() - m.px(14.0), rect.y, m.px(14.0), rect.h);
         let style = crate::editor::paint_style(th);
         self.scrollbar.paint(scene, track, self.metrics(), &style);
+        let p = self.picker;
+        scene.border(p, 1.0, 2.0, th.menu_border);
+        scene.draw_text_line(&pl, Point::new(p.x + m.px(8.0), p.y), p.h);
     }
 
-    fn event(&mut self, _wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+    fn dump_state(&self) -> serde_json::Value {
+        serde_json::json!({ "channel": self.channel.label(), "gitLines": gitlog::len(), "gitTail": gitlog::tail(20) })
+    }
+
+    fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
+        if let Event::MouseDown { button: MouseButton::Left, pos, .. } = ev
+            && self.picker.contains(*pos)
+        {
+            let entries = vec![
+                MenuEntry::with_args(Channel::Window.label(), "ferrum.output.showChannel", serde_json::json!({"channel": "window"})),
+                MenuEntry::with_args(Channel::Git.label(), "git.showOutput", serde_json::Value::Null),
+            ];
+            wb.open_context_menu(Point::new(self.picker.x, self.picker.bottom()), entries);
+            cx.request_redraw();
+            return true;
+        }
+        let rect = self.rect;
         let track = Rect::new(rect.right() - 14.0, rect.y, 14.0, rect.h);
         let style = ferrum_gfx::ui::ScrollbarStyle::default();
         match ev {

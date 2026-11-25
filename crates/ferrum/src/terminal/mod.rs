@@ -175,6 +175,17 @@ pub struct Task {
     pub remote_cwd: Option<ferrum_remote::RemotePath>,
 }
 
+/// Show the terminal panel, focus it, open a new terminal (the window's host: the WSL
+/// distribution's shell in a remote window) and type `text` into it without running it.
+pub fn type_in_new_terminal(wb: &mut Workbench, cx: &mut Cx, text: &str) -> bool {
+    let Some(i) = wb.panel.index_of(ID) else { return false };
+    wb.panel.active = i;
+    wb.panel.visible = true;
+    wb.focus_panel(cx);
+    let text = text.to_string();
+    cmds::with_view(wb, |v, _| v.type_in_new(text)).is_some()
+}
+
 /// Show the terminal panel, focus it and run `task` in a new tab.
 pub fn run_task(wb: &mut Workbench, cx: &mut Cx, task: Task) -> bool {
     let Some(i) = wb.panel.index_of(ID) else { return false };
@@ -233,7 +244,8 @@ pub struct TerminalView {
     pub(crate) active: usize,
     want_new: u32,
     /// Lines `runSelectedText` asked for before any shell existed: sent once it is spawned.
-    pending_text: Vec<String>,
+    /// Text for the shell once it exists: (text, press Enter after it).
+    pending_text: Vec<(String, bool)>,
     /// Commands waiting for a tab of their own (spawned by the next paint).
     tasks: Vec<Task>,
     spawn_failed: bool,
@@ -344,12 +356,19 @@ impl TerminalView {
                 t.term.write(b"\r");
             }
             _ => {
-                self.pending_text.push(text);
+                self.pending_text.push((text, true));
                 if self.tabs.is_empty() {
                     self.request_new();
                 }
             }
         }
+    }
+
+    /// Open a NEW terminal and type `text` into its shell WITHOUT pressing Enter (the user
+    /// reviews it and runs it: Git's "Open in Terminal" after an authentication failure).
+    pub fn type_in_new(&mut self, text: String) {
+        self.request_new();
+        self.pending_text.push((text, false));
     }
 
     /// A deliberate user action showed the terminal: a shell may be started.
@@ -1012,9 +1031,11 @@ impl PanelView for TerminalView {
             && let Some(t) = self.tabs.get(self.active)
             && t.exited.is_none()
         {
-            for text in std::mem::take(&mut self.pending_text) {
+            for (text, enter) in std::mem::take(&mut self.pending_text) {
                 t.term.paste(text.trim_end_matches(['\n', '\r']));
-                t.term.write(b"\r");
+                if enter {
+                    t.term.write(b"\r");
+                }
             }
         }
         let list_w = if self.tabs.len() > 1 { m.px(150.0) } else { 0.0 };

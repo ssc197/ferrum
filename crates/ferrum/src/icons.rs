@@ -40,6 +40,11 @@ pub enum Icon {
     Symbol(u8),
     /// The remote indicator (two offset chevrons, `><`).
     Remote,
+    /// Codicon `sync`: two arrows chasing each other round a circle. The value is the
+    /// rotation step of the spinning variant (`sync~spin`; 0 = upright, 12 steps a turn).
+    Sync(u8),
+    /// Codicon `cloud-upload` (Publish Branch).
+    CloudUpload,
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -256,6 +261,48 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
                     c,
                 );
             }
+        }
+        Icon::Sync(step) => {
+            let rot = step as f32 * std::f32::consts::TAU / 12.0;
+            let rr = 0.3 * s;
+            // A point on the circle at `a` radians (0 = right, clockwise on screen), rotated.
+            let at = |a: f32, rad: f32| Point::new(cx + (a + rot).cos() * rad, cy + (a + rot).sin() * rad);
+            use std::f32::consts::PI;
+            for half in [0.0, PI] {
+                // An arc of ~140 degrees, then an arrow head at its end.
+                let (a0, a1) = (half + 0.25 * PI, half + 0.95 * PI);
+                let n = 8;
+                for i in 0..n {
+                    let t0 = a0 + (a1 - a0) * i as f32 / n as f32;
+                    let t1 = a0 + (a1 - a0) * (i + 1) as f32 / n as f32;
+                    scene.line(at(t0, rr), at(t1, rr), lw, c);
+                }
+                let tip = at(a1, rr);
+                let head = 0.16 * s;
+                scene.line(tip, at(a1 - 0.32, rr + head * 0.7), lw, c);
+                scene.line(tip, at(a1 - 0.32, rr - head * 0.7), lw, c);
+            }
+        }
+        Icon::CloudUpload => {
+            // Cloud outline: a flat base and three bumps, with an up arrow through it.
+            let base_y = cy + 0.18 * s;
+            scene.line(p(-0.36, 0.18), p(-0.12, 0.18), lw, c);
+            scene.line(p(0.12, 0.18), p(0.36, 0.18), lw, c);
+            for (x, y, rad) in [(-0.24, 0.04, 0.14), (0.0, -0.08, 0.2), (0.24, 0.04, 0.14)] {
+                let o = p(x, y);
+                let rr = rad * s;
+                let n = 7;
+                for i in 0..n {
+                    let a0 = std::f32::consts::PI * (1.0 + i as f32 / n as f32);
+                    let a1 = std::f32::consts::PI * (1.0 + (i + 1) as f32 / n as f32);
+                    let q0 = Point::new(o.x + a0.cos() * rr, (o.y + a0.sin() * rr).min(base_y));
+                    let q1 = Point::new(o.x + a1.cos() * rr, (o.y + a1.sin() * rr).min(base_y));
+                    scene.line(q0, q1, lw, c);
+                }
+            }
+            scene.line(p(0.0, 0.4), p(0.0, 0.0), lw, c);
+            scene.line(p(-0.12, 0.12), p(0.0, 0.0), lw, c);
+            scene.line(p(0.12, 0.12), p(0.0, 0.0), lw, c);
         }
         Icon::Lightbulb => crate::lsp::symbols::draw_lightbulb(scene, r, c),
         Icon::Symbol(k) => crate::lsp::symbols::draw_symbol(scene, k, r, c),
