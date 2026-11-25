@@ -419,6 +419,7 @@ pub fn register(r: &mut CommandRegistry) {
         open_settings_file(wb, cx, p, "// Place your key bindings in this file to override the defaults\n[\n]\n");
     }));
     r.register(c("workbench.action.quit", "Quit", "File", |wb, cx, _| wb.request_quit(cx)));
+    r.register(c("workbench.action.newWindow", "New Window", "File", |wb, _, _| new_window(wb)));
     r.register(c("workbench.action.showAboutDialog", "About", "Help", |wb, _, _| {
         wb.notify(Level::Info, &format!("Ferrum {} - a native code editor.", env!("CARGO_PKG_VERSION")));
     }));
@@ -496,4 +497,32 @@ pub fn register(r: &mut CommandRegistry) {
             wb.focus_sidebar(cx);
         }
     }));
+}
+
+/// File > New Window: start this same program again with an empty window (VS Code opens a
+/// new local window with no folder, also from a remote window). The new process is not a
+/// child we supervise: it outlives this window. Headless (scripted) runs only record it.
+fn new_window(wb: &mut Workbench) {
+    if wb.headless {
+        wb.new_windows_requested += 1;
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            wb.notify(Level::Error, &format!("Could not open a new window: {e}"));
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--new-window").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match ferrum_platform::process::spawn_detached(&mut cmd) {
+        // Reap it whenever it exits so it never lingers as a zombie of this window.
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new().name("new-window-reap".into()).spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => wb.notify(Level::Error, &format!("Could not open a new window: {e}")),
+    }
 }

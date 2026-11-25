@@ -358,6 +358,8 @@ pub struct Workbench {
     pub next_view_id: ViewId,
     pub blink: Blink,
     pub headless: bool,
+    /// File > New Window requests a headless (scripted) run recorded instead of opening.
+    pub new_windows_requested: u32,
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
@@ -523,6 +525,7 @@ impl Workbench {
                 headless_test: false,
             },
             headless: start.headless,
+            new_windows_requested: 0,
             quit_requested: false,
             keep_journals_at_exit: false,
             test_hold_saves: false,

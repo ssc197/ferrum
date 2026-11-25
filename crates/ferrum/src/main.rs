@@ -16,7 +16,7 @@ use workbench::StartOptions;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> [/linux/path]\n       ferrum --folder-uri vscode-remote://wsl+<distro>/linux/path"
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> [/linux/path]\n       ferrum --folder-uri vscode-remote://wsl+<distro>/linux/path"
     );
     std::process::exit(2);
 }
@@ -43,6 +43,8 @@ fn main() {
     let mut no_render = false;
     let mut windowed = std::env::var_os("FERRUM_SCRIPT_WINDOWED").is_some_and(|v| v != "0");
     let mut paths = Vec::new();
+    // `--new-window` (File > New Window): an empty window, no folder restored.
+    let mut new_window = false;
     // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
     // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
     let (remote, rest) = match ferrum::host::launch::take_remote_args(std::env::args().skip(1).collect()) {
@@ -74,6 +76,7 @@ fn main() {
             }
             "--no-render" => no_render = true,
             "--windowed" => windowed = true,
+            "-n" | "--new-window" => new_window = true,
             "-h" | "--help" => usage(),
             "--" => paths.extend(args.by_ref()),
             _ => paths.push(a),
@@ -135,7 +138,7 @@ fn main() {
         paths,
         headless: false,
         size: None,
-        restore_last: !windowed_script,
+        restore_last: !windowed_script && !new_window,
         // Test-only commands exist only in scripted test mode.
         test_mode: windowed_script,
         remote,

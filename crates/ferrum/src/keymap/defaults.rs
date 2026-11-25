@@ -9,6 +9,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+e", "workbench.action.quickOpen", ""),
     ("ctrl+g", "workbench.action.gotoLine", ""),
     ("ctrl+n", "workbench.action.files.newUntitledFile", ""),
+    ("ctrl+shift+n", "workbench.action.newWindow", ""),
     ("ctrl+o", "workbench.action.files.openFile", ""),
     ("ctrl+k ctrl+o", "workbench.action.files.openFolder", ""),
     ("ctrl+s", "workbench.action.files.save", ""),
