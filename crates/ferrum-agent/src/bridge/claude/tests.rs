@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod ask_tests;
+
 const SID_ARG: &str = "--session-id";
 
 fn cfg() -> ClaudeConfig {

@@ -30,6 +30,8 @@ use ferrum_agent::runtime::{Choice, TranscriptItem};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, ShapedLine, TextStyle};
 use serde_json::{Value, json};
 
+mod ask;
+
 use super::{CardId, Extra, VIEW_ID};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
@@ -64,6 +66,11 @@ enum Act {
     Card(CardId, Choice),
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
+    /// A question card: option `.2` of question `.1` (a radio button / checkbox), the
+    /// "Other" choice of question `.1`, and Submit.
+    QOption(CardId, usize, usize),
+    QOther(CardId, usize),
+    QSubmit(CardId),
     Copy(String),
     /// The welcome: an agent's row, its own sign-in command, checking again, the vendor's
     /// install page, back to the list, Manage Workspace Trust.
@@ -905,7 +912,14 @@ impl SidebarView for ChatView {
         scene.pop_clip();
 
         // focus requested from outside (toast "Show Request")
-        if let Some(pid) = wb.agent.focus_card.take()
+        if let Some(pid) = wb.agent.focus_card
+            && self.acts.iter().any(|(_, a)| *a == Act::QOption(pid, 0, 0))
+        {
+            // a question: its first choice (never Skip)
+            wb.agent.focus_card = None;
+            self.focus = Some(Act::QOption(pid, 0, 0));
+            self.input.set_focused(false);
+        } else if let Some(pid) = wb.agent.focus_card.take()
             && self.acts.iter().any(|(_, a)| *a == Act::Card(pid, Choice::Deny))
         {
             // the request's Deny (the safe default); not a deliberate move
@@ -971,6 +985,11 @@ impl SidebarView for ChatView {
                     {
                         return true;
                     }
+                    if let Act::QOption(pid, ..) | Act::QOther(pid, _) | Act::QSubmit(pid) = &act
+                        && !ask::guard_ok(wb, *pid, at)
+                    {
+                        return true;
+                    }
                     self.activate(wb, cx, act, true);
                 }
                 true
@@ -984,7 +1003,7 @@ impl SidebarView for ChatView {
                 }
                 true
             }
-            Event::KeyDown { key, mods, .. } => {
+            Event::KeyDown { key, mods, text, .. } => {
                 // the `/` suggestions take the keys they need while they are open
                 if self.focus.is_none() && !self.welcome_showing && self.slash.open(self.input.text()) {
                     match key {
@@ -1033,7 +1052,24 @@ impl SidebarView for ChatView {
                         return true;
                     }
                     Key::Tab => {
-                        let order: Vec<usize> = (0..n).filter(|&i| self.acts[i].1.focusable()).collect();
+                        // on a question card Tab goes question by question (arrows go row by row)
+                        let f = self.focus_index();
+                        let fg = f.and_then(|f| ask::group(&self.acts[f].1));
+                        let mut order: Vec<usize> = Vec::new();
+                        let mut last: Option<(CardId, usize)> = None;
+                        for i in (0..n).filter(|&i| self.acts[i].1.focusable()) {
+                            match ask::group(&self.acts[i].1) {
+                                Some(g) if Some(g) == last => {}
+                                Some(g) => {
+                                    last = Some(g);
+                                    order.push(if Some(g) == fg { f.unwrap_or(i) } else { i });
+                                }
+                                None => {
+                                    last = None;
+                                    order.push(i);
+                                }
+                            }
+                        }
                         let pos = self.focus_index().and_then(|f| order.iter().position(|&o| o == f));
                         let to = match (pos, mods.shift) {
                             (None, false) => order.first().copied(),
@@ -1050,6 +1086,19 @@ impl SidebarView for ChatView {
                     _ => {}
                 }
                 if let Some(f) = self.focus_index() {
+                    // typing into the "Other" field of a question card (a space included)
+                    if let Some((_, Act::QOther(pid, qi))) = self.acts.get(f).cloned()
+                        && wb.agent.cards.get(&pid).is_some_and(|c| c.answer.is_none() && c.q.other_on.get(qi) == Some(&true))
+                        && let Some(t) = text
+                        && !mods.has_command_mods()
+                        && !matches!(key, Key::Enter | Key::Tab | Key::Escape | Key::Backspace)
+                    {
+                        if ask::guard_ok(wb, pid, now) {
+                            super::ask::edit_other(wb, pid, qi, Some(t));
+                        }
+                        cx.request_redraw();
+                        return true;
+                    }
                     match key {
                         Key::Up | Key::Left => {
                             let to = (0..f).rev().find(|&i| self.acts[i].1.focusable()).or(Some(f));
@@ -1061,8 +1110,20 @@ impl SidebarView for ChatView {
                             self.focus_at(to);
                             self.note_focus_move(wb, now);
                         }
-                        Key::Enter | Key::Char(' ') => {
+                        Key::Backspace if matches!(self.acts.get(f), Some((_, Act::QOther(..)))) => {
+                            if let Some((_, Act::QOther(pid, qi))) = self.acts.get(f).cloned()
+                                && ask::guard_ok(wb, pid, now)
+                            {
+                                super::ask::edit_other(wb, pid, qi, None);
+                            }
+                        }
+                        Key::Enter | Key::Char(' ') | Key::Space => {
                             if let Some((_, act)) = self.acts.get(f).cloned() {
+                                if let Act::QOption(pid, ..) | Act::QOther(pid, _) | Act::QSubmit(pid) = &act
+                                    && !ask::guard_ok(wb, *pid, now)
+                                {
+                                    return true;
+                                }
                                 if let Act::Card(pid, choice) = &act
                                     && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&(*pid, choice.clone())), now)
                                 {
@@ -1125,6 +1186,13 @@ impl SidebarView for ChatView {
                 }
             }
             Event::TextInput(t) => {
+                if let Some(Act::QOther(pid, qi)) = self.focus.clone() {
+                    if ask::guard_ok(wb, pid, now) {
+                        super::ask::edit_other(wb, pid, qi, Some(t));
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 if self.focus.is_some() || self.welcome_showing {
                     return true;
                 }
@@ -1245,6 +1313,9 @@ impl ChatView {
                 }
             }
             Act::Card(pid, choice) => super::answer(wb, pid, &choice),
+            Act::QOption(pid, qi, oi) => super::ask::pick(wb, pid, qi, oi),
+            Act::QOther(pid, qi) => super::ask::pick_other(wb, pid, qi),
+            Act::QSubmit(pid) => super::ask::submit(wb, pid),
             Act::ExpandCard(pid) => {
                 if let Some(c) = wb.agent.cards.get_mut(&pid) {
                     c.expanded = !c.expanded;
@@ -1924,7 +1995,10 @@ impl ChatView {
                             }
                             // Any change of what the card shows or where it is re-arms its
                             // guard and forgets a deliberate focus move made on it.
-                            let key = (c.prompt.sig, [x.round() as i32, y.round() as i32, cw.round() as i32, h.round() as i32]);
+                            // (a question card's own height follows the user's selections, e.g. the
+                            // "Other" field opening: that is not a move under the pointer)
+                            let hh = if c.prompt.questions.is_empty() { h.round() as i32 } else { 0 };
+                            let key = (c.prompt.sig, [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
                             if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
                                 rearm.push(*pid);
                             }
@@ -2082,6 +2156,9 @@ impl ChatView {
     }
 
     fn paint_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &super::Card, now: Duration) {
+        if !c.prompt.questions.is_empty() {
+            return self.paint_question_card(wb, scene, cx, r, c, now);
+        }
         let th = &wb.theme;
         let m = wb.m;
         let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
@@ -2416,6 +2493,9 @@ pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
 }
 
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
+    if !c.prompt.questions.is_empty() {
+        return ask::height(cx, wb, c, cw);
+    }
     let m = wb.m;
     if c.answer.is_some() {
         return m.px(68.0);

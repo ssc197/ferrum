@@ -23,7 +23,7 @@ use crate::host::{ApprovedCommand, Host, HostError, HostTerminal, HostWrite, Rea
 use crate::jsonrpc::{Id, RpcError, codes};
 use crate::policy::{Access, Approval, CommandFacts, FsProbe, Grant, Policy, Verdict, display_argv, reveal};
 use crate::protocol::{
-    AgentInit, ContentBlock, FsReadParams, FsWriteParams, NewSession, PermissionKind, PermissionRequest, PlanEntry, SessionUpdate, StopReason,
+    AgentInit, AskedQuestion, ContentBlock, FsReadParams, FsWriteParams, NewSession, PermissionKind, PermissionRequest, PlanEntry, QuestionAnswer, QuestionRequest, SessionUpdate, StopReason,
     TerminalCreateParams, ToolCallFields, ToolContent, ToolKind, terminal_ref,
 };
 use crate::transport::ExitInfo;
@@ -180,6 +180,9 @@ pub struct PermissionPrompt {
     pub agent_side: bool,
     /// The tool call this request is about (agent-side requests).
     pub tool_call: Option<String>,
+    /// The agent's questions (a question card, answered by [`Runtime::answer_questions`] or
+    /// declined with [`Choice::Deny`]); empty for a permission request.
+    pub questions: Vec<AskedQuestion>,
     /// The diff to show: of THIS prompt's tool call only (`(line, '+' | '-' | ' ')`).
     pub diff: Vec<(String, char)>,
     pub diff_source: DiffSource,
@@ -192,7 +195,7 @@ impl PermissionPrompt {
     fn seal(mut self) -> PermissionPrompt {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&self.title, &self.facts, &self.claims, &self.diff).hash(&mut h);
+        (&self.title, &self.facts, &self.claims, &self.diff, &self.questions).hash(&mut h);
         for o in &self.options {
             (&o.label, &o.choice).hash(&mut h);
         }
@@ -317,12 +320,13 @@ enum Gated {
     Write { id: Id, p: FsWriteParams, real: PathBuf },
     Command { id: Id, p: TerminalCreateParams, facts: CommandFacts },
     AgentPermission { id: Id, req: PermissionRequest },
+    AgentQuestion { id: Id, req: QuestionRequest },
 }
 
 impl Gated {
     fn id(&self) -> &Id {
         match self {
-            Gated::Read { id, .. } | Gated::Write { id, .. } | Gated::Command { id, .. } | Gated::AgentPermission { id, .. } => id,
+            Gated::Read { id, .. } | Gated::Write { id, .. } | Gated::Command { id, .. } | Gated::AgentPermission { id, .. } | Gated::AgentQuestion { id, .. } => id,
         }
     }
 
@@ -332,6 +336,7 @@ impl Gated {
             Gated::Write { p, .. } => &p.session_id,
             Gated::Command { p, .. } => &p.session_id,
             Gated::AgentPermission { req, .. } => &req.session_id,
+            Gated::AgentQuestion { req, .. } => &req.session_id,
         }
     }
 }
@@ -611,7 +616,7 @@ impl AgentRuntime {
 
     fn reply_cancelled(&self, g: &Gated) {
         match g {
-            Gated::AgentPermission { id, .. } => self.conn.respond(id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
+            Gated::AgentPermission { id, .. } | Gated::AgentQuestion { id, .. } => self.conn.respond(id, Ok(json!({ "outcome": { "outcome": "cancelled" } }))),
             other => self.conn.respond(other.id(), Err(RpcError::new(codes::REQUEST_CANCELLED, "the prompt turn was cancelled"))),
         }
     }
@@ -659,6 +664,8 @@ impl AgentRuntime {
             e.status = if allowed { Status::Done } else { Status::Denied };
         }
         match p.gated {
+            // a question card answered with Deny: the user declined to answer
+            Gated::AgentQuestion { id, .. } => self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "declined" } }))),
             Gated::AgentPermission { id, req } => {
                 let option_id = match &opt.choice {
                     Choice::Agent { option_id, .. } => Some(option_id.clone()),
@@ -700,7 +707,7 @@ impl AgentRuntime {
                         let ap = if session_grant { Approval::UserForSession } else { Approval::User };
                         self.do_command(id, p, facts, ap, host);
                     }
-                    Gated::AgentPermission { .. } => {}
+                    Gated::AgentPermission { .. } | Gated::AgentQuestion { .. } => {}
                 }
             }
         }
@@ -1159,6 +1166,13 @@ impl AgentRuntime {
                 let Some((sid, tid)) = terminal_ref(&params) else { return bad(&self.conn, method) };
                 self.terminal_op(id, method, &sid, &tid, host);
             }
+            "_ferrum/ask_questions" => {
+                let Some(req) = QuestionRequest::parse(&params) else { return bad(&self.conn, method) };
+                if !session_ok(self, &req.session_id) {
+                    return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
+                }
+                self.gate(Gated::AgentQuestion { id, req }, host);
+            }
             "session/request_permission" => {
                 let Some(req) = PermissionRequest::parse(&params) else { return bad(&self.conn, method) };
                 if !session_ok(self, &req.session_id) {
@@ -1266,7 +1280,92 @@ impl AgentRuntime {
                 }
             }
             Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline, host),
+            Gated::AgentQuestion { id, req } => self.agent_question(id, req, turn, inline),
         }
+    }
+
+    /// The agent asks the user questions (`_ferrum/ask_questions`): a card with the
+    /// questions, answered only by the user's own selections (never by policy, never
+    /// pre-filled), or declined.
+    fn agent_question(&mut self, id: Id, req: QuestionRequest, turn: TurnId, inline: bool) {
+        let now = self.now();
+        if inline {
+            return self.conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
+        }
+        let what = format!("{} is asking you a question", self.cfg.agent_name);
+        let older: Vec<PromptId> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| matches!(p.gated, Gated::AgentQuestion { .. }) && p.prompt.tool_call.as_deref() == Some(req.tool_call_id.as_str()) && p.prompt.session == req.session_id)
+            .map(|(k, _)| *k)
+            .collect();
+        let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what: what.clone(), answer: None, allowed: None }, None, Some(req.tool_call_id.clone()));
+        let pid = PromptId(self.next_prompt);
+        self.next_prompt += 1;
+        let prompt = PermissionPrompt {
+            id: pid,
+            session: req.session_id.clone(),
+            turn: Some(turn),
+            title: what,
+            facts: Vec::new(),
+            claims: Vec::new(),
+            options: vec![PromptOption { label: "Skip".into(), choice: Choice::Deny }],
+            default_option: 0,
+            dangerous: false,
+            agent_side: true,
+            tool_call: Some(req.tool_call_id.clone()),
+            questions: req.questions.clone(),
+            diff: Vec::new(),
+            diff_source: DiffSource::None,
+            sig: 0,
+        }
+        .seal();
+        for old in older {
+            if let Some(p) = self.parked.remove(&old) {
+                self.reply_cancelled(&p.gated);
+                if let Some(e) = self.activity.get_mut(p.entry) {
+                    e.status = Status::Cancelled;
+                }
+                self.out.push(RuntimeEvent::PermissionSuperseded { old, new: Some(pid), why: "the agent asked again for the same tool call".into() });
+            }
+        }
+        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+        self.parked.insert(pid, Parked { prompt, gated: Gated::AgentQuestion { id, req }, entry, sources: Vec::new() });
+    }
+
+    /// Answer a question card with the user's selections (one [`QuestionAnswer`] per
+    /// question, labels as shown). `shown` is the signature of the card the user answered:
+    /// another content is refused, as is any selection the questions do not offer, a
+    /// single-choice question without exactly one answer or a multiple-choice one without
+    /// any. `false`: nothing was sent, the card stays.
+    pub fn answer_questions(&mut self, id: PromptId, answers: &[QuestionAnswer], shown: u64) -> bool {
+        let Some(p) = self.parked.get(&id) else { return false };
+        let Gated::AgentQuestion { req, .. } = &p.gated else { return false };
+        if shown != p.prompt.sig || answers.len() != req.questions.len() {
+            return false;
+        }
+        let ok = req.questions.iter().zip(answers).all(|(q, a)| {
+            let known = a.selected.iter().all(|l| q.options.iter().any(|o| &o.label == l));
+            let distinct = a.selected.iter().enumerate().all(|(i, l)| !a.selected[..i].contains(l));
+            let n = a.selected.len() + usize::from(a.other.as_ref().is_some_and(|t| !t.trim().is_empty()));
+            known && distinct && n >= 1 && (q.multi || n == 1)
+        });
+        if !ok {
+            return false;
+        }
+        let Some(p) = self.parked.remove(&id) else { return false };
+        let Gated::AgentQuestion { id: rid, .. } = p.gated else { return false };
+        self.out.push(RuntimeEvent::PermissionResolved { id });
+        if let Some(e) = self.activity.get_mut(p.entry) {
+            if let Kind::Permission { answer, allowed: a, .. } = &mut e.kind {
+                *answer = Some("answered".into());
+                *a = Some(true);
+            }
+            e.status = Status::Done;
+        }
+        let list: Vec<Value> = answers.iter().map(|a| json!({ "selected": a.selected, "other": a.other.as_ref().map(|t| t.trim()).filter(|t| !t.is_empty()) })).collect();
+        self.conn.respond(&rid, Ok(json!({ "outcome": { "outcome": "answered", "answers": list } })));
+        true
     }
 
     fn deny(&mut self, id: Id, turn: TurnId, now: u64, kind: Kind, why: &str) {
@@ -1306,6 +1405,7 @@ impl AgentRuntime {
             dangerous,
             agent_side: false,
             tool_call: None,
+            questions: Vec::new(),
             diff: Vec::new(),
             diff_source: DiffSource::None,
             sig: 0,
@@ -1425,6 +1525,7 @@ impl AgentRuntime {
             dangerous,
             agent_side: true,
             tool_call: Some(tc.id.clone()),
+            questions: Vec::new(),
             diff: d.diff,
             diff_source: d.diff_source,
             sig: 0,

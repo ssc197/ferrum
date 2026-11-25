@@ -8,6 +8,7 @@
 //! messages); during a turn the chat repaints at most every [`REPAINT_MS`] and only while
 //! it is visible.
 
+pub mod ask;
 pub mod attribution;
 pub mod chat;
 pub mod chat_layout;
@@ -147,6 +148,8 @@ pub struct Card {
     pub session: String,
     /// Everything shown (the card says what it hides until expanded).
     pub expanded: bool,
+    /// A question card: what is selected so far (empty for a permission card).
+    pub q: ask::QState,
 }
 
 /// An extra transcript row the runtime does not keep (stop reasons, errors, notices).
@@ -1153,7 +1156,11 @@ pub fn answer(wb: &mut Workbench, id: CardId, choice: &Choice) {
         return;
     }
     let name = wb.agent.display_name(&card.conn);
-    let Some(label) = chat::card_options(&card.prompt, &name).into_iter().find(|o| o.1 == *choice).map(|o| o.0) else { return };
+    let Some(mut label) = chat::card_options(&card.prompt, &name).into_iter().find(|o| o.1 == *choice).map(|o| o.0) else { return };
+    if !card.prompt.questions.is_empty() {
+        // a question card's Deny is Skip: the agent is told the user declined to answer
+        label = "Skipped (you declined to answer)".into();
+    }
     let sig = card.prompt.sig;
     let ok = with_rt(wb, &card.conn, |rt, wb| rt.answer(id.prompt, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false);
     if !ok {
@@ -1829,9 +1836,21 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let at = wb.agent.rt(id).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
                 let pid = card_id(wb, id, p.id);
                 let title = p.title.clone();
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone(), expanded: false });
+                let q = ask::QState::new(&p.questions);
+                let asking = !p.questions.is_empty();
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
-                if !chat_visible(wb) || !wb.window_focused {
+                if asking && (!chat_visible(wb) || !wb.window_focused) {
+                    // a question is never answered from the toast: it only leads to the card
+                    let name = wb.agent.display_name(id);
+                    wb.toasts.push_keyed(
+                        &pid.toast_key(),
+                        Level::Info,
+                        &format!("{name} is asking you a question"),
+                        vec![ToastAction::new("Show", "agent.showPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 }))],
+                        true,
+                    );
+                } else if !chat_visible(wb) || !wb.window_focused {
                     let name = wb.agent.display_name(id);
                     wb.toasts.push_keyed(
                         &pid.toast_key(),
@@ -2253,6 +2272,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "diffSource": match c.prompt.diff_source { ferrum_agent::runtime::DiffSource::Ferrum => "ferrum", ferrum_agent::runtime::DiffSource::Agent => "agent", ferrum_agent::runtime::DiffSource::None => "none" },
             "default": c.prompt.default_option, "dangerous": c.prompt.dangerous, "agentSide": c.prompt.agent_side,
             "answer": c.answer, "shown": c.shown_at.is_some(),
+            "questions": c.prompt.questions.iter().map(|q| q.question.clone()).collect::<Vec<_>>(),
+            "picked": c.q.picked, "otherOn": c.q.other_on, "other": c.q.other, "summary": c.q.summary,
             "notShown": chat::card_shown(wb, c).0, "diffLinesShown": chat::card_shown(wb, c).1,
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
