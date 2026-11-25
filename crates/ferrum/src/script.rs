@@ -1218,6 +1218,7 @@ impl Workbench {
             "blink": { "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_BLINK), "on": self.blink.on },
             "wakes": self.wakes,
         });
+        out["newWindowsRequested"] = json!(self.new_windows_requested);
         out["benchType"] = self.bench_type.clone().unwrap_or(Value::Null);
         out["terminalDefault"] = crate::terminal::default_shell_json(self);
         out["toasts"] = Value::Array(toasts);

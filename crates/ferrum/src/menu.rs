@@ -57,6 +57,7 @@ pub fn menubar() -> Vec<MenuDef> {
             title: "File",
             entries: vec![
                 it("New Text File", "workbench.action.files.newUntitledFile"),
+                it("New Window", "workbench.action.newWindow"),
                 SEP,
                 it("Open File...", "workbench.action.files.openFile"),
                 it("Open Folder...", "workbench.action.files.openFolder"),

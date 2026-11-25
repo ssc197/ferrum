@@ -47,6 +47,44 @@ pub fn harden(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Spawn a program that must outlive this process and is not supervised by it (File >
+/// New Window): Unix: in a session of its own, so a hang-up of this process's terminal or
+/// process group never reaches it. Windows: in its own process group and broken away from
+/// any job this process runs in, so closing this window never takes it along.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP};
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            // Not in a job, or one that refuses breakaway: start it in the same job instead
+            // (still a separate window; it then ends with that job, as any other program).
+            Err(e) if e.raw_os_error() == Some(5) => {
+                cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+                cmd.spawn()
+            }
+            r => r,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and only affects the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        cmd.spawn()
+    }
+}
+
 /// Spawn `cmd` hardened ([`harden`]) and contained ([`ProcessTree`]). Unix: `cmd.spawn()`
 /// and an inert tree.
 pub fn spawn_contained(cmd: &mut Command) -> std::io::Result<(Child, ProcessTree)> {

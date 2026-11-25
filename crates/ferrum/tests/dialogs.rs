@@ -381,3 +381,18 @@ fn explorer_empty_state_button() {
     let (code, err, st) = run(&e, &format!("settle\ncmd workbench.view.explorer\nsettle\nclick {x} {y}\nassert-state /dialog/purpose \"openFolder\"\ndialog cancel"), &[]);
     assert_eq!(code, 0, "{err}\n{}", st["dialog"]);
 }
+
+/// File > New Window (Ctrl+Shift+N, VS Code's binding): asks for a new window; a scripted
+/// (headless) run records the request instead of starting a process. `--new-window` opens
+/// an empty window: the last folder is not restored.
+#[test]
+fn ctrl_shift_n_requests_a_new_window_and_new_window_starts_empty() {
+    let e = env();
+    let script = "settle\nkey ctrl+shift+n\nsettle\nassert-state /newWindowsRequested 1\ncmd workbench.action.newWindow\nassert-state /newWindowsRequested 2";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}\n{}", st["newWindowsRequested"]);
+    assert_eq!(st["workspace"], json!(p(&e.ws)), "this window keeps its folder");
+    let (code, err, st) = run(&e, "settle", &["--new-window"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["workspace"], Value::Null, "a new window opens without a folder: {}", st["workspace"]);
+}
