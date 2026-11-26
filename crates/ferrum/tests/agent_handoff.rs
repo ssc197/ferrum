@@ -119,7 +119,7 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
         submit(&format!("Rename one to uno. {secret}")),
         turn_done(0),
         dump(&e, "review.json"),
-        "wait-for 20000 /agent/conns/0/transcript contains \"Continue from this handoff\"\n",
+        "wait-for 20000 /agent/conns/0/transcript contains \"Continue from this handoff\"\ncmd workbench.action.chat.saveHandoff {\"path\": \"docs/handoff.md\"}\nwait 800\n",
         dump(&e, "end.json")
     );
     ok(&e, &s);
@@ -151,6 +151,7 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
     let last = firsts.last().unwrap().to_string();
     assert!(last.contains("Continue from this handoff.") && last.contains("ADDED-BY-USER") && last.contains("## Facts"), "{last}");
     assert!(std::fs::read_to_string(&doc_path).unwrap().contains("ADDED-BY-USER"), "the edit is kept in the state folder");
+    assert!(std::fs::read_to_string(e.ws.join("docs/handoff.md")).unwrap_or_default().contains("ADDED-BY-USER"), "Save to Project wrote the edited document into the folder: {}", state(&e, "end.json")["toasts"]);
     let handed = handoff(&end)["handed"].as_array().unwrap();
     assert_eq!(handed.len(), 1);
     let conn = &end["agent"]["conns"][0];

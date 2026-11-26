@@ -65,6 +65,11 @@ pub struct Handoff {
     /// Documents written (tests).
     pub written: u64,
     pub last_doc: Option<PathBuf>,
+    /// "Save to Project...": the new document to show and save.
+    pub save_pending: Option<(crate::docs::DocId, String, String)>,
+    /// "Save to Project..." waiting for the remote host to say whether the path exists.
+    pub save_retry: Option<(PathBuf, PathBuf, String)>,
+    pub save_tries: u32,
 }
 
 /// The folder of handoff documents in Ferrum's state folder, per open folder (0700).
@@ -77,6 +82,10 @@ fn dir(wb: &Workbench) -> PathBuf {
 /// Write a file only this user can read (folder 0700, file 0600).
 fn write_private(p: &Path, text: &str) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
+        // every folder created on the way is the user's only (the state folder too)
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(d)?;
+        #[cfg(not(unix))]
         std::fs::create_dir_all(d)?;
         #[cfg(unix)]
         {
@@ -353,8 +362,9 @@ pub fn save_to_project(wb: &mut Workbench, args: &Value) {
     }
     let initial = format!("docs/{}", src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "handoff.md".into()));
     let len = initial.len();
-    crate::quick_input::open_prompt(wb, "Save the handoff document to (a path in this folder; it may contain what the session showed)", &initial, Some(0..len), move |wb, _cx, t| {
+    crate::quick_input::open_prompt(wb, "Save the handoff document to (a path in this folder; it may contain what the session showed)", &initial, Some(0..len), move |wb, cx, t| {
         save_to(wb, &src, &root, t.trim());
+        finish_save(wb, cx);
     });
 }
 
@@ -366,14 +376,40 @@ fn save_to(wb: &mut Workbench, src: &Path, root: &Path, rel: &str) {
     }
     let Some(text) = current_text(wb, src) else { return };
     let dst = root.join(p);
-    if dst.exists() {
-        wb.notify(Level::Warning, &format!("{} already exists; choose another name.", dst.display()));
+    // a remote host answers asynchronously: asked now, tried again on the wake it causes
+    if super::hostfs::info(wb, &dst).is_none() && super::hostfs::folder_is_remote(wb) && wb.agent.handoff.save_tries < 50 {
+        wb.agent.handoff.save_tries += 1;
+        wb.agent.handoff.save_retry = Some((src.to_path_buf(), root.to_path_buf(), rel.to_string()));
         return;
     }
-    let r = dst.parent().map(std::fs::create_dir_all).transpose().and_then(|_| ferrum_workspace::util::write_atomic(&dst, text.as_bytes()));
-    match r {
-        Ok(_) => wb.notify(Level::Info, &format!("Saved the handoff document to {rel}.")),
-        Err(e) => wb.notify(Level::Error, &format!("Could not save {rel}: {e}")),
+    wb.agent.handoff.save_tries = 0;
+    if super::hostfs::exists_or(wb, &dst, true) {
+        wb.notify(Level::Warning, &format!("{} already exists (or could not be checked yet); choose another name.", dst.display()));
+        return;
+    }
+    // through the editor, on the folder's host (a WSL window: the distribution): a new
+    // document with the text, opened in a tab and saved by the normal save pipeline
+    let Some(id) = super::hostfs::open_background(wb, &dst) else { return };
+    wb.agent.handoff.save_pending = Some((id, rel.to_string(), text));
+}
+
+/// The document "Save to Project..." created: filled, shown and saved once it is ready (a
+/// remote one loads first; tried again on the next wake).
+fn finish_save(wb: &mut Workbench, cx: &mut Cx) {
+    let Some((id, rel, text)) = wb.agent.handoff.save_pending.take() else { return };
+    let Some(d) = wb.docs.get(id) else { return };
+    if !d.is_ready() {
+        wb.agent.handoff.save_pending = Some((id, rel, text));
+        return;
+    }
+    let version = Some(d.buffer.version());
+    if wb.apply_edits(id, &[(0..0, text)], crate::docs::bus::EditOrigin::Command, version, crate::workbench::UndoGroup::Separate).is_err() {
+        wb.notify(Level::Error, &format!("Could not create {rel}."));
+        return;
+    }
+    wb.open_doc(cx, id, OpenOptions::default());
+    if wb.save_doc(cx, id, crate::docs::lane::SaveKind::Manual) {
+        wb.notify(Level::Info, &format!("Saving the handoff document to {rel} (it is now in the folder: Source Control sees it)."));
     }
 }
 
@@ -381,6 +417,12 @@ fn save_to(wb: &mut Workbench, src: &Path, root: &Path, rel: &str) {
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) {
     if let Some((c, s)) = wb.agent.handoff_failed_mode.take() {
         mode_failed(wb, cx, &c, &s);
+    }
+    if let Some((src, root, rel)) = wb.agent.handoff.save_retry.take() {
+        save_to(wb, &src, &root, &rel);
+    }
+    if wb.agent.handoff.save_pending.is_some() {
+        finish_save(wb, cx);
     }
     if wb.agent.handoff.job.is_some() {
         advance(wb, cx);
@@ -436,7 +478,10 @@ pub fn register(wb: &mut Workbench) {
         .category("Chat"),
     );
     c.register(Command::new("workbench.action.chat.continueHandoff", "Continue in New Session", |wb, cx, _| continue_new(wb, cx)).category("Chat"));
-    c.register(Command::new("workbench.action.chat.saveHandoff", "Save Handoff to Project...", |wb, _cx, a| save_to_project(wb, a)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.saveHandoff", "Save Handoff to Project...", |wb, cx, a| {
+        save_to_project(wb, a);
+        finish_save(wb, cx);
+    }).category("Chat"));
     c.register(Command::new("workbench.action.chat.discardHandoff", "Discard Handoff", |wb, _cx, _| discard(wb)).category("Chat"));
     c.register(Command::new("workbench.action.chat.handoffNotNow", "Not Now", |wb, _cx, _| not_now(wb)).category("Chat").test_only());
 }
