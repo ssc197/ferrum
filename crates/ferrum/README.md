@@ -141,17 +141,27 @@ it on for the folder in the Agent Customizations view; user settings
 Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
 instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
 state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by
-you; Error; May load) and the actions a developer needs without editing a config file:
+you; Error) and the actions a developer needs without editing a config file:
 MCP: Add Server... (paste a command, URL, `claude mcp add` line or JSON; Test runs the
 `initialize` + `tools/list` handshake; Save to User / Local through `claude mcp add-json -`,
 to the team's `.mcp.json` through the editor with secrets as `${VAR}` references), Turn On
 for This Project (one project server, bound to its definition hash, passed with
 `--mcp-config` while `--strict-mcp-config` and the other limits stay), New Skill / Command
 / Subagent, plugins and marketplaces through `claude plugin`, Open Configuration at the
-exact line (`~/.claude.json` read-only), `/` suggestions in the chat. Choices are the USER
-setting `ferrum.agent.mcp` (`enabled` per folder, `disabled`). Restricted Mode: read-only,
-no process. Output channels "Agent Customizations" and "Agent Plugins" show every command
-line.
+exact line (`~/.claude.json` read-only), `/` suggestions in the chat. Every Claude Code
+item has an inline ON / OFF switch and Enable / Disable (everywhere or for this project),
+Edit... (the MCP form writes back to where the server is defined keeping fields it does not
+show; hook and skill / command / subagent forms write the settings file or frontmatter
+through the editor) and Update where it applies (plugins: an Update button from the
+marketplace copy, Update All, Check for Updates; npx / uvx servers: Use Latest / Pin
+Version). Switches reach Claude Code through Ferrum's launch (`--settings` in a private
+file: `skillOverrides`, `permissions.deny Agent(name)`, `enabledPlugins`, and exactly the
+hooks you turned on, each bound to its definition and confirmed with its command), MCP and
+skill switches also live in running chats (`mcp_set_servers`, `apply_flag_settings`).
+Choices are the USER setting `ferrum.agent.mcp` (`enabled`, `disabled`, `userHooks`,
+`folders.<folder>`), part of the project-configuration gate's key; a master switch turns
+off all project customizations of a folder. Restricted Mode: read-only, no process.
+Output channels "Agent Customizations" and "Agent Plugins" show every command line.
 
 Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration

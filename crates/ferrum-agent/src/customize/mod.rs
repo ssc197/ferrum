@@ -16,6 +16,7 @@
 //!   here for a local window and by `ferrum-server` for a WSL window.
 //! * [`templates`]: new skill / command / subagent files.
 
+pub mod control;
 pub mod frontmatter;
 pub mod mcp;
 pub mod mcptest;
@@ -169,11 +170,14 @@ pub struct Item {
     pub agent_enabled: Option<bool>,
     /// Plugins: a marketplace entry (not an installed plugin).
     pub marketplace: bool,
+    /// More facts by section (JSON object, `Null` when none): hooks `{event, matcher, hook,
+    /// group, index, hash}`; plugins `{manifest, version, latest, contributes}`.
+    pub extra: Value,
 }
 
 impl Item {
     fn new(section: Section, agent: Agent, scope: Scope, name: impl Into<String>, file: PathBuf) -> Item {
-        Item { section, agent, scope, name: name.into(), description: String::new(), file, line: 0, detail: String::new(), mcp: None, diags: Vec::new(), cli_owned: false, agent_enabled: None, marketplace: false }
+        Item { section, agent, scope, name: name.into(), description: String::new(), file, line: 0, detail: String::new(), mcp: None, diags: Vec::new(), cli_owned: false, agent_enabled: None, marketplace: false, extra: Value::Null }
     }
 
     /// Stable identity in the view (agent, scope, section, name).
@@ -188,6 +192,7 @@ impl Item {
             "mcp": self.mcp.as_ref().map(|d| d.value.clone()),
             "diags": self.diags.iter().map(|d| json!({"line": d.line, "message": d.message, "error": d.error})).collect::<Vec<_>>(),
             "cliOwned": self.cli_owned, "agentEnabled": self.agent_enabled, "marketplace": self.marketplace,
+            "extra": self.extra,
         })
     }
 
@@ -206,6 +211,7 @@ impl Item {
         it.cli_owned = v.get("cliOwned").and_then(Value::as_bool).unwrap_or(false);
         it.agent_enabled = v.get("agentEnabled").and_then(Value::as_bool);
         it.marketplace = v.get("marketplace").and_then(Value::as_bool).unwrap_or(false);
+        it.extra = v.get("extra").filter(|e| e.is_object()).cloned().unwrap_or(Value::Null);
         Some(it)
     }
 }
@@ -259,6 +265,9 @@ pub struct Inventory {
     pub homes: Option<Homes>,
     /// Codex trusts the project (its `[projects."<root>"] trust_level = "trusted"`).
     pub codex_trusts_project: Option<bool>,
+    /// Claude Code's own `skillOverrides` of the user's `~/.claude/settings.json` (name ->
+    /// "on" / "name-only" / "user-invocable-only" / "off").
+    pub skill_overrides: BTreeMap<String, String>,
 }
 
 impl Inventory {
@@ -269,6 +278,7 @@ impl Inventory {
             "root": self.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
             "homes": self.homes.as_ref().map(Homes::to_json),
             "codexTrustsProject": self.codex_trusts_project,
+            "skillOverrides": self.skill_overrides,
         })
     }
 
@@ -283,6 +293,7 @@ impl Inventory {
             root: v.get("root").and_then(Value::as_str).map(PathBuf::from),
             homes: v.get("homes").and_then(Homes::from_json),
             codex_trusts_project: v.get("codexTrustsProject").and_then(Value::as_bool),
+            skill_overrides: v.get("skillOverrides").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
         }
     }
 
@@ -293,7 +304,8 @@ impl Inventory {
 
 // ------------------------------------------------------------------------------- state
 
-/// The user's launch choices that decide what loads (all from the USER settings layer).
+/// The user's launch choices that decide what loads (all from the USER settings layer;
+/// a workspace can set none of them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchCtx {
     /// `ferrum.agent.claude.projectSettings`: Claude Code loads the project's own settings,
@@ -301,8 +313,19 @@ pub struct LaunchCtx {
     pub claude_project_settings: bool,
     /// Project MCP servers the user turned on for THIS folder: name -> definition hash.
     pub enabled: BTreeMap<String, String>,
-    /// Servers the user turned off (`agent:scope:name`), user / local scope.
+    /// Items the user turned off everywhere: MCP servers as `agent:scope:name`
+    /// ([`disable_key`]), everything else by [`Item::key`].
     pub disabled: BTreeSet<String>,
+    /// Items the user turned off for THIS folder only (same keys).
+    pub folder_disabled: BTreeSet<String>,
+    /// Hooks the user turned on: [`control::hook_slot`] -> definition hash (user hooks
+    /// everywhere, project / local hooks for this folder).
+    pub hooks: BTreeMap<String, String>,
+    /// Plugins turned on (`true`) or off (`false`) for THIS folder by Ferrum
+    /// (`enabledPlugins` of the launch's `--settings`).
+    pub plugins: BTreeMap<String, bool>,
+    /// "Turn Off All Project Customizations" for this folder: no Project / Local item loads.
+    pub project_off: bool,
     /// The folder is trusted (Restricted Mode: nothing loads, nothing runs).
     pub trusted: bool,
 }
@@ -314,8 +337,8 @@ pub enum State {
     Active,
     /// Does not load: the reason, in the user's words.
     Off(String),
-    /// The user turned it off.
-    Disabled,
+    /// The user turned it off (everywhere, or for this folder: the reason says which).
+    Disabled(String),
     /// Invalid configuration, missing file, failed test.
     Error(String),
     /// May load: Ferrum cannot tell (not verified).
@@ -327,26 +350,29 @@ impl State {
         match self {
             State::Active => "Active",
             State::Off(_) => "Off",
-            State::Disabled => "Disabled by you",
+            State::Disabled(_) => "Disabled by you",
             State::Error(_) => "Error",
             State::Maybe(_) => "May load",
         }
     }
     pub fn reason(&self) -> &str {
         match self {
-            State::Off(r) | State::Error(r) | State::Maybe(r) => r,
+            State::Off(r) | State::Error(r) | State::Maybe(r) | State::Disabled(r) => r,
             State::Active => "",
-            State::Disabled => "You turned it off in Ferrum.",
         }
     }
     pub fn id(&self) -> &'static str {
         match self {
             State::Active => "active",
             State::Off(_) => "off",
-            State::Disabled => "disabled",
+            State::Disabled(_) => "disabled",
             State::Error(_) => "error",
             State::Maybe(_) => "maybe",
         }
+    }
+    /// The inline switch shows ON.
+    pub fn is_on(&self) -> bool {
+        matches!(self, State::Active | State::Maybe(_))
     }
 }
 
@@ -355,12 +381,32 @@ pub const OFF_PROJECT_MCP: &str = "Project MCP servers are not loaded with Ferru
 /// Off because the definition changed after the user turned it on.
 pub const OFF_CHANGED: &str = "Changed since you enabled it: the definition in the repository is not the one you turned on. Review it and turn it on again.";
 pub const OFF_RESTRICTED: &str = "This folder is in Restricted Mode: agents do not run here. Trust this folder to use it.";
-pub const OFF_HOOKS: &str = "Hooks are off with Ferrum's safe launch (--settings {\"disableAllHooks\":true}); Ferrum never runs them from this view.";
+pub const OFF_HOOKS: &str = "Off: Ferrum starts Claude Code with every hook off (--settings {\"disableAllHooks\":true}) until you turn hooks on here. Ferrum never runs them from this view.";
 pub const OFF_PROJECT_SETTINGS: &str = "Project settings are not loaded with Ferrum's safe launch (--setting-sources user). Turn on ferrum.agent.claude.projectSettings to load them.";
+/// Verified in Claude Code 2.1.332 (its code loads the project's `.claude/skills`,
+/// `.claude/commands`, `.claude/agents` only when the `projectSettings` source is on).
+pub const OFF_PROJECT_DIRS: &str = "Not loaded with Ferrum's safe launch: Claude Code reads the project's .claude/skills, commands and agents only with the project setting source, which --setting-sources user leaves out (checked in Claude Code 2.1.332).";
+/// Verified the same way for `CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/rules`, `CLAUDE.local.md`.
+pub const OFF_PROJECT_MEMORY: &str = "Not loaded with Ferrum's safe launch: Claude Code reads the project's CLAUDE.md, .claude/CLAUDE.md, .claude/rules and CLAUDE.local.md only with the project / local setting sources, which --setting-sources user leaves out (checked in Claude Code 2.1.332).";
+pub const OFF_PROJECT_ALL: &str = "All project customizations are turned off for this folder (Agent Customizations: Turn Off All Project Customizations).";
+pub const DISABLED_HERE: &str = "You turned it off for this project.";
+pub const DISABLED_ALL: &str = "You turned it off in Ferrum (every folder).";
 
-/// The disabled-list key of an item.
+/// The disabled-list key of an item (MCP servers keep their short key).
 pub fn disable_key(i: &Item) -> String {
-    format!("{}:{}:{}", i.agent.id(), i.scope.id(), i.name)
+    if i.section == Section::Mcp { format!("{}:{}:{}", i.agent.id(), i.scope.id(), i.name) } else { i.key() }
+}
+
+/// Turned off by the user: `Some(reason)`.
+pub fn disabled_by_user(item: &Item, ctx: &LaunchCtx) -> Option<&'static str> {
+    let k = disable_key(item);
+    if ctx.folder_disabled.contains(&k) {
+        Some(DISABLED_HERE)
+    } else if ctx.disabled.contains(&k) {
+        Some(DISABLED_ALL)
+    } else {
+        None
+    }
 }
 
 /// Claude Code's precedence for servers of the same name: Local over Project over User.
@@ -381,6 +427,9 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
     if !ctx.trusted && project_side {
         return State::Off(OFF_RESTRICTED.into());
     }
+    if ctx.project_off && project_side && item.agent == Agent::Claude && !item.marketplace {
+        return State::Off(OFF_PROJECT_ALL.into());
+    }
     match (item.agent, item.section) {
         (Agent::Claude, Section::Mcp) => {
             let Some(def) = &item.mcp else { return State::Error("no definition".into()) };
@@ -389,13 +438,15 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
             }
             // a server of the same name in a higher scope wins (Claude Code's own rule)
             if let Some(w) = inv.items.iter().find(|o| o.agent == Agent::Claude && o.section == Section::Mcp && o.name == item.name && claude_rank(o.scope) > claude_rank(item.scope)) {
-                let winner_on = !(w.scope == Scope::Project && !ctx.claude_project_settings && ctx.enabled.get(&w.name).is_none_or(|h| w.mcp.as_ref().is_none_or(|d| &d.hash() != h)));
+                let winner_on = !(w.scope == Scope::Project && !ctx.claude_project_settings && ctx.enabled.get(&w.name).is_none_or(|h| w.mcp.as_ref().is_none_or(|d| &d.hash() != h)))
+                    && disabled_by_user(w, ctx).is_none()
+                    && !(ctx.project_off && w.scope != Scope::User);
                 if winner_on {
                     return State::Off(format!("The {} server of the same name is used instead.", w.scope.name()));
                 }
             }
-            if ctx.disabled.contains(&disable_key(item)) {
-                return State::Disabled;
+            if let Some(r) = disabled_by_user(item, ctx) {
+                return State::Disabled(r.into());
             }
             match item.scope {
                 Scope::User | Scope::Local => State::Active,
@@ -422,40 +473,42 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
                 },
             }
         }
-        (_, Section::Hooks) => {
-            if item.scope == Scope::User {
-                State::Off(OFF_HOOKS.into())
-            } else if ctx.claude_project_settings {
-                State::Active
-            } else {
-                State::Off(format!("{} {}", OFF_PROJECT_SETTINGS, "Hooks are off with Ferrum's safe launch."))
-            }
-        }
+        (_, Section::Hooks) => control::hook_state(inv, item, ctx),
         (_, Section::Plugins) => {
             if item.marketplace {
                 return State::Active;
             }
+            match ctx.plugins.get(&item.name) {
+                Some(false) => return State::Disabled(DISABLED_HERE.into()),
+                Some(true) => return State::Active,
+                None => {}
+            }
             if item.agent_enabled == Some(false) {
-                return State::Off("Disabled in Claude Code (enabledPlugins). Enable it here to load it.".into());
+                return State::Off("Disabled in Claude Code (enabledPlugins). Enable it, or enable it for this project only.".into());
             }
             if item.scope == Scope::User || ctx.claude_project_settings {
                 State::Active
             } else {
-                State::Off(OFF_PROJECT_SETTINGS.into())
+                State::Off(format!("{OFF_PROJECT_SETTINGS} Or enable it for this project only."))
             }
         }
         (Agent::Claude, Section::Skills | Section::Commands | Section::Subagents) => {
+            if let Some(r) = disabled_by_user(item, ctx) {
+                return State::Disabled(r.into());
+            }
+            if item.scope != Scope::User && !ctx.claude_project_settings {
+                return State::Off(OFF_PROJECT_DIRS.into());
+            }
+            if item.section != Section::Subagents && inv.skill_overrides.get(&item.name).is_some_and(|v| v == "off") {
+                return State::Off("Turned off in Claude Code itself (skillOverrides in ~/.claude/settings.json; /skills changes it).".into());
+            }
+            State::Active
+        }
+        (Agent::Claude, Section::Instructions) => {
             if item.scope == Scope::User || ctx.claude_project_settings {
                 State::Active
             } else {
-                State::Maybe("Claude Code may still read the project's .claude folder with --setting-sources user: its help does not say, Ferrum has not verified it.".into())
-            }
-        }
-        (_, Section::Instructions) => {
-            if item.scope == Scope::User || item.agent == Agent::Codex {
-                State::Active
-            } else {
-                State::Maybe("Instruction files are not covered by --setting-sources (its help names them only under --bare / --safe-mode): Claude Code most likely reads them; not verified.".into())
+                State::Off(OFF_PROJECT_MEMORY.into())
             }
         }
         _ => State::Active,
@@ -684,16 +737,27 @@ fn scan_claude_settings(inv: &mut Inventory, p: &Path, scope: Scope, follow: boo
         Ok(v) => v,
         Err(e) => return problem(inv, p, format!("not valid JSON: {e}")),
     };
+    if scope == Scope::User
+        && let Some(o) = v.get("skillOverrides").and_then(Value::as_object)
+    {
+        inv.skill_overrides = o.iter().take(500).filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    }
     let Some(hooks) = v.get("hooks").and_then(Value::as_object) else { return };
+    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
     for (event, groups) in hooks {
-        for g in groups.as_array().into_iter().flatten().take(50) {
+        for (gi, g) in groups.as_array().into_iter().flatten().take(50).enumerate() {
             let matcher = g.get("matcher").and_then(Value::as_str).unwrap_or("");
-            for h in g.get("hooks").and_then(Value::as_array).into_iter().flatten().take(50) {
-                let name = if matcher.is_empty() { event.clone() } else { format!("{event} ({matcher})") };
+            for (hi, h) in g.get("hooks").and_then(Value::as_array).into_iter().flatten().take(50).enumerate() {
+                let base = if matcher.is_empty() { event.clone() } else { format!("{event} ({matcher})") };
+                // several hooks of one event / matcher: numbered (a stable name per position)
+                let n = seen.entry(base.clone()).or_insert(0);
+                *n += 1;
+                let name = if *n == 1 { base } else { format!("{base} #{n}") };
                 let mut it = Item::new(Section::Hooks, Agent::Claude, scope, name, p.to_path_buf());
                 it.detail = h.get("command").and_then(Value::as_str).or_else(|| h.get("prompt").and_then(Value::as_str)).unwrap_or("").chars().take(300).collect();
                 it.description = h.get("type").and_then(Value::as_str).unwrap_or("command").to_string();
                 it.line = json_key_line(&text, &["hooks", event]);
+                it.extra = json!({"event": event, "matcher": matcher, "hook": h, "group": gi, "index": hi, "hash": control::hook_hash(event, matcher, h)});
                 inv.items.push(it);
             }
         }
@@ -789,6 +853,10 @@ fn scan_plugins(inv: &mut Inventory, h: &Homes, root: Option<&Path>) {
                 it.agent_enabled = Some(on.copied().unwrap_or(false));
                 if let Some(path) = ins.get("installPath").and_then(Value::as_str) {
                     it.file = PathBuf::from(path);
+                }
+                it.extra = control::plugin_facts(h, id, ins, &it.file);
+                if let Some(d) = it.extra.pointer("/manifest/description").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                    it.description = d.chars().take(200).collect();
                 }
                 inv.items.push(it);
             }

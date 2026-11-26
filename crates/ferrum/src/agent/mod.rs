@@ -702,6 +702,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             // turned on, computed from a fresh scan right before it starts (`customize`)
             if matches!(bridge, ferrum_agent::bridge::BridgeKind::Claude) {
                 opts.claude.mcp.set_source(customize::mcp_source(wb));
+                opts.claude.settings.set_source(customize::settings_source(wb));
             }
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
         }
