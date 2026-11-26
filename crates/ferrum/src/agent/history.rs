@@ -479,11 +479,13 @@ fn show_restored(wb: &mut Workbench, s: Summary, t: Transcript, deferred: bool, 
 /// The chat each folder had open is shown again after a restart (once per folder; nothing
 /// is started).
 pub fn maybe_reopen(wb: &mut Workbench) {
-    let Some((key, _)) = folder(wb) else { return };
-    if wb.agent.history.reopen_checked.as_deref() == Some(key.as_str()) || super::unavailable(wb).is_some() {
+    // called on paints of the empty chat: the cheap checks first (no file system access)
+    let Some(raw) = wb.workspace.as_ref().map(|w| format!("{:?}", w.root)) else { return };
+    if wb.agent.history.reopen_checked.as_deref() == Some(raw.as_str()) || super::unavailable(wb).is_some() {
         return;
     }
-    wb.agent.history.reopen_checked = Some(key.clone());
+    wb.agent.history.reopen_checked = Some(raw);
+    let Some((key, _)) = folder(wb) else { return };
     let Some((agent, id)) = index(wb).open.get(&key).cloned() else { return };
     if wb.agent.entry(&agent).is_none() || wb.agent.conns.get(&agent).is_some_and(|c| c.session.is_some()) {
         return;
