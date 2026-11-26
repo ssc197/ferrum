@@ -70,6 +70,10 @@ pub fn local_spec(r: &Routine) -> Result<RunSpec, String> {
     if !agent.enabled {
         return Err("Agents are turned off in your settings (ferrum.agent.enabled).".into());
     }
+    // Claude Code's Auto runs only after the user accepted the chat's one-time Auto dialog
+    if r.agent == AgentKind::Claude && r.mode == "auto" && ferrum_workspace::settings::lookup(settings.user_layer(), "ferrum.agent.autoModeAccepted").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("Claude Code's Auto mode needs your one-time confirmation: choose Auto once in the chat's mode picker, then run the routine again.".into());
+    }
     let e = entry(r.agent);
     let roots = vec![root.clone()];
     let (det, _) = registry::detect_on(&e, &roots, &ferrum_agent::hostops::LocalPrograms);

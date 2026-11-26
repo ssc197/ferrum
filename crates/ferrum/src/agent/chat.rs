@@ -64,6 +64,11 @@ enum Act {
     Open(PathBuf, u32),
     /// A card button: the prompt and the option's identity (never a position).
     Card(CardId, Choice),
+    /// A card's mode button ("Allow Edits This Session", "Switch to Auto"): allow-type,
+    /// so it needs a deliberate focus move after the guard, like an allow option.
+    CardMode(CardId, super::modes::CardMode),
+    /// A queued message's action (Edit, Remove, Send, Send Now), by its key.
+    Queue(u64, super::send::QueueAction),
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
     /// A question card: option `.2` of question `.1` (a radio button / checkbox), the
@@ -98,13 +103,19 @@ impl Act {
 }
 
 /// Context attached to the next prompt.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Attachment {
     pub label: String,
     pub path: PathBuf,
     /// 0-based line range of a selection.
     pub lines: Option<Range<u32>>,
     pub text: Option<String>,
+    /// A folder (sent as a reference the agent can read: `@path` / "Referenced file").
+    pub dir: bool,
+    /// Outside the open folder (allowed; the chip says so).
+    pub outside: bool,
+    /// A pasted or dropped image, sent as an image content block (never written to disk).
+    pub image: Option<Arc<super::attach::AttachedImage>>,
 }
 
 use super::chat_layout::MdLayout;
@@ -158,7 +169,9 @@ pub struct ChatView {
     pub attachments: Vec<Attachment>,
     /// The card button a deliberate focus move landed on after that card's input guard
     /// (an allow option takes Enter only then). Cleared whenever the card is re-armed.
-    card_moved: Option<(CardId, Choice)>,
+    card_moved: Option<Act>,
+    /// Files dragged from the Explorer are over the chat (the drop target is shown).
+    drop_hover: bool,
     /// What each card looked like when last painted (content signature, place on screen):
     /// any change re-arms its input guard.
     card_layout: HashMap<CardId, (u64, [i32; 4])>,
@@ -209,6 +222,7 @@ impl ChatView {
             slash: Default::default(),
             attachments: Vec::new(),
             card_moved: None,
+            drop_hover: false,
             card_layout: HashMap::new(),
             catchup_open: false,
             last_width: 0.0,
@@ -724,7 +738,26 @@ impl SidebarView for ChatView {
         let pending = wb.agent.send.pending_for(&sel).is_some();
         let running = wb.agent.current().is_some_and(|(_, rt, s)| rt.running_turn().is_some_and(|t| t.session == s));
         let lh = (m.ui * 1.45).round();
-        let att_h = if self.attachments.is_empty() { 0.0 } else { m.px(26.0) };
+        // attachment chips, wrapped onto rows: (x offset, row, width)
+        let chip_h = if self.attachments.iter().any(|a| a.image.is_some()) { m.px(40.0) } else { m.px(20.0) };
+        let chips_w = (rect.w - pad * 1.33 - m.px(12.0)).max(m.px(60.0));
+        let mut chip_pos: Vec<(f32, f32, f32)> = Vec::new();
+        {
+            let (mut x, mut row) = (0.0f32, 0.0f32);
+            for a in &self.attachments {
+                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
+                let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) + m.px(4.0) } else { 0.0 };
+                let w = (shape(cx, &label, m.ui_small, th.fg).width() + m.px(26.0) + thumb_w).min(chips_w).max(m.px(40.0));
+                if x > 0.0 && x + w > chips_w {
+                    x = 0.0;
+                    row += 1.0;
+                }
+                chip_pos.push((x, row, w));
+                x += w + m.px(4.0);
+            }
+        }
+        let rows = chip_pos.last().map(|c| c.1 + 1.0).unwrap_or(0.0);
+        let att_h = if self.attachments.is_empty() { 0.0 } else { rows * (chip_h + m.px(4.0)) + m.px(2.0) };
         let ta_h = self.input.height(lh, 0.0) + m.px(10.0);
         let tool_h = m.px(28.0);
         let box_h = att_h + ta_h + tool_h + m.px(4.0);
@@ -733,22 +766,39 @@ impl SidebarView for ChatView {
         scene.border(input_box, 1.0, 4.0, if focused && self.focus.is_none() { th.focus_border } else { th.input_border });
         let mut iy = input_box.y + m.px(4.0);
         if !self.attachments.is_empty() {
-            let mut ax = input_box.x + m.px(6.0);
             for (i, a) in self.attachments.clone().iter().enumerate() {
-                let l = shape(cx, &a.label, m.ui_small, th.fg);
-                let r = Rect::new(ax, iy, l.width() + m.px(26.0), m.px(20.0));
+                let (ox, row, w) = chip_pos[i];
+                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
+                let l = shape(cx, &label, m.ui_small, if a.outside { th.warning_icon } else { th.fg });
+                // an image: its thumbnail (PNG) or a placeholder square, then the name
+                let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) } else { 0.0 };
+                let r = Rect::new(input_box.x + m.px(6.0) + ox, iy + row * (chip_h + m.px(4.0)), w, chip_h);
                 let k = self.push(r, Act::RemoveAttachment(i));
                 scene.fill_rounded(r, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.5 } else { 0.3 }));
-                scene.draw_text_line(&l, Point::new(r.x + m.px(6.0), r.y), r.h);
-                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + m.px(4.0), m.px(12.0), m.px(12.0)), th.icon_fg);
-                ax = r.right() + m.px(4.0);
+                let mut tx = r.x + m.px(6.0);
+                if let Some(img) = &a.image {
+                    let tr = Rect::new(r.x + m.px(2.0), r.y + m.px(2.0), thumb_w, thumb_w);
+                    match &img.thumb {
+                        Some(t) => {
+                            let s = (tr.w / t.width().max(t.height()) as f32).min(1.0);
+                            let (iw, ih) = (t.width() as f32 * s, t.height() as f32 * s);
+                            scene.image(Rect::new(tr.x + (tr.w - iw) * 0.5, tr.y + (tr.h - ih) * 0.5, iw, ih), t);
+                        }
+                        None => scene.fill_rounded(tr, 2.0, th.fg.fade(0.15)),
+                    }
+                    tx = tr.right() + m.px(4.0);
+                }
+                scene.push_clip(Rect::new(tx, r.y, r.right() - m.px(18.0) - tx, r.h));
+                scene.draw_text_line(&l, Point::new(tx, r.y), r.h);
+                scene.pop_clip();
+                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + (r.h - m.px(12.0)) * 0.5, m.px(12.0), m.px(12.0)), th.icon_fg);
             }
             iy += att_h;
         }
         let ta = Rect::new(input_box.x + m.px(2.0), iy, input_box.w - m.px(4.0), ta_h - m.px(4.0));
         self.push(ta, Act::Input);
         let name = wb.agent.display_name(&sel);
-        self.input.placeholder = format!("Ask {name} (@ attaches a file)");
+        self.input.placeholder = if running || pending { format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter") } else { format!("Ask {name} (@ attaches a file)") };
         let mut style = view_kit::input_style(&th, &m);
         style.background = Color::TRANSPARENT;
         style.border = Color::TRANSPARENT;
@@ -931,6 +981,18 @@ impl SidebarView for ChatView {
             self.focus = None;
             self.input.set_focused(focused);
         }
+        if self.drop_hover && wb.file_drag.is_some() {
+            // VS Code's chat drop target: the view tinted, a dashed-look border, the words
+            let th = &wb.theme;
+            let r = rect.inset(m.px(4.0));
+            scene.fill_rounded(r, 4.0, th.focus_border.fade(0.12));
+            scene.border(r, 2.0, 4.0, th.focus_border);
+            let n = wb.file_drag.as_ref().map(Vec::len).unwrap_or(0);
+            let l = shape(cx, &format!("Drop to attach {} as context", if n == 1 { "1 item".to_string() } else { format!("{n} items") }), m.ui, th.fg);
+            scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y + r.h * 0.5 - m.px(11.0)), m.px(22.0));
+        } else if wb.file_drag.is_none() {
+            self.drop_hover = false;
+        }
         self.mirror(wb, None);
     }
 
@@ -942,6 +1004,12 @@ impl SidebarView for ChatView {
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
                 if h != self.hover {
                     self.hover = h;
+                    cx.request_redraw();
+                }
+                // an Explorer drag over the chat: the drop target shows
+                let over = wb.file_drag.is_some() && wb.layout.aux.contains(*pos);
+                if over != self.drop_hover {
+                    self.drop_hover = over;
                     cx.request_redraw();
                 }
                 false
@@ -980,7 +1048,7 @@ impl SidebarView for ChatView {
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
                 {
                     let act = self.acts[i].1.clone();
-                    if let Act::Card(pid, _) = &act
+                    if let Act::Card(pid, _) | Act::CardMode(pid, _) = &act
                         && !card_press_ok(wb, *pid, at)
                     {
                         return true;
@@ -1125,7 +1193,12 @@ impl SidebarView for ChatView {
                                     return true;
                                 }
                                 if let Act::Card(pid, choice) = &act
-                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&(*pid, choice.clone())), now)
+                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now)
+                                {
+                                    return true;
+                                }
+                                if let Act::CardMode(pid, _) = &act
+                                    && !card_key_ok(wb, *pid, &Choice::AllowOnce, self.card_moved.as_ref() == Some(&act), now)
                                 {
                                     return true;
                                 }
@@ -1143,8 +1216,19 @@ impl SidebarView for ChatView {
                 }
                 // the input
                 match key {
+                    // an image on the clipboard: an image attachment (text pastes as before)
+                    Key::Char('v') if mods.ctrl && !mods.alt && !mods.shift && self.paste_image(wb, cx) => {
+                        cx.request_redraw();
+                        true
+                    }
                     Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
-                        submit_from_view_inner(self, wb, cx, None);
+                        submit_from_view_inner(self, wb, cx, None, false);
+                        cx.request_redraw();
+                        true
+                    }
+                    // Send Now: into the running turn (or Stop, then send)
+                    Key::Enter if mods.ctrl && !mods.shift && !mods.alt => {
+                        submit_from_view_inner(self, wb, cx, None, true);
                         cx.request_redraw();
                         true
                     }
@@ -1263,12 +1347,42 @@ impl ChatView {
     /// A focus move by the user (Tab / arrows): deliberate when made after the card's guard.
     fn note_focus_move(&mut self, wb: &Workbench, now: Duration) {
         self.card_moved = None;
-        if let Some(Act::Card(pid, choice)) = self.focus.clone() {
+        if let Some(act @ (Act::Card(pid, _) | Act::CardMode(pid, _))) = self.focus.clone() {
             let after = wb.agent.cards.get(&pid).and_then(|c| c.shown_at).is_some_and(|s| now >= s + crate::modal::INPUT_GUARD);
             if after {
-                self.card_moved = Some((pid, choice));
+                self.card_moved = Some(act);
             }
         }
+    }
+
+    /// Ctrl+V with an image on the clipboard: an image attachment (`true`); otherwise the
+    /// paste is text, handled by the input as before (`false`).
+    fn paste_image(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        let Some(img) = cx.clipboard_image() else { return false };
+        let n = self.attachments.iter().filter(|a| a.image.is_some()).count() + 1;
+        let ext = super::attach::IMAGE_TYPES.iter().find(|(_, m)| *m == img.mime).map(|(e, _)| *e).unwrap_or("png");
+        match super::attach::image(&format!("Pasted image {n}.{ext}"), &img.mime, img.bytes) {
+            Ok(a) => self.attachments.push(a),
+            Err(e) => super::push_extra(wb, &wb.agent.selected.clone(), Extra::Notice(e)),
+        }
+        true
+    }
+
+    /// Attach dropped / dragged paths (each refused one says why in the chat).
+    pub fn attach_paths(&mut self, wb: &mut Workbench, paths: &[PathBuf]) {
+        let sel = wb.agent.selected.clone();
+        for p in paths.iter().take(64) {
+            match super::attach::dropped(wb, p) {
+                Ok(a) => {
+                    if a.image.is_some() || !self.attachments.iter().any(|x| x.path == a.path && x.lines.is_none() && x.image.is_none()) {
+                        self.attachments.push(a);
+                    }
+                }
+                Err(e) => super::push_extra(wb, &sel, Extra::Notice(e)),
+            }
+        }
+        self.drop_hover = false;
+        wb.agent.chat_dirty = true;
     }
 
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
@@ -1278,7 +1392,8 @@ impl ChatView {
             Act::Follow => super::follow::toggle(wb, cx),
             Act::Review | Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
-            Act::Send => submit_from_view_inner(self, wb, cx, None),
+            Act::Send => submit_from_view_inner(self, wb, cx, None, false),
+            Act::Queue(k, a) => super::send::act(wb, k, a),
             Act::Stop => {
                 super::cancel(wb);
             }
@@ -1313,6 +1428,7 @@ impl ChatView {
                 }
             }
             Act::Card(pid, choice) => super::answer(wb, pid, &choice),
+            Act::CardMode(pid, cm) => super::modes::answer_with_mode(wb, cx, pid, cm),
             Act::QOption(pid, qi, oi) => super::ask::pick(wb, pid, qi, oi),
             Act::QOther(pid, qi) => super::ask::pick_other(wb, pid, qi),
             Act::QSubmit(pid) => super::ask::submit(wb, pid),
@@ -1344,6 +1460,8 @@ impl ChatView {
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "input": self.input.text(),
+            "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
+            "dropHover": self.drop_hover,
             "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
             "scroll": self.scroll,
             "contentHeight": self.content_h,
@@ -1620,6 +1738,52 @@ impl ChatView {
         h
     }
 
+    /// A queued message: "Queued — sends when <agent> finishes" (or why it waits), its text,
+    /// and Edit / Remove / Send Now (Send when it waits for the user). Returns the height.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool, key: u64) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let Some(q) = wb.agent.send.queued.iter().find(|q| q.key == key).cloned() else { return 0.0 };
+        let name = wb.agent.display_name(&q.agent);
+        let n = q.attachments.len();
+        let text = if n == 0 { q.text.clone() } else { format!("{}\n\n+ {n} attachment{}", q.text, if n == 1 { "" } else { "s" }) };
+        let st = markdown::Style { th, m: &m, fg: th.fg.fade(0.7), default_lang: None };
+        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w - m.px(16.0));
+        let bh = m.px(26.0);
+        let h = m.px(28.0) + lay.height + m.px(12.0) + m.px(6.0) + bh + m.px(10.0);
+        if !paint {
+            return h;
+        }
+        let head = if q.steering {
+            format!("Sending into {name}'s running turn\u{2026}")
+        } else if q.after_stop {
+            "Sends right after the stop".to_string()
+        } else if let Some(p) = &q.paused {
+            p.clone()
+        } else {
+            format!("Queued \u{2014} sends when {name} finishes")
+        };
+        let gl = if q.paused.is_some() && !q.after_stop { Status::Cancelled } else { Status::Pending };
+        status_glyph(scene, Rect::new(at.x, at.y + m.px(8.0), m.px(14.0), m.px(14.0)), gl, th);
+        let l = fit(cx, &head, m.ui_small + 1.0, if q.paused.is_some() { th.fg } else { th.desc_fg }, w - m.px(20.0));
+        scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), at.y + m.px(4.0)), m.px(22.0));
+        let bubble = Rect::new(at.x, at.y + m.px(28.0), w, lay.height + m.px(12.0));
+        scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.5));
+        scene.border(bubble, 1.0, 4.0, th.widget_border.fade(0.5));
+        markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
+        let mut bx = at.x;
+        let by = bubble.bottom() + m.px(6.0);
+        use super::send::QueueAction as Q;
+        let send = if q.paused.is_some() && !q.after_stop { ("Send", Q::Send) } else { ("Send Now", Q::SendNow) };
+        for (label, a) in [("Edit", Q::Edit), ("Remove", Q::Remove), send] {
+            let bw = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+            self.button(scene, cx, wb, Rect::new(bx, by, bw, bh), label, Act::Queue(key, a), false, !q.steering);
+            bx += bw + m.px(6.0);
+        }
+        h
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_activity(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32, turn: TurnId, _now: Duration) -> f32 {
         let th = &wb.theme;
@@ -1743,7 +1907,11 @@ impl ChatView {
                 markdown::paint(scene, &lay, Point::new(rr.x + m.px(12.0), rr.y + m.px(4.0)), 0.0, tr);
                 y += rr.h + gap;
             }
-            self.paint_pending(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
+            y += self.paint_pending(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
+            let keys: Vec<u64> = super::send::queued_for(wb, &sel).map(|q| q.key).collect();
+            for k in keys {
+                y += self.paint_queued(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true, k);
+            }
             self.content_h = 0.0;
             return;
         };
@@ -1769,6 +1937,8 @@ impl ChatView {
             Working,
             /// The message on its way (not with the agent yet).
             Pending,
+            /// A queued message (by key).
+            Queued(u64),
         }
         // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
         // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
@@ -1818,6 +1988,9 @@ impl ChatView {
         if has_pending {
             rows.push(Row::Pending);
         }
+        for q in super::send::queued_for(wb, &sel) {
+            rows.push(Row::Queued(q.key));
+        }
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
@@ -1829,6 +2002,7 @@ impl ChatView {
                 Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
                 Row::Caps => self.paint_intro(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
                 Row::Pending => self.paint_pending(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
+                Row::Queued(k) => self.paint_queued(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false, *k),
                 Row::Item(i) => match &sess.transcript[*i] {
                     TranscriptItem::User(t) => {
                         prev_agent = false;
@@ -1939,6 +2113,9 @@ impl ChatView {
                     }
                     Row::Pending => {
                         self.paint_pending(wb, scene, cx, Point::new(x, y), cw, tr, true);
+                    }
+                    Row::Queued(k) => {
+                        self.paint_queued(wb, scene, cx, Point::new(x, y), cw, tr, true, *k);
                     }
                     Row::Item(i) => match &sess.transcript[*i] {
                         TranscriptItem::User(_) => {
@@ -2090,7 +2267,7 @@ impl ChatView {
                 c.shown_at = Some(now);
             }
         }
-        if let Some((pid, _)) = &self.card_moved
+        if let Some(Act::Card(pid, _) | Act::CardMode(pid, _)) = &self.card_moved
             && rearm.contains(pid)
         {
             self.card_moved = None;
@@ -2247,9 +2424,30 @@ impl ChatView {
             self.button(scene, cx, wb, br, &label, Act::Card(super::card_id(wb, &c.conn, c.prompt.id), choice), primary, !guarded);
             bx += w + m.px(6.0);
         }
+        let mut labels = labels;
+        let cmodes = super::modes::card_modes(wb, c);
+        for cm in &cmodes {
+            let label = cm.label();
+            let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+            if bx + w > x + inner && bx > x {
+                bx = x;
+                by += bh + m.px(4.0);
+            }
+            let br = Rect::new(bx, by, w.min(inner), bh);
+            self.button(scene, cx, wb, br, label, Act::CardMode(super::card_id(wb, &c.conn, c.prompt.id), *cm), false, !guarded);
+            bx += w + m.px(6.0);
+            labels.push(label.to_string());
+        }
+        let mut ny = by + bh + m.px(4.0);
         if labels.iter().any(|l| l.starts_with("Always")) {
             let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.ui_small, th.desc_fg, inner);
-            scene.draw_text_line(&l, Point::new(x, by + bh + m.px(4.0)), m.px(18.0));
+            scene.draw_text_line(&l, Point::new(x, ny), m.px(18.0));
+            ny += m.px(18.0);
+        }
+        if let Some(note) = super::modes::card_note(&cmodes) {
+            let st = markdown::Style { th, m: &m, fg: th.desc_fg, default_lang: None };
+            let l = markdown::layout(cx, &markdown::plain(&note), &st, inner);
+            markdown::paint(scene, &l, Point::new(x, ny), 0.0, card);
         }
         self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
     }
@@ -2516,7 +2714,9 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     // the option rows, wrapped like the paint does
     let mut rows = 1.0;
     let mut bx = 0.0;
-    for (label, _, _) in card_options(&c.prompt, &name) {
+    let cmodes = super::modes::card_modes(wb, c);
+    let labels = card_options(&c.prompt, &name).into_iter().map(|o| o.0).chain(cmodes.iter().map(|m| m.label().to_string()));
+    for label in labels {
         let w = cx.text().shape(&label, FontId::UI, m.ui, wb.theme.fg).width() + m.px(18.0);
         if bx + w > inner && bx > 0.0 {
             rows += 1.0;
@@ -2525,7 +2725,8 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
         bx += w + m.px(6.0);
     }
     let always = card_options(&c.prompt, &name).iter().any(|o| o.0.starts_with("Always"));
-    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 }
+    let note = super::modes::card_note(&cmodes).map(|n| markdown::layout(cx, &markdown::plain(&n), &st, inner).height + m.px(4.0)).unwrap_or(0.0);
+    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 } + note
 }
 
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
@@ -2582,7 +2783,7 @@ fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec
 
 // ---------------------------------------------------------------- actions used by commands
 
-fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>, now: bool) {
     let text = text.unwrap_or_else(|| v.input.text().to_string());
     if text.trim().is_empty() {
         return;
@@ -2591,7 +2792,27 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
     v.force_layout = true;
     let embedded = wb.agent.rt(&wb.agent.selected.clone()).and_then(|rt| rt.init()).is_some_and(|i| i.prompt_embedded_context);
     let mut blocks = Vec::new();
+    // images: what the agent said in `initialize`; before it started, the built-in bridges
+    // (both take images) yes, other agents no
+    let sel = wb.agent.selected.clone();
+    let images_ok = match wb.agent.rt(&sel).and_then(|rt| rt.init()) {
+        Some(i) => i.prompt_image,
+        None => wb.agent.entry(&sel).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { .. })),
+    };
     for a in &v.attachments {
+        if let Some(img) = &a.image {
+            if images_ok {
+                blocks.push(json!({"type": "image", "mimeType": img.mime, "data": super::attach::base64(&img.bytes)}));
+            } else {
+                let name = wb.agent.display_name(&wb.agent.selected.clone());
+                blocks.push(json!({"type": "text", "text": format!("[an image ({}) was attached but {name} does not accept images]", a.label)}));
+            }
+            continue;
+        }
+        if a.dir {
+            blocks.push(json!({"type": "resource_link", "uri": format!("file://{}", a.path.display()), "name": a.label}));
+            continue;
+        }
         let uri = format!("file://{}", a.path.display());
         let uri = match &a.lines {
             Some(l) => format!("{uri}#L{}-L{}", l.start + 1, l.end),
@@ -2605,7 +2826,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             _ => blocks.push(json!({"type": "resource_link", "uri": uri, "name": a.label})),
         }
     }
-    match super::submit_with(wb, &text, blocks, v.attachments.clone()) {
+    match super::submit_how(wb, &text, blocks, v.attachments.clone(), now) {
         Ok(()) => {
             v.history.retain(|h| *h != text);
             v.history.push(text);
@@ -2618,7 +2839,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             // The text is still in the input box. "Wait a moment" is said once, quietly;
             // everything else is an error.
             let sel = wb.agent.selected.clone();
-            let wait = e == super::send::BUSY || e.contains("is still working on your previous message");
+            let wait = e == super::send::BUSY;
             let key = super::extras_key(&sel, &wb.agent.conns.get(&sel).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{sel}")));
             let said = wb.agent.extras.get(&key).and_then(|x| x.last()).is_some_and(|(_, x)| matches!(x, Extra::Notice(t) | Extra::Error(t) if *t == e));
             if !said {
@@ -2629,8 +2850,31 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
     cx.request_redraw();
 }
 
+/// Is a drop now aimed at the chat? The pointer is over the chat view (VS Code: drop on
+/// the chat to attach). An unknown pointer position (no pointer event yet) is not.
+pub fn is_drop_target(wb: &Workbench) -> bool {
+    if !super::chat_visible(wb) || super::unavailable(wb).is_some() {
+        return false;
+    }
+    match wb.pointer {
+        Some(p) => wb.layout.aux.contains(p),
+        None => false,
+    }
+}
+
+/// Files / folders dropped on the chat (the system's file manager, Ferrum's Explorer).
+pub fn attach_dropped(wb: &mut Workbench, paths: Vec<PathBuf>) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| v.attach_paths(wb, &paths));
+    wb.agent.focus_input = true;
+}
+
 pub fn submit_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
-    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text));
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text, false));
+}
+
+/// "Send Now" (Ctrl+Enter, `workbench.action.chat.sendNow`).
+pub fn submit_now_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text, true));
 }
 
 pub fn show_history(wb: &mut Workbench, _cx: &mut Cx) {
@@ -2691,23 +2935,23 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
         .iter()
         .map(|(id, n)| QuickItem {
             label: ferrum_agent::policy::reveal(n),
-            description: if unattended.contains(id) { format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)) } else { ferrum_agent::policy::reveal(id) },
+            // VS Code Quick Pick: the name, a one-line plain description
+            description: match super::modes::description(&sel, id) {
+                Some(d) => d.to_string(),
+                None if unattended.contains(id) => format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)),
+                None => ferrum_agent::policy::reveal(id),
+            },
             detail: if Some(id) == s.mode.as_ref() { "current".into() } else { String::new() },
             id: id.clone(),
             ..Default::default()
         })
         .collect();
     let sid = sid.to_string();
-    crate::quick_input::open_pick(wb, "Select the agent's mode (the agent's own modes)", items, move |wb, _cx, it| {
+    let title = if super::modes::description(&sel, "default").is_some() || super::modes::description(&sel, "ask").is_some() { "Select a mode" } else { "Select the agent's mode (the agent's own modes)" };
+    crate::quick_input::open_pick(wb, title, items, move |wb, cx, it| {
         let id = wb.agent.selected.clone();
-        let m = it.id.clone();
-        // A held prompt (the agent refused the asking mode) is sent once this mode is confirmed.
-        if let Some(c) = wb.agent.conns.get_mut(&id)
-            && c.held.is_some()
-        {
-            c.release_held = Some(m.clone());
-        }
-        super::with_rt(wb, &id, |rt, _| rt.set_mode(&sid, &m));
+        // a held prompt is released once the agent confirms; Auto asks once first
+        super::modes::choose(wb, cx, &id, &sid, &it.id);
     });
 }
 
@@ -2754,7 +2998,7 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
         let label = it.label.clone();
         crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
-                v.attachments.push(Attachment { label, path: p, lines: None, text: None });
+                v.attachments.push(Attachment { label, path: p, ..Default::default() });
             }
         });
         super::open_chat(wb, cx);
@@ -2771,7 +3015,7 @@ pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let (a, z) = (b.row_of(r.start), b.row_of(r.end.max(r.start)));
     let text = if r.is_empty() { None } else { Some(b.slice(r.clone()).into_owned()) };
     let label = format!("{}:{}-{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), a + 1, z + 1);
-    let att = Attachment { label, path, lines: Some(a..z + 1), text };
+    let att = Attachment { label, path, lines: Some(a..z + 1), text, ..Default::default() };
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
     super::open_chat(wb, cx);
 }

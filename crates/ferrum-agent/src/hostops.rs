@@ -173,6 +173,7 @@ mod tests {
             cwd: root.clone(),
             target: crate::transport::SpawnTarget::Local,
             reaper: None,
+            chosen_modes: Vec::new(),
         };
         let r = LocalSpawner.spawn(&spec, Some(&gate), &|| false);
         assert!(matches!(&r, Err(SpawnError::Gate(m)) if m.contains(crate::project_config::GATE_CHANGED)), "{:?}", r.as_ref().err());

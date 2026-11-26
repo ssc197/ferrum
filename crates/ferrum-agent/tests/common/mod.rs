@@ -267,6 +267,7 @@ impl Harness {
             cwd: root.to_path_buf(),
             target: SpawnTarget::Local,
             reaper: None,
+            chosen_modes: Vec::new(),
         })
     }
 

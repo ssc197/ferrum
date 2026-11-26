@@ -80,7 +80,7 @@ pub(crate) fn decisions_file() -> PathBuf {
 /// The name a folder's decision is stored under: its path, with the remote host's key in
 /// front for a folder on a remote host (`wsl+Ubuntu:/home/me/proj`): the same path on this
 /// machine and in a distribution are different folders.
-fn decision_name(wb: &Workbench, root: &Path) -> String {
+pub(super) fn decision_name(wb: &Workbench, root: &Path) -> String {
     match wb.host.key_prefix().filter(|_| super::hostfs::folder_is_remote(wb)) {
         Some(prefix) => format!("{prefix}:{}", root.to_string_lossy()),
         None => root.to_string_lossy().into_owned(),

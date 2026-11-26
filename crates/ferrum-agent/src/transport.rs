@@ -117,6 +117,10 @@ pub struct SpawnSpec {
     /// Linux: start the agent through this reaper program (`<reaper> --ferrum-agent-reaper
     /// <program> <args>...`, see [`reaper_main`]). `None`: the agent is the direct child.
     pub reaper: Option<PathBuf>,
+    /// Modes of `launchguard::USER_CHOOSABLE_MODES` the user chose for this process (Claude
+    /// Code's `auto`): only these may appear as a `--permission-mode` value; a remote host's
+    /// server gets them with the spawn request (`OpenAgentChild.user_modes`).
+    pub chosen_modes: Vec<String>,
 }
 
 /// The argument that runs the editor binary as an agent reaper ([`reaper_main`]).

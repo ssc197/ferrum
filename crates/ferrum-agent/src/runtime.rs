@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long a steering request (`_ferrum/steer`) waits for the agent before the app falls
+/// back to Stop, then send.
+pub const STEER_TIMEOUT: Duration = Duration::from_secs(5);
+
 use ferrum_text::oplog::{AgentId, Frontier, GroupId};
 use serde_json::{Value, json};
 
@@ -227,6 +231,10 @@ pub enum RuntimeEvent {
     ModeRefused { session: String, wanted: String, error: String },
     /// The agent refused (or failed) a mode the user picked.
     UserModeFailed { session: String, mode: String, error: String },
+    /// The agent took a message into the running turn ([`AgentRuntime::steer`]).
+    Steered { session: String, key: u64 },
+    /// The agent did not take it (`missing`: it has no such method).
+    SteerFailed { session: String, key: u64, error: String, missing: bool },
     /// A user-facing notice (agent notices, protocol errors).
     Notice(String),
     AgentExited { info: ExitInfo, expected: bool },
@@ -368,6 +376,8 @@ enum Pending {
     /// A mode the user picked (not the preferred mode selected after `session/new`).
     UserMode { session: String, mode: String },
     ConfigSet { session: String, id: String, value: String },
+    /// A message into the running turn (`_ferrum/steer`); `key` is the app's queue item.
+    Steer { session: String, key: u64 },
 }
 
 /// See the module docs.
@@ -391,6 +401,8 @@ pub struct AgentRuntime {
     activity: ActivityLog,
     out: Vec<RuntimeEvent>,
     alive: bool,
+    /// The texts of messages being steered into a running turn (by the caller's key).
+    steer_text: HashMap<u64, String>,
     /// Connection events handled by `poll_max` (per-wake bounds in tests).
     polled: u64,
 }
@@ -417,6 +429,7 @@ impl AgentRuntime {
             activity: ActivityLog::default(),
             out: Vec::new(),
             alive: true,
+            steer_text: HashMap::new(),
             polled: 0,
         }
     }
@@ -590,6 +603,29 @@ impl AgentRuntime {
         }
         self.out.push(RuntimeEvent::TurnStarted { session: session.into(), turn, group });
         Ok(turn)
+    }
+
+    /// Send a message INTO the session's running turn (the built-in bridges'
+    /// `_ferrum/steer`: Claude Code priority `next`, Codex `turn/steer`). It is shown in the
+    /// transcript once the agent took it ([`RuntimeEvent::Steered`]); a refusal (no such
+    /// method, no running turn) is [`RuntimeEvent::SteerFailed`] and the caller falls back.
+    /// `key` identifies the caller's message in both events.
+    pub fn steer(&mut self, session: &str, text: &str, extra: Vec<Value>, key: u64) -> Result<(), String> {
+        if !self.policy.config().trusted {
+            return Err("Agents are not available in Restricted Mode.".into());
+        }
+        let running = self.sessions.get(session).and_then(|s| s.current_turn).and_then(|t| self.turn(t)).is_some_and(|t| t.is_running() && !t.cancelling);
+        if !running {
+            return Err("no running turn".into());
+        }
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(extra);
+        // short: the built-in bridges answer at once; an agent that does not answer while
+        // it works gets the fallback (Stop, then send) soon
+        let req = self.conn.request(crate::bridge::STEER_METHOD, json!({ "sessionId": session, "prompt": blocks }), Some(STEER_TIMEOUT));
+        self.pending.insert(req, Pending::Steer { session: session.into(), key });
+        self.steer_text.insert(key, text.to_string());
+        Ok(())
     }
 
     /// Cancel the session's running turn (`session/cancel`): answers every pending
@@ -973,6 +1009,25 @@ impl AgentRuntime {
                     self.out.push(RuntimeEvent::UserModeFailed { session, mode, error: e.to_string() });
                 }
             },
+            Pending::Steer { session, key } => {
+                let text = self.steer_text.remove(&key).unwrap_or_default();
+                match result {
+                    Ok(_) => {
+                        let max = self.cfg.max_transcript_bytes;
+                        if let Some(s) = self.sessions.get_mut(&session) {
+                            // the agent's text that follows is a new message of the turn
+                            s.message_entry = None;
+                            push_transcript(s, TranscriptItem::User(text), max);
+                        }
+                        self.out.push(RuntimeEvent::Steered { session: session.clone(), key });
+                        self.out.push(RuntimeEvent::SessionChanged { session });
+                    }
+                    Err(e) => {
+                        let missing = e.code == codes::METHOD_NOT_FOUND;
+                        self.out.push(RuntimeEvent::SteerFailed { session, key, error: e.to_string(), missing });
+                    }
+                }
+            }
             Pending::ConfigSet { session, id, value } => match result {
                 Ok(v) => {
                     if let Some(s) = self.sessions.get_mut(&session) {

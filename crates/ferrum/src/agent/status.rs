@@ -64,7 +64,23 @@ pub fn update(wb: &mut Workbench, _cx: &mut Cx) {
             if shown != text {
                 wb.agent.status_shown = (text.clone(), now);
             }
-            wb.status.set(StatusItem::new(ID, text).right(300).command("workbench.action.chat.open").tooltip(&tip));
+            let mut it = StatusItem::new(ID, text).right(300).command("workbench.action.chat.open").tooltip(&tip);
+            // Auto and Auto-edit (modes that act without asking about some actions): VS
+            // Code's warning colours, like a remote window that lost its connection
+            if let Some(m) = reported_mode(wb)
+                && super::modes::acts_without_asking(wb, &wb.agent.selected, &m)
+            {
+                it.background = Some(wb.theme.get("statusBarItem.warningBackground", ferrum_gfx::Color::rgb(0x7a6400)));
+                it.color = Some(wb.theme.get("statusBarItem.warningForeground", ferrum_gfx::Color::rgb(0xffffff)));
+                it.tooltip = format!("{} This mode acts without asking you about some actions; the mode picker in the chat switches back to Ask.", it.tooltip);
+            }
+            wb.status.set(it);
         }
     }
+}
+
+/// The selected chat's mode id as the agent last reported it.
+pub fn reported_mode(wb: &Workbench) -> Option<String> {
+    let c = wb.agent.conns.get(&wb.agent.selected)?;
+    c.rt.as_ref().zip(c.session.as_ref()).and_then(|(rt, sid)| rt.session(sid)).and_then(|s| s.mode.clone())
 }

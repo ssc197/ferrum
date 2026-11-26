@@ -51,11 +51,15 @@
 /// new definition from standard input, the old one put back when that fails) and the
 /// scan's `extra` facts (hooks, plugins) and `skillOverrides`. Without it the view lists and
 /// switches as before and says to reconnect to edit a server.
-/// 10 = routines (additive, behind [`CAP_AGENT_ROUTINES`]): `AgentRoutine` /
+/// 10 = the user's Auto mode (additive): `OpenAgentChild.user_modes`, the permission modes
+/// the user chose for the process (Claude Code's `auto`); the server lets
+/// `--permission-mode auto` pass only when it is named there. An older server refuses
+/// such a spawn (`auto` was forbidden outright) and the chat says so; reconnect to update.
+/// 11 = routines (additive, behind [`CAP_AGENT_ROUTINES`]): `AgentRoutine` /
 /// `AgentRoutineDone` on the agent host channel (a routine of a WSL folder runs inside the
 /// distribution, with the server's program policy, trust and gate). Without it a WSL
 /// window says to reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -90,7 +94,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_ROUTINES,
 ];
 
-/// The agent host channel runs routines (`AgentRoutine`, protocol 10).
+/// The agent host channel runs routines (`AgentRoutine`, protocol 11).
 pub const CAP_AGENT_ROUTINES: &str = "agent-routines";
 
 /// The server runs git network operations (protocol 7, see [`PROTOCOL_VERSION`]).

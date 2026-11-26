@@ -21,6 +21,12 @@
 #[path = "agent_env/mod.rs"]
 mod agent_env;
 
+#[path = "agent_attach.rs"]
+mod attach_suite;
+#[path = "agent_queue.rs"]
+mod queue_suite;
+#[path = "agent_auto_mode.rs"]
+mod auto_mode_suite;
 #[path = "agent_ask.rs"]
 mod ask_suite;
 #[path = "agent_chat.rs"]

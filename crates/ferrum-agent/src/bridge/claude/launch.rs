@@ -3,9 +3,10 @@
 //! launch limits (as data), and the exact argv.
 //!
 //! Safety rules enforced here (tested):
-//! * the permission mode is one of Plan / Ask (manual) / Auto-edit (acceptEdits); the
-//!   unattended modes (`bypassPermissions`, `dontAsk`, `auto`) and every
-//!   dangerous-skip flag are never passed and cannot be selected;
+//! * the permission mode is one of Plan / Ask (manual) / Auto-edit (acceptEdits) / Auto
+//!   (`auto`, only as the user's own choice, and then the launch's `chosen_modes` says so);
+//!   `bypassPermissions`, `dontAsk` and every dangerous-skip flag are never passed and
+//!   cannot be selected;
 //! * `--bare` is never passed (it ignores the user's own sign-in);
 //! * no environment variable is set (in particular never `ANTHROPIC_API_KEY`); the
 //!   process inherits the user's environment and uses Claude Code's own login.
@@ -25,10 +26,16 @@ pub enum Mode {
     Ask,
     /// Edits files without asking, asks before commands (`acceptEdits`).
     AutoEdit,
+    /// Claude Code's own `auto` mode: its safety check approves what it judges safe and
+    /// asks (`can_use_tool`) about the rest. Only ever the USER's choice (picked, or the
+    /// user's default mode): the bridge never enters it by itself, and the CLI reporting it
+    /// without that choice is the unattended case (DANGER, back to Ask).
+    Auto,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Ask, Mode::AutoEdit, Mode::Plan];
+    /// In the picker's order.
+    pub const ALL: [Mode; 4] = [Mode::Ask, Mode::AutoEdit, Mode::Auto, Mode::Plan];
 
     /// The ACP mode id (also the control-protocol value).
     pub fn id(self) -> &'static str {
@@ -36,6 +43,7 @@ impl Mode {
             Mode::Plan => "plan",
             Mode::Ask => "default",
             Mode::AutoEdit => "acceptEdits",
+            Mode::Auto => "auto",
         }
     }
 
@@ -44,25 +52,35 @@ impl Mode {
             Mode::Plan => "Plan",
             Mode::Ask => "Ask",
             Mode::AutoEdit => "Auto-edit",
+            Mode::Auto => "Auto",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Mode::Plan => "Read-only planning: Claude Code looks around and proposes a plan, it changes nothing.",
+            Mode::Plan => "Reads and plans; changes nothing.",
             Mode::Ask => "Asks before every edit and every command.",
-            Mode::AutoEdit => "Edits files WITHOUT asking you; still asks before commands.",
+            Mode::AutoEdit => "Edits files without asking; still asks before commands.",
+            Mode::Auto => "Claude Code's auto mode: its safety check approves what it judges safe and asks you about the rest.",
         }
     }
 
-    /// Parse an ACP / control-protocol / CLI mode value. Unattended modes are refused.
+    /// Parse an ACP / control-protocol / CLI mode value. `bypassPermissions`, `dontAsk`
+    /// and unknown values are refused; `auto` parses (whether it was CHOSEN is the
+    /// bridge's question, see `ClaudeBridge::cli_reports_mode`).
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "plan" => Some(Mode::Plan),
             "default" | "manual" => Some(Mode::Ask),
             "acceptEdits" => Some(Mode::AutoEdit),
+            "auto" => Some(Mode::Auto),
             _ => None,
         }
+    }
+
+    /// Acts without asking about at least some actions (the status item's warning colour).
+    pub fn unattended(self) -> bool {
+        matches!(self, Mode::AutoEdit | Mode::Auto)
     }
 }
 
@@ -119,6 +137,8 @@ impl Eq for McpCell {}
 pub struct CliFeatures {
     /// The spelling of the asking mode `--permission-mode` accepts (`manual` or `default`).
     pub ask_mode_value: String,
+    /// `--permission-mode` lists `"auto"` (Claude Code's auto mode).
+    pub auto_mode: bool,
     pub setting_sources: bool,
     pub strict_mcp_config: bool,
     pub disallowed_tools: bool,
@@ -212,6 +232,8 @@ impl Default for CliFeatures {
     fn default() -> Self {
         CliFeatures {
             ask_mode_value: "default".into(),
+            // not read: not offered (a launch in `auto` would fail on a CLI without it)
+            auto_mode: false,
             setting_sources: true,
             strict_mcp_config: true,
             disallowed_tools: true,
@@ -263,6 +285,7 @@ impl CliFeatures {
         };
         CliFeatures {
             ask_mode_value,
+            auto_mode: choices.as_deref().is_some_and(|c| c.contains("\"auto\"")),
             setting_sources: has("--setting-sources"),
             strict_mcp_config: has("--strict-mcp-config"),
             disallowed_tools: has("--disallowedTools") || has("--disallowed-tools"),
@@ -292,9 +315,10 @@ impl CliFeatures {
     }
 }
 
-/// The modes Ferrum offers for Claude Code (never an unattended one).
-pub fn offered_modes() -> Vec<Mode> {
-    Mode::ALL.to_vec()
+/// The modes Ferrum offers for Claude Code: Ask, Auto-edit, Auto (where the installed CLI
+/// lists `auto`), Plan. Never `bypassPermissions` or `dontAsk`.
+pub fn offered_modes(features: &CliFeatures) -> Vec<Mode> {
+    Mode::ALL.into_iter().filter(|m| *m != Mode::Auto || features.auto_mode).collect()
 }
 
 /// What one launch is for.
@@ -400,11 +424,13 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
     if let Some(s) = l.append_system_prompt.filter(|s| features.append_system_prompt && !s.is_empty()) {
         a.push(format!("--append-system-prompt={s}"));
     }
-    // Belt and braces: nothing forbidden ever leaves this function.
+    // Belt and braces: nothing forbidden ever leaves this function; `auto` only as the
+    // session's own mode (the user's choice), and then the spawn request says so.
     a.retain(|x| !FORBIDDEN_FLAGS.contains(&x.as_str()));
-    debug_assert!(!a.iter().any(|x| FORBIDDEN_MODES.contains(&x.as_str())));
+    let chosen_modes: Vec<String> = if mode == Mode::Auto { vec![Mode::Auto.id().to_string()] } else { Vec::new() };
+    debug_assert!(crate::launchguard::forbidden_in_with(&a, &chosen_modes).is_none());
     LaunchPlan {
-        spec: LaunchSpec { program: program.to_path_buf(), args: a.into_iter().map(OsString::from).collect(), env: Vec::new(), cwd: Some(l.cwd.to_path_buf()) },
+        spec: LaunchSpec { program: program.to_path_buf(), args: a.into_iter().map(OsString::from).collect(), env: Vec::new(), cwd: Some(l.cwd.to_path_buf()), chosen_modes },
         notes,
     }
 }
@@ -566,19 +592,32 @@ Commands:
 
     #[test]
     fn never_an_unattended_mode_or_skip_flag() {
-        for m in ["bypassPermissions", "dontAsk", "auto", "", "nonsense"] {
+        for m in ["bypassPermissions", "dontAsk", "", "nonsense"] {
             assert_eq!(Mode::parse(m), None);
         }
+        assert_eq!(Mode::parse("auto"), Some(Mode::Auto));
         let f = CliFeatures::from_help(HELP, None);
+        assert!(f.auto_mode);
         let open = LaunchLimits { user_settings_only: false, no_hooks: false, ..Default::default() };
         for limits in [LaunchLimits::default(), open] {
             for mode in Mode::ALL {
                 let p = plan_launch(Path::new("/c"), &f, &limits, &LaunchFor { model: Some("--dangerously-skip-permissions"), ..lf(mode, Path::new("/w")) });
                 for a in args(&p) {
-                    assert!(!FORBIDDEN_FLAGS.contains(&a.as_str()) && !FORBIDDEN_MODES.contains(&a.as_str()), "{a}");
+                    assert!(!FORBIDDEN_FLAGS.contains(&a.as_str()), "{a}");
+                    // `auto` only for the Auto mode, and then the launch says it was chosen
+                    assert!(!FORBIDDEN_MODES.contains(&a.as_str()) || (mode == Mode::Auto && a == "auto"), "{a}");
+                }
+                assert_eq!(p.spec.chosen_modes.is_empty(), mode != Mode::Auto);
+                assert_eq!(crate::launchguard::forbidden_in_with(&args(&p), &p.spec.chosen_modes), None);
+                if mode == Mode::Auto {
+                    assert!(crate::launchguard::forbidden_in(&args(&p)).is_some(), "without the choice the server refuses it");
                 }
             }
         }
-        assert_eq!(offered_modes(), [Mode::Ask, Mode::AutoEdit, Mode::Plan]);
+        assert_eq!(offered_modes(&f), [Mode::Ask, Mode::AutoEdit, Mode::Auto, Mode::Plan]);
+        // a CLI whose help lists no `auto` (or help not read): Auto is not offered
+        let old = CliFeatures::from_help("--permission-mode <m> (choices: \"acceptEdits\", \"default\", \"plan\")\n", None);
+        assert_eq!(offered_modes(&old), [Mode::Ask, Mode::AutoEdit, Mode::Plan]);
+        assert_eq!(offered_modes(&CliFeatures::default()), [Mode::Ask, Mode::AutoEdit, Mode::Plan]);
     }
 }

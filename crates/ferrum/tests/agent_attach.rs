@@ -1,0 +1,255 @@
+//! Attaching context beyond `@`: files and folders dragged from
+//! Ferrum's Explorer or dropped from the system's file manager onto the chat, images pasted
+//! from the clipboard or dropped as files; the policy (secrets refused, outside the folder
+//! marked), the image size cap, the payload the fake `claude` / fake `codex` received, the
+//! WSL path translation (also through `ferrum-server` as `agent_remote::attach_suite`).
+
+#[path = "agent_env/mod.rs"]
+mod agent_env;
+
+use agent_env::*;
+use serde_json::{Value, json};
+use std::path::Path;
+
+const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
+const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
+const OPEN_CLAUDE: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+
+fn claude_env() -> Env {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    std::fs::write(bin.join("claude.json"), "{}").unwrap();
+    std::fs::write(e.ws.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(e.ws.join("b.txt"), "beta\n").unwrap();
+    std::fs::create_dir_all(e.ws.join("src")).unwrap();
+    std::fs::write(e.ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(e.ws.join(".env"), "TOKEN=x\n").unwrap();
+    e
+}
+
+/// A small PNG (a red square).
+fn png(path: &Path) -> Vec<u8> {
+    let bytes = ferrum_gfx::clipimage::encode_png(4, 4, &[255, 0, 0, 255].repeat(16)).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn user_messages(e: &Env) -> Vec<Value> {
+    std::fs::read_to_string(e.root.join("bin/claude.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v.get("in").cloned())
+        .filter(|v| v["type"] == "user")
+        .collect()
+}
+
+fn ok(e: &Env, s: &str) {
+    let (code, out) = run(e, s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+}
+
+fn view(st: &Value) -> &Value {
+    &st["agent"]["view"]
+}
+
+fn center(r: &Value) -> (f64, f64) {
+    (r[0].as_f64().unwrap() + r[2].as_f64().unwrap() / 2.0, r[1].as_f64().unwrap() + r[3].as_f64().unwrap() / 2.0)
+}
+
+const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"look\"}\nwait-for 20000 /agent/conns/0/turns/0/running == false\n";
+
+#[test]
+fn files_dropped_from_the_system_on_the_chat_are_attached_by_the_rules() {
+    let e = claude_env();
+    let outside = e.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("notes.txt"), "n\n").unwrap();
+    let img = png(&e.ws.join("shot.png"));
+    // where the chat is (headless layout is fixed for a run size)
+    ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
+    let (x, y) = center(&state(&e, "layout.json")["rects"]["aux"]);
+    let s = format!(
+        "{OPEN_CLAUDE}move {x} {y}\ndrop {} {} {} {} {}\nsettle\n{}{SUBMIT}{}",
+        e.ws.join("a.txt").display(),
+        e.ws.join("src").display(),
+        outside.join("notes.txt").display(),
+        e.ws.join(".env").display(),
+        e.ws.join("shot.png").display(),
+        dump(&e, "dropped.json"),
+        dump(&e, "sent.json")
+    );
+    ok(&e, &s);
+    let d = state(&e, "dropped.json");
+    let kinds = view(&d)["attachmentKinds"].as_array().unwrap().clone();
+    let labels: Vec<&str> = kinds.iter().map(|k| k["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["a.txt", "src/", "notes.txt", "shot.png"], "{kinds:?}");
+    assert_eq!(kinds[1]["dir"], true);
+    assert_eq!(kinds[2]["outside"], true, "outside the folder: attached, marked");
+    assert_eq!(kinds[0]["outside"], false);
+    assert_eq!(kinds[3]["image"]["mime"], "image/png");
+    assert_eq!(kinds[3]["image"]["thumb"], json!([4, 4]), "a thumbnail");
+    assert!(d["agent"]["extras"].to_string().contains(".env was not attached: it looks like it holds secrets"), "{}", d["agent"]["extras"]);
+    assert!(d["tabs"].to_string().matches("a.txt").count() == 0, "a drop on the chat opens nothing: {}", d["tabs"]);
+    // what Claude Code received
+    let m = user_messages(&e);
+    let content = m[0]["message"]["content"].as_array().unwrap();
+    let all = serde_json::to_string(content).unwrap();
+    assert!(all.contains(&format!("@{}", e.ws.join("a.txt").display())), "a.txt as a reference, like @ (not open in an editor): {all}");
+    assert!(all.contains(&format!("@{}", e.ws.join("src").display())), "the folder as a reference: {all}");
+    assert!(all.contains(&format!("@{}", outside.join("notes.txt").display())) || all.contains("notes.txt"), "{all}");
+    let image = content.iter().find(|b| b["type"] == "image").unwrap_or_else(|| panic!("{all}"));
+    assert_eq!(image["source"]["media_type"], "image/png");
+    assert_eq!(image["source"]["data"].as_str().unwrap().len(), img.len().div_ceil(3) * 4);
+    assert!(!all.contains("TOKEN"), "the secret file was not sent");
+    assert_eq!(view(&state(&e, "sent.json"))["attachments"], json!([]));
+}
+
+#[test]
+fn a_drop_elsewhere_still_opens_the_file() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}move 600 300\ndrop {}\nsettle\n{}", e.ws.join("a.txt").display(), dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    assert_eq!(view(&d)["attachments"], json!([]));
+    assert!(d["active"].to_string().contains("a.txt"), "{}", d["active"]);
+}
+
+#[test]
+fn files_dragged_from_the_explorer_onto_the_chat_are_attached() {
+    let e = claude_env();
+    ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
+    let l = state(&e, "layout.json");
+    let ex = l["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.explorer").unwrap()["state"].clone();
+    let rows = &ex["rowsRect"];
+    let rh = ex["rowH"].as_f64().unwrap();
+    let rx = rows[0].as_f64().unwrap() + 40.0;
+    let row = |i: f64| rows[1].as_f64().unwrap() + rh * i + rh / 2.0;
+    let (ax, ay) = center(&l["rects"]["aux"]);
+    // rows: src/ (folders first; the press expands it), then its main.rs
+    let drag = |i: f64, name: &str| format!("mousedown {rx} {}\nmousemove {} {}\nmousemove {ax} {ay}\n{}mouseup {ax} {ay}\nsettle\n", row(i), rx + 20.0, row(i), dump(&e, name));
+    let s = format!("{OPEN_CLAUDE}{}{}{}{SUBMIT}", drag(0.0, "over1.json"), drag(1.0, "over2.json"), dump(&e, "end.json"));
+    ok(&e, &s);
+    assert_eq!(view(&state(&e, "over1.json"))["dropHover"], true, "the drop target shows while dragging over the chat");
+    let end = state(&e, "end.json");
+    let kinds = view(&end)["attachmentKinds"].as_array().unwrap().clone();
+    let labels: Vec<&str> = kinds.iter().map(|k| k["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["src/", "main.rs"], "{kinds:?}");
+    assert_eq!(view(&end)["dropHover"], false);
+    let all = serde_json::to_string(&user_messages(&e)[0]["message"]["content"]).unwrap();
+    assert!(all.contains(&format!("@{}", e.ws.join("src").display())) && all.contains(&format!("@{}", e.ws.join("src/main.rs").display())), "{all}");
+}
+
+#[test]
+fn a_pasted_image_is_attached_and_sent_and_the_size_is_capped() {
+    let e = claude_env();
+    let img = png(&e.root.join("clip.png"));
+    std::fs::write(e.root.join("big.png"), vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}clipboard-image {}\nkey ctrl+v\nsettle\n{}clipboard-image {}\nkey ctrl+v\nsettle\n{}clipboard-image none\n{SUBMIT}",
+        e.root.join("clip.png").display(),
+        dump(&e, "pasted.json"),
+        e.root.join("big.png").display(),
+        dump(&e, "big.json")
+    );
+    ok(&e, &s);
+    let p = state(&e, "pasted.json");
+    assert_eq!(view(&p)["attachments"], json!(["Pasted image 1.png"]));
+    assert_eq!(view(&p)["input"], "", "no text was pasted");
+    let b = state(&e, "big.json");
+    assert_eq!(view(&b)["attachments"], json!(["Pasted image 1.png"]), "the big one was not attached");
+    assert!(b["agent"]["extras"].to_string().contains("at most 5.0 MB"), "{}", b["agent"]["extras"]);
+    let content = user_messages(&e)[0]["message"]["content"].clone();
+    let image = content.as_array().unwrap().iter().find(|b| b["type"] == "image").cloned().unwrap();
+    assert_eq!(image["source"]["data"].as_str().unwrap().len(), img.len().div_ceil(3) * 4);
+    // never written into the folder
+    let names: Vec<String> = std::fs::read_dir(&e.ws).unwrap().flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.contains("Pasted") || n.ends_with(".png")), "{names:?}");
+}
+
+#[test]
+fn codex_gets_an_image_as_a_data_url() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "seen"}]]}).to_string()).unwrap();
+    png(&e.root.join("clip.png"));
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\nclipboard-image {}\nkey ctrl+v\nclipboard-image none\ncmd workbench.action.chat.submit {{\"text\": \"look\"}}\n{}",
+        e.root.join("clip.png").display(),
+        turn_done(0)
+    );
+    ok(&e, &s);
+    let log = std::fs::read_to_string(bin.join("codex.log")).unwrap();
+    let start: Value = log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["method"] == "turn/start").unwrap();
+    let input = start["params"]["input"].as_array().unwrap();
+    let img = input.iter().find(|i| i["type"] == "image").unwrap_or_else(|| panic!("{input:?}"));
+    assert!(img["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"), "{img}");
+}
+
+/// A WSL window: a `\\wsl.localhost\<distro>\…` path becomes the distribution's path;
+/// another Windows path is a file the agent cannot see (refused with a message). Locally the
+/// same strings are no paths of this machine and are refused or attached as given.
+#[test]
+fn wsl_paths_dropped_on_the_chat() {
+    let e = claude_env();
+    ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
+    let (x, y) = center(&state(&e, "layout.json")["rects"]["aux"]);
+    let unc = format!("\\\\wsl.localhost\\Ubuntu{}", e.ws.join("a.txt").display().to_string().replace('/', "\\"));
+    let s = format!("{OPEN_CLAUDE}move {x} {y}\ndrop {unc} C:\\Users\\me\\notes.docx\nsettle\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    if remote() {
+        let kinds = view(&d)["attachmentKinds"].as_array().unwrap().clone();
+        assert_eq!(kinds.len(), 1, "{kinds:?}");
+        assert_eq!(kinds[0]["path"], e.ws.join("a.txt").display().to_string(), "translated to the distribution's path");
+        assert_eq!(kinds[0]["outside"], false);
+        assert!(d["agent"]["extras"].to_string().contains("the agent runs in Ubuntu and cannot see C:"), "{}", d["agent"]["extras"]);
+    } else {
+        assert!(!view(&d)["attachmentKinds"].to_string().contains("wsl.localhost") || view(&d)["attachmentKinds"].to_string().contains("outside"), "{}", view(&d));
+    }
+}
+
+/// Screenshot (run manually): chips with a thumbnail and an outside-the-folder file.
+#[test]
+#[ignore]
+fn screenshot_chips() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-agent-shots".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = claude_env();
+    let outside = e.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("notes.txt"), "n\n").unwrap();
+    // a larger picture for the thumbnail
+    let mut px = Vec::new();
+    for y in 0..120u32 {
+        for x in 0..160u32 {
+            px.extend([(x * 255 / 160) as u8, (y * 255 / 120) as u8, 180, 255]);
+        }
+    }
+    std::fs::write(e.root.join("clip.png"), ferrum_gfx::clipimage::encode_png(160, 120, &px).unwrap()).unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}move 1230 400\ndrop {} {} {}\nclipboard-image {}\nkey ctrl+v\nclipboard-image none\nwait 400\nshot {}\n",
+        e.ws.join("a.txt").display(),
+        e.ws.join("src").display(),
+        outside.join("notes.txt").display(),
+        e.root.join("clip.png").display(),
+        dir.join("attach-chips.png").display()
+    );
+    let script_path = e.root.join("shots.txt");
+    std::fs::write(&script_path, s).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .args(["--size", "1400x860", "--script"])
+        .arg(&script_path)
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}

@@ -253,6 +253,11 @@ impl Clipboard {
         }
     }
 
+    /// The image on the clipboard (`crate::clipimage`), bounded in time and size.
+    pub(crate) fn image(&mut self) -> Option<crate::clipimage::ClipImage> {
+        crate::clipimage::read(self.system)
+    }
+
     pub(crate) fn set(&mut self, text: String) {
         self.local = Some(text.clone());
         if let Some(w) = self.worker()

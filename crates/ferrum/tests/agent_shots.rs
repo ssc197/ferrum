@@ -163,3 +163,44 @@ fn agent_screenshots() {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// Auto mode: the mode picker open, a card with the mode buttons,
+/// the one-time Auto confirmation. With the fake `claude` (Ferrum's native bridge).
+#[test]
+#[ignore]
+fn auto_mode_screenshots() {
+    let dir = out_dir();
+    let ask = json!({"ask": {"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"te","input":{"file_path":"$ROOT/src/main.rs","old_string":"hello","new_string":"hello, world"}},
+        "id": "r1", "allow": [{"text": "Updated the greeting."}], "deny": [{"text": "refused"}]});
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": "Default Dark Modern"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
+    std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "Hello."}], [ask]]}).to_string().replace("$ROOT", &e.ws.to_string_lossy())).unwrap();
+    std::fs::create_dir_all(e.ws.join("src")).unwrap();
+    std::fs::write(e.ws.join("src/main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"hi\"}}\nwait-for 20000 /agent/conns/0/turns/0/running == false\n\
+         cmd workbench.action.chat.selectMode\nwait-for 5000 /quickInput != null\nwait 300\nshot {}\nkey escape\n\
+         cmd workbench.action.chat.submit {{\"text\": \"Make the greeting friendlier\"}}\nwait-for 15000 /agent/cards >= 1\nwait 600\nshot {}\n\
+         cmd agent.test.cardMode {{\"id\": 1, \"action\": \"auto\"}}\nwait-for 15000 /modal != null\nwait 600\nshot {}\nkey escape\n",
+        dir.join("auto-mode-picker.png").display(),
+        dir.join("auto-mode-card.png").display(),
+        dir.join("auto-mode-confirm.png").display()
+    );
+    let script_path = e.root.join("shots.txt");
+    std::fs::write(&script_path, s).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--size")
+        .arg("1400x860")
+        .arg("--script")
+        .arg(&script_path)
+        .arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}

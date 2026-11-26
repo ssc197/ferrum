@@ -77,6 +77,7 @@ fn sh(t: &T, code: &str, gate: Option<AgentGateW>) -> OpenAgentChild {
         // protocol 6: every spawn carries the gate (an empty folder's scan passes)
         gate: gate.or_else(|| Some(AgentGateW { tag: "test".into(), accepted: None, once: false, decision: 0 })),
         host: 0,
+        user_modes: Vec::new(),
     }
 }
 

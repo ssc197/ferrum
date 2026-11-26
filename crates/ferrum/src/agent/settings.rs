@@ -22,6 +22,9 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.inlineChat.agent",
     "ferrum.agent.claude",
     "ferrum.agent.claude.allowPersistentRules",
+    "ferrum.agent.claude.defaultMode",
+    "ferrum.agent.codex.defaultMode",
+    "ferrum.agent.autoModeAccepted",
     "ferrum.agent.codex.transport",
     "ferrum.agent.mcp",
 ];
@@ -58,11 +61,19 @@ pub struct AgentSettings {
     /// `ferrum.agent.claude.allowPersistentRules` (user layer only, default false): keep an
     /// "Always allow" rule the CLI would save beyond the session.
     pub claude_allow_persistent_rules: bool,
+    /// `ferrum.agent.claude.defaultMode` / `ferrum.agent.codex.defaultMode` (user layer
+    /// only): the mode new chats start in (`ask`, `auto-edit`, `auto`, `plan` /
+    /// `read-only`, `ask`, `auto-edit`, `auto-sandboxed`; default `ask`). A per-folder
+    /// override lives in user state (`modes::folder_mode`), never in workspace settings.
+    pub claude_default_mode: Option<String>,
+    pub codex_default_mode: Option<String>,
+    /// `ferrum.agent.autoModeAccepted`: the user confirmed the one-time Auto explanation.
+    pub auto_mode_accepted: bool,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), default_chosen: false, raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false }
+        AgentSettings { enabled: true, default_agent: "claude-code".into(), default_chosen: false, raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false, claude_default_mode: None, codex_default_mode: None, auto_mode_accepted: false }
     }
 }
 
@@ -89,6 +100,10 @@ impl AgentSettings {
         out.claude_transport = get("ferrum.agent.claude.transport").and_then(|v| v.as_str().map(str::to_string));
         out.claude_project_settings = get("ferrum.agent.claude.projectSettings").and_then(|v| v.as_bool()).unwrap_or(false);
         out.claude_allow_persistent_rules = get("ferrum.agent.claude.allowPersistentRules").and_then(|v| v.as_bool()).unwrap_or(false);
+        let short = |k: &str| get(k).and_then(|v| v.as_str().map(str::to_string)).filter(|v| !v.is_empty() && v.len() <= 32);
+        out.claude_default_mode = short("ferrum.agent.claude.defaultMode");
+        out.codex_default_mode = short("ferrum.agent.codex.defaultMode");
+        out.auto_mode_accepted = get("ferrum.agent.autoModeAccepted").and_then(|v| v.as_bool()).unwrap_or(false);
         out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
         out
     }
@@ -101,6 +116,17 @@ impl AgentSettings {
     /// Per-agent `mode` override (`ferrum.agent.agents.<id>.mode`).
     pub fn mode_for(&self, id: &str) -> Option<String> {
         self.raw.get("agents").and_then(|a| a.get(id)).and_then(|a| a.get("mode")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    /// The mode of new chats from the user's default-mode setting, as the agent's mode id
+    /// (`None`: not set or not a mode of that agent).
+    pub fn default_mode(&self, id: &str) -> Option<String> {
+        let v = match id {
+            "claude-code" => self.claude_default_mode.as_deref()?,
+            "codex" => self.codex_default_mode.as_deref()?,
+            _ => return None,
+        };
+        super::modes::setting_to_id(id, v).map(str::to_string)
     }
 
     /// Per-agent `model` (`ferrum.agent.agents.<id>.model`): a config option value.
@@ -123,7 +149,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), settings: Default::default() }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), settings: Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {
@@ -142,5 +168,33 @@ mod tests {
         }
         assert!(crate::trust::is_restricted_key("ferrum.agent.agents.codex.mode"));
         assert!(crate::trust::is_restricted_key("ferrum.agent"));
+    }
+
+    #[test]
+    fn default_modes_come_from_the_user_layer_only() {
+        let dir = std::env::temp_dir().join(format!("ferrum-modes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        let user = dir.join("user.json");
+        std::fs::write(&user, r#"{"ferrum.agent.claude.defaultMode": "auto", "ferrum.agent.codex.defaultMode": "auto-sandboxed", "ferrum.agent.autoModeAccepted": true}"#).unwrap();
+        // the workspace sets every key: never read
+        std::fs::write(dir.join(".vscode/settings.json"), r#"{"ferrum.agent.claude.defaultMode": "plan", "ferrum.agent.codex.defaultMode": "read-only", "ferrum.agent.autoModeAccepted": false}"#).unwrap();
+        let mut s = Settings::load(user.clone(), Some(&dir));
+        let a = AgentSettings::from_user(&s);
+        assert_eq!(a.default_mode("claude-code").as_deref(), Some("auto"));
+        assert_eq!(a.default_mode("codex").as_deref(), Some("auto-sandboxed"));
+        assert!(a.auto_mode_accepted);
+        // the user's own `ask` maps to Claude Code's asking mode id
+        std::fs::write(&user, r#"{"ferrum.agent.claude.defaultMode": "ask", "ferrum.agent.codex.defaultMode": "bogus"}"#).unwrap();
+        std::fs::write(dir.join(".vscode/settings.json"), r#"{"ferrum.agent.claude.defaultMode": "auto", "ferrum.agent.autoModeAccepted": true}"#).unwrap();
+        s = Settings::load(user.clone(), Some(&dir));
+        let a = AgentSettings::from_user(&s);
+        assert_eq!(a.default_mode("claude-code").as_deref(), Some("default"));
+        assert_eq!(a.default_mode("codex"), None);
+        assert!(!a.auto_mode_accepted);
+        // a workspace can set none of them (restricted keys; this module never reads it)
+        for k in ["ferrum.agent.claude.defaultMode", "ferrum.agent.codex.defaultMode", "ferrum.agent.autoModeAccepted", "ferrum.agent.claude.allowBypassPermissions"] {
+            assert!(crate::trust::is_restricted_key(k), "{k}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -190,10 +190,38 @@ pub struct Message {
     pub attachments: Vec<super::chat::Attachment>,
 }
 
+/// A message the user sent while the agent was busy (a turn running, or another message on
+/// its way): it waits here, under the transcript, and is sent when the turn before it ends
+/// normally (FIFO). Like Claude Code's own UI and VS Code's chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queued {
+    pub key: u64,
+    pub agent: String,
+    /// The chat it was queued in (`None`: no chat existed yet); never sent to another.
+    pub session: Option<String>,
+    pub text: String,
+    pub blocks: Vec<Value>,
+    pub attachments: Vec<super::chat::Attachment>,
+    /// It waits for the user: why (the turn before it failed / was stopped, the agent
+    /// stopped, the message before it was not sent). Not sent automatically.
+    pub paused: Option<String>,
+    /// "Send Now": the agent is being asked to take it into the running turn.
+    pub steering: bool,
+    /// "Send Now" fell back to Stop: it goes first when the turn ends, whatever the end.
+    pub after_stop: bool,
+}
+
 #[derive(Default)]
 pub struct Outbox {
     pub machine: Machine,
     pub message: Option<Message>,
+    /// Messages waiting for the running turn (see [`Queued`]).
+    pub queued: Vec<Queued>,
+    pub next_key: u64,
+    /// Messages delivered into a running turn ("Send Now", tests, diagnostics).
+    pub steered: u64,
+    /// Queued messages sent when the turn before them ended.
+    pub dispatched: u64,
     /// A message to put back into the input box (the chat view takes it at its next paint
     /// or event; set here because the view may be busy).
     pub restore: Option<(String, Vec<super::chat::Attachment>)>,
@@ -226,18 +254,187 @@ pub fn abandon(wb: &mut Workbench) {
     wb.agent.chat_dirty = true;
 }
 
-/// May the user send a message to `agent` now? `Err`: why not, in plain words (the text
-/// stays in the input box).
-pub fn allowed(wb: &Workbench, agent: &str) -> Result<(), String> {
-    if wb.agent.send.phase().holds_message() {
-        return Err(BUSY.into());
+/// Is `agent` busy for a new message: a turn of its chat runs, or a message is on its way?
+/// Then a new message is QUEUED ([`enqueue`]), never refused.
+pub fn busy(wb: &Workbench, agent: &str) -> bool {
+    wb.agent.send.phase().holds_message() || turn_running(wb, agent)
+}
+
+/// A turn of `agent`'s current chat runs.
+pub fn turn_running(wb: &Workbench, agent: &str) -> bool {
+    wb.agent.conns.get(agent).is_some_and(|c| c.rt.as_ref().zip(c.session.as_ref()).is_some_and(|(rt, s)| rt.running_turn().is_some_and(|t| &t.session == s)))
+}
+
+// ---------------------------------------------------------------- the queue
+
+/// The message waits until the turn before it ends: shown under the transcript.
+pub fn enqueue(wb: &mut Workbench, m: Message) {
+    let session = wb.agent.conns.get(&m.agent).and_then(|c| c.session.clone());
+    let s = &mut wb.agent.send;
+    s.next_key += 1;
+    let key = s.next_key;
+    s.queued.push(Queued { key, agent: m.agent, session, text: m.text, blocks: m.blocks, attachments: m.attachments, paused: None, steering: false, after_stop: false });
+    wb.agent.chat_dirty = true;
+}
+
+/// The queued messages of `agent`'s current chat, in order.
+pub fn queued_for<'a>(wb: &'a Workbench, agent: &str) -> impl Iterator<Item = &'a Queued> + 'a {
+    let agent = agent.to_string();
+    wb.agent.send.queued.iter().filter(move |q| q.agent == agent)
+}
+
+/// The turn of `agent` ended: `ok` = it ended normally (then the next message goes, at the
+/// next [`pump`]); otherwise every queued message waits for the user with `why`, except
+/// one "Send Now" sent after Stop.
+pub fn turn_ended(wb: &mut Workbench, agent: &str, ok: bool, why: &str) {
+    if ok {
+        return;
     }
-    let name = wb.agent.display_name(agent);
-    let busy = wb.agent.conns.get(agent).is_some_and(|c| c.rt.as_ref().zip(c.session.as_ref()).is_some_and(|(rt, s)| rt.running_turn().is_some_and(|t| &t.session == s)));
-    if busy {
-        return Err(format!("{name} is still working on your previous message. Press Stop first, or send this one when it is done."));
+    for q in wb.agent.send.queued.iter_mut().filter(|q| q.agent == agent && !q.after_stop && q.paused.is_none()) {
+        q.paused = Some(why.to_string());
     }
-    Ok(())
+    wb.agent.chat_dirty = true;
+}
+
+/// Every queued message of `agent` waits for the user (the agent stopped, the message
+/// before them was not sent).
+pub fn pause_all(wb: &mut Workbench, agent: &str, why: &str) {
+    for q in wb.agent.send.queued.iter_mut().filter(|q| q.agent == agent) {
+        q.paused.get_or_insert_with(|| why.to_string());
+        q.after_stop = false;
+        q.steering = false;
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// The queue is dropped (folder switch, trust change, agents stopped): the user is told.
+pub fn drop_queue(wb: &mut Workbench, why: &str) {
+    let n = wb.agent.send.queued.len();
+    if n == 0 {
+        return;
+    }
+    wb.agent.send.queued.clear();
+    wb.notify(crate::notify::Level::Warning, &format!("{n} queued message{} not sent: {why}.", if n == 1 { " was" } else { "s were" }));
+    wb.agent.chat_dirty = true;
+}
+
+/// Send the next queued message when nothing is in the way (every agent wake; cheap):
+/// the first message of the selected agent that does not wait for the user, in the chat
+/// it was queued in. A message queued in another chat (the user started a new one or
+/// switched chats) is dropped with a notice, never sent there.
+pub fn pump(wb: &mut Workbench) {
+    let agent = wb.agent.selected.clone();
+    if wb.agent.send.queued.is_empty() || busy(wb, &agent) {
+        return;
+    }
+    let current = wb.agent.conns.get(&agent).and_then(|c| c.session.clone());
+    let (stale, keep): (Vec<Queued>, Vec<Queued>) =
+        std::mem::take(&mut wb.agent.send.queued).into_iter().partition(|q| q.agent == agent && q.session.is_some() && current.is_some() && q.session != current);
+    wb.agent.send.queued = keep;
+    if !stale.is_empty() {
+        let n = stale.len();
+        super::push_extra(wb, &agent, Extra::Notice(format!("{n} queued message{} not sent: the chat changed.", if n == 1 { " was" } else { "s were" })));
+    }
+    let Some(i) = wb.agent.send.queued.iter().position(|q| q.agent == agent && (q.paused.is_none() || q.after_stop) && !q.steering) else { return };
+    let q = wb.agent.send.queued.remove(i);
+    dispatch(wb, q);
+}
+
+/// Send `q` now through the normal path (gate, start, session, prompt) in the mode the
+/// chat is in NOW. A failure puts it back, waiting for the user.
+fn dispatch(wb: &mut Workbench, q: Queued) {
+    wb.agent.send.dispatched += 1;
+    if let Err(e) = super::send_message(wb, &q.agent, &q.text, q.blocks.clone(), q.attachments.clone()) {
+        let mut q = q;
+        q.paused = Some(e);
+        q.after_stop = false;
+        wb.agent.send.queued.insert(0, q);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// The user's actions on a queued message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueueAction {
+    /// Back into the input box (removed from the queue).
+    Edit,
+    Remove,
+    /// A message waiting for the user: queue it again (sent when nothing is in the way).
+    Send,
+    /// Into the running turn where the agent supports it; otherwise Stop, then send.
+    SendNow,
+}
+
+pub fn act(wb: &mut Workbench, key: u64, a: QueueAction) {
+    let Some(i) = wb.agent.send.queued.iter().position(|q| q.key == key) else { return };
+    match a {
+        QueueAction::Edit => {
+            let q = wb.agent.send.queued.remove(i);
+            wb.agent.send.restore = Some((q.text, q.attachments));
+            wb.agent.send.restored += 1;
+        }
+        QueueAction::Remove => {
+            wb.agent.send.queued.remove(i);
+        }
+        QueueAction::Send => {
+            let mut q = wb.agent.send.queued.remove(i);
+            q.paused = None;
+            // before the others: the user asked for this one
+            wb.agent.send.queued.insert(0, q);
+            pump(wb);
+        }
+        QueueAction::SendNow => send_now(wb, i),
+    }
+    wb.agent.chat_dirty = true;
+}
+
+fn send_now(wb: &mut Workbench, i: usize) {
+    let mut q = wb.agent.send.queued.remove(i);
+    q.paused = None;
+    let agent = q.agent.clone();
+    if !busy(wb, &agent) {
+        return dispatch(wb, q);
+    }
+    let session = wb.agent.conns.get(&agent).and_then(|c| c.session.clone());
+    if turn_running(wb, &agent) && !wb.agent.send.phase().holds_message() && session.is_some() && q.session == session {
+        let sid = session.unwrap_or_default();
+        let (text, blocks, key) = (q.text.clone(), q.blocks.clone(), q.key);
+        let r = super::with_rt(wb, &agent, |rt, _| rt.steer(&sid, &text, blocks, key));
+        if matches!(r, Some(Ok(()))) {
+            q.steering = true;
+            wb.agent.send.queued.insert(0, q);
+            return;
+        }
+    }
+    // no steering here: Stop, then this message first
+    q.after_stop = true;
+    wb.agent.send.queued.insert(0, q);
+    if turn_running(wb, &agent) {
+        super::cancel(wb);
+    }
+}
+
+/// The agent's answer to a "Send Now" steering request.
+pub fn steered(wb: &mut Workbench, key: u64, result: Result<(), String>) {
+    let Some(i) = wb.agent.send.queued.iter().position(|q| q.key == key) else { return };
+    match result {
+        Ok(()) => {
+            wb.agent.send.queued.remove(i);
+            wb.agent.send.steered += 1;
+        }
+        Err(e) => {
+            // the agent cannot take it into the running turn: Stop, then send it first
+            log::info!("chat: steering refused ({e}); stopping the turn and sending the message after it");
+            let mut q = wb.agent.send.queued.remove(i);
+            q.steering = false;
+            q.after_stop = true;
+            wb.agent.send.queued.insert(0, q);
+            if turn_running(wb, &wb.agent.selected.clone()) {
+                super::cancel(wb);
+            }
+        }
+    }
+    wb.agent.chat_dirty = true;
 }
 
 /// The user sent `message`: it is taken (`false`: refused, another one is on its way).
@@ -260,6 +457,8 @@ pub fn on(wb: &mut Workbench, ev: Event, notice: Option<String>) -> Effect {
         Effect::Restore => {
             if let Some(m) = wb.agent.send.message.take() {
                 clear_transport(wb, &m.agent);
+                // what was queued after it is not sent on its own now
+                pause_all(wb, &m.agent, "The message before it was not sent");
                 if let Some(n) = notice {
                     super::push_extra(wb, &m.agent, Extra::Notice(n));
                 }
@@ -378,6 +577,9 @@ pub fn dump(wb: &Workbench) -> Value {
         "restorePending": s.restore.as_ref().map(|r| r.0.clone()),
         "restored": s.restored,
         "lost": s.lost,
+        "queued": s.queued.iter().map(|q| json!({"key": q.key, "agent": q.agent, "text": q.text, "paused": q.paused, "steering": q.steering, "afterStop": q.after_stop, "attachments": q.attachments.len()})).collect::<Vec<_>>(),
+        "steered": s.steered,
+        "dispatched": s.dispatched,
         "facts": { "gateBusy": f.gate_busy, "starting": f.starting, "promptWaiting": f.prompt_waiting, "turnRunning": f.turn_running },
     })
 }

@@ -100,6 +100,7 @@ fn open(t: &T, name: &str, user: bool, args: &[&str], gate: Option<AgentGateW>) 
         trusted: true,
         gate,
         host: 0,
+        user_modes: Vec::new(),
     }
 }
 
@@ -152,6 +153,35 @@ fn the_forbidden_permission_flags_are_refused_on_the_server() {
     assert!(!marker.exists(), "nothing ran");
     // the bridge's own arguments pass
     assert!(run(&h, open(&t, "claude", false, &["--permission-mode", "default", "-p", "x"], empty_gate())).is_ok());
+    drop(h);
+    t.e.finish();
+}
+
+/// Protocol 10: `--permission-mode auto` passes only when the request carries the user's
+/// choice of it; the choice never lets `bypassPermissions`, `dontAsk` or a skip flag pass.
+#[test]
+fn permission_mode_auto_needs_the_users_choice() {
+    let t = setup();
+    let marker = t.base.join("ran");
+    script(&t.bin.join("claude"), &format!("echo \"$@\" >> {}", marker.display()));
+    let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
+    for args in [&["--permission-mode", "auto", "-p", "x"][..], &["--permission-mode=auto"]] {
+        let r = run(&h, open(&t, "claude", false, args, empty_gate()));
+        assert!(r.as_ref().is_err_and(|e| e.contains("auto")), "without the choice: {args:?}: {r:?}");
+    }
+    assert!(!marker.exists(), "nothing ran without the choice");
+    let chosen = |args: &[&str], modes: &[&str]| {
+        let mut o = open(&t, "claude", false, args, empty_gate());
+        o.user_modes = modes.iter().map(|m| m.to_string()).collect();
+        run(&h, o)
+    };
+    for args in [&["--permission-mode", "bypassPermissions"][..], &["--permission-mode=dontAsk"], &["--dangerously-skip-permissions"], &["-s", "danger-full-access"]] {
+        let r = chosen(args, &["auto", "bypassPermissions", "dontAsk", "danger-full-access"]);
+        assert!(r.as_ref().is_err_and(|e| e.contains("is never passed to an agent")), "{args:?}: {r:?}");
+    }
+    assert!(!marker.exists(), "nothing ran");
+    assert!(chosen(&["--permission-mode", "auto", "-p", "x"], &["auto"]).is_ok());
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("--permission-mode auto"));
     drop(h);
     t.e.finish();
 }

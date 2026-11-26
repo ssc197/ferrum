@@ -71,6 +71,7 @@ fn spec(e: &Env, r: Routine, bridge: BridgeKind, script: Value) -> RunSpec {
             cwd: e.root.clone(),
             target: SpawnTarget::Local,
             reaper: None,
+            chosen_modes: Vec::new(),
         },
         bridge,
         options,
@@ -143,6 +144,28 @@ fn codex_read_only_run_denies_an_edit() {
     assert_eq!(out.denied.len(), 1, "{:?}", out.denied);
     assert_eq!(std::fs::read_to_string(e.root.join("a.txt")).unwrap(), "hello world\n", "the denied edit did not happen");
     assert!(out.transcript.contains("Could not edit"));
+}
+
+#[test]
+fn the_users_auto_modes_run_and_what_still_asks_is_denied() {
+    // Claude Code's auto: the prompt goes in `auto` as the agent reports it
+    let e = env();
+    let turn = json!([
+        {"ask": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_b2", "input": {"command": "rm -rf build", "description": "Clean"}}, "id": "rb2", "deny": [{"text": "Not cleaned."}]},
+        {"text": "Done in auto."}
+    ]);
+    let out = run(spec(&e, routine(AgentKind::Claude, "auto"), BridgeKind::Claude, json!({"turns": [turn]})), &AtomicBool::new(false));
+    assert_eq!(out.status, Some(RunStatus::Completed), "{out:?}");
+    assert_eq!(out.denied.len(), 1, "{:?}", out.denied);
+    let l = log(&e.log);
+    let launched_auto = l.iter().filter_map(|v| v.get("argv").and_then(Value::as_array)).any(|a| a.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "auto"));
+    let switched = l.iter().filter_map(|v| v.get("in")).any(|v| v["request"]["subtype"] == "set_permission_mode" && v["request"]["mode"] == "auto");
+    assert!(launched_auto || switched, "the user's auto: {l:?}");
+    // Codex's Auto (sandboxed)
+    let e = env();
+    let out = run(spec(&e, routine(AgentKind::Codex, "auto-sandboxed"), BridgeKind::Codex, json!({"turns": [[{"text": "Sandboxed."}]]})), &AtomicBool::new(false));
+    assert_eq!(out.status, Some(RunStatus::Completed), "{out:?}");
+    assert!(out.transcript.contains("Sandboxed."));
 }
 
 #[test]

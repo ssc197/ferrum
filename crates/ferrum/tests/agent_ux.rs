@@ -644,10 +644,10 @@ fn c_cancel_in_the_dialog_then_send_again_works() {
     assert_eq!(w["agent"]["send"]["phase"], "gating", "{}", w["agent"]["send"]);
     assert_eq!(w["agent"]["send"]["message"], "first message");
     assert_eq!(w["agent"]["view"]["input"], "");
-    // a second Send then: refused quietly, nothing lost, nothing red
+    // a second Send then: queued behind it, nothing lost, nothing red
     let b = state(&e, "busy.json");
     assert_eq!(b["agent"]["send"]["message"], "first message");
-    assert!(extras(&b).contains("Notice(\\\"Your previous message is still being sent. This one stays in the message box.\\\")"), "{}", extras(&b));
+    assert_eq!(b["agent"]["send"]["queued"][0]["text"], "second message", "{}", b["agent"]["send"]);
     assert!(!extras(&b).contains("Error("), "{}", extras(&b));
     // Cancel: idle, the message back in the input, a plain notice, no agent
     let c = state(&e, "cancel.json");
@@ -658,6 +658,8 @@ fn c_cancel_in_the_dialog_then_send_again_works() {
     assert_eq!(c["agent"]["conns"], json!([]));
     assert!(extras(&c).contains("Claude Code was not started: you chose Cancel. Your message was not sent and is back in the message box."), "{}", extras(&c));
     assert_eq!(c["agent"]["send"]["facts"], json!({"gateBusy": false, "starting": false, "promptWaiting": false, "turnRunning": false}));
+    // the queued second message was not sent with it: it waits for the user
+    assert!(c["agent"]["send"]["queued"][0]["paused"].as_str().is_some_and(|p| p.contains("not sent")), "{}", c["agent"]["send"]);
     // Enter again: the dialog again (a fresh scan), not "still preparing"
     let a = state(&e, "again.json");
     assert_eq!(a["agent"]["gate"]["dialogs"], 2);

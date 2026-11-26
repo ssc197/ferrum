@@ -49,6 +49,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
         cwd: root.clone(),
         target: SpawnTarget::Local,
         reaper: None,
+        chosen_modes: Vec::new(),
     };
     let transport = bridge::spawn_native(BridgeKind::Codex, &spec, &BridgeOptions::default(), conn_cfg.max_message_bytes).unwrap();
     let wakes = Arc::new(AtomicU64::new(0));
@@ -113,7 +114,7 @@ fn prompt_streams_text_thoughts_plan_usage() {
     eprintln!("spawn to session ready: {:?}", t0.elapsed());
     let s = h.rt.session(&sid).unwrap();
     assert_eq!(s.mode.as_deref(), Some("ask"));
-    assert_eq!(s.modes, vec!["read-only", "ask", "auto-edit"]);
+    assert_eq!(s.modes, vec!["read-only", "ask", "auto-edit", "auto-sandboxed"]);
     assert_eq!(h.rt.init().unwrap().version.as_deref(), Some("0.145.0"));
     h.rt.prompt_with(&sid, "hi", vec![json!({"type": "resource", "resource": {"uri": "file:///w/a.rs", "mimeType": "text/plain", "text": "fn a() {}"}})]).unwrap();
     match h.turn_end() {
@@ -394,6 +395,7 @@ fn launch_args_are_the_bridges() {
         cwd: "/w".into(),
         target: SpawnTarget::Local,
         reaper: None,
+        chosen_modes: Vec::new(),
     };
     let s = bridge::native_spawn_spec(BridgeKind::Codex, spec);
     assert_eq!(s.args, vec![std::ffi::OsString::from("app-server")]);

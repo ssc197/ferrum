@@ -64,10 +64,12 @@ pub fn unattended_modes(agent: AgentKind) -> &'static [(&'static str, &'static s
         AgentKind::Claude => &[
             ("plan", "Plan", "reads and plans; edits nothing (Claude Code's plan mode)"),
             ("acceptEdits", "Auto-edit", "edits files in the folder without asking; commands that would ask are denied"),
+            ("auto", "Auto", "Claude Code's auto mode: its safety check approves what it judges safe; what would ask is denied"),
         ],
         AgentKind::Codex => &[
             ("read-only", "Read-only", "reads and runs read-only commands; edits are denied"),
             ("auto-edit", "Auto-edit", "edits in the folder and runs sandboxed commands; leaving the sandbox is denied"),
+            ("auto-sandboxed", "Auto (sandboxed)", "never asks: edits and commands inside the sandbox (no network); what it blocks fails"),
         ],
     }
 }
@@ -78,7 +80,9 @@ pub fn mode_label(agent: AgentKind, mode: &str) -> String {
 
 /// Is `mode` one a routine may run in (never Ask, never a bypass mode)?
 pub fn is_unattended_mode(agent: AgentKind, mode: &str) -> bool {
-    unattended_modes(agent).iter().any(|m| m.0 == mode) && !crate::launchguard::FORBIDDEN_MODES.contains(&mode)
+    // Claude Code's `auto` only as the user's own choice for this routine (the bridge passes
+    // it as a chosen mode); every other forbidden mode never
+    unattended_modes(agent).iter().any(|m| m.0 == mode) && (!crate::launchguard::FORBIDDEN_MODES.contains(&mode) || crate::launchguard::USER_CHOOSABLE_MODES.contains(&mode))
 }
 
 /// Where a routine runs.
@@ -228,9 +232,12 @@ mod tests {
         assert!(valid_id(&new_id(1)));
         assert!(!valid_id("r../../etc/pa"));
         assert!(is_unattended_mode(AgentKind::Claude, "plan"));
-        for m in ["default", "manual", "bypassPermissions", "dontAsk", "auto", "ask", "danger-full-access"] {
+        for m in ["default", "manual", "bypassPermissions", "dontAsk", "ask", "danger-full-access"] {
             assert!(!is_unattended_mode(AgentKind::Claude, m) && !is_unattended_mode(AgentKind::Codex, m), "{m}");
         }
+        // the user's Auto, per agent (Claude Code's own `auto` is a user-choosable mode)
+        assert!(is_unattended_mode(AgentKind::Claude, "auto") && !is_unattended_mode(AgentKind::Codex, "auto"));
+        assert!(is_unattended_mode(AgentKind::Codex, "auto-sandboxed") && !is_unattended_mode(AgentKind::Claude, "auto-sandboxed"));
         let mut l = r.clone();
         l.place = Where::Local;
         l.mode = "ask".into();

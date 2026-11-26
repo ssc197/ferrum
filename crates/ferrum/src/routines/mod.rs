@@ -6,7 +6,7 @@
 //!   ([`headless`]): the same code path as a run the OS scheduler starts, with the same
 //!   rules, and nothing of it on the UI thread (a thread waits for the child's exit and
 //!   wakes the window). A routine of a folder in a WSL distribution runs through the Ferrum
-//!   server there (`AgentRoutine`, protocol 10) from a WSL window of that folder.
+//!   server there (`AgentRoutine`, protocol 11) from a WSL window of that folder.
 //! * **One timer.** [`Routines::armed`] is the one time the scheduler waits for: the next
 //!   time of any enabled routine, on the WALL clock (`ferrum_platform::walltimer`: a timerfd
 //!   on `CLOCK_REALTIME` / a Windows absolute waitable timer, on its own thread that blocks

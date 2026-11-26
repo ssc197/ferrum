@@ -608,7 +608,7 @@ impl Spawner for RemoteSpawner {
         // ACP adapters need, never a loader / start-up variable
         let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).filter(|(k, _)| ferrum_agent::launchguard::env_allowed(k)).collect();
         let argv: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        if let Some(bad) = ferrum_agent::launchguard::forbidden_in(&argv) {
+        if let Some(bad) = ferrum_agent::launchguard::forbidden_in_with(&argv, &spec.chosen_modes) {
             return Err(fail(format!("refused: `{bad}` is never passed to an agent")));
         }
         // The decision goes WITH the spawn: the server scans, compares and spawns in one step.
@@ -628,6 +628,8 @@ impl Spawner for RemoteSpawner {
             gate: ticket,
             // set by `RemoteAgentHost::spawn` (its own channel)
             host: 0,
+            // the user's Auto (the server lets `--permission-mode auto` pass only then)
+            user_modes: spec.chosen_modes.clone(),
         };
         match a.host.spawn(open, Duration::from_secs(60)) {
             Ok(child) => {

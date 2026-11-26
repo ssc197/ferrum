@@ -29,7 +29,7 @@ use crate::jsonrpc::codes;
 
 /// `codex app-server`.
 pub fn launch(program: &Path) -> LaunchSpec {
-    LaunchSpec { program: program.to_path_buf(), args: vec!["app-server".into()], env: vec![], cwd: None }
+    LaunchSpec { program: program.to_path_buf(), args: vec!["app-server".into()], env: vec![], cwd: None, chosen_modes: Vec::new() }
 }
 
 /// Codex CLI versions this bridge was tested with (inclusive).
@@ -69,9 +69,16 @@ pub enum Mode {
     /// sandbox `workspace-write`, approvalPolicy `on-request`: edits inside the workspace
     /// and sandboxed commands run without asking; leaving the sandbox asks.
     AutoEdit,
+    /// sandbox `workspace-write`, approvalPolicy `never`: Codex edits in the workspace and
+    /// runs commands inside the sandbox WITHOUT ever asking; what the sandbox refuses fails
+    /// and goes back to Codex (`codex --help`: "never: Never ask for user approval Execution
+    /// failures are immediately returned to the model"). No network, no extra writable
+    /// roots. Never `danger-full-access`.
+    AutoSandboxed,
 }
 
-pub const MODES: [Mode; 3] = [Mode::ReadOnly, Mode::Ask, Mode::AutoEdit];
+/// In the picker's order.
+pub const MODES: [Mode; 4] = [Mode::ReadOnly, Mode::Ask, Mode::AutoEdit, Mode::AutoSandboxed];
 
 impl Mode {
     pub fn id(self) -> &'static str {
@@ -79,6 +86,7 @@ impl Mode {
             Mode::ReadOnly => "read-only",
             Mode::Ask => "ask",
             Mode::AutoEdit => "auto-edit",
+            Mode::AutoSandboxed => "auto-sandboxed",
         }
     }
     pub fn parse(s: &str) -> Option<Mode> {
@@ -89,13 +97,15 @@ impl Mode {
             Mode::ReadOnly => "Read-only",
             Mode::Ask => "Ask",
             Mode::AutoEdit => "Auto-edit",
+            Mode::AutoSandboxed => "Auto (sandboxed)",
         }
     }
     pub fn description(self) -> &'static str {
         match self {
-            Mode::ReadOnly => "Codex reads files and runs read-only commands; it asks before any edit or anything outside its read-only sandbox.",
-            Mode::Ask => "Codex asks before every edit and every command it does not know to be read-only (sandbox: workspace write).",
-            Mode::AutoEdit => "Codex edits files in the workspace and runs sandboxed commands without asking; it asks before leaving the sandbox.",
+            Mode::ReadOnly => "Reads files and runs read-only commands; asks before any edit.",
+            Mode::Ask => "Asks before every edit and every command not known to be read-only.",
+            Mode::AutoEdit => "Edits the workspace and runs sandboxed commands without asking; asks before leaving the sandbox.",
+            Mode::AutoSandboxed => "Never asks: edits the workspace and runs commands inside the sandbox (no network); what the sandbox blocks fails.",
         }
     }
     /// `approvalPolicy` (AskForApproval).
@@ -103,13 +113,14 @@ impl Mode {
         match self {
             Mode::ReadOnly | Mode::AutoEdit => "on-request",
             Mode::Ask => "untrusted",
+            Mode::AutoSandboxed => "never",
         }
     }
     /// `sandbox` (SandboxMode) for `thread/start`.
     pub fn sandbox_mode(self) -> &'static str {
         match self {
             Mode::ReadOnly => "read-only",
-            Mode::Ask | Mode::AutoEdit => "workspace-write",
+            Mode::Ask | Mode::AutoEdit | Mode::AutoSandboxed => "workspace-write",
         }
     }
     /// `sandboxPolicy` (SandboxPolicy) for `turn/start`: explicit, so a user or project
@@ -117,7 +128,7 @@ impl Mode {
     pub fn sandbox_policy(self) -> Value {
         match self {
             Mode::ReadOnly => json!({ "type": "readOnly", "networkAccess": false }),
-            Mode::Ask | Mode::AutoEdit => json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
+            Mode::Ask | Mode::AutoEdit | Mode::AutoSandboxed => json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
         }
     }
 }
@@ -142,6 +153,8 @@ enum NativePending {
     ThreadStart { acp_id: Value, cwd: PathBuf },
     TurnStart { session: String },
     Interrupt,
+    /// `turn/steer` for the client's `_ferrum/steer` request.
+    Steer { acp_id: Value },
 }
 
 #[derive(Debug, Default)]
@@ -326,7 +339,7 @@ impl CodexBridge {
             "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             "agentCapabilities": {
                 "loadSession": false,
-                "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true }
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true }
             },
             "agentInfo": { "name": "codex", "title": "Codex", "version": self.version.clone().unwrap_or_default() },
             "authMethods": []
@@ -401,8 +414,26 @@ impl CodexBridge {
                 }
             }
             "session/prompt" => self.prompt(id, &params),
+            crate::bridge::STEER_METHOD => self.steer(id, &params),
             _ => vec![BridgeOut::ToClient(error_response(&id, codes::METHOD_NOT_FOUND, &format!("not supported by the Codex bridge: {method}")))],
         }
+    }
+
+    /// `_ferrum/steer`: a message for the RUNNING turn (`turn/steer`, codex-cli 0.145.0
+    /// app-server schema `TurnSteerParams { threadId, input, expectedTurnId }`): it joins the
+    /// turn without interrupting it. No running turn, or its id not known yet: an error (the
+    /// app then stops the turn and sends the message after it).
+    fn steer(&mut self, id: Value, params: &Value) -> Vec<BridgeOut> {
+        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+        let Some(turn_id) = self.sessions.get(&sid).and_then(|s| s.turn.as_ref()).filter(|t| !t.cancelled).and_then(|t| t.turn_id.clone()) else {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_REQUEST, "Codex has no running turn to add this message to"))];
+        };
+        let input = prompt_input(params.get("prompt"));
+        if input.is_empty() {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "empty message"))];
+        }
+        let p = json!({ "threadId": sid, "input": input, "expectedTurnId": turn_id });
+        vec![self.native_request("turn/steer", p, NativePending::Steer { acp_id: id })]
     }
 
     fn prompt(&mut self, id: Value, params: &Value) -> Vec<BridgeOut> {
@@ -603,6 +634,17 @@ impl CodexBridge {
                     log::debug!("codex: turn/interrupt failed: {}", err_msg(&e));
                 }
             }
+            NativePending::Steer { acp_id } => match result {
+                Ok(_) => out.push(BridgeOut::ToClient(response(&acp_id, json!({})))),
+                Err(e) => {
+                    let (code, msg) = if missing(&e) {
+                        (codes::METHOD_NOT_FOUND, self.missing_text("turn/steer"))
+                    } else {
+                        (codes::INTERNAL_ERROR, format!("Codex did not take the message into the running turn: {}", err_msg(&e)))
+                    };
+                    out.push(BridgeOut::ToClient(error_response(&acp_id, code, &msg)));
+                }
+            },
         }
         out
     }
@@ -1352,6 +1394,19 @@ fn tail(s: &str, max: usize) -> String {
 pub fn prompt_input(prompt: Option<&Value>) -> Vec<Value> {
     let mut out = Vec::new();
     for b in prompt.and_then(Value::as_array).map(|a| &a[..a.len().min(crate::protocol::caps::LIST)]).unwrap_or(&[]) {
+        // an image: app-server `UserInput::Image { url }` with a data URL (nothing is written
+        // to disk; codex-cli 0.145.0 schema)
+        if b.get("type").and_then(Value::as_str) == Some("image") {
+            const TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+            let mime = b.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            match b.get("data").and_then(Value::as_str) {
+                Some(d) if TYPES.contains(&mime) && d.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=') => {
+                    out.push(json!({ "type": "image", "url": format!("data:{mime};base64,{d}") }));
+                }
+                _ => out.push(json!({ "type": "text", "text": format!("[an image of type {} was attached but cannot be sent]", mime.chars().take(40).collect::<String>()), "text_elements": [] })),
+            }
+            continue;
+        }
         let text = match b.get("type").and_then(Value::as_str) {
             Some("text") => b.get("text").and_then(Value::as_str).map(str::to_string),
             Some("resource") => {

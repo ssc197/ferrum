@@ -753,6 +753,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "bytemuck",
+ "clipboard-win",
  "cosmic-text",
  "env_logger",
  "fontdb",

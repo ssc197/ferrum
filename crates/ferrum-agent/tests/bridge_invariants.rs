@@ -432,7 +432,7 @@ fn start_with(program: PathBuf, pre: Vec<std::ffi::OsString>, env: Vec<(std::ffi
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
     let cfg = ClaudeConfig::new(program.clone(), help(), 7);
-    let template = SpawnSpec { program, args: pre, env: EnvSpec { inherit: true, set: env, remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None };
+    let template = SpawnSpec { program, args: pre, env: EnvSpec { inherit: true, set: env, remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() };
     let (transport, stats) = seam::transport(template, cfg, false, seam::MAX_CHILD_LINE).unwrap();
     let w = Arc::new(AtomicU64::new(0));
     let waker: Waker = Arc::new(move || {
@@ -712,6 +712,7 @@ while :; do i=$((i+1)); printf '{"id":"s%d","method":"some/futureRequest","param
         cwd: dir.path().to_path_buf(),
         target: SpawnTarget::Local,
         reaper: None,
+        chosen_modes: Vec::new(),
     };
     let native = ferrum_agent::transport::spawn_local(&spec).unwrap();
     let t = ferrum_agent::bridge::bridge_transport(native, Box::new(CodexBridge::new(&BridgeOptions::default())), 1 << 20).unwrap();

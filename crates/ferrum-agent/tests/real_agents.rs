@@ -69,7 +69,7 @@ fn start(id: &str, env: &str, files: Vec<(&'static str, String)>) -> Option<Harn
             Some(s) => s,
             None => {
                 found.set(false);
-                SpawnSpec { program: "/bin/false".into(), args: vec![], env: Default::default(), cwd: root.to_path_buf(), target: ferrum_agent::transport::SpawnTarget::Local, reaper: None }
+                SpawnSpec { program: "/bin/false".into(), args: vec![], env: Default::default(), cwd: root.to_path_buf(), target: ferrum_agent::transport::SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() }
             }
         },
     );

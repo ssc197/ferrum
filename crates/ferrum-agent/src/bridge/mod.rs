@@ -60,6 +60,13 @@ pub enum BridgeOut {
     Fatal(String),
 }
 
+/// The ACP extension request of both built-in bridges for a message INTO the running turn
+/// (`{"sessionId", "prompt": [content blocks]}` -> `{}`): Claude Code gets a stream-JSON
+/// user message with `priority: "next"`, Codex `turn/steer`. No running turn: an error
+/// (`INVALID_REQUEST`); an agent without it answers METHOD_NOT_FOUND. Either way the app
+/// falls back to Stop, then send.
+pub const STEER_METHOD: &str = "_ferrum/steer";
+
 /// How to start a native agent (the bridge's part of the spawn: fixed args, extra env, an
 /// optional working directory). `program` is the absolute path resolved by the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +75,8 @@ pub struct LaunchSpec {
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
     pub cwd: Option<PathBuf>,
+    /// The user-chosen modes this launch passes (see `SpawnSpec::chosen_modes`).
+    pub chosen_modes: Vec<String>,
 }
 
 /// A translator between Ferrum's ACP client and one native agent process.
@@ -156,7 +165,7 @@ impl BridgeKind {
     pub fn launch(&self, program: &Path) -> LaunchSpec {
         match self {
             BridgeKind::Codex => codex::launch(program),
-            BridgeKind::Claude => LaunchSpec { program: program.to_path_buf(), args: vec![], env: vec![], cwd: None },
+            BridgeKind::Claude => LaunchSpec { program: program.to_path_buf(), args: vec![], env: vec![], cwd: None, chosen_modes: Vec::new() },
         }
     }
 

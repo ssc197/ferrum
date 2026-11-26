@@ -208,7 +208,9 @@ pub fn main() {
         eprintln!("usage: fake-codex app-server");
         std::process::exit(2);
     }
-    let mut log = std::env::var("FAKE_CODEX_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    // the log: `FAKE_CODEX_LOG`, else `<argv0>.log` when the script says `"log": true`
+    let log_path = std::env::var("FAKE_CODEX_LOG").ok().or_else(|| script.get("log").and_then(Value::as_bool).filter(|b| *b).map(|_| format!("{argv0}.log")));
+    let mut log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -380,6 +382,32 @@ pub fn main() {
                                 Some(m) if m.get("method").and_then(Value::as_str) == Some("turn/interrupt") => {
                                     f.interrupted = true;
                                     f.answer_interrupt(&m);
+                                }
+                                Some(m) => f.queued.push_back(m),
+                                None => std::process::exit(0),
+                            }
+                        }
+                    } else if s.get("wait_steer").is_some() {
+                        // until a `turn/steer` for this turn arrives: answered, its text
+                        // streamed back as `steered:<text>` (a wrong expectedTurnId: an error)
+                        loop {
+                            match f.recv() {
+                                Some(m) if m.get("method").and_then(Value::as_str) == Some("turn/steer") => {
+                                    let id = m.get("id").cloned().unwrap_or(Value::Null);
+                                    if m.pointer("/params/expectedTurnId").and_then(Value::as_str) != Some(f.turn.as_str()) {
+                                        f.send(&json!({ "id": id, "error": { "code": -32600, "message": "expectedTurnId does not match the active turn" } }));
+                                        continue;
+                                    }
+                                    f.send(&json!({ "id": id, "result": { "turnId": f.turn } }));
+                                    let t = m.pointer("/params/input/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+                                    let item = f.next_item("msg");
+                                    f.notify("item/agentMessage/delta", f.with_ids(json!({ "itemId": item, "delta": format!("steered:{t} ") })));
+                                    break;
+                                }
+                                Some(m) if m.get("method").and_then(Value::as_str) == Some("turn/interrupt") => {
+                                    f.interrupted = true;
+                                    f.answer_interrupt(&m);
+                                    break;
                                 }
                                 Some(m) => f.queued.push_back(m),
                                 None => std::process::exit(0),

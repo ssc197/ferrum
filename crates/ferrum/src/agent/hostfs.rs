@@ -241,6 +241,8 @@ mod tests {
         // what a file may still do, with the reason
         let allowed: &[(&str, &str, &str)] = &[
             ("guard.rs", "std::fs::", "the decisions file in the EDITOR's config folder (store_decision)"),
+            ("attach.rs", "std::fs::", "files the user dropped from the system's file manager live on the EDITOR's machine (also in a WSL window)"),
+            ("modes.rs", "std::fs::", "the per-folder default modes in the EDITOR's config folder (set_folder_mode)"),
             ("remote.rs", "fn canonicalize(&self", "the policy's probe, answered from the server's facts"),
             ("mod.rs", "std::fs::read_to_string(\"/proc/self/status\")", "dump-state: this process"),
             ("mod.rs", "std::fs::read_dir(\"/proc/self/task\")", "dump-state: this process"),

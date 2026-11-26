@@ -667,6 +667,11 @@ record! {
         /// folder (canonical) and trust the child gets; the server refuses a spawn without
         /// an open one, or whose `root` / `cwd` is not inside that folder.
         host: u32 = 0,
+        /// Protocol 10: the permission modes the USER chose for this process
+        /// (`launchguard::USER_CHOOSABLE_MODES`, i.e. Claude Code's `auto`). Only a mode
+        /// named here may be the value of `--permission-mode`; `bypassPermissions`,
+        /// `dontAsk`, `danger-full-access` and the skip flags are refused whatever it says.
+        user_modes: Vec<String> = Vec::new(),
     }
 }
 record! { pub struct AgentResolve { id: u64, program: AgentProgramW } }
@@ -705,7 +710,7 @@ record! {
 }
 record! { pub struct AgentCustomizeDone { id: u64, json: String } }
 record! {
-    /// Protocol 10 (`agent-routines`): one unattended routine run in the channel's folder
+    /// Protocol 11 (`agent-routines`): one unattended routine run in the channel's folder
     /// (JSON: the routine, the gate's launch profile tag, the key the user accepted, the
     /// launch limits). The server resolves the program, checks trust, the mode and the gate
     /// with ITS rules and runs it (`ferrum_agent::routines::run`); the answer is the run's
