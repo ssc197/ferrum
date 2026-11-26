@@ -44,6 +44,8 @@ struct Fake {
     resumed: bool,
     /// `system/init` `mcp_servers`.
     mcp_servers: Vec<Value>,
+    /// The permission mode it is in (`--permission-mode`, then `set_permission_mode`).
+    mode: String,
 }
 
 enum Wait {
@@ -177,6 +179,9 @@ impl Fake {
                             self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{}}}));
                             if sub == "set_permission_mode" {
                                 let m = v.pointer("/request/mode").cloned().unwrap_or(Value::Null);
+                                if let Some(s) = m.as_str() {
+                                    self.mode = s.to_string();
+                                }
                                 self.emit(json!({"type":"system","subtype":"status","status":null,"permissionMode":m,"session_id":"$SID"}));
                             }
                         }
@@ -214,7 +219,7 @@ impl Fake {
                 self.turn += 1;
                 self.result_sent = false;
                 if self.turn == 1 {
-                    self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":"default",
+                    self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":self.mode.clone(),
                         "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":self.mcp_servers.clone(),
                         "slash_commands":["compact","review","pdf"],"skills":["pdf"],"uuid":"u"}));
                 }
@@ -309,7 +314,7 @@ pub fn main() {
     let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));
     let log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume"), mcp_servers: Vec::new() };
+    let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume"), mcp_servers: Vec::new(), mode: after("--permission-mode").map(|m| if m == "manual" { "default".to_string() } else { m }).unwrap_or_else(|| "default".into()) };
     f.log(json!({ "argv": args, "pid": std::process::id() }));
     // the MCP servers Ferrum passed (`--mcp-config <file>`): logged, and reported in
     // `system/init` (a name containing "fail" as failed)

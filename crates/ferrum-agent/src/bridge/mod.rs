@@ -68,6 +68,8 @@ pub struct LaunchSpec {
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
     pub cwd: Option<PathBuf>,
+    /// The user-chosen modes this launch passes (see `SpawnSpec::chosen_modes`).
+    pub chosen_modes: Vec<String>,
 }
 
 /// A translator between Ferrum's ACP client and one native agent process.
@@ -156,7 +158,7 @@ impl BridgeKind {
     pub fn launch(&self, program: &Path) -> LaunchSpec {
         match self {
             BridgeKind::Codex => codex::launch(program),
-            BridgeKind::Claude => LaunchSpec { program: program.to_path_buf(), args: vec![], env: vec![], cwd: None },
+            BridgeKind::Claude => LaunchSpec { program: program.to_path_buf(), args: vec![], env: vec![], cwd: None, chosen_modes: Vec::new() },
         }
     }
 

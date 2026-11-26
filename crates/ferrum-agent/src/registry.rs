@@ -136,14 +136,14 @@ pub fn builtin() -> Vec<AgentEntry> {
             sign_in_hint: "Sign in with Codex itself: run `codex login` in a terminal. Ferrum uses that login; it never sees your credentials.".into(),
             quirks: Quirks {
                 preferred_mode: Some("ask".into()),
-                unattended_modes: vec!["auto-edit".into()],
+                unattended_modes: vec!["auto-edit".into(), "auto-sandboxed".into()],
                 restrictive_modes: vec!["read-only".into()],
                 uses_client_fs: false,
                 uses_client_terminal: false,
                 asks_before_tools: true,
                 notes: vec![
                     "Runs the user's own `codex app-server` through Ferrum's built-in bridge (no Node.js, no adapter).".into(),
-                    "Edits files and runs commands itself inside its own sandbox; in mode \"ask\" (the default) it asks before every edit and every command it does not know to be read-only; \"auto-edit\" edits the workspace without asking. Ferrum never offers full access.".into(),
+                    "Edits files and runs commands itself inside its own sandbox; in mode \"ask\" (the default) it asks before every edit and every command it does not know to be read-only; \"auto-edit\" edits the workspace without asking; \"auto-sandboxed\" never asks (inside the workspace sandbox, no network). Ferrum never offers full access.".into(),
                 ],
             },
             builtin: true,
@@ -177,16 +177,16 @@ pub fn claude_code_native() -> AgentEntry {
         sign_in_hint: "Sign in with Claude Code itself: run `claude` in a terminal and use /login (or `claude auth login`). Ferrum uses that login; it never sees your credentials.".into(),
         quirks: Quirks {
             preferred_mode: Some("default".into()),
-            // the only offered mode that acts without asking (bypassPermissions, dontAsk
-            // and auto are never offered by the bridge)
-            unattended_modes: vec!["acceptEdits".into()],
+            // the offered modes that act without asking about some actions (bypassPermissions
+            // and dontAsk are never offered by the bridge)
+            unattended_modes: vec!["acceptEdits".into(), "auto".into()],
             restrictive_modes: vec!["plan".into(), "default".into()],
             uses_client_fs: false,
             uses_client_terminal: false,
             asks_before_tools: true,
             notes: vec![
                 "Ferrum runs Claude Code (your own `claude`, with your own sign-in). Claude Code edits files and runs commands itself; in mode Ask it asks before edits and commands, except what your own Claude Code user settings pre-approve.".into(),
-                "Modes offered: Ask, Auto-edit (edits without asking), Plan (read-only). Modes that act without asking at all are not offered.".into(),
+                "Modes offered: Ask, Auto-edit (edits without asking), Auto (Claude Code's auto mode, after a one-time confirmation), Plan (read-only). Bypass permissions is not offered.".into(),
                 "The folder's .claude/settings*.json and .mcp.json, and hooks, are not loaded unless you set `ferrum.agent.claude.projectSettings` to true in your user settings.".into(),
             ],
         },
@@ -341,7 +341,7 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
             how("disabled tools", "`--disallowedTools <names>`"),
             LimitMapping {
                 limit: "restrictive mode",
-                mapped: Some("every session starts in `--permission-mode manual` (Ask); inline edits are switched to `plan`; unattended modes are never passed".into()),
+                mapped: Some("every session starts in `--permission-mode manual` (Ask); inline edits are switched to `plan`; `auto` only when the user chose Auto (its spawn request says so); `bypassPermissions` / `dontAsk` are never passed".into()),
                 why: "launch argument + the control request set_permission_mode (verified live with claude 2.1.329)".into(),
             },
         ];
@@ -780,6 +780,7 @@ pub fn spawn_spec_remote(entry: &AgentEntry, program: PathBuf, cwd: &Path, host:
         cwd: cwd.to_path_buf(),
         target: SpawnTarget::Remote { host: host.to_string() },
         reaper: None,
+        chosen_modes: Vec::new(),
     }
 }
 
@@ -835,7 +836,7 @@ pub fn spawn_spec(
         }
         None => program,
     };
-    Ok(SpawnSpec { program, args, env: EnvSpec { inherit: true, set, remove: vec![] }, cwd: cwd.to_path_buf(), target: SpawnTarget::Local, reaper: None })
+    Ok(SpawnSpec { program, args, env: EnvSpec { inherit: true, set, remove: vec![] }, cwd: cwd.to_path_buf(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() })
 }
 
 /// Check the adapter version the agent reported (self-reported: compatibility only,

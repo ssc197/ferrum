@@ -314,6 +314,7 @@ impl Inner {
             cwd: l.cwd.unwrap_or_else(|| self.template.cwd.clone()),
             target: self.template.target.clone(),
             reaper: self.template.reaper.clone(),
+            chosen_modes: l.chosen_modes,
         };
         // The gate (a fresh scan compared with what the user accepted) and the spawn are the
         // spawner's ONE step: on a remote host both happen there, in one request.

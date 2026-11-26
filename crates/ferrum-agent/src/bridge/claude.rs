@@ -337,9 +337,13 @@ struct Sess {
     last_used: u64,
     /// Waiting for a process slot or for its previous process to be gone before it starts.
     waiting_spawn: bool,
-    /// The CLI reported an unattended mode (`bypassPermissions`, `dontAsk`, `auto`).
+    /// The CLI reported a mode the user did not choose that acts without asking
+    /// (`bypassPermissions`, `dontAsk`, unknown, or `auto` without [`Sess::chosen_auto`]).
     /// Cleared with its process: a resume starts in Ask.
     unattended: Option<String>,
+    /// The user's latest mode choice is Auto (picked, a card's "Switch to Auto", or the
+    /// user's default mode): only then is the CLI in `auto` expected.
+    chosen_auto: bool,
     /// Times the current process switched into an unattended mode, and whether the DANGER
     /// notice of this process was sent (one per episode).
     flips: u32,
@@ -360,6 +364,7 @@ pub const MAX_UNATTENDED_FLIPS: u32 = 3;
 fn forget_unattended(s: &mut Sess, sid: &str, out: &mut Vec<ClaudeOut>) {
     if s.unattended.take().is_some() {
         s.mode = Mode::Ask;
+        s.chosen_auto = false;
         out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": Mode::Ask.id() })));
     }
 }
@@ -571,7 +576,7 @@ impl ClaudeBridge {
 
     fn modes_value(&self, current: Mode) -> Value {
         let modes: Vec<Value> =
-            offered_modes().into_iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
+            offered_modes(&self.cfg.features).into_iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
         json!({ "currentModeId": current.id(), "availableModes": modes })
     }
 
@@ -793,7 +798,7 @@ impl ClaudeBridge {
         }
         let sid = self.uuid_v4();
         self.tick += 1;
-        let mode = if offered_modes().contains(&self.cfg.initial_mode) { self.cfg.initial_mode } else { Mode::Ask };
+        let mode = if offered_modes(&self.cfg.features).contains(&self.cfg.initial_mode) { self.cfg.initial_mode } else { Mode::Ask };
         self.sessions.insert(
             sid.clone(),
             Sess {
@@ -820,6 +825,7 @@ impl ClaudeBridge {
                 last_used: self.tick,
                 waiting_spawn: false,
                 unattended: None,
+                chosen_auto: mode == Mode::Auto,
                 flips: 0,
                 danger_noted: false,
                 noted_unknown: false,
@@ -864,19 +870,25 @@ impl ClaudeBridge {
 
     fn session_set_mode(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
-        let modes = offered_modes();
+        let modes = offered_modes(&self.cfg.features);
         let Some(mode) = str_of(p, "modeId").and_then(Mode::parse).filter(|m| modes.contains(m)) else {
-            return out.push(rpc_error(&id, code::INVALID_PARAMS, "Ferrum offers only the modes Plan, Ask and Auto-edit for Claude Code"));
+            let auto = if modes.contains(&Mode::Auto) { ", Auto" } else { "" };
+            return out.push(rpc_error(&id, code::INVALID_PARAMS, format!("Ferrum offers only the modes Ask, Auto-edit{auto} and Plan for Claude Code")));
         };
         let ctl = self.ctl_id();
         let Some(s) = self.sessions.get_mut(&sid) else { return };
         match (s.proc == Proc::Ready, s.child) {
             (true, Some(child)) => {
+                // the user's choice (a `session/set_mode` comes only from the user's pick,
+                // a card button or the user's default mode): Auto is expected from now on,
+                // any other choice makes a later `auto` report unexpected again
+                s.chosen_auto = mode == Mode::Auto;
                 s.controls.insert(ctl.clone(), Ctl::SetMode { req: Some(id), mode });
                 out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "set_permission_mode", "mode": mode.id() })) });
             }
             (false, _) if s.proc == Proc::Down => {
                 // Applies at the next launch (a launch argument).
+                s.chosen_auto = mode == Mode::Auto;
                 s.mode = mode;
                 out.push(rpc_result(&id, json!({})));
             }
@@ -1150,12 +1162,21 @@ impl ClaudeBridge {
                     // every mode the CLI confirms is shown as the current mode
                     s.mode = mode;
                     s.unattended = None;
+                    if req.is_none() {
+                        // Ferrum's own return to Ask: the user's Auto no longer applies
+                        s.chosen_auto = false;
+                    }
                     if let Some(id) = req {
                         out.push(rpc_result(&id, json!({})));
                     }
                     out.push(update(sid, json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode.id() })));
                 } else if let Some(id) = req {
                     out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not switch to {}: {}", mode.name(), err())));
+                    // the user left Auto and the CLI stayed in it: a mode the user no
+                    // longer chose (prompts are held, requests denied, Ask is asked for)
+                    if s.mode == Mode::Auto && !s.chosen_auto && s.unattended.is_none() {
+                        self.cli_reports_mode(sid, Mode::Auto.id(), out);
+                    }
                 } else if s.unattended.is_some() {
                     out.push(notice(sid, &format!("DANGER: Claude Code refused to leave its unattended mode ({}). Stop the chat (close it) if that is not what you want.", err())));
                 }
@@ -1429,17 +1450,26 @@ impl ClaudeBridge {
         }
     }
 
-    /// The CLI reports its permission mode: shown as the current mode. An unattended mode
-    /// (`bypassPermissions`, `dontAsk`, `auto`) is shown AS the mode, with a danger notice;
+    /// The CLI reports its permission mode: shown as the current mode. A mode the user did
+    /// not choose that acts without asking (`bypassPermissions`, `dontAsk`, unknown, or
+    /// `auto` when the user's latest choice is not Auto) is shown AS the mode, with a danger notice;
     /// the bridge asks for Ask back at once, stops the running turn and holds new prompts
     /// until the CLI confirms. It cannot stop tool calls the CLI runs without asking before
     /// that (no permission request reaches Ferrum for them).
     fn cli_reports_mode(&mut self, sid: &str, pm: &str, out: &mut Vec<ClaudeOut>) {
         let ctl = self.ctl_id();
         let ctl2 = self.ctl_id();
-        if Mode::parse(pm).is_none()
-            && self.sessions.get(sid).is_some_and(|s| s.unattended.as_deref() != Some(one_line(pm, 40).as_str()) && s.flips + 1 > MAX_UNATTENDED_FLIPS)
+        // A mode the user chose (Auto only when the user's latest choice is Auto); anything
+        // else is the unattended case below.
+        let chosen = |s: &Sess| Mode::parse(pm).filter(|m| *m != Mode::Auto || s.chosen_auto);
+        if Mode::parse(pm) == Some(Mode::Auto)
+            && self.sessions.get(sid).is_some_and(|s| s.mode == Mode::Auto && !s.chosen_auto && s.unattended.is_none() && s.controls.values().any(|c| matches!(c, Ctl::SetMode { req: Some(_), .. })))
         {
+            // the user is leaving Auto and the CLI has not answered yet: its answer decides
+            // (a refusal is the unattended case, `cli_control_response`)
+            return;
+        }
+        if self.sessions.get(sid).is_some_and(|s| chosen(s).is_none() && s.unattended.as_deref() != Some(one_line(pm, 40).as_str()) && s.flips + 1 > MAX_UNATTENDED_FLIPS) {
             // flipping back and forth: stop the process (its session resumes in Ask)
             out.push(notice(
                 sid,
@@ -1455,7 +1485,7 @@ impl ClaudeBridge {
             return;
         }
         let Some(s) = self.sessions.get_mut(sid) else { return };
-        match Mode::parse(pm) {
+        match chosen(s) {
             Some(m) => {
                 if m != s.mode || s.unattended.is_some() {
                     s.mode = m;

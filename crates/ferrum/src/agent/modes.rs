@@ -1,0 +1,364 @@
+//! Permission modes in the app: the picker's texts, the mode new chats start in (the
+//! user's default-mode setting, a per-folder override kept in USER state), the one-time
+//! Auto confirmation, the mode buttons of a permission card, and which modes colour the
+//! status item.
+//!
+//! The rule: no prompt in a mode the user did not choose. A
+//! choice is an explicit pick (the picker, a card's "Allow Edits This Session" / "Switch to
+//! Auto", the folder override) or the user's default-mode setting. A workspace can set
+//! none of it: the settings are restricted keys read from the user layer only, and the
+//! per-folder override is a file in Ferrum's own configuration folder.
+
+use std::path::PathBuf;
+
+use ferrum_agent::protocol::{PermissionKind, ToolKind};
+use ferrum_agent::runtime::Choice;
+use ferrum_gfx::Cx;
+use serde_json::{Value, json};
+
+use super::CardId;
+use crate::notify::Level;
+use crate::quick_input::QuickItem;
+use crate::workbench::Workbench;
+
+/// The user setting that records the one-time Auto confirmation.
+pub const AUTO_ACCEPTED_KEY: &str = "ferrum.agent.autoModeAccepted";
+
+/// Claude Code's auto mode (ACP id of the bridge).
+pub const CLAUDE_AUTO: &str = "auto";
+
+/// The picker's one-line description of a built-in agent's mode (`None`: not one of ours).
+pub fn description(agent: &str, mode: &str) -> Option<&'static str> {
+    use ferrum_agent::bridge::claude::launch::Mode as C;
+    use ferrum_agent::bridge::codex::Mode as X;
+    match agent {
+        "claude-code" => C::parse(mode).filter(|m| m.id() == mode).map(C::description),
+        "codex" => X::parse(mode).map(X::description),
+        _ => None,
+    }
+}
+
+/// A default-mode setting value (the user's words) as the agent's mode id.
+pub fn setting_to_id(agent: &str, value: &str) -> Option<&'static str> {
+    match (agent, value) {
+        ("claude-code", "ask" | "default" | "manual") => Some("default"),
+        ("claude-code", "auto-edit" | "acceptEdits") => Some("acceptEdits"),
+        ("claude-code", "auto") => Some(CLAUDE_AUTO),
+        ("claude-code", "plan") => Some("plan"),
+        ("codex", "read-only" | "ask" | "auto-edit" | "auto-sandboxed") => ferrum_agent::bridge::codex::Mode::parse(value).map(|m| m.id()),
+        _ => None,
+    }
+}
+
+/// The asking mode and the auto-edit mode of a built-in agent.
+fn ask_id(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude-code" => Some("default"),
+        "codex" => Some("ask"),
+        _ => None,
+    }
+}
+fn auto_edit_id(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude-code" => Some("acceptEdits"),
+        "codex" => Some("auto-edit"),
+        _ => None,
+    }
+}
+
+/// The modes of a built-in agent for the folder-default picker: (id, name).
+fn known_modes(agent: &str) -> Vec<(&'static str, &'static str)> {
+    match agent {
+        "claude-code" => ferrum_agent::bridge::claude::launch::Mode::ALL.iter().map(|m| (m.id(), m.name())).collect(),
+        "codex" => ferrum_agent::bridge::codex::MODES.iter().map(|m| (m.id(), m.name())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Does choosing `mode` of `agent` need the one-time Auto confirmation?
+pub fn needs_auto_confirmation(agent: &str, mode: &str) -> bool {
+    agent == "claude-code" && mode == CLAUDE_AUTO
+}
+
+// ---------------------------------------------------------------- the start mode
+
+fn modes_file() -> PathBuf {
+    ferrum_workspace::settings::config_dir().join("agent-modes.json")
+}
+
+fn read_modes() -> Value {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    ferrum_workspace::safe_read::read_to_string(&modes_file(), &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn folder_key(wb: &Workbench) -> Option<String> {
+    super::root(wb).map(|r| super::guard::decision_name(wb, &r))
+}
+
+/// The per-folder override of the start mode (user state, never workspace settings).
+pub fn folder_mode(wb: &Workbench, agent: &str) -> Option<String> {
+    let key = folder_key(wb)?;
+    let v = read_modes();
+    let m = v.get("folders")?.get(&key)?.get(agent)?.as_str()?;
+    known_modes(agent).iter().any(|(id, _)| *id == m).then(|| m.to_string())
+}
+
+/// Set (`Some`) or clear the folder override.
+pub fn set_folder_mode(wb: &Workbench, agent: &str, mode: Option<&str>) -> std::io::Result<()> {
+    let Some(key) = folder_key(wb) else { return Ok(()) };
+    let mut v = read_modes();
+    if !v.get("folders").is_some_and(Value::is_object) {
+        v["folders"] = json!({});
+    }
+    if !v["folders"].get(&key).is_some_and(Value::is_object) {
+        v["folders"][&key] = json!({});
+    }
+    match mode {
+        Some(m) => v["folders"][&key][agent] = json!(m),
+        None => {
+            if let Some(o) = v["folders"][&key].as_object_mut() {
+                o.remove(agent);
+            }
+        }
+    }
+    let f = modes_file();
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = f.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
+    std::fs::rename(&tmp, &f)
+}
+
+/// The mode a new chat of `agent` starts in: the folder override, else the user's
+/// default-mode setting, else the per-agent `mode` setting, else the agent's own asking
+/// mode. Inline sessions (Ctrl+I) never use it: they take the most restrictive mode.
+pub fn start_mode(wb: &Workbench, agent: &str) -> Option<String> {
+    folder_mode(wb, agent)
+        .or_else(|| wb.agent.settings.default_mode(agent))
+        .or_else(|| wb.agent.settings.mode_for(agent))
+        .or_else(|| wb.agent.entry(agent).and_then(|e| e.quirks.preferred_mode.clone()))
+}
+
+/// Does `mode` of `agent` act without asking about some actions (status item colour)?
+pub fn acts_without_asking(wb: &Workbench, agent: &str, mode: &str) -> bool {
+    wb.agent.entry(agent).is_some_and(|e| e.quirks.unattended_modes.iter().any(|m| m == mode))
+}
+
+// ---------------------------------------------------------------- the Auto confirmation
+
+/// The confirmation's message and detail (also and the tests).
+pub const AUTO_MESSAGE: &str = "Use Claude Code's auto mode?";
+pub const AUTO_DETAIL: &str = "In Auto, Claude Code's own safety check decides: what it judges safe runs WITHOUT asking you (edits and commands included). What it does not judge safe still asks you here with a card, or is refused by Claude Code. Ferrum does not make that judgement and cannot tell in advance what will run.\n\nReview still lists every change in this folder and lets you revert it; Stop interrupts Claude Code at any time. Commands that already ran cannot be undone.\n\nUse Auto only in folders you trust. Ferrum remembers this answer (user setting ferrum.agent.autoModeAccepted); you can switch back to Ask in the mode picker at any time.";
+pub const AUTO_BUTTONS: [&str; 2] = ["Use Auto Mode", "Cancel"];
+
+/// Run `then` once the user has accepted Auto: at once when accepted before, else after the
+/// one-time confirmation (Cancel, the default, runs nothing). "Use Auto Mode" needs a
+/// deliberate focus move after the dialog's input guard (or a click).
+pub fn confirm_auto(wb: &mut Workbench, then: impl FnOnce(&mut Workbench, &mut Cx) + 'static, cx: &mut Cx) {
+    if wb.agent.settings.auto_mode_accepted {
+        return then(wb, cx);
+    }
+    let m = crate::modal::Modal::new(AUTO_MESSAGE, AUTO_DETAIL, &AUTO_BUTTONS, 1, move |wb, cx, choice| {
+        if choice != 0 {
+            return;
+        }
+        if let Err(e) = wb.settings.set_user(AUTO_ACCEPTED_KEY, json!(true)) {
+            wb.notify(Level::Warning, &format!("Your answer could not be saved to your settings ({e:#}); Ferrum asks again next time."));
+        }
+        super::reload_settings(wb);
+        // this window counts it as accepted even when the file could not be written
+        wb.agent.settings.auto_mode_accepted = true;
+        then(wb, cx);
+    })
+    .with_tag("agent-auto-mode");
+    wb.show_modal(m);
+}
+
+/// Switch the selected chat of `agent` to `mode` on the user's choice (the picker): Auto
+/// through the one-time confirmation. A held message is released once the agent confirms.
+pub fn choose(wb: &mut Workbench, cx: &mut Cx, agent: &str, session: &str, mode: &str) {
+    let confirm = needs_auto_confirmation(agent, mode);
+    let (agent, session, mode) = (agent.to_string(), session.to_string(), mode.to_string());
+    let apply = move |wb: &mut Workbench, _cx: &mut Cx| {
+        if wb.agent.conns.get(&agent).and_then(|c| c.session.as_deref()) != Some(session.as_str()) {
+            return; // the chat changed while the dialog was up
+        }
+        if let Some(c) = wb.agent.conns.get_mut(&agent)
+            && c.held.is_some()
+        {
+            c.release_held = Some(mode.clone());
+        }
+        super::with_rt(wb, &agent, |rt, _| rt.set_mode(&session, &mode));
+        wb.agent.chat_dirty = true;
+    };
+    if confirm {
+        confirm_auto(wb, apply, cx);
+    } else {
+        apply(wb, cx);
+    }
+}
+
+/// The command (`agent.setFolderDefaultMode`); `{"mode": id}` (or `""`: the user's
+/// default) sets it without the picker (scripts), Auto still through the confirmation.
+pub fn pick_folder_default_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let Some(mode) = a.get("mode").and_then(Value::as_str).map(str::to_string) else { return pick_folder_default(wb, cx) };
+    let agent = wb.agent.selected.clone();
+    if !mode.is_empty() && !known_modes(&agent).iter().any(|(i, _)| *i == mode) {
+        return;
+    }
+    let confirm = needs_auto_confirmation(&agent, &mode);
+    let store = move |wb: &mut Workbench, _cx: &mut Cx| {
+        if let Err(e) = set_folder_mode(wb, &agent, (!mode.is_empty()).then_some(mode.as_str())) {
+            wb.notify(Level::Warning, &format!("The folder's default mode could not be saved ({e})."));
+        }
+    };
+    if confirm {
+        confirm_auto(wb, store, cx);
+    } else {
+        store(wb, cx);
+    }
+}
+
+/// `Agent: Set Default Mode for This Folder...`: the folder override (user state).
+pub fn pick_folder_default(wb: &mut Workbench, _cx: &mut Cx) {
+    let agent = wb.agent.selected.clone();
+    let modes = known_modes(&agent);
+    if modes.is_empty() || folder_key(wb).is_none() {
+        wb.notify(Level::Info, "A default mode per folder is available for Claude Code and Codex in an open folder.");
+        return;
+    }
+    let current = folder_mode(wb, &agent);
+    let user = wb.agent.settings.default_mode(&agent).or_else(|| wb.agent.settings.mode_for(&agent)).unwrap_or_else(|| ask_id(&agent).unwrap_or("").to_string());
+    let user_name = modes.iter().find(|(i, _)| *i == user).map(|(_, n)| *n).unwrap_or("Ask");
+    let mut items = vec![QuickItem {
+        label: "Use My Default".into(),
+        description: format!("{user_name} (user setting)"),
+        detail: if current.is_none() { "current".into() } else { String::new() },
+        id: String::new(),
+        ..Default::default()
+    }];
+    for (id, name) in &modes {
+        items.push(QuickItem {
+            label: (*name).into(),
+            description: description(&agent, id).unwrap_or("").into(),
+            detail: if current.as_deref() == Some(*id) { "current".into() } else { String::new() },
+            id: (*id).into(),
+            ..Default::default()
+        });
+    }
+    let name = wb.agent.display_name(&agent);
+    crate::quick_input::open_pick(wb, &format!("The mode new {name} chats start in, in this folder"), items, move |wb, cx, it| {
+        let mode = it.id.clone();
+        let confirm = needs_auto_confirmation(&agent, &mode);
+        let store = move |wb: &mut Workbench, _cx: &mut Cx| {
+            let m = (!mode.is_empty()).then_some(mode.as_str());
+            if let Err(e) = set_folder_mode(wb, &agent, m) {
+                wb.notify(Level::Warning, &format!("The folder's default mode could not be saved ({e})."));
+            }
+            wb.agent.chat_dirty = true;
+        };
+        if confirm {
+            confirm_auto(wb, store, cx);
+        } else {
+            store(wb, cx);
+        }
+    });
+}
+
+// ---------------------------------------------------------------- card buttons
+
+/// A permission card's mode button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CardMode {
+    /// Allow this edit once and switch this chat to Auto-edit.
+    AllowEdits,
+    /// Allow this request once and switch this chat to Claude Code's Auto.
+    SwitchToAuto,
+}
+
+impl CardMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CardMode::AllowEdits => "Allow Edits This Session",
+            CardMode::SwitchToAuto => "Switch to Auto",
+        }
+    }
+}
+
+/// The allow-once option of a card (its identity), if it has one.
+fn allow_once(p: &ferrum_agent::runtime::PermissionPrompt) -> Option<Choice> {
+    p.options.iter().map(|o| o.choice.clone()).find(|c| matches!(c, Choice::AllowOnce | Choice::Agent { kind: PermissionKind::AllowOnce, .. }))
+}
+
+/// The mode buttons a card offers (after its own options): "Allow Edits This Session" for
+/// an edit while the chat is in its asking mode, "Switch to Auto" (Claude Code, where its
+/// CLI offers Auto) unless already in Auto. Never on a dangerous request (like "Always
+/// Allow"), a question, or a card without an allow-once option.
+pub fn card_modes(wb: &Workbench, c: &super::Card) -> Vec<CardMode> {
+    let p = &c.prompt;
+    if p.dangerous || !p.questions.is_empty() || allow_once(p).is_none() || c.answer.is_some() {
+        return Vec::new();
+    }
+    let Some(sess) = wb.agent.rt(&c.conn).and_then(|rt| rt.session(&c.session)) else { return Vec::new() };
+    let mode = sess.mode.as_deref();
+    let mut out = Vec::new();
+    let edit = !p.diff.is_empty() || p.tool_call.as_ref().and_then(|t| sess.tool_calls.get(t)).is_some_and(|t| matches!(t.kind, Some(ToolKind::Edit)));
+    if let (Some(ask), Some(ae)) = (ask_id(&c.conn), auto_edit_id(&c.conn))
+        && edit
+        && mode == Some(ask)
+        && sess.modes.iter().any(|m| m == ae)
+    {
+        out.push(CardMode::AllowEdits);
+    }
+    if c.conn == "claude-code" && mode != Some(CLAUDE_AUTO) && sess.modes.iter().any(|m| m == CLAUDE_AUTO) {
+        out.push(CardMode::SwitchToAuto);
+    }
+    out
+}
+
+/// What the card says about its mode buttons.
+pub fn card_note(modes: &[CardMode]) -> Option<String> {
+    let mut parts = Vec::new();
+    if modes.contains(&CardMode::AllowEdits) {
+        parts.push("\u{201c}Allow Edits This Session\u{201d} allows this edit and switches this chat to Auto-edit: later edits do not ask, commands still ask.");
+    }
+    if modes.contains(&CardMode::SwitchToAuto) {
+        parts.push("\u{201c}Switch to Auto\u{201d} allows this request once and switches this chat to Claude Code's auto mode: what its safety check judges safe runs without asking.");
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// A card's mode button: the chat switches mode (Auto through the one-time confirmation),
+/// then this request is answered Allow Once (bound to the content the card showed).
+pub fn answer_with_mode(wb: &mut Workbench, cx: &mut Cx, id: CardId, cm: CardMode) {
+    let Some(card) = wb.agent.cards.get(&id).cloned() else { return };
+    if card.answer.is_some() || !card_modes(wb, &card).contains(&cm) {
+        return;
+    }
+    let Some(choice) = allow_once(&card.prompt) else { return };
+    let (mode, name) = match cm {
+        CardMode::AllowEdits => (auto_edit_id(&card.conn).unwrap_or_default(), "Auto-edit"),
+        CardMode::SwitchToAuto => (CLAUDE_AUTO, "Auto"),
+    };
+    let apply = move |wb: &mut Workbench, _cx: &mut Cx| {
+        // still the same, unanswered request (the dialog may have been up meanwhile)
+        let Some(c) = wb.agent.cards.get(&id) else { return };
+        if c.answer.is_some() || c.prompt.sig != card.prompt.sig {
+            return;
+        }
+        super::with_rt(wb, &card.conn, |rt, _| rt.set_mode(&card.session, mode));
+        super::answer(wb, id, &choice);
+        if let Some(c) = wb.agent.cards.get_mut(&id)
+            && c.answer.is_some()
+        {
+            c.answer = Some(format!("Allowed once; this chat switches to {name}"));
+        }
+        wb.agent.chat_dirty = true;
+    };
+    if cm == CardMode::SwitchToAuto {
+        confirm_auto(wb, apply, cx);
+    } else {
+        apply(wb, cx);
+    }
+}

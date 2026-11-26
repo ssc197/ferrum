@@ -29,7 +29,7 @@ use crate::jsonrpc::codes;
 
 /// `codex app-server`.
 pub fn launch(program: &Path) -> LaunchSpec {
-    LaunchSpec { program: program.to_path_buf(), args: vec!["app-server".into()], env: vec![], cwd: None }
+    LaunchSpec { program: program.to_path_buf(), args: vec!["app-server".into()], env: vec![], cwd: None, chosen_modes: Vec::new() }
 }
 
 /// Codex CLI versions this bridge was tested with (inclusive).
@@ -69,9 +69,16 @@ pub enum Mode {
     /// sandbox `workspace-write`, approvalPolicy `on-request`: edits inside the workspace
     /// and sandboxed commands run without asking; leaving the sandbox asks.
     AutoEdit,
+    /// sandbox `workspace-write`, approvalPolicy `never`: Codex edits in the workspace and
+    /// runs commands inside the sandbox WITHOUT ever asking; what the sandbox refuses fails
+    /// and goes back to Codex (`codex --help`: "never: Never ask for user approval Execution
+    /// failures are immediately returned to the model"). No network, no extra writable
+    /// roots. Never `danger-full-access`.
+    AutoSandboxed,
 }
 
-pub const MODES: [Mode; 3] = [Mode::ReadOnly, Mode::Ask, Mode::AutoEdit];
+/// In the picker's order.
+pub const MODES: [Mode; 4] = [Mode::ReadOnly, Mode::Ask, Mode::AutoEdit, Mode::AutoSandboxed];
 
 impl Mode {
     pub fn id(self) -> &'static str {
@@ -79,6 +86,7 @@ impl Mode {
             Mode::ReadOnly => "read-only",
             Mode::Ask => "ask",
             Mode::AutoEdit => "auto-edit",
+            Mode::AutoSandboxed => "auto-sandboxed",
         }
     }
     pub fn parse(s: &str) -> Option<Mode> {
@@ -89,13 +97,15 @@ impl Mode {
             Mode::ReadOnly => "Read-only",
             Mode::Ask => "Ask",
             Mode::AutoEdit => "Auto-edit",
+            Mode::AutoSandboxed => "Auto (sandboxed)",
         }
     }
     pub fn description(self) -> &'static str {
         match self {
-            Mode::ReadOnly => "Codex reads files and runs read-only commands; it asks before any edit or anything outside its read-only sandbox.",
-            Mode::Ask => "Codex asks before every edit and every command it does not know to be read-only (sandbox: workspace write).",
-            Mode::AutoEdit => "Codex edits files in the workspace and runs sandboxed commands without asking; it asks before leaving the sandbox.",
+            Mode::ReadOnly => "Reads files and runs read-only commands; asks before any edit.",
+            Mode::Ask => "Asks before every edit and every command not known to be read-only.",
+            Mode::AutoEdit => "Edits the workspace and runs sandboxed commands without asking; asks before leaving the sandbox.",
+            Mode::AutoSandboxed => "Never asks: edits the workspace and runs commands inside the sandbox (no network); what the sandbox blocks fails.",
         }
     }
     /// `approvalPolicy` (AskForApproval).
@@ -103,13 +113,14 @@ impl Mode {
         match self {
             Mode::ReadOnly | Mode::AutoEdit => "on-request",
             Mode::Ask => "untrusted",
+            Mode::AutoSandboxed => "never",
         }
     }
     /// `sandbox` (SandboxMode) for `thread/start`.
     pub fn sandbox_mode(self) -> &'static str {
         match self {
             Mode::ReadOnly => "read-only",
-            Mode::Ask | Mode::AutoEdit => "workspace-write",
+            Mode::Ask | Mode::AutoEdit | Mode::AutoSandboxed => "workspace-write",
         }
     }
     /// `sandboxPolicy` (SandboxPolicy) for `turn/start`: explicit, so a user or project
@@ -117,7 +128,7 @@ impl Mode {
     pub fn sandbox_policy(self) -> Value {
         match self {
             Mode::ReadOnly => json!({ "type": "readOnly", "networkAccess": false }),
-            Mode::Ask | Mode::AutoEdit => json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
+            Mode::Ask | Mode::AutoEdit | Mode::AutoSandboxed => json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
         }
     }
 }

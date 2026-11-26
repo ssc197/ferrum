@@ -64,6 +64,9 @@ enum Act {
     Open(PathBuf, u32),
     /// A card button: the prompt and the option's identity (never a position).
     Card(CardId, Choice),
+    /// A card's mode button ("Allow Edits This Session", "Switch to Auto"): allow-type,
+    /// so it needs a deliberate focus move after the guard, like an allow option.
+    CardMode(CardId, super::modes::CardMode),
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
     /// A question card: option `.2` of question `.1` (a radio button / checkbox), the
@@ -158,7 +161,7 @@ pub struct ChatView {
     pub attachments: Vec<Attachment>,
     /// The card button a deliberate focus move landed on after that card's input guard
     /// (an allow option takes Enter only then). Cleared whenever the card is re-armed.
-    card_moved: Option<(CardId, Choice)>,
+    card_moved: Option<Act>,
     /// What each card looked like when last painted (content signature, place on screen):
     /// any change re-arms its input guard.
     card_layout: HashMap<CardId, (u64, [i32; 4])>,
@@ -980,7 +983,7 @@ impl SidebarView for ChatView {
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
                 {
                     let act = self.acts[i].1.clone();
-                    if let Act::Card(pid, _) = &act
+                    if let Act::Card(pid, _) | Act::CardMode(pid, _) = &act
                         && !card_press_ok(wb, *pid, at)
                     {
                         return true;
@@ -1125,7 +1128,12 @@ impl SidebarView for ChatView {
                                     return true;
                                 }
                                 if let Act::Card(pid, choice) = &act
-                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&(*pid, choice.clone())), now)
+                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now)
+                                {
+                                    return true;
+                                }
+                                if let Act::CardMode(pid, _) = &act
+                                    && !card_key_ok(wb, *pid, &Choice::AllowOnce, self.card_moved.as_ref() == Some(&act), now)
                                 {
                                     return true;
                                 }
@@ -1263,10 +1271,10 @@ impl ChatView {
     /// A focus move by the user (Tab / arrows): deliberate when made after the card's guard.
     fn note_focus_move(&mut self, wb: &Workbench, now: Duration) {
         self.card_moved = None;
-        if let Some(Act::Card(pid, choice)) = self.focus.clone() {
+        if let Some(act @ (Act::Card(pid, _) | Act::CardMode(pid, _))) = self.focus.clone() {
             let after = wb.agent.cards.get(&pid).and_then(|c| c.shown_at).is_some_and(|s| now >= s + crate::modal::INPUT_GUARD);
             if after {
-                self.card_moved = Some((pid, choice));
+                self.card_moved = Some(act);
             }
         }
     }
@@ -1313,6 +1321,7 @@ impl ChatView {
                 }
             }
             Act::Card(pid, choice) => super::answer(wb, pid, &choice),
+            Act::CardMode(pid, cm) => super::modes::answer_with_mode(wb, cx, pid, cm),
             Act::QOption(pid, qi, oi) => super::ask::pick(wb, pid, qi, oi),
             Act::QOther(pid, qi) => super::ask::pick_other(wb, pid, qi),
             Act::QSubmit(pid) => super::ask::submit(wb, pid),
@@ -2090,7 +2099,7 @@ impl ChatView {
                 c.shown_at = Some(now);
             }
         }
-        if let Some((pid, _)) = &self.card_moved
+        if let Some(Act::Card(pid, _) | Act::CardMode(pid, _)) = &self.card_moved
             && rearm.contains(pid)
         {
             self.card_moved = None;
@@ -2247,9 +2256,30 @@ impl ChatView {
             self.button(scene, cx, wb, br, &label, Act::Card(super::card_id(wb, &c.conn, c.prompt.id), choice), primary, !guarded);
             bx += w + m.px(6.0);
         }
+        let mut labels = labels;
+        let cmodes = super::modes::card_modes(wb, c);
+        for cm in &cmodes {
+            let label = cm.label();
+            let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+            if bx + w > x + inner && bx > x {
+                bx = x;
+                by += bh + m.px(4.0);
+            }
+            let br = Rect::new(bx, by, w.min(inner), bh);
+            self.button(scene, cx, wb, br, label, Act::CardMode(super::card_id(wb, &c.conn, c.prompt.id), *cm), false, !guarded);
+            bx += w + m.px(6.0);
+            labels.push(label.to_string());
+        }
+        let mut ny = by + bh + m.px(4.0);
         if labels.iter().any(|l| l.starts_with("Always")) {
             let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.ui_small, th.desc_fg, inner);
-            scene.draw_text_line(&l, Point::new(x, by + bh + m.px(4.0)), m.px(18.0));
+            scene.draw_text_line(&l, Point::new(x, ny), m.px(18.0));
+            ny += m.px(18.0);
+        }
+        if let Some(note) = super::modes::card_note(&cmodes) {
+            let st = markdown::Style { th, m: &m, fg: th.desc_fg, default_lang: None };
+            let l = markdown::layout(cx, &markdown::plain(&note), &st, inner);
+            markdown::paint(scene, &l, Point::new(x, ny), 0.0, card);
         }
         self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
     }
@@ -2516,7 +2546,9 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     // the option rows, wrapped like the paint does
     let mut rows = 1.0;
     let mut bx = 0.0;
-    for (label, _, _) in card_options(&c.prompt, &name) {
+    let cmodes = super::modes::card_modes(wb, c);
+    let labels = card_options(&c.prompt, &name).into_iter().map(|o| o.0).chain(cmodes.iter().map(|m| m.label().to_string()));
+    for label in labels {
         let w = cx.text().shape(&label, FontId::UI, m.ui, wb.theme.fg).width() + m.px(18.0);
         if bx + w > inner && bx > 0.0 {
             rows += 1.0;
@@ -2525,7 +2557,8 @@ fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
         bx += w + m.px(6.0);
     }
     let always = card_options(&c.prompt, &name).iter().any(|o| o.0.starts_with("Always"));
-    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 }
+    let note = super::modes::card_note(&cmodes).map(|n| markdown::layout(cx, &markdown::plain(&n), &st, inner).height + m.px(4.0)).unwrap_or(0.0);
+    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 } + note
 }
 
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
@@ -2691,23 +2724,23 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
         .iter()
         .map(|(id, n)| QuickItem {
             label: ferrum_agent::policy::reveal(n),
-            description: if unattended.contains(id) { format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)) } else { ferrum_agent::policy::reveal(id) },
+            // VS Code Quick Pick: the name, a one-line plain description
+            description: match super::modes::description(&sel, id) {
+                Some(d) => d.to_string(),
+                None if unattended.contains(id) => format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)),
+                None => ferrum_agent::policy::reveal(id),
+            },
             detail: if Some(id) == s.mode.as_ref() { "current".into() } else { String::new() },
             id: id.clone(),
             ..Default::default()
         })
         .collect();
     let sid = sid.to_string();
-    crate::quick_input::open_pick(wb, "Select the agent's mode (the agent's own modes)", items, move |wb, _cx, it| {
+    let title = if super::modes::description(&sel, "default").is_some() || super::modes::description(&sel, "ask").is_some() { "Select a mode" } else { "Select the agent's mode (the agent's own modes)" };
+    crate::quick_input::open_pick(wb, title, items, move |wb, cx, it| {
         let id = wb.agent.selected.clone();
-        let m = it.id.clone();
-        // A held prompt (the agent refused the asking mode) is sent once this mode is confirmed.
-        if let Some(c) = wb.agent.conns.get_mut(&id)
-            && c.held.is_some()
-        {
-            c.release_held = Some(m.clone());
-        }
-        super::with_rt(wb, &id, |rt, _| rt.set_mode(&sid, &m));
+        // a held prompt is released once the agent confirms; Auto asks once first
+        super::modes::choose(wb, cx, &id, &sid, &it.id);
     });
 }
 

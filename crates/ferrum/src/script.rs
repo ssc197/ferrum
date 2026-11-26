@@ -1127,6 +1127,7 @@ impl Workbench {
                 "message": q.message,
                 "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
+                "descriptions": q.items.iter().take(30).map(|i| i.description.clone()).collect::<Vec<_>>(),
                 "selected": q.selected,
             })
         });
@@ -1211,6 +1212,7 @@ impl Workbench {
             "status": self.status.items().iter().map(|i| i.text.clone()).collect::<Vec<_>>(),
             "statusById": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.text.clone()))).collect::<serde_json::Map<String, Value>>(),
             "statusTooltips": self.status.items().iter().map(|i| (i.id.clone(), Value::from(i.tooltip.clone()))).collect::<serde_json::Map<String, Value>>(),
+            "statusBackgrounds": self.status.items().iter().map(|i| (i.id.clone(), i.background.map(|c| Value::from(format!("{c:?}"))).unwrap_or(Value::Null))).collect::<serde_json::Map<String, Value>>(),
             "chord": crate::keymap::format_label(&self.chord),
             "lsp": crate::lsp::dump_state(self),
             "scm": crate::scm::dump(self),

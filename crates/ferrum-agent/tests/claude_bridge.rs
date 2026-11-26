@@ -65,6 +65,7 @@ fn start_with_root(script: Value, tweak: impl FnOnce(&std::path::Path, &mut Clau
         cwd: root.clone(),
         target: SpawnTarget::Local,
         reaper: None,
+        chosen_modes: Vec::new(),
     };
     let (transport, stats) = seam::transport(template, cfg, false, seam::MAX_CHILD_LINE).unwrap();
     connect(dir, root, transport, stats, log)
@@ -504,6 +505,7 @@ fn live_conformance_with_the_installed_claude() {
         cwd: root.clone(),
         target: SpawnTarget::Local,
         reaper: None,
+        chosen_modes: Vec::new(),
     };
     let cfg = ClaudeConfig::new(program, CliFeatures::default(), seam::seed());
     let cap_dir = tempfile::tempdir().unwrap();
@@ -595,7 +597,7 @@ fn captures_never_hold_account_fields() {
     let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
     std::fs::create_dir_all(&root).unwrap();
     let cap = dir.path().join("cap.jsonl");
-    let template = SpawnSpec { program: fake_claude(), args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None };
+    let template = SpawnSpec { program: fake_claude(), args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() };
     let help = "--permission-mode <m>\n--setting-sources x\n--strict-mcp-config\n--settings x\n--output-format x\n";
     let cfg = ClaudeConfig::new(fake_claude(), CliFeatures::from_help(help, None), 7);
     let (transport, stats) = seam::transport_with_capture(template, cfg, false, seam::MAX_CHILD_LINE, Some(std::fs::File::create(&cap).unwrap())).unwrap();

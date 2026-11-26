@@ -144,7 +144,7 @@ fn running(cwd: &Path, mode: &str) -> (CodexBridge, Vec<Value>) {
 #[test]
 fn every_request_the_bridge_sends_is_schema_valid() {
     let dir = tempfile::tempdir().unwrap();
-    for mode in ["read-only", "ask", "auto-edit"] {
+    for mode in ["read-only", "ask", "auto-edit", "auto-sandboxed"] {
         let (mut b, mut sent) = running(dir.path(), mode);
         b.on_client(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"th1"}}));
         sent.extend(agent_lines(&b.on_client(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"th1"}}))));

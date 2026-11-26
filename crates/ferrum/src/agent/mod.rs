@@ -19,6 +19,7 @@ pub mod guard;
 pub mod host;
 pub mod hostfs;
 pub mod inline;
+pub mod modes;
 pub mod remote;
 pub mod review;
 pub mod send;
@@ -717,7 +718,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
-    rc.preferred_mode = wb.agent.settings.mode_for(id).or(entry.quirks.preferred_mode.clone());
+    // the user's choice: folder override, default-mode setting, per-agent mode, the asking mode
+    rc.preferred_mode = modes::start_mode(wb, id);
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     // The policy's view of the file system: this machine's, or the remote host's facts
@@ -1237,7 +1239,7 @@ pub fn intro(wb: &Workbench, id: &str) -> String {
         return format!("{name} \u{2014} its edits arrive in your editor as unsaved changes, and you can pause it before any action.");
     }
     let sess = wb.agent.conns.get(id).and_then(|c| c.rt.as_ref().zip(c.session.as_ref())).and_then(|(rt, s)| rt.session(s));
-    let mode = sess.and_then(|s| s.mode.clone()).or_else(|| wb.agent.settings.mode_for(id)).or_else(|| e.and_then(|e| e.quirks.preferred_mode.clone()));
+    let mode = sess.and_then(|s| s.mode.clone()).or_else(|| modes::start_mode(wb, id));
     let shown = |m: &str| -> String {
         let n = sess.and_then(|s| s.mode_names.iter().find(|(i, _)| i == m).map(|(_, n)| n.clone())).unwrap_or_else(|| m.to_string());
         ferrum_agent::policy::reveal(&n)
@@ -1246,8 +1248,10 @@ pub fn intro(wb: &Workbench, id: &str) -> String {
     match (id, mode.as_deref()) {
         ("claude-code", Some("default") | None) => "Claude Code \u{00b7} Ask mode \u{2014} it asks before editing files or running commands.".into(),
         ("claude-code", Some("plan")) => "Claude Code \u{00b7} Plan mode \u{2014} it reads and plans, and changes nothing.".into(),
+        ("claude-code", Some("auto")) => "Claude Code \u{00b7} Auto mode \u{2014} its own safety check lets what it judges safe run WITHOUT asking you; the rest still asks. Stop interrupts it.".into(),
         ("claude-code", Some(m)) => format!("Claude Code \u{00b7} {} mode \u{2014} it may act WITHOUT asking you. Only Stop interrupts it.", shown(m)),
         ("codex", Some("read-only")) if native_codex => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands, and asks before anything else.".into(),
+        ("codex", Some("auto-sandboxed")) if native_codex => "Codex \u{00b7} Auto (sandboxed) \u{2014} it never asks: it edits and runs commands inside its workspace sandbox (no network). Stop interrupts it.".into(),
         ("codex", Some("auto-edit")) if native_codex => "Codex \u{00b7} Auto-edit mode \u{2014} it edits files and runs sandboxed commands WITHOUT asking you.".into(),
         ("codex", _) if native_codex => "Codex \u{00b7} Ask mode \u{2014} it asks before editing files or running commands that could change something.".into(),
         ("codex", Some("read-only") | None) => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands without asking, and cannot edit.".into(),
@@ -1261,7 +1265,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
     let fs = e.is_some_and(|e| e.quirks.uses_client_fs);
     let name = e.map(|e| e.display_name.clone()).unwrap_or_default();
     let mode = wb.agent.conns.get(id).and_then(|c| c.rt.as_ref().zip(c.session.as_ref())).and_then(|(rt, s)| rt.session(s)).and_then(|s| s.mode.clone());
-    let mode = mode.or_else(|| wb.agent.settings.mode_for(id)).or_else(|| e.and_then(|e| e.quirks.preferred_mode.clone()));
+    let mode = mode.or_else(|| modes::start_mode(wb, id));
     if fs {
         return Caps {
             reads_observed: true,
@@ -1288,6 +1292,13 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             gated: true,
             can_edit: false,
             summary: "Claude Code in mode Plan reads and plans only; it changes nothing until you choose another mode.".into(),
+        },
+        ("claude-code", Some("auto")) => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: false,
+            can_edit: true,
+            summary: "Claude Code is in its auto mode (your choice): its own safety check lets what it judges safe run WITHOUT asking; what it does not judge safe still comes to you as a card. Ferrum observes the writes in this folder, attributes them to the turn and lets you review or revert them; Stop interrupts it.".into(),
         },
         ("claude-code", Some(m)) => Caps {
             reads_observed: false,
@@ -1329,6 +1340,13 @@ fn codex_bridge_caps(mode: Option<&str>) -> Caps {
             gated: true,
             can_edit: false,
             summary: "Codex is in mode Read-only: it reads files and runs read-only commands without asking; its sandbox keeps it from editing, and every edit or escalation asks you first (Ferrum shows each request and can hold it).".into(),
+        },
+        Some("auto-sandboxed") => Caps {
+            reads_observed: false,
+            writes_mediated: false,
+            gated: false,
+            can_edit: true,
+            summary: "Codex is in mode Auto (sandboxed): it never asks. It edits files in this folder and runs commands inside its sandbox (no network, no other writable folders); what the sandbox blocks fails and goes back to Codex. Ferrum observes the writes in this folder, attributes them to the turn and lets you review or revert them; Stop interrupts it.".into(),
         },
         Some("auto-edit") => Caps {
             reads_observed: false,
@@ -2178,6 +2196,30 @@ fn register_commands(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    c.register(
+        Command::new("agent.test.cardMode", "Card Mode Button (test)", |wb, cx, a| {
+            // Scripted tests only: the card's mode button past its input guard.
+            let Some(id) = card_from_args(wb, a) else { return };
+            let cm = match a.get("action").and_then(Value::as_str) {
+                Some("auto") => modes::CardMode::SwitchToAuto,
+                _ => modes::CardMode::AllowEdits,
+            };
+            modes::answer_with_mode(wb, cx, id, cm);
+        })
+        .test_only(),
+    );
+    c.register(
+        Command::new("agent.test.chooseMode", "Choose Mode (test)", |wb, cx, a| {
+            // Scripted tests only: what picking a mode in the picker does.
+            let id = wb.agent.selected.clone();
+            let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return };
+            if let Some(m) = a.get("mode").and_then(Value::as_str) {
+                modes::choose(wb, cx, &id, &sid, m);
+            }
+        })
+        .test_only(),
+    );
+    c.register(Command::new("agent.setFolderDefaultMode", "Set Default Mode for This Folder...", modes::pick_folder_default_cmd).category("Agent"));
 }
 
 // ---------------------------------------------------------------- dump
@@ -2255,6 +2297,8 @@ pub fn dump(wb: &Workbench) -> Value {
     json!({
         "installed": a.installed,
         "selected": a.selected,
+        "autoModeAccepted": a.settings.auto_mode_accepted,
+        "startMode": modes::start_mode(wb, &a.selected),
         "enabled": a.settings.enabled,
         "unavailable": unavailable_reason(wb),
         "remote": remote_v,
@@ -2276,6 +2320,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "picked": c.q.picked, "otherOn": c.q.other_on, "other": c.q.other, "summary": c.q.summary,
             "notShown": chat::card_shown(wb, c).0, "diffLinesShown": chat::card_shown(wb, c).1,
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
+            "modeButtons": modes::card_modes(wb, c).iter().map(|m| m.label()).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
         "attribution": a.attribution.dump(),

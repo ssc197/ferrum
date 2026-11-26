@@ -138,6 +138,19 @@ it on for the folder in the Agent Customizations view; user settings
 `ferrum.agent.claude.transport: "acp-adapter"` (hidden fallback) uses the Node adapter
 `claude-agent-acp` instead.
 
+Code's Ask, Auto-edit, Auto (Claude Code's auto mode: its safety check approves what it
+judges safe and asks about the rest; a one-time confirmation, remembered as the user
+setting `ferrum.agent.autoModeAccepted`) and Plan, and Codex's Read-only, Ask, Auto-edit
+and Auto (sandboxed) (never asks, inside its workspace sandbox, no network). New chats
+start in the user setting `ferrum.agent.claude.defaultMode` / `ferrum.agent.codex.defaultMode`
+(default `ask`) unless **Agent: Set Default Mode for This Folder...** set one for the folder
+(kept in Ferrum's own state, never in the workspace). A permission card for an edit in Ask
+also offers "Allow Edits This Session" (Auto-edit) and, for Claude Code, "Switch to Auto".
+The status item turns the warning colour in Auto / Auto-edit. A mode the agent reports
+that you did not choose (bypass permissions, don't ask, auto without your choice) is still
+a DANGER: Ferrum asks for Ask back and holds prompts. Bypass permissions is not offered.
+Inline chat (Ctrl+I) always uses the restrictive mode.
+
 Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
 instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
 state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by

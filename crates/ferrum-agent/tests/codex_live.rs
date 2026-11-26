@@ -147,7 +147,7 @@ fn live_codex_conformance() {
     let t0 = Instant::now();
     let spec = bridge::native_spawn_spec(
         BridgeKind::Codex,
-        SpawnSpec { program: codex, args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None },
+        SpawnSpec { program: codex, args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: vec![] }, cwd: root.clone(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() },
     );
     let mut native = ferrum_agent::transport::spawn_local(&spec).unwrap();
     native.reader = Box::new(Tee::new(native.reader, fin));

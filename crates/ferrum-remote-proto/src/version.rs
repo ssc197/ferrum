@@ -46,7 +46,11 @@
 /// fixed CLI commands, MCP test, private launch files, customization files; a scan is
 /// answered also for an untrusted folder, everything else is refused there). Without it the
 /// view says to reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 8;
+/// 9 = the user's Auto mode (additive): `OpenAgentChild.user_modes`, the permission modes
+/// the user chose for the process (Claude Code's `auto`); the server lets
+/// `--permission-mode auto` pass only when it is named there. An older server refuses
+/// such a spawn (`auto` was forbidden outright) and the chat says so; reconnect to update.
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides

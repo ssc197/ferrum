@@ -445,9 +445,10 @@ impl AgentChild {
         if o.args.iter().any(|a| a.0.contains(&0)) || o.env.iter().any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0')) {
             return Err(refuse(cx, false, "refused: an argument or environment variable is malformed".into()));
         }
-        // the permission flags no bridge ever passes (one list: `ferrum_agent::launchguard`)
+        // the permission flags no bridge ever passes (one list: `ferrum_agent::launchguard`);
+        // `--permission-mode auto` only when the request says the user chose it (protocol 9)
         let argv: Vec<String> = o.args.iter().map(|a| String::from_utf8_lossy(&a.0).into_owned()).collect();
-        if let Some(bad) = ferrum_agent::launchguard::forbidden_in(&argv) {
+        if let Some(bad) = ferrum_agent::launchguard::forbidden_in_with(&argv, &o.user_modes) {
             return Err(refuse(cx, false, format!("refused: `{bad}` is never passed to an agent")));
         }
         // every agent process passes the project-configuration gate here (none without it)
@@ -512,6 +513,7 @@ impl AgentChild {
             cwd,
             target: SpawnTarget::Local,
             reaper: std::env::current_exe().ok(),
+            chosen_modes: Vec::new(),
         };
         let t = match ferrum_agent::transport::spawn_local(&spec) {
             Ok(t) => t,

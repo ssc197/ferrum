@@ -13,6 +13,12 @@ pub const FORBIDDEN_FLAGS: [&str; 5] = ["--dangerously-skip-permissions", "--all
 /// Permission-mode / sandbox values that must never reach an agent CLI.
 pub const FORBIDDEN_MODES: [&str; 4] = ["bypassPermissions", "dontAsk", "auto", "danger-full-access"];
 
+/// Forbidden modes the USER may choose (Claude Code's `auto`, picked in the mode picker or
+/// set as the user's default mode): allowed only when the spawn request says the user chose
+/// it ([`forbidden_in_with`]). `bypassPermissions`, `dontAsk` and `danger-full-access` are
+/// never allowed, whatever the request says.
+pub const USER_CHOOSABLE_MODES: [&str; 1] = ["auto"];
+
 /// Options whose value is a permission mode / sandbox / approval policy.
 const MODE_OPTIONS: [&str; 6] = ["--permission-mode", "--sandbox", "-s", "--ask-for-approval", "-a", "--approval-mode"];
 
@@ -20,6 +26,13 @@ const MODE_OPTIONS: [&str; 6] = ["--permission-mode", "--sandbox", "-s", "--ask-
 /// anywhere (also as `--flag=value`), or a forbidden mode as the value of a mode option
 /// (`--permission-mode bypassPermissions`, `--permission-mode=dontAsk`, `-s danger-full-access`).
 pub fn forbidden_in<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    forbidden_in_with(args, &[] as &[&str])
+}
+
+/// [`forbidden_in`], except that a mode of [`USER_CHOOSABLE_MODES`] named in `chosen` (the
+/// modes the user chose, carried by the spawn request) may be the value of a mode option.
+pub fn forbidden_in_with<S: AsRef<str>, C: AsRef<str>>(args: &[S], chosen: &[C]) -> Option<String> {
+    let chosen_ok = |v: &str| USER_CHOOSABLE_MODES.contains(&v) && chosen.iter().any(|c| c.as_ref() == v);
     for (i, a) in args.iter().map(AsRef::as_ref).enumerate() {
         let (name, inline) = match a.split_once('=') {
             Some((n, v)) => (n, Some(v)),
@@ -30,7 +43,7 @@ pub fn forbidden_in<S: AsRef<str>>(args: &[S]) -> Option<String> {
         }
         if MODE_OPTIONS.contains(&name) {
             let value = inline.or_else(|| args.get(i + 1).map(AsRef::as_ref)).unwrap_or("");
-            if FORBIDDEN_MODES.contains(&value) {
+            if FORBIDDEN_MODES.contains(&value) && !chosen_ok(value) {
                 return Some(format!("{name} {value}"));
             }
         }
@@ -72,6 +85,14 @@ mod tests {
         }
         for a in [&["-p", "--permission-mode=default"][..], &["--permission-mode", "manual"], &["--setting-sources", "user"], &["app-server"], &["--model=sonnet"], &["--color", "auto"], &["auto"]] {
             assert!(forbidden_in(a).is_none(), "{a:?}");
+        }
+        // the user's choice of `auto` lets `auto` pass, nothing else
+        let auto: &[&str] = &["auto"];
+        assert!(forbidden_in_with(&["--permission-mode", "auto"], auto).is_none());
+        assert!(forbidden_in_with(&["--permission-mode=auto"], auto).is_none());
+        for a in [&["--permission-mode", "bypassPermissions"][..], &["--permission-mode", "dontAsk"], &["--dangerously-skip-permissions"], &["-s", "danger-full-access"]] {
+            assert!(forbidden_in_with(a, auto).is_some(), "{a:?}");
+            assert!(forbidden_in_with(a, &["bypassPermissions", "dontAsk", "danger-full-access"]).is_some(), "{a:?}");
         }
         for v in ["LD_PRELOAD", "ld_library_path", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "BASH_ENV", "ENV", "PERL5OPT", "RUBYOPT", "GIT_SSH_COMMAND", "JAVA_TOOL_OPTIONS", "PATH"] {
             assert!(is_injection_var(v) && !env_allowed(v), "{v}");

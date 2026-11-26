@@ -39,7 +39,7 @@ fn ready(dir: &Path) -> CodexBridge {
     assert_eq!(c[0]["result"]["sessionId"], "thr-1");
     assert_eq!(c[0]["result"]["modes"]["currentModeId"], "ask");
     let ids: Vec<&str> = c[0]["result"]["modes"]["availableModes"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["read-only", "ask", "auto-edit"]);
+    assert_eq!(ids, ["read-only", "ask", "auto-edit", "auto-sandboxed"]);
     b
 }
 

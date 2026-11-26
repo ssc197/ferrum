@@ -478,6 +478,96 @@ fn mode_switch_confirms_only_after_the_cli() {
     assert_eq!(lines(&out)[0].1["type"], "user");
 }
 
+/// A CLI whose help lists `auto` (2.1.332): Auto is offered.
+fn cfg_auto() -> ClaudeConfig {
+    let f = CliFeatures { ask_mode_value: "manual".into(), auto_mode: true, detected: true, ..Default::default() };
+    ClaudeConfig::new("/opt/bin/claude".into(), f, 42)
+}
+
+fn danger(out: &[ClaudeOut]) -> bool {
+    updates(out).iter().any(|u| u["title"].as_str().is_some_and(|t| t.starts_with("DANGER")))
+}
+
+/// The CLI in `auto` is expected only when the user
+/// chose Auto; `auto` without that choice, and `bypassPermissions` always, are the
+/// unattended case (DANGER, Ask asked back, requests denied, prompts held).
+#[test]
+fn auto_is_expected_only_when_the_user_chose_it() {
+    let (mut t, out) = ready_with(cfg_auto());
+    let modes: Vec<String> = response(&out, 2)["result"]["modes"]["availableModes"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(modes, ["default", "acceptEdits", "auto", "plan"]);
+    let sid = t.sid.clone();
+    // 1. `auto` reported without the user's choice: DANGER, Ask asked back, as before
+    let out = t.cli(json!({"type":"system","subtype":"status","permissionMode":"auto"}));
+    assert!(danger(&out), "{out:?}");
+    let back = lines(&out).into_iter().find(|(_, l)| l["request"]["subtype"] == "set_permission_mode").expect("asks for Ask back").1;
+    assert_eq!(back["request"]["mode"], "default");
+    let out = t.cli(can_use("r0", json!({})));
+    assert_eq!(lines(&out)[0].1["response"]["response"]["behavior"], "deny");
+    t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":back["request_id"],"response":{}}}));
+    // 2. the user chooses Auto: the CLI is asked, confirms, reports `auto`: no DANGER
+    let (id, out) = t.req("session/set_mode", json!({"sessionId":sid,"modeId":"auto"}));
+    let l = lines(&out);
+    assert_eq!(l[0].1["request"], json!({"subtype":"set_permission_mode","mode":"auto"}));
+    let mut out = t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":l[0].1["request_id"],"response":{}}}));
+    assert_eq!(response(&out, id)["result"], json!({}));
+    out.extend(t.cli(json!({"type":"system","subtype":"status","status":null,"permissionMode":"auto"})));
+    assert!(!danger(&out), "{out:?}");
+    assert!(lines(&out).iter().all(|(_, l)| l["request"]["subtype"] != "set_permission_mode"), "no return to Ask: {out:?}");
+    // what Claude Code's auto mode still asks about reaches the user as a card
+    let (_, _) = t.prompt("go");
+    let out = t.cli(can_use("r1", json!({})));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    // 3. `bypassPermissions` is never the user's choice: shown as the mode, Ask asked back
+    // even in Auto (the DANGER notice is once per process: it was shown in step 1)
+    let out = t.cli(json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions"}));
+    assert!(updates(&out).iter().any(|u| u["currentModeId"] == "bypassPermissions"), "{out:?}");
+    assert!(lines(&out).iter().any(|(_, l)| l["request"]["mode"] == "default"));
+}
+
+/// The user's Auto survives a restart of its process: the resume launches in `auto` and
+/// says the user chose it (the server lets it pass only then); leaving Auto and the CLI
+/// refusing is the unattended case.
+#[test]
+fn auto_resumes_in_auto_and_a_refused_return_is_unattended() {
+    let (mut t, _) = ready_with(cfg_auto());
+    let sid = t.sid.clone();
+    let (_, out) = t.req("session/set_mode", json!({"sessionId":sid,"modeId":"auto"}));
+    let rid = lines(&out)[0].1["request_id"].clone();
+    t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{}}}));
+    let (pid, _) = t.prompt("hi");
+    let out = t.cli(json!({"type":"result","subtype":"success","is_error":false}));
+    assert_eq!(response(&out, pid)["result"]["stopReason"], "end_turn");
+    t.b.on_child_exit(t.child, Some(0));
+    let (_, out) = t.prompt("again");
+    let (child, spec) = spawns(&out).pop().unwrap();
+    let a = args(&spec).join(" ");
+    assert!(a.contains("--permission-mode auto") && a.contains("--resume"), "{a}");
+    assert_eq!(spec.chosen_modes, ["auto"]);
+    assert_eq!(crate::launchguard::forbidden_in_with(&args(&spec), &spec.chosen_modes), None);
+    assert!(crate::launchguard::forbidden_in(&args(&spec)).is_some());
+    t.child = child;
+    let init = lines(&out).pop().unwrap().1;
+    t.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"],"response":{}}}));
+    t.cli(json!({"type":"result","subtype":"success","is_error":false}));
+    // leaving Auto: a stale `auto` report while the switch is pending is not a DANGER
+    let (id, out) = t.req("session/set_mode", json!({"sessionId":sid,"modeId":"default"}));
+    let rid = lines(&out)[0].1["request_id"].clone();
+    assert!(!danger(&t.cli(json!({"type":"system","subtype":"status","permissionMode":"auto"}))));
+    // the CLI refuses: it stays in a mode the user no longer chose
+    let out = t.cli(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"no"}}));
+    assert!(response(&out, id)["error"].is_object());
+    assert!(danger(&out), "{out:?}");
+    let (pid, out) = t.prompt("go on");
+    assert!(response(&out, pid)["error"]["message"].as_str().unwrap().contains("unattended"));
+    // a session that never chose Auto launches without it
+    let (mut t2, _) = ready_with(cfg_auto());
+    t2.b.on_child_exit(t2.child, Some(0));
+    let (_, out) = t2.prompt("x");
+    let (_, spec) = spawns(&out).pop().unwrap();
+    assert!(spec.chosen_modes.is_empty() && !args(&spec).contains(&"auto".to_string()));
+}
+
 #[test]
 fn model_switch_through_set_model() {
     let mut t = ready();

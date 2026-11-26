@@ -150,7 +150,9 @@ pub fn main() {
         eprintln!("usage: fake-codex app-server");
         std::process::exit(2);
     }
-    let mut log = std::env::var("FAKE_CODEX_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    // the log: `FAKE_CODEX_LOG`, else `<argv0>.log` when the script says `"log": true`
+    let log_path = std::env::var("FAKE_CODEX_LOG").ok().or_else(|| script.get("log").and_then(Value::as_bool).filter(|b| *b).map(|_| format!("{argv0}.log")));
+    let mut log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
