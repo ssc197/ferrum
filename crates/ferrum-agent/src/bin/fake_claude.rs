@@ -51,6 +51,8 @@ struct Fake {
 enum Wait {
     Ask { id: String, allow: Vec<Value>, deny: Vec<Value> },
     Interrupt(Vec<Value>),
+    /// Until a user message arrives in the running turn (steering): then these steps.
+    Steer(Vec<Value>),
 }
 
 fn subst(v: &Value, sid: &str, cwd: &str) -> Value {
@@ -101,6 +103,9 @@ impl Fake {
                 return;
             } else if let Some(id) = s.get("cancel_ask").and_then(Value::as_str) {
                 self.emit(json!({"type":"control_cancel_request","request_id":id}));
+            } else if let Some(then) = s.get("wait_steer").and_then(Value::as_array) {
+                self.waiting = Some((Wait::Steer(then.clone()), steps));
+                return;
             } else if let Some(then) = s.get("wait_interrupt").and_then(Value::as_array) {
                 self.waiting = Some((Wait::Interrupt(then.clone()), steps));
                 return;
@@ -210,6 +215,17 @@ impl Fake {
                     } else {
                         self.waiting = Some((Wait::Ask { id, allow: a, deny: d }, rest));
                     }
+                }
+            }
+            "user" if matches!(self.waiting, Some((Wait::Steer(_), _))) => {
+                // a message into the running turn: answered in the same turn
+                if let Some((Wait::Steer(then), rest)) = self.waiting.take() {
+                    let t = v.pointer("/message/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+                    let p = v.get("priority").and_then(Value::as_str).unwrap_or("none").to_string();
+                    let mut s = vec![json!({"text": format!("steered:{t} priority:{p} ")})];
+                    s.extend(then);
+                    s.extend(rest);
+                    self.steps(s);
                 }
             }
             "user" => {

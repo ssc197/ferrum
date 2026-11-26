@@ -67,6 +67,8 @@ enum Act {
     /// A card's mode button ("Allow Edits This Session", "Switch to Auto"): allow-type,
     /// so it needs a deliberate focus move after the guard, like an allow option.
     CardMode(CardId, super::modes::CardMode),
+    /// A queued message's action (Edit, Remove, Send, Send Now), by its key.
+    Queue(u64, super::send::QueueAction),
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
     /// A question card: option `.2` of question `.1` (a radio button / checkbox), the
@@ -751,7 +753,7 @@ impl SidebarView for ChatView {
         let ta = Rect::new(input_box.x + m.px(2.0), iy, input_box.w - m.px(4.0), ta_h - m.px(4.0));
         self.push(ta, Act::Input);
         let name = wb.agent.display_name(&sel);
-        self.input.placeholder = format!("Ask {name} (@ attaches a file)");
+        self.input.placeholder = if running || pending { format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter") } else { format!("Ask {name} (@ attaches a file)") };
         let mut style = view_kit::input_style(&th, &m);
         style.background = Color::TRANSPARENT;
         style.border = Color::TRANSPARENT;
@@ -1152,7 +1154,13 @@ impl SidebarView for ChatView {
                 // the input
                 match key {
                     Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
-                        submit_from_view_inner(self, wb, cx, None);
+                        submit_from_view_inner(self, wb, cx, None, false);
+                        cx.request_redraw();
+                        true
+                    }
+                    // Send Now: into the running turn (or Stop, then send)
+                    Key::Enter if mods.ctrl && !mods.shift && !mods.alt => {
+                        submit_from_view_inner(self, wb, cx, None, true);
                         cx.request_redraw();
                         true
                     }
@@ -1286,7 +1294,8 @@ impl ChatView {
             Act::Follow => super::follow::toggle(wb, cx),
             Act::Review | Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
-            Act::Send => submit_from_view_inner(self, wb, cx, None),
+            Act::Send => submit_from_view_inner(self, wb, cx, None, false),
+            Act::Queue(k, a) => super::send::act(wb, k, a),
             Act::Stop => {
                 super::cancel(wb);
             }
@@ -1629,6 +1638,52 @@ impl ChatView {
         h
     }
 
+    /// A queued message: "Queued — sends when <agent> finishes" (or why it waits), its text,
+    /// and Edit / Remove / Send Now (Send when it waits for the user). Returns the height.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool, key: u64) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let Some(q) = wb.agent.send.queued.iter().find(|q| q.key == key).cloned() else { return 0.0 };
+        let name = wb.agent.display_name(&q.agent);
+        let n = q.attachments.len();
+        let text = if n == 0 { q.text.clone() } else { format!("{}\n\n+ {n} attachment{}", q.text, if n == 1 { "" } else { "s" }) };
+        let st = markdown::Style { th, m: &m, fg: th.fg.fade(0.7), default_lang: None };
+        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w - m.px(16.0));
+        let bh = m.px(26.0);
+        let h = m.px(28.0) + lay.height + m.px(12.0) + m.px(6.0) + bh + m.px(10.0);
+        if !paint {
+            return h;
+        }
+        let head = if q.steering {
+            format!("Sending into {name}'s running turn\u{2026}")
+        } else if q.after_stop {
+            "Sends right after the stop".to_string()
+        } else if let Some(p) = &q.paused {
+            p.clone()
+        } else {
+            format!("Queued \u{2014} sends when {name} finishes")
+        };
+        let gl = if q.paused.is_some() && !q.after_stop { Status::Cancelled } else { Status::Pending };
+        status_glyph(scene, Rect::new(at.x, at.y + m.px(8.0), m.px(14.0), m.px(14.0)), gl, th);
+        let l = fit(cx, &head, m.ui_small + 1.0, if q.paused.is_some() { th.fg } else { th.desc_fg }, w - m.px(20.0));
+        scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), at.y + m.px(4.0)), m.px(22.0));
+        let bubble = Rect::new(at.x, at.y + m.px(28.0), w, lay.height + m.px(12.0));
+        scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.5));
+        scene.border(bubble, 1.0, 4.0, th.widget_border.fade(0.5));
+        markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
+        let mut bx = at.x;
+        let by = bubble.bottom() + m.px(6.0);
+        use super::send::QueueAction as Q;
+        let send = if q.paused.is_some() && !q.after_stop { ("Send", Q::Send) } else { ("Send Now", Q::SendNow) };
+        for (label, a) in [("Edit", Q::Edit), ("Remove", Q::Remove), send] {
+            let bw = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+            self.button(scene, cx, wb, Rect::new(bx, by, bw, bh), label, Act::Queue(key, a), false, !q.steering);
+            bx += bw + m.px(6.0);
+        }
+        h
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_activity(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32, turn: TurnId, _now: Duration) -> f32 {
         let th = &wb.theme;
@@ -1752,7 +1807,11 @@ impl ChatView {
                 markdown::paint(scene, &lay, Point::new(rr.x + m.px(12.0), rr.y + m.px(4.0)), 0.0, tr);
                 y += rr.h + gap;
             }
-            self.paint_pending(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
+            y += self.paint_pending(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
+            let keys: Vec<u64> = super::send::queued_for(wb, &sel).map(|q| q.key).collect();
+            for k in keys {
+                y += self.paint_queued(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true, k);
+            }
             self.content_h = 0.0;
             return;
         };
@@ -1778,6 +1837,8 @@ impl ChatView {
             Working,
             /// The message on its way (not with the agent yet).
             Pending,
+            /// A queued message (by key).
+            Queued(u64),
         }
         // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
         // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
@@ -1827,6 +1888,9 @@ impl ChatView {
         if has_pending {
             rows.push(Row::Pending);
         }
+        for q in super::send::queued_for(wb, &sel) {
+            rows.push(Row::Queued(q.key));
+        }
         // Heights
         let mut heights = Vec::with_capacity(rows.len());
         let mut laid: HashMap<usize, MdLayout> = HashMap::new();
@@ -1838,6 +1902,7 @@ impl ChatView {
                 Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
                 Row::Caps => self.paint_intro(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
                 Row::Pending => self.paint_pending(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false),
+                Row::Queued(k) => self.paint_queued(wb, scene, cx, Point::new(0.0, 0.0), cw, tr, false, *k),
                 Row::Item(i) => match &sess.transcript[*i] {
                     TranscriptItem::User(t) => {
                         prev_agent = false;
@@ -1948,6 +2013,9 @@ impl ChatView {
                     }
                     Row::Pending => {
                         self.paint_pending(wb, scene, cx, Point::new(x, y), cw, tr, true);
+                    }
+                    Row::Queued(k) => {
+                        self.paint_queued(wb, scene, cx, Point::new(x, y), cw, tr, true, *k);
                     }
                     Row::Item(i) => match &sess.transcript[*i] {
                         TranscriptItem::User(_) => {
@@ -2615,7 +2683,7 @@ fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec
 
 // ---------------------------------------------------------------- actions used by commands
 
-fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>, now: bool) {
     let text = text.unwrap_or_else(|| v.input.text().to_string());
     if text.trim().is_empty() {
         return;
@@ -2638,7 +2706,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             _ => blocks.push(json!({"type": "resource_link", "uri": uri, "name": a.label})),
         }
     }
-    match super::submit_with(wb, &text, blocks, v.attachments.clone()) {
+    match super::submit_how(wb, &text, blocks, v.attachments.clone(), now) {
         Ok(()) => {
             v.history.retain(|h| *h != text);
             v.history.push(text);
@@ -2651,7 +2719,7 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
             // The text is still in the input box. "Wait a moment" is said once, quietly;
             // everything else is an error.
             let sel = wb.agent.selected.clone();
-            let wait = e == super::send::BUSY || e.contains("is still working on your previous message");
+            let wait = e == super::send::BUSY;
             let key = super::extras_key(&sel, &wb.agent.conns.get(&sel).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{sel}")));
             let said = wb.agent.extras.get(&key).and_then(|x| x.last()).is_some_and(|(_, x)| matches!(x, Extra::Notice(t) | Extra::Error(t) if *t == e));
             if !said {
@@ -2663,7 +2731,12 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
 }
 
 pub fn submit_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
-    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text));
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text, false));
+}
+
+/// "Send Now" (Ctrl+Enter, `workbench.action.chat.sendNow`).
+pub fn submit_now_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text, true));
 }
 
 pub fn show_history(wb: &mut Workbench, _cx: &mut Cx) {

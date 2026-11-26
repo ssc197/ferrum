@@ -153,6 +153,8 @@ enum NativePending {
     ThreadStart { acp_id: Value, cwd: PathBuf },
     TurnStart { session: String },
     Interrupt,
+    /// `turn/steer` for the client's `_ferrum/steer` request.
+    Steer { acp_id: Value },
 }
 
 #[derive(Debug, Default)]
@@ -412,8 +414,26 @@ impl CodexBridge {
                 }
             }
             "session/prompt" => self.prompt(id, &params),
+            crate::bridge::STEER_METHOD => self.steer(id, &params),
             _ => vec![BridgeOut::ToClient(error_response(&id, codes::METHOD_NOT_FOUND, &format!("not supported by the Codex bridge: {method}")))],
         }
+    }
+
+    /// `_ferrum/steer`: a message for the RUNNING turn (`turn/steer`, codex-cli 0.145.0
+    /// app-server schema `TurnSteerParams { threadId, input, expectedTurnId }`): it joins the
+    /// turn without interrupting it. No running turn, or its id not known yet: an error (the
+    /// app then stops the turn and sends the message after it).
+    fn steer(&mut self, id: Value, params: &Value) -> Vec<BridgeOut> {
+        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+        let Some(turn_id) = self.sessions.get(&sid).and_then(|s| s.turn.as_ref()).filter(|t| !t.cancelled).and_then(|t| t.turn_id.clone()) else {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_REQUEST, "Codex has no running turn to add this message to"))];
+        };
+        let input = prompt_input(params.get("prompt"));
+        if input.is_empty() {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "empty message"))];
+        }
+        let p = json!({ "threadId": sid, "input": input, "expectedTurnId": turn_id });
+        vec![self.native_request("turn/steer", p, NativePending::Steer { acp_id: id })]
     }
 
     fn prompt(&mut self, id: Value, params: &Value) -> Vec<BridgeOut> {
@@ -614,6 +634,17 @@ impl CodexBridge {
                     log::debug!("codex: turn/interrupt failed: {}", err_msg(&e));
                 }
             }
+            NativePending::Steer { acp_id } => match result {
+                Ok(_) => out.push(BridgeOut::ToClient(response(&acp_id, json!({})))),
+                Err(e) => {
+                    let (code, msg) = if missing(&e) {
+                        (codes::METHOD_NOT_FOUND, self.missing_text("turn/steer"))
+                    } else {
+                        (codes::INTERNAL_ERROR, format!("Codex did not take the message into the running turn: {}", err_msg(&e)))
+                    };
+                    out.push(BridgeOut::ToClient(error_response(&acp_id, code, &msg)));
+                }
+            },
         }
         out
     }

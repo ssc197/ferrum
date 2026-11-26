@@ -745,6 +745,7 @@ impl ClaudeBridge {
             }
             "session/new" => self.session_new(id, &params, &mut out),
             "session/prompt" => self.session_prompt(id, &params, &mut out),
+            crate::bridge::STEER_METHOD => self.session_steer(id, &params, &mut out),
             "session/set_mode" => self.session_set_mode(id, &params, &mut out),
             "session/set_config_option" => self.session_set_config(id, &params, &mut out),
             "session/close" => self.session_close(id, &params, &mut out),
@@ -866,6 +867,27 @@ impl ClaudeBridge {
                 }
             }
         }
+    }
+
+    /// `_ferrum/steer`: a user message for the RUNNING turn. Claude Code's stream-JSON user
+    /// message has `priority?: 'now' | 'next' | 'later'` (Agent SDK `SDKUserMessage`); Ferrum
+    /// sends `next`: queued for the next point the CLI takes input in the running turn, without
+    /// the interruption `now` implies (the SDK types name the values only; not verified in a
+    /// live session). Only while a turn runs in a live process that is not being stopped
+    /// and not in a mode the user did not choose; otherwise an error and the app falls back.
+    fn session_steer(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
+        let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
+        if blocks.is_empty() {
+            return out.push(rpc_error(&id, code::INVALID_PARAMS, "the message is empty"));
+        }
+        let Some(s) = self.sessions.get_mut(&sid) else { return };
+        let running = s.turn.as_ref().is_some_and(|t| !t.cancelling) && s.proc == Proc::Ready && s.unattended.is_none();
+        let Some(child) = s.child.filter(|_| running) else {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, "Claude Code has no running turn to add this message to"));
+        };
+        out.push(ClaudeOut::ToChild { child, line: prompt::user_line_with_priority(blocks, "next") });
+        out.push(rpc_result(&id, json!({})));
     }
 
     fn session_set_mode(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {

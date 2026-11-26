@@ -151,6 +151,11 @@ that you did not choose (bypass permissions, don't ask, auto without your choice
 a DANGER: Ferrum asks for Ask back and holds prompts. Bypass permissions is not offered.
 Inline chat (Ctrl+I) always uses the restrictive mode.
 
+message (a bubble with Edit, Remove, Send Now); queued messages go one by one as each turn
+ends normally, and wait (saying why) after an error or Stop. Send Now / Ctrl+Enter steers
+the message into the running turn (Claude Code: `priority: "next"`; Codex: `turn/steer`),
+or, for an agent without steering, stops the turn and sends it right after.
+
 Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
 instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
 state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by

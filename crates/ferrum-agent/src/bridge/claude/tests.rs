@@ -568,6 +568,26 @@ fn auto_resumes_in_auto_and_a_refused_return_is_unattended() {
     assert!(spec.chosen_modes.is_empty() && !args(&spec).contains(&"auto".to_string()));
 }
 
+/// `_ferrum/steer`: only into a running turn, as a user line with `priority: "next"`.
+#[test]
+fn steering_goes_into_the_running_turn_only() {
+    let mut t = ready();
+    let sid = t.sid.clone();
+    let (id, out) = t.req(crate::bridge::STEER_METHOD, json!({"sessionId": sid, "prompt": [{"type":"text","text":"also this"}]}));
+    assert_eq!(response(&out, id)["error"]["code"], code::INVALID_REQUEST, "no running turn");
+    assert!(lines(&out).is_empty());
+    let (pid, _) = t.prompt("go");
+    let (id, out) = t.req(crate::bridge::STEER_METHOD, json!({"sessionId": sid, "prompt": [{"type":"text","text":"also this"}]}));
+    assert_eq!(response(&out, id)["result"], json!({}));
+    let l = &lines(&out)[0].1;
+    assert_eq!(l["type"], "user");
+    assert_eq!(l["priority"], "next");
+    assert_eq!(l["message"]["content"][0]["text"], "also this");
+    // the turn still ends with its own result
+    let out = t.cli(json!({"type":"result","subtype":"success","is_error":false}));
+    assert_eq!(response(&out, pid)["result"]["stopReason"], "end_turn");
+}
+
 #[test]
 fn model_switch_through_set_model() {
     let mut t = ready();

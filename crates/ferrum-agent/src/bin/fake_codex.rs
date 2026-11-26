@@ -329,6 +329,32 @@ pub fn main() {
                                 None => std::process::exit(0),
                             }
                         }
+                    } else if s.get("wait_steer").is_some() {
+                        // until a `turn/steer` for this turn arrives: answered, its text
+                        // streamed back as `steered:<text>` (a wrong expectedTurnId: an error)
+                        loop {
+                            match f.recv() {
+                                Some(m) if m.get("method").and_then(Value::as_str) == Some("turn/steer") => {
+                                    let id = m.get("id").cloned().unwrap_or(Value::Null);
+                                    if m.pointer("/params/expectedTurnId").and_then(Value::as_str) != Some(f.turn.as_str()) {
+                                        f.send(&json!({ "id": id, "error": { "code": -32600, "message": "expectedTurnId does not match the active turn" } }));
+                                        continue;
+                                    }
+                                    f.send(&json!({ "id": id, "result": { "turnId": f.turn } }));
+                                    let t = m.pointer("/params/input/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+                                    let item = f.next_item("msg");
+                                    f.notify("item/agentMessage/delta", f.with_ids(json!({ "itemId": item, "delta": format!("steered:{t} ") })));
+                                    break;
+                                }
+                                Some(m) if m.get("method").and_then(Value::as_str) == Some("turn/interrupt") => {
+                                    f.interrupted = true;
+                                    f.answer_interrupt(&m);
+                                    break;
+                                }
+                                Some(m) => f.queued.push_back(m),
+                                None => std::process::exit(0),
+                            }
+                        }
                     } else if let Some(r) = s.get("raw").and_then(Value::as_str) {
                         let _ = f.out.write_all(r.as_bytes());
                         let _ = f.out.write_all(b"\n");

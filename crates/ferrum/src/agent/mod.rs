@@ -823,6 +823,7 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.remote_error = None;
     // The message on its way is dropped with the rest (a caller that stays in the same
     // folder puts it back into the input box: `stop_keeping_message`).
+    send::drop_queue(wb, why);
     wb.agent.send = Default::default();
     let w = &mut wb.agent.welcome;
     (w.step, w.note, w.proceed, w.signing_in) = (None, None, None, None);
@@ -1037,11 +1038,31 @@ pub fn submit(wb: &mut Workbench, text: &str, blocks: Vec<Value>) -> Result<(), 
 /// input box with the text when the message cannot be sent). `Err`: nothing was taken, the
 /// text is still in the input box.
 pub fn submit_with(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachments: Vec<chat::Attachment>) -> Result<(), String> {
+    submit_how(wb, text, blocks, attachments, false)
+}
+
+/// [`submit_with`]; `now`: "Send Now" (Ctrl+Enter): while the agent is busy the message is
+/// steered into the running turn where the agent supports it, else the turn is stopped and
+/// the message sent after it. Plain Enter while busy QUEUES the message (never refused).
+pub fn submit_how(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachments: Vec<chat::Attachment>, now: bool) -> Result<(), String> {
     let id = wb.agent.selected.clone();
     if text.trim().is_empty() {
         return Ok(());
     }
-    send::allowed(wb, &id)?;
+    if send::busy(wb, &id) {
+        send::enqueue(wb, send::Message { agent: id.clone(), text: text.to_string(), blocks, attachments });
+        if now && let Some(k) = wb.agent.send.queued.last().map(|q| q.key) {
+            send::act(wb, k, send::QueueAction::SendNow);
+        }
+        return Ok(());
+    }
+    send_message(wb, &id, text, blocks, attachments)
+}
+
+/// Send a message to `id` now (nothing is in its way): the gate, the process, the session,
+/// the prompt. `Err`: nothing was taken.
+pub(crate) fn send_message(wb: &mut Workbench, id: &str, text: &str, blocks: Vec<Value>, attachments: Vec<chat::Attachment>) -> Result<(), String> {
+    let id = id.to_string();
     let message = send::Message { agent: id.clone(), text: text.to_string(), blocks: blocks.clone(), attachments };
     if !send::begin(wb, message, false) {
         return Err(send::BUSY.into());
@@ -1475,6 +1496,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         visible |= follow::refresh_decor(wb);
     }
     send::reconcile(wb);
+    // the queue: the next message once nothing is in its way (no work when it is empty)
+    send::pump(wb);
     status::update(wb, cx);
     if wb.agent.chat_dirty {
         if chat_visible(wb) {
@@ -1686,6 +1709,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 push_extra(wb, id, Extra::Error(e));
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
+                send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
             }
             RuntimeEvent::SessionReady { session } => {
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
@@ -1783,6 +1807,9 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     (None, None) => ("Done".to_string(), true),
                 };
                 send::on_agent(wb, id, send::Event::TurnEnded, None);
+                // the queue: the next message goes when the turn ended normally (pump);
+                // an error or a stop leaves it waiting for the user, saying why
+                send::turn_ended(wb, id, ok, &format!("Waiting: the turn before it did not finish ({reason})"));
                 if error.as_deref().is_some_and(|e| e.contains(ferrum_agent::project_config::GATE_CHANGED)) {
                     // The agent process was not restarted for this prompt: the message was
                     // not delivered. It goes back into the input box; the configuration is
@@ -1834,6 +1861,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 wb.agent.chat_dirty = true;
             }
+            RuntimeEvent::Steered { key, .. } => send::steered(wb, key, Ok(())),
+            RuntimeEvent::SteerFailed { key, error, .. } => send::steered(wb, key, Err(error)),
             RuntimeEvent::UserModeFailed { session, mode, .. } => {
                 if let Some(c) = wb.agent.conns.get_mut(id)
                     && c.session.as_deref() == Some(session.as_str())
@@ -1933,6 +1962,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     c.creating_inline = false;
                 }
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
+                send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
                 wb.agent.terms.kill_all();
             }
         }
@@ -2105,6 +2135,29 @@ fn register_commands(wb: &mut Workbench) {
             chat::submit_from_view(wb, cx, text);
         })
         .category("Chat"),
+    );
+    c.register(
+        Command::new("workbench.action.chat.sendNow", "Send Now (Into the Running Turn)", |wb, cx, a| {
+            let text = a.get("text").and_then(Value::as_str).map(str::to_string);
+            chat::submit_now_from_view(wb, cx, text);
+        })
+        .category("Chat"),
+    );
+    c.register(
+        Command::new("agent.test.queueAction", "Queued Message Action (test)", |wb, _cx, a| {
+            // Scripted tests only: a queued message's Edit / Remove / Send / Send Now (by
+            // position in the queue).
+            let i = a.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let Some(k) = wb.agent.send.queued.get(i).map(|q| q.key) else { return };
+            let act = match a.get("action").and_then(Value::as_str) {
+                Some("edit") => send::QueueAction::Edit,
+                Some("remove") => send::QueueAction::Remove,
+                Some("send") => send::QueueAction::Send,
+                _ => send::QueueAction::SendNow,
+            };
+            send::act(wb, k, act);
+        })
+        .test_only(),
     );
     c.register(Command::new("workbench.action.chat.cancel", "Stop", |wb, _cx, _| {
         cancel(wb);

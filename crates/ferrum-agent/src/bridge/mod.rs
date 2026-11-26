@@ -60,6 +60,13 @@ pub enum BridgeOut {
     Fatal(String),
 }
 
+/// The ACP extension request of both built-in bridges for a message INTO the running turn
+/// (`{"sessionId", "prompt": [content blocks]}` -> `{}`): Claude Code gets a stream-JSON
+/// user message with `priority: "next"`, Codex `turn/steer`. No running turn: an error
+/// (`INVALID_REQUEST`); an agent without it answers METHOD_NOT_FOUND. Either way the app
+/// falls back to Stop, then send.
+pub const STEER_METHOD: &str = "_ferrum/steer";
+
 /// How to start a native agent (the bridge's part of the spawn: fixed args, extra env, an
 /// optional working directory). `program` is the absolute path resolved by the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]

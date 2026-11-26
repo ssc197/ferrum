@@ -110,6 +110,11 @@ pub fn user_line(content: Vec<Value>) -> String {
     json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null }).to_string()
 }
 
+/// A user message for a running turn (`priority`: `now` | `next` | `later`).
+pub fn user_line_with_priority(content: Vec<Value>, priority: &str) -> String {
+    json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "priority": priority }).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
