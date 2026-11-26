@@ -13,7 +13,13 @@ dump-state OUT\agent-welcome.json
 cmd workbench.action.chat.submit {"text": "one"}
 wait-for 120000 /agent/cards >= 1
 dump-state OUT\agent-card-write.json
+# prompt ids are not guaranteed consecutive (a request can use an id before its card is
+# built): show each id the card can have, a frame apart; an id without a card does nothing
+# (the focus a frame has applied stays)
 cmd agent.showPermission {"id": 1}
+wait 50
+cmd agent.showPermission {"id": 2}
+wait 50
 wait-for 120000 /agent/cards/0/shown == true
 advance 500
 key tab
@@ -29,6 +35,11 @@ cmd workbench.action.chat.submit {"text": "two"}
 wait-for 120000 /agent/cards >= 2
 dump-state OUT\agent-card-command.json
 cmd agent.showPermission {"id": 2}
+wait 50
+cmd agent.showPermission {"id": 3}
+wait 50
+cmd agent.showPermission {"id": 4}
+wait 50
 wait-for 120000 /agent/cards/1/shown == true
 advance 500
 key enter
