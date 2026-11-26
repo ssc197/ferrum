@@ -295,9 +295,16 @@ impl Theme {
             .expect("built-in Ferrum Light theme is valid")
     }
 
-    /// Built-in theme by name (`Ferrum Dark` / `Ferrum Light`, case-insensitive).
+    /// The built-in "Ferrum" theme: Ferrum Dark with its blue accents in Ferrum's rust
+    /// (#B7410E; a lighter #D9602A where the accent is text on a dark background).
+    pub fn ferrum() -> Theme {
+        Self::from_json_str(include_str!("themes/ferrum.json")).expect("built-in Ferrum theme is valid")
+    }
+
+    /// Built-in theme by name (`Ferrum`, `Ferrum Dark`, `Ferrum Light`, case-insensitive).
     pub fn builtin(name: &str) -> Option<Theme> {
         match name.to_ascii_lowercase().as_str() {
+            "ferrum" => Some(Self::ferrum()),
             "ferrum dark" => Some(Self::ferrum_dark()),
             "ferrum light" => Some(Self::ferrum_light()),
             _ => None,
@@ -582,4 +589,24 @@ fn fallback(key: &str) -> Option<&'static str> {
         "scrollbarSlider.activeBackground" => "scrollbarSlider.hoverBackground",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod ferrum_theme_tests {
+    use super::Theme;
+
+    /// "Ferrum" is Ferrum Dark with the blue accents in rust: same keys, same token colours.
+    #[test]
+    fn ferrum_theme_is_ferrum_dark_with_rust_accents() {
+        let f = Theme::builtin("Ferrum").expect("built in");
+        let d = Theme::ferrum_dark();
+        assert_eq!(f.name, "Ferrum");
+        assert_eq!(f.colors.len(), d.colors.len(), "same colour keys as Ferrum Dark");
+        assert_eq!(f.color("button.background"), Some([0xb7, 0x41, 0x0e, 0xff]));
+        assert_eq!(f.color("activityBar.activeBorder"), Some([0xb7, 0x41, 0x0e, 0xff]));
+        assert_eq!(f.color("button.foreground"), Some([0xff, 0xff, 0xff, 0xff]));
+        assert_eq!(f.color("editor.background"), d.color("editor.background"), "backgrounds unchanged");
+        assert_eq!(f.color("terminal.ansiBlue"), d.color("terminal.ansiBlue"), "ANSI blue stays blue");
+        assert_eq!(f.rules.len(), d.rules.len(), "syntax colours unchanged");
+    }
 }

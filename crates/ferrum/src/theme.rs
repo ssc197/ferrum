@@ -324,6 +324,11 @@ pub fn user_theme_dir() -> PathBuf {
 pub fn list_themes() -> Vec<ThemeEntry> {
     let mut v = vec![
         ThemeEntry {
+            name: "Ferrum".into(),
+            path: None,
+            dark: true,
+        },
+        ThemeEntry {
             name: "Ferrum Dark".into(),
             path: None,
             dark: true,
