@@ -48,6 +48,7 @@ pub mod protocol;
 pub mod registry;
 pub mod replay;
 pub mod review;
+pub mod routines;
 pub mod runtime;
 pub mod sha256;
 pub mod transport;

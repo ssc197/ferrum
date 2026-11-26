@@ -709,6 +709,15 @@ record! {
     pub struct AgentCustomize { id: u64, json: String }
 }
 record! { pub struct AgentCustomizeDone { id: u64, json: String } }
+record! {
+    /// Protocol 11 (`agent-routines`): one unattended routine run in the channel's folder
+    /// (JSON: the routine, the gate's launch profile tag, the key the user accepted, the
+    /// launch limits). The server resolves the program, checks trust, the mode and the gate
+    /// with ITS rules and runs it (`ferrum_agent::routines::run`); the answer is the run's
+    /// outcome (`run::outcome_to_json`).
+    pub struct AgentRoutine { id: u64, json: String }
+}
+record! { pub struct AgentRoutineDone { id: u64, json: String } }
 record! { pub struct AgentStarted { pid: u32, cgroup: bool, program: RemotePath } }
 record! {
     /// The spawn did not happen. `gate`: the project configuration is not the accepted one
@@ -979,6 +988,8 @@ messages! {
     0x0A17 => AgentKill,
     0x0A18 => AgentGateUsed,
     0x0A19 => AgentStdinAck,
+    0x8A1A => AgentRoutine,
+    0x0A1B => AgentRoutineDone,
 }
 
 impl Msg {
