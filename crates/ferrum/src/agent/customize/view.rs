@@ -193,6 +193,10 @@ impl CustomView {
             }
             for (it, st) in items {
                 out.push(Row::Item(it.clone(), st.clone()));
+                // what the last action of the row did ("Updated to 1.1", an error)
+                if let Some((t, err, _)) = wb.agent.custom.progress.notes.get(&it.key()) {
+                    out.push(Row::Detail(t.clone(), if *err { Color::rgb(0xf48771) } else { Color::rgb(0x3794ff) }));
+                }
                 if self.selected.as_deref() == Some(&it.key()) {
                     let th_err = Color::rgb(0xf48771);
                     if let Some(t) = wb.agent.custom.tests.get(&it.key()) {
@@ -593,6 +597,16 @@ impl SidebarView for CustomView {
         let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
         self.list_rect = body;
         self.wrap_chars = ((body.w - m.px(58.0)) / (m.ui_small * 0.55)).max(10.0) as usize;
+        // a running action: VS Code's thin progress bar under the view's title, and the one
+        // spinner timer (only while something runs)
+        super::progress::kick(wb, cx);
+        if super::progress::any(wb) {
+            let spin = wb.agent.custom.progress.spin;
+            let bw = (rect.w * 0.25).max(m.px(20.0));
+            let x = rect.x + (rect.w + bw) * (spin as f32 / 12.0) - bw;
+            let bar = Rect::new(x.max(rect.x), rect.y, (x + bw).min(rect.right()) - x.max(rect.x), m.px(2.0));
+            scene.fill_rect(bar, th.progress);
+        }
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
         self.order = rows
@@ -684,11 +698,34 @@ impl SidebarView for CustomView {
                     // right side: the ON / OFF switch, then actions on hover, else the
                     // Update button, agent · scope and the state
                     let mut right = rr.right() - m.px(4.0);
+                    // a running action: the row's buttons give way to "Updating…" and a
+                    // spinner, and nothing else of the row can be clicked meanwhile
+                    let pending = super::progress::busy_label(wb, &key);
+                    let optimistic = wb.agent.custom.progress.optimistic.get(&key).copied();
                     if Self::has_switch(it) {
                         let sw = Rect::new(right - m.px(28.0), yy + (row_h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
-                        paint_switch(scene, &th, sw, stt.is_on(), self.hover == Some(Hit::Toggle(vi)));
-                        self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::Toggle(vi)));
+                        let on = optimistic.unwrap_or(stt.is_on());
+                        if pending.is_some() || optimistic.is_some() {
+                            // dimmed until the change is applied
+                            paint_switch(scene, &th, sw, on, false);
+                            scene.fill_rounded(Rect::new(sw.x - 1.0, sw.y - 1.0, sw.w + 2.0, sw.h + 2.0), sw.h * 0.5, th.sidebar_bg.fade(0.55));
+                        } else {
+                            paint_switch(scene, &th, sw, on, self.hover == Some(Hit::Toggle(vi)));
+                            self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::Toggle(vi)));
+                        }
                         right = sw.x - m.px(6.0);
+                    }
+                    if let Some(label) = &pending {
+                        let col = th.desc_fg;
+                        let lw = cx.text().shape(label, FontId::UI, m.ui_small, col).width();
+                        let lx = right - lw - m.px(4.0);
+                        shape_clip(scene, cx, label, m.ui_small, col, Point::new(lx, yy), lw + 1.0, row_h);
+                        let sr = Rect::new(lx - m.px(18.0), yy + (row_h - m.px(14.0)) * 0.5, m.px(14.0), m.px(14.0));
+                        paint_spinner(scene, sr, wb.agent.custom.progress.spin, th.fg);
+                        let x = rr.x + m.px(40.0);
+                        let fg = th.sidebar_fg.fade(0.7);
+                        shape_clip(scene, cx, &it.name, m.ui, fg, Point::new(x, yy), sr.x - x - m.px(6.0), row_h);
+                        continue;
                     }
                     let is_live = it.section == Section::Mcp && live.contains_key(&it.name);
                     if it.section == Section::Plugins
@@ -1167,6 +1204,18 @@ impl CustomView {
         y += bh + m.px(10.0);
         scene.fill_rect(Rect::new(area.x, y - m.px(4.0), area.w, 1.0), th.input_border);
         y
+    }
+}
+
+/// A spinner: 12 spokes, the bright one at `step`.
+fn paint_spinner(scene: &mut Scene, r: Rect, step: u8, c: Color) {
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let (r0, r1) = (r.w * 0.22, r.w * 0.48);
+    for i in 0..12u8 {
+        let a = (i as f32) * std::f32::consts::TAU / 12.0;
+        let age = (step + 12 - i) % 12;
+        let col = c.fade(1.0 - age as f32 / 13.0);
+        scene.line(Point::new(cx + a.cos() * r0, cy + a.sin() * r0), Point::new(cx + a.cos() * r1, cy + a.sin() * r1), 1.4, col);
     }
 }
 

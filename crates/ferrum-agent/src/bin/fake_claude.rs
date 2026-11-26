@@ -432,6 +432,18 @@ mod cli {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.cli.log")) {
             let _ = f.write_all(format!("{}\n", json!({"args": a, "cwd": cwd, "stdin": stdin})).as_bytes());
         }
+        // `FAKE_CLAUDE_CLI_DELAY_MS`: a slow CLI (progress tests); `FAKE_CLAUDE_CLI_FAIL`: a
+        // command whose words contain it fails
+        if let Some(ms) = std::env::var("FAKE_CLAUDE_CLI_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        if let Ok(w) = std::env::var("FAKE_CLAUDE_CLI_FAIL")
+            && !w.is_empty()
+            && a.iter().any(|x| *x == w)
+        {
+            eprintln!("error: {w} failed (fake)");
+            return 1;
+        }
         let (dir, cj) = dirs();
         let scope = opt(a, "--scope").unwrap_or_else(|| "local".into());
         match a {

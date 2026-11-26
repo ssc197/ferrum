@@ -19,6 +19,7 @@
 //! A workspace can set neither (`trust::is_restricted_key`).
 
 pub mod controls;
+pub mod progress;
 pub mod slash;
 pub mod view;
 
@@ -278,6 +279,8 @@ pub struct Custom {
     pub live_sent: u64,
     /// The Routines sections (`crate::routines`).
     pub routines: crate::routines::Routines,
+    /// Feedback of running actions (`progress`).
+    pub progress: progress::Progress,
 }
 
 struct PendingEdit {
@@ -321,6 +324,7 @@ impl Default for Custom {
             started: None,
             live_sent: 0,
             routines: Default::default(),
+            progress: Default::default(),
         }
     }
 }
@@ -708,6 +712,7 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
 /// Answers of background requests; a dirty view rescans when visible. Returns: redraw.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut redraw = crate::routines::on_wake(wb, cx);
+    redraw |= progress::tick(wb, cx);
     while let Ok(d) = wb.agent.custom.rx.try_recv() {
         redraw = true;
         done(wb, cx, d);
@@ -774,13 +779,14 @@ fn done(wb: &mut Workbench, cx: &mut Cx, d: Done) {
             wb.agent.custom.cli_done += 1;
             if let Some(k) = &key {
                 wb.agent.custom.busy.remove(k);
+                progress::end(wb, k, ok, &format!("{what} failed: {err}"), &what);
             }
             for l in output.lines() {
                 out(OUTPUT, &format!("  {l}"));
             }
             if ok {
+                // no toast on success (the row says it, like VS Code's Extensions view)
                 out(OUTPUT, "  (done)");
-                wb.notify(Level::Info, &format!("{what}: done."));
             } else {
                 out(OUTPUT, &format!("  failed: {err}"));
                 wb.toasts.push_keyed(&format!("customize.op.{what}"), Level::Error, &format!("{what} failed: {err}"), vec![crate::notify::ToastAction::new("Show Output", "agentCustomizations.showOutput", json!({"channel": OUTPUT}))], false);
@@ -801,14 +807,15 @@ fn done(wb: &mut Workbench, cx: &mut Cx, d: Done) {
             wb.agent.custom.cli_done += 1;
             if let Some(k) = &key {
                 wb.agent.custom.busy.remove(k);
+                progress::end(wb, k, ok, &format!("{what} failed: {err}"), &what);
             }
             let output = d.answer.get("output").and_then(Value::as_str).unwrap_or("");
             for l in output.lines() {
                 out(channel, &format!("  {l}"));
             }
             if ok {
+                // no toast on success (the row says it, like VS Code's Extensions view)
                 out(channel, "  (done)");
-                wb.notify(Level::Info, &format!("{what}: done."));
             } else {
                 out(channel, &format!("  failed: {err}"));
                 wb.toasts.push_keyed(
@@ -1063,6 +1070,7 @@ fn cli(wb: &mut Workbench, what: &str, c: Cli, stdin: Option<String>, key: Optio
     out(channel, &format!("$ {line}{}", if stdin.is_some() { "   (definition on standard input; not shown)" } else { "" }));
     if let Some(k) = &key {
         wb.agent.custom.busy.insert(k.clone(), what.to_string());
+        progress::begin(wb, k, what);
     }
     submit(wb, Request::Cli { cli: c, stdin }, Tag::Cli { what: what.to_string(), channel, key, after });
 }
@@ -1729,6 +1737,6 @@ pub fn dump(wb: &Workbench) -> Value {
         "problems": c.inv.as_ref().map(|i| i.problems.iter().map(|(p, w)| json!([p.to_string_lossy(), w])).collect::<Vec<_>>()),
         "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
-        "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb),
+        "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb),
     })
 }
