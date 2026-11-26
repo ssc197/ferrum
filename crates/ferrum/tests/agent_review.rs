@@ -71,8 +71,11 @@ fn review_orders_by_risk_collapses_provable_changes_and_tracks_unread() {
 fn revert_this_turn_restores_both_files_and_keeps_the_users_later_edit() {
     let e = setup();
     let s = format!(
-        "settle\n{OPEN}{SUBMIT}{}cmd workbench.action.focusActiveEditorGroup\nkey ctrl+end\ntype // mine\ncmd agent.revertTurn\nwait 100\n{}",
+        "settle\n{OPEN}{SUBMIT}{}{}cmd workbench.action.focusActiveEditorGroup\nkey ctrl+end\ntype // mine\ncmd agent.revertTurn\nwait 100\n{}",
         turn_done(0),
+        // the revert covers the files attributed to the turn: wait until both writes were
+        // seen and the turn's folder comparison ran (a remote host reports them later)
+        "wait-for 120000 /agent/conns/0/turns/0/scanned == true\nwait-for 120000 /agent/attribution/records >= 2\n",
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s, &[&p(&e.ws), &p(&e.ws.join("src/fmt.rs")), &p(&e.ws.join("src/lib.rs"))]);
