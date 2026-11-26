@@ -211,7 +211,14 @@ fn cancel_mid_turn_and_while_asking() {
     ]}));
     let sid = h.session();
     h.rt.prompt(&sid, "long").unwrap();
-    h.until("text", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionChanged { .. }));
+    // cancel only once the turn is really running: the fake has streamed its first text and
+    // now waits for the interrupt (a SessionChanged alone can be the prompt's own echo, and
+    // an interrupt sent before `turn/start` reached the agent is a different scenario)
+    let end = Instant::now() + Duration::from_secs(120);
+    while !h.agent_text(&sid).contains("working") {
+        assert!(Instant::now() < end, "the turn never started streaming");
+        h.until("text", Duration::from_secs(120), |e| matches!(e, RuntimeEvent::SessionChanged { .. }));
+    }
     h.rt.cancel(&sid);
     match h.turn_end() {
         RuntimeEvent::TurnEnded { stop, .. } => assert_eq!(stop, Some(StopReason::Cancelled)),

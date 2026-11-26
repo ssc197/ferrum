@@ -368,6 +368,18 @@ pub fn main() {
         ["mcp", ..] | ["plugin", ..] => {
             std::process::exit(cli::run(&argv0, &a));
         }
+        ["-p", ..] if after("--output-format").as_deref() == Some("json") => {
+            // print mode (the Claude Code routines Refresh): argv and cwd to
+            // `<argv0>.print.log`, the script's `"print"` text (else an empty list) as the
+            // `--output-format json` result
+            let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.print.log")) {
+                let _ = writeln!(f, "{}", json!({"argv": args, "cwd": cwd}));
+            }
+            let result = script.get("print").and_then(Value::as_str).unwrap_or("[]");
+            println!("{}", json!({"type": "result", "subtype": "success", "is_error": false, "result": result, "total_cost_usd": 0.004}));
+            return;
+        }
         _ => {}
     }
     let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));
@@ -458,6 +470,18 @@ mod cli {
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.cli.log")) {
             let _ = f.write_all(format!("{}\n", json!({"args": a, "cwd": cwd, "stdin": stdin})).as_bytes());
+        }
+        // `FAKE_CLAUDE_CLI_DELAY_MS`: a slow CLI (progress tests); `FAKE_CLAUDE_CLI_FAIL`: a
+        // command whose words contain it fails
+        if let Some(ms) = std::env::var("FAKE_CLAUDE_CLI_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        if let Ok(w) = std::env::var("FAKE_CLAUDE_CLI_FAIL")
+            && !w.is_empty()
+            && a.iter().any(|x| *x == w)
+        {
+            eprintln!("error: {w} failed (fake)");
+            return 1;
         }
         let (dir, cj) = dirs();
         let scope = opt(a, "--scope").unwrap_or_else(|| "local".into());

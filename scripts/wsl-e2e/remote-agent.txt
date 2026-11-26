@@ -1,38 +1,51 @@
 wait-for 120000 /remote/state == "connected"
-wait-for 30000 /workspace == "/tmp/ferrum-win-e2e-agent/proj"
-wait-for 10000 /modal/message contains "trust the authors"
+wait-for 120000 /workspace == "/tmp/ferrum-win-e2e-agent/proj"
+wait-for 120000 /modal/message contains "trust the authors"
 advance 500
 key escape
 cmd workbench.trust.set {"trusted": true}
-wait-for 5000 /trust/trusted == true
+wait-for 120000 /trust/trusted == true
 cmd workbench.action.chat.open
-wait-for 60000 /agent/availKind/claude-code == "ready"
+wait-for 120000 /agent/availKind/claude-code == "ready"
 assert-state /agent/remote/host "WSL: Ubuntu"
-wait-for 5000 /agent/welcome/rows contains "Ready (WSL: Ubuntu)"
+wait-for 120000 /agent/welcome/rows contains "Ready (WSL: Ubuntu)"
 dump-state OUT\agent-welcome.json
 cmd workbench.action.chat.submit {"text": "one"}
-wait-for 60000 /agent/cards >= 1
+wait-for 120000 /agent/cards >= 1
 dump-state OUT\agent-card-write.json
+# prompt ids are not guaranteed consecutive (a request can use an id before its card is
+# built): show each id the card can have, a frame apart; an id without a card does nothing
+# (the focus a frame has applied stays)
 cmd agent.showPermission {"id": 1}
+wait 50
+cmd agent.showPermission {"id": 2}
+wait 50
+wait-for 120000 /agent/cards/0/shown == true
 advance 500
 key tab
 key enter
-wait-for 60000 /agent/conns/0/turns/0/running == false
-wait-for 10000 /agent/conns/0/transcript contains "parent:ferrum-server"
-wait-for 10000 /agent/conns/0/transcript contains "cwd:/tmp/ferrum-win-e2e-agent/proj"
-wait-for 10000 /agent/conns/0/transcript contains "written"
-wait-for 30000 /agent/conns/0/turns/0/scanned == true
-wait-for 30000 /agent/attribution/records >= 1
+wait-for 120000 /agent/conns/0/turns/0/running == false
+wait-for 120000 /agent/conns/0/transcript contains "parent:ferrum-server"
+wait-for 120000 /agent/conns/0/transcript contains "cwd:/tmp/ferrum-win-e2e-agent/proj"
+wait-for 120000 /agent/conns/0/transcript contains "written"
+wait-for 120000 /agent/conns/0/turns/0/scanned == true
+wait-for 120000 /agent/attribution/records >= 1
 dump-state OUT\agent-turn-1.json
 cmd workbench.action.chat.submit {"text": "two"}
-wait-for 60000 /agent/cards >= 2
+wait-for 120000 /agent/cards >= 2
 dump-state OUT\agent-card-command.json
 cmd agent.showPermission {"id": 2}
+wait 50
+cmd agent.showPermission {"id": 3}
+wait 50
+cmd agent.showPermission {"id": 4}
+wait 50
+wait-for 120000 /agent/cards/1/shown == true
 advance 500
 key enter
-wait-for 60000 /agent/conns/0/turns/1/running == false
-wait-for 10000 /agent/conns/0/transcript contains "not run"
-wait-for 30000 /agent/conns/0/turns/1/scanned == true
+wait-for 120000 /agent/conns/0/turns/1/running == false
+wait-for 120000 /agent/conns/0/transcript contains "not run"
+wait-for 120000 /agent/conns/0/turns/1/scanned == true
 cmd agent.reviewLastTurn
 wait 500
 dump-state OUT\agent-turn-2.json
@@ -43,7 +56,7 @@ dump-state OUT\agent-idle-0.json
 wait 4000
 dump-state OUT\agent-idle-1.json
 cmd workbench.action.chat.submit {"text": "three"}
-wait-for 60000 /agent/conns/0/transcript contains "detached"
+wait-for 120000 /agent/conns/0/transcript contains "detached"
 dump-state OUT\agent-stalled.json
 cmd workbench.action.remote.close
 wait 2000

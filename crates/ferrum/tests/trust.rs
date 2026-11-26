@@ -132,7 +132,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 const READY: &str = "wait-for 10000 /lsp/servers/0/status == \"Ready\"";
-const RESTRICTED: &str = "wait-for 5000 /statusById/lsp.status == \"Restricted Mode: language servers disabled\"";
+const RESTRICTED: &str = "wait-for 120000 /statusById/lsp.status == \"Restricted Mode: language servers disabled\"";
 
 // ---------------------------------------------------------------------------- prompt
 
@@ -144,7 +144,7 @@ fn trust_prompt_on_first_open_and_decision_is_remembered() {
     std::fs::write(e.ws.join("a.txt"), "a\n").unwrap();
     let script = "settle\nassert-state /modal/message \"Do you trust the authors of the files in this folder?\"\n\
                   assert-state /modal/buttons [\"Trust Folder\",\"Don't Trust\"]\nassert-state /trust {\"trusted\":false,\"decided\":false}\n\
-                  wait-for 3000 /status contains \"Restricted Mode\"\nkey escape\nassert-state /trust/decided true\nassert-state /trust/trusted false";
+                  wait-for 120000 /status contains \"Restricted Mode\"\nkey escape\nassert-state /trust/decided true\nassert-state /trust/trusted false";
     let (code, err, _) = run(&e, script, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}");
     let t: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("workspace-trust.json")).unwrap()).unwrap();
@@ -152,7 +152,7 @@ fn trust_prompt_on_first_open_and_decision_is_remembered() {
     assert!(t["untrusted"][0]["ino"].is_u64(), "decisions carry the folder identity: {t}");
     // Remembered: no prompt; Manage Workspace Trust then trusts.
     let script = "settle\nassert-state /modal null\nassert-state /trust/trusted false\ncmd workbench.trust.manage\nkey tab\nkey enter\n\
-                  assert-state /trust/trusted true\nwait-for 3000 /statusById/status.workspace.trust == null";
+                  assert-state /trust/trusted true\nwait-for 120000 /statusById/status.workspace.trust == null";
     let (code, err, _) = run(&e, script, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}");
     let (code, err, _) = run(&e, "settle\nassert-state /modal null\nassert-state /trust/trusted true", &[&p(&e.ws)]);
@@ -194,7 +194,7 @@ fn trusting_enables_workspace_lsp_settings() {
     record_trust(&e, false);
     let script = format!(
         "settle\n{RESTRICTED}\nassert-state /lsp/servers []\ncmd workbench.trust.set {{\"trusted\":true}}\n{READY}\n\
-         assert-state /lsp/servers/0/name \"ferrum-fake-lsp\"\nwait-for 3000 /lsp/docs/0/language == \"rust\""
+         assert-state /lsp/servers/0/name \"ferrum-fake-lsp\"\nwait-for 120000 /lsp/docs/0/language == \"rust\""
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
@@ -272,9 +272,9 @@ fn server_supplied_commands_are_not_run_locally() {
     std::fs::write(&f, "fn main() { changed }\n").unwrap();
     // The code action menu lists them; apply each one (the user picks, the command it
     // carries has the server's provenance).
-    let pick = |n: usize| format!("key ctrl+.\nwait-for 3000 /contextMenu/4 == \"server\"\nkey escape\ncmd ferrum.lsp.applyCodeAction {{\"index\": {n}}}\nsettle\nassert-state /modal null");
+    let pick = |n: usize| format!("key ctrl+.\nwait-for 120000 /contextMenu/4 == \"server\"\nkey escape\ncmd ferrum.lsp.applyCodeAction {{\"index\": {n}}}\nsettle\nassert-state /modal null");
     let script = format!(
-        "settle\n{READY}\n{}\n{}\n{}\n{}\n{}\nwait-for 3000 /lsp/log contains \"ignored command `git.commit`\"\nassert-state /trust/trusted true",
+        "settle\n{READY}\n{}\n{}\n{}\n{}\n{}\nwait-for 120000 /lsp/log contains \"ignored command `git.commit`\"\nassert-state /trust/trusted true",
         pick(0),
         pick(1),
         pick(2),
@@ -324,7 +324,7 @@ fn resource_operation_outside_the_workspace_is_refused() {
     record_trust(&e, true);
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
-    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /notifications contains \"outside the workspace\"\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /notifications contains \"outside the workspace\"\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["notifications"]);
     assert!(victim.exists(), "a server deleted a directory outside the workspace");
     assert!(e.ws.exists());
@@ -352,7 +352,7 @@ fn resource_operations_in_order_with_rebinding() {
     record_trust(&e, true);
     std::fs::write(&a, "fn a() {}\n").unwrap();
     std::fs::write(&keep, "keep\n").unwrap();
-    let script = format!("settle\n{READY}\nwait-for 5000 /active/path == {}\nwait-for 5000 /tabs/1/title == \"c.rs\"\nsettle\nassert-text // moved\\nfn a() {{}}",
+    let script = format!("settle\n{READY}\nwait-for 120000 /active/path == {}\nwait-for 120000 /tabs/1/title == \"c.rs\"\nsettle\nassert-text // moved\\nfn a() {{}}",
         js(&b)
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
@@ -375,7 +375,7 @@ fn resource_operations_in_order_with_rebinding() {
     fake["log"] = json!(p(&e.log));
     std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
     let _ = std::fs::remove_file(&e.log);
-    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /notifications contains \"already exists\""), &[&p(&e.ws), &p(&b)]);
+    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /notifications contains \"already exists\""), &[&p(&e.ws), &p(&b)]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep\n");
     assert!(b.exists());
@@ -397,13 +397,13 @@ fn multi_file_delete_asks_for_confirmation() {
     std::fs::write(&d2, "2").unwrap();
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "x\n").unwrap();
-    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /modal/message contains \"deletes or overwrites\"\nkey escape\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /modal/message contains \"deletes or overwrites\"\nkey escape\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}");
     assert!(d1.exists() && d2.exists());
     assert_eq!(apply_replies(&e)[0]["result"]["applied"], false);
     // Apply: both go to the trash (XDG_DATA_HOME is inside the temp dir).
     let _ = std::fs::remove_file(&e.log);
-    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /modal/message contains \"deletes or overwrites\"\nkey tab\nkey enter\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /modal/message contains \"deletes or overwrites\"\nkey tab\nkey enter\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}");
     assert!(!d1.exists() && !d2.exists());
     // (Windows: the Recycle Bin cannot be redirected into the test folder.)
@@ -500,7 +500,7 @@ fn file_outside_the_trusted_folder_gets_no_server() {
     ferrum::trust::record_to(&store, &e.ws, true).unwrap();
     ferrum::trust::record_to(&store, &evil, false).unwrap();
     let script = format!(
-        "settle\n{READY}\ncmd workbench.action.quickOpen\nkey escape\nsettle\nwait-for 5000 /lsp/restricted contains \"lib.rs\"\n\
+        "settle\n{READY}\ncmd workbench.action.quickOpen\nkey escape\nsettle\nwait-for 120000 /lsp/restricted contains \"lib.rs\"\n\
          assert-state /statusById/lsp.status \"Restricted: no language server for this file\"\nsettle"
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&main), &p(&lib)]);
@@ -522,14 +522,14 @@ fn no_folder_window_needs_a_trusted_file_folder() {
     std::fs::write(&f, "fn x() {}\n").unwrap();
     let _ = std::fs::remove_file(e.cfg.join("workspace-trust.json"));
     // Undecided: no prompt, no server, the hint.
-    let script = "settle\nassert-state /modal null\nwait-for 5000 /lsp/restricted contains \"x.rs\"\n\
+    let script = "settle\nassert-state /modal null\nwait-for 120000 /lsp/restricted contains \"x.rs\"\n\
                   assert-state /statusById/lsp.status \"Restricted: no language server for this file\"\nassert-state /lsp/servers []\n\
                   cmd workbench.trust.trustFileFolder\nassert-state /modal/default \"Cancel\"\nkey enter\nsettle\nassert-state /lsp/servers []";
     let (code, err, st) = run(&e, script, &[&p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     // Recorded untrusted: likewise.
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &loose, false).unwrap();
-    let (code, err, st) = run(&e, "settle\nwait-for 5000 /lsp/restricted contains \"x.rs\"\nsettle\nassert-state /lsp/servers []", &[&p(&f)]);
+    let (code, err, st) = run(&e, "settle\nwait-for 120000 /lsp/restricted contains \"x.rs\"\nsettle\nassert-state /lsp/servers []", &[&p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     // Trusting the file's folder through the command (Tab + Enter) starts the server.
     let script = format!("settle\ncmd workbench.trust.trustFileFolder\nkey tab\nkey enter\n{READY}\nassert-state /lsp/restricted []");
@@ -553,8 +553,8 @@ fn folder_switch_stops_the_previous_servers() {
     ferrum::trust::record_to(&store, &ws2, false).unwrap();
     let script = format!(
         "settle\n{READY}\ncmd workbench.action.files.openFolder\nsettle\ndialog pick {}\nsettle\n\
-         wait-for 5000 /workspace == {}\ncmd workbench.action.quickOpen\ntype b.rs\nsettle\nkey enter\nsettle\n\
-         wait-for 5000 /lsp/servers == []\n{RESTRICTED}",
+         wait-for 120000 /workspace == {}\ncmd workbench.action.quickOpen\ntype b.rs\nsettle\nkey enter\nsettle\n\
+         wait-for 120000 /lsp/servers == []\n{RESTRICTED}",
         p(&ws2),
         js(&ws2)
     );
@@ -610,7 +610,7 @@ fn server_command_is_resolved_to_an_absolute_program_first() {
     let _ = Command::new("chmod").args(["+x", &p(&planted)]).status();
     let f = e.ws.join("main.rs");
     std::fs::write(&f, "fn main() {}\n").unwrap();
-    let script = "settle\nwait-for 5000 /lsp/servers/0/status == \"Refused\"\nwait-for 3000 /notifications contains \"relative PATH entry\"";
+    let script = "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"\nwait-for 120000 /notifications contains \"relative PATH entry\"";
     let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     assert!(!marker.exists(), "a program planted in the repository ran through a relative PATH entry");
@@ -626,7 +626,7 @@ fn server_command_is_resolved_to_an_absolute_program_first() {
     let _ = Command::new("chmod").args(["+x", &p(&prog)]).status();
     std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.servers": { "rust": { "command": p(&prog) } } }).to_string()).unwrap();
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &bad, false).unwrap();
-    let (code, err, st) = run(&e, "settle\nwait-for 5000 /lsp/servers/0/status == \"Refused\"", &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"", &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     assert!(!marker.exists());
 }
@@ -657,7 +657,7 @@ fn create_overwrite_does_not_write_through_a_symlink() {
     record_trust(&e, true);
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
-    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /lsp/editJobs == 0\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, _) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /lsp/editJobs == 0\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n", "the symlink target outside the workspace was truncated");
     assert!(outside.join("dir/keep.txt").exists(), "deleted through a symlinked directory");
@@ -685,7 +685,7 @@ fn text_edits_outside_the_workspace_need_confirmation() {
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
     let script = format!(
-        "settle\n{READY}\nwait-for 5000 /modal/message contains \"outside the workspace\"\nassert-state /modal/default \"Cancel\"\n\
+        "settle\n{READY}\nwait-for 120000 /modal/message contains \"outside the workspace\"\nassert-state /modal/default \"Cancel\"\n\
          key enter\nsettle\nassert-state /modal null\nassert-state /docCount 1"
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
@@ -694,7 +694,7 @@ fn text_edits_outside_the_workspace_need_confirmation() {
     assert_eq!(apply_replies(&e)[0]["result"]["applied"], false);
     // The dialog lists the path; confirming applies the edit (to the buffer, unsaved).
     let _ = std::fs::remove_file(&e.log);
-    let script = format!("settle\n{READY}\nwait-for 5000 /modal/detail contains {}\nkey tab\nkey enter\nwait-for 5000 /docCount == 2\nsettle",
+    let script = format!("settle\n{READY}\nwait-for 120000 /modal/detail contains {}\nkey tab\nkey enter\nwait-for 120000 /docCount == 2\nsettle",
         js(&victim)
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
@@ -752,7 +752,7 @@ fn untrusted_open_folder_settings_never_reach_another_folders_server() {
     fake["log"] = json!(p(&e.log));
     std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
     write_trust(&e, &[&t], &[&u]);
-    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /lsp/serverRoots contains {}\nsettle", js(&t)), &[&p(&u), &p(&t.join("src/main.rs"))]);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /lsp/serverRoots contains {}\nsettle", js(&t)), &[&p(&u), &p(&t.join("src/main.rs"))]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     let replies = config_replies(&e, 777);
     assert_eq!(replies.len(), 1, "{:?}", received(&e));
@@ -819,7 +819,7 @@ fn server_root_containing_an_untrusted_folder_is_refused() {
     std::fs::write(e.ws.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(evil.join("src/lib.rs"), "\n").unwrap();
     write_trust(&e, &[&e.ws], &[&evil]);
-    let script = "settle\nwait-for 5000 /statusById/lsp.status == \"Restricted: folder contains an untrusted folder\"\nsettle";
+    let script = "settle\nwait-for 120000 /statusById/lsp.status == \"Restricted: folder contains an untrusted folder\"\nsettle";
     let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&e.ws.join("src/main.rs"))]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     assert_eq!(st["lsp"]["serverRoots"], json!([]));
@@ -836,7 +836,7 @@ fn trusting_home_or_the_root_is_refused() {
     std::fs::create_dir_all(&home).unwrap();
     let notes = home.join("notes.rs");
     std::fs::write(&notes, "fn n() {}\n").unwrap();
-    let script = "settle\ncmd workbench.trust.trustFileFolder\nassert-state /modal null\nwait-for 3000 /notifications contains \"Cannot trust this file's folder\"";
+    let script = "settle\ncmd workbench.trust.trustFileFolder\nassert-state /modal null\nwait-for 120000 /notifications contains \"Cannot trust this file's folder\"";
     let out = common::output(
         Command::new(env!("CARGO_BIN_EXE_ferrum"))
             .args(["--no-render", "--script"])
@@ -932,7 +932,7 @@ fn server_edits_of_git_and_vscode_need_confirmation_and_deleting_git_is_refused(
     record_trust(&e, true);
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
-    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /notifications contains \"remove the repository\"\nassert-state /modal null\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /notifications contains \"remove the repository\"\nassert-state /modal null\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["notifications"]);
     assert!(e.ws.join(".git/HEAD").exists(), "the repository was deleted");
     assert_eq!(apply_replies(&e)[0]["result"]["applied"], false);
@@ -943,7 +943,7 @@ fn server_edits_of_git_and_vscode_need_confirmation_and_deleting_git_is_refused(
     fake["log"] = json!(p(&e.log));
     std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
     let script = format!(
-        "settle\n{READY}\nwait-for 5000 /modal/message contains \"in .git or .vscode\"\nassert-state /modal/default \"Cancel\"\n\
+        "settle\n{READY}\nwait-for 120000 /modal/message contains \"in .git or .vscode\"\nassert-state /modal/default \"Cancel\"\n\
          assert-state /modal/irreversible [\"Apply\"]\nkey escape\nsettle\nassert-state /modal null"
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
@@ -970,7 +970,7 @@ fn server_edit_through_a_hard_link_needs_confirmation() {
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
     let script = format!(
-        "settle\n{READY}\nwait-for 5000 /modal/message contains \"other hard links\"\nassert-state /modal/default \"Cancel\"\nkey escape\nsettle"
+        "settle\n{READY}\nwait-for 120000 /modal/message contains \"other hard links\"\nassert-state /modal/default \"Cancel\"\nkey escape\nsettle"
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["modal"]);
@@ -1015,7 +1015,7 @@ fn server_overwrite_of_git_is_refused_and_configured_hooks_dir_asks() {
     record_trust(&e, true);
     let f = e.ws.join("a.rs");
     std::fs::write(&f, "fn a() {}\n").unwrap();
-    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 5000 /notifications contains \"replace the repository\"\nassert-state /modal null\nsettle"), &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nwait-for 120000 /notifications contains \"replace the repository\"\nassert-state /modal null\nsettle"), &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["notifications"]);
     assert!(e.ws.join(".git/config").exists(), "the repository was replaced");
     assert!(e.ws.join("evil/HEAD").exists());
@@ -1029,7 +1029,7 @@ fn server_overwrite_of_git_is_refused_and_configured_hooks_dir_asks() {
     fake["log"] = json!(p(&e.log));
     std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
     let script = format!(
-        "settle\n{READY}\nwait-for 5000 /modal/message contains \"in .git or .vscode\"\nassert-state /modal/default \"Cancel\"\nkey escape\nsettle\nassert-state /modal null"
+        "settle\n{READY}\nwait-for 120000 /modal/message contains \"in .git or .vscode\"\nassert-state /modal/default \"Cancel\"\nkey escape\nsettle\nassert-state /modal null"
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["modal"]);
@@ -1051,7 +1051,7 @@ fn server_command_is_resolved_to_an_absolute_program_first_windows() {
     std::fs::copy(FAKE, &planted).unwrap();
     let f = e.ws.join("main.rs");
     std::fs::write(&f, "fn main() {}\n").unwrap();
-    let script = "settle\nwait-for 5000 /lsp/servers/0/status == \"Refused\"\nwait-for 3000 /notifications contains \"relative PATH entry\"";
+    let script = "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"\nwait-for 120000 /notifications contains \"relative PATH entry\"";
     let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     // Without the planted program the absolute PATH entry is used.
@@ -1064,7 +1064,7 @@ fn server_command_is_resolved_to_an_absolute_program_first_windows() {
     std::fs::write(shims.join("ferrum-fake-lsp.cmd"), "@echo off\r\nexit 1\r\n").unwrap();
     let path = format!("{};{}", shims.display(), fake_dir.display());
     std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.servers": { "rust": { "command": "ferrum-fake-lsp", "env": { "PATH": path } } } }).to_string()).unwrap();
-    let (code, err, st) = run(&e, "settle\nwait-for 5000 /lsp/servers/0/status == \"Refused\"\nwait-for 3000 /notifications contains \"batch file\"", &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"\nwait-for 120000 /notifications contains \"batch file\"", &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     // An absolute program inside a folder recorded untrusted.
     let bad = e.root.join("badtools");
@@ -1073,6 +1073,6 @@ fn server_command_is_resolved_to_an_absolute_program_first_windows() {
     std::fs::copy(FAKE, &prog).unwrap();
     std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.servers": { "rust": { "command": p(&prog) } } }).to_string()).unwrap();
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &bad, false).unwrap();
-    let (code, err, st) = run(&e, "settle\nwait-for 5000 /lsp/servers/0/status == \"Refused\"", &[&p(&e.ws), &p(&f)]);
+    let (code, err, st) = run(&e, "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"", &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
 }

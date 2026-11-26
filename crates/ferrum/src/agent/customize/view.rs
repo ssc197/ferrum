@@ -74,6 +74,8 @@ enum Hit {
     FormCancel,
     VarReveal(usize),
     VarRemove(usize),
+    /// A hit of the Routines sections (an index into `CustomView::rhits`).
+    R(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +85,8 @@ enum Row {
     /// The reason / test result under the selected item.
     Detail(String, Color),
     Empty(&'static str),
+    /// A row of the Routines sections (`crate::routines::view`).
+    R(crate::routines::view::RRow),
 }
 
 pub struct CustomView {
@@ -107,6 +111,9 @@ pub struct CustomView {
     focused: bool,
     /// Characters of a detail line (wrapping the reason under the selected item).
     wrap_chars: usize,
+    /// The Routines sections' hits of the last paint, and their collapsed sections.
+    rhits: Vec<crate::routines::view::RHit>,
+    rcollapsed: Vec<crate::routines::view::RSec>,
 }
 
 impl CustomView {
@@ -131,6 +138,8 @@ impl CustomView {
             order: Vec::new(),
             focused: false,
             wrap_chars: 40,
+            rhits: Vec::new(),
+            rcollapsed: Vec::new(),
         }
     }
 
@@ -188,6 +197,10 @@ impl CustomView {
             }
             for (it, st) in items {
                 out.push(Row::Item(it.clone(), st.clone()));
+                // what the last action of the row did ("Updated to 1.1", an error)
+                if let Some((t, err, _)) = wb.agent.custom.progress.notes.get(&it.key()) {
+                    out.push(Row::Detail(t.clone(), if *err { Color::rgb(0xf48771) } else { Color::rgb(0x3794ff) }));
+                }
                 if self.selected.as_deref() == Some(&it.key()) {
                     let th_err = Color::rgb(0xf48771);
                     if let Some(t) = wb.agent.custom.tests.get(&it.key()) {
@@ -232,6 +245,7 @@ impl CustomView {
                 }
             }
         }
+        out.extend(crate::routines::view::rows(wb, &self.rcollapsed, self.selected.as_deref(), self.wrap_chars.max(10)).into_iter().map(Row::R));
         // detail lines wrap (by characters: no text shaping here)
         let n = self.wrap_chars.max(10);
         let mut wrapped = Vec::with_capacity(out.len());
@@ -609,6 +623,16 @@ impl SidebarView for CustomView {
         let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
         self.list_rect = body;
         self.wrap_chars = ((body.w - m.px(58.0)) / (m.ui_small * 0.55)).max(10.0) as usize;
+        // a running action: VS Code's thin progress bar under the view's title, and the one
+        // spinner timer (only while something runs)
+        super::progress::kick(wb, cx);
+        if super::progress::any(wb) {
+            let spin = wb.agent.custom.progress.spin;
+            let bw = (rect.w * 0.25).max(m.px(20.0));
+            let x = rect.x + (rect.w + bw) * (spin as f32 / 12.0) - bw;
+            let bar = Rect::new(x.max(rect.x), rect.y, (x + bw).min(rect.right()) - x.max(rect.x), m.px(2.0));
+            scene.fill_rect(bar, th.progress);
+        }
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
         self.order = rows
@@ -617,9 +641,11 @@ impl SidebarView for CustomView {
             .filter_map(|(i, r)| match r {
                 Row::Header(s, _) => Some(Hit::Header(*s)),
                 Row::Item(..) => Some(Hit::Row(i)),
+                Row::R(x) if x.key().is_some() => Some(Hit::Row(i)),
                 _ => None,
             })
             .collect();
+        self.rhits.clear();
         let n = rows.len();
         let content_h = n as f32 * row_h;
         self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
@@ -668,6 +694,18 @@ impl SidebarView for CustomView {
                 Row::Detail(t, col) => {
                     shape_clip(scene, cx, t, m.ui_small, *col, Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
                 }
+                Row::R(x) => {
+                    let hover = match self.hover {
+                        Some(Hit::R(i)) => self.rhits.get(i as usize).cloned(),
+                        _ => None,
+                    };
+                    let sel = x.key().is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
+                    let collapsed = matches!(x, crate::routines::view::RRow::Header(s, _) if self.rcollapsed.contains(s));
+                    for (r, h) in crate::routines::view::paint_row(wb, scene, cx, x, rr, hover.as_ref(), sel, focused && self.focus.is_none(), collapsed) {
+                        self.hits.push((r, Hit::R(self.rhits.len() as u16)));
+                        self.rhits.push(h);
+                    }
+                }
                 Row::Item(it, stt) => {
                     let key = it.key();
                     let selected = self.selected.as_deref() == Some(key.as_str());
@@ -686,11 +724,34 @@ impl SidebarView for CustomView {
                     // right side: the ON / OFF switch, then actions on hover, else the
                     // Update button, agent · scope and the state
                     let mut right = rr.right() - m.px(4.0);
+                    // a running action: the row's buttons give way to "Updating…" and a
+                    // spinner, and nothing else of the row can be clicked meanwhile
+                    let pending = super::progress::busy_label(wb, &key);
+                    let optimistic = wb.agent.custom.progress.optimistic.get(&key).copied();
                     if Self::has_switch(it) {
                         let sw = Rect::new(right - m.px(28.0), yy + (row_h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
-                        paint_switch(scene, &th, sw, stt.is_on(), self.hover == Some(Hit::Toggle(vi)));
-                        self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::Toggle(vi)));
+                        let on = optimistic.unwrap_or(stt.is_on());
+                        if pending.is_some() || optimistic.is_some() {
+                            // dimmed until the change is applied
+                            paint_switch(scene, &th, sw, on, false);
+                            scene.fill_rounded(Rect::new(sw.x - 1.0, sw.y - 1.0, sw.w + 2.0, sw.h + 2.0), sw.h * 0.5, th.sidebar_bg.fade(0.55));
+                        } else {
+                            paint_switch(scene, &th, sw, on, self.hover == Some(Hit::Toggle(vi)));
+                            self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::Toggle(vi)));
+                        }
                         right = sw.x - m.px(6.0);
+                    }
+                    if let Some(label) = &pending {
+                        let col = th.desc_fg;
+                        let lw = cx.text().shape(label, FontId::UI, m.ui_small, col).width();
+                        let lx = right - lw - m.px(4.0);
+                        shape_clip(scene, cx, label, m.ui_small, col, Point::new(lx, yy), lw + 1.0, row_h);
+                        let sr = Rect::new(lx - m.px(18.0), yy + (row_h - m.px(14.0)) * 0.5, m.px(14.0), m.px(14.0));
+                        paint_spinner(scene, sr, wb.agent.custom.progress.spin, th.fg);
+                        let x = rr.x + m.px(40.0);
+                        let fg = th.sidebar_fg.fade(0.7);
+                        shape_clip(scene, cx, &it.name, m.ui, fg, Point::new(x, yy), sr.x - x - m.px(6.0), row_h);
+                        continue;
                     }
                     let is_live = it.section == Section::Mcp && live.contains_key(&it.name);
                     if it.section == Section::Plugins
@@ -843,7 +904,11 @@ impl SidebarView for CustomView {
                     }
                     Key::Enter => {
                         if let Some(k) = self.selected.clone() {
-                            wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                            if let Some(id) = k.strip_prefix("routine:") {
+                                wb.run_command(cx, "routines.edit", &json!({"id": id}));
+                            } else if !k.starts_with("cloud:") && !k.starts_with("claudeai:") {
+                                wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                            }
                         }
                     }
                     _ => return false,
@@ -854,7 +919,7 @@ impl SidebarView for CustomView {
             Event::MouseMove { pos, .. } => {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
                 let h = match h {
-                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) if !self.list_rect.contains(*pos) => None,
+                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) if !self.list_rect.contains(*pos) => None,
                     other => other,
                 };
                 if h != self.hover {
@@ -875,7 +940,18 @@ impl SidebarView for CustomView {
                 true
             }
             Event::MouseDown { button, pos, click_count, .. } => {
-                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                if *button == MouseButton::Right
+                    && let Some(Hit::R(i)) = hit
+                {
+                    if let Some(crate::routines::view::RHit::Row(k) | crate::routines::view::RHit::Act(k, _)) = self.rhits.get(i as usize).cloned() {
+                        self.selected = Some(k.clone());
+                        let menu = crate::routines::view::context_menu(wb, &k);
+                        wb.open_context_menu(*pos, menu);
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 if *button == MouseButton::Right {
                     if let Some(Hit::Row(r) | Hit::RowAct(r, _) | Hit::Toggle(r)) = hit
                         && let Some((it, st)) = self.row_item(wb, r)
@@ -944,7 +1020,11 @@ impl CustomView {
     }
 
     fn row_key(&self, wb: &Workbench, r: usize) -> Option<String> {
-        self.row_item(wb, r).map(|(i, _)| i.key())
+        match self.build_rows(wb).into_iter().nth(r)? {
+            Row::Item(i, _) => Some(i.key()),
+            Row::R(x) => x.key(),
+            _ => None,
+        }
     }
 
     fn click(&mut self, wb: &mut Workbench, cx: &mut Cx, h: Hit, pos: Point, clicks: u32) {
@@ -1029,6 +1109,11 @@ impl CustomView {
                 wb.run_command(cx, "agentCustomizations.form.set", &a);
             }
             Hit::Field(_) => {}
+            Hit::R(i) => {
+                if let Some(h) = self.rhits.get(i as usize).cloned() {
+                    crate::routines::view::click(wb, cx, &h, pos, clicks, &mut self.selected, &mut self.rcollapsed);
+                }
+            }
         }
     }
 
@@ -1156,6 +1241,18 @@ impl CustomView {
         y += bh + m.px(10.0);
         scene.fill_rect(Rect::new(area.x, y - m.px(4.0), area.w, 1.0), th.input_border);
         y
+    }
+}
+
+/// A spinner: 12 spokes, the bright one at `step`.
+fn paint_spinner(scene: &mut Scene, r: Rect, step: u8, c: Color) {
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let (r0, r1) = (r.w * 0.22, r.w * 0.48);
+    for i in 0..12u8 {
+        let a = (i as f32) * std::f32::consts::TAU / 12.0;
+        let age = (step + 12 - i) % 12;
+        let col = c.fade(1.0 - age as f32 / 13.0);
+        scene.line(Point::new(cx + a.cos() * r0, cy + a.sin() * r0), Point::new(cx + a.cos() * r1, cy + a.sin() * r1), 1.4, col);
     }
 }
 

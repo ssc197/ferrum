@@ -114,6 +114,61 @@ impl Fake {
     }
 }
 
+/// `codex cloud list|status|diff|apply|exec` as `codex cloud --help` (0.145.0) describes
+/// them, from the script's `"cloud"` object: `list` (the JSON printed by `list --json`),
+/// `diff` (`{task: unified diff}`), `apply` (`{task: {path: content}}`, written in the
+/// working directory), `fail` (stderr text, exit 1). Every call (argv, cwd) is appended to
+/// `<argv0>.cloud.log`. No network.
+fn cloud(argv0: &str, script: &Value) -> i32 {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.cloud.log")) {
+        let _ = writeln!(f, "{}", json!({"argv": args, "cwd": cwd}));
+    }
+    let c = script.get("cloud").cloned().unwrap_or(json!({}));
+    if let Some(f) = c.get("fail").and_then(Value::as_str) {
+        eprintln!("{f}");
+        return 1;
+    }
+    let task = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            println!("{}", c.get("list").cloned().unwrap_or(json!({"tasks": [], "cursor": null})));
+            0
+        }
+        Some("status") => {
+            println!("Task {task}: {}", c.get("status").and_then(Value::as_str).unwrap_or("ready"));
+            0
+        }
+        Some("diff") => match c.get("diff").and_then(|d| d.get(&task)).and_then(Value::as_str) {
+            Some(d) => {
+                print!("{d}");
+                0
+            }
+            None => {
+                eprintln!("No diff available for task {task}; it may still be running.");
+                1
+            }
+        },
+        Some("apply") => {
+            let files = c.get("apply").and_then(|a| a.get(&task)).and_then(Value::as_object).cloned().unwrap_or_default();
+            for (p, content) in &files {
+                let _ = std::fs::write(std::path::Path::new(&cwd).join(p), content.as_str().unwrap_or(""));
+            }
+            println!("Applied task {task} locally ({} files)", files.len());
+            0
+        }
+        Some("exec") => {
+            println!("Submitted as task_e_new");
+            0
+        }
+        _ => {
+            eprintln!("error: unrecognized subcommand");
+            2
+        }
+    }
+}
+
 pub fn main() {
     // the script: `FAKE_CODEX_SCRIPT`, else `<argv0>.json` (a `codex` link in a test's PATH)
     let argv0 = std::env::args().next().unwrap_or_default();
@@ -145,6 +200,9 @@ pub fn main() {
         }
         println!("Not logged in");
         std::process::exit(1);
+    }
+    if arg1.as_deref() == Some("cloud") {
+        std::process::exit(cloud(&argv0, &script));
     }
     if arg1.as_deref() != Some("app-server") {
         eprintln!("usage: fake-codex app-server");

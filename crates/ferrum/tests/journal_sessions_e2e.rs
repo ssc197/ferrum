@@ -449,7 +449,7 @@ fn leftovers_run(n: usize) -> (Value, Duration, String) {
     plant(&e, n);
     let t0 = std::time::Instant::now();
     // Typing right away: the scan runs in the background, the UI answers.
-    let (code, err, d) = run(&e, "settle\ntype x\nDUMP\nwait-for 120000 /journal/scanDone == true\nsettle\nDUMP\ncrash\n", &[]);
+    let (code, err, d) = run(&e, "settle\ntype x\nDUMP\nwait-for 120000 /journal/scanDone == true\nsettle\nwait-for 120000 /journal/leftovers >= 1\nsettle\nDUMP\ncrash\n", &[]);
     assert_eq!(code, CRASH, "{err}");
     let files = e.journal_files().len();
     (d, t0.elapsed(), format!("{files} journal files left"))

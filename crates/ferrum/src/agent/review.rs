@@ -65,6 +65,9 @@ pub struct ReviewState {
     /// The user's review decisions in this window: (path, "kept (marked reviewed)" /
     /// "reverted" / "one hunk reverted"); the handoff's Facts list them.
     pub decisions: Vec<(String, String)>,
+    /// Changes from elsewhere under review (a routine's run, a Codex Cloud task):
+    /// `crate::routines::review_ext`.
+    pub external: Option<crate::routines::review_ext::External>,
 }
 
 impl ReviewState {
@@ -514,6 +517,7 @@ pub fn dump(wb: &Workbench) -> Value {
     let r = &wb.agent.review;
     let c = r.cache.as_ref();
     json!({
+        "external": r.external.as_ref().map(|x| json!({"origin": x.origin, "files": x.review.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>()})),
         "unannounced": unannounced_lines(wb).map(|(l, _)| l.into_iter().map(|x| x.0).collect::<Vec<_>>()),
         "savedInFerrum": saved_lines(wb),
         "generation": r.generation,
@@ -554,6 +558,10 @@ enum Act {
     Mark(HunkKey, bool),
     RevertHunk(PathBuf, HunkKey),
     ExpandCollapsed(PathBuf),
+    /// Back from external changes to the chat's turns.
+    ExtBack,
+    ExtDiff(String),
+    ExtRevert(String),
 }
 
 #[derive(Default)]
@@ -648,6 +656,11 @@ impl SidebarView for ReviewView {
         let mut y = rect.y + m.px(8.0) - self.scroll;
         let x = rect.x + pad;
         let text = |cx: &mut Cx, t: &str, c: Color, size: f32| cx.text().shape(t, FontId::UI, size, c);
+        if let Some(ext) = wb.agent.review.external.clone() {
+            self.paint_external(wb, scene, cx, &ext, x, y, w);
+            scene.pop_clip();
+            return;
+        }
         let Some(c) = compute(wb) else {
             let l = text(cx, "No agent turn to review yet. Changes an agent makes appear here after its turn.", th.desc_fg, m.ui);
             scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
@@ -942,8 +955,88 @@ impl ReviewView {
                 let v = self.show_collapsed.get(&p).copied().unwrap_or(false);
                 self.show_collapsed.insert(p, !v);
             }
+            Act::ExtBack => {
+                wb.agent.review.external = None;
+                wb.agent.review.last_action = None;
+                wb.agent.review.invalidate();
+            }
+            Act::ExtDiff(rel) => crate::routines::review_ext::open_diff(wb, cx, &rel),
+            Act::ExtRevert(rel) => crate::routines::review_ext::revert(wb, &rel),
         }
         cx.request_redraw();
+    }
+
+    /// Changes from a routine's run or a Codex Cloud task (no chat turn behind them: no
+    /// op-log group, so a revert puts the kept text back, file by file).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_external(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, ext: &crate::routines::review_ext::External, x: f32, mut y: f32, w: f32) {
+        let th = wb.theme.clone();
+        let m = wb.m;
+        let rect = self.rect;
+        let text = |cx: &mut Cx, t: &str, c: Color, size: f32| cx.text().shape(t, FontId::UI, size, c);
+        let hl = text(cx, &ext.origin, th.fg, m.ui + 1.0);
+        scene.draw_text_line(&hl, Point::new(x, y), m.px(24.0));
+        y += m.px(24.0);
+        let unread = wb.agent.review.state.unread(&ext.review);
+        let n = ext.review.files.len() + ext.omitted.len();
+        let sum = text(cx, &format!("{n} file{} changed \u{00b7} {unread} unread", if n == 1 { "" } else { "s" }), th.desc_fg, m.ui_small + 1.0);
+        scene.draw_text_line(&sum, Point::new(x, y), m.px(20.0));
+        y += m.px(24.0);
+        let _ = self.button(scene, cx, wb, x, y, "Back to Chat Turns", Act::ExtBack, false);
+        y += m.px(32.0);
+        let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, t: &str, fg: Color| {
+            let st = crate::lsp::markdown::Style { th: &th, m: &m, fg, default_lang: None };
+            let l = crate::lsp::markdown::layout(cx, &crate::lsp::markdown::plain(t), &st, w);
+            crate::lsp::markdown::paint(scene, &l, Point::new(x, *y), 0.0, rect);
+            *y += l.height + m.px(3.0);
+        };
+        if let Some(a) = wb.agent.review.last_action.clone() {
+            para(cx, scene, &mut y, &a, th.fg);
+        }
+        para(cx, scene, &mut y, "Ferrum kept the text of each file before and after; Revert File puts the text before back only while the file still has the text that was left.", th.desc_fg);
+        for (p, why) in &ext.omitted {
+            para(cx, scene, &mut y, &format!("\u{2022} {p}: {why}"), th.warning_icon);
+        }
+        let code = (m.editor_font - 1.5).max(8.0);
+        let lh = m.px(17.0);
+        for &fi in &ext.review.order {
+            let Some(f) = ext.review.files.get(fi) else { continue };
+            let unread_f = f.hunks.iter().filter(|h| !h.class.collapsible() && !wb.agent.review.state.is_reviewed(h)).count();
+            let label = format!("{}  {}", f.rel, if unread_f > 0 { format!("{unread_f} unread") } else { "reviewed".into() });
+            let l = text(cx, &label, th.fg, m.ui);
+            scene.draw_text_line(&l, Point::new(x, y), m.px(24.0));
+            y += m.px(24.0);
+            for fact in f.facts.iter().filter(|x| x.weight > 0 && !matches!(x.risk, rv::Risk::NoneDetected { .. })).take(3) {
+                para(cx, scene, &mut y, &format!("\u{2691} {}", fact.reason), th.warning_icon);
+            }
+            let mut bx = x + m.px(20.0);
+            bx = self.button(scene, cx, wb, bx, y, "Open", Act::OpenFile(f.path.clone(), f.hunks.first().map_or(1, |h| h.new_lines.start as u32 + 1)), false);
+            bx = self.button(scene, cx, wb, bx, y, "Open Diff", Act::ExtDiff(f.rel.clone()), false);
+            let _ = self.button(scene, cx, wb, bx, y, "Revert File", Act::ExtRevert(f.rel.clone()), false);
+            y += m.px(30.0);
+            for h in f.hunks.iter().filter(|h| !h.class.collapsible()) {
+                let reviewed = wb.agent.review.state.is_reviewed(h);
+                let head = text(cx, &format!("Lines {}-{}{}", h.new_lines.start + 1, h.new_lines.end.max(h.new_lines.start + 1), if reviewed { "  \u{2713} reviewed" } else { "  \u{25cf} unread" }), if reviewed { th.desc_fg } else { th.fg }, m.ui_small);
+                scene.draw_text_line(&head, Point::new(x + m.px(20.0), y), m.px(20.0));
+                let _ = self.button(scene, cx, wb, x + m.px(24.0) + head.width(), y - m.px(2.0), if reviewed { "Mark Unread" } else { "Mark Reviewed" }, Act::Mark(h.key, !reviewed), !reviewed);
+                y += m.px(26.0);
+                let lines: Vec<(String, char)> = h.old_text.lines().map(|l| (format!("- {l}"), '-')).chain(h.new_text.lines().map(|l| (format!("+ {l}"), '+'))).take(30).collect();
+                let box_r = Rect::new(x + m.px(20.0), y, w - m.px(20.0), lines.len() as f32 * lh + m.px(4.0));
+                scene.fill_rounded(box_r, 3.0, th.editor_bg);
+                let mut yy = y + m.px(2.0);
+                for (t, k) in lines {
+                    let bg = if k == '+' { th.git_added.fade(0.2) } else { th.git_deleted.fade(0.2) };
+                    scene.fill_rect(Rect::new(box_r.x, yy, box_r.w, lh), bg);
+                    let sl = cx.text().shape_line(&t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
+                    scene.push_clip(box_r);
+                    scene.draw_text_line(&sl, Point::new(box_r.x + m.px(6.0), yy), lh);
+                    scene.pop_clip();
+                    yy += lh;
+                }
+                y = box_r.bottom() + m.px(8.0);
+            }
+        }
+        self.content_h = y + self.scroll - rect.y;
     }
 }
 

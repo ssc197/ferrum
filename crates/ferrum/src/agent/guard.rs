@@ -73,7 +73,7 @@ impl ProjectGate {
     }
 }
 
-fn decisions_file() -> PathBuf {
+pub(crate) fn decisions_file() -> PathBuf {
     ferrum_workspace::settings::config_dir().join("agent-project-config.json")
 }
 
@@ -87,7 +87,7 @@ pub(super) fn decision_name(wb: &Workbench, root: &Path) -> String {
     }
 }
 
-fn load_decision(name: &str) -> Option<String> {
+pub(crate) fn load_decision(name: &str) -> Option<String> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let text = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -113,13 +113,17 @@ fn store_decision(name: &str, key: &str) -> std::io::Result<()> {
 /// Which agent family the dialog speaks about, and the launch profile that is part of the
 /// decision key (a change of the launch limits asks again).
 pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
-    let e = wb.agent.entry(id);
-    let (family, how) = match e.map(|e| &e.kind) {
+    launch_profile(id, wb.agent.entry(id).map(|e| &e.kind), &wb.agent.settings, &super::customize::gate_tag(wb))
+}
+
+/// [`family_and_profile`] from its inputs (also the headless routine runs: the same key).
+pub fn launch_profile(id: &str, kind: Option<&ferrum_agent::registry::AgentKind>, settings: &super::settings::AgentSettings, gate_tag: &str) -> (Family, LaunchProfile) {
+    let (family, how) = match kind {
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) => {
-            let l = wb.agent.settings.claude_options(id).limits;
+            let l = settings.claude_options(id).limits;
             let limits = l.user_settings_only && l.no_hooks;
             // the project MCP servers the user turned on are part of the decision
-            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}{}", l.user_settings_only, l.no_hooks, super::customize::gate_tag(wb)))
+            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}{gate_tag}", l.user_settings_only, l.no_hooks))
         }
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. }) => (Family::CodexBridge, "codex-bridge".to_string()),
         _ if id == "claude-code" => (Family::ClaudeAdapter, "claude-adapter".to_string()),

@@ -66,6 +66,11 @@ pub fn apply_live(wb: &mut Workbench, what: Live) -> usize {
 }
 
 pub(super) fn next_start_note(wb: &mut Workbench, what: &str) {
+    // from a row's switch: the row says it (no toast)
+    if let Some(k) = wb.agent.custom.progress.note_for.clone() {
+        super::progress::note(wb, &k, "Applies when the agent next starts");
+        return;
+    }
     wb.notify(Level::Info, &format!("{what} Applies from the next start of a Claude Code chat (Ferrum asks to confirm this folder's configuration again; a running chat keeps what it has)."));
 }
 
@@ -188,7 +193,21 @@ pub fn toggle(wb: &mut Workbench, it: &Item) {
         Section::Plugins => !st.is_on(),
         _ => !st.is_on(),
     };
+    // the switch flips at once; it stays flipped (dimmed, with a spinner) while a CLI
+    // command applies it, and flips back when that fails
+    let key = it.key();
+    if wb.agent.custom.busy.contains_key(&key) {
+        return;
+    }
+    wb.agent.custom.progress.optimistic.insert(key.clone(), on);
+    wb.agent.custom.progress.notes.remove(&key);
+    wb.agent.custom.progress.note_for = Some(key.clone());
     switch(wb, it, on, it.scope != Scope::User);
+    wb.agent.custom.progress.note_for = None;
+    if !wb.agent.custom.busy.contains_key(&key) {
+        // applied right away (a settings write): the state itself shows it now
+        wb.agent.custom.progress.optimistic.remove(&key);
+    }
 }
 
 fn set_hook(wb: &mut Workbench, it: &Item, on: bool) -> bool {
@@ -375,7 +394,8 @@ pub fn save_edit(wb: &mut Workbench, f: &Form, old: &Item, how: &str) {
             }
             let req = Request::McpReplace { agent: old.agent, scope: old.scope, old: old.name.clone(), old_def: old_def.value.clone(), name: f.name.clone(), def: f.def.value.clone() };
             out(OUTPUT, &format!("$ {}   (definitions on standard input; not shown)", req.command_line().unwrap_or_default()));
-            wb.agent.custom.busy.insert(old.key(), "Saving".into());
+            wb.agent.custom.busy.insert(old.key(), "Save".into());
+            super::progress::begin(wb, &old.key(), "Save");
             wb.agent.custom.runs += 1;
             submit(wb, req, Tag::Op { what: label, key: Some(old.key()), after: After::FormSaved });
         }

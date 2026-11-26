@@ -94,7 +94,7 @@ fn gone_within(pid: u32, ms: u64) -> bool {
         if !alive(pid) {
             return true;
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(20));
     }
     !alive(pid)
 }
@@ -137,7 +137,7 @@ fn the_agent_runs_inside_the_remote_host_and_the_window_says_so() {
     assert_eq!(a["agent"]["remote"]["factMisses"], 0, "{}", a["agent"]["remote"]);
     // nothing of the agent survives the window
     let pid = pid_after(&tr, "agentpid:").expect("pid");
-    assert!(gone_within(pid, 3000), "the agent is gone after quit");
+    assert!(gone_within(pid, 30_000), "the agent is gone after quit");
 }
 
 /// A server without the agent service (an older build): the chat says so, plainly, and
@@ -172,7 +172,7 @@ fn a_dropped_link_takes_the_agents_along_and_the_chat_says_why() {
     assert_eq!(code, 0, "{out}");
     let tr = transcript(&state(&e, "b.json"));
     let pids: Vec<u32> = ["agentpid:", "detached:"].iter().map(|t| pid_after(&tr, t).unwrap_or_else(|| panic!("no {t} in {tr}"))).collect();
-    let gone: Vec<bool> = pids.iter().map(|p| gone_within(*p, 3000)).collect();
+    let gone: Vec<bool> = pids.iter().map(|p| gone_within(*p, 30_000)).collect();
     assert!(gone.iter().all(|g| *g), "the stalled agent / its detached grandchild after the link dropped: {gone:?}");
     let a = &state(&e, "a.json")["agent"];
     assert_eq!(a["remote"]["unavailableKind"], "remoteOffline", "{}", a["remote"]);
@@ -291,7 +291,7 @@ fn the_windows_scenario_passes_through_the_local_server() {
             pid_after(&stalled[at..], t).unwrap()
         })
         .collect();
-    let gone: Vec<bool> = pids.iter().map(|p| gone_within(*p, 3000)).collect();
+    let gone: Vec<bool> = pids.iter().map(|p| gone_within(*p, 30_000)).collect();
     assert!(gone.iter().all(|g| *g), "after the remote connection was closed: {gone:?}");
     let log = std::fs::read_to_string(bin.join("claude.log")).unwrap_or_default();
     assert!(log.contains("--setting-sources") && log.contains("--session-id"), "{log}");

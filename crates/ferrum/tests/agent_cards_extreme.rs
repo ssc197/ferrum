@@ -158,11 +158,11 @@ fn an_overlong_path_refuses_the_request() {
     assert!(st["agent"]["conns"][0]["transcript"].to_string().contains("reject"));
 }
 
-/// A card with 500 diffs shows a bounded number of facts (the rest counted, dangerous
-/// ones first) and typing in the editor while it is on screen costs what typing costs.
-#[test]
-fn a_card_with_500_diffs_is_bounded_and_typing_stays_fast() {
-    let content: Vec<Value> = (0..500).map(|i| json!({"type": "diff", "path": format!("$ROOT/d/f{i}.txt"), "oldText": "x\n", "newText": format!("y{i}\nz\n")})).collect();
+/// One run: a pending permission card over `n` diffs on screen, 60 keys typed in the editor
+/// (UI-thread CPU per key), the card expanded. Returns (the card's not-shown line, the
+/// typing bench, the expanded card).
+fn card_with_diffs(n: usize) -> (String, Value, Value) {
+    let content: Vec<Value> = (0..n).map(|i| json!({"type": "diff", "path": format!("$ROOT/d/f{i}.txt"), "oldText": "x\n", "newText": format!("y{i}\nz\n")})).collect();
     let steps = json!([
         {"tool": {"id": "t1", "kind": "edit", "title": "Edit files", "status": "pending", "content": content}},
         {"permission": {"tool_id": "t1", "no_wait": true, "tool_call": {"kind": "edit", "title": "Edit files"}}},
@@ -170,24 +170,49 @@ fn a_card_with_500_diffs_is_bounded_and_typing_stays_fast() {
     ]);
     let e = env(true, "claude", json!([steps]));
     std::fs::create_dir_all(e.ws.join("d")).unwrap();
-    for i in 0..500 {
+    for i in 0..n {
         std::fs::write(e.ws.join(format!("d/f{i}.txt")), "x\n").unwrap();
     }
     std::fs::write(e.ws.join("a.txt"), "x\n").unwrap();
     let s = format!(
-        "{OPEN}{SUBMIT}wait-for 30000 /agent/cards >= 1\nwait 500\ncmd workbench.action.focusActiveEditorGroup\nbench-type-busy 60 8\n{}cmd agent.test.expandCard {{\"id\": 1}}\nwait 200\n{}",
+        "{OPEN}{SUBMIT}wait-for 120000 /agent/cards >= 1\nwait 500\ncmd workbench.action.focusActiveEditorGroup\nbench-type-busy 60 8\n{}cmd agent.test.expandCard {{\"id\": 1}}\nwait 200\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s, &[&p(&e.ws), &p(&e.ws.join("a.txt"))]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    let card = &a["agent"]["cards"][0];
-    let not_shown = card["notShown"].as_str().unwrap_or("").to_string();
-    let b = &a["benchType"];
-    println!("notShown: {not_shown}; typing CPU p95 {} ms (median {})", b["cpu_p95_ms"], b["cpu_median_ms"]);
+    let not_shown = a["agent"]["cards"][0]["notShown"].as_str().unwrap_or("").to_string();
+    (not_shown, a["benchType"].clone(), state(&e, "b.json")["agent"]["cards"][0].clone())
+}
+
+/// A card with 500 diffs shows a bounded number of facts (the rest counted, dangerous
+/// ones first) and typing in the editor while it is on screen costs what typing costs with
+/// a small card on screen.
+///
+/// Load-independent: the cost is the UI thread's CPU time per key (not wall clock) and is
+/// compared with the SAME scenario over 5 diffs (a card is painted either way), so the
+/// machine's load, frequency and cache effects are in both. Each side is the best of two
+/// runs (load only adds), interleaved. What would regress is a per-key cost that grows with
+/// the diffs (500 vs 5: a hundredfold work): median within 2.5x + 0.5 ms (measured 1.6-2.0x), p95 within 3x + 1 ms (measured 1.6-2.3x).
+#[test]
+fn a_card_with_500_diffs_is_bounded_and_typing_stays_fast() {
+    let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(f64::MAX);
+    let (mut small, mut big) = ((f64::MAX, f64::MAX), (f64::MAX, f64::MAX));
+    let mut last = None;
+    for _ in 0..2 {
+        let (_, b, _) = card_with_diffs(5);
+        small = (small.0.min(f(&b, "cpu_median_ms")), small.1.min(f(&b, "cpu_p95_ms")));
+        let (ns, b, ex) = card_with_diffs(500);
+        assert_eq!(b["keys_with_chat_layout"], 0, "a key never lays out the chat: {b}");
+        big = (big.0.min(f(&b, "cpu_median_ms")), big.1.min(f(&b, "cpu_p95_ms")));
+        last = Some((ns, ex));
+    }
+    let (not_shown, ex) = last.unwrap();
+    println!("notShown: {not_shown}");
+    println!("typing CPU median/p95 ms (best of 2): 5-diff card {:.3}/{:.3}, 500-diff card {:.3}/{:.3}", small.0, small.1, big.0, big.1);
     assert!(not_shown.contains("more fact"), "the per-file facts beyond the bound are counted: {not_shown}");
-    assert!(b["cpu_p95_ms"].as_f64().unwrap_or(99.0) <= 2.0, "typing with the card on screen: {b}");
-    let ex = &state(&e, "b.json")["agent"]["cards"][0];
+    assert!(big.0 <= 2.5 * small.0 + 0.5, "typing with the 500-diff card on screen (median CPU per key {:.3} ms) vs a 5-diff card ({:.3} ms)", big.0, small.0);
+    assert!(big.1 <= 3.0 * small.1 + 1.0, "typing with the 500-diff card on screen (p95 CPU per key {:.3} ms) vs a 5-diff card ({:.3} ms)", big.1, small.1);
     assert_eq!(ex["expanded"], true);
 }
