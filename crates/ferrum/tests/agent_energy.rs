@@ -82,8 +82,10 @@ fn streaming_repaints_are_rate_bounded_and_hidden_chats_never_repaint() {
             assert!(frames >= 1);
         } else {
             assert_eq!(frames, 0, "a hidden chat never repaints");
-            // the status item's step count changes at most once a second
-            assert!(redraws <= 8, "{redraws} window frames while the chat was hidden");
+            // the status item's step count changes at most once a second: a fixed handful of
+            // frames (turn start / end, the toggle) plus at most one per second of the run
+            let allowed = 8 + secs as u64;
+            assert!(redraws <= allowed, "{redraws} window frames while the chat was hidden (allowed {allowed} in {secs:.1} s)");
         }
     }
 }
