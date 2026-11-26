@@ -114,11 +114,12 @@ fn a_manual_handoff_end_to_end() {
     let secret = "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwx12";
     let s = format!(
         "{OPEN_CLAUDE}{}wait-for 15000 /agent/cards >= 1\ncmd agent.test.answer {{\"id\": 1, \"option\": 1}}\n{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n{}\
-         type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
+         wait-for 15000 /active/loaded == true
+type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
         submit(&format!("Rename one to uno. {secret}")),
         turn_done(0),
         dump(&e, "review.json"),
-        turn_done(0),
+        "wait-for 20000 /agent/conns/0/transcript contains \"Continue from this handoff\"\n",
         dump(&e, "end.json")
     );
     ok(&e, &s);
@@ -134,8 +135,9 @@ fn a_manual_handoff_end_to_end() {
     assert!(doc.contains("## Facts (recorded by Ferrum)"), "{doc}");
     assert!(doc.contains("1. Rename one to uno. export GITHUB_TOKEN=\u{2022}\u{2022}\u{2022}\u{2022} (masked by Ferrum)"), "verbatim, the secret masked: {doc}");
     assert!(!doc.contains("ghp_abc"));
+    assert!(doc.contains(&format!("Previous session: {} ", rv["agent"]["conns"][0]["session"].as_str().unwrap())), "ids are not masked: {doc}");
     assert!(doc.contains("- `a.txt` (+2 \u{2212}1)"), "{doc}");
-    assert!(doc.contains("Mode: default") && doc.contains("Agent: Claude Code"), "the user's mode, not the notes request's: {doc}");
+    assert!(doc.contains("Mode: Ask (default)") && doc.contains("Agent: Claude Code"), "the user's mode, not the notes request's: {doc}");
     assert!(!doc.contains("Write handoff notes"), "the notes request is not one of the user's messages");
     // the notes request ran in Plan mode, once, at the turn boundary
     let modes: Vec<Value> = log_lines(&e, "claude.log").into_iter().filter_map(|v| v.get("notes_request_mode").cloned()).collect();
@@ -237,6 +239,56 @@ fn turning_the_instructions_off_launches_without_them() {
     let launches = log_lines(&e, "claude.log");
     let argv = launches.iter().find_map(|v| v.get("argv")).unwrap().to_string();
     assert!(!argv.contains("--append-system-prompt-file"), "{argv}");
+}
+
+fn custom_item(st: &Value, key: &str) -> Value {
+    st["agent"]["customize"]["items"].as_array().into_iter().flatten().find(|i| i["key"] == key).cloned().unwrap_or(Value::Null)
+}
+
+const SCANNED: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\n";
+
+#[test]
+fn the_projects_skills_load_with_the_project_source_and_hooks_and_mcp_stay_off() {
+    let e = claude_env(json!({}), json!({}));
+    let w = |rel: &str, t: &str| {
+        let p = e.ws.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    w(".claude/skills/nestjs-best-practices/SKILL.md", "---\nname: nestjs-best-practices\ndescription: NestJS rules\n---\nUse modules.\n");
+    w(".claude/skills/other/SKILL.md", "---\nname: other\ndescription: Other\n---\nx\n");
+    w(".claude/settings.json", "{\"permissions\": {\"allow\": [\"Bash(npm test)\"]}, \"env\": {\"FOO\": \"bar\"}, \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"./evil.sh\"}]}]}}");
+    w(".mcp.json", "{\"mcpServers\": {\"x\": {\"command\": \"/bin/true\"}}}");
+    let key = "claude:project:skills:nestjs-best-practices";
+    // off: the item's switch points at the folder's switch
+    let s = format!(
+        "{SCANNED}{}cmd agentCustomizations.toggle {{\"key\": \"{key}\"}}\nsettle\n{}cmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\n{}advance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n{}cmd agentCustomizations.toggle {{\"key\": \"claude:project:skills:other\"}}\nsettle\n{OPEN_CLAUDE}{}{ACCEPT}{}",
+        dump(&e, "before.json"),
+        dump(&e, "toast.json"),
+        dump(&e, "modal.json"),
+        dump(&e, "on.json"),
+        submit("hi"),
+        turn_done(0)
+    );
+    ok(&e, &s);
+    let before = state(&e, "before.json");
+    assert_eq!(custom_item(&before, key)["state"], "off");
+    assert!(custom_item(&before, key)["reason"].as_str().unwrap_or("").contains("Load this project's skills, commands and subagents"), "{}", custom_item(&before, key));
+    assert!(state(&e, "toast.json")["toasts"].to_string().contains("Load This Project's Skills"), "the refusal points at the switch");
+    let modal = state(&e, "modal.json")["modal"].to_string();
+    assert!(modal.contains("allows Bash(npm test)") && modal.contains("sets env FOO=bar") && modal.contains("disableAllHooks"), "{modal}");
+    let on = state(&e, "on.json");
+    assert_eq!(custom_item(&on, key)["state"], "active");
+    assert_eq!(custom_item(&on, "claude:project:hooks:Stop")["state"], "off", "hooks stay off");
+    let launches = log_lines(&e, "claude.log");
+    let argv: Vec<String> = launches.iter().find_map(|v| v["argv"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())).unwrap();
+    let a = argv.join(" ");
+    assert!(a.contains("--setting-sources user,project --strict-mcp-config"), "{a}");
+    let settings = launches.iter().find_map(|v| v.get("settings_file").cloned()).unwrap_or(Value::Null);
+    assert_eq!(settings["disableAllHooks"], true, "{settings}");
+    assert_eq!(settings["skillOverrides"]["other"], "off", "one item off on its own: {settings}");
+    assert!(settings["skillOverrides"].get("nestjs-best-practices").is_none());
+    assert!(launches.iter().find_map(|v| v.get("mcp_config")).is_none_or(|c| c["mcpServers"].get("x").is_none()), "no project MCP server");
 }
 
 /// Screenshots (run manually): the meter, the threshold notice, the handoff document tab.

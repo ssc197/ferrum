@@ -386,7 +386,10 @@ pub fn plan_launch(program: &Path, features: &CliFeatures, limits: &LaunchLimits
         }
     } else {
         if features.setting_sources {
-            a.extend(["--setting-sources".into(), "user".into()]);
+            // the project source only for its skills / commands / agents (the user's per-folder
+            // choice); MCP stays strict and hooks off at the flag level (flag settings override
+            // project settings: Claude Code orders sources user < project < local < flag < policy)
+            a.extend(["--setting-sources".into(), if limits.project_source { "user,project" } else { "user" }.into()]);
         } else {
             notes.push(
                 "This Claude Code version cannot be told to skip project settings: the repository's .claude/settings.json (allow rules, hooks, environment) is loaded."

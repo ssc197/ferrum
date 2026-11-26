@@ -274,19 +274,28 @@ impl Builder<'_> {
 /// The project's instruction document for `root` (a local folder: this machine, or the
 /// remote host when the server runs it). Empty `text` when the folder has none.
 pub fn claude_project_instructions(root: &Path) -> ProjectDoc {
+    claude_instructions(root, false)
+}
+
+/// `local_only`: only `CLAUDE.local.md` (and its imports) — when Claude Code loads the
+/// project setting source itself ("Load this project's skills ...") it reads the checked-in
+/// files on its own, but not the local one (that is the local source, which stays off).
+pub fn claude_instructions(root: &Path, local_only: bool) -> ProjectDoc {
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut b = Builder { root, real_root, doc: ProjectDoc::default(), total: 0 };
-    b.add(&root.join("CLAUDE.md"), "Project", None, 0, false);
-    b.add(&root.join(".claude/CLAUDE.md"), "Project", None, 0, false);
-    let mut rules = Vec::new();
-    // `.claude/rules` itself must not be a link out of the folder
-    let rd = root.join(".claude/rules");
-    if std::fs::symlink_metadata(&rd).is_ok_and(|m| m.is_dir()) {
-        rule_files(&rd, 0, &mut rules);
-    }
-    for r in rules {
-        let cond = std::fs::read_to_string(&r).map(|t| conditional_rule(&t)).unwrap_or(false);
-        b.add(&r, "Project", None, 0, cond);
+    if !local_only {
+        b.add(&root.join("CLAUDE.md"), "Project", None, 0, false);
+        b.add(&root.join(".claude/CLAUDE.md"), "Project", None, 0, false);
+        let mut rules = Vec::new();
+        // `.claude/rules` itself must not be a link out of the folder
+        let rd = root.join(".claude/rules");
+        if std::fs::symlink_metadata(&rd).is_ok_and(|m| m.is_dir()) {
+            rule_files(&rd, 0, &mut rules);
+        }
+        for r in rules {
+            let cond = std::fs::read_to_string(&r).map(|t| conditional_rule(&t)).unwrap_or(false);
+            b.add(&r, "Project", None, 0, cond);
+        }
     }
     b.add(&root.join("CLAUDE.local.md"), "Local", None, 0, false);
     let mut doc = b.doc;

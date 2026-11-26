@@ -217,7 +217,7 @@ pub enum Request {
     /// The project's instruction document ("Load this project's instructions",
     /// `instructions::claude_project_instructions` of the channel's folder). An older
     /// server does not know it: the instructions are then not loaded (stated).
-    ProjectInstructions,
+    ProjectInstructions { local_only: bool },
 }
 
 impl Request {
@@ -234,7 +234,7 @@ impl Request {
             Request::Copy { from, to } => json!({"op": "copy", "from": p(from), "to": p(to)}),
             Request::Trash { path } => json!({"op": "trash", "path": p(path)}),
             Request::McpReplace { agent, scope, old, old_def, name, def } => json!({"op": "mcpReplace", "agent": agent.id(), "scope": scope.id(), "old": old, "oldDef": old_def, "name": name, "def": def}),
-            Request::ProjectInstructions => json!({"op": "projectInstructions"}),
+            Request::ProjectInstructions { local_only } => json!({"op": "projectInstructions", "localOnly": local_only}),
         }
     }
 
@@ -251,7 +251,7 @@ impl Request {
             "rename" => Request::Rename { from: pb("from")?, to: pb("to")? },
             "copy" => Request::Copy { from: pb("from")?, to: pb("to")? },
             "trash" => Request::Trash { path: pb("path")? },
-            "projectInstructions" => Request::ProjectInstructions,
+            "projectInstructions" => Request::ProjectInstructions { local_only: v.get("localOnly").and_then(Value::as_bool).unwrap_or(false) },
             "mcpReplace" => Request::McpReplace {
                 agent: Agent::parse(&s("agent")?)?,
                 scope: Scope::parse(&s("scope")?)?,
@@ -341,8 +341,8 @@ pub fn serve(env: &Env<'_>, req: &Request) -> Value {
             Err(e) => refused(e),
         },
         Request::McpReplace { agent, scope, old, old_def, name, def } => mcp_replace(env, *agent, *scope, old, old_def, name, def),
-        Request::ProjectInstructions => match &env.root {
-            Some(r) => json!({"ok": true, "doc": super::instructions::claude_project_instructions(r).to_json()}),
+        Request::ProjectInstructions { local_only } => match &env.root {
+            Some(r) => json!({"ok": true, "doc": super::instructions::claude_instructions(r, *local_only).to_json()}),
             None => refused("no folder"),
         },
     }

@@ -269,6 +269,41 @@ pub struct Inventory {
     /// Claude Code's own `skillOverrides` of the user's `~/.claude/settings.json` (name ->
     /// "on" / "name-only" / "user-invocable-only" / "off").
     pub skill_overrides: BTreeMap<String, String>,
+    /// What the project's `.claude/settings.json` would ALSO apply when its setting source is
+    /// loaded for the skills (hooks excluded: they stay off): "allows Bash(npm test)", "sets
+    /// env FOO", "sets model". Shown in the confirmation.
+    pub project_settings_effects: Vec<String>,
+}
+
+/// What a project settings file applies besides hooks (bounded, values of secret-looking
+/// env names masked).
+pub fn settings_effects(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(o) = v.as_object() else { return out };
+    for (k, x) in o.iter().take(100) {
+        match k.as_str() {
+            "hooks" | "$schema" => {}
+            "permissions" => {
+                for (kind, verb) in [("allow", "allows"), ("ask", "asks before"), ("deny", "denies")] {
+                    for r in x.get(kind).and_then(Value::as_array).into_iter().flatten().take(50).filter_map(Value::as_str) {
+                        out.push(format!("{verb} {}", r.chars().take(200).collect::<String>()));
+                    }
+                }
+                for (pk, pv) in x.as_object().into_iter().flatten().filter(|(pk, _)| !["allow", "ask", "deny"].contains(&pk.as_str())).take(20) {
+                    out.push(format!("sets permissions.{pk} = {}", pv.to_string().chars().take(200).collect::<String>()));
+                }
+            }
+            "env" => {
+                for (ek, ev) in x.as_object().into_iter().flatten().take(50) {
+                    let val = ev.as_str().unwrap_or("");
+                    let shown = if mcp::is_secret(ek, val) { "\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { val.chars().take(120).collect() };
+                    out.push(format!("sets env {ek}={shown}"));
+                }
+            }
+            other => out.push(format!("sets {other} = {}", x.to_string().chars().take(160).collect::<String>())),
+        }
+    }
+    out
 }
 
 impl Inventory {
@@ -280,6 +315,7 @@ impl Inventory {
             "homes": self.homes.as_ref().map(Homes::to_json),
             "codexTrustsProject": self.codex_trusts_project,
             "skillOverrides": self.skill_overrides,
+            "projectSettingsEffects": self.project_settings_effects,
         })
     }
 
@@ -295,6 +331,7 @@ impl Inventory {
             homes: v.get("homes").and_then(Homes::from_json),
             codex_trusts_project: v.get("codexTrustsProject").and_then(Value::as_bool),
             skill_overrides: v.get("skillOverrides").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
+            project_settings_effects: v.get("projectSettingsEffects").and_then(Value::as_array).map(|a| a.iter().take(500).filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         }
     }
 
@@ -332,9 +369,18 @@ pub struct LaunchCtx {
     /// "Load this project's instructions" turned OFF for this folder (default: on in a
     /// trusted folder; `folders.<folder>.noInstructions`).
     pub instructions_off: bool,
+    /// "Load this project's skills, commands and subagents" turned ON for this folder
+    /// (default off: it loads the project's setting source; `folders.<folder>.projectSkills`).
+    pub project_skills: bool,
 }
 
 impl LaunchCtx {
+    /// Ferrum launches Claude Code with `--setting-sources user,project` (strict MCP, hooks
+    /// off at the flag level) so the project's skills, commands and subagents load.
+    pub fn loads_project_skills(&self) -> bool {
+        self.trusted && !self.claude_project_settings && !self.project_off && self.project_skills
+    }
+
     /// Ferrum passes the project's CLAUDE.md / rules / CLAUDE.local.md to Claude Code (the
     /// safe launch keeps them out otherwise; with project settings on, Claude Code reads
     /// them itself).
@@ -403,7 +449,9 @@ pub const OFF_HOOKS: &str = "Off: Ferrum starts Claude Code with every hook off 
 pub const OFF_PROJECT_SETTINGS: &str = "Project settings are not loaded with Ferrum's safe launch (--setting-sources user). Turn on ferrum.agent.claude.projectSettings to load them.";
 /// Verified in Claude Code 2.1.332 (its code loads the project's `.claude/skills`,
 /// `.claude/commands`, `.claude/agents` only when the `projectSettings` source is on).
-pub const OFF_PROJECT_DIRS: &str = "Not loaded with Ferrum's safe launch: Claude Code reads the project's .claude/skills, commands and agents only with the project setting source, which --setting-sources user leaves out (checked in Claude Code 2.1.332).";
+pub const OFF_PROJECT_DIRS: &str = "Not loaded: Claude Code reads the project's .claude/skills, commands and agents only with the project setting source, which Ferrum's safe launch leaves out (checked in Claude Code 2.1.332). Turn on \"Load this project's skills, commands and subagents\" at the top of this view to load them.";
+/// Hooks stay off while the project's setting source is loaded for its skills.
+pub const OFF_HOOKS_PROJECT_SOURCE: &str = "Off while \"Load this project's skills, commands and subagents\" is on: the project's setting source is loaded then, so Ferrum keeps every hook off (--settings disableAllHooks) to keep the project's own hooks from running.";
 /// Verified the same way for `CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/rules`, `CLAUDE.local.md`.
 pub const OFF_PROJECT_MEMORY: &str = "Not loaded with Ferrum's safe launch: Claude Code reads the project's CLAUDE.md, .claude/CLAUDE.md, .claude/rules and CLAUDE.local.md only with the project / local setting sources, which --setting-sources user leaves out (checked in Claude Code 2.1.332).";
 pub const OFF_PROJECT_ALL: &str = "All project customizations are turned off for this folder (Agent Customizations: Turn Off All Project Customizations).";
@@ -491,6 +539,7 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
                 },
             }
         }
+        (Agent::Claude, Section::Hooks) if ctx.loads_project_skills() => State::Off(OFF_HOOKS_PROJECT_SOURCE.into()),
         (_, Section::Hooks) => control::hook_state(inv, item, ctx),
         (_, Section::Plugins) => {
             if item.marketplace {
@@ -514,8 +563,8 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
             if let Some(r) = disabled_by_user(item, ctx) {
                 return State::Disabled(r.into());
             }
-            if item.scope != Scope::User && !ctx.claude_project_settings {
-                return State::Off(OFF_PROJECT_DIRS.into());
+            if item.scope != Scope::User && !ctx.claude_project_settings && !ctx.loads_project_skills() {
+                return State::Off(if ctx.project_off { OFF_PROJECT_ALL } else { OFF_PROJECT_DIRS }.into());
             }
             if item.section != Section::Subagents && inv.skill_overrides.get(&item.name).is_some_and(|v| v == "off") {
                 return State::Off("Turned off in Claude Code itself (skillOverrides in ~/.claude/settings.json; /skills changes it).".into());
@@ -778,6 +827,9 @@ fn scan_claude_settings(inv: &mut Inventory, p: &Path, scope: Scope, follow: boo
         && let Some(o) = v.get("skillOverrides").and_then(Value::as_object)
     {
         inv.skill_overrides = o.iter().take(500).filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    }
+    if scope == Scope::Project {
+        inv.project_settings_effects = settings_effects(&v);
     }
     let Some(hooks) = v.get("hooks").and_then(Value::as_object) else { return };
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();

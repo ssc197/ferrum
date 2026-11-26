@@ -744,10 +744,15 @@ impl SidebarView for ChatView {
             let label = format!("{pct}% \u{00b7} {}/{}", k(used), k(size));
             let warn = wb.agent.settings.handoff_auto.is_some_and(|t| pct >= t) || pct >= 90;
             let col = if warn { th.warning_icon } else { th.desc_fg };
-            let l = shape(cx, &label, m.ui_small, col);
-            let bar_w = m.px(36.0);
             let right = x - m.px(6.0);
             let left = review_tab.right() + m.px(8.0);
+            let mut bar_w = m.px(36.0);
+            let mut l = shape(cx, &label, m.ui_small, col);
+            // a narrow view: the percentage alone (the full numbers are in the toolbar line)
+            if right - left <= l.width() + bar_w + m.px(6.0) {
+                l = shape(cx, &format!("{pct}%"), m.ui_small, col);
+                bar_w = m.px(24.0);
+            }
             if right - left > l.width() + bar_w + m.px(6.0) {
                 let lx = right - l.width();
                 scene.draw_text_line(&l, Point::new(lx, title.y), title.h);

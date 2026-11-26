@@ -242,8 +242,8 @@ fn finish(wb: &mut Workbench, cx: &mut Cx) {
     wb.toasts.push_keyed(
         TOAST_REVIEW,
         Level::Info,
-        "Review the handoff document (edit it if you like), then continue in a new session. The current chat stays in the chat history.",
-        vec![ToastAction::new("Continue in New Session", "workbench.action.chat.continueHandoff", json!({})), ToastAction::new("Save to Project...", "workbench.action.chat.saveHandoff", json!({})), ToastAction::new("Discard", "workbench.action.chat.discardHandoff", json!({}))],
+        "Review and edit the handoff, then continue. This chat stays in the history.",
+        vec![ToastAction::new("Continue in New Session", "workbench.action.chat.continueHandoff", json!({})), ToastAction::new("Discard", "workbench.action.chat.discardHandoff", json!({}))],
         true,
     );
     wb.agent.chat_dirty = true;
@@ -260,6 +260,13 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     // the mode the USER had (the notes request switched the chat to the read-only one)
     if matches!(job.stage, Stage::Notes { .. } | Stage::Mode { .. }) {
         f.mode = wb.agent.handoff_prev_mode.clone().or(f.mode);
+    }
+    // the mode as the picker names it ("Ask (default)")
+    if let Some(m) = f.mode.clone()
+        && let Some((_, name)) = s.mode_names.iter().find(|(id, _)| *id == m)
+        && *name != m
+    {
+        f.mode = Some(format!("{name} ({m})"));
     }
     f.reviews = wb.agent.review.decisions.iter().map(|(p, w)| (Path::new(p).strip_prefix(&root).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone()), w.clone())).collect();
     f.denials = wb

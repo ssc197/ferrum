@@ -307,11 +307,16 @@ pub struct LaunchLimits {
     /// Start every session in the most restrictive mode the agent offers (inline edits) /
     /// the mode that asks before changes (chat).
     pub restrictive_mode: bool,
+    /// With `user_settings_only`: ALSO load the project's setting source (Claude Code:
+    /// `--setting-sources user,project`) so its `.claude/skills`, commands and agents load
+    /// under their own names ("Load this project's skills, commands and subagents", per
+    /// folder); `--strict-mcp-config` and the flag-level `disableAllHooks` stay.
+    pub project_source: bool,
 }
 
 impl Default for LaunchLimits {
     fn default() -> Self {
-        LaunchLimits { user_settings_only: true, no_hooks: true, disabled_tools: Vec::new(), restrictive_mode: true }
+        LaunchLimits { user_settings_only: true, no_hooks: true, disabled_tools: Vec::new(), restrictive_mode: true, project_source: false }
     }
 }
 

@@ -66,6 +66,8 @@ enum Hit {
     ProjectSwitch,
     /// This folder's "Load this project's instructions".
     InstructionsSwitch,
+    /// This folder's "Load this project's skills, commands and subagents".
+    SkillsSwitch,
     FormAgent,
     FormTest,
     FormSave,
@@ -570,6 +572,15 @@ impl SidebarView for CustomView {
                 paint_switch(scene, &th, sw, on, self.hover == Some(Hit::InstructionsSwitch));
                 self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::InstructionsSwitch));
                 y = lr.bottom() + m.px(4.0);
+                // "Load this project's skills, commands and subagents" (the project setting source)
+                let on = ctx.loads_project_skills();
+                let lr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(20.0));
+                let text = "Load this project's skills, commands and subagents (also its settings; hooks and MCP stay off)";
+                shape_clip(scene, cx, text, m.ui_small, th.desc_fg, Point::new(lr.x, lr.y), lr.w - m.px(40.0), lr.h);
+                let sw = Rect::new(lr.right() - m.px(30.0), lr.y + (lr.h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
+                paint_switch(scene, &th, sw, on, self.hover == Some(Hit::SkillsSwitch));
+                self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::SkillsSwitch));
+                y = lr.bottom() + m.px(4.0);
             }
         }
         // ---- Restricted Mode
@@ -947,6 +958,10 @@ impl CustomView {
             Hit::ProjectSwitch => {
                 let off = super::launch_ctx(wb).project_off;
                 wb.run_command(cx, if off { "agentCustomizations.projectOn" } else { "agentCustomizations.projectOff" }, &json!({}));
+            }
+            Hit::SkillsSwitch => {
+                let on = super::launch_ctx(wb).project_skills;
+                wb.run_command(cx, if on { "agentCustomizations.projectSkillsOff" } else { "agentCustomizations.projectSkillsOn" }, &json!({}));
             }
             Hit::InstructionsSwitch => {
                 let off = super::launch_ctx(wb).instructions_off;

@@ -367,6 +367,40 @@ pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
         project_off: folder.get("off").and_then(Value::as_bool).unwrap_or(false),
         trusted: wb.workspace.is_none() || wb.is_trusted(),
         instructions_off: folder.get("noInstructions").and_then(Value::as_bool).unwrap_or(false),
+        project_skills: folder.get("projectSkills").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+/// Turn "Load this project's skills, commands and subagents" on (after the confirmation,
+/// which lists what the project's settings ALSO apply) or off for this folder.
+pub fn set_project_skills(wb: &mut Workbench, on: bool, confirmed: bool) {
+    if wb.workspace.is_none() || !require_trust(wb) {
+        return;
+    }
+    if on && !confirmed {
+        let effects = wb.agent.custom.inv.as_ref().map(|i| i.project_settings_effects.clone()).unwrap_or_default();
+        let names: Vec<String> = wb.agent.custom.inv.as_ref().map(|i| i.items.iter().filter(|x| x.agent == Agent::Claude && x.scope != Scope::User && matches!(x.section, Section::Skills | Section::Commands | Section::Subagents)).map(|x| x.name.clone()).collect()).unwrap_or_default();
+        let also = if effects.is_empty() {
+            "The project's .claude/settings.json applies nothing else (no permission rules, no environment).".to_string()
+        } else {
+            format!("This also applies the project's settings (.claude/settings.json): {}.", effects.iter().take(20).cloned().collect::<Vec<_>>().join("; "))
+        };
+        let detail = format!(
+            "Claude Code loads a project's skills, commands and subagents only with the project's setting source, so Ferrum starts it with --setting-sources user,project for this folder. Loads: {}.\n\n{also}\n\nStill off: the project's MCP servers (--strict-mcp-config), every hook (--settings disableAllHooks, which overrides the project's settings), .claude/settings.local.json. Each item can still be turned off on its own. Ferrum asks again before the next start when any of these files changes.",
+            if names.is_empty() { "none found yet".to_string() } else { names.join(", ") }
+        );
+        let m = crate::modal::Modal::new("Load this project's skills, commands and subagents?", &detail, &["Load Them", "Cancel"], 1, move |wb, _cx, choice| {
+            if choice == 0 {
+                set_project_skills(wb, true, true);
+            }
+        });
+        // the project's settings apply too: a deliberate focus move, Cancel the default
+        wb.show_modal(if effects.is_empty() { m } else { m.irreversible(0) });
+        return;
+    }
+    if write_folder(wb, |f| f["projectSkills"] = json!(on)) {
+        out(OUTPUT, &format!("{} loading this project's skills, commands and subagents (user setting ferrum.agent.mcp folders.<this folder>.projectSkills = {on}; launch: --setting-sources {})", if on { "Turned on" } else { "Turned off" }, if on { "user,project" } else { "user" }));
+        controls::next_start_note(wb, if on { "This project's skills, commands and subagents load from the next start." } else { "This project's skills, commands and subagents no longer load." });
     }
 }
 
@@ -375,14 +409,17 @@ pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
 /// before each `claude` starts (locally, or by the server on a remote host), so what is
 /// passed is what the gate's fresh scan covers. `None`: not loaded.
 pub fn instructions_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::claude::launch::McpSource> {
-    if !launch_ctx(wb).loads_project_instructions() {
+    let ctx = launch_ctx(wb);
+    if !ctx.loads_project_instructions() {
         return None;
     }
+    // with the project's setting source loaded Claude Code reads the checked-in files itself
+    let local_only = ctx.loads_project_skills();
     let src: ferrum_agent::bridge::claude::launch::McpSource = match host(wb, true) {
-        HostKind::Local { root: Some(root), .. } => Arc::new(move || Some(ferrum_agent::customize::instructions::claude_project_instructions(&root).text).filter(|t| !t.is_empty())),
+        HostKind::Local { root: Some(root), .. } => Arc::new(move || Some(ferrum_agent::customize::instructions::claude_instructions(&root, local_only).text).filter(|t| !t.is_empty())),
         HostKind::Remote(r) => Arc::new(move || {
             // an older server does not know the request: not loaded
-            let a = r.customize(&Request::ProjectInstructions.to_json().to_string(), Duration::from_secs(30)).ok()?;
+            let a = r.customize(&Request::ProjectInstructions { local_only }.to_json().to_string(), Duration::from_secs(30)).ok()?;
             let v: Value = serde_json::from_str(&a).ok()?;
             Some(ferrum_agent::customize::instructions::ProjectDoc::from_json(v.get("doc")?).text).filter(|t| !t.is_empty())
         }),
@@ -509,6 +546,9 @@ pub fn gate_tag(wb: &Workbench) -> String {
     if ctx.loads_project_instructions() {
         tag.push_str(" instr=on");
     }
+    if ctx.loads_project_skills() {
+        tag.push_str(" ps=on");
+    }
     tag
 }
 
@@ -549,6 +589,16 @@ pub fn gate_line(wb: &Workbench) -> Option<String> {
     } else {
         format!("Project MCP servers you turned on load: {}. Every other project server stays off.", on.join(", "))
     };
+    if ctx.loads_project_skills() {
+        let effects = wb.agent.custom.inv.as_ref().map(|i| i.project_settings_effects.clone()).unwrap_or_default();
+        line.push_str(" The project's skills, commands and subagents load (--setting-sources user,project; hooks stay off, MCP strict)");
+        if effects.is_empty() {
+            line.push('.');
+        } else {
+            line.push_str(&format!("; the project's settings also apply: {}.", effects.iter().take(8).cloned().collect::<Vec<_>>().join("; ")));
+        }
+        return Some(line);
+    }
     let hooks: Vec<&str> = ctx.hooks.keys().filter(|k| !k.starts_with("user:")).map(|k| k.split_once(':').map(|x| x.1).unwrap_or(k)).collect();
     if !hooks.is_empty() {
         line.push_str(&format!(" Project hooks you turned on run: {}.", hooks.join(", ")));
@@ -1765,7 +1815,7 @@ pub fn dump(wb: &Workbench) -> Value {
         })
         .collect();
     let x = lock(&c.ctx).clone();
-    let ctx = json!({"enabled": x.enabled, "disabled": x.disabled, "folderDisabled": x.folder_disabled, "hooks": x.hooks, "plugins": x.plugins, "projectOff": x.project_off, "trusted": x.trusted, "projectSettings": x.claude_project_settings, "instructionsOff": x.instructions_off, "loadsInstructions": x.loads_project_instructions()});
+    let ctx = json!({"enabled": x.enabled, "disabled": x.disabled, "folderDisabled": x.folder_disabled, "hooks": x.hooks, "plugins": x.plugins, "projectOff": x.project_off, "trusted": x.trusted, "projectSettings": x.claude_project_settings, "instructionsOff": x.instructions_off, "loadsInstructions": x.loads_project_instructions(), "loadsProjectSkills": x.loads_project_skills()});
     let launch = c.inv.as_ref().map(|i| ferrum_agent::customize::control::claude_launch_settings(i, &x));
     json!({
         "scanned": c.inv.is_some(), "scanning": c.scanning, "scans": c.scans, "error": c.error, "items": items,

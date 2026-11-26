@@ -715,7 +715,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             };
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            let mut opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            // "Load this project's skills, commands and subagents" (per folder): the project
+            // setting source too (MCP strict and hooks off stay)
+            opts.claude.limits.project_source = opts.claude.limits.user_settings_only && customize::launch_ctx(wb).loads_project_skills();
             // the MCP servers of each `claude`: the user's own and the project servers they
             // turned on, computed from a fresh scan right before it starts (`customize`)
             if matches!(bridge, ferrum_agent::bridge::BridgeKind::Claude) {

@@ -212,7 +212,7 @@ pub fn mask_secrets(text: &str) -> (String, usize) {
         let mut after_name = false;
         let flush = |word: &mut String, l: &mut String, n: &mut usize, after_name: &mut bool| {
             if !word.is_empty() {
-                let (w, hit) = if *after_name { (MASK.to_string(), true) } else { mask_word(word) };
+                let (w, hit) = if *after_name && !is_uuid(word) { (MASK.to_string(), true) } else { mask_word(word) };
                 *after_name = word.strip_suffix(':').is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && crate::customize::mcp::is_secret(name, ""));
                 if hit && !w.ends_with(':') {
                     *after_name = false;
@@ -236,7 +236,12 @@ pub fn mask_secrets(text: &str) -> (String, usize) {
     (out, n)
 }
 
-const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022} (masked by Ferrum)";
+/// Ids Ferrum itself writes (session UUIDs) are not secrets.
+fn is_uuid(w: &str) -> bool {
+    w.len() == 36 && w.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+const MASK: &str ="\u{2022}\u{2022}\u{2022}\u{2022} (masked by Ferrum)";
 
 fn mask_word(w: &str) -> (String, bool) {
     // NAME=value / NAME:value
@@ -246,6 +251,9 @@ fn mask_word(w: &str) -> (String, bool) {
         if plain_name && !value.starts_with("//") && crate::customize::mcp::is_secret(name, value) {
             return (format!("{name}{}{MASK}", &w[i..=i]), true);
         }
+    }
+    if is_uuid(w) {
+        return (w.to_string(), false);
     }
     let known = ["ghp_", "gho_", "github_pat_", "sk-", "sk_live_", "xoxb-", "xoxp-", "AKIA", "glpat-", "AIza"].iter().any(|p| w.starts_with(p) && w.len() >= 16);
     if known || crate::customize::mcp::looks_random(w) {
