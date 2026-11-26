@@ -667,7 +667,7 @@ record! {
         /// folder (canonical) and trust the child gets; the server refuses a spawn without
         /// an open one, or whose `root` / `cwd` is not inside that folder.
         host: u32 = 0,
-        /// Protocol 9: the permission modes the USER chose for this process
+        /// Protocol 10: the permission modes the USER chose for this process
         /// (`launchguard::USER_CHOOSABLE_MODES`, i.e. Claude Code's `auto`). Only a mode
         /// named here may be the value of `--permission-mode`; `bypassPermissions`,
         /// `dontAsk`, `danger-full-access` and the skip flags are refused whatever it says.

@@ -43,6 +43,11 @@ pub trait SidebarView {
     fn actions(&self) -> Vec<(Icon, &'static str, &'static str)> {
         Vec::new()
     }
+    /// The tooltip of the item of this view under `pos` (a title button, a row): the
+    /// item's rect and its text. Called while the pointer rests; must not paint.
+    fn tooltip_at(&mut self, _wb: &Workbench, _pos: ferrum_gfx::Point) -> Option<crate::tooltip::Target> {
+        None
+    }
     /// State for `dump-state` in scripted mode.
     fn dump_state(&self) -> serde_json::Value {
         serde_json::Value::Null

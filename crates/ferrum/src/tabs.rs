@@ -156,6 +156,16 @@ impl EditorGroup {
         Some(TabHit::Strip)
     }
 
+    /// The close button of tab `i` as last painted.
+    pub fn close_rect(&self, i: usize) -> Option<Rect> {
+        self.close_rects.get(i).copied()
+    }
+
+    /// The Split Editor button of the group toolbar as last painted.
+    pub fn split_button(&self) -> Rect {
+        self.split_rect
+    }
+
     /// The rect of tab `i` as last painted (decorations drawn over the strip).
     pub fn tab_rect(&self, i: usize) -> Option<Rect> {
         self.tab_rects.get(i).copied()

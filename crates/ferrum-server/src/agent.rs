@@ -446,7 +446,7 @@ impl AgentChild {
             return Err(refuse(cx, false, "refused: an argument or environment variable is malformed".into()));
         }
         // the permission flags no bridge ever passes (one list: `ferrum_agent::launchguard`);
-        // `--permission-mode auto` only when the request says the user chose it (protocol 9)
+        // `--permission-mode auto` only when the request says the user chose it (protocol 10)
         let argv: Vec<String> = o.args.iter().map(|a| String::from_utf8_lossy(&a.0).into_owned()).collect();
         if let Some(bad) = ferrum_agent::launchguard::forbidden_in_with(&argv, &o.user_modes) {
             return Err(refuse(cx, false, format!("refused: `{bad}` is never passed to an agent")));

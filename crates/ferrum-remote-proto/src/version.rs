@@ -46,11 +46,16 @@
 /// fixed CLI commands, MCP test, private launch files, customization files; a scan is
 /// answered also for an untrusted folder, everything else is refused there). Without it the
 /// view says to reconnect to update the server.
-/// 9 = the user's Auto mode (additive): `OpenAgentChild.user_modes`, the permission modes
+/// 9 = agent customization switches and edits (additive, behind [`CAP_AGENT_CUSTOMIZE_2`]):
+/// the `mcpReplace` request of `AgentCustomize` (edit a CLI-owned MCP server: remove, add the
+/// new definition from standard input, the old one put back when that fails) and the
+/// scan's `extra` facts (hooks, plugins) and `skillOverrides`. Without it the view lists and
+/// switches as before and says to reconnect to edit a server.
+/// 10 = the user's Auto mode (additive): `OpenAgentChild.user_modes`, the permission modes
 /// the user chose for the process (Claude Code's `auto`); the server lets
 /// `--permission-mode auto` pass only when it is named there. An older server refuses
 /// such a spawn (`auto` was forbidden outright) and the chat says so; reconnect to update.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -81,6 +86,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_GUARD,
     CAP_GIT_SYNC,
     CAP_AGENT_CUSTOMIZE,
+    CAP_AGENT_CUSTOMIZE_2,
 ];
 
 /// The server runs git network operations (protocol 7, see [`PROTOCOL_VERSION`]).
@@ -88,6 +94,9 @@ pub const CAP_GIT_SYNC: &str = "git-sync";
 
 /// The agent host channel answers `AgentCustomize` (protocol 8).
 pub const CAP_AGENT_CUSTOMIZE: &str = "agent-customize";
+
+/// `AgentCustomize` also edits CLI-owned MCP servers (`mcpReplace`, protocol 9).
+pub const CAP_AGENT_CUSTOMIZE_2: &str = "agent-customize-2";
 
 /// The server enforces its own rules on agent spawns (protocol 6, see [`PROTOCOL_VERSION`]).
 pub const CAP_AGENT_GUARD: &str = "agent-guard";

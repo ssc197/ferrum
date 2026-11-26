@@ -118,6 +118,8 @@ pub struct ClaudeConfig {
     pub rules: crate::pathrules::PathRules,
     /// The `--mcp-config` document of new processes (see [`launch::McpCell`]).
     pub mcp: launch::McpCell,
+    /// The `--settings` document of new processes (Ferrum's switches; same cell type).
+    pub settings: launch::McpCell,
 }
 
 impl ClaudeConfig {
@@ -137,6 +139,7 @@ impl ClaudeConfig {
             runner: Arc::new(crate::registry::StdRunner),
             rules: crate::pathrules::PathRules::Host,
             mcp: launch::McpCell::default(),
+            settings: launch::McpCell::default(),
         }
     }
 }
@@ -153,6 +156,8 @@ pub struct ClaudeOptions {
     pub allow_persistent_rules: bool,
     /// The MCP servers of new `claude` processes (the app keeps it current).
     pub mcp: launch::McpCell,
+    /// The `--settings` document of new `claude` processes (the app's switches).
+    pub settings: launch::McpCell,
 }
 
 /// Start a Claude Code connection from the registry's spawn spec for the user's own
@@ -195,6 +200,7 @@ pub fn spawn_on(
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
     cfg.allow_persistent_rules = opts.allow_persistent_rules;
     cfg.mcp = opts.mcp.clone();
+    cfg.settings = opts.settings.clone();
     if let Some(v) = view {
         cfg.file_view = v;
     }
@@ -250,6 +256,9 @@ pub struct Counters {
     pub stray_lines: u64,
     pub ignored_client: u64,
     pub unknown_control_responses: u64,
+    /// Live changes of the Agent Customizations view Claude Code applied / refused.
+    pub live_changes: u64,
+    pub live_changes_refused: u64,
     /// Unknown messages that looked like requests (answered with an error).
     pub unknown_requests: u64,
     /// Permission requests the bridge denied itself (too large, needs an interaction).
@@ -282,6 +291,8 @@ enum Ctl {
     Interrupt,
     SetMode { req: Option<Value>, mode: Mode },
     SetModel { req: Option<Value>, model: String },
+    /// A live change from the Agent Customizations view (`_ferrum/customize`).
+    Custom { what: &'static str },
 }
 
 #[derive(Debug)]
@@ -749,6 +760,7 @@ impl ClaudeBridge {
             "session/set_mode" => self.session_set_mode(id, &params, &mut out),
             "session/set_config_option" => self.session_set_config(id, &params, &mut out),
             "session/close" => self.session_close(id, &params, &mut out),
+            "_ferrum/customize" => self.ferrum_customize(id, &params, &mut out),
             _ => out.push(rpc_error(&id, code::METHOD_NOT_FOUND, format!("`{}` is not supported by the Claude Code bridge", one_line(method, 80)))),
         }
         out
@@ -938,6 +950,44 @@ impl ClaudeBridge {
                 out.push(rpc_result(&id, json!({ "configOptions": Self::config_options(s) })));
             }
         }
+    }
+
+    /// `_ferrum/customize`: a change of the Agent Customizations view applied to every
+    /// running `claude` of this connection through Claude Code's own control requests
+    /// (only these shapes; nothing else passes): `mcpSetServers` (the MCP servers Ferrum
+    /// passed, replaced: `mcp_set_servers`), `mcpReconnect` (`mcp_reconnect`),
+    /// `skillOverrides` (`apply_flag_settings` with only that key, values from Claude Code's
+    /// own four). Answers how many processes it was sent to; a refusal shows as a notice.
+    fn ferrum_customize(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
+        let (what, req) = match str_of(p, "action") {
+            Some("mcpSetServers") => match p.get("servers").filter(|s| s.is_object() && s.as_object().is_some_and(|o| o.len() <= 200)) {
+                Some(s) => ("the MCP servers", json!({ "subtype": "mcp_set_servers", "servers": s })),
+                None => return out.push(rpc_error(&id, code::INVALID_PARAMS, "servers must be an object")),
+            },
+            Some("mcpReconnect") => match str_of(p, "name").filter(|n| !n.is_empty() && n.len() <= 64 && !n.chars().any(char::is_control)) {
+                Some(n) => ("an MCP server", json!({ "subtype": "mcp_reconnect", "serverName": n })),
+                None => return out.push(rpc_error(&id, code::INVALID_PARAMS, "a server name is needed")),
+            },
+            Some("skillOverrides") => {
+                let ok = p.get("overrides").and_then(Value::as_object).filter(|o| o.len() <= 500 && o.iter().all(|(k, v)| k.len() <= 200 && matches!(v.as_str(), Some("on" | "off" | "name-only" | "user-invocable-only"))));
+                match ok {
+                    Some(o) => ("skills and commands", json!({ "subtype": "apply_flag_settings", "settings": { "skillOverrides": o } })),
+                    None => return out.push(rpc_error(&id, code::INVALID_PARAMS, "overrides must map names to on / off")),
+                }
+            }
+            _ => return out.push(rpc_error(&id, code::INVALID_PARAMS, "unknown customization action")),
+        };
+        let ready: Vec<(String, ChildId)> = self.sessions.iter().filter(|(_, s)| s.proc == Proc::Ready).filter_map(|(k, s)| Some((k.clone(), s.child?))).collect();
+        let mut sent = 0;
+        for (sid, child) in ready {
+            let ctl = self.ctl_id();
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                s.controls.insert(ctl.clone(), Ctl::Custom { what });
+                out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, req.clone()) });
+                sent += 1;
+            }
+        }
+        out.push(rpc_result(&id, json!({ "sent": sent })));
     }
 
     fn session_close(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
@@ -1213,6 +1263,14 @@ impl ClaudeBridge {
                     }
                 } else if let Some(id) = req {
                     out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not switch the model: {}", err())));
+                }
+            }
+            Ctl::Custom { what } => {
+                if ok {
+                    self.counters.live_changes += 1;
+                } else {
+                    self.counters.live_changes_refused += 1;
+                    out.push(notice(sid, &format!("Claude Code did not apply the change of {what} to this running chat ({}); it applies from the chat's next start.", err())));
                 }
             }
         }

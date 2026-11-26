@@ -49,6 +49,10 @@ pub enum Icon {
     Sync(u8),
     /// Codicon `cloud-upload` (Publish Branch).
     CloudUpload,
+    /// Explorer rows: a file page, a closed folder, an open folder.
+    File,
+    Folder,
+    FolderOpen,
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -217,6 +221,24 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             for x in [-0.25, 0.0, 0.25] {
                 let q = p(x, 0.0);
                 scene.fill_rounded(Rect::new(q.x - rr, q.y - rr, rr * 2.0, rr * 2.0), rr, c);
+            }
+        }
+        Icon::File => {
+            let pg = Rect::new(cx - 0.3 * s, cy - 0.42 * s, 0.6 * s, 0.84 * s);
+            scene.border(pg, lw, 1.5, c);
+            for dy in [-0.12, 0.04, 0.2] {
+                scene.line(p(-0.16, dy), p(0.16, dy), lw, c);
+            }
+        }
+        Icon::Folder | Icon::FolderOpen => {
+            let body = Rect::new(cx - 0.42 * s, cy - 0.24 * s, 0.84 * s, 0.6 * s);
+            scene.border(body, lw, 1.5, c);
+            // the tab on the upper left
+            scene.line(p(-0.42, -0.24), p(-0.42, -0.34), lw, c);
+            scene.line(p(-0.42, -0.34), p(-0.14, -0.34), lw, c);
+            scene.line(p(-0.14, -0.34), p(-0.06, -0.24), lw, c);
+            if icon == Icon::FolderOpen {
+                scene.line(p(-0.3, 0.06), p(0.42, 0.06), lw, c);
             }
         }
         Icon::NewFile | Icon::NewFolder => {

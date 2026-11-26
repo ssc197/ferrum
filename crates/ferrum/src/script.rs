@@ -1235,6 +1235,12 @@ impl Workbench {
             "blink": { "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_BLINK), "on": self.blink.on },
             "wakes": self.wakes,
         });
+        out["tooltip"] = json!({
+            "shown": self.tip.shown.as_ref().map(|s| s.lines.join("\n")),
+            "rect": self.tip.shown.as_ref().map(|s| json!([s.rect.x, s.rect.y, s.rect.w, s.rect.h])),
+            "target": self.tip.target.as_ref().map(|t| t.text.clone()),
+            "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_TOOLTIP),
+        });
         out["newWindowsRequested"] = json!(self.new_windows_requested);
         out["benchType"] = self.bench_type.clone().unwrap_or(Value::Null);
         out["terminalDefault"] = crate::terminal::default_shell_json(self);

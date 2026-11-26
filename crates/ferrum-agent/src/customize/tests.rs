@@ -58,13 +58,17 @@ fn every_scope_and_state() {
     assert_eq!(gh.line, 3);
     assert_eq!(by(&inv, Section::Skills, Scope::User, "pdf").description, "Fill PDF forms");
     assert!(matches!(st(by(&inv, Section::Skills, Scope::Project, "release")), State::Error(e) if e.contains("description")));
-    assert!(matches!(st(by(&inv, Section::Commands, Scope::Project, "review")), State::Maybe(_)));
+    assert_eq!(st(by(&inv, Section::Commands, Scope::Project, "review")), State::Off(OFF_PROJECT_DIRS.into()), "verified: not loaded with --setting-sources user");
+    assert_eq!(st(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md")), State::Off(OFF_PROJECT_MEMORY.into()));
+    assert!(!inv.items.iter().any(|i| matches!(st(i), State::Maybe(_))), "nothing is left as May load");
     assert_eq!(by(&inv, Section::Commands, Scope::Project, "git:sync").description, "Sync with upstream");
     assert_eq!(by(&inv, Section::Subagents, Scope::Project, "tester").detail, "model: haiku");
     let hook = by(&inv, Section::Hooks, Scope::Project, "PreToolUse (Bash)");
     assert_eq!(hook.detail, "./check.sh");
     assert!(matches!(st(hook), State::Off(_)));
     assert!(matches!(st(by(&inv, Section::Hooks, Scope::User, "Stop")), State::Off(r) if r.contains("disableAllHooks")));
+    assert_eq!(control::claude_launch_settings(&inv, &ctx), json!({"disableAllHooks": true}), "nothing switched: the plain safe launch");
+    assert!(control::switches_digest(&inv, &ctx).is_none());
     assert_eq!(st(by(&inv, Section::Plugins, Scope::User, "caveman@caveman")), State::Active);
     assert!(matches!(st(by(&inv, Section::Plugins, Scope::User, "off@m")), State::Off(_)));
     assert!(!inv.items.iter().any(|i| i.name == "other@m"), "another project's plugin is not listed");
@@ -109,7 +113,7 @@ fn enabling_is_bound_to_the_definition_and_builds_the_launch() {
 
     // the user turns a user server off
     ctx.disabled.insert("claude:user:memory".into());
-    assert_eq!(state_of(&inv2, by(&inv2, Section::Mcp, Scope::User, "memory"), &ctx), State::Disabled);
+    assert_eq!(state_of(&inv2, by(&inv2, Section::Mcp, Scope::User, "memory"), &ctx), State::Disabled(DISABLED_ALL.into()));
     // project settings on: Claude Code loads its own configuration, no --mcp-config
     ctx.claude_project_settings = true;
     assert!(mcp::claude_launch_config(&inv2, &ctx).is_none());
@@ -133,6 +137,9 @@ fn a_higher_scope_of_the_same_name_wins() {
     assert!(matches!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "memory"), &ctx), State::Off(r) if r.contains("Project server")));
     assert_eq!(mcp::claude_launch_config(&inv, &ctx).unwrap()["mcpServers"]["memory"]["command"], "other");
 }
+
+#[path = "tests_control.rs"]
+mod control_tests;
 
 #[test]
 fn no_link_is_followed_out_of_the_project() {

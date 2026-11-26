@@ -353,6 +353,7 @@ impl Workbench {
         if let Some(md) = self.modal.as_mut() {
             md.paint(scene, cx, full, &th, &m);
         }
+        self.paint_tooltip(scene, cx);
         if !self.first_frame_done {
             self.first_frame_done = true;
             let msg = format!(

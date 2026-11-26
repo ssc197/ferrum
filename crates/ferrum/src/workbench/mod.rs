@@ -53,6 +53,9 @@ pub const TIMER_QUIT_WAIT: u64 = 8;
 /// One shot, armed only while a lane operation is running: after it, a long-running
 /// operation is shown in the status bar (`Workbench::lane_status`).
 pub const TIMER_LANE_STATUS: u64 = 9;
+/// One shot, armed only while the pointer rests on an item that has a tooltip
+/// (`workbench.hover.delay`, see `tooltip.rs`).
+pub const TIMER_TOOLTIP: u64 = 10;
 /// First timer id available to extensions / views.
 pub const TIMER_USER_BASE: u64 = 1000;
 /// The "Unable to watch for file changes" notification.
@@ -326,6 +329,8 @@ pub struct Workbench {
     pub panel_maximized: bool,
     pub status: StatusBar,
     pub toasts: Notifications,
+    /// The hover tooltip (`tooltip.rs`).
+    pub tip: crate::tooltip::Tooltip,
     pub quick: Option<QuickInput>,
     /// The modal on screen; more wait in `modal_queue` (never silently replaced).
     pub modal: Option<Modal>,
@@ -498,6 +503,7 @@ impl Workbench {
             panel_maximized: false,
             status: StatusBar::default(),
             toasts: Notifications::default(),
+            tip: Default::default(),
             quick: None,
             modal: None,
             modal_queue: Default::default(),
@@ -1117,6 +1123,7 @@ impl Workbench {
                 self.journal.flush(&mut self.docs, false);
             }
             TIMER_QUIT_WAIT => self.quit_wait_expired(cx),
+            TIMER_TOOLTIP => self.tooltip_fired(cx),
             TIMER_LANE_STATUS => {
                 self.lane_status(cx, true);
                 cx.request_redraw();
@@ -1765,13 +1772,14 @@ impl Workbench {
                     ),
                     None => self.status.remove("status.editor.autosaveSkipped"),
                 }
-                self.status.set(StatusItem::new("status.editor.selection", pos).right(100).command("workbench.action.gotoLine"));
-                self.status.set(StatusItem::new("status.editor.indentation", indent).right(90).command("editor.action.changeIndentation"));
-                self.status.set(StatusItem::new("status.editor.encoding", enc).right(80).command("workbench.action.editor.changeEncoding"));
-                self.status.set(StatusItem::new("status.editor.eol", eol).right(70).command("ferrum.toggleEOL"));
-                self.status.set(StatusItem::new("status.editor.mode", lang).right(60).command("workbench.action.editor.changeLanguageMode"));
+                let goto = self.tip_with_key("Go to Line/Column", "workbench.action.gotoLine");
+                self.status.set(StatusItem::new("status.editor.selection", pos).right(100).command("workbench.action.gotoLine").tooltip(&goto));
+                self.status.set(StatusItem::new("status.editor.indentation", indent).right(90).command("editor.action.changeIndentation").tooltip("Select Indentation"));
+                self.status.set(StatusItem::new("status.editor.encoding", enc).right(80).command("workbench.action.editor.changeEncoding").tooltip("Select Encoding"));
+                self.status.set(StatusItem::new("status.editor.eol", eol).right(70).command("ferrum.toggleEOL").tooltip("Select End of Line Sequence"));
+                self.status.set(StatusItem::new("status.editor.mode", lang).right(60).command("workbench.action.editor.changeLanguageMode").tooltip("Select Language Mode"));
                 if ro {
-                    self.status.set(StatusItem::new("status.editor.readonly", "Read-only").right(110));
+                    self.status.set(StatusItem::new("status.editor.readonly", "Read-only").right(110).tooltip("This file is read-only"));
                 } else {
                     self.status.remove("status.editor.readonly");
                 }
@@ -1794,7 +1802,8 @@ impl Workbench {
             StatusItem::new("status.notifications", "")
                 .right(-1000)
                 .icon(crate::icons::Icon::Bell)
-                .command("notifications.clearAll"),
+                .command("notifications.clearAll")
+                .tooltip(if self.toasts.list.is_empty() { "No Notifications" } else { "Clear All Notifications" }),
         );
         crate::scm::decorate_status(self);
         crate::trust::decorate_status(self);

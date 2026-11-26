@@ -527,6 +527,13 @@ impl AgentRuntime {
         }
     }
 
+    /// A live change of the Agent Customizations view (`_ferrum/customize`; only Ferrum's
+    /// Claude Code bridge knows it). Fire and forget: a refusal is a notice.
+    pub fn customize(&mut self, params: Value) {
+        let id = self.conn.request("_ferrum/customize", params, Some(Duration::from_secs(30)));
+        self.pending.insert(id, Pending::Config { what: "a change from Agent Customizations".into() });
+    }
+
     /// Switch a session's mode on the user's request (`session/set_mode`). The mode
     /// changes when the agent confirms (`RuntimeEvent::ModeChanged`); a refusal is a notice.
     pub fn set_mode(&mut self, session: &str, mode: &str) {

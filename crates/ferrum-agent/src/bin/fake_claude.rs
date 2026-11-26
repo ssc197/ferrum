@@ -191,6 +191,15 @@ impl Fake {
                             }
                         }
                     }
+                    // live changes (Agent Customizations): accepted; the request is in the log
+                    "mcp_set_servers" | "mcp_reconnect" | "apply_flag_settings" => {
+                        if self.script.get("live").and_then(Value::as_str) == Some("error") {
+                            self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"not now"}}));
+                        } else {
+                            let names: Vec<Value> = v.pointer("/request/servers").and_then(Value::as_object).map(|m| m.keys().map(|k| json!(k)).collect()).unwrap_or_default();
+                            self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"added":names,"removed":[],"errors":{}}}}));
+                        }
+                    }
                     "interrupt" => {
                         self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"still_queued":[]}}}));
                         if let Some((w, _rest)) = self.waiting.take() {
@@ -357,6 +366,11 @@ pub fn main() {
             .map(|m| m.keys().map(|k| json!({"name": k, "status": if k.contains("fail") { "failed" } else { "connected" }})).collect())
             .unwrap_or_default();
     }
+    // Ferrum's launch settings (`--settings <file>`): logged as read
+    if let Some(p) = after("--settings").filter(|s| !s.trim_start().starts_with('{')) {
+        let doc: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        f.log(json!({ "settings_file": doc, "settings_path": p }));
+    }
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -512,7 +526,24 @@ mod cli {
                 println!("{}", load(&dir.join("plugins/known_marketplaces.json")));
                 0
             }
-            ["plugin", "update", ..] | ["plugin", "marketplace", "update", ..] => {
+            ["plugin", "update", id, ..] => {
+                // the version the marketplace copy names (else unchanged)
+                let p = dir.join("plugins/installed_plugins.json");
+                let mut inst = load(&p);
+                let (name, mk) = id.split_once('@').unwrap_or((id, ""));
+                let mkt = load(&dir.join("plugins/marketplaces").join(mk).join(".claude-plugin/marketplace.json"));
+                let latest = mkt["plugins"].as_array().and_then(|a| a.iter().find(|x| x["name"] == *name)).and_then(|x| x["version"].as_str()).map(str::to_string);
+                match (latest, inst["plugins"][*id][0].is_object()) {
+                    (Some(v), true) => {
+                        inst["plugins"][*id][0]["version"] = json!(v);
+                        save(&p, &inst);
+                        println!("✔ Plugin {id} updated to {v}. Restart to apply.");
+                    }
+                    _ => println!("✔ {id} is already at the latest version"),
+                }
+                0
+            }
+            ["plugin", "marketplace", "update", ..] => {
                 println!("✔ up to date");
                 0
             }

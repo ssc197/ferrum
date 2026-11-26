@@ -157,7 +157,7 @@ fn the_forbidden_permission_flags_are_refused_on_the_server() {
     t.e.finish();
 }
 
-/// Protocol 9: `--permission-mode auto` passes only when the request carries the user's
+/// Protocol 10: `--permission-mode auto` passes only when the request carries the user's
 /// choice of it; the choice never lets `bypassPermissions`, `dontAsk` or a skip flag pass.
 #[test]
 fn permission_mode_auto_needs_the_users_choice() {

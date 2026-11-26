@@ -210,6 +210,10 @@ pub enum Request {
     Rename { from: PathBuf, to: PathBuf },
     Copy { from: PathBuf, to: PathBuf },
     Trash { path: PathBuf },
+    /// Edit a server the agent's CLI owns (Claude Code User / Local, Codex user): remove
+    /// `old` and add `def` as `name` (protocol 9). If the add fails, the old definition is
+    /// added back, so a failed edit never loses the server.
+    McpReplace { agent: Agent, scope: Scope, old: String, old_def: Value, name: String, def: Value },
 }
 
 impl Request {
@@ -225,6 +229,7 @@ impl Request {
             Request::Rename { from, to } => json!({"op": "rename", "from": p(from), "to": p(to)}),
             Request::Copy { from, to } => json!({"op": "copy", "from": p(from), "to": p(to)}),
             Request::Trash { path } => json!({"op": "trash", "path": p(path)}),
+            Request::McpReplace { agent, scope, old, old_def, name, def } => json!({"op": "mcpReplace", "agent": agent.id(), "scope": scope.id(), "old": old, "oldDef": old_def, "name": name, "def": def}),
         }
     }
 
@@ -241,6 +246,14 @@ impl Request {
             "rename" => Request::Rename { from: pb("from")?, to: pb("to")? },
             "copy" => Request::Copy { from: pb("from")?, to: pb("to")? },
             "trash" => Request::Trash { path: pb("path")? },
+            "mcpReplace" => Request::McpReplace {
+                agent: Agent::parse(&s("agent")?)?,
+                scope: Scope::parse(&s("scope")?)?,
+                old: s("old")?,
+                old_def: v.get("oldDef")?.clone(),
+                name: s("name")?,
+                def: v.get("def")?.clone(),
+            },
             _ => return None,
         })
     }
@@ -250,6 +263,8 @@ impl Request {
         match self {
             Request::Cli { cli, .. } => cli.args().ok().map(|a| format!("{} {}", cli.agent().id(), a.iter().map(|x| super::mcp::shell_quote(x)).collect::<Vec<_>>().join(" "))),
             Request::McpTest { def, .. } => Some(super::McpDef { value: def.clone() }.summary()),
+            Request::McpReplace { agent: Agent::Claude, scope, old, name, .. } => Some(format!("claude mcp remove {} --scope {s} && claude mcp add-json {} - --scope {s}", super::mcp::shell_quote(old), super::mcp::shell_quote(name), s = scope.id())),
+            Request::McpReplace { old, name, .. } => Some(format!("codex mcp remove {} && codex mcp add {} ...", super::mcp::shell_quote(old), super::mcp::shell_quote(name))),
             _ => None,
         }
     }
@@ -319,6 +334,7 @@ pub fn serve(env: &Env<'_>, req: &Request) -> Value {
             Ok(()) => json!({"ok": true}),
             Err(e) => refused(e),
         },
+        Request::McpReplace { agent, scope, old, old_def, name, def } => mcp_replace(env, *agent, *scope, old, old_def, name, def),
     }
 }
 
@@ -480,6 +496,51 @@ fn run_cli(env: &Env<'_>, cli: &Cli, stdin: Option<&str>) -> Value {
     let timeout = if cli.network() { Duration::from_secs(300) } else { Duration::from_secs(60) };
     let (code, output) = run(&launch, &args, stdin, &cwd, &env.base_env, timeout);
     json!({"ok": code == Some(0), "code": code, "output": output, "error": if code == Some(0) { String::new() } else if code.is_none() { format!("did not finish within {} s", timeout.as_secs()) } else { format!("exited with code {}", code.unwrap_or(-1)) }})
+}
+
+/// Edit a CLI-owned server: remove, then add the new definition; the old one comes back
+/// when the add fails. Every command line and its output is in the answer's `output`.
+fn mcp_replace(env: &Env<'_>, agent: Agent, scope: Scope, old: &str, old_def: &Value, name: &str, def: &Value) -> Value {
+    if !super::mcp::valid_name(name) || !super::mcp::valid_name(old) {
+        return refused("refused: not a valid server name");
+    }
+    if !def.is_object() || !old_def.is_object() {
+        return refused("refused: a server definition is a JSON object");
+    }
+    let add = |n: &str, d: &Value| -> (Cli, Option<String>) {
+        match agent {
+            Agent::Claude => (Cli::McpAddJson { name: n.to_string(), scope }, Some(d.to_string())),
+            Agent::Codex => (Cli::CodexMcpAdd { args: super::mcp::codex_add_args(n, &super::McpDef { value: d.clone() }).unwrap_or_default() }, None),
+        }
+    };
+    let remove = match agent {
+        Agent::Claude => Cli::McpRemove { name: old.to_string(), scope },
+        Agent::Codex => Cli::CodexMcpRemove { name: old.to_string() },
+    };
+    let (add_cli, add_in) = add(name, def);
+    if let Err(e) = add_cli.args() {
+        return refused(e);
+    }
+    let mut output = String::new();
+    let step = |c: &Cli, stdin: Option<&str>, out: &mut String| -> bool {
+        let line = Request::Cli { cli: c.clone(), stdin: None }.command_line().unwrap_or_default();
+        out.push_str(&format!("$ {line}{}\n", if stdin.is_some() { "   (definition on standard input; not shown)" } else { "" }));
+        let a = run_cli(env, c, stdin);
+        out.push_str(a.get("output").and_then(Value::as_str).unwrap_or(""));
+        if a["ok"] != true {
+            out.push_str(&format!("failed: {}\n", a.get("error").and_then(Value::as_str).unwrap_or("")));
+        }
+        a["ok"] == true
+    };
+    if !step(&remove, None, &mut output) {
+        return json!({"ok": false, "output": output, "error": format!("could not remove {old}; nothing was changed")});
+    }
+    if step(&add_cli, add_in.as_deref(), &mut output) {
+        return json!({"ok": true, "output": output});
+    }
+    let (back, back_in) = add(old, old_def);
+    let restored = step(&back, back_in.as_deref(), &mut output);
+    json!({"ok": false, "output": output, "error": if restored { format!("the new definition was refused; {old} was put back as it was") } else { format!("the new definition was refused and {old} could not be put back: add it again") }})
 }
 
 /// Run a program to completion (bounded output, timeout, the whole tree killed after it).

@@ -634,6 +634,11 @@ fn value_end(s: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+/// (key start, value end) of the member `key` of the object starting at `obj` (`{`).
+pub fn member_span(text: &str, obj: usize, key: &str) -> Option<(usize, usize)> {
+    member_value(text, obj, key)
+}
+
 /// Offset of the value of top-level key `key` in the object starting at `obj` (`{`).
 fn member_value(text: &str, obj: usize, key: &str) -> Option<(usize, usize)> {
     let s = text.as_bytes();
