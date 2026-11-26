@@ -338,28 +338,37 @@ fn typing_on_either_side_of_a_replacement_reverts() {
 /// 117 s after 290k (tests/oplog_bench.rs `revert_cost_after_many_later_runs`). Now an implicit treap with periodic compaction: O(later ops · log n).
 #[test]
 fn revert_cost_is_not_quadratic_in_later_ops() {
-    let line = "let value = compute(x);\n";
-    let mut b = Buffer::from_str(&line.repeat(2_000));
-    let g = GroupId::fresh();
-    b.with_context(EditContext::new(Author::Agent(AgentId(1)), g), |b| {
-        let edits: Vec<_> = (0..1_000).map(|i| (i * line.len() * 2 + 4..i * line.len() * 2 + 9, "VALUE")).collect();
-        b.edit(&edits);
-    });
-    let n = b.len_bytes();
-    let mut x: u64 = 99;
-    for _ in 0..60_000 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let at = b.clip_offset((x % n as u64) as usize);
-        b.edit(&[(at..at, "q")]);
+    // Load-independent: the cost is compared between two sizes of the same scenario (a
+    // ratio), each the minimum of several runs (load only ever adds time). Quadratic
+    // growth would multiply the cost of 4x the later ops by ~16, the treap by ~4-5; the
+    // bound sits between at 9.
+    fn revert_cost(later: usize) -> std::time::Duration {
+        let line = "let value = compute(x);\n";
+        let mut b = Buffer::from_str(&line.repeat(2_000));
+        let g = GroupId::fresh();
+        b.with_context(EditContext::new(Author::Agent(AgentId(1)), g), |b| {
+            let edits: Vec<_> = (0..1_000).map(|i| (i * line.len() * 2 + 4..i * line.len() * 2 + 9, "VALUE")).collect();
+            b.edit(&edits);
+        });
+        let n = b.len_bytes();
+        let mut x: u64 = 99;
+        for _ in 0..later {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let at = b.clip_offset((x % n as u64) as usize);
+            b.edit(&[(at..at, "q")]);
+        }
+        // (No debug_check here: History::check is O(nodes x depth), ~10 s at 60k nodes.)
+        let t = std::time::Instant::now();
+        let _ = b.revert_group(g);
+        t.elapsed()
     }
-    let t = std::time::Instant::now();
-    let _ = b.revert_group(g);
-    let el = t.elapsed();
-    // Debug (opt-level 1) profile: 2.6 s before, ~0.05 s after. (No debug_check here:
-    // History::check is O(nodes x depth), ~10 s at 60k nodes.)
-    assert!(el.as_millis() < 1_000, "revert after 60k later runs took {el:?}");
+    let best = |later: usize| (0..3).map(|_| revert_cost(later)).min().unwrap();
+    let (small, large) = (best(15_000), best(60_000));
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-4);
+    eprintln!("revert after 15k later runs {small:?}, after 60k {large:?}: ratio {ratio:.2} (4x the ops; quadratic ~16, treap ~4-5)");
+    assert!(ratio < 9.0, "revert cost grew {ratio:.1}x for 4x the later ops ({small:?} -> {large:?}): not O(later ops * log n)");
 }
 
 #[derive(Clone, Default)]
