@@ -363,14 +363,18 @@ fn restricted(remote: bool) {
     let e = setup(false, remote);
     let mcp_log = e.root.join("mcp.log");
     let s = format!(
-        "{SCANNED}{}{}{}{}{}{}{}wait 500\n{}",
+        "{SCANNED}{}{}{}{}{}{}{}{}{}{}{}wait 500\n{}",
         cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:github"})),
         cmd("agentCustomizations.test", json!({"key": "claude:user:mcp:memory"})),
         cmd("workbench.mcp.addConfiguration", json!({"paste": format!("FAKE_MCP_LOG={} {FAKE_MCP}", mcp_log.display())})),
         cmd("agentCustomizations.test", json!({"key": "form"})),
         cmd("agentCustomizations.form.save", json!({"scope": "user"})),
         cmd("agentCustomizations.installPlugin", json!({"name": "demo@m", "scope": "user"})),
-        format!("{}{}{}{}{}", cmd("agentCustomizations.toggle", json!({"key": "claude:user:skills:pdf"})), cmd("agentCustomizations.toggle", json!({"key": "claude:project:hooks:PreToolUse (Bash)"})), cmd("agentCustomizations.projectOff", json!({})), cmd("agentCustomizations.addHook", json!({"scope": "project", "event": "Stop", "matcher": "", "command": "x", "timeout": ""})), cmd("agentCustomizations.edit", json!({"key": "claude:user:mcp:memory"}))),
+        cmd("agentCustomizations.toggle", json!({"key": "claude:user:skills:pdf"})),
+        cmd("agentCustomizations.toggle", json!({"key": "claude:project:hooks:PreToolUse (Bash)"})),
+        cmd("agentCustomizations.projectOff", json!({})),
+        cmd("agentCustomizations.addHook", json!({"scope": "project", "event": "Stop", "matcher": "", "command": "x", "timeout": ""})),
+        cmd("agentCustomizations.edit", json!({"key": "claude:user:mcp:memory"})),
         dump(&e, "r.json"),
     );
     let (code, out) = run_c(&e, &s, remote);
