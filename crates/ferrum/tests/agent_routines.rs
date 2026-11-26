@@ -163,6 +163,32 @@ fn run_routine_entry_point_runs_once_denies_permissions_keeps_the_run_and_locks(
 }
 
 #[test]
+fn a_scheduled_time_runs_once_whoever_starts_it_and_wsl_routines_wait_for_their_window() {
+    let e = setup(json!([[{"text": "OK"}], [{"text": "again"}]]));
+    let r = routine(&e, "r0000000000a2", Schedule::Daily { hh: 9, mm: 0 }, now() - 86400);
+    let mut w = routine(&e, "r0000000000a3", Schedule::Daily { hh: 9, mm: 0 }, now() - 86400);
+    w.host = Some("wsl+Ubuntu".into());
+    store(&e).save(&[r.clone(), w.clone()]).unwrap();
+    let due = Zone::posix(TZ).unwrap().resolve(&Civil::new(2026, 11, 26, 9, 0));
+    for _ in 0..2 {
+        // two windows' schedulers (or a window and the OS scheduler) start the same time
+        let mut c = ferrum(&e);
+        c.arg("--run-routine").arg(&r.id).arg("--trigger").arg("schedule").arg("--due").arg(due.to_string());
+        let o = agent_env::common::output(&mut c);
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let runs = store(&e).runs(&r.id);
+    assert_eq!(runs.len(), 1, "one run for one time: {runs:?}");
+    assert_eq!(runs[0].status, RunStatus::Completed);
+    // a local window does not schedule a routine of a WSL folder (its WSL window does)
+    let (code, out) = window(&e, &format!("settle\n{}", dump(&e, "a.json")), Some(now() + 60));
+    assert_eq!(code, 0, "{out}");
+    let s = state(&e, "a.json")["agent"]["customize"]["routines"].clone();
+    assert_eq!(s["started"], 0, "{s}");
+    assert!(store(&e).runs(&w.id).is_empty(), "nothing recorded for the WSL routine here");
+}
+
+#[test]
 fn the_gate_stops_an_unattended_run_until_the_user_accepts_the_configuration() {
     let e = setup(json!([[{"text": "OK"}]]));
     std::fs::create_dir_all(e.ws.join(".claude")).unwrap();

@@ -213,6 +213,11 @@ pub fn main(args: &[String]) -> i32 {
     let lock = match store.lock_run(&r.id) {
         Ok(Some(l)) => l,
         Ok(None) => {
+            // another window (or the OS scheduler) took this very time: nothing to record
+            if due.is_some() && a.trigger != Trigger::Manual && store.runs(&r.id).iter().any(|x| x.due == due) {
+                eprintln!("ferrum: routine {} runs already for this time", r.id);
+                return 0;
+            }
             let mut rec = RunRecord::new(run_id, now, RunStatus::Skipped, a.trigger, due);
             rec.ended_ms = Some(now);
             rec.reason = Some("A run of this routine was still running.".into());
@@ -225,6 +230,15 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // answered already (another window's run of the same time ended before this one got
+    // the lock): never twice
+    if a.trigger != Trigger::Manual
+        && let (Some(d), Some(h)) = (due, plan::handled(&store.runs(&r.id)))
+        && h >= d
+    {
+        eprintln!("ferrum: routine {} already ran for this time", r.id);
+        return 0;
+    }
     let mut rec = RunRecord::new(run_id, now, RunStatus::Running, a.trigger, due);
     let _ = store.put_run(&r.id, &rec);
     rec.status = RunStatus::Failed;

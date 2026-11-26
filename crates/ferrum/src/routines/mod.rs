@@ -282,12 +282,15 @@ fn facts(wb: &Workbench, r: &Routine) -> Facts {
 
 /// Decide what is due now, do it, and arm the timer for the next time.
 pub fn replan(wb: &mut Workbench) {
-    if !st(wb).loaded {
-        load(wb);
-    }
+    // what other windows and the OS scheduler did meanwhile (small files)
+    load(wb);
     let now = now_s();
     let zone = st(wb).zone.clone();
-    let list = st(wb).list.clone();
+    // this window schedules the routines it can run: local folders, and in a WSL window the
+    // routines of its own folder there (another window of that folder runs them otherwise)
+    let remote_key = crate::agent::hostfs::folder_is_remote(wb).then(|| wb.host.key_prefix()).flatten();
+    let root = crate::agent::hostfs::root(wb).map(|p| p.to_string_lossy().into_owned());
+    let list: Vec<Routine> = st(wb).list.iter().filter(|r| r.host.is_none() || (r.host == remote_key && root.as_deref() == Some(r.folder.as_str()))).cloned().collect();
     let with: Vec<(&Routine, Facts)> = list.iter().map(|r| (r, facts(wb, r))).collect();
     let p = plan::plan(&with, now, &zone);
     st(wb).plans += 1;
@@ -323,6 +326,8 @@ pub fn start_run(wb: &mut Workbench, id: &str, trigger: Trigger, due: Option<i64
     if st(wb).running.contains_key(id) || store().is_running(id) {
         if trigger == Trigger::Manual {
             wb.notify(Level::Info, &format!("Routine \u{201c}{}\u{201d} is already running.", r.name));
+        } else if due.is_some() && store().runs(id).iter().any(|x| x.due == due) {
+            // another window or the OS scheduler runs this very time
         } else {
             let mut rec = RunRecord::new(ferrum_agent::routines::store::new_run_id(headless::now_ms(), &st(wb).zone), headless::now_ms(), RunStatus::Skipped, trigger, due);
             rec.ended_ms = Some(headless::now_ms());
