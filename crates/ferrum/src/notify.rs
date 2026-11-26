@@ -36,8 +36,11 @@ pub struct Toast {
     /// Identity for update-in-place ([`Notifications::push_keyed`]).
     pub key: Option<String>,
     pub actions: Vec<ToastAction>,
-    /// Stays until dismissed (never expires, is evicted last).
+    /// Stays until dismissed (never expires; when the stack is full it is hidden, not lost).
     pub sticky: bool,
+    /// A notice that sums up many per-item ones ("300 files have unsaved changes…"): kept
+    /// in view while per-item notices come and go ([`Notifications::push_summary`]).
+    pub summary: bool,
 }
 
 /// Where one toast is drawn / hit-tested (pure function of the toast set, the area and the
@@ -51,14 +54,22 @@ pub struct ToastBox {
     pub buttons: Vec<(Rect, usize)>,
 }
 
+/// The toasts in view (at most [`MAX_TOASTS`], oldest first) and the sticky ones pushed out
+/// of view by newer ones. Like VS Code's notification toasts: the newest are shown, a sticky
+/// notice is never lost to a flood (it is hidden and counted on the status bar bell, and
+/// comes back when a slot frees), and a summary notice stays in view.
 #[derive(Default)]
 pub struct Notifications {
     pub list: Vec<Toast>,
+    /// Sticky toasts out of view, oldest first (bounded: [`HIDDEN_MAX`]).
+    pub hidden: Vec<Toast>,
     next: u64,
     revision: u64,
 }
 
 const MAX_TOASTS: usize = 4;
+/// Most sticky toasts kept out of view (the oldest go first).
+const HIDDEN_MAX: usize = 200;
 
 impl Notifications {
     /// Bumped whenever the visible toast set changes (cheap "did it change" check).
@@ -88,6 +99,7 @@ impl Notifications {
             key: None,
             actions: Vec::new(),
             sticky: false,
+            summary: false,
         });
         self.evict();
         self.next
@@ -97,18 +109,41 @@ impl Notifications {
     /// message / level / buttons in place (same slot, same id) instead of stacking another.
     /// Identical content only renews the expiry and is not a visible change.
     pub fn push_keyed(&mut self, key: &str, level: Level, message: &str, actions: Vec<ToastAction>, sticky: bool) -> u64 {
+        self.push_keyed_as(key, level, message, actions, sticky, false)
+    }
+
+    /// [`push_keyed`](Self::push_keyed) of a sticky notice that sums up per-item notices:
+    /// when the stack is full, the per-item ones leave the view first (they are hidden, not
+    /// lost); a summary is hidden only by another summary.
+    pub fn push_summary(&mut self, key: &str, level: Level, message: &str, actions: Vec<ToastAction>) -> u64 {
+        self.push_keyed_as(key, level, message, actions, true, true)
+    }
+
+    fn push_keyed_as(&mut self, key: &str, level: Level, message: &str, actions: Vec<ToastAction>, sticky: bool, summary: bool) -> u64 {
         let expires = Instant::now() + Self::ttl(level);
-        if let Some(t) = self.list.iter_mut().find(|t| t.key.as_deref() == Some(key)) {
-            let same = t.level == level && t.message == message && t.actions == actions && t.sticky == sticky;
+        let visible = self.list.iter().any(|t| t.key.as_deref() == Some(key));
+        if let Some(t) = self.list.iter_mut().chain(self.hidden.iter_mut()).find(|t| t.key.as_deref() == Some(key)) {
+            let same = t.level == level && t.message == message && t.actions == actions && t.sticky == sticky && t.summary == summary;
             t.level = level;
             t.message = message.to_string();
             t.actions = actions;
             t.sticky = sticky;
+            t.summary = summary;
             t.expires = expires;
-            if !same {
+            let id = t.id;
+            if !same && visible {
                 self.revision += 1;
             }
-            return t.id;
+            if !visible && !sticky {
+                // a hidden notice that is not sticky any more: back in view (newest)
+                if let Some(i) = self.hidden.iter().position(|t| t.id == id) {
+                    let t = self.hidden.remove(i);
+                    self.list.push(t);
+                    self.revision += 1;
+                    self.evict();
+                }
+            }
+            return id;
         }
         self.next += 1;
         self.revision += 1;
@@ -120,17 +155,50 @@ impl Notifications {
             key: Some(key.to_string()),
             actions,
             sticky,
+            summary,
         });
         self.evict();
         self.next
     }
 
-    /// Keep at most [`MAX_TOASTS`]: the oldest non-sticky toast goes first.
+    /// Keep at most [`MAX_TOASTS`] in view: the oldest non-sticky toast goes first (gone);
+    /// then the oldest sticky one that is not a summary, then the oldest summary (hidden,
+    /// see [`Notifications::hidden`]).
     fn evict(&mut self) {
         while self.list.len() > MAX_TOASTS {
-            let i = self.list.iter().position(|t| !t.sticky).unwrap_or(0);
-            self.list.remove(i);
+            if let Some(i) = self.list.iter().position(|t| !t.sticky) {
+                self.list.remove(i);
+                continue;
+            }
+            let i = self.list.iter().position(|t| !t.summary).unwrap_or(0);
+            let t = self.list.remove(i);
+            // hidden in the order they were pushed (an older one goes before a newer one)
+            let at = self.hidden.iter().position(|h| h.id > t.id).unwrap_or(self.hidden.len());
+            self.hidden.insert(at, t);
+            if self.hidden.len() > HIDDEN_MAX {
+                self.hidden.remove(0);
+            }
         }
+    }
+
+    /// A slot in view freed: the newest hidden toast comes back (as the oldest in view).
+    fn refill(&mut self) {
+        while self.list.len() < MAX_TOASTS
+            && let Some(t) = self.hidden.pop()
+        {
+            self.list.insert(0, t);
+            self.revision += 1;
+        }
+    }
+
+    /// No toast in view or hidden.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.hidden.is_empty()
+    }
+
+    /// Sticky toasts out of view (the status bar bell counts them).
+    pub fn hidden_count(&self) -> usize {
+        self.hidden.len()
     }
 
     /// Drop expired toasts (sticky ones stay); returns the time until the next expiry.
@@ -139,6 +207,7 @@ impl Notifications {
         self.list.retain(|t| t.sticky || t.expires > now);
         if self.list.len() != before {
             self.revision += 1;
+            self.refill();
         }
         self.list.iter().filter(|t| !t.sticky).map(|t| t.expires - now).min()
     }
@@ -146,30 +215,40 @@ impl Notifications {
     pub fn dismiss(&mut self, id: u64) {
         let before = self.list.len();
         self.list.retain(|t| t.id != id);
+        self.hidden.retain(|t| t.id != id);
         if self.list.len() != before {
             self.revision += 1;
+            self.refill();
         }
     }
 
-    /// Remove the toast with `key`, if any.
+    /// Remove the toast with `key`, if any (in view or hidden).
     pub fn dismiss_key(&mut self, key: &str) {
         let before = self.list.len();
         self.list.retain(|t| t.key.as_deref() != Some(key));
+        let hidden = self.hidden.len();
+        self.hidden.retain(|t| t.key.as_deref() != Some(key));
+        if self.hidden.len() != hidden {
+            self.revision += 1;
+        }
         if self.list.len() != before {
             self.revision += 1;
+            self.refill();
         }
     }
 
-    /// The toast with `key`.
+    /// The toast with `key` (in view or hidden).
     pub fn by_key(&self, key: &str) -> Option<&Toast> {
-        self.list.iter().find(|t| t.key.as_deref() == Some(key))
+        self.list.iter().chain(self.hidden.iter()).find(|t| t.key.as_deref() == Some(key))
     }
 
+    /// Clear All Notifications: the ones in view and the hidden ones.
     pub fn clear(&mut self) {
-        if !self.list.is_empty() {
+        if !self.list.is_empty() || !self.hidden.is_empty() {
             self.revision += 1;
         }
         self.list.clear();
+        self.hidden.clear();
     }
 
     /// Positions of every toast, newest at the bottom right of `area`.
@@ -245,5 +324,85 @@ impl Notifications {
             }
         }
         scene.pop_layer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(n: &Notifications) -> Vec<String> {
+        n.list.iter().map(|t| t.key.clone().unwrap_or_else(|| t.message.clone())).collect()
+    }
+
+    /// The journal's leftovers: ONE summary ("N files have unsaved changes…", the only
+    /// Review…), then per-file sticky notices (a restored file that cannot be reached), in
+    /// that order (a loaded machine delivers the per-file ones later). The summary stays in
+    /// view; the per-file ones beyond the stack are hidden, counted, and come back as slots
+    /// free.
+    #[test]
+    fn a_summary_stays_in_view_when_per_item_notices_follow_it() {
+        let mut n = Notifications::default();
+        n.push_summary("journal.leftovers", Level::Info, "300 files have unsaved changes from a previous session.", vec![ToastAction::new("Review…", "x", serde_json::json!({}))]);
+        for i in 0..150 {
+            n.push_keyed(&format!("journal.restore.{i}"), Level::Warning, &format!("Unsaved changes for 'f{i}.txt' … kept untouched"), Vec::new(), true);
+        }
+        assert_eq!(n.list.len(), MAX_TOASTS);
+        assert_eq!(n.list.iter().filter(|t| t.key.as_deref() == Some("journal.leftovers")).count(), 1, "{:?}", keys(&n));
+        // the newest per-file notices are in view, the rest hidden (not lost)
+        assert_eq!(keys(&n)[1..], ["journal.restore.147", "journal.restore.148", "journal.restore.149"]);
+        assert_eq!(n.hidden_count(), 147);
+        assert!(n.by_key("journal.restore.0").is_some());
+        // dismissing one in view brings back the newest hidden one
+        let id = n.list[3].id;
+        n.dismiss(id);
+        assert_eq!(keys(&n), ["journal.restore.146", "journal.leftovers", "journal.restore.147", "journal.restore.148"]);
+        assert_eq!(n.hidden_count(), 146);
+        // dismissing a hidden one by key, and Clear All
+        n.dismiss_key("journal.restore.0");
+        assert_eq!(n.hidden_count(), 145);
+        n.clear();
+        assert_eq!((n.list.len(), n.hidden_count()), (0, 0));
+    }
+
+    /// The other order (per-file notices first, then the summary) keeps it too.
+    #[test]
+    fn a_summary_pushed_after_per_item_notices_stays_in_view() {
+        let mut n = Notifications::default();
+        for i in 0..10 {
+            n.push_keyed(&format!("p{i}"), Level::Warning, &format!("p{i}"), Vec::new(), true);
+        }
+        n.push_summary("sum", Level::Info, "sum", Vec::new());
+        for i in 10..20 {
+            n.push_keyed(&format!("p{i}"), Level::Warning, &format!("p{i}"), Vec::new(), true);
+        }
+        assert!(keys(&n).contains(&"sum".to_string()), "{:?}", keys(&n));
+        assert_eq!(n.hidden_count(), 20 - (MAX_TOASTS - 1));
+    }
+
+    /// Transient (non-sticky) toasts still go first, and are gone (not hidden); a sticky one
+    /// pushed out of view by other sticky ones is hidden, never dropped.
+    #[test]
+    fn eviction_drops_transient_toasts_first_and_hides_sticky_ones() {
+        let mut n = Notifications::default();
+        n.push_keyed("s0", Level::Error, "s0", Vec::new(), true);
+        n.push(Level::Info, "i0");
+        for i in 1..4 {
+            n.push_keyed(&format!("s{i}"), Level::Error, &format!("s{i}"), Vec::new(), true);
+        }
+        assert_eq!(keys(&n), ["s0", "s1", "s2", "s3"]);
+        assert_eq!(n.hidden_count(), 0);
+        n.push_keyed("s4", Level::Error, "s4", Vec::new(), true);
+        assert_eq!(keys(&n), ["s1", "s2", "s3", "s4"]);
+        assert_eq!(n.hidden.iter().map(|t| t.key.clone().unwrap()).collect::<Vec<_>>(), ["s0"]);
+        // updating a hidden keyed toast keeps it hidden (one notice per key)
+        n.push_keyed("s0", Level::Error, "s0 again", Vec::new(), true);
+        assert_eq!(n.hidden[0].message, "s0 again");
+        assert_eq!(n.list.len(), MAX_TOASTS);
+        // bounded
+        for i in 5..(5 + HIDDEN_MAX + 10) {
+            n.push_keyed(&format!("s{i}"), Level::Error, "x", Vec::new(), true);
+        }
+        assert_eq!(n.hidden_count(), HIDDEN_MAX);
     }
 }

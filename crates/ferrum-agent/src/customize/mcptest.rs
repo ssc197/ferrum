@@ -88,7 +88,7 @@ pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)]
             let mut buf = Vec::new();
             match (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
                 Ok(0) => {
-                    let _ = tx.send(Err("the server exited".into()));
+                    let _ = tx.send(Err(EXITED.into()));
                     return;
                 }
                 Ok(_) if buf.len() > MAX_LINE => {
@@ -122,7 +122,7 @@ pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)]
         String::from_utf8_lossy(&tail).into_owned()
     });
     let deadline = started + timeout;
-    let mut send = |v: Value| -> Result<(), String> { writeln!(stdin, "{v}").and_then(|_| stdin.flush()).map_err(|e| format!("could not write to the server: {e}")) };
+    let mut send = |v: Value| -> Result<(), String> { writeln!(stdin, "{v}").and_then(|_| stdin.flush()).map_err(|e| format!("{WRITE_FAILED}: {e}")) };
     // the answer to request `id`; notifications and server requests are skipped (a request
     // gets an error answer so the server does not wait)
     let wait = |id: u64, send: &mut dyn FnMut(Value) -> Result<(), String>| -> Result<Value, String> {
@@ -174,10 +174,87 @@ pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)]
         Ok(TestOutcome { ok: true, tools, server, ..Default::default() })
     })();
     drop(send);
+    // A write fails when the server closed its stdin, almost always because it exited (a
+    // server that dies on startup can be gone before `initialize` is written: EPIPE). Its
+    // stdout then ends too: wait for that briefly, so the reason is "exited", whichever of
+    // the write and the exit happened first.
+    let result = match result {
+        Err(e) if e.starts_with(WRITE_FAILED) => {
+            let until = Instant::now() + EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+            let ended = loop {
+                match rx.recv_deadline(until) {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(why)) => break why == EXITED,
+                    Err(_) => break false,
+                }
+            };
+            Err(if ended { EXITED.to_string() } else { e })
+        }
+        r => r,
+    };
+    // An exited server: its exit status (looked at without reaping it, so the group kill
+    // below still names this process group).
+    let result = match result {
+        Err(e) if e == EXITED => Err(match exit_status(&mut child, deadline) {
+            Some(s) => format!("{EXITED} ({s})"),
+            None => e,
+        }),
+        r => r,
+    };
     kill(&mut child);
     let stderr = err_t.join().unwrap_or_default();
     let mut out = result.unwrap_or_else(TestOutcome::fail);
+    if out.error.starts_with(EXITED)
+        && let Some(last) = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty())
+    {
+        out.error = format!("{}: {}", out.error, last.chars().take(300).collect::<String>());
+    }
     out.stderr = stderr.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     out.ms = started.elapsed().as_millis() as u64;
     out
 }
+
+/// "code 3" / "signal 9" of a child that has exited or is about to (its stdout ended), within
+/// [`EXIT_WAIT`] (and the test's deadline). `None`: still running, or unknown. Unix: looked
+/// at with `waitid(WNOWAIT)`, which leaves the child to be reaped by the caller.
+fn exit_status(child: &mut std::process::Child, deadline: Instant) -> Option<String> {
+    let until = Instant::now() + EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+    loop {
+        #[cfg(unix)]
+        {
+            // SAFETY: waitid(2) on our own child with WNOHANG | WNOWAIT (does not reap it);
+            // `info` is zeroed and only read when the call reported a child.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+            if r != 0 {
+                return None;
+            }
+            // SAFETY: the fields of a SIGCHLD siginfo filled by waitid
+            let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+            if pid != 0 {
+                return Some(if info.si_code == libc::CLD_EXITED { format!("code {status}") } else { format!("signal {status}") });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // (the child's handle keeps the process object: reaping here is harmless)
+            match child.try_wait() {
+                Ok(Some(s)) => return Some(s.code().map_or_else(|| s.to_string(), |c| format!("code {c}"))),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        // bounded (EXIT_WAIT), on the test's own thread: a process that closed its stdout is
+        // normally reaped by the kernel within microseconds
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The reason given when the server's stdout ended (it exited or closed it).
+const EXITED: &str = "the server exited";
+const WRITE_FAILED: &str = "could not write to the server";
+/// How long a failed write waits for the server's exit to show.
+const EXIT_WAIT: Duration = Duration::from_millis(1000);

@@ -60,17 +60,15 @@ fn hangs_crashes_and_unknown_programs_fail_with_the_reason() {
     });
 }
 
-/// A server that exits before the handshake is named as exited, with its stderr. PRODUCT
-/// RACE (the product writes `initialize` to a child that may already be gone: the error is
-/// then "could not write to the server: Broken pipe" instead of "the server exited", about
-/// race 1. Kept as written; run with `--ignored` to see it.
+/// A server that exits before the handshake is named as exited, with its exit code and its
+/// stderr, whichever happened first: the `initialize` write (a server already gone fails it
+/// with EPIPE) or the exit (its stdout ends).
 #[test]
-#[ignore = "product race: PRODUCT_RACES.md race 1 (EPIPE on the handshake write reported instead of 'exited')"]
 fn a_server_that_exits_at_once_is_reported_as_exited() {
     let d = tempfile::tempdir().unwrap();
     with_env(d.path(), vec![], |e| {
         let v = test(e, json!({"command": "fake-mcp", "args": ["--exit"]}), false, 60_000);
-        assert!(v["error"].as_str().unwrap().contains("exited"), "{v}");
+        assert_eq!(v["error"], "the server exited (code 3): fake-mcp: exiting on request", "{v}");
         assert!(v["stderr"].as_str().unwrap().contains("exiting on request"));
     });
 }
