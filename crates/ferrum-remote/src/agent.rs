@@ -59,6 +59,7 @@ fn answer_id(m: &Msg) -> Option<u64> {
         Msg::AgentStatDone(x) => x.id,
         Msg::AgentReadDone(x) => x.id,
         Msg::AgentCustomizeDone(x) => x.id,
+        Msg::AgentRoutineDone(x) => x.id,
         Msg::Error(x) => x.id,
         _ => return None,
     })
@@ -247,6 +248,15 @@ impl RemoteAgentHost {
     pub fn customize(&self, json: &str, timeout: Duration) -> Result<String, String> {
         match self.call(|id| msg::AgentCustomize { id, json: json.to_string() }.into(), timeout)? {
             Msg::AgentCustomizeDone(d) => Ok(d.json),
+            m => Err(format!("unexpected answer {}", m.name())),
+        }
+    }
+
+    /// One unattended routine run in the channel's folder (protocol 10; JSON in, the run's
+    /// outcome out). Blocking for the whole run: call it from a background thread.
+    pub fn routine(&self, json: &str, timeout: Duration) -> Result<String, String> {
+        match self.call(|id| msg::AgentRoutine { id, json: json.to_string() }.into(), timeout)? {
+            Msg::AgentRoutineDone(d) => Ok(d.json),
             m => Err(format!("unexpected answer {}", m.name())),
         }
     }

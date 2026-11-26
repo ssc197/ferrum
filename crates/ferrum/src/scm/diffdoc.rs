@@ -79,6 +79,25 @@ pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &HostPa
     }
 }
 
+/// A diff view of two texts under a title of the caller's ("a.txt (Routine run)"), keyed
+/// by `key` (routine runs, Codex Cloud tasks). Uses the Source Control view's diff marks.
+pub fn open_titled(wb: &mut Workbench, cx: &mut Cx, key: &str, title: &str, lang_name: &str, before: &str, after: &str) -> bool {
+    let Some(shared) = crate::workbench::views::with_sidebar_of::<super::view::ScmView, _>(wb, super::SCM_VIEW_ID, |v, _| v.shared()) else { return false };
+    let (text, marks) = build(before, after);
+    let id = wb.docs.open_virtual(&format!("diff:{key}"), title, "Diff view");
+    let lang = wb.docs.registry.detect(Some(std::path::Path::new(lang_name)), None);
+    shared.borrow_mut().diffs.insert(id, marks);
+    if let Err(e) = wb.replace_text(id, &ferrum_text::Rope::from(text.as_str()), EditOrigin::Virtual) {
+        log::warn!("diff view: {e}");
+    }
+    wb.docs.mark_clean(id);
+    if wb.docs.get(id).is_some_and(|d| d.language.id != lang.id) {
+        wb.docs.set_language(id, lang);
+    }
+    wb.open_doc(cx, id, OpenOptions { preview: false, focus: false, ..Default::default() });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

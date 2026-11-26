@@ -187,6 +187,19 @@ Choices are the USER setting `ferrum.agent.mcp` (`enabled`, `disabled`, `userHoo
 off all project customizations of a folder. Restricted Mode: read-only, no process.
 Output channels "Agent Customizations" and "Agent Plugins" show every command line.
 
+CODE (CLAUDE.AI) sections of the same view (`routines/view.rs`, rows painted into
+`CustomView` as `Row::R`), the Quick Input editor and time editor (`routines/editor.rs`), the
+scheduler (`routines/mod.rs`: one wall-clock timer on its own thread,
+`ferrum_platform::walltimer`; the plan is `ferrum_agent::routines::plan`), runs as child
+processes `ferrum --run-routine <id>` (`routines/headless.rs`, also the OS scheduler's entry
+point; the rules are `ferrum_agent::routines::run`), OS registrations
+(`ferrum_agent::routines::ossched`), Codex Cloud / the Claude listing / WSL runs
+(`routines/cloud_ui.rs`), and runs in Review (`routines/review_ext.rs`,
+`ReviewState::external`). State: `wb.agent.custom.routines`; storage: `<config>/routines/`.
+Test seams: `FERRUM_ROUTINES_NOW` (a fixed clock, Unix ms; the timer is then armed but not
+waited for), `TZ`, `FERRUM_ROUTINES_OS_LOG` (OS-scheduler commands are logged, not run),
+the hidden command `routines.test.put` (a routine as JSON).
+
 Claude Code bridge). The service
 is `wb.agent` (`agent::AgentService`); `agent/guard.rs` holds the project-configuration
 gate (a fresh bounded scan, SHA-256 keyed, before every start of an agent process; the

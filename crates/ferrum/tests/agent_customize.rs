@@ -758,3 +758,133 @@ fn switches_screenshots() {
     let o = c.output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
+
+// ------------------------------------------------------------------ progress feedback
+
+/// [`run_c`] with extra environment (the fake CLI's delay / failure knobs) and a size for
+/// screenshots (`shots`: rendered, not `--no-render`).
+fn run_progress(e: &Env, script: &str, env: &[(&str, &str)], shots: bool) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    if shots {
+        cmd.arg("--size").arg("1400x860");
+    } else {
+        cmd.arg("--no-render");
+    }
+    cmd.arg("--script").arg(&script_path).arg(&e.ws)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", e.root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn with_outdated_plugin(e: &Env) {
+    let home = e.root.join("home");
+    let inst = home.join(".claude/plugins/cache/caveman/1.0");
+    w(&inst.join(".claude-plugin/plugin.json"), "{\"name\": \"caveman\", \"description\": \"Talk short\", \"version\": \"1.0\"}");
+    w(&home.join(".claude/plugins/installed_plugins.json"), &format!("{{\"version\": 2, \"plugins\": {{\"caveman@caveman\": [{{\"scope\": \"user\", \"version\": \"1.0\", \"installPath\": \"{}\"}}]}}}}", inst.display()));
+    w(&home.join(".claude/plugins/marketplaces/caveman/.claude-plugin/marketplace.json"), "{\"plugins\": [{\"name\": \"caveman\", \"version\": \"1.1\", \"source\": \"./\"}]}");
+}
+
+const PLUGIN: &str = "claude:user:plugins:caveman@caveman";
+
+#[test]
+fn progress_an_update_shows_its_progress_then_a_short_note_and_the_timer_stops() {
+    let e = setup(true, false);
+    with_outdated_plugin(&e);
+    let s = format!(
+        "{SCANNED}{}wait 300\n{}wait-for 15000 /agent/customize/cliDone == 1\nwait-for 15000 /agent/customize/scanning == false\nwait 200\n{}wait 5000\n{}wait 2000\n{}",
+        cmd("agentCustomizations.update", json!({"key": PLUGIN})),
+        dump(&e, "mid.json"),
+        dump(&e, "done.json"),
+        dump(&e, "after.json"),
+        dump(&e, "idle.json"),
+    );
+    let (code, out) = run_progress(&e, &s, &[("FAKE_CLAUDE_CLI_DELAY_MS", "2600")], false);
+    assert_eq!(code, 0, "{out}");
+    let mid = state(&e, "mid.json");
+    let p = &mid["agent"]["customize"]["progress"];
+    assert_eq!(p["busy"], true, "{p}");
+    assert_eq!(p["armed"], true, "the spinner timer runs while the update runs");
+    assert_eq!(item(&mid, PLUGIN)["busy"], "Update caveman@caveman");
+    let done = state(&e, "done.json");
+    let p = &done["agent"]["customize"]["progress"];
+    assert_eq!(p["busy"], false);
+    assert_eq!(p["notes"][PLUGIN]["text"], "Updated to 1.1", "{p}");
+    assert!(item(&done, PLUGIN)["update"].is_null(), "the badge is gone");
+    assert!(done["toasts"].as_array().unwrap().iter().all(|t| !t["message"].as_str().unwrap_or("").contains("done")), "no toast on success: {}", done["toasts"]);
+    assert!(mid["agent"]["customize"]["progress"]["steps"].as_u64().unwrap() > 0 || p["steps"].as_u64().unwrap() > 0, "the spinner turned");
+    let after = state(&e, "after.json");
+    let p = &after["agent"]["customize"]["progress"];
+    assert!(p["notes"].as_object().unwrap().is_empty(), "the note went: {p}");
+    assert_eq!(p["armed"], false, "no timer once nothing runs");
+    let idle = state(&e, "idle.json");
+    assert_eq!(after["wakes"], idle["wakes"], "idle: no wakes");
+    assert_eq!(after["timers"], idle["timers"]);
+}
+
+#[test]
+fn progress_a_toggle_flips_at_once_and_back_when_it_fails() {
+    let e = setup(true, false);
+    with_outdated_plugin(&e);
+    let s = format!(
+        "{SCANNED}{}wait 200\n{}wait-for 15000 /agent/customize/cliDone == 1\nwait-for 15000 /agent/customize/scanning == false\nwait 200\n{}",
+        cmd("agentCustomizations.toggle", json!({"key": PLUGIN})),
+        dump(&e, "t1.json"),
+        dump(&e, "t2.json"),
+    );
+    let (code, out) = run_progress(&e, &s, &[("FAKE_CLAUDE_CLI_DELAY_MS", "800"), ("FAKE_CLAUDE_CLI_FAIL", "disable")], false);
+    assert_eq!(code, 0, "{out}");
+    let t1 = state(&e, "t1.json");
+    let p = &t1["agent"]["customize"]["progress"];
+    assert_eq!(p["optimistic"][PLUGIN], false, "flipped at once: {p}");
+    assert_eq!(item(&t1, PLUGIN)["on"], true, "not applied yet");
+    let t2 = state(&e, "t2.json");
+    let p = &t2["agent"]["customize"]["progress"];
+    assert!(p["optimistic"].as_object().unwrap().is_empty(), "flipped back: {p}");
+    assert_eq!(p["notes"][PLUGIN]["error"], true);
+    assert_eq!(item(&t2, PLUGIN)["on"], true, "still on");
+    let toast = t2["toasts"].as_array().unwrap().iter().find(|t| t["level"] == "Error").cloned().unwrap_or_default();
+    assert!(toast["buttons"].to_string().contains("Show Output"), "{}", t2["toasts"]);
+    // a switch applied by a settings write says when it applies
+    let s = format!("{SCANNED}{}wait 200\n{}", cmd("agentCustomizations.toggle", json!({"key": "claude:user:skills:pdf"})), dump(&e, "t3.json"));
+    let (code, out) = run_progress(&e, &s, &[], false);
+    assert_eq!(code, 0, "{out}");
+    let t3 = state(&e, "t3.json");
+    assert_eq!(item(&t3, "claude:user:skills:pdf")["on"], false);
+    let note = &t3["agent"]["customize"]["progress"]["notes"]["claude:user:skills:pdf"]["text"];
+    assert!(note.is_null() || note == "Applies when the agent next starts", "{note}");
+}
+
+/// `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_customize -- --ignored progress_screenshot`
+#[test]
+#[ignore]
+fn progress_screenshot() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = setup(true, false);
+    with_outdated_plugin(&e);
+    let mut settings = user_settings(&e);
+    settings["workbench.colorTheme"] = json!("Default Dark Modern");
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let s = format!(
+        "{SCANNED}cmd notifications.clearAll\n{}wait 2600\nshot {}\nwait-for 15000 /agent/customize/cliDone == 1\nwait-for 15000 /agent/customize/scanning == false\nwait 300\nshot {}\n",
+        cmd("agentCustomizations.update", json!({"key": PLUGIN})),
+        dir.join("progress-1-row-mid-update.png").display(),
+        dir.join("progress-2-updated-note.png").display(),
+    );
+    let (code, out) = run_progress(&e, &s, &[("FAKE_CLAUDE_CLI_DELAY_MS", "4000")], true);
+    assert_eq!(code, 0, "{out}");
+}
