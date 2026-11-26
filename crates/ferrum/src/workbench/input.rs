@@ -16,6 +16,14 @@ use std::time::Duration;
 impl Workbench {
     /// Entry point for every event from the app shell (windowed or scripted).
     pub fn handle_event(&mut self, ev: Event, cx: &mut Cx) {
+        // A tooltip never survives input: keys, clicks, scrolling, a resize or the pointer
+        // leaving end it (and cancel its timer).
+        match &ev {
+            Event::KeyDown { key, .. } if !key.is_modifier() => self.tooltip_hide(cx, true),
+            Event::MouseDown { .. } | Event::Scroll { .. } | Event::TextInput(_) | Event::Resize(_) => self.tooltip_hide(cx, true),
+            Event::MouseLeave | Event::Focus(_) => self.tooltip_reset(cx),
+            _ => {}
+        }
         match &ev {
             Event::MouseDown { .. } => self.mouse_down = true,
             Event::MouseUp { .. } => self.mouse_down = false,
@@ -127,6 +135,9 @@ impl Workbench {
         let was = std::mem::replace(&mut self.in_user_input, user);
         self.dispatch_input(&ev, cx);
         self.in_user_input = was;
+        if let Event::MouseMove { pos, .. } = &ev {
+            self.tooltip_move(*pos, cx);
+        }
         self.flush_doc_events();
         self.after_event(cx);
     }

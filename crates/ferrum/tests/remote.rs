@@ -1328,3 +1328,23 @@ fn remote_overwrite_after_the_question_saves() {
     assert_eq!(r.state["active"]["dirty"], false, "modal {} toasts {}", r.state["modal"]["message"], r.state["toasts"]);
     assert_eq!(r.state["active"]["conflict"], false);
 }
+
+/// Hover tooltips in a WSL-like window: a tab shows the Linux path after the delay; the
+/// Explorer shows icons and twisties and ellipsizes a long name (screenshot into
+/// `FERRUM_TEST_SHOTS` when set).
+#[test]
+fn tooltips_and_explorer_polish_in_a_remote_window() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let long = "a-really-very-long-file-name-that-does-not-fit-in-the-narrow-explorer-sidebar-at-all-1234567890.config.json";
+    std::fs::write(e.ws.join(long), "{}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    let shot = std::env::var_os("FERRUM_TEST_SHOTS").map(|d| PathBuf::from(d).join("remote-explorer.png")).unwrap_or_else(|| e.root.join("r.png"));
+    let script = format!("{}settle\nmove 330 47\nwait 700\ndump-state {}/tip.json\nmove 120 120\nwait 700\nshot {}", open_cmd(&f), e.root.display(), shot.display());
+    let r = run_with(&e, &script, &[], Some(&shot));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let tip: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("tip.json")).unwrap()).unwrap();
+    assert_eq!(tip["tooltip"]["shown"], f.display().to_string().as_str(), "{}", tip["tooltip"]);
+    let rows = r.state["sidebarViews"][0]["state"]["rows"].as_array().expect("rows");
+    assert!(rows.iter().any(|x| x["twistie"].is_array()) && rows.iter().all(|x| x["icon"].is_array()), "{rows:?}");
+}

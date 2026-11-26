@@ -183,6 +183,16 @@ impl Document {
         self.remote.is_some()
     }
 
+    /// The tab's hover text (VS Code: the long title): the full path on the document's
+    /// host (the Linux path in a WSL window, never `~`-abbreviated), the virtual name, or
+    /// `Untitled-N`.
+    pub fn tab_tooltip(&self) -> String {
+        match self.host_path() {
+            Some(p) => p.display(),
+            None => self.title(),
+        }
+    }
+
     /// Tab title: file name, virtual name or `Untitled-N`.
     pub fn title(&self) -> String {
         if let Some(v) = &self.virtual_name {

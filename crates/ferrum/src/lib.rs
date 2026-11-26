@@ -29,6 +29,7 @@ pub mod statusbar;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;
+pub mod tooltip;
 pub mod trust;
 pub mod view_kit;
 pub mod wscript;

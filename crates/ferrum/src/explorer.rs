@@ -43,6 +43,17 @@ pub struct Explorer {
     collapsed: bool,
     /// The "Open Folder" button of the empty state (no folder open).
     open_folder_button: Option<Rect>,
+    /// Geometry of the rows painted last (for `dump-state`): name, shown label, twistie,
+    /// icon, label right edge.
+    geom: Vec<RowGeom>,
+}
+
+struct RowGeom {
+    name: String,
+    shown: String,
+    twistie: Option<Rect>,
+    icon: Rect,
+    label: Rect,
 }
 
 impl Default for Explorer {
@@ -67,6 +78,7 @@ impl Explorer {
             header_rect: Rect::ZERO,
             action_rects: Vec::new(),
             collapsed: false,
+            geom: Vec::new(),
         }
     }
 
@@ -420,11 +432,40 @@ impl SidebarView for Explorer {
         false
     }
 
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        use crate::tooltip::{Place, Target};
+        if self.header_rect.contains(pos) {
+            let (r, cmd) = self.action_rects.iter().find(|(r, _)| r.contains(pos))?;
+            let t = match *cmd {
+                "workbench.files.action.collapseExplorerFolders" => "Collapse Folders in Explorer",
+                "workbench.files.action.refreshFilesExplorer" => "Refresh Explorer",
+                "explorer.newFolder" => "New Folder...",
+                _ => "New File...",
+            };
+            return Some(Target::new(*r, t, Place::Below));
+        }
+        if self.edit.is_some() || !self.rows_rect.contains(pos) || self.collapsed {
+            return None;
+        }
+        let vi = ((pos.y - self.rows_rect.y + self.scroll) / self.row_h) as usize;
+        let (path, _, _) = Self::row_path(wb, vi)?;
+        let y = self.rows_rect.y + vi as f32 * self.row_h - self.scroll;
+        let row = Rect::new(self.rows_rect.x, y, self.rows_rect.w, self.row_h).intersect(&self.rows_rect);
+        Some(Target::new(row, path.display(), Place::Below))
+    }
+
     fn dump_state(&self) -> Value {
         json!({
             "selected": self.selected.as_ref().map(|p| p.display()),
             "editing": self.edit.as_ref().map(|e| e.input.text().to_string()),
             "scroll": self.scroll,
+            "rows": self.geom.iter().map(|g| json!({
+                "name": g.name,
+                "shown": g.shown,
+                "twistie": g.twistie.map(|r| json!([r.x, r.y, r.w, r.h])),
+                "icon": [g.icon.x, g.icon.y, g.icon.w, g.icon.h],
+                "label": [g.label.x, g.label.y, g.label.w, g.label.h],
+            })).collect::<Vec<_>>(),
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
         })
     }
@@ -493,6 +534,7 @@ impl SidebarView for Explorer {
         scene.push_clip(body);
         let sel_idx = self.selected.as_ref().and_then(|p| ws.tree.row_index(p));
         let mut labels = Vec::new();
+        self.geom.clear();
         for vi in range.clone() {
             let y = body.y + vi as f32 * row_h - self.scroll;
             let rr = Rect::new(body.x, y, body.w, row_h);
@@ -537,8 +579,8 @@ impl SidebarView for Explorer {
                 scene.fill_rect(Rect::new(gx, y, 1.0, row_h), th.tree_indent_guide.fade(0.5));
             }
             let x = base_x + row.depth as f32 * indent;
+            let is = m.px(16.0);
             if row.is_dir {
-                let is = m.px(16.0);
                 icons::draw(
                     scene,
                     if row.expanded { Icon::ChevronDown } else { Icon::ChevronRight },
@@ -546,6 +588,23 @@ impl SidebarView for Explorer {
                     th.icon_fg,
                 );
             }
+            // The file / folder icon sits right after the twistie column.
+            let ic_r = Rect::new(x + twistie, y + (row_h - is) * 0.5, is, is);
+            let ic_c = match entry.name.rsplit_once('.') {
+                _ if row.is_dir => th.icon_fg,
+                Some((_, ext)) => file_tint(ext).unwrap_or(th.icon_fg),
+                None => th.icon_fg,
+            };
+            icons::draw(
+                scene,
+                if row.is_dir {
+                    if row.expanded { Icon::FolderOpen } else { Icon::Folder }
+                } else {
+                    Icon::File
+                },
+                ic_r.inset(m.px(1.0)),
+                ic_c,
+            );
             let deco = wb.file_decorations.iter().find_map(|d| d.decoration(&entry.path));
             let mut fg = if selected && focused { th.list_active_fg } else { th.sidebar_fg };
             if let Some(c) = deco.as_ref().and_then(|d| d.color) {
@@ -555,7 +614,7 @@ impl SidebarView for Explorer {
                 fg = fg.fade(0.55);
             }
             let renaming = matches!(&self.edit, Some(InlineEdit { kind: EditKind::Rename(p), .. }) if *p == entry.path);
-            let lx = x + twistie + m.px(4.0);
+            let lx = x + twistie + is + m.px(6.0);
             if renaming {
                 if let Some(e) = self.edit.as_mut() {
                     e.input.style = input_style(wb, &m);
@@ -563,16 +622,30 @@ impl SidebarView for Explorer {
                 }
                 continue;
             }
-            let label = cx.text().shape(&entry.name, FontId::UI, m.ui, fg);
-            labels.push((label, Point::new(lx, y)));
-            if let Some(badge) = deco.as_ref().and_then(|d| d.badge.clone()) {
-                let b = cx.text().shape(&badge, FontId::UI, m.ui_small, fg);
-                labels.push((b.clone(), Point::new(rr.right() - b.width() - m.px(12.0), y)));
-            }
+            // Right column: the decoration letter and the loading mark never overlap the
+            // name; the name gets an ellipsis where it would run into them.
+            let mut right = rr.right() - m.px(12.0);
             if row.loading {
                 let l = cx.text().shape("…", FontId::UI, m.ui, th.desc_fg);
-                labels.push((l, Point::new(rr.right() - m.px(20.0), y)));
+                right -= l.width();
+                labels.push((l, Point::new(right, y)));
+                right -= m.px(6.0);
             }
+            if let Some(badge) = deco.as_ref().and_then(|d| d.badge.clone()) {
+                let b = cx.text().shape(&badge, FontId::UI, m.ui_small, fg);
+                right -= b.width();
+                labels.push((b, Point::new(right, y)));
+                right -= m.px(8.0);
+            }
+            let label = ellipsize(cx, &entry.name, m.ui, (right - lx).max(m.px(16.0)), fg);
+            self.geom.push(RowGeom {
+                name: entry.name.clone(),
+                shown: label.text().to_string(),
+                twistie: row.is_dir.then(|| Rect::new(x, y + (row_h - is) * 0.5, is, is)),
+                icon: ic_r,
+                label: Rect::new(lx, y, label.width(), row_h),
+            });
+            labels.push((label, Point::new(lx, y)));
         }
         for (l, p) in &labels {
             scene.draw_text_line(l, *p, row_h);
@@ -750,6 +823,45 @@ impl SidebarView for Explorer {
             _ => false,
         }
     }
+}
+
+/// `text` shaped to fit `max_w`: cut with a trailing `…` when it does not.
+fn ellipsize(cx: &mut Cx, text: &str, fs: f32, max_w: f32, fg: ferrum_gfx::Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
+    let full = cx.text().shape(text, FontId::UI, fs, fg);
+    if full.width() <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let s: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
+        if cx.text().shape(&s, FontId::UI, fs, fg).width() <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    let s: String = chars[..lo].iter().collect::<String>() + "\u{2026}";
+    cx.text().shape(&s, FontId::UI, fs, fg)
+}
+
+/// A muted accent for the file icon by extension (a few common kinds; others use the
+/// theme's icon colour).
+fn file_tint(ext: &str) -> Option<ferrum_gfx::Color> {
+    let rgb = match ext.to_ascii_lowercase().as_str() {
+        "rs" => 0xdea584,
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => 0x9c8bd6,
+        "json" | "jsonc" => 0xcbcb41,
+        "md" | "markdown" | "txt" => 0x519aba,
+        "js" | "mjs" | "cjs" | "jsx" => 0xcbcb41,
+        "ts" | "tsx" => 0x519aba,
+        "py" => 0x4b8bbe,
+        "c" | "h" | "cpp" | "hpp" | "cc" => 0x6a9fd0,
+        "go" => 0x00add8,
+        "html" | "htm" | "xml" => 0xe37933,
+        "css" | "scss" => 0x519aba,
+        "sh" | "bash" | "zsh" => 0x89e051,
+        "lock" => 0x8a8a8a,
+        _ => return None,
+    };
+    Some(ferrum_gfx::Color::rgb(rgb))
 }
 
 fn input_style(wb: &Workbench, m: &crate::workbench::Metrics) -> TextInputStyle {

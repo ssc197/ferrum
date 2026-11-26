@@ -46,6 +46,10 @@ pub struct UiTheme {
     pub widget_bg: Color,
     pub widget_fg: Color,
     pub widget_border: Color,
+    /// Workbench hover tooltips (`editorHoverWidget.*`).
+    pub hover_bg: Color,
+    pub hover_fg: Color,
+    pub hover_border: Color,
     pub overview_border: Color,
     pub group_border: Color,
     // tabs
@@ -181,6 +185,9 @@ impl UiTheme {
             widget_bg: c("editorWidget.background", 0x202020ff, 0xf8f8f8ff),
             widget_fg: c("editorWidget.foreground", 0xccccccff, 0x3b3b3bff),
             widget_border: c("editorWidget.border", 0x313131ff, 0xe5e5e5ff),
+            hover_bg: c("editorHoverWidget.background", 0x202020ff, 0xf8f8f8ff),
+            hover_fg: c("editorHoverWidget.foreground", 0xccccccff, 0x3b3b3bff),
+            hover_border: c("editorHoverWidget.border", 0x454545ff, 0xc8c8c8ff),
             overview_border: c("editorOverviewRuler.border", 0x010409ff, 0xe5e5e5ff),
             group_border: c("editorGroup.border", 0xffffff17, 0xe5e5e5ff),
             tabs_bg: c("editorGroupHeader.tabsBackground", 0x181818ff, 0xf8f8f8ff),

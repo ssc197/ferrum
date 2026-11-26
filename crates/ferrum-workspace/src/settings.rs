@@ -140,6 +140,7 @@ pub fn default_settings() -> Value {
         "workbench.iconTheme": null,
         "workbench.sideBar.location": "left",
         "explorer.confirmDelete": true,
+        "workbench.hover.delay": 500,
         "explorer.confirmDragAndDrop": true,
         "window.zoomLevel": 0,
         "terminal.integrated.shell.linux": null,

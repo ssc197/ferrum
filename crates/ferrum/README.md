@@ -35,6 +35,7 @@ latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measur
 | `quick_input/` | Palette, quick open, go to line, theme / language pickers, `open_pick`, `open_prompt`, `QuickMode::Path` (the built-in file dialog) |
 | `dialogs/` | File > Open Folder / Open File / Save As through the system dialog service (`ferrum_platform::dialog`), start folder, answer validation and routing, Save As double-confirmation rule; `simple.rs` is the built-in dialog (fallback, or `files.simpleDialog.enable`) |
 | `explorer.rs`, `output.rs`, `tabs.rs`, `statusbar.rs`, `menu.rs`, `modal.rs`, `notify.rs` | the respective UI parts |
+| `tooltip.rs` | Hover tooltips (see "Tooltips") |
 | `script.rs` | scripted headless mode (screenshots, `dump-state`, assertions) |
 
 ## Seams
@@ -222,6 +223,21 @@ Implement `PanelView` and `self.register_panel_view(Box::new(...))`. Registering
 already toggles the panel to the view with id `terminal`; the Problems command expects
 `workbench.panel.markers`). Keys reach the panel view when `wb.focus == Focus::Panel` and
 no keybinding matched (check `terminalFocus` in your bindings' `when`).
+
+### Tooltips
+`tooltip.rs` is the one hover widget (VS Code's workbench hover): editor tabs (the full path on the
+document's host, e.g. the Linux path in a WSL window; `Untitled-1`), tab close ("Close (Ctrl+F4)")
+and Split Editor buttons, Activity Bar icons ("Explorer (Ctrl+Shift+E)"), Manage, status bar items
+(`StatusItem::tooltip`; shown above the item), the side bar's "Views and More Actions...", the
+Explorer's title buttons and every Explorer row (its full path), the panel's maximize / hide buttons.
+It appears after `workbench.hover.delay` (default 500 ms) through ONE one-shot timer
+(`TIMER_TOOLTIP`) that exists only while the pointer rests on an item with a tooltip. A key press,
+click, scroll, resize, the pointer moving to another item / out of the window, or an open menu or
+dialog hides it; it never takes focus. Colours: `editorHoverWidget.background`,
+`editorHoverWidget.foreground`, `editorHoverWidget.border`. A view gives tooltips for its own items
+by implementing `SidebarView::tooltip_at`. The Explorer draws a file / folder icon after the twistie
+and ends a name that does not fit with an ellipsis (the decoration letter stays right-aligned).
+`dump-state` has `/tooltip` (`shown`, `target`, `armed`) and the Explorer's `rows` geometry.
 
 ### Status bar items
 ```rust
