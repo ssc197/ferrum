@@ -678,6 +678,8 @@ pub fn rescan(wb: &mut Workbench) {
     wb.agent.custom.dirty = false;
     wb.agent.custom.scans += 1;
     refresh_ctx(wb);
+    // the routines and their runs as other windows and the OS scheduler left them
+    crate::routines::load(wb);
     submit(wb, Request::Scan, Tag::Scan);
 }
 
