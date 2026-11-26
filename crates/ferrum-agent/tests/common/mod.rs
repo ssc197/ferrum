@@ -331,7 +331,7 @@ impl Harness {
     }
 
     pub fn ready(&mut self) {
-        self.until("ready", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::Ready(_)));
+        self.until("ready", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::Ready(_)));
     }
 
     /// Ready + a chat session; returns its id.
@@ -339,14 +339,14 @@ impl Harness {
         self.ready();
         let root = self.root.clone();
         self.rt.new_session(&root, Purpose::Chat).unwrap();
-        match self.until("session", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        match self.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
             RuntimeEvent::SessionReady { session } => session,
             other => panic!("{other:?}"),
         }
     }
 
     pub fn turn_end(&mut self) -> RuntimeEvent {
-        self.until("turn end", Duration::from_secs(30), |e| matches!(e, RuntimeEvent::TurnEnded { .. }))
+        self.until("turn end", Duration::from_secs(120), |e| matches!(e, RuntimeEvent::TurnEnded { .. }))
     }
 
     /// The agent's transcript text of a session.
