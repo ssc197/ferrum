@@ -223,8 +223,23 @@ pub fn main() {
                 let turn = json!({ "id": f.turn, "items": [], "status": "inProgress" });
                 f.send(&json!({ "id": id, "result": { "turn": turn } }));
                 f.notify("turn/started", json!({ "threadId": f.thread, "turn": turn }));
-                let steps = turns.get(turn_ix).and_then(Value::as_array).cloned().unwrap_or_default();
-                turn_ix += 1;
+                let input = m.pointer("/params/input/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+                let notes_request = input.starts_with("Write handoff notes");
+                let mut steps = if notes_request {
+                    // Ferrum's handoff-notes request: the script's `"notes"`, no scripted turn used
+                    vec![json!({ "text": script.get("notes").and_then(Value::as_str).unwrap_or("Goal: finish the parser. Next: tests.") })]
+                } else {
+                    let s = turns.get(turn_ix).and_then(Value::as_array).cloned().unwrap_or_default();
+                    turn_ix += 1;
+                    s
+                };
+                // the deterministic token model: the context grows by `per_turn` a turn
+                if let Some(m) = script.get("usage_model") {
+                    let n = |k: &str, d: u64| m.get(k).and_then(Value::as_u64).unwrap_or(d);
+                    let window = n("window", 258_400);
+                    let used = (n("base", 20_000) + n("per_turn", 10_000) * turn_ix as u64).min(window);
+                    steps.push(json!({ "usage": [used, window] }));
+                }
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let mut status = "completed";
                 let mut error = Value::Null;

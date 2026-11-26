@@ -59,7 +59,12 @@ fn every_scope_and_state() {
     assert_eq!(by(&inv, Section::Skills, Scope::User, "pdf").description, "Fill PDF forms");
     assert!(matches!(st(by(&inv, Section::Skills, Scope::Project, "release")), State::Error(e) if e.contains("description")));
     assert_eq!(st(by(&inv, Section::Commands, Scope::Project, "review")), State::Off(OFF_PROJECT_DIRS.into()), "verified: not loaded with --setting-sources user");
-    assert_eq!(st(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md")), State::Off(OFF_PROJECT_MEMORY.into()));
+    // "Load this project's instructions" is on by default in a trusted folder: Ferrum
+    // passes them (Claude Code would not read them under --setting-sources user)
+    assert_eq!(st(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md")), State::Active);
+    let off = LaunchCtx { instructions_off: true, ..ctx.clone() };
+    assert_eq!(state_of(&inv, by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md"), &off), State::Disabled(OFF_INSTRUCTIONS.into()));
+    assert!(matches!(st(by(&inv, Section::Instructions, Scope::Project, "@missing.md")), State::Error(e) if e.contains("does not exist")));
     assert!(!inv.items.iter().any(|i| matches!(st(i), State::Maybe(_))), "nothing is left as May load");
     assert_eq!(by(&inv, Section::Commands, Scope::Project, "git:sync").description, "Sync with upstream");
     assert_eq!(by(&inv, Section::Subagents, Scope::Project, "tester").detail, "model: haiku");

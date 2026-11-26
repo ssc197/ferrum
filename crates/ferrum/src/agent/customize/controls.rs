@@ -65,7 +65,7 @@ pub fn apply_live(wb: &mut Workbench, what: Live) -> usize {
     n
 }
 
-fn next_start_note(wb: &mut Workbench, what: &str) {
+pub(super) fn next_start_note(wb: &mut Workbench, what: &str) {
     wb.notify(Level::Info, &format!("{what} Applies from the next start of a Claude Code chat (Ferrum asks to confirm this folder's configuration again; a running chat keeps what it has)."));
 }
 
@@ -155,9 +155,11 @@ pub fn switch(wb: &mut Workbench, it: &Item, on: bool, here: bool) {
                 set_hook(wb, it, false);
             }
         }
+        // the project's files: the folder's "Load this project's instructions" (all of them)
+        (Agent::Claude, Section::Instructions) if it.scope != Scope::User => super::set_instructions(wb, on),
         (_, Section::Instructions) => wb.notify(
             Level::Info,
-            "Claude Code has no switch for a single instruction file (only --bare / --safe-mode, which turn off much more). Edit or rename the file to change what it says; Ferrum's safe launch already keeps the project's CLAUDE.md out.",
+            "Claude Code has no switch for a single instruction file of your own (only --bare / --safe-mode, which turn off much more). Edit or rename the file to change what it says. The project's files load with \"Load this project's instructions\".",
         ),
     }
 }
@@ -621,6 +623,7 @@ pub fn title_menu(wb: &Workbench) -> Vec<crate::menu::MenuEntry> {
     if wb.workspace.is_some() {
         v.push(MenuEntry::Separator);
         v.push(if off { MenuEntry::item("Turn On Project Customizations", "agentCustomizations.projectOn") } else { MenuEntry::item("Turn Off All Project Customizations", "agentCustomizations.projectOff") });
+        v.push(if launch_ctx(wb).instructions_off { MenuEntry::item("Load This Project's Instructions (CLAUDE.md, rules)", "agentCustomizations.instructionsOn") } else { MenuEntry::item("Do Not Load This Project's Instructions", "agentCustomizations.instructionsOff") });
         v.push(MenuEntry::item("Reset Ferrum's Choices for This Folder", "agentCustomizations.resetFolder"));
     }
     v.push(MenuEntry::Separator);
@@ -679,6 +682,8 @@ pub fn install(wb: &mut Workbench) {
     c.register(Command::new("agentCustomizations.checkUpdates", "Check for Plugin Updates", |wb, _cx, _| check_updates(wb)).category(cat));
     c.register(Command::new("agentCustomizations.projectOff", "Turn Off All Project Customizations", |wb, _cx, _| set_project_off(wb, true)).category(cat));
     c.register(Command::new("agentCustomizations.projectOn", "Turn On Project Customizations", |wb, _cx, _| set_project_off(wb, false)).category(cat));
+    c.register(Command::new("agentCustomizations.instructionsOn", "Load This Project's Instructions (CLAUDE.md, rules)", |wb, _cx, _| super::set_instructions(wb, true)).category(cat));
+    c.register(Command::new("agentCustomizations.instructionsOff", "Do Not Load This Project's Instructions", |wb, _cx, _| super::set_instructions(wb, false)).category(cat));
     c.register(Command::new("agentCustomizations.resetFolder", "Reset Ferrum's Choices for This Folder", |wb, _cx, a| reset_folder(wb, a.get("confirmed").and_then(Value::as_bool) == Some(true))).category(cat));
     c.register(
         Command::new("agentCustomizations.moreActions", "More Actions...", |wb, _cx, a| {

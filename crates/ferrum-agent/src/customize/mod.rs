@@ -18,6 +18,7 @@
 
 pub mod control;
 pub mod frontmatter;
+pub mod instructions;
 pub mod mcp;
 pub mod mcptest;
 pub mod ops;
@@ -328,7 +329,24 @@ pub struct LaunchCtx {
     pub project_off: bool,
     /// The folder is trusted (Restricted Mode: nothing loads, nothing runs).
     pub trusted: bool,
+    /// "Load this project's instructions" turned OFF for this folder (default: on in a
+    /// trusted folder; `folders.<folder>.noInstructions`).
+    pub instructions_off: bool,
 }
+
+impl LaunchCtx {
+    /// Ferrum passes the project's CLAUDE.md / rules / CLAUDE.local.md to Claude Code (the
+    /// safe launch keeps them out otherwise; with project settings on, Claude Code reads
+    /// them itself).
+    pub fn loads_project_instructions(&self) -> bool {
+        self.trusted && !self.claude_project_settings && !self.project_off && !self.instructions_off
+    }
+}
+
+/// Off: the user turned the folder's "Load this project's instructions" off.
+pub const OFF_INSTRUCTIONS: &str = "You turned off \"Load this project's instructions\" for this folder: Ferrum's safe launch keeps the project's CLAUDE.md, .claude/CLAUDE.md, .claude/rules and CLAUDE.local.md out (Claude Code reads them only with the project setting source).";
+/// Off: an import Ferrum does not load (outside the folder).
+pub const OFF_IMPORT_OUTSIDE: &str = "Imported from outside the folder: Ferrum loads only imports inside the folder (Claude Code itself asks before it loads such imports).";
 
 /// What Ferrum computed for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,8 +525,19 @@ pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
         (Agent::Claude, Section::Instructions) => {
             if item.scope == Scope::User || ctx.claude_project_settings {
                 State::Active
+            } else if !ctx.trusted {
+                State::Off(OFF_RESTRICTED.into())
+            } else if ctx.project_off {
+                State::Off(OFF_PROJECT_ALL.into())
+            } else if ctx.instructions_off {
+                State::Disabled(OFF_INSTRUCTIONS.into())
+            } else if inv.root.as_ref().is_some_and(|r| !item.file.starts_with(r)) {
+                State::Off(OFF_IMPORT_OUTSIDE.into())
+            } else if item.diags.iter().any(|d| d.message.contains("does not exist")) {
+                State::Error(item.diags.first().map(|d| d.message.clone()).unwrap_or_default())
             } else {
-                State::Off(OFF_PROJECT_MEMORY.into())
+                // loaded by Ferrum (instructions only; settings, hooks, MCP servers stay off)
+                State::Active
             }
         }
         _ => State::Active,
@@ -607,6 +636,14 @@ pub fn scan(root: Option<&Path>, homes: Option<&Homes>) -> Inventory {
         scan_claude_settings(&mut inv, &r.join(".claude/settings.local.json"), Scope::Local, false);
         for (f, s) in [("CLAUDE.md", Scope::Project), (".claude/CLAUDE.md", Scope::Project), ("CLAUDE.local.md", Scope::Local)] {
             scan_instructions(&mut inv, &r.join(f), Agent::Claude, s, false);
+        }
+        let rd = r.join(".claude/rules");
+        if std::fs::symlink_metadata(&rd).is_ok_and(|m| m.is_dir()) {
+            let mut rules = Vec::new();
+            instructions::rule_files(&rd, 0, &mut rules);
+            for p in rules {
+                scan_instructions(&mut inv, &p, Agent::Claude, Scope::Project, false);
+            }
         }
         scan_instructions(&mut inv, &r.join("AGENTS.md"), Agent::Codex, Scope::Project, false);
         scan_codex_toml(&mut inv, &r.join(".codex/config.toml"), Scope::Project, false);

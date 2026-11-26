@@ -153,6 +153,8 @@ struct Inner {
     /// The `--settings` document of new processes (Ferrum's switches, see
     /// `customize::control`).
     settings: super::launch::McpCell,
+    /// The project's instructions of new processes (`--append-system-prompt-file`).
+    instructions: super::launch::McpCell,
     /// Private launch files written for this connection (removed when it closes).
     private_files: Mutex<Vec<String>>,
 }
@@ -341,6 +343,43 @@ impl Inner {
         args
     }
 
+    /// "Load this project's instructions": the app's document (the project's CLAUDE.md,
+    /// rules, CLAUDE.local.md, computed from the files right before this start) goes in a
+    /// file only this user can read and is passed as `--append-system-prompt-file <file>`
+    /// (instruction text can be long and other users can read command lines). An
+    /// `--append-system-prompt=<text>` of the session is moved into the same file (first),
+    /// so exactly one append source is passed. No document, no flag, or a file that cannot
+    /// be written: the plan stays as it is (the instructions are not loaded).
+    fn instructions_args(&self, mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+        if !lock(&self.bridge).cfg.features.append_system_prompt_file {
+            return args;
+        }
+        let Some(doc) = self.instructions.get().filter(|d| !d.trim().is_empty()) else { return args };
+        let at = args.iter().position(|a| a.to_string_lossy().starts_with("--append-system-prompt="));
+        let mut text = String::new();
+        if let Some(i) = at {
+            text.push_str(args[i].to_string_lossy().trim_start_matches("--append-system-prompt="));
+            text.push_str("\n\n");
+        }
+        text.push_str(&doc);
+        let sid = args.iter().position(|a| a == "--session-id" || a == "--resume").and_then(|j| args.get(j + 1)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name: String = format!("instructions-{sid}.md").chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+        match self.spawner.write_private(&name, &text) {
+            Ok(path) => {
+                if let Some(i) = at {
+                    args.remove(i);
+                }
+                args.extend(["--append-system-prompt-file".into(), path.into_os_string()]);
+                let mut f = lock(&self.private_files);
+                if !f.contains(&name) {
+                    f.push(name);
+                }
+            }
+            Err(e) => log::warn!("claude bridge: the project's instructions could not be passed ({e}); starting without them"),
+        }
+        args
+    }
+
     /// Start one child whose slot is reserved (on the `claude-spawn` thread, no lock held
     /// across the spawn): then the lines that waited for it, then its reader thread.
     fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
@@ -349,7 +388,8 @@ impl Inner {
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
         let a = self.mcp_args(l.args);
-        args.extend(self.settings_args(a));
+        let a = self.settings_args(a);
+        args.extend(self.instructions_args(a));
         let spec = SpawnSpec {
             program: l.program,
             args,
@@ -702,6 +742,7 @@ pub fn transport_with_capture(
     let (spawner, runner) = (cfg.spawner.clone(), cfg.runner.clone());
     let mcp = cfg.mcp.clone();
     let settings = cfg.settings.clone();
+    let instructions = cfg.instructions.clone();
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
@@ -724,6 +765,7 @@ pub fn transport_with_capture(
         spawn_tx: Mutex::new(Some(spawn_tx)),
         mcp,
         settings,
+        instructions,
         private_files: Mutex::new(Vec::new()),
     });
     // Every `claude` is started on this thread: it lives until the client closed and every

@@ -214,6 +214,10 @@ pub enum Request {
     /// `old` and add `def` as `name` (protocol 9). If the add fails, the old definition is
     /// added back, so a failed edit never loses the server.
     McpReplace { agent: Agent, scope: Scope, old: String, old_def: Value, name: String, def: Value },
+    /// The project's instruction document ("Load this project's instructions",
+    /// `instructions::claude_project_instructions` of the channel's folder). An older
+    /// server does not know it: the instructions are then not loaded (stated).
+    ProjectInstructions,
 }
 
 impl Request {
@@ -230,6 +234,7 @@ impl Request {
             Request::Copy { from, to } => json!({"op": "copy", "from": p(from), "to": p(to)}),
             Request::Trash { path } => json!({"op": "trash", "path": p(path)}),
             Request::McpReplace { agent, scope, old, old_def, name, def } => json!({"op": "mcpReplace", "agent": agent.id(), "scope": scope.id(), "old": old, "oldDef": old_def, "name": name, "def": def}),
+            Request::ProjectInstructions => json!({"op": "projectInstructions"}),
         }
     }
 
@@ -246,6 +251,7 @@ impl Request {
             "rename" => Request::Rename { from: pb("from")?, to: pb("to")? },
             "copy" => Request::Copy { from: pb("from")?, to: pb("to")? },
             "trash" => Request::Trash { path: pb("path")? },
+            "projectInstructions" => Request::ProjectInstructions,
             "mcpReplace" => Request::McpReplace {
                 agent: Agent::parse(&s("agent")?)?,
                 scope: Scope::parse(&s("scope")?)?,
@@ -335,6 +341,10 @@ pub fn serve(env: &Env<'_>, req: &Request) -> Value {
             Err(e) => refused(e),
         },
         Request::McpReplace { agent, scope, old, old_def, name, def } => mcp_replace(env, *agent, *scope, old, old_def, name, def),
+        Request::ProjectInstructions => match &env.root {
+            Some(r) => json!({"ok": true, "doc": super::instructions::claude_project_instructions(r).to_json()}),
+            None => refused("no folder"),
+        },
     }
 }
 

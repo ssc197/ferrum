@@ -120,6 +120,9 @@ pub struct ClaudeConfig {
     pub mcp: launch::McpCell,
     /// The `--settings` document of new processes (Ferrum's switches; same cell type).
     pub settings: launch::McpCell,
+    /// The project's instructions of new processes ("Load this project's instructions":
+    /// passed with `--append-system-prompt-file`; `None`: not loaded).
+    pub instructions: launch::McpCell,
 }
 
 impl ClaudeConfig {
@@ -140,6 +143,7 @@ impl ClaudeConfig {
             rules: crate::pathrules::PathRules::Host,
             mcp: launch::McpCell::default(),
             settings: launch::McpCell::default(),
+            instructions: launch::McpCell::default(),
         }
     }
 }
@@ -158,6 +162,8 @@ pub struct ClaudeOptions {
     pub mcp: launch::McpCell,
     /// The `--settings` document of new `claude` processes (the app's switches).
     pub settings: launch::McpCell,
+    /// The project's instruction text of new `claude` processes (the app's source).
+    pub instructions: launch::McpCell,
 }
 
 /// Start a Claude Code connection from the registry's spawn spec for the user's own
@@ -201,6 +207,7 @@ pub fn spawn_on(
     cfg.allow_persistent_rules = opts.allow_persistent_rules;
     cfg.mcp = opts.mcp.clone();
     cfg.settings = opts.settings.clone();
+    cfg.instructions = opts.instructions.clone();
     if let Some(v) = view {
         cfg.file_view = v;
     }
@@ -293,6 +300,8 @@ enum Ctl {
     SetModel { req: Option<Value>, model: String },
     /// A live change from the Agent Customizations view (`_ferrum/customize`).
     Custom { what: &'static str },
+    /// The context meter after a turn (`get_context_usage`).
+    ContextUsage,
 }
 
 #[derive(Debug)]
@@ -364,6 +373,8 @@ struct Sess {
     /// "Always allow" rules of the file-editing tools, kept HERE for this session (never
     /// handed to the CLI): (tool, path pattern). See [`ClaudeBridge::held_allows`].
     held_edits: Vec<(String, Option<String>)>,
+    /// The CLI refused `get_context_usage` once: not asked again (the result's numbers).
+    no_context_usage: bool,
 }
 
 /// A process that switches into an unattended mode this often is stopped: a CLI that
@@ -579,6 +590,23 @@ impl ClaudeBridge {
         format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
     }
 
+    /// The context meter, at the turn boundary only (the CLI's own `result` triggers it; no
+    /// polling): `get_context_usage` with `detail: "summary"` ("answers from the last
+    /// response's usage and local estimates without the per-category token-count calls",
+    /// SDK 0.3.328 types; handled by the 2.1.332 CLI). Its answer replaces the result-based
+    /// numbers (it is measured against the window compaction uses); an error answer (a CLI
+    /// without it) leaves them — and is asked no more for that process.
+    fn ask_context_usage(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
+        let ctl = self.ctl_id();
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let Some(child) = s.child.filter(|_| s.proc == Proc::Ready && !s.no_context_usage) else { return };
+        if s.controls.values().any(|c| matches!(c, Ctl::ContextUsage)) {
+            return;
+        }
+        s.controls.insert(ctl.clone(), Ctl::ContextUsage);
+        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "get_context_usage", "detail": "summary" })) });
+    }
+
     fn ctl_id(&mut self) -> String {
         let n = self.next_ctl;
         self.next_ctl += 1;
@@ -687,7 +715,7 @@ impl ClaudeBridge {
                         && s.queued.is_none()
                         && s.pending_new.is_none()
                         && s.perms.is_empty()
-                        && s.controls.is_empty()
+                        && s.controls.values().all(|c| matches!(c, Ctl::ContextUsage))
                 })
                 .min_by_key(|s| s.last_used)
                 .map(|s| s.id.clone());
@@ -843,6 +871,7 @@ impl ClaudeBridge {
                 danger_noted: false,
                 noted_unknown: false,
                 held_edits: Vec::new(),
+                no_context_usage: false,
             },
         );
         self.spawn(&sid, out);
@@ -1150,7 +1179,13 @@ impl ClaudeBridge {
             "stream_event" => self.cli_stream_event(sid, &v, &mut out),
             "assistant" => self.cli_assistant(sid, &v, &mut out),
             "user" => self.cli_user(sid, &v, &mut out),
-            "result" => self.cli_result(sid, &v, &mut out),
+            "result" => {
+                let had_turn = self.sessions.get(sid).is_some_and(|s| s.turn.is_some());
+                self.cli_result(sid, &v, &mut out);
+                if had_turn {
+                    self.ask_context_usage(sid, &mut out);
+                }
+            }
             // Known and deliberately ignored (auth_status can carry account details).
             "keep_alive" | "auth_status" | "rate_limit_event" | "tool_progress" | "tool_use_summary" | "prompt_suggestion" => {}
             other => {
@@ -1263,6 +1298,15 @@ impl ClaudeBridge {
                     }
                 } else if let Some(id) = req {
                     out.push(rpc_error(&id, code::INTERNAL_ERROR, format!("Claude Code did not switch the model: {}", err())));
+                }
+            }
+            Ctl::ContextUsage => {
+                let body = r.get("response").cloned().unwrap_or(Value::Null);
+                let used = body.get("totalTokens").and_then(Value::as_u64);
+                let size = body.get("rawMaxTokens").and_then(Value::as_u64).or_else(|| body.get("maxTokens").and_then(Value::as_u64)).filter(|n| *n > 0);
+                match (ok, used, size) {
+                    (true, Some(used), Some(size)) => out.push(update(sid, json!({ "sessionUpdate": "usage_update", "used": used, "size": size, "_meta": { "ferrum": { "source": "get_context_usage" } } }))),
+                    _ => s.no_context_usage = true,
                 }
             }
             Ctl::Custom { what } => {

@@ -92,8 +92,13 @@ impl Fake {
                 for part in t.split_inclusive(' ') {
                     self.emit(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":part}},"parent_tool_use_id":null,"session_id":"$SID"}));
                 }
+                let usage = match self.used() {
+                    // the deterministic token model: the context grows by `per_turn` a turn
+                    Some((used, _)) => json!({"input_tokens": used.saturating_sub(5), "cache_read_input_tokens": 0, "output_tokens": 5}),
+                    None => json!({"input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}),
+                };
                 self.emit(json!({"type":"assistant","message":{"id":id,"role":"assistant","content":[{"type":"text","text":t}],
-                    "usage":{"input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"$SID"}));
+                    "usage":usage},"parent_tool_use_id":null,"session_id":"$SID"}));
             } else if let Some(ask) = s.get("ask") {
                 let id = s.get("id").and_then(Value::as_str).unwrap_or("r1").to_string();
                 let list = |k: &str| s.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -153,9 +158,19 @@ impl Fake {
             }
         }
         if !self.result_sent {
+            let window = self.used().map(|u| u.1).unwrap_or(200_000);
             self.emit(json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"","session_id":"$SID",
-                "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"fake-model":{"contextWindow":200000}}}));
+                "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"fake-model":{"contextWindow":window}}}));
         }
+    }
+
+    /// The script's token model (`"usage": {"base", "per_turn", "window"}`): (context used
+    /// after the turns so far, the window). `None`: the old fixed numbers.
+    fn used(&self) -> Option<(u64, u64)> {
+        let u = self.script.get("usage")?;
+        let n = |k: &str, d: u64| u.get(k).and_then(Value::as_u64).unwrap_or(d);
+        let window = n("window", 200_000);
+        Some(((n("base", 20_000) + n("per_turn", 10_000) * self.turn as u64).min(window), window))
     }
 
     fn on_line(&mut self, line: &str) {
@@ -200,6 +215,13 @@ impl Fake {
                             self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"added":names,"removed":[],"errors":{}}}}));
                         }
                     }
+                    // the context meter (the SDK's `get_context_usage`): only with a token model
+                    "get_context_usage" if self.used().is_some() => {
+                        let (used, window) = self.used().unwrap_or((0, 1));
+                        self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
+                            "categories":[],"totalTokens":used,"maxTokens":window,"rawMaxTokens":window,"percentage":used * 100 / window.max(1),
+                            "gridRows":[],"model":"fake-model","memoryFiles":[]}}}));
+                    }
                     "interrupt" => {
                         self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"still_queued":[]}}}));
                         if let Some((w, _rest)) = self.waiting.take() {
@@ -237,6 +259,15 @@ impl Fake {
                     self.steps(s);
                 }
             }
+            "user" if v.pointer("/message/content/0/text").and_then(Value::as_str).is_some_and(|t| t.starts_with("Write handoff notes")) => {
+                // Ferrum's handoff-notes request: answered with the script's `"notes"` (does
+                // not use up a scripted turn); the mode it arrived in is logged
+                let mode = self.mode.clone();
+                self.log(json!({ "notes_request_mode": mode }));
+                self.result_sent = false;
+                let notes = self.script.get("notes").and_then(Value::as_str).unwrap_or("Goal: finish the parser. Decided: keep the lexer. Next: write tests.").to_string();
+                self.steps(vec![json!({ "text": notes })]);
+            }
             "user" => {
                 let key = if self.resumed && self.script.get("resume_turns").is_some() { "resume_turns" } else { "turns" };
                 let turns = self.script.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -261,6 +292,9 @@ const HELP: &str = "Usage: claude [options] [command] [prompt]
 Options:
   --add-dir <directories...>            More directories Claude can access
   --append-system-prompt <prompt>       Add text to the end of the default
+  --bare                                Minimal mode. Explicitly provide context via:
+                                        --system-prompt[-file],
+                                        --append-system-prompt[-file], --add-dir
   --disallowedTools, --disallowed-tools <tools...>
   --include-partial-messages            Include partial message chunks
   --mcp-config <configs...>             Load MCP servers from JSON files or
@@ -370,6 +404,11 @@ pub fn main() {
     if let Some(p) = after("--settings").filter(|s| !s.trim_start().starts_with('{')) {
         let doc: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
         f.log(json!({ "settings_file": doc, "settings_path": p }));
+    }
+    // the appended system prompt (Ferrum's "Load this project's instructions" file): logged
+    if let Some(p) = after("--append-system-prompt-file") {
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        f.log(json!({ "append_system_prompt_file": text, "append_system_prompt_path": p }));
     }
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {

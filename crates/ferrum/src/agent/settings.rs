@@ -27,6 +27,8 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.autoModeAccepted",
     "ferrum.agent.codex.transport",
     "ferrum.agent.mcp",
+    "ferrum.agent.handoff.auto",
+    "ferrum.agent.handoff.confirm",
 ];
 
 /// How following starts in a new window (the chat header toggle changes it per window).
@@ -69,11 +71,32 @@ pub struct AgentSettings {
     pub codex_default_mode: Option<String>,
     /// `ferrum.agent.autoModeAccepted`: the user confirmed the one-time Auto explanation.
     pub auto_mode_accepted: bool,
+    /// `ferrum.agent.handoff.auto`: `"off"` (default, `None`) or a context percentage
+    /// 30-95 at which Ferrum offers (or, with `confirm` false, starts) a handoff.
+    pub handoff_auto: Option<u64>,
+    /// `ferrum.agent.handoff.confirm` (default true): ask before an automatic handoff.
+    pub handoff_confirm: bool,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { enabled: true, default_agent: "claude-code".into(), default_chosen: false, raw: json!({}), follow: FollowDefault::Off, inline_agent: None, codex_transport: None, claude_transport: None, claude_project_settings: false, claude_allow_persistent_rules: false, claude_default_mode: None, codex_default_mode: None, auto_mode_accepted: false }
+        AgentSettings {
+            enabled: true,
+            default_agent: "claude-code".into(),
+            default_chosen: false,
+            raw: json!({}),
+            follow: FollowDefault::Off,
+            inline_agent: None,
+            codex_transport: None,
+            claude_transport: None,
+            claude_project_settings: false,
+            claude_allow_persistent_rules: false,
+            claude_default_mode: None,
+            codex_default_mode: None,
+            auto_mode_accepted: false,
+            handoff_auto: None,
+            handoff_confirm: true,
+        }
     }
 }
 
@@ -104,6 +127,9 @@ impl AgentSettings {
         out.claude_default_mode = short("ferrum.agent.claude.defaultMode");
         out.codex_default_mode = short("ferrum.agent.codex.defaultMode");
         out.auto_mode_accepted = get("ferrum.agent.autoModeAccepted").and_then(|v| v.as_bool()).unwrap_or(false);
+        // a number 30-95 (a string number too); "off" or anything else: off
+        out.handoff_auto = get("ferrum.agent.handoff.auto").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches('%').parse().ok()))).filter(|n| (30..=95).contains(n));
+        out.handoff_confirm = get("ferrum.agent.handoff.confirm").and_then(|v| v.as_bool()).unwrap_or(true);
         out.raw = get("ferrum.agent").unwrap_or_else(|| json!({}));
         out
     }
@@ -149,7 +175,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), settings: Default::default() }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), settings: Default::default(), instructions: Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {

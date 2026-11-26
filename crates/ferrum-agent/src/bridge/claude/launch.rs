@@ -145,6 +145,10 @@ pub struct CliFeatures {
     pub include_partial_messages: bool,
     pub permission_prompts: bool,
     pub append_system_prompt: bool,
+    /// `--append-system-prompt-file <file>`: hidden in `--help` (defined with `.hideHelp()`
+    /// in 2.1.332) but named by the `--bare` description ("--append-system-prompt[-file]");
+    /// how Ferrum passes the project's instructions (a private file, never the command line).
+    pub append_system_prompt_file: bool,
     pub add_dir: bool,
     pub settings: bool,
     /// `--mcp-config` (the MCP servers Ferrum passes with the safe launch).
@@ -240,6 +244,8 @@ impl Default for CliFeatures {
             include_partial_messages: true,
             permission_prompts: false,
             append_system_prompt: true,
+            // not read: not assumed (the project's instructions are then not loaded, stated)
+            append_system_prompt_file: false,
             add_dir: true,
             settings: true,
             mcp_config: true,
@@ -292,6 +298,7 @@ impl CliFeatures {
             include_partial_messages: has("--include-partial-messages"),
             permission_prompts: has("--permission-prompts"),
             append_system_prompt: has("--append-system-prompt"),
+            append_system_prompt_file: has("--append-system-prompt-file") || help.contains("--append-system-prompt-file") || help.contains("--append-system-prompt[-file]"),
             add_dir: has("--add-dir"),
             settings: has("--settings"),
             mcp_config: has("--mcp-config"),
