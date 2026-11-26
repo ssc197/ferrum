@@ -9,6 +9,7 @@
 //! it is visible.
 
 pub mod ask;
+pub mod attach;
 pub mod attribution;
 pub mod chat;
 pub mod chat_layout;
@@ -604,6 +605,11 @@ fn avail_of(d: Detection) -> Avail {
 /// The folder agents work in, as a path of the folder's host (see `hostfs::root`).
 pub(crate) fn root(wb: &Workbench) -> Option<PathBuf> {
     hostfs::root(wb)
+}
+
+/// [`policy_config`] for the chat's attachment rules (`attach`).
+pub(crate) fn policy_config_for(wb: &Workbench, root: &Path) -> PolicyConfig {
+    policy_config(wb, root)
 }
 
 fn policy_config(wb: &Workbench, root: &Path) -> PolicyConfig {

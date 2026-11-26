@@ -283,6 +283,11 @@ impl Cx {
             waker();
         });
     }
+    /// The image on the clipboard, if any (PNG / a Windows DIB as PNG; `clipimage`). Blocks
+    /// for at most [`crate::clipimage::READ_TIMEOUT`]; for a user's paste only.
+    pub fn clipboard_image(&mut self) -> Option<crate::clipimage::ClipImage> {
+        self.clipboard_mut().image()
+    }
     pub fn clipboard_set(&mut self, text: impl Into<String>) {
         self.clipboard_mut().set(text.into());
     }

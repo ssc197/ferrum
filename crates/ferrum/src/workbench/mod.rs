@@ -400,6 +400,10 @@ pub struct Workbench {
     pub last_revert: Value,
     /// A mouse button is believed down (set / cleared at the top of event handling).
     pub mouse_down: bool,
+    /// Where the pointer was last seen (a drop from the system lands there).
+    pub pointer: Option<Point>,
+    /// Files and folders being dragged from the Explorer (a drop on the chat attaches them).
+    pub file_drag: Option<Vec<std::path::PathBuf>>,
     /// Last decoration colour scheme sent to the window.
     pub window_theme_dark: Option<bool>,
     /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
@@ -550,6 +554,8 @@ impl Workbench {
             atomics: Vec::new(),
             last_revert: Value::Null,
             mouse_down: false,
+            pointer: None,
+            file_drag: None,
             window_theme_dark: None,
             redraws: 0,
             wakes: 0,

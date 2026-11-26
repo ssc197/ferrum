@@ -156,6 +156,11 @@ ends normally, and wait (saying why) after an error or Stop. Send Now / Ctrl+Ent
 the message into the running turn (Claude Code: `priority: "next"`; Codex: `turn/steer`),
 or, for an agent without steering, stops the turn and sends it right after.
 
+Explorer (Ctrl+click selects several) or drop them from the system's file manager onto the
+chat; paste an image with Ctrl+V or drop an image file (PNG, JPEG, GIF, WebP, up to 5 MB,
+kept in memory only). Files that look like secrets are refused; files outside the folder
+are marked; in a WSL window `\\wsl.localhost\<distro>\…` paths become the distribution's.
+
 Agent Customizations (Activity Bar, `workbench.view.agentCustomizations`, `agent/customize/`,
 instruction files of Claude Code and Codex in every scope (User, Local, Project) with the
 state Ferrum computes for its own launch (Active; Off with the exact reason; Disabled by

@@ -528,6 +528,17 @@ impl Runner {
                 }
                 self.layout_pass();
             }
+            "clipboard-image" => {
+                // clipboard-image <path> | none: the image on the (in-process) clipboard
+                let img = if rest.trim() == "none" {
+                    None
+                } else {
+                    let p = PathBuf::from(rest.trim());
+                    let mime = crate::agent::attach::image_mime(&p).unwrap_or("application/octet-stream").to_string();
+                    Some(ferrum_gfx::clipimage::ClipImage { mime, bytes: std::fs::read(&p).with_context(|| format!("read {}", p.display()))? })
+                };
+                ferrum_gfx::clipimage::set_local(img);
+            }
             "drop" => {
                 // drop <path>...: files / folders dropped on the window.
                 let paths: Vec<PathBuf> = rest.split_whitespace().map(PathBuf::from).collect();
@@ -1165,6 +1176,7 @@ impl Workbench {
             .collect();
         let mut out = json!({
             "panelViews": panel_views,
+            "rects": { "aux": [self.layout.aux.x, self.layout.aux.y, self.layout.aux.w, self.layout.aux.h], "sidebar": [self.layout.sidebar.x, self.layout.sidebar.y, self.layout.sidebar.w, self.layout.sidebar.h] },
             "active": active,
             "tabs": tabs,
             "activeGroup": self.active_group,

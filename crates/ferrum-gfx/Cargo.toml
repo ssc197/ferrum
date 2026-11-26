@@ -27,6 +27,10 @@ arboard = { version = "3.7", default-features = false }
 [target.'cfg(not(all(unix, not(target_os = "macos"))))'.dependencies]
 arboard = { version = "3.7", default-features = false }
 
+# Images on the clipboard (PNG / CF_DIB): the crate arboard already uses on Windows.
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"
+
 [dev-dependencies]
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 

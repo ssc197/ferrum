@@ -10,6 +10,7 @@
 mod app;
 mod backend;
 mod clipboard;
+pub mod clipimage;
 mod draw;
 pub mod geometry;
 mod headless;

@@ -339,7 +339,7 @@ impl CodexBridge {
             "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             "agentCapabilities": {
                 "loadSession": false,
-                "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true }
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true }
             },
             "agentInfo": { "name": "codex", "title": "Codex", "version": self.version.clone().unwrap_or_default() },
             "authMethods": []
@@ -1394,6 +1394,19 @@ fn tail(s: &str, max: usize) -> String {
 pub fn prompt_input(prompt: Option<&Value>) -> Vec<Value> {
     let mut out = Vec::new();
     for b in prompt.and_then(Value::as_array).map(|a| &a[..a.len().min(crate::protocol::caps::LIST)]).unwrap_or(&[]) {
+        // an image: app-server `UserInput::Image { url }` with a data URL (nothing is written
+        // to disk; codex-cli 0.145.0 schema)
+        if b.get("type").and_then(Value::as_str) == Some("image") {
+            const TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+            let mime = b.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            match b.get("data").and_then(Value::as_str) {
+                Some(d) if TYPES.contains(&mime) && d.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=') => {
+                    out.push(json!({ "type": "image", "url": format!("data:{mime};base64,{d}") }));
+                }
+                _ => out.push(json!({ "type": "text", "text": format!("[an image of type {} was attached but cannot be sent]", mime.chars().take(40).collect::<String>()), "text_elements": [] })),
+            }
+            continue;
+        }
         let text = match b.get("type").and_then(Value::as_str) {
             Some("text") => b.get("text").and_then(Value::as_str).map(str::to_string),
             Some("resource") => {

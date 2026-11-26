@@ -30,6 +30,10 @@ struct InlineEdit {
 
 pub struct Explorer {
     selected: Option<HostPath>,
+    /// More selected items (Ctrl+click), dragged together with `selected`.
+    extra: Vec<HostPath>,
+    /// A left press on a row: where, and its path (a drag starts once the pointer moved).
+    press: Option<(Point, HostPath)>,
     scroll: f32,
     hover: Option<usize>,
     rows_rect: Rect,
@@ -55,6 +59,8 @@ impl Explorer {
     pub fn new() -> Explorer {
         Explorer {
             selected: None,
+            extra: Vec::new(),
+            press: None,
             scroll: 0.0,
             hover: None,
             rows_rect: Rect::ZERO,
@@ -423,8 +429,11 @@ impl SidebarView for Explorer {
     fn dump_state(&self) -> Value {
         json!({
             "selected": self.selected.as_ref().map(|p| p.display()),
+            "multi": self.extra.iter().map(|p| p.display()).collect::<Vec<_>>(),
             "editing": self.edit.as_ref().map(|e| e.input.text().to_string()),
             "scroll": self.scroll,
+            "rowsRect": [self.rows_rect.x, self.rows_rect.y, self.rows_rect.w, self.rows_rect.h],
+            "rowH": self.row_h,
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
         })
     }
@@ -522,7 +531,7 @@ impl SidebarView for Explorer {
                 continue;
             }
             let entry = ws.tree.entry(row.entry_id);
-            let selected = sel_idx == Some(ri);
+            let selected = sel_idx == Some(ri) || (!self.extra.is_empty() && Self::row_path(wb, vi).is_some_and(|(p, _, _)| self.extra.contains(&p)));
             if selected {
                 scene.fill_rect(rr, if focused { th.list_active_bg } else { th.list_inactive_bg });
                 if focused {
@@ -634,6 +643,22 @@ impl SidebarView for Explorer {
                     cx.request_redraw();
                     return true;
                 }
+                // a press on a row that moved: a drag of the selection (onto the chat: it is
+                // attached as context)
+                if let Some((at, p)) = self.press.clone()
+                    && wb.mouse_down
+                    && wb.file_drag.is_none()
+                    && (pos.x - at.x).abs().max((pos.y - at.y).abs()) > 6.0
+                {
+                    let mut items: Vec<HostPath> = if Some(&p) == self.selected.as_ref() || self.extra.contains(&p) {
+                        self.selected.iter().chain(self.extra.iter()).cloned().collect()
+                    } else {
+                        vec![p]
+                    };
+                    items.dedup();
+                    wb.file_drag = Some(items.iter().map(crate::agent::hostfs::agent_path).collect());
+                    cx.request_redraw();
+                }
                 let h = if self.rows_rect.contains(*pos) {
                     Some(((pos.y - self.rows_rect.y + self.scroll) / row_h) as usize)
                 } else {
@@ -651,6 +676,14 @@ impl SidebarView for Explorer {
                 false
             }
             Event::MouseUp { .. } => {
+                self.press = None;
+                if let Some(paths) = wb.file_drag.take() {
+                    if crate::agent::chat::is_drop_target(wb) {
+                        crate::agent::chat::attach_dropped(wb, paths);
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
                 if self.scrollbar.mouse_up() {
                     cx.request_redraw();
                     return true;
@@ -708,13 +741,33 @@ impl SidebarView for Explorer {
                     return true;
                 }
                 let hit = Self::row_path(wb, vi);
+                let ctrl = matches!(ev, Event::MouseDown { mods, .. } if mods.ctrl);
                 match button {
                     MouseButton::Left => {
                         let Some((p, is_dir, _)) = hit else {
                             self.selected = None;
+                            self.extra.clear();
                             cx.request_redraw();
                             return true;
                         };
+                        self.press = Some((*pos, p.clone()));
+                        if ctrl {
+                            // Ctrl+click: add to / remove from the selection (nothing opens)
+                            if self.selected.as_ref() == Some(&p) {
+                                self.selected = self.extra.pop();
+                            } else if let Some(i) = self.extra.iter().position(|x| *x == p) {
+                                self.extra.remove(i);
+                            } else if let Some(s) = self.selected.replace(p) {
+                                self.extra.push(s);
+                            }
+                            cx.request_redraw();
+                            return true;
+                        }
+                        // a plain click on one of several selected items keeps them (a drag
+                        // of all of them may follow)
+                        if !self.extra.contains(&p) && self.selected.as_ref() != Some(&p) {
+                            self.extra.clear();
+                        }
                         self.selected = Some(p.clone());
                         if is_dir {
                             if let Some(ws) = wb.workspace.as_mut() {

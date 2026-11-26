@@ -17,8 +17,12 @@ impl Workbench {
     /// Entry point for every event from the app shell (windowed or scripted).
     pub fn handle_event(&mut self, ev: Event, cx: &mut Cx) {
         match &ev {
-            Event::MouseDown { .. } => self.mouse_down = true,
+            Event::MouseDown { pos, .. } => {
+                self.mouse_down = true;
+                self.pointer = Some(*pos);
+            }
             Event::MouseUp { .. } => self.mouse_down = false,
+            Event::MouseMove { pos, .. } => self.pointer = Some(*pos),
             _ => {}
         }
         match &ev {
@@ -98,6 +102,13 @@ impl Workbench {
                 // (the dialog's answer would apply to a different state).
                 if self.modal.is_some() {
                     self.notify(Level::Info, "Answer the dialog first; the dropped items were not opened.");
+                    cx.request_redraw();
+                    return;
+                }
+                // Dropped on the chat (where the pointer was last seen, or the chat input
+                // has the focus): attached as context, like `@` (`agent::attach`).
+                if crate::agent::chat::is_drop_target(self) {
+                    crate::agent::chat::attach_dropped(self, paths.clone());
                     cx.request_redraw();
                     return;
                 }

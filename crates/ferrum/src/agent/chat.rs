@@ -103,13 +103,19 @@ impl Act {
 }
 
 /// Context attached to the next prompt.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Attachment {
     pub label: String,
     pub path: PathBuf,
     /// 0-based line range of a selection.
     pub lines: Option<Range<u32>>,
     pub text: Option<String>,
+    /// A folder (sent as a reference the agent can read: `@path` / "Referenced file").
+    pub dir: bool,
+    /// Outside the open folder (allowed; the chip says so).
+    pub outside: bool,
+    /// A pasted or dropped image, sent as an image content block (never written to disk).
+    pub image: Option<Arc<super::attach::AttachedImage>>,
 }
 
 use super::chat_layout::MdLayout;
@@ -164,6 +170,8 @@ pub struct ChatView {
     /// The card button a deliberate focus move landed on after that card's input guard
     /// (an allow option takes Enter only then). Cleared whenever the card is re-armed.
     card_moved: Option<Act>,
+    /// Files dragged from the Explorer are over the chat (the drop target is shown).
+    drop_hover: bool,
     /// What each card looked like when last painted (content signature, place on screen):
     /// any change re-arms its input guard.
     card_layout: HashMap<CardId, (u64, [i32; 4])>,
@@ -214,6 +222,7 @@ impl ChatView {
             slash: Default::default(),
             attachments: Vec::new(),
             card_moved: None,
+            drop_hover: false,
             card_layout: HashMap::new(),
             catchup_open: false,
             last_width: 0.0,
@@ -729,7 +738,26 @@ impl SidebarView for ChatView {
         let pending = wb.agent.send.pending_for(&sel).is_some();
         let running = wb.agent.current().is_some_and(|(_, rt, s)| rt.running_turn().is_some_and(|t| t.session == s));
         let lh = (m.ui * 1.45).round();
-        let att_h = if self.attachments.is_empty() { 0.0 } else { m.px(26.0) };
+        // attachment chips, wrapped onto rows: (x offset, row, width)
+        let chip_h = if self.attachments.iter().any(|a| a.image.is_some()) { m.px(40.0) } else { m.px(20.0) };
+        let chips_w = (rect.w - pad * 1.33 - m.px(12.0)).max(m.px(60.0));
+        let mut chip_pos: Vec<(f32, f32, f32)> = Vec::new();
+        {
+            let (mut x, mut row) = (0.0f32, 0.0f32);
+            for a in &self.attachments {
+                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
+                let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) + m.px(4.0) } else { 0.0 };
+                let w = (shape(cx, &label, m.ui_small, th.fg).width() + m.px(26.0) + thumb_w).min(chips_w).max(m.px(40.0));
+                if x > 0.0 && x + w > chips_w {
+                    x = 0.0;
+                    row += 1.0;
+                }
+                chip_pos.push((x, row, w));
+                x += w + m.px(4.0);
+            }
+        }
+        let rows = chip_pos.last().map(|c| c.1 + 1.0).unwrap_or(0.0);
+        let att_h = if self.attachments.is_empty() { 0.0 } else { rows * (chip_h + m.px(4.0)) + m.px(2.0) };
         let ta_h = self.input.height(lh, 0.0) + m.px(10.0);
         let tool_h = m.px(28.0);
         let box_h = att_h + ta_h + tool_h + m.px(4.0);
@@ -738,15 +766,32 @@ impl SidebarView for ChatView {
         scene.border(input_box, 1.0, 4.0, if focused && self.focus.is_none() { th.focus_border } else { th.input_border });
         let mut iy = input_box.y + m.px(4.0);
         if !self.attachments.is_empty() {
-            let mut ax = input_box.x + m.px(6.0);
             for (i, a) in self.attachments.clone().iter().enumerate() {
-                let l = shape(cx, &a.label, m.ui_small, th.fg);
-                let r = Rect::new(ax, iy, l.width() + m.px(26.0), m.px(20.0));
+                let (ox, row, w) = chip_pos[i];
+                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
+                let l = shape(cx, &label, m.ui_small, if a.outside { th.warning_icon } else { th.fg });
+                // an image: its thumbnail (PNG) or a placeholder square, then the name
+                let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) } else { 0.0 };
+                let r = Rect::new(input_box.x + m.px(6.0) + ox, iy + row * (chip_h + m.px(4.0)), w, chip_h);
                 let k = self.push(r, Act::RemoveAttachment(i));
                 scene.fill_rounded(r, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.5 } else { 0.3 }));
-                scene.draw_text_line(&l, Point::new(r.x + m.px(6.0), r.y), r.h);
-                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + m.px(4.0), m.px(12.0), m.px(12.0)), th.icon_fg);
-                ax = r.right() + m.px(4.0);
+                let mut tx = r.x + m.px(6.0);
+                if let Some(img) = &a.image {
+                    let tr = Rect::new(r.x + m.px(2.0), r.y + m.px(2.0), thumb_w, thumb_w);
+                    match &img.thumb {
+                        Some(t) => {
+                            let s = (tr.w / t.width().max(t.height()) as f32).min(1.0);
+                            let (iw, ih) = (t.width() as f32 * s, t.height() as f32 * s);
+                            scene.image(Rect::new(tr.x + (tr.w - iw) * 0.5, tr.y + (tr.h - ih) * 0.5, iw, ih), t);
+                        }
+                        None => scene.fill_rounded(tr, 2.0, th.fg.fade(0.15)),
+                    }
+                    tx = tr.right() + m.px(4.0);
+                }
+                scene.push_clip(Rect::new(tx, r.y, r.right() - m.px(18.0) - tx, r.h));
+                scene.draw_text_line(&l, Point::new(tx, r.y), r.h);
+                scene.pop_clip();
+                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + (r.h - m.px(12.0)) * 0.5, m.px(12.0), m.px(12.0)), th.icon_fg);
             }
             iy += att_h;
         }
@@ -936,6 +981,18 @@ impl SidebarView for ChatView {
             self.focus = None;
             self.input.set_focused(focused);
         }
+        if self.drop_hover && wb.file_drag.is_some() {
+            // VS Code's chat drop target: the view tinted, a dashed-look border, the words
+            let th = &wb.theme;
+            let r = rect.inset(m.px(4.0));
+            scene.fill_rounded(r, 4.0, th.focus_border.fade(0.12));
+            scene.border(r, 2.0, 4.0, th.focus_border);
+            let n = wb.file_drag.as_ref().map(Vec::len).unwrap_or(0);
+            let l = shape(cx, &format!("Drop to attach {} as context", if n == 1 { "1 item".to_string() } else { format!("{n} items") }), m.ui, th.fg);
+            scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y + r.h * 0.5 - m.px(11.0)), m.px(22.0));
+        } else if wb.file_drag.is_none() {
+            self.drop_hover = false;
+        }
         self.mirror(wb, None);
     }
 
@@ -947,6 +1004,12 @@ impl SidebarView for ChatView {
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
                 if h != self.hover {
                     self.hover = h;
+                    cx.request_redraw();
+                }
+                // an Explorer drag over the chat: the drop target shows
+                let over = wb.file_drag.is_some() && wb.layout.aux.contains(*pos);
+                if over != self.drop_hover {
+                    self.drop_hover = over;
                     cx.request_redraw();
                 }
                 false
@@ -1153,6 +1216,11 @@ impl SidebarView for ChatView {
                 }
                 // the input
                 match key {
+                    // an image on the clipboard: an image attachment (text pastes as before)
+                    Key::Char('v') if mods.ctrl && !mods.alt && !mods.shift && self.paste_image(wb, cx) => {
+                        cx.request_redraw();
+                        true
+                    }
                     Key::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
                         submit_from_view_inner(self, wb, cx, None, false);
                         cx.request_redraw();
@@ -1287,6 +1355,36 @@ impl ChatView {
         }
     }
 
+    /// Ctrl+V with an image on the clipboard: an image attachment (`true`); otherwise the
+    /// paste is text, handled by the input as before (`false`).
+    fn paste_image(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        let Some(img) = cx.clipboard_image() else { return false };
+        let n = self.attachments.iter().filter(|a| a.image.is_some()).count() + 1;
+        let ext = super::attach::IMAGE_TYPES.iter().find(|(_, m)| *m == img.mime).map(|(e, _)| *e).unwrap_or("png");
+        match super::attach::image(&format!("Pasted image {n}.{ext}"), &img.mime, img.bytes) {
+            Ok(a) => self.attachments.push(a),
+            Err(e) => super::push_extra(wb, &wb.agent.selected.clone(), Extra::Notice(e)),
+        }
+        true
+    }
+
+    /// Attach dropped / dragged paths (each refused one says why in the chat).
+    pub fn attach_paths(&mut self, wb: &mut Workbench, paths: &[PathBuf]) {
+        let sel = wb.agent.selected.clone();
+        for p in paths.iter().take(64) {
+            match super::attach::dropped(wb, p) {
+                Ok(a) => {
+                    if a.image.is_some() || !self.attachments.iter().any(|x| x.path == a.path && x.lines.is_none() && x.image.is_none()) {
+                        self.attachments.push(a);
+                    }
+                }
+                Err(e) => super::push_extra(wb, &sel, Extra::Notice(e)),
+            }
+        }
+        self.drop_hover = false;
+        wb.agent.chat_dirty = true;
+    }
+
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             Act::NewChat => super::new_chat(wb, cx),
@@ -1362,6 +1460,8 @@ impl ChatView {
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "input": self.input.text(),
+            "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
+            "dropHover": self.drop_hover,
             "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
             "scroll": self.scroll,
             "contentHeight": self.content_h,
@@ -2692,7 +2792,27 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
     v.force_layout = true;
     let embedded = wb.agent.rt(&wb.agent.selected.clone()).and_then(|rt| rt.init()).is_some_and(|i| i.prompt_embedded_context);
     let mut blocks = Vec::new();
+    // images: what the agent said in `initialize`; before it started, the built-in bridges
+    // (both take images) yes, other agents no
+    let sel = wb.agent.selected.clone();
+    let images_ok = match wb.agent.rt(&sel).and_then(|rt| rt.init()) {
+        Some(i) => i.prompt_image,
+        None => wb.agent.entry(&sel).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { .. })),
+    };
     for a in &v.attachments {
+        if let Some(img) = &a.image {
+            if images_ok {
+                blocks.push(json!({"type": "image", "mimeType": img.mime, "data": super::attach::base64(&img.bytes)}));
+            } else {
+                let name = wb.agent.display_name(&wb.agent.selected.clone());
+                blocks.push(json!({"type": "text", "text": format!("[an image ({}) was attached but {name} does not accept images]", a.label)}));
+            }
+            continue;
+        }
+        if a.dir {
+            blocks.push(json!({"type": "resource_link", "uri": format!("file://{}", a.path.display()), "name": a.label}));
+            continue;
+        }
         let uri = format!("file://{}", a.path.display());
         let uri = match &a.lines {
             Some(l) => format!("{uri}#L{}-L{}", l.start + 1, l.end),
@@ -2728,6 +2848,24 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
         }
     }
     cx.request_redraw();
+}
+
+/// Is a drop now aimed at the chat? The pointer is over the chat view (VS Code: drop on
+/// the chat to attach). An unknown pointer position (no pointer event yet) is not.
+pub fn is_drop_target(wb: &Workbench) -> bool {
+    if !super::chat_visible(wb) || super::unavailable(wb).is_some() {
+        return false;
+    }
+    match wb.pointer {
+        Some(p) => wb.layout.aux.contains(p),
+        None => false,
+    }
+}
+
+/// Files / folders dropped on the chat (the system's file manager, Ferrum's Explorer).
+pub fn attach_dropped(wb: &mut Workbench, paths: Vec<PathBuf>) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| v.attach_paths(wb, &paths));
+    wb.agent.focus_input = true;
 }
 
 pub fn submit_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
@@ -2860,7 +2998,7 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
         let label = it.label.clone();
         crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
-                v.attachments.push(Attachment { label, path: p, lines: None, text: None });
+                v.attachments.push(Attachment { label, path: p, ..Default::default() });
             }
         });
         super::open_chat(wb, cx);
@@ -2877,7 +3015,7 @@ pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let (a, z) = (b.row_of(r.start), b.row_of(r.end.max(r.start)));
     let text = if r.is_empty() { None } else { Some(b.slice(r.clone()).into_owned()) };
     let label = format!("{}:{}-{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), a + 1, z + 1);
-    let att = Attachment { label, path, lines: Some(a..z + 1), text };
+    let att = Attachment { label, path, lines: Some(a..z + 1), text, ..Default::default() };
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
     super::open_chat(wb, cx);
 }
