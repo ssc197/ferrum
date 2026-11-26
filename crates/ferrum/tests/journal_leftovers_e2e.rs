@@ -363,7 +363,9 @@ fn failing_rotation_is_told_and_bounded() {
     for _ in 0..200 {
         s.push_str(&format!("type {big}\nkey shift+ctrl+home\nkey backspace\n{FLUSH}\n"));
     }
-    s.push_str("settle\nwait 300\nsettle\nDUMP\ncrash\n");
+    // the failure is told on the UI thread after the journal writer's failed rotation: wait
+    // for that event (not a fixed pause), then let the size settle
+    s.push_str("settle\nwait-for 30000 /notifications contains \"Crash recovery is not available for 'a.txt'\"\nsettle\nDUMP\ncrash\n");
     let (_, _, d) = run(&e, &s, &[&fs]);
     let size: u64 = e.journal_files().iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).sum();
     let total_cap = 16 * (0.01 * 1024.0 * 1024.0) as u64;
