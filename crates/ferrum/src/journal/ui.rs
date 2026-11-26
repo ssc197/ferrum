@@ -462,12 +462,14 @@ fn leftovers_toast(wb: &mut Workbench) {
         } else {
             let text: Vec<String> = remote.iter().map(|(d, n)| remote_pending_line(d, *n)).collect();
             first_recovery_note(wb);
-            wb.toasts.push_keyed("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
+            wb.toasts.push_summary("journal.leftovers", Level::Info, &format!("Unsaved changes from a previous session: {}.", text.join("; ")), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))]);
         }
         return;
     }
     first_recovery_note(wb);
-    wb.toasts.push_keyed("journal.leftovers", Level::Info, &leftovers_message(n), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))], true);
+    // the one place that offers Review… for the leftovers: a summary, kept in view while
+    // per-file notices (a restored file that cannot be reached, …) come and go
+    wb.toasts.push_summary("journal.leftovers", Level::Info, &leftovers_message(n), vec![ToastAction::new("Review…", "ferrum.journal.review", json!({}))]);
 }
 
 fn when(ms: u64) -> String {

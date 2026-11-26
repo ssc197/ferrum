@@ -1471,11 +1471,11 @@ impl Workbench {
         let about = ev.doc();
         self.handle_doc_event_inner(ev, cx);
         // The "changed on disk" notification lives exactly as long as that state.
-        if !self.toasts.list.is_empty() && !self.docs.get(about).is_some_and(|d| d.conflict) {
+        if !self.toasts.is_empty() && !self.docs.get(about).is_some_and(|d| d.conflict) {
             self.toasts.dismiss_key(&format!("disk.changed.{about}"));
         }
         // ... and the "could not re-read" one as long as the re-read is owed.
-        if !self.toasts.list.is_empty() && self.docs.reread_failure(about).is_none() {
+        if !self.toasts.is_empty() && self.docs.reread_failure(about).is_none() {
             self.toasts.dismiss_key(&format!("disk.reread.{about}"));
         }
     }
@@ -1805,12 +1805,19 @@ impl Workbench {
                 }
             }
         }
+        // (VS Code's bell: the count of notifications not in view)
+        let hidden = self.toasts.hidden_count();
+        let tip = match hidden {
+            0 if self.toasts.list.is_empty() => "No Notifications".to_string(),
+            0 => "Clear All Notifications".to_string(),
+            n => format!("{n} More Notification{} (Clear All Notifications)", if n == 1 { "" } else { "s" }),
+        };
         self.status.set(
-            StatusItem::new("status.notifications", "")
+            StatusItem::new("status.notifications", if hidden > 0 { hidden.to_string() } else { String::new() })
                 .right(-1000)
                 .icon(crate::icons::Icon::Bell)
                 .command("notifications.clearAll")
-                .tooltip(if self.toasts.list.is_empty() { "No Notifications" } else { "Clear All Notifications" }),
+                .tooltip(&tip),
         );
         crate::scm::decorate_status(self);
         crate::trust::decorate_status(self);
