@@ -1467,7 +1467,7 @@ impl Workbench {
         redraw
     }
 
-    fn handle_doc_event(&mut self, ev: StoreEvent, cx: &mut Cx) {
+    pub(crate) fn handle_doc_event(&mut self, ev: StoreEvent, cx: &mut Cx) {
         let about = ev.doc();
         self.handle_doc_event_inner(ev, cx);
         // The "changed on disk" notification lives exactly as long as that state.
@@ -1539,15 +1539,22 @@ impl Workbench {
                     }
                     return;
                 }
+                // A change that may be an agent's is judged once the agent's messages sent
+                // before the write are in (the watermark, `agent::attribution`): until then
+                // the reload waits (bounded) and is handled again from here when released.
+                if !revert {
+                    crate::agent::attribution::remote_reload(self, doc);
+                    if crate::agent::attribution::must_hold(self, doc) {
+                        crate::agent::attribution::hold(self, StoreEvent::Reloaded { doc, new, ident, revert, at, stamp });
+                        return;
+                    }
+                }
                 if let Some(d) = self.docs.get_mut(doc) {
                     d.disk_ident = ident;
                 }
                 let why = if revert { crate::journal::ReloadWhy::Revert { at } } else { crate::journal::ReloadWhy::External };
                 // A file an agent wrote itself during its turn: the reload is the agent's
                 // edit (its author and turn group), through the same edit path.
-                if !revert {
-                    crate::agent::attribution::remote_reload(self, doc);
-                }
                 match crate::agent::reload_context(self, doc, &new) {
                     Some(token) => {
                         let ctx = token.ctx;
