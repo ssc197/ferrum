@@ -593,7 +593,7 @@ mod remote {
         let r = run_remote(&e, &format!(
             "wait-for 30000 {SYNC} == \"0\u{2193} 1\u{2191}\"\n\
              cmd git.fetch\nwait-for 30000 {SYNC} == \"2\u{2193} 1\u{2191}\"\n\
-             cmd git.sync\nassert-state /modal/message \"This action will pull and push commits from and to 'origin/main'.\"\n\
+             cmd git.sync\nwait-for 30000 /modal/message == \"This action will pull and push commits from and to 'origin/main'.\"\n\
              key left\nkey left\nkey enter\n\
              wait-for 30000 /scm/sync/last/op == \"Sync {{ rebase: false }}\"\nwait-for 30000 {SYNC} == \"\"\nsettle"
         ));
