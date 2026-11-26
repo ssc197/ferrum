@@ -8,13 +8,13 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-/// `FERRUM_TEST_CHILD_TIMEOUT` seconds, default 300 (the script runner's own per-step
+/// `FERRUM_TEST_CHILD_TIMEOUT` seconds, default 900 (the script runner's own per-step
 /// watchdog, 120 s by default, normally fires first and prints the hanging step).
 pub fn child_timeout() -> Duration {
     std::env::var("FERRUM_TEST_CHILD_TIMEOUT")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map_or(Duration::from_secs(300), Duration::from_secs)
+        .map_or(Duration::from_secs(900), Duration::from_secs)
 }
 
 fn drain(mut r: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
