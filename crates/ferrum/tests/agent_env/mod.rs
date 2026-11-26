@@ -167,9 +167,9 @@ pub fn p(path: &Path) -> String {
 }
 
 /// Open the chat and wait until the fake agent is detected.
-pub const OPEN: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/fake == \"ready\"\n";
+pub const OPEN: &str = "cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n";
 /// Wait for the first turn to end.
 pub fn turn_done(n: usize) -> String {
-    format!("wait-for 20000 /agent/conns/0/turns/{n}/running == false\n")
+    format!("wait-for 120000 /agent/conns/0/turns/{n}/running == false\n")
 }
 

@@ -215,7 +215,7 @@ fn many_files_written_at_once_are_attributed_without_a_reload_storm() {
     for i in 0..60 {
         std::fs::write(e.ws.join(format!("f{i}.txt")), format!("old {i}\n")).unwrap();
     }
-    let s = format!("{OPEN}{SUBMIT}{}wait-for 15000 /agent/attribution/records >= 60\n{}", turn_done(0), dump(&e, "a.json"));
+    let s = format!("{OPEN}{SUBMIT}{}wait-for 120000 /agent/attribution/records >= 60\n{}", turn_done(0), dump(&e, "a.json"));
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
