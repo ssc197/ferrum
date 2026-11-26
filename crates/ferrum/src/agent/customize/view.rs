@@ -70,6 +70,8 @@ enum Hit {
     FormCancel,
     VarReveal(usize),
     VarRemove(usize),
+    /// A hit of the Routines sections (an index into `CustomView::rhits`).
+    R(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +81,8 @@ enum Row {
     /// The reason / test result under the selected item.
     Detail(String, Color),
     Empty(&'static str),
+    /// A row of the Routines sections (`crate::routines::view`).
+    R(crate::routines::view::RRow),
 }
 
 pub struct CustomView {
@@ -103,6 +107,9 @@ pub struct CustomView {
     focused: bool,
     /// Characters of a detail line (wrapping the reason under the selected item).
     wrap_chars: usize,
+    /// The Routines sections' hits of the last paint, and their collapsed sections.
+    rhits: Vec<crate::routines::view::RHit>,
+    rcollapsed: Vec<crate::routines::view::RSec>,
 }
 
 impl CustomView {
@@ -127,6 +134,8 @@ impl CustomView {
             order: Vec::new(),
             focused: false,
             wrap_chars: 40,
+            rhits: Vec::new(),
+            rcollapsed: Vec::new(),
         }
     }
 
@@ -228,6 +237,7 @@ impl CustomView {
                 }
             }
         }
+        out.extend(crate::routines::view::rows(wb, &self.rcollapsed, self.selected.as_deref(), self.wrap_chars.max(10)).into_iter().map(Row::R));
         // detail lines wrap (by characters: no text shaping here)
         let n = self.wrap_chars.max(10);
         let mut wrapped = Vec::with_capacity(out.len());
@@ -591,9 +601,11 @@ impl SidebarView for CustomView {
             .filter_map(|(i, r)| match r {
                 Row::Header(s, _) => Some(Hit::Header(*s)),
                 Row::Item(..) => Some(Hit::Row(i)),
+                Row::R(x) if x.key().is_some() => Some(Hit::Row(i)),
                 _ => None,
             })
             .collect();
+        self.rhits.clear();
         let n = rows.len();
         let content_h = n as f32 * row_h;
         self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
@@ -641,6 +653,18 @@ impl SidebarView for CustomView {
                 }
                 Row::Detail(t, col) => {
                     shape_clip(scene, cx, t, m.ui_small, *col, Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
+                }
+                Row::R(x) => {
+                    let hover = match self.hover {
+                        Some(Hit::R(i)) => self.rhits.get(i as usize).cloned(),
+                        _ => None,
+                    };
+                    let sel = x.key().is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
+                    let collapsed = matches!(x, crate::routines::view::RRow::Header(s, _) if self.rcollapsed.contains(s));
+                    for (r, h) in crate::routines::view::paint_row(wb, scene, cx, x, rr, hover.as_ref(), sel, focused && self.focus.is_none(), collapsed) {
+                        self.hits.push((r, Hit::R(self.rhits.len() as u16)));
+                        self.rhits.push(h);
+                    }
                 }
                 Row::Item(it, stt) => {
                     let key = it.key();
@@ -814,7 +838,11 @@ impl SidebarView for CustomView {
                     }
                     Key::Enter => {
                         if let Some(k) = self.selected.clone() {
-                            wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                            if let Some(id) = k.strip_prefix("routine:") {
+                                wb.run_command(cx, "routines.edit", &json!({"id": id}));
+                            } else if !k.starts_with("cloud:") && !k.starts_with("claudeai:") {
+                                wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
+                            }
                         }
                     }
                     _ => return false,
@@ -825,7 +853,7 @@ impl SidebarView for CustomView {
             Event::MouseMove { pos, .. } => {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
                 let h = match h {
-                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) if !self.list_rect.contains(*pos) => None,
+                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) if !self.list_rect.contains(*pos) => None,
                     other => other,
                 };
                 if h != self.hover {
@@ -846,7 +874,18 @@ impl SidebarView for CustomView {
                 true
             }
             Event::MouseDown { button, pos, click_count, .. } => {
-                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                if *button == MouseButton::Right
+                    && let Some(Hit::R(i)) = hit
+                {
+                    if let Some(crate::routines::view::RHit::Row(k) | crate::routines::view::RHit::Act(k, _)) = self.rhits.get(i as usize).cloned() {
+                        self.selected = Some(k.clone());
+                        let menu = crate::routines::view::context_menu(wb, &k);
+                        wb.open_context_menu(*pos, menu);
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 if *button == MouseButton::Right {
                     if let Some(Hit::Row(r) | Hit::RowAct(r, _) | Hit::Toggle(r)) = hit
                         && let Some((it, st)) = self.row_item(wb, r)
@@ -915,7 +954,11 @@ impl CustomView {
     }
 
     fn row_key(&self, wb: &Workbench, r: usize) -> Option<String> {
-        self.row_item(wb, r).map(|(i, _)| i.key())
+        match self.build_rows(wb).into_iter().nth(r)? {
+            Row::Item(i, _) => Some(i.key()),
+            Row::R(x) => x.key(),
+            _ => None,
+        }
     }
 
     fn click(&mut self, wb: &mut Workbench, cx: &mut Cx, h: Hit, pos: Point, clicks: u32) {
@@ -992,6 +1035,11 @@ impl CustomView {
                 wb.run_command(cx, "agentCustomizations.form.set", &a);
             }
             Hit::Field(_) => {}
+            Hit::R(i) => {
+                if let Some(h) = self.rhits.get(i as usize).cloned() {
+                    crate::routines::view::click(wb, cx, &h, pos, clicks, &mut self.selected, &mut self.rcollapsed);
+                }
+            }
         }
     }
 

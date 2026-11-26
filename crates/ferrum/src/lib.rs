@@ -22,6 +22,7 @@ pub mod notify;
 pub mod output;
 pub mod pathfmt;
 pub mod quick_input;
+pub mod routines;
 pub mod scm;
 pub mod search_view;
 pub mod script;

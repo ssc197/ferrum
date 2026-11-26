@@ -291,6 +291,7 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             };
             msg::AgentCustomizeDone { id: q.id, json: answer.to_string() }.into()
         }
+        Msg::AgentRoutine(q) => msg::AgentRoutineDone { id: q.id, json: routine(sh, &q.json).to_string() }.into(),
         Msg::AgentRead(q) => {
             // only inside this channel's folder, whatever roots the client names: every root
             // by its REAL path (a link inside the folder pointing out is not a root), and the
@@ -321,6 +322,62 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             None => msg::Error { id: 0, code: code::INVALID, message: "not a request".into() }.into(),
         },
     }
+}
+
+/// A routine run of a WSL window (protocol 10): in THIS channel's folder only, with this
+/// server's trust flag, program policy, environment rules and gate check; the run itself
+/// is `ferrum_agent::routines::run` (every permission request denied, the routine's
+/// unattended mode only).
+fn routine(sh: &HostShared, json: &str) -> serde_json::Value {
+    use ferrum_agent::routines::run;
+    let fail = |why: String| run::outcome_to_json(&run::RunOutcome { status: Some(ferrum_agent::routines::store::RunStatus::Failed), transcript: format!("Not run: {why}\n"), reason: Some(why), ..Default::default() });
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return fail("refused: not a routine request".into()) };
+    let r = match ferrum_agent::routines::Routine::from_json(&v["routine"]) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("refused: {e}")),
+    };
+    // the channel's folder, never another
+    match std::fs::canonicalize(&r.folder) {
+        Ok(c) if c == sh.root => {}
+        _ => return fail(format!("refused: {} is not this window's folder", r.folder)),
+    }
+    let name = match r.agent {
+        ferrum_agent::routines::AgentKind::Claude => "claude",
+        ferrum_agent::routines::AgentKind::Codex => "codex",
+    };
+    let found = match resolve_program(&AgentProgramW { name: name.to_string(), user_defined: false }, std::slice::from_ref(&sh.root)) {
+        Ok(f) => f,
+        Err((_, e)) => return fail(e),
+    };
+    let (program, pre) = found.launch.split_first().expect("launch is never empty");
+    let spawn = SpawnSpec {
+        program: PathBuf::from(program),
+        args: pre.to_vec(),
+        env: EnvSpec { inherit: true, set: agent_env(&[]).into_iter().map(|(k, v)| (k.into(), v.into())).collect(), remove: vec![] },
+        cwd: sh.root.clone(),
+        target: SpawnTarget::Local,
+        reaper: std::env::current_exe().ok(),
+    };
+    let mut options = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let lim = &v["limits"];
+    options.claude.limits.user_settings_only = lim.get("userSettingsOnly").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    options.claude.limits.no_hooks = lim.get("noHooks").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let spec = run::RunSpec {
+        bridge: match r.agent {
+            ferrum_agent::routines::AgentKind::Claude => ferrum_agent::bridge::BridgeKind::Claude,
+            ferrum_agent::routines::AgentKind::Codex => ferrum_agent::bridge::BridgeKind::Codex,
+        },
+        root: sh.root.clone(),
+        trusted: sh.trusted,
+        spawn,
+        options,
+        profile: LaunchProfile { tag: v.get("profile").and_then(serde_json::Value::as_str).unwrap_or("").to_string() },
+        accepted: v.get("accepted").and_then(serde_json::Value::as_str).map(str::to_string),
+        policy: ferrum_agent::policy::PolicyConfig { trusted: sh.trusted, roots: vec![sh.root.clone()], editor_dirs: vec![home().join(".ferrum-server")], home: Some(home()), ..Default::default() },
+        deadline: run::DEFAULT_DEADLINE,
+        routine: r,
+    };
+    run::outcome_to_json(&run::run(spec, &AtomicBool::new(false)))
 }
 
 /// The Agent Customizations view's requests, with this server's program policy and the

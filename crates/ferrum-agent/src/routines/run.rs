@@ -423,3 +423,29 @@ fn cloud_exec(spec: &RunSpec, env: &str, branch: Option<&str>, attempts: u32, ca
     let task = super::cloud::parse_exec(&stdout);
     RunOutcome { status: Some(RunStatus::Completed), reason: task.as_ref().map(|id| format!("Submitted to Codex Cloud as {id}")), transcript: t, cloud_task: task, ..Default::default() }
 }
+
+/// The outcome as JSON (the Ferrum server answers a WSL window's run with it).
+pub fn outcome_to_json(o: &RunOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "status": o.status.map(RunStatus::id), "reason": o.reason, "transcript": o.transcript, "denied": o.denied,
+        "files": o.files.iter().map(|f| serde_json::json!({"path": f.path, "kind": f.kind})).collect::<Vec<_>>(),
+        "contents": o.contents.iter().map(FileContent::to_json).collect::<Vec<_>>(),
+        "usage": o.usage.map(|(i, u)| serde_json::json!([i, u])), "cloudTask": o.cloud_task,
+    })
+}
+
+/// [`outcome_to_json`] read back (anything missing: a failed run saying so).
+pub fn outcome_from_json(v: &serde_json::Value) -> RunOutcome {
+    use serde_json::Value;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    RunOutcome {
+        status: Some(s("status").map(|x| RunStatus::from_id(&x)).unwrap_or(RunStatus::Failed)),
+        reason: s("reason").or_else(|| v.get("status").is_none().then(|| "The Ferrum server did not answer with a run.".to_string())),
+        transcript: s("transcript").unwrap_or_default(),
+        denied: v.get("denied").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+        files: v.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(|f| Some(FileSummary { path: f.get("path")?.as_str()?.into(), kind: f.get("kind")?.as_str()?.into() })).collect()).unwrap_or_default(),
+        contents: v.get("contents").and_then(Value::as_array).map(|a| a.iter().filter_map(FileContent::from_json).collect()).unwrap_or_default(),
+        usage: v.get("usage").and_then(Value::as_array).and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?))),
+        cloud_task: s("cloudTask"),
+    }
+}

@@ -276,6 +276,8 @@ pub struct Custom {
     pub started: Option<LaunchCtx>,
     /// Live changes sent to running Claude Code processes (tests, diagnostics).
     pub live_sent: u64,
+    /// The Routines sections (`crate::routines`).
+    pub routines: crate::routines::Routines,
 }
 
 struct PendingEdit {
@@ -318,6 +320,7 @@ impl Default for Custom {
             published: BTreeSet::new(),
             started: None,
             live_sent: 0,
+            routines: Default::default(),
         }
     }
 }
@@ -345,8 +348,13 @@ fn setting(wb: &Workbench) -> Value {
 /// {server: hash}}, "disabled": [key], "userHooks": {slot: hash}, "folders": {folder:
 /// {"disabled": [key], "hooks": {slot: hash}, "plugins": {id: bool}, "off": bool}}}`.
 pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
-    let s = setting(wb);
-    let root = root_key(wb);
+    launch_ctx_from(&setting(wb), root_key(wb).as_deref(), wb.agent.settings.claude_project_settings, wb.workspace.is_none() || wb.is_trusted())
+}
+
+/// [`launch_ctx`] from the `ferrum.agent.mcp` value and the folder's key (also the headless
+/// routine runs).
+pub fn launch_ctx_from(s: &Value, root: Option<&str>, claude_project_settings: bool, trusted: bool) -> LaunchCtx {
+    let root = root.map(str::to_string);
     let enabled = root
         .as_ref()
         .and_then(|k| s.get("enabled").and_then(|e| e.get(k)).and_then(Value::as_object).cloned())
@@ -358,14 +366,14 @@ pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
     let mut hooks = map(s.get("userHooks"));
     hooks.extend(map(folder.get("hooks")));
     LaunchCtx {
-        claude_project_settings: wb.agent.settings.claude_project_settings,
+        claude_project_settings,
         enabled,
         disabled: strings(s.get("disabled")),
         folder_disabled: strings(folder.get("disabled")),
         hooks,
         plugins: folder.get("plugins").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()).unwrap_or_default(),
         project_off: folder.get("off").and_then(Value::as_bool).unwrap_or(false),
-        trusted: wb.workspace.is_none() || wb.is_trusted(),
+        trusted,
     }
 }
 
@@ -462,7 +470,11 @@ pub fn set_disabled(wb: &mut Workbench, key: &str, off: bool, here: bool) -> boo
 /// turned on for this folder, and ` sw=<digest>` of every other switch (hooks turned on,
 /// items turned off, plugins per folder, the folder's master switch). Empty when none.
 pub fn gate_tag(wb: &Workbench) -> String {
-    let ctx = launch_ctx(wb);
+    gate_tag_of(&launch_ctx(wb))
+}
+
+/// [`gate_tag`] of given choices.
+pub fn gate_tag_of(ctx: &LaunchCtx) -> String {
     let mut tag = String::new();
     if !ctx.enabled.is_empty() && !ctx.claude_project_settings {
         let s: Vec<String> = ctx.enabled.iter().map(|(n, h)| format!("{n}={h}")).collect();
@@ -693,7 +705,7 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
 
 /// Answers of background requests; a dirty view rescans when visible. Returns: redraw.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    let mut redraw = false;
+    let mut redraw = crate::routines::on_wake(wb, cx);
     while let Ok(d) = wb.agent.custom.rx.try_recv() {
         redraw = true;
         done(wb, cx, d);
@@ -1553,6 +1565,7 @@ fn add_marketplace(wb: &mut Workbench, args: &Value) {
 /// Register the view and its commands.
 pub fn install(wb: &mut Workbench) {
     wb.register_sidebar_view(Box::new(view::CustomView::new()));
+    crate::routines::install(wb);
     use crate::commands::Command;
     let c = &mut wb.commands;
     c.register(Command::new(VIEW_ID, "Show Agent Customizations", |wb, cx, _| show_view(wb, cx)).category("View"));
@@ -1714,6 +1727,6 @@ pub fn dump(wb: &Workbench) -> Value {
         "problems": c.inv.as_ref().map(|i| i.problems.iter().map(|(p, w)| json!([p.to_string_lossy(), w])).collect::<Vec<_>>()),
         "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
-        "pendingEdits": c.pending_edits.len(),
+        "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb),
     })
 }

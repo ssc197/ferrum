@@ -313,6 +313,18 @@ pub fn main() {
         ["mcp", ..] | ["plugin", ..] => {
             std::process::exit(cli::run(&argv0, &a));
         }
+        ["-p", ..] if after("--output-format").as_deref() == Some("json") => {
+            // print mode (the Claude Code routines Refresh): argv and cwd to
+            // `<argv0>.print.log`, the script's `"print"` text (else an empty list) as the
+            // `--output-format json` result
+            let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{argv0}.print.log")) {
+                let _ = writeln!(f, "{}", json!({"argv": args, "cwd": cwd}));
+            }
+            let result = script.get("print").and_then(Value::as_str).unwrap_or("[]");
+            println!("{}", json!({"type": "result", "subtype": "success", "is_error": false, "result": result, "total_cost_usd": 0.004}));
+            return;
+        }
         _ => {}
     }
     let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));

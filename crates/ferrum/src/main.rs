@@ -29,6 +29,15 @@ fn main() {
         if argv.get(1).is_some_and(|a| a == ferrum_agent::transport::REAPER_ARG) {
             ferrum_agent::transport::reaper_main(&argv[2..]);
         }
+        // `ferrum --run-routine <id>`: run one routine headlessly and exit (the OS scheduler
+        // and the window start it; `ferrum::routines::headless`).
+        if argv.get(1).is_some_and(|a| a == ferrum::routines::headless::ARG) {
+            #[cfg(windows)]
+            ferrum_platform::console::attach_parent_console();
+            applog::init(true);
+            let args: Vec<String> = argv[2..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            std::process::exit(ferrum::routines::headless::main(&args));
+        }
     }
     let started = std::time::Instant::now();
     // A file-size limit (`ulimit -f`) must surface as EFBIG (a journal write error the user
