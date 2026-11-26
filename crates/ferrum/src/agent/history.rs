@@ -67,12 +67,12 @@ struct Gather {
     codex: Option<Listing>,
 }
 
-/// An extension request of ours on an agent's connection.
+/// An extension request of ours on the Codex connection.
 #[derive(Clone, Debug)]
 enum Ext {
-    CodexList { generation: u64 },
-    CodexRead { pick: Summary, reopen: bool, resume: bool },
-    CodexDelete { id: String },
+    List { generation: u64 },
+    Read { pick: Summary, reopen: bool, resume: bool },
+    Delete { id: String },
 }
 
 pub struct History {
@@ -249,7 +249,7 @@ fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
     }
     wb.agent.history.generation += 1;
     let generation = wb.agent.history.generation;
-    let codex = if codex_ready(wb) && codex_request(wb, json!({"op": "list", "cwd": folder(wb).map(|f| f.1).unwrap_or_default()}), Ext::CodexList { generation }) {
+    let codex = if codex_ready(wb) && codex_request(wb, json!({"op": "list", "cwd": folder(wb).map(|f| f.1).unwrap_or_default()}), Ext::List { generation }) {
         None
     } else {
         // Codex is not running: Ferrum's own entries of its chats are listed
@@ -437,7 +437,7 @@ fn load(wb: &mut Workbench, s: Summary, reopen: bool) {
         }
         h::CODEX if codex_ready(wb) => {
             let cwd = folder(wb).map(|f| f.1).unwrap_or_default();
-            if !codex_request(wb, json!({"op": "read", "sessionId": s.id, "cwd": cwd}), Ext::CodexRead { pick: s.clone(), reopen, resume: false }) {
+            if !codex_request(wb, json!({"op": "read", "sessionId": s.id, "cwd": cwd}), Ext::Read { pick: s.clone(), reopen, resume: false }) {
                 show_restored(wb, s, Transcript::default(), true, reopen);
             }
         }
@@ -502,7 +502,7 @@ pub fn open_session(wb: &mut Workbench, id: &str, root: &Path, purpose: Purpose)
         // read the Codex transcript first (Codex runs now), then resume
         let pick = Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), ..Default::default() };
         let cwd = root.to_string_lossy().into_owned();
-        if codex_request(wb, json!({"op": "read", "sessionId": pick.id, "cwd": cwd}), Ext::CodexRead { pick, reopen: false, resume: true }) {
+        if codex_request(wb, json!({"op": "read", "sessionId": pick.id, "cwd": cwd}), Ext::Read { pick, reopen: false, resume: true }) {
             return Ok(());
         }
     }
@@ -575,7 +575,7 @@ pub fn ext_done(wb: &mut Workbench, agent: &str, req: i64, result: Result<Value,
     let Some(pos) = wb.agent.history.ext.iter().position(|(a, r, _)| a == agent && *r == req) else { return };
     let (_, _, what) = wb.agent.history.ext.remove(pos);
     match what {
-        Ext::CodexList { generation } => {
+        Ext::List { generation } => {
             let l = match result {
                 Ok(v) => Listing::from_json(&v),
                 Err(e) => Listing { items: Vec::new(), notes: vec![format!("Codex did not list its chats: {e}")] },
@@ -585,7 +585,7 @@ pub fn ext_done(wb: &mut Workbench, agent: &str, req: i64, result: Result<Value,
             }
             gather_done(wb);
         }
-        Ext::CodexRead { pick, reopen, resume } => {
+        Ext::Read { pick, reopen, resume } => {
             let t = result.map(|v| Transcript::from_json(&v));
             if resume {
                 // fill the shown chat, then resume it (a failed read still resumes: Codex keeps
@@ -613,7 +613,7 @@ pub fn ext_done(wb: &mut Workbench, agent: &str, req: i64, result: Result<Value,
                 Err(_) => {}
             }
         }
-        Ext::CodexDelete { id } => match result {
+        Ext::Delete { id } => match result {
             Ok(_) => wb.notify(Level::Info, "The chat was deleted in Codex."),
             Err(e) => wb.notify(Level::Warning, &format!("Codex did not delete the chat {id}: {e}")),
         },
@@ -721,7 +721,7 @@ pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
         }
         h::CODEX => {
             let id = s.id.clone();
-            if !codex_request(wb, json!({"op": "delete", "sessionId": id}), Ext::CodexDelete { id: id.clone() }) {
+            if !codex_request(wb, json!({"op": "delete", "sessionId": id}), Ext::Delete { id: id.clone() }) {
                 wb.notify(Level::Warning, "Codex is not running: the chat was removed from the list only.");
             }
         }

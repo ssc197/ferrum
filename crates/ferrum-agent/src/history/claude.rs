@@ -140,12 +140,12 @@ fn note_line(f: &mut Facts, v: &Value, folder: &str) {
         return;
     }
     f.parsed += 1;
-    if let Some(c) = v.get("cwd").and_then(Value::as_str) {
-        if f.cwd.is_none() {
-            f.cwd = Some(c.to_string());
-            if c != folder {
-                f.other_folder = true;
-            }
+    if let Some(c) = v.get("cwd").and_then(Value::as_str)
+        && f.cwd.is_none()
+    {
+        f.cwd = Some(c.to_string());
+        if c != folder {
+            f.other_folder = true;
         }
     }
     if f.first_ms.is_none() {
