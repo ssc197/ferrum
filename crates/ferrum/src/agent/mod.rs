@@ -1487,6 +1487,11 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     if wb.agent.attribution.has_pending() && attribution::process(wb) {
         wb.agent.want_work_timer = true;
     }
+    // reloads that waited for the agent's messages (the watermark): applied now
+    for ev in attribution::take_released(wb) {
+        wb.handle_doc_event(ev, cx);
+        visible = true;
+    }
     if !wb.agent.kept.is_empty() {
         if live_turn(wb, ferrum_agent::util::now_ms()).is_none() {
             release_preloaded(wb);

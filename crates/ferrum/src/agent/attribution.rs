@@ -23,6 +23,23 @@
 //! 5. Floods: changes are coalesced per path, open documents are reloaded by the
 //!    document store's own background loader, and the rest is processed at most
 //!    [`BATCH`] paths per timer tick.
+//! 6. The watermark: a change is judged only once the agent's messages that were sent
+//!    before it are in. The agent announces a write (its tool call) and then writes the
+//!    file; the two reach this window by different ways (the agent's stdout through the
+//!    connection, and through the inspection stage that fetches the facts of the paths it
+//!    names, in a remote window; the file watcher's event, or the document store's reload).
+//!    So an observation keeps the connection's [`lines_read`] at the moment the change was
+//!    seen, and waits until the UI has taken every event of those lines ([`caught_up`]):
+//!    the tool call that named the file is then in the turn's claims if the agent sent it
+//!    before the write. A reload of an open document waits as well ([`hold`]), and is
+//!    applied the moment it is judged. Bounded: when the turn ended (its last message is
+//!    in, so all its tool calls are), or [`HOLD_MS`] after the change was seen, it is
+//!    judged with what is there. No timer of its own: it is looked at when the agent's
+//!    messages are taken (the same wake) and on the work tick that runs while observations
+//!    are pending anyway.
+//!
+//! [`lines_read`]: ferrum_agent::connection::AgentConnection::lines_read
+//! [`caught_up`]: ferrum_agent::connection::AgentConnection::caught_up
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -41,6 +58,9 @@ use crate::workbench::Workbench;
 pub const GRACE_MS: u64 = 3000;
 /// Paths processed per tick.
 pub const BATCH: usize = 32;
+/// Longest wait of a change for the agent's messages (the watermark) before it is judged
+/// with what is there.
+pub const HOLD_MS: u64 = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct Observation {
@@ -49,6 +69,10 @@ pub struct Observation {
     pub at_ms: u64,
     pub conn: String,
     pub turn: TurnId,
+    /// The watermark it waits for: the connection's lines read when the change was seen.
+    pub mark: u64,
+    /// When the change was seen (ms; the bound of the wait).
+    pub seen_ms: u64,
 }
 
 /// What became of one observed change.
@@ -100,6 +124,13 @@ pub struct Tracker {
     /// watcher's event for the same change through another, in no fixed order: an event
     /// that arrives shortly AFTER its reload is that same change, not a new one.
     reloaded: HashMap<DocId, u64>,
+    /// Reloads of open documents waiting for the watermark (one per document: the newest).
+    held: Vec<(DocId, crate::docs::StoreEvent)>,
+    /// Held reloads judged and due to be handled again ([`take_released`]).
+    released: Vec<crate::docs::StoreEvent>,
+    /// Held reloads, and work ticks on which a change waited for the agent's messages
+    /// (tests, diagnostics).
+    pub waited: u64,
 }
 
 /// How long after a judged reload a watcher event for the same document is taken to be the
@@ -119,7 +150,7 @@ pub struct ReloadToken {
 
 impl Tracker {
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || !self.expect.is_empty()
+        !self.pending.is_empty() || !self.expect.is_empty() || !self.held.is_empty()
     }
     pub fn pending_len(&self) -> usize {
         self.pending.len()
@@ -142,6 +173,8 @@ impl Tracker {
         json!({
             "pending": self.pending.len(),
             "expect": self.expect.len(),
+            "held": self.held.len(),
+            "waited": self.waited,
             "late": self.late.len(),
             "processed": self.processed,
             "ticks": self.ticks,
@@ -228,7 +261,7 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
             observe.push(e.path.clone());
         }
         wb.agent.attribution.events_seen += 1;
-        let obs = Observation { path: e.path.clone(), kind: e.kind, at_ms: now, conn: conn.clone(), turn };
+        let obs = Observation { path: e.path.clone(), kind: e.kind, at_ms: now, conn: conn.clone(), turn, mark: mark_of(wb, &conn), seen_ms: now };
         let open = super::hostfs::doc_of(wb, &e.path).and_then(|id| wb.docs.get(id).map(|d| (id, d.is_ready(), d.is_dirty() || d.conflict)));
         // (a remote path whose facts are on their way counts as still there: the store's
         // own stat decides about the document)
@@ -279,7 +312,47 @@ pub fn remote_reload(wb: &mut Workbench, doc: DocId) {
         return;
     }
     wb.agent.attribution.events_seen += 1;
-    wb.agent.attribution.expect.insert(doc, Observation { path, kind: FsEventKind::Modified, at_ms: now, conn, turn });
+    let mark = mark_of(wb, &conn);
+    wb.agent.attribution.expect.insert(doc, Observation { path, kind: FsEventKind::Modified, at_ms: now, conn, turn, mark, seen_ms: now });
+}
+
+/// The watermark of "now" on connection `conn` (see the module rules, 6).
+fn mark_of(wb: &Workbench, conn: &str) -> u64 {
+    wb.agent.conns.get(conn).and_then(|c| c.rt.as_ref()).map_or(0, |rt| rt.connection().lines_read())
+}
+
+/// May `o` be judged now? The agent's messages sent before the change are in (the
+/// watermark), or its turn ended, or it waited [`HOLD_MS`] (module rules, 6).
+fn judgeable(wb: &Workbench, o: &Observation, now: u64) -> bool {
+    let Some(rt) = wb.agent.conns.get(&o.conn).and_then(|c| c.rt.as_ref()) else { return true };
+    rt.connection().caught_up(o.mark) || rt.turn(o.turn).is_none_or(|t| t.ended_ms.is_some()) || now.saturating_sub(o.seen_ms) >= HOLD_MS
+}
+
+/// Must the reload of `doc` the store is about to apply wait for the agent's messages?
+pub fn must_hold(wb: &mut Workbench, doc: DocId) -> bool {
+    let now = ferrum_agent::util::now_ms();
+    let t = &wb.agent.attribution;
+    let wait = t.expect.get(&doc).is_some_and(|o| !judgeable(wb, o, now));
+    if wait && !t.held.iter().any(|(d, _)| *d == doc) {
+        wb.agent.attribution.waited += 1;
+    }
+    wait
+}
+
+/// Keep a reload (`StoreEvent::Reloaded`) until it can be judged; a newer one of the same
+/// document replaces it.
+pub fn hold(wb: &mut Workbench, ev: crate::docs::StoreEvent) {
+    let doc = ev.doc();
+    let t = &mut wb.agent.attribution;
+    t.held.retain(|(d, _)| *d != doc);
+    t.held.push((doc, ev));
+    wb.agent.want_work_timer = true;
+}
+
+/// The held reloads that can be judged now: the caller hands them to the document event
+/// handler again (in order).
+pub fn take_released(wb: &mut Workbench) -> Vec<crate::docs::StoreEvent> {
+    std::mem::take(&mut wb.agent.attribution.released)
 }
 
 /// The document store is about to apply a reload of `doc` (text `new`). Returns the
@@ -377,20 +450,40 @@ pub fn external_conflict(wb: &mut Workbench, doc: DocId) {
 /// [`BATCH`] per call. Returns whether more remain.
 pub fn process(wb: &mut Workbench) -> bool {
     let now = ferrum_agent::util::now_ms();
+    // Held reloads whose observation can be judged now (or that lost it): released.
+    if !wb.agent.attribution.held.is_empty() {
+        let t = &wb.agent.attribution;
+        let ready: Vec<DocId> = t.held.iter().map(|(d, _)| *d).filter(|d| t.expect.get(d).is_none_or(|o| judgeable(wb, o, now))).collect();
+        let t = &mut wb.agent.attribution;
+        for d in ready {
+            if let Some(i) = t.held.iter().position(|(x, _)| *x == d) {
+                let (_, ev) = t.held.remove(i);
+                t.released.push(ev);
+            }
+        }
+    }
     let t = &mut wb.agent.attribution;
     t.ticks += 1;
     // An open document whose reload never came: the store loaded the file AFTER the agent
     // wrote it (a document Ferrum opened when the agent announced the edit, but the write
     // was faster). Its earlier text is unknown: observed and listed, not revertable here.
-    let stale: Vec<DocId> = t.expect.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 1500).map(|(d, _)| *d).collect();
+    // (Not one whose reload is here and waits for the agent's messages.)
+    let stale: Vec<DocId> = t.expect.iter().filter(|(d, o)| now.saturating_sub(o.at_ms) >= 1500 && !t.held.iter().any(|(h, _)| h == *d)).map(|(d, _)| *d).collect();
     for d in stale {
         if let Some(o) = t.expect.remove(&d) {
             t.late.insert(o.path.clone());
             t.pending.insert(o.path.clone(), Observation { at_ms: 0, ..o });
         }
     }
-    // Give the agent's tool-call report a moment to arrive (it may come right after the write).
-    let ready: Vec<PathBuf> = t.pending.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 80).map(|(p, _)| p.clone()).take(BATCH).collect();
+    // Give the agent's tool-call report a moment to arrive (it may come right after the
+    // write), and wait for the agent's messages sent before the change (the watermark).
+    let t = &wb.agent.attribution;
+    let ready: Vec<PathBuf> = t.pending.iter().filter(|(_, o)| now.saturating_sub(o.at_ms) >= 80 && judgeable(wb, o, now)).map(|(p, _)| p.clone()).take(BATCH).collect();
+    let waiting = t.pending.len() - ready.len().min(t.pending.len());
+    let t = &mut wb.agent.attribution;
+    if waiting > 0 && ready.is_empty() {
+        t.waited += 1;
+    }
     t.max_batch = t.max_batch.max(ready.len());
     for p in ready {
         // A remote folder: the facts asked for when the event came (fresh ones: fetched
@@ -463,10 +556,16 @@ pub fn process(wb: &mut Workbench) -> bool {
                 }
             }
         }
+        // A file the agent changed that Ferrum had not loaded before the write (it was not
+        // open, or its preload for the announced edit came after the write): its earlier
+        // text is unknown, so the change cannot be reviewed or reverted here (said so).
+        let unloaded = kind_s == "modified"
+            && rt.turn(obs.turn).is_some_and(|t| !t.files.contains_key(&obs.path))
+            && super::hostfs::doc_of(wb, &obs.path).is_none_or(|d| !wb.agent.attribution.expect.contains_key(&d));
         if let Some(rt) = wb.agent.conns.get_mut(&obs.conn).and_then(|c| c.rt.as_mut()) {
             rt.record_disk_event(obs.turn, kind, tool.as_deref());
         }
-        if wb.agent.attribution.late.remove(&obs.path) {
+        if wb.agent.attribution.late.remove(&obs.path) || unloaded {
             super::flag_turn(
                 wb,
                 &obs.conn,

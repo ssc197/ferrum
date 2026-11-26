@@ -164,6 +164,11 @@ enum Phase {
 
 struct Queue {
     events: VecDeque<AgentEvent>,
+    /// For each queued event, the number of the agent line it came from (its first line
+    /// when later ones were coalesced into it): in order, like the events.
+    lines: VecDeque<u64>,
+    /// The last agent line fully handled (its events, if any, are queued).
+    handled: u64,
     bytes: usize,
     /// A wake was requested and the UI has not polled since.
     wake_pending: bool,
@@ -205,6 +210,10 @@ struct Shared {
     stats: Mutex<ConnStats>,
     wakes: AtomicU64,
     errors_reported: AtomicU64,
+    /// Complete agent lines read from the transport (each gets the next number).
+    lines_read: AtomicU64,
+    /// The number of the line being handled (what its events are tagged with).
+    line_now: AtomicU64,
 }
 
 /// One connection to an agent. Dropping it closes the agent's stdin and stops the
@@ -227,7 +236,7 @@ impl AgentConnection {
     pub fn start(transport: Transport, cfg: ConnectionConfig, waker: Waker) -> Result<AgentConnection> {
         let (wr_tx, wr_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue { events: VecDeque::new(), bytes: 0, wake_pending: false, closed: false }),
+            queue: Mutex::new(Queue { events: VecDeque::new(), lines: VecDeque::new(), handled: 0, bytes: 0, wake_pending: false, closed: false }),
             queue_cv: Condvar::new(),
             pending: Mutex::new(HashMap::new()),
             ticker: Mutex::new(Ticker { wake_requested: false, dirty: false, last_wake: None, closed: false }),
@@ -243,6 +252,8 @@ impl AgentConnection {
             stats: Mutex::new(ConnStats::default()),
             wakes: AtomicU64::new(0),
             errors_reported: AtomicU64::new(0),
+            lines_read: AtomicU64::new(0),
+            line_now: AtomicU64::new(0),
             cfg,
         });
 
@@ -271,22 +282,28 @@ impl AgentConnection {
         let stage_done = Arc::new((Mutex::new(shared.cfg.inspect.is_none()), std::sync::Condvar::new()));
         let stage = match shared.cfg.inspect.clone() {
             Some(f) => {
-                let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(INSPECT_BATCH);
+                let (tx, rx) = crossbeam_channel::bounded::<(u64, Vec<u8>)>(INSPECT_BATCH);
                 let (ss, done) = (shared.clone(), stage_done.clone());
                 std::thread::Builder::new().name("acp-facts".into()).spawn(move || {
                     let mut batch: Vec<Vec<u8>> = Vec::new();
-                    while let Ok(first) = rx.recv() {
+                    let mut nums: Vec<u64> = Vec::new();
+                    while let Ok((n, first)) = rx.recv() {
                         batch.clear();
+                        nums.clear();
                         batch.push(first);
+                        nums.push(n);
                         while batch.len() < INSPECT_BATCH {
                             match rx.try_recv() {
-                                Ok(l) => batch.push(l),
+                                Ok((n, l)) => {
+                                    batch.push(l);
+                                    nums.push(n);
+                                }
                                 Err(_) => break,
                             }
                         }
                         (f.0)(&batch);
-                        for l in &batch {
-                            ss.handle_line(l);
+                        for (n, l) in nums.iter().zip(&batch) {
+                            ss.handle_line(*n, l);
                         }
                     }
                     // the reader is done and every line was delivered
@@ -303,14 +320,17 @@ impl AgentConnection {
             let mut r = LineReader::new(reader, rs.cfg.max_message_bytes);
             loop {
                 match r.next_line() {
-                    Ok(Some(Line::Message(bytes))) => match &stage {
-                        Some(tx) => {
-                            if tx.send(bytes).is_err() {
-                                break;
+                    Ok(Some(Line::Message(bytes))) => {
+                        let n = rs.lines_read.fetch_add(1, Ordering::SeqCst) + 1;
+                        match &stage {
+                            Some(tx) => {
+                                if tx.send((n, bytes)).is_err() {
+                                    break;
+                                }
                             }
+                            None => rs.handle_line(n, &bytes),
                         }
-                        None => rs.handle_line(&bytes),
-                    },
+                    }
                     Ok(Some(Line::TooLong(n))) => {
                         rs.protocol_error(format!("message of {n} bytes exceeds the {} byte limit; dropped", rs.cfg.max_message_bytes))
                     }
@@ -368,6 +388,7 @@ impl AgentConnection {
         q.wake_pending = false;
         q.bytes = 0;
         let out: Vec<AgentEvent> = q.events.drain(..).collect();
+        q.lines.clear();
         drop(q);
         self.shared.queue_cv.notify_all();
         out
@@ -380,6 +401,8 @@ impl AgentConnection {
         let mut q = lock(&self.shared.queue);
         let n = max.max(1).min(q.events.len());
         let out: Vec<AgentEvent> = q.events.drain(..n).collect();
+        let k = n.min(q.lines.len());
+        q.lines.drain(..k);
         let more = !q.events.is_empty();
         if more {
             for e in &out {
@@ -392,6 +415,23 @@ impl AgentConnection {
         drop(q);
         self.shared.queue_cv.notify_all();
         (out, more)
+    }
+
+    /// Complete lines of the agent read from its transport so far: the causal mark of "now"
+    /// for [`caught_up`](Self::caught_up). Whatever the agent wrote before an effect seen
+    /// now (a file it wrote: the watcher's event) is in these lines, as far as this side
+    /// can tell (the bytes already received).
+    pub fn lines_read(&self) -> u64 {
+        self.shared.lines_read.load(Ordering::SeqCst)
+    }
+
+    /// Has the UI taken every event of the agent's lines up to number `mark` (a
+    /// [`lines_read`](Self::lines_read))? Lines are handled in order, so: line `mark` was
+    /// handled and no event of a line up to it is still queued. The watermark the
+    /// attribution waits for (attribution); never blocks.
+    pub fn caught_up(&self, mark: u64) -> bool {
+        let q = lock(&self.shared.queue);
+        q.handled >= mark && q.lines.front().is_none_or(|first| *first > mark)
     }
 
     /// Block until at least one event is queued (or `d` passes), then drain. Tests and
@@ -555,7 +595,15 @@ impl Shared {
         }
     }
 
-    fn handle_line(&self, bytes: &[u8]) {
+    /// Handle agent line number `n` (lines come in order, on one thread).
+    fn handle_line(&self, n: u64, bytes: &[u8]) {
+        self.line_now.store(n, Ordering::SeqCst);
+        self.handle_message(bytes);
+        let mut q = lock(&self.queue);
+        q.handled = q.handled.max(n);
+    }
+
+    fn handle_message(&self, bytes: &[u8]) {
         lock(&self.stats).messages_in += 1;
         let msg = match jsonrpc::decode(bytes) {
             Ok(m) => m,
@@ -666,6 +714,10 @@ impl Shared {
             lock(&self.stats).coalesced += 1;
         } else {
             q.events.push_back(ev);
+            // (an event from another thread — an exit, a deadline — is tagged with the line
+            // in hand: never later than it)
+            let n = self.line_now.load(Ordering::SeqCst);
+            q.lines.push_back(n);
         }
         q.bytes += cost;
         {
@@ -828,5 +880,83 @@ fn coalesce(events: &mut VecDeque<AgentEvent>, ev: &AgentEvent) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod watermark_tests {
+    use super::*;
+
+    struct ChanRead(crossbeam_channel::Receiver<Vec<u8>>, Vec<u8>);
+    impl std::io::Read for ChanRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(b) => self.1 = b,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.1.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !what() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(what());
+    }
+
+    /// The watermark: a line read from the transport is not "caught up" while the
+    /// inspection stage holds it (a remote window fetching the facts of its paths), nor
+    /// while its event waits in the queue for the UI; it is once the UI took the event.
+    #[test]
+    fn caught_up_waits_for_the_inspection_stage_and_the_ui() {
+        let (agent_out, out_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = gate.clone();
+        let cfg = ConnectionConfig {
+            inspect: Some(Inspect(Arc::new(move |_lines: &[Vec<u8>]| {
+                let mut open = lock(&g.0);
+                while !*open {
+                    open = g.1.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+            }))),
+            ..Default::default()
+        };
+        let t = Transport { reader: Box::new(ChanRead(out_rx, Vec::new())), writer: Box::new(std::io::sink()), stderr: None, supervisor: None };
+        let c = AgentConnection::start(t, cfg, Arc::new(|| {})).unwrap();
+        assert!(c.caught_up(c.lines_read()), "nothing read: caught up");
+        let line = |id: &str| {
+            let u = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call", "toolCallId": id, "title": "Edit a", "kind": "edit", "status": "in_progress"}}});
+            format!("{u}\n").into_bytes()
+        };
+        agent_out.send(line("t1")).unwrap();
+        wait_for(|| c.lines_read() == 1);
+        let mark = c.lines_read();
+        // read, but held by the inspection stage
+        assert!(!c.caught_up(mark));
+        assert!(c.caught_up(mark - 1));
+        *lock(&gate.0) = true;
+        gate.1.notify_all();
+        wait_for(|| c.stats().messages_in == 1);
+        // handled: its event is queued, the UI has not taken it
+        assert!(!c.caught_up(mark));
+        assert_eq!(c.poll().len(), 1);
+        assert!(c.caught_up(mark), "the UI took the line's event");
+        // bounded polling: caught up only when the events up to the mark are taken
+        agent_out.send([line("t2"), line("t3")].concat()).unwrap();
+        wait_for(|| c.stats().messages_in == 3);
+        let mark = c.lines_read();
+        assert_eq!(mark, 3);
+        let (evs, more) = c.poll_max(1);
+        assert_eq!((evs.len(), more), (1, true));
+        assert!(c.caught_up(2) && !c.caught_up(3));
+        let _ = c.poll_max(1);
+        assert!(c.caught_up(3));
     }
 }
