@@ -18,6 +18,7 @@
 //! folder: project MCP server name -> definition hash) and `disabled` (`agent:scope:name`).
 //! A workspace can set neither (`trust::is_restricted_key`).
 
+pub mod controls;
 pub mod slash;
 pub mod view;
 
@@ -96,11 +97,23 @@ pub struct Form {
     /// Bumped on every change the view must re-read (its inputs).
     pub rev: u64,
     pub saving: bool,
+    /// Editing an existing server (its item as scanned): Save writes it back to where it
+    /// is defined, keeping every field the form does not show.
+    pub editing: Option<Item>,
 }
 
 impl Form {
     pub fn from_draft(d: Draft, queue: Vec<Draft>) -> Form {
-        Form { name: d.name, agent: Agent::Claude, def: d.def, kind: d.kind.to_string(), revealed: BTreeSet::new(), test: None, error: None, queue, rev: 1, saving: false }
+        Form { name: d.name, agent: Agent::Claude, def: d.def, kind: d.kind.to_string(), revealed: BTreeSet::new(), test: None, error: None, queue, rev: 1, saving: false, editing: None }
+    }
+
+    /// The form for editing `it` (an MCP server).
+    pub fn edit(it: &Item) -> Option<Form> {
+        let def = it.mcp.clone()?;
+        let mut f = Form::from_draft(Draft { name: it.name.clone(), def, scope: Some(it.scope), kind: "edit" }, Vec::new());
+        f.agent = it.agent;
+        f.editing = Some(it.clone());
+        Some(f)
     }
 
     /// The command / URL field.
@@ -191,6 +204,7 @@ impl Form {
             "name": self.name, "agent": self.agent.id(), "kind": self.kind, "def": self.def.masked(),
             "transport": self.def.transport(), "vars": self.vars().iter().map(|(k, v, s)| json!({"key": k, "value": v, "secret": s})).collect::<Vec<_>>(),
             "test": self.test.as_ref().map(test_dump), "error": self.error, "queued": self.queue.len(), "saving": self.saving,
+            "editing": self.editing.as_ref().map(Item::key),
         })
     }
 }
@@ -211,6 +225,8 @@ enum Tag {
     Scan,
     Test(String),
     Cli { what: String, channel: &'static str, key: Option<String>, after: After },
+    /// A plain request whose answer is reported like a CLI command (`McpReplace`).
+    Op { what: String, key: Option<String>, after: After },
     File { what: String, open: Option<PathBuf> },
 }
 
@@ -218,6 +234,8 @@ enum After {
     Nothing,
     /// The form's server was saved: the next one of the paste, or close the form.
     FormSaved,
+    /// Then run these CLI commands, one after another (Update All).
+    Then(Vec<(String, Cli)>),
 }
 
 struct Done {
@@ -253,6 +271,11 @@ pub struct Custom {
     untrusted: Option<(u64, ferrum_remote::RemoteAgentHost)>,
     /// Files published to the Problems panel (cleared when fixed).
     published: BTreeSet<PathBuf>,
+    /// The user's choices as of the last Claude connection's start (live changes never add
+    /// a project server that start did not have).
+    pub started: Option<LaunchCtx>,
+    /// Live changes sent to running Claude Code processes (tests, diagnostics).
+    pub live_sent: u64,
 }
 
 struct PendingEdit {
@@ -264,7 +287,12 @@ struct PendingEdit {
 enum McpJsonEdit {
     Add { name: String, def: Value, enable: bool },
     Remove { name: String },
+    /// Any text change of a customization file (a hook in a settings file, frontmatter).
+    Text { transform: TextFn, what: String, open: bool },
 }
+
+/// A text change (`Err`: the file is left as it is and the error is shown).
+type TextFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 impl Default for Custom {
     fn default() -> Self {
@@ -288,6 +316,8 @@ impl Default for Custom {
             pending_edits: Vec::new(),
             untrusted: None,
             published: BTreeSet::new(),
+            started: None,
+            live_sent: 0,
         }
     }
 }
@@ -311,15 +341,32 @@ fn setting(wb: &Workbench) -> Value {
     ferrum_workspace::settings::lookup(wb.settings.user_layer(), SETTING).unwrap_or_else(|| json!({}))
 }
 
-/// The user's choices for the open folder.
+/// The user's choices for the open folder: `ferrum.agent.mcp` = `{"enabled": {folder:
+/// {server: hash}}, "disabled": [key], "userHooks": {slot: hash}, "folders": {folder:
+/// {"disabled": [key], "hooks": {slot: hash}, "plugins": {id: bool}, "off": bool}}}`.
 pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
     let s = setting(wb);
-    let enabled = root_key(wb)
-        .and_then(|k| s.get("enabled").and_then(|e| e.get(&k)).and_then(Value::as_object).cloned())
+    let root = root_key(wb);
+    let enabled = root
+        .as_ref()
+        .and_then(|k| s.get("enabled").and_then(|e| e.get(k)).and_then(Value::as_object).cloned())
         .map(|m| m.into_iter().filter_map(|(n, h)| Some((n, h.as_str()?.to_string()))).collect())
         .unwrap_or_default();
-    let disabled = s.get("disabled").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    LaunchCtx { claude_project_settings: wb.agent.settings.claude_project_settings, enabled, disabled, trusted: wb.workspace.is_none() || wb.is_trusted() }
+    let strings = |v: Option<&Value>| -> BTreeSet<String> { v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let map = |v: Option<&Value>| -> BTreeMap<String, String> { v.and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, h)| Some((k.clone(), h.as_str()?.to_string()))).collect()).unwrap_or_default() };
+    let folder = root.as_ref().and_then(|k| s.get("folders").and_then(|f| f.get(k))).cloned().unwrap_or(Value::Null);
+    let mut hooks = map(s.get("userHooks"));
+    hooks.extend(map(folder.get("hooks")));
+    LaunchCtx {
+        claude_project_settings: wb.agent.settings.claude_project_settings,
+        enabled,
+        disabled: strings(s.get("disabled")),
+        folder_disabled: strings(folder.get("disabled")),
+        hooks,
+        plugins: folder.get("plugins").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()).unwrap_or_default(),
+        project_off: folder.get("off").and_then(Value::as_bool).unwrap_or(false),
+        trusted: wb.workspace.is_none() || wb.is_trusted(),
+    }
 }
 
 fn refresh_ctx(wb: &Workbench) {
@@ -344,6 +391,26 @@ fn write_setting(wb: &mut Workbench, f: impl FnOnce(&mut Value)) -> bool {
     }
 }
 
+/// Change this folder's part of the user's choices (`folders.<folder>`).
+pub fn write_folder(wb: &mut Workbench, f: impl FnOnce(&mut Value)) -> bool {
+    let Some(k) = root_key(wb) else { return false };
+    write_setting(wb, |s| {
+        if !s.get("folders").is_some_and(Value::is_object) {
+            s["folders"] = json!({});
+        }
+        if !s["folders"].get(&k).is_some_and(Value::is_object) {
+            s["folders"][&k] = json!({});
+        }
+        f(&mut s["folders"][&k]);
+        // an empty folder entry goes
+        if s["folders"][&k].as_object().is_some_and(|o| o.values().all(|v| v.is_null() || v == &json!(false) || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(serde_json::Map::is_empty)))
+            && let Some(o) = s["folders"].as_object_mut()
+        {
+            o.remove(&k);
+        }
+    })
+}
+
 /// Turn a project MCP server on (bound to `hash`) or off for this folder.
 pub fn set_enabled(wb: &mut Workbench, name: &str, hash: Option<&str>) -> bool {
     let Some(k) = root_key(wb) else { return false };
@@ -365,40 +432,70 @@ pub fn set_enabled(wb: &mut Workbench, name: &str, hash: Option<&str>) -> bool {
     })
 }
 
-fn set_disabled(wb: &mut Workbench, key: &str, off: bool) -> bool {
-    write_setting(wb, |s| {
-        let mut list: Vec<String> = s.get("disabled").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        list.retain(|x| x != key);
-        if off {
-            list.push(key.to_string());
-        }
-        s["disabled"] = json!(list);
-    })
+fn list_set(v: &mut Value, key: &str, on: bool) {
+    let mut list: Vec<String> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    list.retain(|x| x != key);
+    if on {
+        list.push(key.to_string());
+    }
+    *v = json!(list);
 }
 
-/// What the project-configuration gate's key gets (` mcp=<digest>` of the project servers
-/// the user turned on for this folder; empty when none).
+/// Turn an item off (`off`) or back on, everywhere (`here == false`) or for this folder.
+pub fn set_disabled(wb: &mut Workbench, key: &str, off: bool, here: bool) -> bool {
+    if here {
+        write_folder(wb, |f| {
+            let mut d = f.get("disabled").cloned().unwrap_or(json!([]));
+            list_set(&mut d, key, off);
+            f["disabled"] = d;
+        })
+    } else {
+        write_setting(wb, |s| {
+            let mut d = s.get("disabled").cloned().unwrap_or(json!([]));
+            list_set(&mut d, key, off);
+            s["disabled"] = d;
+        })
+    }
+}
+
+/// What the project-configuration gate's key gets: ` mcp=<digest>` of the project servers
+/// turned on for this folder, and ` sw=<digest>` of every other switch (hooks turned on,
+/// items turned off, plugins per folder, the folder's master switch). Empty when none.
 pub fn gate_tag(wb: &Workbench) -> String {
     let ctx = launch_ctx(wb);
-    if ctx.enabled.is_empty() || ctx.claude_project_settings {
-        return String::new();
+    let mut tag = String::new();
+    if !ctx.enabled.is_empty() && !ctx.claude_project_settings {
+        let s: Vec<String> = ctx.enabled.iter().map(|(n, h)| format!("{n}={h}")).collect();
+        tag = format!(" mcp={}", &ferrum_agent::sha256::hex(&ferrum_agent::sha256::sha256(s.join("\n").as_bytes()))[..16]);
     }
-    let s: Vec<String> = ctx.enabled.iter().map(|(n, h)| format!("{n}={h}")).collect();
-    format!(" mcp={}", &ferrum_agent::sha256::hex(&ferrum_agent::sha256::sha256(s.join("\n").as_bytes()))[..16])
+    if !(ctx.disabled.is_empty() && ctx.folder_disabled.is_empty() && ctx.hooks.is_empty() && ctx.plugins.is_empty() && !ctx.project_off) {
+        let s = json!({"d": ctx.disabled, "f": ctx.folder_disabled, "h": ctx.hooks, "p": ctx.plugins, "o": ctx.project_off}).to_string();
+        tag.push_str(&format!(" sw={}", &ferrum_agent::sha256::hex(&ferrum_agent::sha256::sha256(s.as_bytes()))[..16]));
+    }
+    tag
 }
 
-/// The gate dialog's line about MCP servers (Claude Code with the safe launch).
+/// The gate dialog's line about MCP servers and Ferrum's switches (Claude Code with the
+/// safe launch).
 pub fn gate_line(wb: &Workbench) -> Option<String> {
     let ctx = launch_ctx(wb);
     if ctx.claude_project_settings {
         return None;
     }
+    if ctx.project_off {
+        return Some("All project customizations are turned off for this folder: only your own (User) MCP servers, skills and plugins load.".into());
+    }
     let on: Vec<&str> = ctx.enabled.keys().map(String::as_str).collect();
-    Some(if on.is_empty() {
-        "MCP servers: your own (User / Local) load; no project MCP server is turned on.".into()
+    let mut line = if on.is_empty() {
+        "MCP servers: your own (User / Local) load; no project MCP server is turned on.".to_string()
     } else {
         format!("Project MCP servers you turned on load: {}. Every other project server stays off.", on.join(", "))
-    })
+    };
+    let hooks: Vec<&str> = ctx.hooks.keys().filter(|k| !k.starts_with("user:")).map(|k| k.split_once(':').map(|x| x.1).unwrap_or(k)).collect();
+    if !hooks.is_empty() {
+        line.push_str(&format!(" Project hooks you turned on run: {}.", hooks.join(", ")));
+    }
+    Some(line)
 }
 
 // ------------------------------------------------------------------ the host
@@ -484,6 +581,11 @@ fn submit(wb: &mut Workbench, req: Request, tag: Tag) {
         waker();
         return;
     }
+    if matches!(req, Request::McpReplace { .. }) && super::hostfs::folder_is_remote(wb) && !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_CUSTOMIZE_2)) {
+        let _ = tx.send(Done { tag, answer: json!({"ok": false, "error": "The Ferrum server on the remote host is too old to edit this server. Reconnect to install the server that belongs to this Ferrum."}) });
+        waker();
+        return;
+    }
     if !matches!(req, Request::Scan) {
         wb.agent.custom.runs += 1;
     }
@@ -511,8 +613,36 @@ pub fn mcp_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::claude::la
     refresh_ctx(wb);
     // the user's choices as of this connection's start: the same ones the gate's profile
     // was made from (a change applies from the next start, which asks again)
-    let ctx = Arc::new(Mutex::new(launch_ctx(wb)));
-    let scan: Box<dyn Fn() -> Option<Inventory> + Send + Sync> = match host(wb, true) {
+    let now = launch_ctx(wb);
+    wb.agent.custom.started = Some(now.clone());
+    let ctx = Arc::new(Mutex::new(now));
+    let scan = scanner(wb)?;
+    Some(Arc::new(move || {
+        let inv = scan()?;
+        let c = lock(&ctx).clone();
+        mcp::claude_launch_config(&inv, &c).map(|v| v.to_string())
+    }))
+}
+
+/// The `--settings` source of a Claude connection (Ferrum's switches: hooks turned on,
+/// skills / commands / subagents turned off, plugins per folder): a fresh scan right before
+/// each `claude` starts plus the user's choices as of the connection's start. A failed scan
+/// gives the safe value (every hook off).
+pub fn settings_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::claude::launch::McpSource> {
+    let ctx = launch_ctx(wb);
+    let scan = scanner(wb)?;
+    Some(Arc::new(move || {
+        Some(match scan() {
+            Some(inv) => ferrum_agent::customize::control::claude_launch_settings(&inv, &ctx).to_string(),
+            None => r#"{"disableAllHooks":true}"#.to_string(),
+        })
+    }))
+}
+
+type Scanner = Box<dyn Fn() -> Option<Inventory> + Send + Sync>;
+
+fn scanner(wb: &mut Workbench) -> Option<Scanner> {
+    let scan: Scanner = match host(wb, true) {
         HostKind::Local { root, .. } => Box::new(move || Some(ferrum_agent::customize::scan(root.as_deref(), Homes::from_env().as_ref()))),
         HostKind::Remote(r) => Box::new(move || {
             let a = r.customize(&Request::Scan.to_json().to_string(), Duration::from_secs(30)).ok()?;
@@ -521,11 +651,7 @@ pub fn mcp_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::claude::la
         }),
         HostKind::Unavailable(_) => return None,
     };
-    Some(Arc::new(move || {
-        let inv = scan()?;
-        let c = lock(&ctx).clone();
-        mcp::claude_launch_config(&inv, &c).map(|v| v.to_string())
-    }))
+    Some(scan)
 }
 
 // ------------------------------------------------------------------ scanning and wakes
@@ -629,6 +755,34 @@ fn done(wb: &mut Workbench, cx: &mut Cx, d: Done) {
                 wb.agent.custom.tests.insert(key, state);
             }
         }
+        Tag::Op { what, key, after } => {
+            let output = d.answer.get("output").and_then(Value::as_str).unwrap_or("").to_string();
+            wb.agent.custom.cli_done += 1;
+            if let Some(k) = &key {
+                wb.agent.custom.busy.remove(k);
+            }
+            for l in output.lines() {
+                out(OUTPUT, &format!("  {l}"));
+            }
+            if ok {
+                out(OUTPUT, "  (done)");
+                wb.notify(Level::Info, &format!("{what}: done."));
+            } else {
+                out(OUTPUT, &format!("  failed: {err}"));
+                wb.toasts.push_keyed(&format!("customize.op.{what}"), Level::Error, &format!("{what} failed: {err}"), vec![crate::notify::ToastAction::new("Show Output", "agentCustomizations.showOutput", json!({"channel": OUTPUT}))], false);
+            }
+            if let After::FormSaved = after {
+                if let Some(f) = wb.agent.custom.form.as_mut() {
+                    f.saving = false;
+                }
+                if ok {
+                    next_form(wb);
+                } else if let Some(f) = wb.agent.custom.form.as_mut() {
+                    f.error = Some(err);
+                }
+            }
+            rescan(wb);
+        }
         Tag::Cli { what, channel, key, after } => {
             wb.agent.custom.cli_done += 1;
             if let Some(k) = &key {
@@ -651,15 +805,19 @@ fn done(wb: &mut Workbench, cx: &mut Cx, d: Done) {
                     false,
                 );
             }
-            if let After::FormSaved = after {
-                if let Some(f) = wb.agent.custom.form.as_mut() {
-                    f.saving = false;
+            match after {
+                After::FormSaved => {
+                    if let Some(f) = wb.agent.custom.form.as_mut() {
+                        f.saving = false;
+                    }
+                    if ok {
+                        next_form(wb);
+                    } else if let Some(f) = wb.agent.custom.form.as_mut() {
+                        f.error = Some(err);
+                    }
                 }
-                if ok {
-                    next_form(wb);
-                } else if let Some(f) = wb.agent.custom.form.as_mut() {
-                    f.error = Some(err);
-                }
+                After::Then(rest) => controls::run_chain(wb, rest),
+                After::Nothing => {}
             }
             rescan(wb);
         }
@@ -782,6 +940,9 @@ pub fn turn_on(wb: &mut Workbench, it: &Item) {
     if !require_trust(wb) {
         return;
     }
+    if it.section != Section::Mcp {
+        return controls::switch(wb, it, true, true);
+    }
     let Some(def) = &it.mcp else { return };
     if it.agent != Agent::Claude || it.scope != Scope::Project {
         return wb.notify(Level::Info, "Only a project's own MCP servers are turned on per project.");
@@ -793,8 +954,12 @@ pub fn turn_on(wb: &mut Workbench, it: &Item) {
 }
 
 pub fn turn_off(wb: &mut Workbench, it: &Item) {
+    if it.section != Section::Mcp {
+        return controls::switch(wb, it, false, true);
+    }
     if set_enabled(wb, &it.name, None) {
-        out(OUTPUT, &format!("Turned off `{}` for this project", it.name));
+        out(OUTPUT, &format!("Turned off `{}` for this project (user setting ferrum.agent.mcp)", it.name));
+        controls::apply_live(wb, controls::Live::Mcp);
     }
 }
 
@@ -960,14 +1125,20 @@ fn apply_pending_edits(wb: &mut Workbench, cx: &mut Cx) -> bool {
         let new = match &p.edit {
             McpJsonEdit::Add { name, def, .. } => mcp::mcp_json_with(Some(&text), name, def),
             McpJsonEdit::Remove { name } => mcp::mcp_json_without(&text, name),
+            McpJsonEdit::Text { transform, .. } => transform(&text),
         };
+        let d_path = d.path().map(Path::to_path_buf);
+        let fname = d_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ".mcp.json".into());
         let new = match new {
             Ok(n) => n,
             Err(e) => {
-                wb.notify(Level::Error, &format!(".mcp.json was not changed: {e}"));
+                wb.notify(Level::Error, &format!("{fname} was not changed: {e}"));
                 continue;
             }
         };
+        if new == text {
+            continue;
+        }
         // one edit for the changed middle (the rest of the file is untouched)
         let pre = text.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
         let pre = (0..=pre).rev().find(|i| text.is_char_boundary(*i) && new.is_char_boundary(*i)).unwrap_or(0);
@@ -991,13 +1162,45 @@ fn apply_pending_edits(wb: &mut Workbench, cx: &mut Cx) -> bool {
                         out(OUTPUT, &format!("Removed `{name}` from .mcp.json"));
                         wb.notify(Level::Info, &format!("Removed {name} from .mcp.json."));
                     }
+                    McpJsonEdit::Text { what, open, .. } => {
+                        let path = d_path.clone().unwrap_or_default();
+                        out(OUTPUT, &format!("{what}: {} (through the editor: undo and source control see it)", path.display()));
+                        wb.notify(Level::Info, &format!("{what}: done."));
+                        if *open {
+                            wb.open_doc(cx, p.doc, crate::workbench::OpenOptions::default());
+                        }
+                    }
                 }
                 wb.agent.custom.dirty = true;
             }
-            Err(e) => wb.notify(Level::Error, &format!(".mcp.json was not changed: {e}")),
+            Err(e) => wb.notify(Level::Error, &format!("{fname} was not changed: {e}")),
         }
     }
     changed
+}
+
+/// Change a customization file through the editor (opened, one edit, saved: undo and
+/// Source Control see it); a file that does not exist yet is created with the result of
+/// `transform("")`.
+fn edit_file(wb: &mut Workbench, path: PathBuf, what: &str, open: bool, transform: TextFn) {
+    let Some(hp) = super::hostfs::host_path(wb, &path) else { return wb.notify(Level::Error, &format!("{what}: {} is not reachable", path.display())) };
+    let exists = wb.docs.by_host_path(&hp).is_some() || wb.agent.custom.inv.as_ref().is_some_and(|i| i.items.iter().any(|x| x.file == path)) || matches!(&hp, HostPath::Local(p) if p.is_file());
+    if !exists {
+        match transform("") {
+            Ok(text) => {
+                out(OUTPUT, &format!("{what}: creating {}", path.display()));
+                submit(wb, Request::CreateFile { path: path.clone(), text }, Tag::File { what: what.to_string(), open: open.then_some(path) });
+            }
+            Err(e) => wb.notify(Level::Error, &format!("{what}: {e}")),
+        }
+        return;
+    }
+    let doc = wb.docs.by_host_path(&hp).unwrap_or_else(|| match &hp {
+        HostPath::Local(p) => wb.docs.open(p),
+        HostPath::Remote(r) => wb.docs.open_remote(r),
+    });
+    wb.agent.custom.pending_edits.push(PendingEdit { doc, edit: McpJsonEdit::Text { transform, what: what.to_string(), open } });
+    (wb.waker)();
 }
 
 // ------------------------------------------------------------------ the Add Server flow
@@ -1078,7 +1281,7 @@ pub fn save_form(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
         }
         return;
     }
-    let scope = args.get("scope").and_then(Value::as_str).and_then(Scope::parse);
+    let scope = f.editing.as_ref().map(|i| i.scope).or_else(|| args.get("scope").and_then(Value::as_str).and_then(Scope::parse));
     let Some(scope) = scope else {
         let mut items = vec![QuickItem { label: "Only me (User)".into(), description: format!("{} · every project", if f.agent == Agent::Claude { "~/.claude.json" } else { "~/.codex/config.toml" }), id: "user".into(), ..Default::default() }];
         if f.agent == Agent::Claude && wb.workspace.is_some() {
@@ -1124,6 +1327,9 @@ pub fn save_form(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
         f.error = None;
     }
     let how = args.get("secrets").and_then(Value::as_str).unwrap_or("");
+    if let Some(old) = f.editing.clone() {
+        return controls::save_edit(wb, &f, &old, how);
+    }
     let label = format!("Add {}", f.name);
     match (f.agent, scope, how) {
         (Agent::Codex, _, _) => match mcp::codex_add_args(&f.name, &f.def) {
@@ -1372,28 +1578,10 @@ pub fn install(wb: &mut Workbench) {
     c.register(Command::new("agentCustomizations.filter", "Filter", |wb, _cx, a| wb.agent.custom.filter = a.get("text").and_then(Value::as_str).unwrap_or("").to_string()).category("Agent Customizations"));
     c.register(Command::new("agentCustomizations.turnOn", "Turn On for This Project", |wb, _cx, a| with_item(wb, a, |wb, it| turn_on(wb, &it))).category("Agent Customizations"));
     c.register(Command::new("agentCustomizations.turnOff", "Turn Off for This Project", |wb, _cx, a| with_item(wb, a, |wb, it| turn_off(wb, &it))).category("Agent Customizations"));
-    c.register(
-        Command::new("agentCustomizations.disable", "Disable", |wb, _cx, a| {
-            with_item(wb, a, |wb, it| match it.section {
-                Section::Plugins => cli(wb, &format!("Disable {}", it.name), Cli::PluginDisable { id: it.name.clone(), scope: plugin_scope(&it) }, None, Some(it.key()), After::Nothing),
-                _ => {
-                    set_disabled(wb, &ferrum_agent::customize::disable_key(&it), true);
-                }
-            })
-        })
-        .category("Agent Customizations"),
-    );
-    c.register(
-        Command::new("agentCustomizations.enable", "Enable", |wb, _cx, a| {
-            with_item(wb, a, |wb, it| match it.section {
-                Section::Plugins => cli(wb, &format!("Enable {}", it.name), Cli::PluginEnable { id: it.name.clone(), scope: plugin_scope(&it) }, None, Some(it.key()), After::Nothing),
-                _ => {
-                    set_disabled(wb, &ferrum_agent::customize::disable_key(&it), false);
-                }
-            })
-        })
-        .category("Agent Customizations"),
-    );
+    c.register(Command::new("agentCustomizations.disable", "Disable", |wb, _cx, a| with_item(wb, a, |wb, it| controls::switch(wb, &it, false, false))).category("Agent Customizations"));
+    c.register(Command::new("agentCustomizations.enable", "Enable", |wb, _cx, a| with_item(wb, a, |wb, it| controls::switch(wb, &it, true, false))).category("Agent Customizations"));
+    controls::install(wb);
+    let c = &mut wb.commands;
     c.register(
         Command::new("agentCustomizations.test", "Test Server", |wb, _cx, a| {
             let k = key_arg(a);
@@ -1512,18 +1700,20 @@ pub fn dump(wb: &Workbench) -> Value {
                 "key": i.key(), "section": i.section.id(), "agent": i.agent.id(), "scope": i.scope.id(), "name": i.name,
                 "description": i.description, "detail": i.detail, "state": s.id(), "reason": s.reason(), "line": i.line,
                 "file": i.file.to_string_lossy(), "diags": i.diags.len(), "cliOwned": i.cli_owned,
-                "test": c.tests.get(&i.key()).map(test_dump), "busy": c.busy.get(&i.key()),
+                "test": c.tests.get(&i.key()).map(test_dump), "busy": c.busy.get(&i.key()), "on": s.is_on(),
+                "update": ferrum_agent::customize::control::plugin_update(&i),
                 "live": (i.section == Section::Mcp && i.agent == Agent::Claude).then(|| live_c.get(&i.name).map(|x| x.0.clone())).flatten(),
             })
         })
         .collect();
     let x = lock(&c.ctx).clone();
-    let ctx = json!({"enabled": x.enabled, "disabled": x.disabled, "trusted": x.trusted, "projectSettings": x.claude_project_settings});
+    let ctx = json!({"enabled": x.enabled, "disabled": x.disabled, "folderDisabled": x.folder_disabled, "hooks": x.hooks, "plugins": x.plugins, "projectOff": x.project_off, "trusted": x.trusted, "projectSettings": x.claude_project_settings});
+    let launch = c.inv.as_ref().map(|i| ferrum_agent::customize::control::claude_launch_settings(i, &x));
     json!({
         "scanned": c.inv.is_some(), "scanning": c.scanning, "scans": c.scans, "error": c.error, "items": items,
         "problems": c.inv.as_ref().map(|i| i.problems.iter().map(|(p, w)| json!([p.to_string_lossy(), w])).collect::<Vec<_>>()),
         "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
-        "visible": visible(wb), "ctx": ctx,
+        "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
         "pendingEdits": c.pending_edits.len(),
     })
 }

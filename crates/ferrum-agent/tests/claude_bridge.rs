@@ -857,3 +857,53 @@ fn mcp_servers_are_passed_in_a_private_file_and_reported_live() {
     }
     assert!(!path.exists(), "the launch file is removed");
 }
+
+/// Switches: the app's `--settings` document replaces the safe launch's
+/// `{"disableAllHooks":true}` in a private file (hooks the user turned on, skills /
+/// subagents / plugins turned off); without a document the safe value stays; live changes
+/// reach the running `claude` as Claude Code's own control requests.
+#[test]
+fn launch_settings_file_and_live_changes() {
+    let doc = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./check.sh"}]}]}, "skillOverrides": {"pdf": "off"}, "permissions": {"deny": ["Agent(helper)"]}});
+    let cell = ferrum_agent::bridge::claude::launch::McpCell::default();
+    cell.set(Some(doc.to_string()));
+    let c2 = cell.clone();
+    let mut h = start(json!({}), move |c| c.settings = c2);
+    let sid = h.session();
+    h.rt.prompt(&sid, "hi").unwrap();
+    let (stop, err) = h.turn_end();
+    assert_eq!(stop, Some(StopReason::EndTurn), "{err:?}");
+    let a = h.launches().remove(0).join(" ");
+    assert!(a.contains("--setting-sources user --strict-mcp-config"), "the launch limits stay: {a}");
+    assert!(!a.contains("disableAllHooks") && !a.contains("check.sh"), "the document is in a file, not on the command line: {a}");
+    let logged = h.cli_log().into_iter().find_map(|l| l.get("settings_file").cloned()).unwrap();
+    assert_eq!(logged, doc, "exactly the app's document");
+    let path = h.cli_log().into_iter().find_map(|l| l.get("settings_path").and_then(Value::as_str).map(PathBuf::from)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // live: the running claude gets Claude Code's own control requests
+    h.rt.customize(json!({"action": "mcpSetServers", "servers": {"memory": {"command": "npx"}}}));
+    assert!(h.cli_got(|v| v.pointer("/request/subtype") == Some(&json!("mcp_set_servers")) && v.pointer("/request/servers/memory/command") == Some(&json!("npx"))));
+    h.rt.customize(json!({"action": "skillOverrides", "overrides": {"pdf": "on"}}));
+    assert!(h.cli_got(|v| v.pointer("/request/subtype") == Some(&json!("apply_flag_settings")) && v.pointer("/request/settings") == Some(&json!({"skillOverrides": {"pdf": "on"}}))));
+    h.rt.customize(json!({"action": "mcpReconnect", "name": "memory"}));
+    assert!(h.cli_got(|v| v.pointer("/request/subtype") == Some(&json!("mcp_reconnect")) && v.pointer("/request/serverName") == Some(&json!("memory"))));
+    // nothing else passes: an arbitrary settings value is refused by the bridge
+    h.rt.customize(json!({"action": "skillOverrides", "overrides": {"pdf": {"disableAllHooks": false}}}));
+    h.until("refusal", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::Notice(n) if n.contains("refused")));
+    assert!(!h.cli_log().iter().filter_map(|l| l.get("in")).any(|v| v.to_string().contains("disableAllHooks")));
+    // no document: the safe value
+    cell.set(None);
+    let _inline = h.session_for(Purpose::InlineEdit);
+    let a2 = h.launches().last().unwrap().join(" ");
+    assert!(a2.contains("--settings {\"disableAllHooks\":true}"), "{a2}");
+    drop(h);
+    let end = Instant::now() + Duration::from_secs(10);
+    while path.exists() && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(!path.exists(), "the launch file is removed");
+}

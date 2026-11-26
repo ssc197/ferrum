@@ -150,6 +150,9 @@ struct Inner {
     spawn_tx: Mutex<Option<Sender<(ChildId, LaunchSpec)>>>,
     /// The MCP servers of new processes (`--mcp-config`).
     mcp: super::launch::McpCell,
+    /// The `--settings` document of new processes (Ferrum's switches, see
+    /// `customize::control`).
+    settings: super::launch::McpCell,
     /// Private launch files written for this connection (removed when it closes).
     private_files: Mutex<Vec<String>>,
 }
@@ -299,6 +302,45 @@ impl Inner {
         args
     }
 
+    /// The `--settings` of a plan: the app's document (Ferrum's switches: skills, subagents,
+    /// plugins turned off, the hooks the user turned on) replaces the safe launch's
+    /// `{"disableAllHooks":true}` — in a file only this user can read. Without a document,
+    /// or when the file cannot be written, the safe value stays (fail closed: no hook runs).
+    /// With the project's settings loaded (no `--settings` in the plan) a non-empty document
+    /// is added.
+    fn settings_args(&self, mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+        const SAFE: &str = r#"{"disableAllHooks":true}"#;
+        let Some(doc) = self.settings.get() else { return args };
+        let at = args.iter().position(|a| a == "--settings");
+        let safe_slot = at.is_some_and(|i| args.get(i + 1).is_some_and(|v| v == SAFE));
+        if at.is_some() && !safe_slot {
+            return args;
+        }
+        let plain: serde_json::Value = serde_json::from_str(&doc).unwrap_or(serde_json::Value::Null);
+        if !plain.is_object() || doc == SAFE || (at.is_none() && plain.as_object().is_some_and(|o| o.is_empty())) {
+            return args;
+        }
+        if at.is_none() && !lock(&self.bridge).cfg.features.settings {
+            return args;
+        }
+        let sid = args.iter().position(|a| a == "--session-id" || a == "--resume").and_then(|j| args.get(j + 1)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name: String = format!("settings-{sid}.json").chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+        match self.spawner.write_private(&name, &doc) {
+            Ok(path) => {
+                match at {
+                    Some(i) => args[i + 1] = path.into_os_string(),
+                    None => args.extend(["--settings".into(), path.into_os_string()]),
+                }
+                let mut f = lock(&self.private_files);
+                if !f.contains(&name) {
+                    f.push(name);
+                }
+            }
+            Err(e) => log::warn!("claude bridge: Ferrum's launch settings could not be passed ({e}); starting with every hook off and nothing else switched"),
+        }
+        args
+    }
+
     /// Start one child whose slot is reserved (on the `claude-spawn` thread, no lock held
     /// across the spawn): then the lines that waited for it, then its reader thread.
     fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
@@ -306,7 +348,8 @@ impl Inner {
         env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
-        args.extend(self.mcp_args(l.args));
+        let a = self.mcp_args(l.args);
+        args.extend(self.settings_args(a));
         let spec = SpawnSpec {
             program: l.program,
             args,
@@ -657,6 +700,7 @@ pub fn transport_with_capture(
     let gate = cfg.gate.clone();
     let (spawner, runner) = (cfg.spawner.clone(), cfg.runner.clone());
     let mcp = cfg.mcp.clone();
+    let settings = cfg.settings.clone();
     let pre: Vec<String> = template.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let bridge = if probe { ClaudeBridge::awaiting_features(cfg) } else { ClaudeBridge::new(cfg) };
     let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(TO_CLIENT_CAP);
@@ -678,6 +722,7 @@ pub fn transport_with_capture(
         runner,
         spawn_tx: Mutex::new(Some(spawn_tx)),
         mcp,
+        settings,
         private_files: Mutex::new(Vec::new()),
     });
     // Every `claude` is started on this thread: it lives until the client closed and every

@@ -19,24 +19,22 @@ use std::any::Any;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
-    TurnOn,
-    TurnOff,
-    Disable,
-    Enable,
     Test,
     Open,
+    Edit,
+    Restart,
+    Update,
     More,
 }
 
 impl Act {
     fn command(self) -> &'static str {
         match self {
-            Act::TurnOn => "agentCustomizations.turnOn",
-            Act::TurnOff => "agentCustomizations.turnOff",
-            Act::Disable => "agentCustomizations.disable",
-            Act::Enable => "agentCustomizations.enable",
             Act::Test => "agentCustomizations.test",
             Act::Open => "agentCustomizations.open",
+            Act::Edit => "agentCustomizations.edit",
+            Act::Restart => "agentCustomizations.restart",
+            Act::Update => "agentCustomizations.update",
             Act::More => "",
         }
     }
@@ -60,6 +58,12 @@ enum Hit {
     HeaderAdd(Section),
     Row(usize),
     RowAct(usize, Act),
+    /// The inline ON / OFF switch of a row.
+    Toggle(usize),
+    /// The view's "More Actions..." menu.
+    MoreActions,
+    /// This folder's master switch (all project customizations).
+    ProjectSwitch,
     FormAgent,
     FormTest,
     FormSave,
@@ -193,7 +197,32 @@ impl CustomView {
                     if !reason.is_empty() {
                         out.push(Row::Detail(reason.to_string(), if matches!(st, State::Error(_)) { th_err } else { Color::rgb(0x9d9d9d) }));
                     }
-                    if !it.detail.is_empty() && it.section != Section::Mcp {
+                    let grey = Color::rgb(0x9d9d9d);
+                    if let Some(p) = it.mcp.as_ref().and_then(ferrum_agent::customize::control::package_pin) {
+                        out.push(Row::Detail(match &p.version {
+                            Some(v) => format!("Package {} pinned to {v} (Use Latest Version / Pin Version... in the menu)", p.package),
+                            None => format!("Package {} — not pinned: {} takes the latest at each start (Pin Version... in the menu)", p.package, p.manager),
+                        }, grey));
+                    }
+                    if it.section == Section::Plugins && !it.marketplace {
+                        let x = &it.extra;
+                        let ver = x.get("version").and_then(Value::as_str).unwrap_or("");
+                        match x.get("latest").and_then(Value::as_str) {
+                            Some(l) => out.push(Row::Detail(format!("Version {ver} · {l} available"), Color::rgb(0x3794ff))),
+                            None if !ver.is_empty() => out.push(Row::Detail(format!("Version {ver} · no newer version known (... > Check for Plugin Updates)"), grey)),
+                            None => {}
+                        }
+                        if let Some(a) = x.pointer("/manifest/author/name").and_then(Value::as_str) {
+                            out.push(Row::Detail(format!("By {a}"), grey));
+                        }
+                        for (k, label) in [("skills", "Skills"), ("commands", "Commands"), ("agents", "Subagents"), ("hooks", "Hooks"), ("mcpServers", "MCP servers")] {
+                            let names: Vec<&str> = x.pointer(&format!("/contributes/{k}")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                            if !names.is_empty() {
+                                out.push(Row::Detail(format!("{label} ({}): {}", names.len(), names.iter().take(12).copied().collect::<Vec<_>>().join(", ")), grey));
+                            }
+                        }
+                    }
+                    if !it.detail.is_empty() && !matches!(it.section, Section::Mcp | Section::Plugins) {
                         out.push(Row::Detail(it.detail.clone(), Color::rgb(0x9d9d9d)));
                     }
                 }
@@ -225,20 +254,19 @@ impl CustomView {
         wrapped
     }
 
-    fn actions_for(it: &Item, st: &State) -> Vec<Act> {
+    fn actions_for(it: &Item, _st: &State, live: bool) -> Vec<Act> {
         let mut v = Vec::new();
         match it.section {
             Section::Mcp => {
-                if it.agent == Agent::Claude && it.scope == Scope::Project {
-                    v.push(if *st == State::Active { Act::TurnOff } else { Act::TurnOn });
-                } else if it.agent == Agent::Claude {
-                    v.push(if *st == State::Disabled { Act::Enable } else { Act::Disable });
-                }
                 if it.mcp.as_ref().is_some_and(|d| d.is_stdio()) {
                     v.push(Act::Test);
                 }
+                if live && it.agent == Agent::Claude {
+                    v.push(Act::Restart);
+                }
+                v.push(Act::Edit);
             }
-            Section::Plugins if !it.marketplace => v.push(if it.agent_enabled == Some(false) { Act::Enable } else { Act::Disable }),
+            Section::Hooks | Section::Skills | Section::Commands | Section::Subagents => v.push(Act::Edit),
             _ => {}
         }
         v.push(Act::Open);
@@ -246,26 +274,66 @@ impl CustomView {
         v
     }
 
+    /// Rows with an inline ON / OFF switch (everything Ferrum can switch).
+    fn has_switch(it: &Item) -> bool {
+        it.agent == Agent::Claude && !it.marketplace && it.section != Section::Instructions
+    }
+
+    /// Enable / Disable entries (VS Code's Extensions view: Enable, Enable (Workspace), ...).
+    fn switch_entries(it: &Item, st: &State, v: &mut Vec<MenuEntry>) {
+        let a = json!({"key": it.key()});
+        let e = |l: &str, c: &str| MenuEntry::with_args(l, c, a.clone());
+        if !Self::has_switch(it) {
+            return;
+        }
+        let project_side = it.scope != Scope::User;
+        match it.section {
+            Section::Mcp if it.scope == Scope::Project => v.push(if st.is_on() { e("Turn Off for This Project", "agentCustomizations.turnOff") } else { e("Turn On for This Project", "agentCustomizations.turnOn") }),
+            Section::Hooks => v.push(if matches!(st, State::Active) { e("Turn Off", "agentCustomizations.disable") } else { e("Turn On...", "agentCustomizations.enable") }),
+            Section::Plugins if project_side => v.push(if st.is_on() { e("Disable for This Project", "agentCustomizations.disableHere") } else { e("Enable for This Project", "agentCustomizations.enableHere") }),
+            _ => {
+                if st.is_on() {
+                    v.push(e("Disable", "agentCustomizations.disable"));
+                    v.push(e("Disable for This Project", "agentCustomizations.disableHere"));
+                } else {
+                    v.push(e("Enable", "agentCustomizations.enable"));
+                    if it.section == Section::Plugins {
+                        v.push(e("Enable for This Project", "agentCustomizations.enableHere"));
+                    }
+                }
+            }
+        }
+        v.push(MenuEntry::Separator);
+    }
+
     fn context_menu(it: &Item, st: &State) -> Vec<MenuEntry> {
         let a = json!({"key": it.key()});
         let e = |l: &str, c: &str| MenuEntry::with_args(l, c, a.clone());
         let mut v = Vec::new();
+        Self::switch_entries(it, st, &mut v);
         match it.section {
             Section::Mcp => {
-                if it.agent == Agent::Claude && it.scope == Scope::Project {
-                    v.push(if *st == State::Active { e("Turn Off for This Project", "agentCustomizations.turnOff") } else { e("Turn On for This Project", "agentCustomizations.turnOn") });
-                } else if it.agent == Agent::Claude {
-                    v.push(if *st == State::Disabled { e("Enable", "agentCustomizations.enable") } else { e("Disable", "agentCustomizations.disable") });
-                }
+                v.push(e("Edit...", "agentCustomizations.edit"));
                 if it.mcp.as_ref().is_some_and(|d| d.is_stdio()) {
                     v.push(e("Test Server", "agentCustomizations.test"));
                 }
-                v.push(MenuEntry::item("Show Output", "agentCustomizations.showOutput"));
+                if it.agent == Agent::Claude {
+                    v.push(e("Restart in Running Chats", "agentCustomizations.restart"));
+                }
+                if let Some(p) = it.mcp.as_ref().and_then(ferrum_agent::customize::control::package_pin) {
+                    v.push(MenuEntry::Separator);
+                    if p.version.is_some() {
+                        v.push(e("Use Latest Version", "agentCustomizations.useLatest"));
+                    }
+                    v.push(e("Pin Version...", "agentCustomizations.pinVersion"));
+                }
                 v.push(MenuEntry::Separator);
+                v.push(MenuEntry::item("Show Output", "agentCustomizations.showOutput"));
                 v.push(e("Open Configuration", "agentCustomizations.open"));
                 v.push(e("Remove Server", "agentCustomizations.remove"));
             }
             Section::Skills | Section::Commands | Section::Subagents => {
+                v.push(e("Edit...", "agentCustomizations.edit"));
                 v.push(e("Open", "agentCustomizations.open"));
                 v.push(e("Rename...", "agentCustomizations.rename"));
                 v.push(MenuEntry::Separator);
@@ -282,13 +350,20 @@ impl CustomView {
                 v.push(e("Remove Marketplace", "agentCustomizations.remove"));
             }
             Section::Plugins => {
-                v.push(if it.agent_enabled == Some(false) { e("Enable", "agentCustomizations.enable") } else { e("Disable", "agentCustomizations.disable") });
-                v.push(e("Update", "agentCustomizations.update"));
+                v.push(e(if ferrum_agent::customize::control::plugin_update(it).is_some() { "Update" } else { "Update (check the marketplace)" }, "agentCustomizations.update"));
                 v.push(e("Uninstall", "agentCustomizations.remove"));
                 v.push(MenuEntry::Separator);
+                v.push(e("Open Plugin Folder", "agentCustomizations.open"));
                 v.push(MenuEntry::item("Show Output", "agentCustomizations.showOutput"));
             }
-            Section::Hooks | Section::Instructions => v.push(e("Open", "agentCustomizations.open")),
+            Section::Hooks => {
+                v.push(e("Edit...", "agentCustomizations.edit"));
+                v.push(e("Open Configuration", "agentCustomizations.open"));
+                if it.scope == Scope::User {
+                    v.push(MenuEntry::item("Turn On All User Hooks", "agentCustomizations.userHooksOn"));
+                }
+            }
+            Section::Instructions => v.push(e("Open", "agentCustomizations.open")),
         }
         v
     }
@@ -301,7 +376,7 @@ impl CustomView {
             Section::Subagents => ("agentCustomizations.newSubagent", "New Subagent..."),
             Section::Plugins => ("agentCustomizations.installPlugin", "Install Plugin..."),
             Section::Instructions => ("agentCustomizations.createClaudeMd", "Create CLAUDE.md"),
-            Section::Hooks => return None,
+            Section::Hooks => ("agentCustomizations.addHook", "Add Hook..."),
         })
     }
 }
@@ -330,7 +405,7 @@ fn state_color(wb: &Workbench, st: &State) -> Color {
         State::Active => th.get("testing.iconPassed", Color::rgb(0x73c991)),
         State::Error(_) => th.error_fg,
         State::Maybe(_) => th.warning_icon,
-        State::Off(_) | State::Disabled => th.desc_fg,
+        State::Off(_) | State::Disabled(_) => th.desc_fg,
     }
 }
 
@@ -347,7 +422,7 @@ fn draw_state(scene: &mut Scene, r: Rect, st: &State, c: Color) {
             scene.fill_rounded(Rect::new(cr.x, cr.y + d * 0.5, d, d * 0.5), d * 0.25, c);
         }
         State::Off(_) => scene.border(cr, 1.2, d * 0.5, c),
-        State::Disabled => {
+        State::Disabled(_) => {
             scene.border(cr, 1.2, d * 0.5, c);
             scene.line(Point::new(cr.x + d * 0.15, cr.bottom() - d * 0.15), Point::new(cr.right() - d * 0.15, cr.y + d * 0.15), 1.2, c);
         }
@@ -361,22 +436,14 @@ fn act_glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
     let lw = (s / 14.0).clamp(1.0, 2.0);
     match act {
         Act::Open => view_kit::draw_glyph(sc, Glyph::OpenFile, r, c),
-        Act::TurnOn | Act::Enable => {
-            // power: a ring open at the top and a bar through the gap
-            let steps = 14;
-            for i in 0..steps {
-                let a0 = 0.6 + i as f32 * (std::f32::consts::TAU - 1.2) / steps as f32;
-                let a1 = a0 + (std::f32::consts::TAU - 1.2) / steps as f32;
-                sc.line(p(0.3 * a0.sin(), -0.3 * a0.cos()), p(0.3 * a1.sin(), -0.3 * a1.cos()), lw, c);
-            }
-            sc.line(p(0.0, -0.38), p(0.0, -0.04), lw, c);
+        Act::Edit => {
+            // a pencil
+            sc.line(p(-0.28, 0.28), p(0.2, -0.2), lw * 1.6, c);
+            sc.line(p(0.2, -0.2), p(0.3, -0.3), lw, c);
+            sc.line(p(-0.32, 0.32), p(-0.24, 0.2), lw, c);
         }
-        Act::TurnOff | Act::Disable => {
-            let d = s * 0.6;
-            let cr = Rect::new(cx - d * 0.5, cy - d * 0.5, d, d);
-            sc.border(cr, lw, d * 0.5, c);
-            sc.line(p(-0.2, 0.2), p(0.2, -0.2), lw, c);
-        }
+        Act::Restart => icons::draw(sc, Icon::Refresh, r, c),
+        Act::Update => {}
         Act::Test => {
             // play
             sc.line(p(-0.2, -0.3), p(-0.2, 0.3), lw, c);
@@ -468,6 +535,10 @@ impl SidebarView for CustomView {
         let fr = Rect::new(rect.x + pad, y, rect.w - pad * 3.0 - show_w, m.px(24.0));
         self.filter.paint(scene, cx, fr);
         self.hits.push((fr, Hit::Field(Field::Filter)));
+        let fr = Rect::new(fr.x, fr.y, fr.w - m.px(26.0), fr.h);
+        let mb = Rect::new(rect.right() - pad - m.px(22.0), y + m.px(1.0), m.px(22.0), m.px(22.0));
+        view_kit::icon_button(scene, &th, mb, self.hover == Some(Hit::MoreActions), |sc, r, c| icons::draw(sc, Icon::Ellipsis, r, c));
+        self.hits.push((mb, Hit::MoreActions));
         let sr = Rect::new(fr.right() + pad, y, show_w, m.px(24.0));
         if self.hover == Some(Hit::ShowPick) {
             scene.fill_rounded(sr, 3.0, th.list_hover_bg);
@@ -475,6 +546,17 @@ impl SidebarView for CustomView {
         scene.draw_text_line(&sl, Point::new(sr.x + m.px(6.0), sr.y), sr.h);
         self.hits.push((sr, Hit::ShowPick));
         y = fr.bottom() + m.px(6.0);
+        // ---- this folder's master switch
+        if wb.workspace.is_some() {
+            let on = !super::launch_ctx(wb).project_off;
+            let lr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(20.0));
+            let text = if on { "Project customizations" } else { "Project customizations: all off here" };
+            shape_clip(scene, cx, text, m.ui_small, if on { th.desc_fg } else { th.warning_icon }, Point::new(lr.x, lr.y), lr.w - m.px(40.0), lr.h);
+            let sw = Rect::new(lr.right() - m.px(30.0), lr.y + (lr.h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
+            paint_switch(scene, &th, sw, on, self.hover == Some(Hit::ProjectSwitch));
+            self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::ProjectSwitch));
+            y = lr.bottom() + m.px(4.0);
+        }
         // ---- Restricted Mode
         let restricted = wb.workspace.is_some() && !wb.is_trusted();
         if restricted {
@@ -575,10 +657,31 @@ impl SidebarView for CustomView {
                     self.hits.push((rr, Hit::Row(vi)));
                     let col = state_color(wb, stt);
                     draw_state(scene, Rect::new(rr.x + m.px(20.0), yy, m.px(14.0), row_h), stt, col);
-                    // right side: actions on hover, else agent · scope and the state
+                    // right side: the ON / OFF switch, then actions on hover, else the
+                    // Update button, agent · scope and the state
                     let mut right = rr.right() - m.px(4.0);
+                    if Self::has_switch(it) {
+                        let sw = Rect::new(right - m.px(28.0), yy + (row_h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
+                        paint_switch(scene, &th, sw, stt.is_on(), self.hover == Some(Hit::Toggle(vi)));
+                        self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::Toggle(vi)));
+                        right = sw.x - m.px(6.0);
+                    }
+                    let is_live = it.section == Section::Mcp && live.contains_key(&it.name);
+                    if it.section == Section::Plugins
+                        && let Some(v) = ferrum_agent::customize::control::plugin_update(it)
+                    {
+                        let label = "Update";
+                        let l = cx.text().shape(label, FontId::UI, m.ui_small, th.get("button.foreground", Color::rgb(0xffffff)));
+                        let b = Rect::new(right - l.width() - m.px(12.0), yy + m.px(3.0), l.width() + m.px(12.0), row_h - m.px(6.0));
+                        let bg = th.get("extensionButton.prominentBackground", th.get("button.background", Color::rgb(0x0e639c)));
+                        scene.fill_rounded(b, 2.0, if self.hover == Some(Hit::RowAct(vi, Act::Update)) { bg.fade(0.85) } else { bg });
+                        scene.draw_text_line(&l, Point::new(b.x + m.px(6.0), b.y), b.h);
+                        self.hits.push((b, Hit::RowAct(vi, Act::Update)));
+                        right = b.x - m.px(6.0);
+                        let _ = v;
+                    }
                     if hovered || selected {
-                        for act in Self::actions_for(it, stt).into_iter().rev() {
+                        for act in Self::actions_for(it, stt, is_live).into_iter().rev() {
                             let b = Rect::new(right - btn, by, btn, btn);
                             view_kit::icon_button(scene, &th, b, self.hover == Some(Hit::RowAct(vi, act)), |sc, r, c| act_glyph(sc, act, r, c));
                             self.hits.push((b, Hit::RowAct(vi, act)));
@@ -722,7 +825,7 @@ impl SidebarView for CustomView {
             Event::MouseMove { pos, .. } => {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
                 let h = match h {
-                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Header(_) | Hit::HeaderAdd(_)) if !self.list_rect.contains(*pos) => None,
+                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) if !self.list_rect.contains(*pos) => None,
                     other => other,
                 };
                 if h != self.hover {
@@ -743,9 +846,9 @@ impl SidebarView for CustomView {
                 true
             }
             Event::MouseDown { button, pos, click_count, .. } => {
-                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Header(_) | Hit::HeaderAdd(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
                 if *button == MouseButton::Right {
-                    if let Some(Hit::Row(r) | Hit::RowAct(r, _)) = hit
+                    if let Some(Hit::Row(r) | Hit::RowAct(r, _) | Hit::Toggle(r)) = hit
                         && let Some((it, st)) = self.row_item(wb, r)
                     {
                         self.selected = Some(it.key());
@@ -820,6 +923,19 @@ impl CustomView {
             Hit::ShowPick => {
                 wb.run_command(cx, "agentCustomizations.show", &json!({}));
             }
+            Hit::MoreActions => {
+                wb.run_command(cx, "agentCustomizations.moreActions", &json!({"x": pos.x, "y": pos.y}));
+            }
+            Hit::ProjectSwitch => {
+                let off = super::launch_ctx(wb).project_off;
+                wb.run_command(cx, if off { "agentCustomizations.projectOn" } else { "agentCustomizations.projectOff" }, &json!({}));
+            }
+            Hit::Toggle(r) => {
+                if let Some((it, _)) = self.row_item(wb, r) {
+                    self.selected = Some(it.key());
+                    wb.run_command(cx, "agentCustomizations.toggle", &json!({"key": it.key()}));
+                }
+            }
             Hit::Trust => {
                 wb.run_command(cx, "workbench.trust.manage", &json!({}));
             }
@@ -893,12 +1009,17 @@ impl CustomView {
         // header strip
         let hr = Rect::new(area.x, y, area.w, m.px(22.0));
         scene.fill_rect(hr, th.section_header_bg);
-        let title = format!("ADD MCP SERVER{}", if f.queue.is_empty() { String::new() } else { format!(" (1 of {})", f.queue.len() + 1) });
+        let title = match &f.editing {
+            Some(it) => format!("EDIT MCP SERVER · {}", it.scope.name().to_uppercase()),
+            None => format!("ADD MCP SERVER{}", if f.queue.is_empty() { String::new() } else { format!(" (1 of {})", f.queue.len() + 1) }),
+        };
         let sty = TextStyle::color(th.section_header_fg).bold();
         let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
         scene.draw_text_line(&l, Point::new(hr.x + m.px(20.0), hr.y), hr.h);
-        let kind = cx.text().shape(&format!("from {}", f.kind), FontId::UI, m.ui_small, th.desc_fg);
-        scene.draw_text_line(&kind, Point::new(hr.right() - kind.width() - m.px(10.0), hr.y), hr.h);
+        if f.editing.is_none() {
+            let kind = cx.text().shape(&format!("from {}", f.kind), FontId::UI, m.ui_small, th.desc_fg);
+            scene.draw_text_line(&kind, Point::new(hr.right() - kind.width() - m.px(10.0), hr.y), hr.h);
+        }
         y = hr.bottom() + gap;
         let label = |scene: &mut Scene, cx: &mut Cx, t: &str, y: f32| {
             let s = cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg);
@@ -975,7 +1096,7 @@ impl CustomView {
                 y += m.px(18.0);
             }
         }
-        if !f.def.literal_secrets().is_empty() {
+        if !f.def.literal_secrets().is_empty() && f.editing.as_ref().is_none_or(|i| i.scope == Scope::Project) {
             for l in wrap(cx, "Secrets are masked. Saved for the team (.mcp.json), they become ${VAR} references and the value stays yours.", m.ui_small, w) {
                 let s = cx.text().shape(&l, FontId::UI, m.ui_small, th.desc_fg);
                 scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
@@ -990,7 +1111,7 @@ impl CustomView {
         secondary_button(scene, cx, &th, &m, tb, "Test", self.hover == Some(Hit::FormTest), can_test);
         self.hits.push((tb, Hit::FormTest));
         let sb = Rect::new(tb.right() + gap, y, bw, bh);
-        view_kit::paint_button(scene, cx, &th, &m, sb, if f.saving { "Saving..." } else { "Save..." }, self.hover == Some(Hit::FormSave), !restricted && !f.saving);
+        view_kit::paint_button(scene, cx, &th, &m, sb, if f.saving { "Saving..." } else if f.editing.is_some() { "Save" } else { "Save..." }, self.hover == Some(Hit::FormSave), !restricted && !f.saving);
         self.hits.push((sb, Hit::FormSave));
         let cb = Rect::new(sb.right() + gap, y, bw, bh);
         secondary_button(scene, cx, &th, &m, cb, "Cancel", self.hover == Some(Hit::FormCancel), true);
@@ -999,6 +1120,18 @@ impl CustomView {
         scene.fill_rect(Rect::new(area.x, y - m.px(4.0), area.w, 1.0), th.input_border);
         y
     }
+}
+
+/// An ON / OFF switch (a pill with a knob; the accent colour when on).
+fn paint_switch(scene: &mut Scene, th: &crate::theme::UiTheme, r: Rect, on: bool, hover: bool) {
+    let accent = th.get("button.background", Color::rgb(0x0e639c));
+    let off_bg = th.get("input.background", Color::rgb(0x3c3c3c));
+    let bg = if on { accent } else { off_bg };
+    scene.fill_rounded(r, r.h * 0.5, if hover { bg.fade(0.85) } else { bg });
+    scene.border(r, 1.0, r.h * 0.5, if on { accent } else { th.get("checkbox.border", Color::rgb(0x6b6b6b)) });
+    let d = r.h - 4.0;
+    let x = if on { r.right() - d - 2.0 } else { r.x + 2.0 };
+    scene.fill_rounded(Rect::new(x, r.y + 2.0, d, d), d * 0.5, if on { Color::rgb(0xffffff) } else { th.get("foreground", Color::rgb(0xbbbbbb)).fade(0.8) });
 }
 
 #[allow(clippy::too_many_arguments)]
