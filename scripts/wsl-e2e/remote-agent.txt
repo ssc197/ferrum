@@ -14,6 +14,7 @@ cmd workbench.action.chat.submit {"text": "one"}
 wait-for 120000 /agent/cards >= 1
 dump-state OUT\agent-card-write.json
 cmd agent.showPermission {"id": 1}
+wait-for 120000 /agent/cards/0/shown == true
 advance 500
 key tab
 key enter
@@ -28,6 +29,7 @@ cmd workbench.action.chat.submit {"text": "two"}
 wait-for 120000 /agent/cards >= 2
 dump-state OUT\agent-card-command.json
 cmd agent.showPermission {"id": 2}
+wait-for 120000 /agent/cards/1/shown == true
 advance 500
 key enter
 wait-for 120000 /agent/conns/0/turns/1/running == false
