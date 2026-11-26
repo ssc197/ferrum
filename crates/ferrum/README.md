@@ -187,6 +187,15 @@ Choices are the USER setting `ferrum.agent.mcp` (`enabled`, `disabled`, `userHoo
 off all project customizations of a folder. Restricted Mode: read-only, no process.
 Output channels "Agent Customizations" and "Agent Plugins" show every command line.
 
+chat's clock icon) lists the folder's past chats from Claude Code's own store
+(`ferrum_agent::history::claude`, bounded, read-only), Codex's `thread/list` (while Codex
+runs) and Ferrum's index (`<state dir>/chat-history.json`, 0600), grouped Today / Yesterday
+/ Last 7 days / Older; a picked chat shows its transcript and resumes with the next message
+(`session/resume`: `claude --resume <id>` with the limits and the gate, Codex
+`thread/resume`); the open chat is shown again after a restart without starting anything;
+Rename Chat..., Delete Chat from History..., Clear Chat History.... State:
+`wb.agent.history`.
+
 CODE (CLAUDE.AI) sections of the same view (`routines/view.rs`, rows painted into
 `CustomView` as `Row::R`), the Quick Input editor and time editor (`routines/editor.rs`), the
 scheduler (`routines/mod.rs`: one wall-clock timer on its own thread,
