@@ -9,6 +9,7 @@
 //! { "version": "0.145.0",            // in initialize's userAgent
 //!   "logged_in": true,               // account/read
 //!   "missing": ["thread/start"],     // methods answered as unknown
+//!   "threads": [ {id, cwd, name, preview, createdAt, updatedAt, turns} ],  // thread/list, read, resume, delete
 //!   "turns": [ [step, ...], ... ] }  // one list per turn/start
 //! ```
 //! Steps: `{"text": s}` (streamed in 3 deltas), `{"thought": s}`, `{"plan": [[step, status]]}`,
@@ -239,6 +240,7 @@ pub fn main() {
     let version = script.get("version").and_then(Value::as_str).unwrap_or("0.145.0").to_string();
     let missing: Vec<String> = script.get("missing").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let turns: Vec<Value> = script.get("turns").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut threads: Vec<Value> = script.get("threads").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut turn_ix = 0usize;
     let mut initialized = false;
     while let Some(m) = f.recv() {
@@ -273,6 +275,40 @@ pub fn main() {
                 f.send(&json!({ "id": id, "result": { "thread": thread, "model": "gpt-test", "modelProvider": "openai", "cwd": p["cwd"],
                     "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user", "sandbox": { "type": "workspaceWrite" } } }));
                 f.notify("thread/started", json!({ "thread": thread }));
+            }
+            // chat history: `"threads": [{id, cwd, name, preview, createdAt, updatedAt, turns}]`
+            "thread/list" => {
+                let cwd = m.pointer("/params/cwd").cloned().unwrap_or(Value::Null);
+                let data: Vec<Value> = threads
+                    .iter()
+                    .filter(|t| cwd.is_null() || t["cwd"] == cwd)
+                    .map(|t| {
+                        let mut t = t.clone();
+                        t["turns"] = json!([]);
+                        t
+                    })
+                    .collect();
+                f.send(&json!({ "id": id, "result": { "data": data, "nextCursor": null } }));
+            }
+            "thread/read" | "thread/resume" | "thread/delete" => {
+                let tid = m.pointer("/params/threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                match threads.iter().position(|t| t["id"] == json!(tid)) {
+                    Some(i) if method == "thread/delete" => {
+                        threads.remove(i);
+                        f.send(&json!({ "id": id, "result": {} }));
+                    }
+                    Some(i) => {
+                        let mut t = threads[i].clone();
+                        if method == "thread/resume" {
+                            f.thread = tid.clone();
+                        } else if m.pointer("/params/includeTurns").and_then(Value::as_bool) != Some(true) {
+                            t["turns"] = json!([]);
+                        }
+                        f.send(&json!({ "id": id, "result": { "thread": t, "model": "gpt-test", "modelProvider": "openai", "cwd": t["cwd"],
+                            "approvalPolicy": m.pointer("/params/approvalPolicy").cloned().unwrap_or(Value::Null), "approvalsReviewer": "user", "sandbox": { "type": "workspaceWrite" } } }));
+                    }
+                    None => f.send(&json!({ "id": id, "error": { "code": -32600, "message": format!("no rollout found for thread id {tid}") } })),
+                }
             }
             "turn/interrupt" => f.send(&json!({ "id": id, "result": {} })),
             "turn/start" => {

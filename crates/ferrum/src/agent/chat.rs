@@ -712,7 +712,7 @@ impl SidebarView for ChatView {
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Follow, follow_on, super::follow::draw_eye);
         x -= b + m.px(2.0);
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::History, false, |s, r, c| icons::draw(s, Icon::Refresh, r, c));
+        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::History, false, |s, r, c| icons::draw(s, Icon::History, r, c));
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
 
@@ -1885,7 +1885,11 @@ impl ChatView {
         let cw = tr.w - pad * 2.0;
         let sel = wb.agent.selected.clone();
         let name = wb.agent.display_name(&sel);
-        let Some((_, rt, sid)) = wb.agent.current() else {
+        // the live chat, else a past chat opened from the history (not running yet: it
+        // resumes with the next message)
+        let shown = wb.agent.current().map(|(_, rt, sid)| (Some(rt), sid.to_string())).or_else(|| super::history::restored_for(wb, &sel).map(|r| (None, r.id.clone())));
+        let Some((rto, sid)) = shown else {
+            super::history::maybe_reopen(wb);
             // no chat yet (the agent starts with the first message): the introduction, the
             // message on its way, and what happened to earlier attempts
             let mut y = tr.y + m.px(4.0);
@@ -1923,9 +1927,14 @@ impl ChatView {
             self.scroll = 0.0;
             self.stick_bottom = true;
         }
-        let Some(sess) = rt.session(&sid) else { return };
-        let extras = wb.agent.extras.get(&super::extras_key(&sel, &sid)).cloned().unwrap_or_default();
-        let running = rt.running_turn().is_some_and(|t| t.session == sid);
+        let sess = match rto {
+            Some(rt) => rt.session(&sid),
+            None => super::history::restored_for(wb, &sel).map(|r| &r.state),
+        };
+        let Some(sess) = sess else { return };
+        let ekey = if rto.is_some() { sid.clone() } else { format!("~{sel}") };
+        let extras = wb.agent.extras.get(&super::extras_key(&sel, &ekey)).cloned().unwrap_or_default();
+        let running = rto.and_then(|rt| rt.running_turn()).is_some_and(|t| t.session == sid);
         let has_pending = wb.agent.send.pending_for(&sel).is_some();
         // Rows: (kind, height) computed first (heights cached), then painted when visible.
         enum Row {
@@ -2100,7 +2109,7 @@ impl ChatView {
                             if self.catchup_open {
                                 let since = wb.agent.catchup.as_ref().map(|c| c.0).unwrap_or(0);
                                 let mut yy = br.bottom() + m.px(2.0);
-                                for e in rt.activity().entries().iter().filter(|e| e.at_ms >= since).filter(|e| entry_text(wb, e).is_some()).rev().take(6) {
+                                for e in rto.into_iter().flat_map(|rt| rt.activity().entries().iter()).filter(|e| e.at_ms >= since).filter(|e| entry_text(wb, e).is_some()).rev().take(6) {
                                     let t = fit(cx, &format!("{} \u{2014} {}", entry_text(wb, e).unwrap_or_default(), provenance_label(e)), m.ui_small, th.desc_fg, cw - m.px(20.0));
                                     scene.draw_text_line(&t, Point::new(x + m.px(12.0), yy), m.px(22.0));
                                     yy += m.px(22.0);
@@ -2189,7 +2198,7 @@ impl ChatView {
                     }
                     Row::Extra(Extra::Stop { turn, reason, ok }) => {
                         let col = if *ok { th.desc_fg } else { th.warning_icon };
-                        let files = rt.turn(*turn).map(|t| t.files.len()).unwrap_or(0);
+                        let files = rto.and_then(|rt| rt.turn(*turn)).map(|t| t.files.len()).unwrap_or(0);
                         let extra = if files > 0 { format!(" \u{00b7} {files} file{} changed", if files == 1 { "" } else { "s" }) } else { String::new() };
                         let l = fit(cx, &format!("{reason}{extra}"), m.ui_small + 1.0, col, cw);
                         scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(22.0));
@@ -2198,7 +2207,7 @@ impl ChatView {
                             for f in a.flags.iter().take(6) {
                                 let t = format!("\u{2691} {}{}", flag_text(wb, &f.flag), if f.claimed { " (from the agent's reports)" } else { "" });
                                 let l = fit(cx, &t, m.ui_small, th.warning_icon, cw - m.px(8.0));
-                                let loc = f.evidence.first().and_then(|e| rt.activity().get(*e)).and_then(|e| e.location.clone());
+                                let loc = f.evidence.first().and_then(|e| rto.and_then(|rt| rt.activity().get(*e))).and_then(|e| e.location.clone());
                                 let rr = Rect::new(x + m.px(4.0), yy, cw - m.px(4.0), m.px(19.0));
                                 if let Some(lc) = loc.filter(|l| self.link_allowed(wb, &l.path)) {
                                     let k = self.push(rr, Act::Open(lc.path.clone(), lc.lines.map_or(1, |r| r.start + 1)));
@@ -2247,7 +2256,7 @@ impl ChatView {
                         }
                     }
                     Row::Working => {
-                        let paused = rt.run_state() != ferrum_agent::runtime::RunState::Running;
+                        let paused = rto.is_some_and(|rt| rt.run_state() != ferrum_agent::runtime::RunState::Running);
                         status_glyph(scene, Rect::new(x, y + m.px(5.0), m.px(14.0), m.px(14.0)), Status::Running, &th);
                         let l = shape(cx, if paused { "Paused before the next action" } else { "Working\u{2026}" }, m.ui_small + 1.0, th.desc_fg);
                         scene.draw_text_line(&l, Point::new(x + m.px(20.0), y + m.px(2.0)), m.px(22.0));
@@ -2877,34 +2886,9 @@ pub fn submit_now_from_view(wb: &mut Workbench, cx: &mut Cx, text: Option<String
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, wb| submit_from_view_inner(v, wb, cx, text, true));
 }
 
-pub fn show_history(wb: &mut Workbench, _cx: &mut Cx) {
-    let sel = wb.agent.selected.clone();
-    let Some(c) = wb.agent.conns.get(&sel) else {
-        wb.notify(crate::notify::Level::Info, "No chats in this window yet.");
-        return;
-    };
-    let mut items = Vec::new();
-    let rt = c.rt.as_ref();
-    for s in c.history.iter().rev().chain(c.session.iter()) {
-        let first = rt.and_then(|rt| rt.session(s)).and_then(|ss| {
-            ss.title.clone().or_else(|| ss.transcript.iter().find_map(|t| if let TranscriptItem::User(u) = t { Some(u.chars().take(80).collect()) } else { None }))
-        });
-        items.push(QuickItem { label: first.unwrap_or_else(|| "(empty chat)".into()), description: if Some(s) == c.session.as_ref() { "current".into() } else { String::new() }, id: s.clone(), ..Default::default() });
-    }
-    crate::quick_input::open_pick(wb, "Select a chat of this window (the agent keeps its own history)", items, move |wb, _cx, it| {
-        let id = wb.agent.selected.clone();
-        if let Some(c) = wb.agent.conns.get_mut(&id)
-            && c.session.as_deref() != Some(&it.id)
-        {
-            if let Some(old) = c.session.replace(it.id.clone())
-                && !c.history.contains(&old)
-            {
-                c.history.push(old);
-            }
-            c.history.retain(|h| *h != it.id);
-        }
-        wb.agent.chat_dirty = true;
-    });
+/// "Show Chats..." (the History action): every past chat of this folder (`history.rs`).
+pub fn show_history(wb: &mut Workbench, cx: &mut Cx) {
+    super::history::show(wb, cx);
 }
 
 pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {

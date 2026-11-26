@@ -718,6 +718,14 @@ record! {
     pub struct AgentRoutine { id: u64, json: String }
 }
 record! { pub struct AgentRoutineDone { id: u64, json: String } }
+record! {
+    /// Protocol 12 (`agent-history`): one chat-history request of the channel's folder (JSON:
+    /// `ferrum_agent::history::ops`: list / read / trash of Claude Code's own session store).
+    /// The server serves ITS folder (the channel's), never one the request names; trash needs
+    /// a trusted channel.
+    pub struct AgentHistory { id: u64, json: String }
+}
+record! { pub struct AgentHistoryDone { id: u64, json: String } }
 record! { pub struct AgentStarted { pid: u32, cgroup: bool, program: RemotePath } }
 record! {
     /// The spawn did not happen. `gate`: the project configuration is not the accepted one
@@ -990,6 +998,8 @@ messages! {
     0x0A19 => AgentStdinAck,
     0x8A1A => AgentRoutine,
     0x0A1B => AgentRoutineDone,
+    0x8A1C => AgentHistory,
+    0x0A1D => AgentHistoryDone,
 }
 
 impl Msg {

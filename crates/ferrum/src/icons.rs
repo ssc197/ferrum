@@ -31,6 +31,8 @@ pub enum Icon {
     NewFile,
     NewFolder,
     Refresh,
+    /// Codicon `history`: a clock face whose rim turns back into an arrow (Show Chats).
+    History,
     Collapse,
     ReplaceOne,
     ReplaceAll,
@@ -271,6 +273,17 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             );
             scene.line(p(0.12, -0.36), p(0.28, -0.28), lw, c);
             scene.line(p(0.28, -0.28), p(0.2, -0.12), lw, c);
+        }
+        Icon::History => {
+            let rr = 0.32 * s;
+            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
+            // the rim opens at the upper left and ends in an arrow head (turning back)
+            scene.fill_rect(Rect::new(cx - 0.4 * s, cy - 0.3 * s, 0.2 * s, 0.16 * s), Color::TRANSPARENT);
+            scene.line(p(-0.36, -0.3), p(-0.32, -0.1), lw, c);
+            scene.line(p(-0.32, -0.1), p(-0.14, -0.16), lw, c);
+            // the hands: twelve o'clock to the centre, the centre to four o'clock
+            scene.line(p(0.0, -0.2), p(0.0, 0.0), lw, c);
+            scene.line(p(0.0, 0.0), p(0.14, 0.1), lw, c);
         }
         Icon::Collapse => {
             scene.border(

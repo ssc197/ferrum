@@ -17,6 +17,7 @@ pub mod customize;
 pub mod follow;
 pub mod perf;
 pub mod guard;
+pub mod history;
 pub mod host;
 pub mod hostfs;
 pub mod inline;
@@ -260,6 +261,8 @@ pub struct AgentService {
     pub remote_error: Option<String>,
     /// The Agent Customizations view (`customize`).
     pub custom: customize::Custom,
+    /// Chat history: past chats of the folder, the one reopened, Ferrum's index (`history`).
+    pub history: history::History,
 }
 
 /// One agent's detection result: (id, what was found, why it cannot be started here).
@@ -387,6 +390,7 @@ impl Default for AgentService {
             remote: None,
             remote_error: None,
             custom: Default::default(),
+            history: Default::default(),
         }
     }
 }
@@ -435,6 +439,7 @@ pub fn install(wb: &mut Workbench) {
     wb.file_decorations.insert(0, Box::new(follow::AgentFileDecorations::new(wb.agent.decor.clone())));
     wb.add_extension(Box::new(follow::AgentDecorations::new(wb.agent.decor.clone())));
     register_commands(wb);
+    history::register(wb);
     customize::install(wb);
 }
 
@@ -1031,6 +1036,7 @@ pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
     }
     wb.agent.catchup = None;
     wb.agent.review.selected_turn = None;
+    history::on_new_chat(wb);
     open_chat(wb, cx);
     wb.agent.chat_dirty = true;
 }
@@ -1401,6 +1407,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         return false;
     }
     let mut visible = customize::on_wake(wb, cx);
+    visible |= history::on_wake(wb, cx);
     if !wb.agent.conns.is_empty() {
         if unavailable_reason(wb).is_some() {
             stop_keeping_message(wb, "agents became unavailable in this window");
@@ -1724,6 +1731,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     inline::session_ready(wb, id, &session);
                     continue;
                 }
+                history::on_session_ready(wb, id, &session);
                 let model = wb.agent.settings.model_for(id);
                 let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
@@ -1792,7 +1800,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     send::on_agent(wb, id, send::Event::StartFailed, Some(NOT_SENT.into()));
                 }
             }
-            RuntimeEvent::TurnStarted { turn, .. } => {
+            RuntimeEvent::TurnStarted { turn, session, .. } => {
+                history::on_turn_started(wb, id, &session);
                 wb.agent.follow.turn_started(turn);
                 wb.agent.decor_dirty = true;
             }
@@ -1941,6 +1950,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::Notice(n) => push_extra(wb, id, Extra::Notice(n)),
+            RuntimeEvent::ExtDone { req, result } => history::ext_done(wb, id, req, result),
             RuntimeEvent::AgentExited { info, expected } => {
                 let name = wb.agent.display_name(id);
                 let msg = if expected {
@@ -2422,6 +2432,7 @@ pub fn dump(wb: &Workbench) -> Value {
         // Threads of this process that belong to agents (Linux; read only when dumped).
         "agentThreads": std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("acp-") || c.starts_with("ferrum-agent"))).count()).unwrap_or(0),
         "view": chat::dump_view(wb),
+        "history": history::dump(wb),
     })
 }
 

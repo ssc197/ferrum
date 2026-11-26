@@ -60,6 +60,7 @@ fn answer_id(m: &Msg) -> Option<u64> {
         Msg::AgentReadDone(x) => x.id,
         Msg::AgentCustomizeDone(x) => x.id,
         Msg::AgentRoutineDone(x) => x.id,
+        Msg::AgentHistoryDone(x) => x.id,
         Msg::Error(x) => x.id,
         _ => return None,
     })
@@ -257,6 +258,15 @@ impl RemoteAgentHost {
     pub fn routine(&self, json: &str, timeout: Duration) -> Result<String, String> {
         match self.call(|id| msg::AgentRoutine { id, json: json.to_string() }.into(), timeout)? {
             Msg::AgentRoutineDone(d) => Ok(d.json),
+            m => Err(format!("unexpected answer {}", m.name())),
+        }
+    }
+
+    /// One chat-history request of the channel's folder (protocol 12; JSON in, JSON out, see
+    /// `ferrum_agent::history::ops`). Blocking: call it from a background thread.
+    pub fn history(&self, json: &str) -> Result<String, String> {
+        match self.call(|id| msg::AgentHistory { id, json: json.to_string() }.into(), Duration::from_secs(30))? {
+            Msg::AgentHistoryDone(d) => Ok(d.json),
             m => Err(format!("unexpected answer {}", m.name())),
         }
     }

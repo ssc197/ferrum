@@ -292,6 +292,7 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             msg::AgentCustomizeDone { id: q.id, json: answer.to_string() }.into()
         }
         Msg::AgentRoutine(q) => msg::AgentRoutineDone { id: q.id, json: routine(sh, &q.json).to_string() }.into(),
+        Msg::AgentHistory(q) => msg::AgentHistoryDone { id: q.id, json: history(sh, &q.json).to_string() }.into(),
         Msg::AgentRead(q) => {
             // only inside this channel's folder, whatever roots the client names: every root
             // by its REAL path (a link inside the folder pointing out is not a root), and the
@@ -322,6 +323,28 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             None => msg::Error { id: 0, code: code::INVALID, message: "not a request".into() }.into(),
         },
     }
+}
+
+/// A chat-history request of a WSL window (protocol 12): Claude Code's store of THIS
+/// channel's folder only (whatever the request says), read bounded and without following
+/// links; trash only in a trusted channel, to this host's trash.
+fn history(sh: &HostShared, json: &str) -> serde_json::Value {
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(json) else {
+        return serde_json::json!({"ok": false, "error": "refused: not a request this server knows"});
+    };
+    let trash = |p: &Path| -> Result<(), String> {
+        let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        ferrum_workspace::fsops::apply(&ferrum_workspace::fsops::ResourceOp::Delete { path: p.to_path_buf(), recursive: false, ignore_if_not_exists: false }, &[base]).map(|_| ())
+    };
+    let env_vars = agent_env(&[]);
+    let lookup = |k: &str| env_vars.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let env = ferrum_agent::history::ops::Env {
+        folder: sh.root.to_string_lossy().into_owned(),
+        claude_dir: ferrum_agent::customize::Homes::from_vars(&lookup).map(|h| h.claude_dir),
+        trusted: sh.trusted,
+        trash: &trash,
+    };
+    ferrum_agent::history::ops::serve(&env, &req)
 }
 
 /// A routine run of a WSL window (protocol 11): in THIS channel's folder only, with this

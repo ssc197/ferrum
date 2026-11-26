@@ -1,0 +1,293 @@
+//! Ferrum's own chat index (one owner-only JSON file in Ferrum's state folder, never in a
+//! workspace): the chats Ferrum started (agent, session id, folder, title, times), the
+//! user's renames, entries removed from the list, "Clear history" per folder, and the
+//! chat each folder had open (reopened after a restart). No transcript text is kept here
+//! beyond a title (the first user message, one line, capped).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{Listing, Summary, TITLE_MAX, one_line, valid_id};
+
+/// Entries kept, at most (the least recently updated go first).
+pub const ENTRIES_MAX: usize = 2000;
+const HIDDEN_MAX: usize = 5000;
+const FOLDERS_MAX: usize = 500;
+
+/// A chat Ferrum knows about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    pub folder: String,
+    pub agent: String,
+    pub id: String,
+    pub title: String,
+    /// The user's own title (Rename).
+    pub renamed: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub messages: Option<u32>,
+}
+
+/// The whole index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Index {
+    pub entries: Vec<Entry>,
+    /// (folder, agent, id) removed from the list by the user.
+    pub hidden: Vec<(String, String, String)>,
+    /// Per folder: chats last active at or before this time are not listed (Clear history).
+    pub cleared: BTreeMap<String, i64>,
+    /// Per folder: the chat that was open (agent, id).
+    pub open: BTreeMap<String, (String, String)>,
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+impl Index {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "version": 1,
+            "entries": self.entries.iter().map(|e| json!({
+                "folder": e.folder, "agent": e.agent, "id": e.id, "title": e.title, "renamed": e.renamed,
+                "created": e.created_ms, "updated": e.updated_ms, "messages": e.messages,
+            })).collect::<Vec<_>>(),
+            "hidden": self.hidden.iter().map(|(f, a, i)| json!([f, a, i])).collect::<Vec<_>>(),
+            "cleared": self.cleared,
+            "open": self.open.iter().map(|(f, (a, i))| (f.clone(), json!([a, i]))).collect::<serde_json::Map<_, _>>(),
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Index {
+        let mut ix = Index::default();
+        for e in v.get("entries").and_then(Value::as_array).into_iter().flatten().take(ENTRIES_MAX) {
+            let id = s(e, "id");
+            if !valid_id(&id) {
+                continue;
+            }
+            ix.entries.push(Entry {
+                folder: s(e, "folder"),
+                agent: s(e, "agent"),
+                id,
+                title: one_line(&s(e, "title"), TITLE_MAX),
+                renamed: e.get("renamed").and_then(Value::as_str).map(|t| one_line(t, TITLE_MAX)).filter(|t| !t.is_empty()),
+                created_ms: e.get("created").and_then(Value::as_i64).unwrap_or(0),
+                updated_ms: e.get("updated").and_then(Value::as_i64).unwrap_or(0),
+                messages: e.get("messages").and_then(Value::as_u64).map(|n| n.min(u32::MAX as u64) as u32),
+            });
+        }
+        for h in v.get("hidden").and_then(Value::as_array).into_iter().flatten().take(HIDDEN_MAX) {
+            if let Some([f, a, i]) = h.as_array().map(Vec::as_slice)
+                && let (Some(f), Some(a), Some(i)) = (f.as_str(), a.as_str(), i.as_str())
+            {
+                ix.hidden.push((f.into(), a.into(), i.into()));
+            }
+        }
+        if let Some(m) = v.get("cleared").and_then(Value::as_object) {
+            for (f, t) in m.iter().take(FOLDERS_MAX) {
+                if let Some(t) = t.as_i64() {
+                    ix.cleared.insert(f.clone(), t);
+                }
+            }
+        }
+        if let Some(m) = v.get("open").and_then(Value::as_object) {
+            for (f, x) in m.iter().take(FOLDERS_MAX) {
+                if let Some([a, i]) = x.as_array().map(Vec::as_slice)
+                    && let (Some(a), Some(i)) = (a.as_str(), i.as_str())
+                    && valid_id(i)
+                {
+                    ix.open.insert(f.clone(), (a.into(), i.into()));
+                }
+            }
+        }
+        ix
+    }
+
+    /// Read the index (a missing or damaged file is an empty index).
+    pub fn load(path: &Path) -> Index {
+        match crate::routines::store::read_private(path) {
+            Ok(t) => serde_json::from_str::<Value>(&t).map(|v| Index::from_json(&v)).unwrap_or_default(),
+            Err(_) => Index::default(),
+        }
+    }
+
+    /// Write the index owner-only (through a new file and a rename); creates the folder.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(d) = path.parent() {
+            ferrum_platform::private::ensure_private_dir(d)?;
+        }
+        crate::routines::store::write_private(path, &self.to_json().to_string())
+    }
+
+    fn find_mut(&mut self, folder: &str, agent: &str, id: &str) -> Option<&mut Entry> {
+        self.entries.iter_mut().find(|e| e.folder == folder && e.agent == agent && e.id == id)
+    }
+
+    /// A chat was used now (`title`: its first user message when it is new).
+    pub fn touch(&mut self, folder: &str, agent: &str, id: &str, title: &str, now_ms: i64) {
+        if !valid_id(id) {
+            return;
+        }
+        self.hidden.retain(|(f, a, i)| !(f == folder && a == agent && i == id));
+        match self.find_mut(folder, agent, id) {
+            Some(e) => {
+                e.updated_ms = now_ms;
+                if e.title.is_empty() {
+                    e.title = one_line(title, TITLE_MAX);
+                }
+                e.messages = e.messages.map(|n| n.saturating_add(1));
+            }
+            None => self.entries.push(Entry {
+                folder: folder.into(),
+                agent: agent.into(),
+                id: id.into(),
+                title: one_line(title, TITLE_MAX),
+                renamed: None,
+                created_ms: now_ms,
+                updated_ms: now_ms,
+                messages: Some(1),
+            }),
+        }
+        if self.entries.len() > ENTRIES_MAX {
+            self.entries.sort_by_key(|e| std::cmp::Reverse(e.updated_ms));
+            self.entries.truncate(ENTRIES_MAX);
+        }
+    }
+
+    /// The user's own title (`None` / empty: back to the agent's).
+    pub fn rename(&mut self, folder: &str, agent: &str, id: &str, title: Option<&str>) {
+        let t = title.map(|t| one_line(t, TITLE_MAX)).filter(|t| !t.is_empty());
+        match self.find_mut(folder, agent, id) {
+            Some(e) => e.renamed = t,
+            None if t.is_some() && valid_id(id) => self.entries.push(Entry { folder: folder.into(), agent: agent.into(), id: id.into(), renamed: t, ..Default::default() }),
+            None => {}
+        }
+    }
+
+    /// Remove a chat from the list (Ferrum's index only; the agent's own store keeps it).
+    pub fn hide(&mut self, folder: &str, agent: &str, id: &str) {
+        self.entries.retain(|e| !(e.folder == folder && e.agent == agent && e.id == id));
+        if !self.hidden.iter().any(|(f, a, i)| f == folder && a == agent && i == id) {
+            self.hidden.push((folder.into(), agent.into(), id.into()));
+        }
+        if self.hidden.len() > HIDDEN_MAX {
+            let cut = self.hidden.len() - HIDDEN_MAX;
+            self.hidden.drain(..cut);
+        }
+        if self.open.get(folder).is_some_and(|(a, i)| a == agent && i == id) {
+            self.open.remove(folder);
+        }
+    }
+
+    /// Clear the folder's history: nothing active up to now is listed any more.
+    pub fn clear(&mut self, folder: &str, now_ms: i64) {
+        self.entries.retain(|e| e.folder != folder);
+        self.hidden.retain(|(f, _, _)| f != folder);
+        self.cleared.insert(folder.into(), now_ms);
+        self.open.remove(folder);
+    }
+
+    pub fn set_open(&mut self, folder: &str, chat: Option<(&str, &str)>) {
+        match chat {
+            Some((a, i)) if valid_id(i) => {
+                self.open.insert(folder.into(), (a.into(), i.into()));
+            }
+            _ => {
+                self.open.remove(folder);
+            }
+        }
+    }
+
+    pub fn is_hidden(&self, folder: &str, s: &Summary) -> bool {
+        self.hidden.iter().any(|(f, a, i)| f == folder && *a == s.agent && *i == s.id) || self.cleared.get(folder).is_some_and(|t| s.updated_ms <= *t)
+    }
+
+    /// The folder's chats: the agents' listings and Ferrum's own entries merged by (agent,
+    /// id), the user's rename first, then the agent's title; hidden / cleared ones left
+    /// out; newest first.
+    pub fn merge(&self, folder: &str, sources: &[Listing]) -> Vec<Summary> {
+        let mut out: Vec<Summary> = Vec::new();
+        for l in sources {
+            for s in &l.items {
+                if !out.iter().any(|o| o.agent == s.agent && o.id == s.id) {
+                    out.push(s.clone());
+                }
+            }
+        }
+        for e in self.entries.iter().filter(|e| e.folder == folder) {
+            match out.iter_mut().find(|o| o.agent == e.agent && o.id == e.id) {
+                Some(o) => {
+                    if let Some(r) = &e.renamed {
+                        o.title = r.clone();
+                    }
+                    o.updated_ms = o.updated_ms.max(e.updated_ms);
+                    if o.created_ms == 0 {
+                        o.created_ms = e.created_ms;
+                    }
+                }
+                None if e.created_ms > 0 || e.updated_ms > 0 => out.push(Summary {
+                    agent: e.agent.clone(),
+                    id: e.id.clone(),
+                    title: e.renamed.clone().unwrap_or_else(|| e.title.clone()),
+                    created_ms: e.created_ms,
+                    updated_ms: e.updated_ms,
+                    messages: e.messages,
+                }),
+                None => {}
+            }
+        }
+        out.retain(|s| !self.is_hidden(folder, s));
+        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum(agent: &str, id: &str, title: &str, t: i64) -> Summary {
+        Summary { agent: agent.into(), id: id.into(), title: title.into(), created_ms: t, updated_ms: t, messages: None }
+    }
+
+    #[test]
+    fn merge_rename_hide_clear() {
+        let mut ix = Index::default();
+        ix.touch("/w", "codex", "t9", "a Ferrum chat", 50);
+        ix.touch("/x", "codex", "t8", "another folder", 60);
+        let store = Listing { items: vec![sum("claude-code", "a", "store title", 10), sum("claude-code", "b", "B", 30)], notes: vec![] };
+        let m = ix.merge("/w", std::slice::from_ref(&store));
+        assert_eq!(m.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["t9", "b", "a"]);
+        ix.rename("/w", "claude-code", "a", Some("  Mine  "));
+        assert_eq!(ix.merge("/w", std::slice::from_ref(&store)).iter().find(|s| s.id == "a").unwrap().title, "Mine");
+        ix.hide("/w", "claude-code", "b");
+        assert!(!ix.merge("/w", std::slice::from_ref(&store)).iter().any(|s| s.id == "b"));
+        ix.clear("/w", 100);
+        assert!(ix.merge("/w", std::slice::from_ref(&store)).is_empty());
+        // the other folder is untouched
+        assert_eq!(ix.merge("/x", &[]).len(), 1);
+        // a chat used after the clear is listed again
+        ix.touch("/w", "codex", "t10", "new", 200);
+        assert_eq!(ix.merge("/w", &[]).len(), 1);
+    }
+
+    #[test]
+    fn saves_owner_only_and_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state").join("chat-history.json");
+        let mut ix = Index::default();
+        ix.touch("/w", "claude-code", "11111111-1111-4111-8111-111111111111", "hello", 5);
+        ix.set_open("/w", Some(("claude-code", "11111111-1111-4111-8111-111111111111")));
+        ix.save(&p).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let back = Index::load(&p);
+        assert_eq!(back, ix);
+        assert_eq!(Index::load(&d.path().join("missing.json")), Index::default());
+    }
+}

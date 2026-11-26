@@ -36,7 +36,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
         std::fs::write(root.join(n), c).unwrap();
     }
     let script_path = root.parent().unwrap().join("script.json");
-    std::fs::write(&script_path, script.to_string()).unwrap();
+    std::fs::write(&script_path, script.to_string().replace("$ROOT", &root.to_string_lossy())).unwrap();
     let log = root.parent().unwrap().join("native.log");
     let spec = SpawnSpec {
         program: fake_codex(),
@@ -407,4 +407,64 @@ fn launch_args_are_the_bridges() {
     let s = bridge::native_spawn_spec(BridgeKind::Codex, spec);
     assert_eq!(s.args, vec![std::ffi::OsString::from("app-server")]);
     assert_eq!(s.program, Path::new("/opt/codex"));
+}
+
+const OLD: &str = "019a0000-0000-7000-8000-0000000000aa";
+const OTHER: &str = "019a0000-0000-7000-8000-0000000000bb";
+
+fn history_script() -> Value {
+    json!({"turns": [[{"text": "Continued"}]], "threads": [
+        {"id": OLD, "cwd": "$ROOT", "name": null, "preview": "old question", "createdAt": 100, "updatedAt": 200, "ephemeral": false,
+         "turns": [{"id": "t", "status": "completed", "items": [
+            {"type": "userMessage", "id": "u", "content": [{"type": "text", "text": "old question"}]},
+            {"type": "agentMessage", "id": "m", "text": "old answer"}]}]},
+        {"id": OTHER, "cwd": "/somewhere/else", "preview": "not ours", "createdAt": 1, "updatedAt": 2, "turns": []}
+    ]})
+}
+
+fn ext(h: &mut Harness, params: Value) -> Result<Value, String> {
+    let r = h.rt.ext_request(ferrum_agent::bridge::HISTORY_METHOD, params);
+    match h.until("history answer", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::ExtDone { req, .. } if *req == r.0)) {
+        RuntimeEvent::ExtDone { result, .. } => result,
+        _ => unreachable!(),
+    }
+}
+
+/// Chat history through the bridge: `_ferrum/history` lists this folder's threads only
+/// (`thread/list {cwd}`), reads one (`thread/read`, refused for another folder's thread),
+/// `session/resume` continues it with `thread/resume` (the transcript given by the
+/// caller) and the next prompt goes to that thread; delete is `thread/delete`.
+#[test]
+fn history_list_read_resume_delete() {
+    let mut h = start(history_script());
+    h.ready();
+    let cwd = h.root.to_string_lossy().into_owned();
+    let l = ferrum_agent::history::Listing::from_json(&ext(&mut h, json!({"op": "list", "cwd": cwd})).unwrap());
+    assert_eq!(l.items.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect::<Vec<_>>(), vec![(OLD, "old question")]);
+    let t = ferrum_agent::history::Transcript::from_json(&ext(&mut h, json!({"op": "read", "sessionId": OLD, "cwd": cwd})).unwrap());
+    assert_eq!(t.items.len(), 2, "{t:?}");
+    assert!(ext(&mut h, json!({"op": "read", "sessionId": OTHER, "cwd": cwd})).is_err(), "another folder's thread");
+    assert!(ext(&mut h, json!({"op": "read", "sessionId": "../x", "cwd": cwd})).is_err());
+    // resume with the transcript read above
+    let prior = ferrum_agent::runtime::SessionState::restored(OLD, &h.root, Some("old question"), &t.items, 1 << 20);
+    let root = h.root.clone();
+    h.rt.resume_session(&root, Purpose::Chat, prior).unwrap();
+    let sid = match h.until("resumed", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        RuntimeEvent::SessionReady { session } => session,
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(sid, OLD);
+    assert_eq!(h.rt.session(&sid).unwrap().transcript.len(), 2, "the past messages are the session's transcript");
+    h.rt.prompt(&sid, "go on").unwrap();
+    h.turn_end();
+    assert!(h.agent_text(&sid).contains("Continued"));
+    let log = native_log(&h);
+    let rs = log.iter().find(|v| v["method"] == "thread/resume").expect("thread/resume sent");
+    assert_eq!(rs["params"]["threadId"], OLD);
+    assert_eq!(rs["params"]["approvalPolicy"], "untrusted", "resumed in the asking mode");
+    assert!(log.iter().any(|v| v["method"] == "turn/start" && v["params"]["threadId"] == OLD));
+    assert!(!log.iter().any(|v| v["method"] == "thread/start"));
+    // an open chat is not deleted; another is
+    assert!(ext(&mut h, json!({"op": "delete", "sessionId": OLD})).is_err());
+    assert!(ext(&mut h, json!({"op": "delete", "sessionId": OTHER})).is_ok());
 }

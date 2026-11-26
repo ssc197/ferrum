@@ -433,7 +433,7 @@ pub struct ClaudeBridge {
     /// `false` until the seam's `claude --help` probe answered ([`Self::set_features`]);
     /// `session/new` requests wait for it.
     features_known: bool,
-    waiting_new: Vec<(Value, Value)>,
+    waiting_new: Vec<(Value, Value, Option<String>)>,
     /// Children still alive after the bridge closed them (session close, eviction, a
     /// stalled child being killed): child -> session. They count toward the live cap and a
     /// session never resumes while its previous process is here.
@@ -543,8 +543,8 @@ impl ClaudeBridge {
         }
         self.features_known = true;
         let mut out = Vec::new();
-        for (id, p) in std::mem::take(&mut self.waiting_new) {
-            self.session_new(id, &p, &mut out);
+        for (id, p, resume) in std::mem::take(&mut self.waiting_new) {
+            self.session_new(id, &p, resume, &mut out);
         }
         out
     }
@@ -747,14 +747,24 @@ impl ClaudeBridge {
                             "loadSession": false,
                             "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                             "mcpCapabilities": { "http": false, "sse": false },
-                            "sessionCapabilities": { "close": {}, "additionalDirectories": {}, "systemPrompt": {} }
+                            "sessionCapabilities": { "close": {}, "additionalDirectories": {}, "systemPrompt": {}, "resume": {} }
                         },
                         "agentInfo": { "name": "ferrum-claude-bridge", "title": "Claude Code", "version": env!("CARGO_PKG_VERSION") },
                         "authMethods": []
                     }),
                 ));
             }
-            "session/new" => self.session_new(id, &params, &mut out),
+            "session/new" => self.session_new(id, &params, None, &mut out),
+            // ACP `session/resume` (resume without a replay): a session of Claude Code's own
+            // store; its process starts now with `--resume <id>` (the app sends it only with
+            // the next message), with every launch limit and the gate of any spawn
+            "session/resume" => match str_of(&params, "sessionId").filter(|s| crate::history::is_uuid(s)).map(str::to_string) {
+                Some(r) if self.sessions.contains_key(&r) || self.closing.values().any(|c| *c == r) => {
+                    out.push(rpc_error(&id, code::INVALID_REQUEST, "this Claude Code chat is already open"))
+                }
+                Some(r) => self.session_new(id, &params, Some(r), &mut out),
+                None => out.push(rpc_error(&id, code::INVALID_PARAMS, "session/resume needs a Claude Code session id")),
+            },
             "session/prompt" => self.session_prompt(id, &params, &mut out),
             crate::bridge::STEER_METHOD => self.session_steer(id, &params, &mut out),
             "session/set_mode" => self.session_set_mode(id, &params, &mut out),
@@ -766,18 +776,22 @@ impl ClaudeBridge {
         out
     }
 
-    fn session_new(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
+    fn session_new(&mut self, id: Value, p: &Value, resume: Option<String>, out: &mut Vec<ClaudeOut>) {
         if !self.features_known {
             if self.waiting_new.len() < MAX_SESSIONS {
-                self.waiting_new.push((id, p.clone()));
+                self.waiting_new.push((id, p.clone(), resume));
             } else {
                 out.push(rpc_error(&id, code::INTERNAL_ERROR, "too many Claude Code sessions on this connection"));
             }
             return;
         }
+        if resume.as_ref().is_some_and(|r| self.sessions.contains_key(r)) {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, "this Claude Code chat is already open"));
+        }
         let rules = self.cfg.rules;
         let Some(cwd) = str_of(p, "cwd").map(PathBuf::from).filter(|c| rules.is_absolute(c)) else {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "session/new needs an absolute cwd"));
+
         };
         if self.sessions.len() >= MAX_SESSIONS {
             return out.push(rpc_error(&id, code::INTERNAL_ERROR, "too many Claude Code sessions on this connection"));
@@ -809,7 +823,11 @@ impl ClaudeBridge {
         if p.get("mcpServers").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
             notes.push("MCP servers passed by the editor are not forwarded to Claude Code yet.".to_string());
         }
-        let sid = self.uuid_v4();
+        let resumed = resume.is_some();
+        let sid = match resume {
+            Some(r) => r,
+            None => self.uuid_v4(),
+        };
         self.tick += 1;
         let mode = if offered_modes(&self.cfg.features).contains(&self.cfg.initial_mode) { self.cfg.initial_mode } else { Mode::Ask };
         self.sessions.insert(
@@ -823,7 +841,7 @@ impl ClaudeBridge {
                 model: self.cfg.model.clone(),
                 child: None,
                 proc: Proc::Down,
-                has_conversation: false,
+                has_conversation: resumed,
                 pending_new: Some(id),
                 queued: None,
                 turn: None,

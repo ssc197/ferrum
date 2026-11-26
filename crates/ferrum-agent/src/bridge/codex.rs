@@ -149,8 +149,11 @@ pub struct Counters {
 #[derive(Debug)]
 enum NativePending {
     Initialize,
-    AccountRead { acp_id: Value, cwd: PathBuf },
-    ThreadStart { acp_id: Value, cwd: PathBuf },
+    /// `resume`: the thread to resume (`session/resume`) instead of a new one.
+    AccountRead { acp_id: Value, cwd: PathBuf, resume: Option<String> },
+    ThreadStart { acp_id: Value, cwd: PathBuf, resume: Option<String> },
+    /// `_ferrum/history` (chat history): `op` list / read / delete for `folder`.
+    History { acp_id: Value, op: &'static str, folder: String },
     TurnStart { session: String },
     Interrupt,
     /// `turn/steer` for the client's `_ferrum/steer` request.
@@ -339,7 +342,8 @@ impl CodexBridge {
             "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             "agentCapabilities": {
                 "loadSession": false,
-                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true }
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
+                "sessionCapabilities": { "resume": {} }
             },
             "agentInfo": { "name": "codex", "title": "Codex", "version": self.version.clone().unwrap_or_default() },
             "authMethods": []
@@ -382,8 +386,27 @@ impl CodexBridge {
                 if !self.native_ready {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
                 }
-                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd })]
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: None })]
             }
+            // ACP `session/resume`: a thread of Codex's own store (`thread/resume`)
+            "session/resume" => {
+                let rules = self.rules;
+                let Some(cwd) = params.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| rules.is_absolute(p)) else {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "session/resume needs an absolute cwd"))];
+                };
+                let Some(tid) = params.get("sessionId").and_then(Value::as_str).filter(|t| crate::history::valid_id(t)).map(str::to_string) else {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "session/resume needs a Codex thread id"))];
+                };
+                if self.sessions.contains_key(&tid) {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_REQUEST, "this Codex chat is already open"))];
+                }
+                if !self.native_ready {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
+                }
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: Some(tid) })]
+            }
+            // chat history: Codex's own thread list / transcript / delete (no model call)
+            crate::bridge::HISTORY_METHOD => self.history(id, &params),
             "session/set_mode" => {
                 let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
                 let mode = params.get("modeId").and_then(Value::as_str).and_then(Mode::parse);
@@ -417,6 +440,24 @@ impl CodexBridge {
             crate::bridge::STEER_METHOD => self.steer(id, &params),
             _ => vec![BridgeOut::ToClient(error_response(&id, codes::METHOD_NOT_FOUND, &format!("not supported by the Codex bridge: {method}")))],
         }
+    }
+
+    /// `_ferrum/history {op, cwd | sessionId}`: `list` -> `thread/list {cwd}` (this folder
+    /// only), `read` -> `thread/read {includeTurns}`, `delete` -> `thread/delete`; answered
+    /// in `crate::history` shapes.
+    fn history(&mut self, id: Value, p: &Value) -> Vec<BridgeOut> {
+        if !self.native_ready {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
+        }
+        let folder = p.get("cwd").and_then(Value::as_str).filter(|c| self.rules.is_absolute(Path::new(c))).unwrap_or("").to_string();
+        let tid = p.get("sessionId").and_then(Value::as_str).filter(|t| crate::history::valid_id(t)).map(str::to_string);
+        let (op, method, params): (&'static str, &str, Value) = match (p.get("op").and_then(Value::as_str), tid) {
+            (Some("list"), _) if !folder.is_empty() => ("list", "thread/list", crate::history::codex::list_params(&folder)),
+            (Some("read"), Some(t)) if !folder.is_empty() => ("read", "thread/read", crate::history::codex::read_params(&t)),
+            (Some("delete"), Some(t)) if !self.sessions.contains_key(&t) => ("delete", "thread/delete", json!({ "threadId": t })),
+            _ => return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "not a chat-history request"))],
+        };
+        vec![self.native_request(method, params, NativePending::History { acp_id: id, op, folder })]
     }
 
     /// `_ferrum/steer`: a message for the RUNNING turn (`turn/steer`, codex-cli 0.145.0
@@ -572,7 +613,31 @@ impl CodexBridge {
                     }
                 }
             },
-            NativePending::AccountRead { acp_id, cwd } => match result {
+            NativePending::History { acp_id, op, folder } => match result {
+                Ok(r) => {
+                    let v = match op {
+                        "list" => crate::history::codex::listing(&r, &folder).to_json(),
+                        // a chat of this folder only (the thread's recorded cwd)
+                        "read" if r.pointer("/thread/cwd").and_then(Value::as_str) != Some(folder.as_str()) => {
+                            out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INVALID_PARAMS, "this Codex chat belongs to another folder")));
+                            return out;
+                        }
+                        "read" => crate::history::codex::transcript(&r).to_json(),
+                        _ => json!({}),
+                    };
+                    out.push(BridgeOut::ToClient(response(&acp_id, v)));
+                }
+                Err(e) => {
+                    let what = match op {
+                        "list" => "thread/list",
+                        "read" => "thread/read",
+                        _ => "thread/delete",
+                    };
+                    let msg = if missing(&e) { self.missing_text(what) } else { format!("Codex: {}", err_msg(&e)) };
+                    out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &msg)));
+                }
+            },
+            NativePending::AccountRead { acp_id, cwd, resume } => match result {
                 Ok(r) => {
                     let signed_out = r.get("account").is_none_or(Value::is_null) && r.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true);
                     if signed_out {
@@ -583,20 +648,28 @@ impl CodexBridge {
                         }})));
                     } else {
                         let mode = Mode::Ask;
-                        let p = json!({
+                        let mut p = json!({
                             "cwd": cwd.to_string_lossy(),
                             "approvalPolicy": mode.approval_policy(),
                             "sandbox": mode.sandbox_mode(),
                             "approvalsReviewer": "user",
                         });
-                        out.push(self.native_request("thread/start", p, NativePending::ThreadStart { acp_id, cwd }));
+                        let method = match &resume {
+                            Some(t) => {
+                                p["threadId"] = json!(t);
+                                "thread/resume"
+                            }
+                            None => "thread/start",
+                        };
+                        out.push(self.native_request(method, p, NativePending::ThreadStart { acp_id, cwd, resume }));
                     }
                 }
                 Err(e) if missing(&e) => out.push(BridgeOut::ToClient(self.missing_method(&acp_id, "account/read"))),
                 Err(e) => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex: {}", err_msg(&e))))),
             },
-            NativePending::ThreadStart { acp_id, cwd } => match result {
-                Ok(r) => match r.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256) {
+            NativePending::ThreadStart { acp_id, cwd, resume } => match result {
+                // a resume must come back as the thread that was asked for
+                Ok(r) => match r.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256).filter(|s| resume.as_deref().is_none_or(|w| w == *s)) {
                     Some(tid) => {
                         if self.version.is_none() {
                             self.version = r.get("thread").and_then(|t| t.get("cliVersion")).and_then(Value::as_str).map(|s| s.chars().take(64).collect());
@@ -612,9 +685,10 @@ impl CodexBridge {
                             out.push(BridgeOut::ToClient(session_update(&tid, json!({ "sessionUpdate": "notice", "severity": "warning", "title": self.untested_note() }))));
                         }
                     }
-                    None => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, "Codex answered thread/start without a thread id"))),
+                    None => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, "Codex answered thread/start without the thread id"))),
                 },
-                Err(e) if missing(&e) => out.push(BridgeOut::ToClient(self.missing_method(&acp_id, "thread/start"))),
+                Err(e) if missing(&e) => out.push(BridgeOut::ToClient(self.missing_method(&acp_id, if resume.is_some() { "thread/resume" } else { "thread/start" }))),
+                Err(e) if resume.is_some() => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex could not resume the chat: {}", err_msg(&e))))),
                 Err(e) => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex could not start a thread: {}", err_msg(&e))))),
             },
             NativePending::TurnStart { session } => match result {
@@ -1299,7 +1373,7 @@ impl Bridge for CodexBridge {
             out.push(BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, &format!("Codex exited during startup ({how})"))));
         }
         for (_, p) in std::mem::take(&mut self.pending) {
-            if let NativePending::AccountRead { acp_id, .. } | NativePending::ThreadStart { acp_id, .. } = p {
+            if let NativePending::AccountRead { acp_id, .. } | NativePending::ThreadStart { acp_id, .. } | NativePending::History { acp_id, .. } = p {
                 out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex exited ({how})"))));
             }
         }

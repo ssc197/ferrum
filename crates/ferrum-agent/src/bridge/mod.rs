@@ -67,6 +67,11 @@ pub enum BridgeOut {
 /// falls back to Stop, then send.
 pub const STEER_METHOD: &str = "_ferrum/steer";
 
+/// The Codex bridge's chat-history request (`{"op": "list", "cwd"}` / `{"op": "read" |
+/// "delete", "sessionId"}`), answered with `crate::history` JSON (`Listing` / `Transcript`
+/// / `{}`); asks Codex's `thread/list` / `thread/read` / `thread/delete` (no model call).
+pub const HISTORY_METHOD: &str = "_ferrum/history";
+
 /// How to start a native agent (the bridge's part of the spawn: fixed args, extra env, an
 /// optional working directory). `program` is the absolute path resolved by the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]

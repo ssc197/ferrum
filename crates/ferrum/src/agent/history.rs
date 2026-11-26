@@ -1,0 +1,819 @@
+//! Chat history in the window: "Show Chats..." (VS Code's chat
+//! history Quick Pick), resuming a past chat, the chat reopened after a restart, rename /
+//! delete / clear.
+//!
+//! * **Sources** (bounded, read-only, this folder only): Claude Code's own session store
+//!   (`ferrum_agent::history::claude`, read on a background thread here, or by the Ferrum
+//!   server inside a WSL distribution: `AgentHistory`, protocol 12); Codex's own threads
+//!   (`thread/list` through the running Codex bridge, `_ferrum/history`; no model call);
+//!   Ferrum's own index (`ferrum_agent::history::index`, an owner-only file in Ferrum's state
+//!   folder, written on its own thread).
+//! * **Resume.** Picking a past chat shows its transcript (from the agent's store, through
+//!   the `reveal` sanitiser) as a chat that does not run; the next message opens it with
+//!   ACP `session/resume` (Claude Code: `claude --resume <id>` with every launch limit and
+//!   the configuration gate of any start; Codex: `thread/resume`). Review and attribution
+//!   start with the resumed chat's next turn.
+//! * **Restart.** The open chat of each folder is remembered in the index and shown again
+//!   after a restart; nothing is started until the next message.
+//! * **Energy.** Nothing runs until the chat is shown or a history command is used: one
+//!   short thread per read, the index writer blocks on its queue when idle. No timer.
+
+use std::path::{Path, PathBuf};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use ferrum_agent::history::{self as h, Listing, Summary, Transcript, index::Index};
+use ferrum_agent::runtime::{Purpose, SessionState};
+use ferrum_gfx::Cx;
+use serde_json::{Value, json};
+
+use crate::notify::Level;
+use crate::quick_input::QuickItem;
+use crate::workbench::Workbench;
+
+/// A restored transcript keeps at most this many bytes (the newest).
+const RESTORED_MAX_BYTES: usize = 4 << 20;
+
+/// A past chat shown in the chat view that does not run yet.
+pub struct Restored {
+    pub agent: String,
+    pub id: String,
+    pub title: String,
+    pub state: SessionState,
+    /// Codex chats whose transcript can only be read once Codex runs: read before the
+    /// resume (`true` until then).
+    pub deferred: bool,
+}
+
+/// Answers from background reads.
+enum Msg {
+    ClaudeList { generation: u64, result: Result<Listing, String> },
+    Transcript { pick: Summary, reopen: bool, result: Result<Transcript, String> },
+    Trashed { id: String, result: Result<(), String> },
+}
+
+/// What a pick is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose2 {
+    Open,
+    Rename,
+    Delete,
+}
+
+/// A listing being gathered: Claude Code's store and Codex's threads.
+struct Gather {
+    generation: u64,
+    purpose: Purpose2,
+    claude: Option<Listing>,
+    codex: Option<Listing>,
+}
+
+/// An extension request of ours on an agent's connection.
+#[derive(Clone, Debug)]
+enum Ext {
+    CodexList { generation: u64 },
+    CodexRead { pick: Summary, reopen: bool, resume: bool },
+    CodexDelete { id: String },
+}
+
+pub struct History {
+    index: Option<Index>,
+    pub restored: Option<Restored>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    writer: Option<Sender<(PathBuf, String)>>,
+    gather: Option<Gather>,
+    generation: u64,
+    ext: Vec<(String, i64, Ext)>,
+    /// The folder whose open chat was looked for after the start (once per folder).
+    reopen_checked: Option<String>,
+    zone: Option<ferrum_agent::routines::Zone>,
+    /// What the last pick listed (dump / tests): (group, label, description, id).
+    pub last_pick: Vec<(String, String, String, String)>,
+    pub last_notes: Vec<String>,
+    pub picks_opened: u64,
+    pub reads: u64,
+    pub resumed: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        let (tx, rx) = unbounded();
+        History {
+            index: None,
+            restored: None,
+            tx,
+            rx,
+            writer: None,
+            gather: None,
+            generation: 0,
+            ext: Vec::new(),
+            reopen_checked: None,
+            zone: None,
+            last_pick: Vec::new(),
+            last_notes: Vec::new(),
+            picks_opened: 0,
+            reads: 0,
+            resumed: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- folder, index
+
+/// (index key, the folder on the agent's host): a local folder by its path, a remote one
+/// prefixed with the host (`WSL: Ubuntu:/home/u/p`).
+fn folder(wb: &Workbench) -> Option<(String, String)> {
+    let root = super::root(wb)?;
+    let path = root.to_string_lossy().into_owned();
+    let key = if super::hostfs::folder_is_remote(wb) { format!("{}:{path}", wb.host.label()) } else { path.clone() };
+    Some((key, path))
+}
+
+fn index_path() -> PathBuf {
+    crate::journal::state_dir().join("chat-history.json")
+}
+
+fn index(wb: &mut Workbench) -> &mut Index {
+    wb.agent.history.index.get_or_insert_with(|| Index::load(&index_path()))
+}
+
+/// Write the index on the writer thread (blocked on its queue when idle).
+fn save(wb: &mut Workbench) {
+    let Some(ix) = wb.agent.history.index.as_ref() else { return };
+    let text = ix.to_json().to_string();
+    let hs = &mut wb.agent.history;
+    if hs.writer.is_none() {
+        let (tx, rx) = unbounded::<(PathBuf, String)>();
+        let spawned = std::thread::Builder::new().name("ferrum-agent-history".into()).spawn(move || {
+            while let Ok((p, t)) = rx.recv() {
+                // only the newest of what is queued
+                let (p, t) = rx.try_iter().last().unwrap_or((p, t));
+                if let Some(d) = p.parent() {
+                    let _ = ferrum_platform::private::ensure_private_dir(d);
+                }
+                if let Err(e) = ferrum_agent::routines::store::write_private(&p, &t) {
+                    log::warn!("chat history: the index could not be written: {e}");
+                }
+            }
+        });
+        if spawned.is_err() {
+            return;
+        }
+        hs.writer = Some(tx);
+    }
+    if let Some(w) = &hs.writer {
+        let _ = w.send((index_path(), text));
+    }
+}
+
+fn now_ms() -> i64 {
+    ferrum_agent::util::now_ms() as i64
+}
+
+/// The restored chat of `agent`, if one is shown.
+pub fn restored_for<'a>(wb: &'a Workbench, agent: &str) -> Option<&'a Restored> {
+    wb.agent.history.restored.as_ref().filter(|r| r.agent == agent)
+}
+
+// ---------------------------------------------------------------- the stores
+
+fn trash_local(p: &Path) -> Result<(), String> {
+    let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    ferrum_workspace::fsops::apply(&ferrum_workspace::fsops::ResourceOp::Delete { path: p.to_path_buf(), recursive: false, ignore_if_not_exists: false }, &[base]).map(|_| ())
+}
+
+/// Run a request on Claude Code's store of this folder on a background thread: on this
+/// machine, or on the remote host through its Ferrum server. `done` turns the answer into
+/// a message for the UI.
+fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Msg + Send + 'static) {
+    let tx = wb.agent.history.tx.clone();
+    let waker = wb.waker.clone();
+    let Some((_, path)) = folder(wb) else { return };
+    let trusted = wb.is_trusted();
+    let remote = if super::hostfs::folder_is_remote(wb) {
+        if !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_HISTORY)) {
+            let _ = tx.send(done(json!({"ok": false, "error": "The Ferrum server on the remote host is too old to list Claude Code's chats: reconnect to update it."})));
+            waker();
+            return;
+        }
+        match super::ensure_remote(wb) {
+            Some(r) => Some(r),
+            None => {
+                let _ = tx.send(done(json!({"ok": false, "error": "the remote host's agent service is not available"})));
+                waker();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    wb.agent.history.reads += 1;
+    let r = std::thread::Builder::new().name("ferrum-agent-history-read".into()).spawn(move || {
+        let answer = match remote {
+            Some(r) => r.host.history(&req.to_string()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({"ok": false, "error": "the remote host did not answer"})),
+            None => {
+                let env = h::ops::Env { folder: path, claude_dir: ferrum_agent::customize::Homes::from_env().map(|h| h.claude_dir), trusted, trash: &trash_local };
+                h::ops::serve(&env, &req)
+            }
+        };
+        let _ = tx.send(done(answer));
+        waker();
+    });
+    if let Err(e) = r {
+        log::warn!("chat history: no thread: {e}");
+    }
+}
+
+/// The Codex connection, when it runs and is ready.
+fn codex_ready(wb: &Workbench) -> bool {
+    wb.agent.conns.get(h::CODEX).is_some_and(|c| c.ready && c.exited.is_none() && c.rt.as_ref().and_then(|rt| rt.init()).is_some())
+}
+
+fn codex_request(wb: &mut Workbench, params: Value, what: Ext) -> bool {
+    let Some(req) = super::with_rt(wb, h::CODEX, |rt, _| rt.ext_request(ferrum_agent::bridge::HISTORY_METHOD, params)) else { return false };
+    wb.agent.history.ext.push((h::CODEX.to_string(), req.0, what));
+    true
+}
+
+// ---------------------------------------------------------------- Show Chats...
+
+/// "Show Chats...": gather the folder's past chats, then open the pick.
+pub fn show(wb: &mut Workbench, cx: &mut Cx) {
+    start_pick(wb, cx, Purpose2::Open);
+}
+
+fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
+    if let Some(why) = super::unavailable_reason(wb) {
+        wb.notify(Level::Info, &why);
+        return;
+    }
+    wb.agent.history.generation += 1;
+    let generation = wb.agent.history.generation;
+    let codex = if codex_ready(wb) && codex_request(wb, json!({"op": "list", "cwd": folder(wb).map(|f| f.1).unwrap_or_default()}), Ext::CodexList { generation }) {
+        None
+    } else {
+        // Codex is not running: Ferrum's own entries of its chats are listed
+        Some(Listing::default())
+    };
+    wb.agent.history.gather = Some(Gather { generation, purpose, claude: None, codex });
+    claude_request(wb, json!({"op": "list"}), move |v| Msg::ClaudeList {
+        generation,
+        result: match h::ops::error_of(&v) {
+            None => Ok(Listing::from_json(&v)),
+            Some(e) => Err(e),
+        },
+    });
+}
+
+/// The pick opens when both listings are in.
+fn gather_done(wb: &mut Workbench) {
+    let Some(g) = &wb.agent.history.gather else { return };
+    if g.claude.is_none() || g.codex.is_none() {
+        return;
+    }
+    let Some(g) = wb.agent.history.gather.take() else { return };
+    let Some((key, _)) = folder(wb) else { return };
+    let sources = [g.claude.unwrap_or_default(), g.codex.unwrap_or_default()];
+    let mut notes: Vec<String> = sources.iter().flat_map(|l| l.notes.clone()).collect();
+    if !codex_ready(wb) && wb.agent.entry(h::CODEX).is_some() {
+        notes.push("Codex is not running: only the Codex chats Ferrum started are listed.".into());
+    }
+    let all = index(wb).merge(&key, &sources);
+    open_list(wb, g.purpose, all, notes);
+}
+
+/// Today / Yesterday / Last 7 days / Older (local time), and the time to show.
+fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
+    let zone = wb.agent.history.zone.get_or_insert_with(ferrum_agent::routines::Zone::local);
+    if ms <= 0 {
+        return ("Older", String::new());
+    }
+    let now = zone.to_local(now_ms() / 1000);
+    let t = zone.to_local(ms / 1000);
+    let days = now.days() - t.days();
+    let hm = format!("{:02}:{:02}", t.hh, t.mm);
+    match days {
+        i64::MIN..=0 => ("Today", hm),
+        1 => ("Yesterday", format!("Yesterday {hm}")),
+        2..=6 => ("Last 7 days", t.short()),
+        _ => ("Older", t.long()),
+    }
+}
+
+fn agent_name(wb: &Workbench, agent: &str) -> String {
+    match agent {
+        h::CLAUDE => "Claude Code".into(),
+        h::CODEX => "Codex".into(),
+        a => wb.agent.display_name(a),
+    }
+}
+
+/// The current chat of this window (agent, session): the live one or the restored one.
+fn current(wb: &Workbench) -> Option<(String, String)> {
+    let sel = wb.agent.selected.clone();
+    if let Some(sid) = wb.agent.conns.get(&sel).and_then(|c| c.session.clone()) {
+        return Some((sel, sid));
+    }
+    wb.agent.history.restored.as_ref().map(|r| (r.agent.clone(), r.id.clone()))
+}
+
+fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Vec<String>) {
+    let cur = current(wb);
+    let mut items = Vec::new();
+    let mut last_group = "";
+    let mut shown = Vec::new();
+    for s in all.iter() {
+        let (group, time) = when(wb, s.updated_ms);
+        let mut desc = vec![agent_name(wb, &s.agent)];
+        if !time.is_empty() {
+            desc.push(time);
+        }
+        if let Some(n) = s.messages.filter(|n| *n > 0) {
+            desc.push(format!("{n} message{}", if n == 1 { "" } else { "s" }));
+        }
+        if cur.as_ref().is_some_and(|(a, i)| *a == s.agent && *i == s.id) {
+            desc.push("current".into());
+        }
+        let label = ferrum_agent::policy::reveal(if s.title.is_empty() { "(untitled chat)" } else { &s.title });
+        let description = desc.join(" \u{00b7} ");
+        let first = group != last_group;
+        last_group = group;
+        shown.push((group.to_string(), label.clone(), description.clone(), format!("{}\n{}", s.agent, s.id)));
+        items.push(QuickItem { label, description, id: format!("{}\n{}", s.agent, s.id), group: first.then(|| group.to_string()), ..Default::default() });
+    }
+    let hs = &mut wb.agent.history;
+    hs.last_pick = shown;
+    hs.last_notes = notes.clone();
+    hs.picks_opened += 1;
+    if items.is_empty() {
+        let msg = if notes.is_empty() { "No chats in this folder yet.".to_string() } else { format!("No chats listed. {}", notes.join(" ")) };
+        wb.notify(Level::Info, &msg);
+        return;
+    }
+    let mut title = match purpose {
+        Purpose2::Open => "Select a chat".to_string(),
+        Purpose2::Rename => "Select a chat to rename".to_string(),
+        Purpose2::Delete => "Select a chat to delete from the history".to_string(),
+    };
+    if !notes.is_empty() {
+        title.push_str(&format!(" ({})", notes.join(" ")));
+    }
+    let by_id: Vec<Summary> = all;
+    crate::quick_input::open_pick(wb, &title, items, move |wb, cx, it| {
+        let Some(s) = by_id.iter().find(|s| format!("{}\n{}", s.agent, s.id) == it.id).cloned() else { return };
+        match purpose {
+            Purpose2::Open => open_past(wb, cx, s),
+            Purpose2::Rename => rename(wb, s),
+            Purpose2::Delete => delete(wb, s),
+        }
+    });
+}
+
+// ---------------------------------------------------------------- opening a past chat
+
+/// Show past chat `s` (its transcript from the agent's store); it resumes with the next
+/// message. A chat of this window that still runs is simply shown again.
+fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
+    if wb.agent.entry(&s.agent).is_none() {
+        wb.notify(Level::Warning, &format!("{} is not an agent of this Ferrum.", s.agent));
+        return;
+    }
+    if current(wb).is_some_and(|(a, i)| a == s.agent && i == s.id) {
+        super::open_chat(wb, cx);
+        return;
+    }
+    // a chat of this window whose session the agent still has: show it
+    let live = wb.agent.conns.get(&s.agent).and_then(|c| c.rt.as_ref()).is_some_and(|rt| rt.session(&s.id).is_some());
+    if live {
+        detach_current(wb);
+        wb.agent.selected = s.agent.clone();
+        if let Some(c) = wb.agent.conns.get_mut(&s.agent) {
+            c.history.retain(|x| *x != s.id);
+            c.session = Some(s.id.clone());
+        }
+        if let Some((key, _)) = folder(wb) {
+            index(wb).set_open(&key, Some((&s.agent, &s.id)));
+            save(wb);
+        }
+        super::open_chat(wb, cx);
+        wb.agent.chat_dirty = true;
+        return;
+    }
+    load(wb, s, false);
+    super::open_chat(wb, cx);
+}
+
+/// The chat on screen goes to this window's list (New Chat does the same).
+fn detach_current(wb: &mut Workbench) {
+    let sel = wb.agent.selected.clone();
+    if let Some(c) = wb.agent.conns.get_mut(&sel)
+        && let Some(s) = c.session.take()
+        && !c.history.contains(&s)
+    {
+        c.history.push(s);
+    }
+    wb.agent.history.restored = None;
+    wb.agent.catchup = None;
+    wb.agent.review.selected_turn = None;
+}
+
+/// Read the transcript of `s` (Claude Code: its store; Codex: `thread/read` when Codex
+/// runs, else deferred to the resume).
+fn load(wb: &mut Workbench, s: Summary, reopen: bool) {
+    match s.agent.as_str() {
+        h::CLAUDE => {
+            let pick = s.clone();
+            claude_request(wb, json!({"op": "read", "id": s.id}), move |v| Msg::Transcript {
+                pick,
+                reopen,
+                result: match h::ops::error_of(&v) {
+                    None => Ok(Transcript::from_json(&v)),
+                    Some(e) => Err(e),
+                },
+            });
+        }
+        h::CODEX if codex_ready(wb) => {
+            let cwd = folder(wb).map(|f| f.1).unwrap_or_default();
+            if !codex_request(wb, json!({"op": "read", "sessionId": s.id, "cwd": cwd}), Ext::CodexRead { pick: s.clone(), reopen, resume: false }) {
+                show_restored(wb, s, Transcript::default(), true, reopen);
+            }
+        }
+        h::CODEX => show_restored(wb, s, Transcript::default(), true, reopen),
+        _ => wb.notify(Level::Info, "Only Claude Code and Codex chats can be continued from the history."),
+    }
+}
+
+fn show_restored(wb: &mut Workbench, s: Summary, t: Transcript, deferred: bool, reopen: bool) {
+    // a reopen never replaces what the user has since started or opened
+    if reopen && (wb.agent.history.restored.is_some() || wb.agent.conns.get(&s.agent).is_some_and(|c| c.session.is_some())) {
+        return;
+    }
+    let Some(root) = super::root(wb) else { return };
+    detach_current(wb);
+    let title = t.title.clone().filter(|_| s.title.is_empty()).unwrap_or_else(|| s.title.clone());
+    let state = SessionState::restored(&s.id, &root, Some(&title), &t.items, RESTORED_MAX_BYTES);
+    wb.agent.selected = s.agent.clone();
+    wb.agent.history.restored = Some(Restored { agent: s.agent.clone(), id: s.id.clone(), title: title.clone(), state, deferred });
+    let mut notes = t.notes.clone();
+    let name = agent_name(wb, &s.agent);
+    if deferred {
+        notes.push(format!("This {name} chat (\u{201c}{}\u{201d}) continues with your next message; its earlier messages are shown once {name} has started.", ferrum_agent::policy::reveal(&title)));
+    } else {
+        notes.push(format!("Past {name} chat. Your next message continues it (review and attribution start with that turn)."));
+    }
+    let key = super::extras_key(&s.agent, &format!("~{}", s.agent));
+    wb.agent.extras.remove(&key);
+    for n in notes {
+        super::push_extra(wb, &s.agent, super::Extra::Notice(n));
+    }
+    if let Some((k, _)) = folder(wb) {
+        index(wb).set_open(&k, Some((&s.agent, &s.id)));
+        save(wb);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// The chat each folder had open is shown again after a restart (once per folder; nothing
+/// is started).
+pub fn maybe_reopen(wb: &mut Workbench) {
+    let Some((key, _)) = folder(wb) else { return };
+    if wb.agent.history.reopen_checked.as_deref() == Some(key.as_str()) || super::unavailable(wb).is_some() {
+        return;
+    }
+    wb.agent.history.reopen_checked = Some(key.clone());
+    let Some((agent, id)) = index(wb).open.get(&key).cloned() else { return };
+    if wb.agent.entry(&agent).is_none() || wb.agent.conns.get(&agent).is_some_and(|c| c.session.is_some()) {
+        return;
+    }
+    let s = index(wb).merge(&key, &[]).into_iter().find(|s| s.agent == agent && s.id == id).unwrap_or(Summary { agent, id, ..Default::default() });
+    load(wb, s, true);
+}
+
+/// The session layer asks for a chat session: a shown past chat of `id` is resumed.
+pub fn open_session(wb: &mut Workbench, id: &str, root: &Path, purpose: Purpose) -> Result<(), String> {
+    let restored = wb.agent.history.restored.as_ref().filter(|r| r.agent == id && purpose == Purpose::Chat);
+    let Some(r) = restored else {
+        return super::with_rt(wb, id, |rt, _| rt.new_session(root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()));
+    };
+    if r.deferred && id == h::CODEX {
+        // read the Codex transcript first (Codex runs now), then resume
+        let pick = Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), ..Default::default() };
+        let cwd = root.to_string_lossy().into_owned();
+        if codex_request(wb, json!({"op": "read", "sessionId": pick.id, "cwd": cwd}), Ext::CodexRead { pick, reopen: false, resume: true }) {
+            return Ok(());
+        }
+    }
+    resume_now(wb, id, root)
+}
+
+fn resume_now(wb: &mut Workbench, id: &str, root: &Path) -> Result<(), String> {
+    let Some(state) = wb.agent.history.restored.as_ref().filter(|r| r.agent == id).map(|r| r.state.clone()) else {
+        return super::with_rt(wb, id, |rt, _| rt.new_session(root, Purpose::Chat).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()));
+    };
+    wb.agent.history.resumed += 1;
+    super::with_rt(wb, id, |rt, _| rt.resume_session(root, Purpose::Chat, state).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()))
+}
+
+/// A resume that could not even be asked for: the waiting message comes back.
+fn resume_failed(wb: &mut Workbench, id: &str, e: String) {
+    let waiting = wb.agent.conns.get_mut(id).is_some_and(|c| {
+        c.creating_session = false;
+        c.queued.take().is_some()
+    });
+    super::push_extra(wb, id, super::Extra::Error(e));
+    if waiting {
+        super::send::on_agent(wb, id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+    }
+    wb.agent.chat_dirty = true;
+}
+
+// ---------------------------------------------------------------- events
+
+/// A chat session is ready (new or resumed): it is the folder's open chat.
+pub fn on_session_ready(wb: &mut Workbench, agent: &str, session: &str) {
+    if wb.agent.history.restored.as_ref().is_some_and(|r| r.agent == agent && r.id == session) {
+        wb.agent.history.restored = None;
+        // the notices about the past chat stay with it
+        let from = super::extras_key(agent, &format!("~{agent}"));
+        if let Some(x) = wb.agent.extras.remove(&from) {
+            wb.agent.extras.entry(super::extras_key(agent, session)).or_default().extend(x);
+        }
+    }
+    if let Some((key, _)) = folder(wb) {
+        index(wb).set_open(&key, Some((agent, session)));
+        save(wb);
+    }
+}
+
+/// A turn of a chat started: the index learns the chat (its first message is its title).
+pub fn on_turn_started(wb: &mut Workbench, agent: &str, session: &str) {
+    let Some((key, _)) = folder(wb) else { return };
+    let chat = wb.agent.rt(agent).and_then(|rt| rt.session(session)).filter(|s| s.purpose == Some(Purpose::Chat));
+    let Some(s) = chat else { return };
+    let title = s.title.clone().or_else(|| s.transcript.iter().find_map(|t| if let ferrum_agent::runtime::TranscriptItem::User(u) = t { Some(u.clone()) } else { None })).unwrap_or_default();
+    let now = now_ms();
+    let ix = index(wb);
+    ix.touch(&key, agent, session, &title, now);
+    ix.set_open(&key, Some((agent, session)));
+    save(wb);
+}
+
+/// New Chat: no past chat is shown and none reopens after a restart.
+pub fn on_new_chat(wb: &mut Workbench) {
+    wb.agent.history.restored = None;
+    if let Some((key, _)) = folder(wb) {
+        index(wb).set_open(&key, None);
+        save(wb);
+    }
+}
+
+/// The answer to one of our extension requests on an agent's connection.
+pub fn ext_done(wb: &mut Workbench, agent: &str, req: i64, result: Result<Value, String>) {
+    let Some(pos) = wb.agent.history.ext.iter().position(|(a, r, _)| a == agent && *r == req) else { return };
+    let (_, _, what) = wb.agent.history.ext.remove(pos);
+    match what {
+        Ext::CodexList { generation } => {
+            let l = match result {
+                Ok(v) => Listing::from_json(&v),
+                Err(e) => Listing { items: Vec::new(), notes: vec![format!("Codex did not list its chats: {e}")] },
+            };
+            if let Some(g) = wb.agent.history.gather.as_mut().filter(|g| g.generation == generation) {
+                g.codex = Some(l);
+            }
+            gather_done(wb);
+        }
+        Ext::CodexRead { pick, reopen, resume } => {
+            let t = result.map(|v| Transcript::from_json(&v));
+            if resume {
+                // fill the shown chat, then resume it (a failed read still resumes: Codex keeps
+                // the conversation itself)
+                if let Some(r) = wb.agent.history.restored.as_mut().filter(|r| r.agent == agent && r.id == pick.id) {
+                    if let Ok(t) = &t {
+                        let root = r.state.cwd.clone();
+                        r.state = SessionState::restored(&r.id, &root, Some(&r.title), &t.items, RESTORED_MAX_BYTES);
+                    }
+                    r.deferred = false;
+                }
+                if let Err(e) = &t {
+                    super::push_extra(wb, agent, super::Extra::Notice(format!("Codex did not return this chat's earlier messages ({e}).")));
+                }
+                let Some(root) = super::root(wb) else { return };
+                if let Err(e) = resume_now(wb, agent, &root) {
+                    resume_failed(wb, agent, e);
+                }
+                wb.agent.chat_dirty = true;
+                return;
+            }
+            match t {
+                Ok(t) => show_restored(wb, pick, t, false, reopen),
+                Err(e) if !reopen => wb.notify(Level::Warning, &format!("Codex could not open this chat: {e}")),
+                Err(_) => {}
+            }
+        }
+        Ext::CodexDelete { id } => match result {
+            Ok(_) => wb.notify(Level::Info, "The chat was deleted in Codex."),
+            Err(e) => wb.notify(Level::Warning, &format!("Codex did not delete the chat {id}: {e}")),
+        },
+    }
+}
+
+/// Answers of the background reads. Returns: redraw.
+pub fn on_wake(wb: &mut Workbench, _cx: &mut Cx) -> bool {
+    let mut redraw = false;
+    while let Ok(m) = wb.agent.history.rx.try_recv() {
+        redraw = true;
+        match m {
+            Msg::ClaudeList { generation, result } => {
+                let l = result.unwrap_or_else(|e| Listing { items: Vec::new(), notes: vec![format!("Claude Code's chats could not be listed: {e}")] });
+                if let Some(g) = wb.agent.history.gather.as_mut().filter(|g| g.generation == generation) {
+                    g.claude = Some(l);
+                }
+                gather_done(wb);
+            }
+            Msg::Transcript { pick, reopen, result } => match result {
+                Ok(t) => show_restored(wb, pick, t, false, reopen),
+                Err(e) if !reopen => wb.notify(Level::Warning, &format!("This chat could not be opened: {e}")),
+                Err(e) => log::info!("chat history: the open chat of the last session was not reopened: {e}"),
+            },
+            Msg::Trashed { id, result } => match result {
+                Ok(()) => wb.notify(Level::Info, "The Claude Code session file was moved to the trash."),
+                Err(e) => wb.notify(Level::Warning, &format!("The session file of {id} was not moved to the trash: {e}")),
+            },
+        }
+    }
+    redraw
+}
+
+// ---------------------------------------------------------------- manage
+
+pub fn pick_rename(wb: &mut Workbench, cx: &mut Cx) {
+    start_pick(wb, cx, Purpose2::Rename);
+}
+
+pub fn pick_delete(wb: &mut Workbench, cx: &mut Cx) {
+    start_pick(wb, cx, Purpose2::Delete);
+}
+
+/// Rename: Ferrum's own title for the chat (the agent's store is not changed).
+fn rename(wb: &mut Workbench, s: Summary) {
+    let title = s.title.clone();
+    crate::quick_input::open_prompt(wb, "Rename the chat (empty: the agent's own title)", &title, Some(0..title.len()), move |wb, _cx, t| rename_to(wb, &s.agent, &s.id, &t));
+}
+
+pub fn rename_to(wb: &mut Workbench, agent: &str, id: &str, title: &str) {
+    let Some((key, _)) = folder(wb) else { return };
+    index(wb).rename(&key, agent, id, Some(title.trim()));
+    save(wb);
+    if let Some(r) = wb.agent.history.restored.as_mut().filter(|r| r.agent == agent && r.id == id) {
+        r.title = h::one_line(title, h::TITLE_MAX);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// Delete from the history: Ferrum's index (always); the agent's own record only when the
+/// user asks for it too (Claude Code: the session file to the trash; Codex: `thread/delete`).
+fn delete(wb: &mut Workbench, s: Summary) {
+    let name = agent_name(wb, &s.agent);
+    let (extra, detail) = match s.agent.as_str() {
+        h::CLAUDE => (Some("Delete the Agent's Session File Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. {name} keeps its own session file unless you delete it too (it is moved to the trash).", ferrum_agent::policy::reveal(&s.title))),
+        h::CODEX if codex_ready(wb) => (Some("Delete It in Codex Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. Codex keeps the chat unless you delete it there too (Codex's own thread/delete).", ferrum_agent::policy::reveal(&s.title))),
+        _ => (None, format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list; {name} keeps its own record.", ferrum_agent::policy::reveal(&s.title))),
+    };
+    let mut buttons = vec!["Remove from List"];
+    if let Some(x) = extra {
+        buttons.push(x);
+    }
+    buttons.push("Cancel");
+    let cancel = buttons.len() - 1;
+    let m = crate::modal::Modal::new("Delete this chat from the history?", &detail, &buttons, cancel, move |wb, _cx, c| {
+        if c == cancel {
+            return;
+        }
+        delete_now(wb, &s, c == 1);
+    });
+    let m = if extra.is_some() { m.irreversible(1) } else { m };
+    wb.show_modal(m);
+}
+
+pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
+    let Some((key, _)) = folder(wb) else { return };
+    index(wb).hide(&key, &s.agent, &s.id);
+    save(wb);
+    if wb.agent.history.restored.as_ref().is_some_and(|r| r.agent == s.agent && r.id == s.id) {
+        wb.agent.history.restored = None;
+        wb.agent.chat_dirty = true;
+    }
+    if !agent_too {
+        return;
+    }
+    let live = wb.agent.conns.get(&s.agent).and_then(|c| c.rt.as_ref()).is_some_and(|rt| rt.session(&s.id).is_some());
+    if live {
+        wb.notify(Level::Warning, "This chat is open in this window: it was removed from the list, its session file is kept.");
+        return;
+    }
+    match s.agent.as_str() {
+        h::CLAUDE => {
+            let id = s.id.clone();
+            claude_request(wb, json!({"op": "trash", "id": s.id}), move |v| Msg::Trashed { id, result: h::ops::error_of(&v).map_or(Ok(()), Err) });
+        }
+        h::CODEX => {
+            let id = s.id.clone();
+            if !codex_request(wb, json!({"op": "delete", "sessionId": id}), Ext::CodexDelete { id: id.clone() }) {
+                wb.notify(Level::Warning, "Codex is not running: the chat was removed from the list only.");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clear History: Ferrum's list of this folder is emptied (the agents' stores keep their
+/// chats; chats used after this are listed again).
+pub fn clear(wb: &mut Workbench, _cx: &mut Cx) {
+    if folder(wb).is_none() {
+        return;
+    }
+    let m = crate::modal::Modal::new(
+        "Clear the chat history of this folder?",
+        "Every chat of this folder is removed from Ferrum's chat list. The agents keep their own session files; nothing is deleted.",
+        &["Clear History", "Cancel"],
+        1,
+        |wb, _cx, c| {
+            if c == 0 {
+                clear_now(wb);
+            }
+        },
+    );
+    wb.show_modal(m);
+}
+
+pub fn clear_now(wb: &mut Workbench) {
+    let Some((key, _)) = folder(wb) else { return };
+    let now = now_ms();
+    index(wb).clear(&key, now);
+    save(wb);
+    wb.agent.history.restored = None;
+    wb.agent.chat_dirty = true;
+}
+
+/// Register the history commands (VS Code's chat history names where they exist).
+pub fn register(wb: &mut Workbench) {
+    use crate::commands::Command;
+    let c = &mut wb.commands;
+    c.register(Command::new("workbench.action.chat.renameChat", "Rename Chat...", |wb, cx, _| pick_rename(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.deleteChat", "Delete Chat from History...", |wb, cx, _| pick_delete(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.clearHistory", "Clear Chat History...", |wb, cx, _| clear(wb, cx)).category("Chat"));
+    c.register(
+        Command::new("agent.test.history", "Chat History Action (test)", |wb, _cx, a| {
+            let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let sum = Summary { agent: s("agent"), id: s("id"), title: s("title"), ..Default::default() };
+            match s("do").as_str() {
+                "rename" => rename_to(wb, &sum.agent, &sum.id, &s("title")),
+                "delete" => delete_now(wb, &sum, a.get("agentToo").and_then(Value::as_bool) == Some(true)),
+                "clear" => clear_now(wb),
+                _ => {}
+            }
+        })
+        .test_only(),
+    );
+}
+
+pub fn dump(wb: &Workbench) -> Value {
+    let hs = &wb.agent.history;
+    json!({
+        "restored": hs.restored.as_ref().map(|r| json!({
+            "agent": r.agent, "id": r.id, "title": r.title, "deferred": r.deferred,
+            "items": r.state.transcript.len(),
+            "transcript": r.state.transcript.iter().map(|t| match t {
+                ferrum_agent::runtime::TranscriptItem::User(x) => json!({"user": x}),
+                ferrum_agent::runtime::TranscriptItem::Agent { text, .. } => json!({"agent": text.chars().take(400).collect::<String>()}),
+                ferrum_agent::runtime::TranscriptItem::Thought { text, .. } => json!({"thought": text.chars().take(100).collect::<String>()}),
+                ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": r.state.tool_calls.get(id).and_then(|t| t.title.clone())}),
+            }).collect::<Vec<_>>(),
+        })),
+        "pick": hs.last_pick.iter().map(|(g, l, d, i)| json!({"group": g, "label": l, "description": d, "id": i})).collect::<Vec<_>>(),
+        "notes": hs.last_notes,
+        "picksOpened": hs.picks_opened,
+        "reads": hs.reads,
+        "resumed": hs.resumed,
+        "gathering": hs.gather.is_some(),
+        "open": hs.index.as_ref().and_then(|ix| folder(wb).and_then(|(k, _)| ix.open.get(&k).cloned())).map(|(a, i)| json!([a, i])),
+        "indexEntries": hs.index.as_ref().map(|ix| ix.entries.len()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_agent::history::Item;
+
+    #[test]
+    fn restored_state_is_sanitised() {
+        let items = vec![Item::User("hi\u{202e}there".into()), Item::Tool { id: "t".into(), title: "Run \u{200b}ls".into(), kind: "execute".into(), status: "completed".into(), output: "x".into() }];
+        let s = SessionState::restored("id", Path::new("/w"), Some("T\u{202e}"), &items, 1 << 20);
+        let ferrum_agent::runtime::TranscriptItem::User(u) = &s.transcript[0] else { panic!() };
+        assert!(!u.contains('\u{202e}'), "{u}");
+        let ferrum_agent::runtime::TranscriptItem::Tool(k) = &s.transcript[1] else { panic!() };
+        assert!(!s.tool_calls[k].title.clone().unwrap_or_default().contains('\u{200b}'));
+        assert!(!s.title.clone().unwrap_or_default().contains('\u{202e}'));
+    }
+}

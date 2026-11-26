@@ -658,7 +658,8 @@ pub fn new_session(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime:
         wb.agent.scans.session_gate = Some((id.to_string(), purpose, rx));
         return Ok(());
     }
-    super::with_rt(wb, id, |rt, _| rt.new_session(&root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()))
+    // a past chat opened from the history resumes (`session/resume`) instead
+    super::history::open_session(wb, id, &root, purpose)
 }
 
 /// The check before an adapter's `session/new` finished: open the session, or ask again.
@@ -673,7 +674,7 @@ fn poll_session_gate(wb: &mut Workbench) {
     let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
     let opened = match r {
         Ok(()) => match super::root(wb) {
-            Some(root) => super::with_rt(wb, &id, |rt, _| rt.new_session(&root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into())),
+            Some(root) => super::history::open_session(wb, &id, &root, purpose),
             None => Err("no folder".into()),
         },
         Err(e) => {

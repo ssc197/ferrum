@@ -59,7 +59,11 @@
 /// `AgentRoutineDone` on the agent host channel (a routine of a WSL folder runs inside the
 /// distribution, with the server's program policy, trust and gate). Without it a WSL
 /// window says to reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 11;
+/// 12 = chat history (additive, behind [`CAP_AGENT_HISTORY`]): `AgentHistory` /
+/// `AgentHistoryDone` on the agent host channel (list / read / trash of Claude Code's own
+/// session store for the channel's folder, inside the distribution). Without it a WSL
+/// window lists only Ferrum's own index and Codex's threads and says to reconnect to update.
+pub const PROTOCOL_VERSION: u16 = 12;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -92,7 +96,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_CUSTOMIZE,
     CAP_AGENT_CUSTOMIZE_2,
     CAP_AGENT_ROUTINES,
+    CAP_AGENT_HISTORY,
 ];
+
+/// The agent host channel serves chat history (`AgentHistory`, protocol 12).
+pub const CAP_AGENT_HISTORY: &str = "agent-history";
 
 /// The agent host channel runs routines (`AgentRoutine`, protocol 11).
 pub const CAP_AGENT_ROUTINES: &str = "agent-routines";

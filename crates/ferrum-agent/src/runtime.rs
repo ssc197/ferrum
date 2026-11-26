@@ -237,6 +237,8 @@ pub enum RuntimeEvent {
     SteerFailed { session: String, key: u64, error: String, missing: bool },
     /// A user-facing notice (agent notices, protocol errors).
     Notice(String),
+    /// The answer to [`AgentRuntime::ext_request`] (`req`: its id).
+    ExtDone { req: i64, result: Result<Value, String> },
     AgentExited { info: ExitInfo, expected: bool },
 }
 
@@ -369,7 +371,10 @@ struct Terminal {
 }
 
 enum Pending {
-    NewSession { purpose: Purpose, cwd: PathBuf },
+    /// `prior`: a resumed chat (`session/resume`): its transcript from the agent's store.
+    NewSession { purpose: Purpose, cwd: PathBuf, prior: Option<Box<SessionState>> },
+    /// An extension request whose answer goes to the app as it is ([`RuntimeEvent::ExtDone`]).
+    Ext,
     SetMode { session: String, mode: String },
     Prompt { turn: TurnId },
     Config { what: String },
@@ -483,6 +488,39 @@ impl AgentRuntime {
     /// Create a session rooted at `cwd` (a workspace root). Refused when the workspace is
     /// not trusted or `cwd` is not one of the policy's roots.
     pub fn new_session(&mut self, cwd: &Path, purpose: Purpose) -> Result<ReqId, String> {
+        let params = self.session_params(cwd, purpose)?;
+        let id = self.conn.request("session/new", params, Some(Duration::from_secs(120)));
+        self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf(), prior: None });
+        Ok(id)
+    }
+
+    /// Continue a past chat of the agent's own store (ACP `session/resume`, no replay: the
+    /// transcript is `prior`, read from the store by the caller). Same checks as
+    /// [`Self::new_session`]; the agent must offer `sessionCapabilities.resume`. A resumed
+    /// session starts with no turns: review and attribution begin with its next turn.
+    pub fn resume_session(&mut self, cwd: &Path, purpose: Purpose, prior: SessionState) -> Result<ReqId, String> {
+        let mut params = self.session_params(cwd, purpose)?;
+        if !self.init.as_ref().is_some_and(|i| i.session_resume) {
+            return Err(format!("{} cannot continue a past chat (it does not offer `session/resume`).", self.cfg.agent_name));
+        }
+        if self.sessions.contains_key(&prior.id) {
+            return Err("this chat is already open".into());
+        }
+        params["sessionId"] = json!(prior.id);
+        let id = self.conn.request("session/resume", params, Some(Duration::from_secs(120)));
+        self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf(), prior: Some(Box::new(prior)) });
+        Ok(id)
+    }
+
+    /// An extension request (`_ferrum/...`) whose answer the app handles itself
+    /// ([`RuntimeEvent::ExtDone`] with this id).
+    pub fn ext_request(&mut self, method: &str, params: Value) -> ReqId {
+        let id = self.conn.request(method, params, Some(Duration::from_secs(60)));
+        self.pending.insert(id, Pending::Ext);
+        id
+    }
+
+    fn session_params(&self, cwd: &Path, purpose: Purpose) -> Result<Value, String> {
         if !self.policy.config().trusted {
             return Err("Agents are not available in Restricted Mode: trust this folder first.".into());
         }
@@ -506,9 +544,7 @@ impl AgentRuntime {
                 params["systemPrompt"] = json!({ "mode": "append", "content": [{ "type": "text", "text": n }] });
             }
         }
-        let id = self.conn.request("session/new", params, Some(Duration::from_secs(120)));
-        self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf() });
-        Ok(id)
+        Ok(params)
     }
 
     /// Set a session config option the agent offered (`session/set_config_option`, e.g.
@@ -911,9 +947,11 @@ impl AgentRuntime {
     fn on_response(&mut self, id: ReqId, result: Result<Value, RpcError>) {
         let Some(p) = self.pending.remove(&id) else { return };
         match p {
-            Pending::NewSession { purpose, cwd } => match result.as_ref().ok().and_then(NewSession::parse) {
+            Pending::Ext => self.out.push(RuntimeEvent::ExtDone { req: id.0, result: result.map_err(|e| e.to_string()) }),
+            Pending::NewSession { purpose, cwd, prior } => match result.as_ref().ok().and_then(NewSession::parse).filter(|ns| prior.as_ref().is_none_or(|p| p.id == ns.session_id)) {
                 Some(ns) => {
                     let sid = ns.session_id.clone();
+                    let prior = prior.map(|b| *b);
                     let mut s = SessionState {
                         id: sid.clone(),
                         cwd,
@@ -924,6 +962,12 @@ impl AgentRuntime {
                         config_options: crate::protocol::parse_config_options(&ns.config_options),
                         ..Default::default()
                     };
+                    if let Some(p) = prior {
+                        s.transcript = p.transcript;
+                        s.transcript_bytes = p.transcript_bytes;
+                        s.tool_calls = p.tool_calls;
+                        s.title = p.title;
+                    }
                     let want = match purpose {
                         Purpose::InlineEdit => {
                             // The most restrictive mode the agent offers; none = no inline edit.
@@ -963,7 +1007,7 @@ impl AgentRuntime {
                             self.cfg.agent_name
                         ),
                         Err(e) => e.to_string(),
-                        Ok(_) => "malformed session/new answer".into(),
+                        Ok(_) => "malformed session/new answer (or a resumed chat answered with another session)".into(),
                     };
                     self.out.push(RuntimeEvent::SessionFailed { error });
                 }
@@ -2246,6 +2290,46 @@ pub fn is_check_command(argv: &[String]) -> bool {
         "dotnet" => any(&["test", "build"]),
         "cmake" => any(&["--build"]),
         _ => false,
+    }
+}
+
+impl SessionState {
+    /// A past chat as a session that does not run yet: the transcript of the agent's own
+    /// store (texts through [`crate::policy::reveal_text`], titles through
+    /// [`crate::policy::reveal`]), at most `max_bytes` of it (the newest). Shown by the chat
+    /// until the next message resumes it ([`AgentRuntime::resume_session`]).
+    pub fn restored(id: &str, cwd: &Path, title: Option<&str>, items: &[crate::history::Item], max_bytes: usize) -> SessionState {
+        use crate::history::Item;
+        use crate::policy::reveal_text;
+        let mut s = SessionState { id: id.to_string(), cwd: cwd.to_path_buf(), purpose: Some(Purpose::Chat), title: title.map(reveal), ..Default::default() };
+        for (n, it) in items.iter().enumerate() {
+            let item = match it {
+                Item::User(t) => TranscriptItem::User(reveal_text(t)),
+                Item::Agent(t) => TranscriptItem::Agent { message_id: Some(format!("restored-{n}")), text: reveal_text(t) },
+                Item::Thought(t) => TranscriptItem::Thought { message_id: Some(format!("restored-{n}")), text: reveal_text(t) },
+                Item::Tool { id: tid, title, kind, status, output } => {
+                    let key = format!("restored-{n}-{tid}");
+                    let mut v = json!({ "toolCallId": key, "title": reveal(title), "kind": kind, "status": status });
+                    if !output.is_empty() {
+                        v["content"] = json!([{ "type": "content", "content": { "type": "text", "text": reveal_text(output) } }]);
+                    }
+                    match ToolCallFields::parse(&v) {
+                        Some(f) => {
+                            s.tool_calls.insert(key.clone(), f);
+                            TranscriptItem::Tool(key)
+                        }
+                        None => continue,
+                    }
+                }
+            };
+            push_transcript(&mut s, item, max_bytes);
+        }
+        let keep: std::collections::HashSet<&String> = s.transcript.iter().filter_map(|t| if let TranscriptItem::Tool(k) = t { Some(k) } else { None }).collect();
+        let drop: Vec<String> = s.tool_calls.keys().filter(|k| !keep.contains(k)).cloned().collect();
+        for k in drop {
+            s.tool_calls.remove(&k);
+        }
+        s
     }
 }
 

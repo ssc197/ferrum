@@ -1055,3 +1055,29 @@ fn always_allow_for_edits_is_kept_by_the_bridge_and_never_covers_control_files()
     let label = perm_request(&out)["params"]["options"][1]["name"].as_str().unwrap().to_string();
     assert!(label.ends_with("Network: the agent then fetches from the internet without asking"), "{label}");
 }
+
+/// Chat history: `session/resume` of a session of Claude Code's own store starts the CLI
+/// with `--resume <that id>` and every launch limit; a bad or open id is refused.
+#[test]
+fn session_resume_launches_with_resume_and_the_limits() {
+    let mut b = ClaudeBridge::new(cfg());
+    let init = b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    assert!(response(&init, 1)["result"]["agentCapabilities"]["sessionCapabilities"]["resume"].is_object());
+    let past = "7318a6b2-839f-4cfd-a3b3-bad96d9f7b71";
+    let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId": past, "cwd":"/w","mcpServers":[]}}));
+    let (child, spec) = spawns(&out).pop().expect("spawned");
+    let a = args(&spec).join(" ");
+    assert!(a.contains(&format!("--resume {past}")) && !a.contains(SID_ARG), "{a}");
+    for want in ["--permission-mode manual", "--setting-sources user", "--strict-mcp-config", "disableAllHooks"] {
+        assert!(a.contains(want), "{want} missing in {a}");
+    }
+    let rid = lines(&out).pop().unwrap().1["request_id"].as_str().unwrap().to_string();
+    let out = b.on_child_line(child, &json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{}}}).to_string());
+    assert_eq!(response(&out, 2)["result"]["sessionId"], past);
+    // the same id again, a non-uuid, a path
+    for (n, bad) in [(3, past), (4, "../../etc"), (5, "--dangerously-skip-permissions")] {
+        let out = b.on_client(json!({"jsonrpc":"2.0","id":n,"method":"session/resume","params":{"sessionId": bad, "cwd":"/w"}}));
+        assert!(response(&out, n).get("error").is_some(), "{bad}: {out:?}");
+        assert!(spawns(&out).is_empty());
+    }
+}
