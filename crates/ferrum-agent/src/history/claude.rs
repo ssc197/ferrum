@@ -278,11 +278,16 @@ pub fn list(claude_dir: &Path, folder: &str) -> Listing {
             Err(Skip::Empty | Skip::OtherFolder) => {}
         }
     }
-    if unreadable > 0 {
-        out.notes.push(format!("Claude Code: {unreadable} chat file{} could not be read and {} not listed.", if unreadable == 1 { "" } else { "s" }, if unreadable == 1 { "is" } else { "are" }));
-    }
-    if large > 0 {
-        out.notes.push(format!("Claude Code: {large} chat file{} too large to summarize (its first line is over {} KiB) and not listed.", if large == 1 { " is" } else { "s are" }, EDGE_BYTES >> 10));
+    if unreadable + large > 0 {
+        let n = unreadable + large;
+        let mut why = Vec::new();
+        if unreadable > 0 {
+            why.push(format!("{unreadable} unreadable"));
+        }
+        if large > 0 {
+            why.push(format!("{large} too large"));
+        }
+        out.notes.push(format!("Claude Code: {n} chat file{} not listed ({}).", if n == 1 { "" } else { "s" }, why.join(", ")));
     }
     out
 }
@@ -503,7 +508,7 @@ mod tests {
         assert_eq!(l.items.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec![c], "{l:?}");
         assert_eq!(l.items[0].messages, None);
         assert_eq!(l.items[0].title, "first question");
-        assert!(l.notes.iter().any(|n| n.contains("could not be read")), "{:?}", l.notes);
+        assert!(l.notes.iter().any(|n| n.contains("unreadable")), "{:?}", l.notes);
         assert!(l.notes.iter().any(|n| n.contains("too large")), "{:?}", l.notes);
     }
 

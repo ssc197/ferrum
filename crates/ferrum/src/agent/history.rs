@@ -275,8 +275,8 @@ fn gather_done(wb: &mut Workbench) {
     let Some((key, _)) = folder(wb) else { return };
     let sources = [g.claude.unwrap_or_default(), g.codex.unwrap_or_default()];
     let mut notes: Vec<String> = sources.iter().flat_map(|l| l.notes.clone()).collect();
-    if !codex_ready(wb) && wb.agent.entry(h::CODEX).is_some() {
-        notes.push("Codex is not running: only the Codex chats Ferrum started are listed.".into());
+    if !codex_ready(wb) && matches!(wb.agent.avail.get(h::CODEX), Some(super::Avail::Ready { .. })) {
+        notes.push("Codex is not running: only its chats started in Ferrum are listed.".into());
     }
     let all = index(wb).merge(&key, &sources);
     open_list(wb, g.purpose, all, notes);
@@ -350,14 +350,11 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
         wb.notify(Level::Info, &msg);
         return;
     }
-    let mut title = match purpose {
+    let title = match purpose {
         Purpose2::Open => "Select a chat".to_string(),
         Purpose2::Rename => "Select a chat to rename".to_string(),
         Purpose2::Delete => "Select a chat to delete from the history".to_string(),
     };
-    if !notes.is_empty() {
-        title.push_str(&format!(" ({})", notes.join(" ")));
-    }
     let by_id: Vec<Summary> = all;
     crate::quick_input::open_pick(wb, &title, items, move |wb, cx, it| {
         let Some(s) = by_id.iter().find(|s| format!("{}\n{}", s.agent, s.id) == it.id).cloned() else { return };
@@ -367,6 +364,12 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
             Purpose2::Delete => delete(wb, s),
         }
     });
+    // what was not listed: one line under the input (the placeholder stays VS Code's)
+    if !notes.is_empty()
+        && let Some(q) = wb.quick.as_mut()
+    {
+        q.message = notes.join(" ");
+    }
 }
 
 // ---------------------------------------------------------------- opening a past chat
