@@ -708,6 +708,18 @@ impl Workbench {
             })
             .test_only(),
         );
+        // Scripted tests only: `{"us": 0}` sets the minimap's frame budget (its pause path).
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.minimapBudget", "Minimap Budget (test)", |wb, _, a| {
+                let us = a.get("us").and_then(Value::as_u64).unwrap_or(6000);
+                for g in &mut wb.groups {
+                    for t in &mut g.tabs {
+                        t.view.minimap.budget = Some(Duration::from_micros(us));
+                    }
+                }
+            })
+            .test_only(),
+        );
         self.register_panel_view(Box::new(crate::output::OutputView::new()));
         // Seam for the terminal engineer: replace this placeholder with the real view.
         self.register_panel_view(Box::new(crate::output::PlaceholderPanel {

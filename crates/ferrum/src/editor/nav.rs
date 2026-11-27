@@ -236,6 +236,7 @@ impl EditorView {
     /// and the display map follows incrementally.
     pub fn on_edits(&mut self, buf: &Buffer, edits: &[TextEdit]) {
         self.end_affinity = None;
+        self.minimap.edited(edits);
         if self.folds.is_empty() && self.dm.wrap().is_none() {
             return;
         }

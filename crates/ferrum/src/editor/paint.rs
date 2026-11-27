@@ -258,6 +258,17 @@ pub fn paint_editor(
         _ => 0..0,
     };
     doc.ensure_highlights(rows32.clone());
+    // The minimap's rows get token colours too (proportional: the rows around the viewport;
+    // a sampled whole-document minimap uses the plain foreground).
+    if mm_w > 0.0 {
+        let mm = view.geo.minimap;
+        let lay = super::minimap::layout(view.total_rows(doc), lh, text.h, view.scroll.value(), view.max_scroll_y(doc, m), mm.h, inp.settings.minimap.scale, inp.settings.minimap.size);
+        if !lay.sampled && lay.rows > 0 {
+            let a = view.dm.line_at_row(lay.first, lines_n).0;
+            let b = view.dm.line_at_row(lay.first + lay.rows as u64, lines_n).0;
+            doc.ensure_highlights(a..b + 1);
+        }
+    }
     // A huge line still being wrapped: the rows the viewport shows come first.
     if view.dm.wrap().is_some()
         && let Some(&(line, _, _)) = vis.iter().find(|&&(l, s, _)| s > 0 && view.dm.line_rows_of(&doc.buffer, l).starts.len() as u32 <= s)

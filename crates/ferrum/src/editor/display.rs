@@ -100,7 +100,12 @@ pub struct DisplayMap {
     /// Bytes wrapped by the last edit / work call (measurements, tests).
     pub last_cost: usize,
     scratch: Vec<RowStart>,
+    /// Row starts of recently painted lines (editor and minimap ask every frame); dropped
+    /// for edited lines, moved with the lines below an edit, cleared on a rebuild.
+    rows_cache: std::cell::RefCell<std::collections::HashMap<u32, LineRows>>,
 }
+
+const ROWS_CACHE_MAX: usize = 2048;
 
 fn line_bytes(buf: &Buffer, first: u32, lines: u32) -> usize {
     let n = buf.len_lines() as u32;
@@ -184,6 +189,7 @@ impl DisplayMap {
         self.hidden_prefix();
         self.chunks.clear();
         self.long.clear();
+        self.rows_cache.get_mut().clear();
         self.cursor = 0;
         self.last_cost = 0;
         if self.wrap.is_none() {
@@ -593,6 +599,19 @@ impl DisplayMap {
             let oe = e.old_end_point.row;
             let ne = e.new_end_point.row;
             let delta = ne as i64 - oe as i64;
+            let cache = self.rows_cache.get_mut();
+            if delta == 0 {
+                cache.retain(|&l, _| l < s || l > oe);
+            } else if !cache.is_empty() {
+                let old = std::mem::take(cache);
+                for (l, r) in old {
+                    if l < s {
+                        cache.insert(l, r);
+                    } else if l > oe {
+                        cache.insert((l as i64 + delta) as u32, r);
+                    }
+                }
+            }
             // Long lines: shift those below, update or drop the edited ones.
             let tail = self.long.split_off(&s);
             for (k, mut v) in tail {
@@ -852,12 +871,21 @@ impl DisplayMap {
             wrap::wrap(&text, RowStart::default(), true, &p, indent, LONG_WRAP / 2, &mut starts);
             return LineRows { starts, indent, complete: false };
         }
+        if let Some(r) = self.rows_cache.borrow().get(&line) {
+            return r.clone();
+        }
         let text = buf.line(line);
         let (b, indent) = wrap::line_breaks(&text, &p);
         let mut starts = Vec::with_capacity(b.len() + 1);
         starts.push(RowStart::default());
         starts.extend(b);
-        LineRows { starts, indent, complete: true }
+        let r = LineRows { starts, indent, complete: true };
+        let mut c = self.rows_cache.borrow_mut();
+        if c.len() >= ROWS_CACHE_MAX {
+            c.clear();
+        }
+        c.insert(line, r.clone());
+        r
     }
 
     /// A long line still being wrapped needs `rows` rows now (the viewport shows them):

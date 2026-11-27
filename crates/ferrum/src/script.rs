@@ -282,6 +282,38 @@ impl Runner {
                     self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0), "cpu_median_ms": qc(0.5), "cpu_p95_ms": qc(0.95)}));
                 }
             }
+            "bench-scroll" => {
+                // Scrolling frame cost: `bench-scroll N x y dy` — N precise wheel events of dy
+                // px at (x, y), each followed by a frame (scene build, and the software
+                // render when rendering is on). Prints wall time and the UI thread's CPU time.
+                let v: Vec<f32> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                let n = v.first().copied().unwrap_or(100.0) as usize;
+                let (x, y, dy) = (v.get(1).copied().unwrap_or(600.0), v.get(2).copied().unwrap_or(300.0), v.get(3).copied().unwrap_or(19.0));
+                let (mut wall, mut tcpu) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                for _ in 0..n {
+                    let t0 = Instant::now();
+                    let c0 = ferrum_platform::process::thread_cpu_ns();
+                    self.event(Event::Scroll { delta: ferrum_gfx::Point::new(0.0, dy), pos: Point::new(x, y), mods: Modifiers::NONE, precise: true });
+                    if self.render {
+                        let (size, scale) = (self.size, self.scale);
+                        let wb = &mut self.wb;
+                        let _ = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                    }
+                    wall.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                        tcpu.push(b.saturating_sub(a) as f64 / 1e6);
+                    }
+                }
+                let stat = |v: &mut Vec<f64>| -> String {
+                    if v.is_empty() {
+                        return "n/a".into();
+                    }
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+                    format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
+                };
+                println!("bench-scroll {n} frames: wall {}; thread CPU {}", stat(&mut wall), stat(&mut tcpu));
+            }
             "bench-save" => {
                 // Save latency: Ctrl+S delivery -> the active document is clean again (the
                 // write on its worker, the journal's saved record, the completion on the UI
@@ -1134,6 +1166,14 @@ impl Workbench {
                     "minimap": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
                     "foldMarkers": v.fold_markers.iter().map(|(r, l)| json!([r.x, r.y, r.w, r.h, l + 1])).collect::<Vec<_>>(),
                     "gutterHover": v.gutter_hover,
+                },
+                "minimapState": {
+                    "rect": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
+                    "hover": v.minimap.hover,
+                    "paused": v.minimap.paused,
+                    "lastUs": v.minimap.last_us,
+                    "lastBands": v.minimap.last_bands,
+                    "layout": v.minimap.layout.map(|l| json!({ "first": l.first, "rows": l.rows, "sampled": l.sampled, "sliderTop": l.slider_top, "sliderH": l.slider_h, "rowH": l.row_h })),
                 },
                 "find": {
                     "visible": v.find.visible,

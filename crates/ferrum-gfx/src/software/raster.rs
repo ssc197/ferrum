@@ -433,6 +433,33 @@ pub(crate) fn image(
     opacity: f32,
 ) {
     let (iw, ih) = (iw as usize, ih as usize);
+    // Drawn at its own size on whole pixels (the minimap's bands): a copy, no filtering.
+    if opacity >= 1.0
+        && (rect[2] - iw as f32).abs() < 1e-3
+        && (rect[3] - ih as f32).abs() < 1e-3
+        && rect[0].fract() == 0.0
+        && rect[1].fract() == 0.0
+    {
+        let (ox, oy) = (rect[0] as i32, rect[1] as i32);
+        for y in reg.y0..reg.y1 {
+            let sy = (y - oy) as usize;
+            if sy >= ih {
+                continue;
+            }
+            let row = t.row(y, reg.x0, reg.x1);
+            let src = &data[sy * iw..(sy + 1) * iw];
+            for (i, d) in row.iter_mut().enumerate() {
+                let sx = (reg.x0 + i as i32 - ox) as usize;
+                let Some(&s) = src.get(sx) else { continue };
+                if s >> 24 == 255 {
+                    *d = s;
+                } else if s != 0 {
+                    *d = over(*d, s);
+                }
+            }
+        }
+        return;
+    }
     let ch = |p: u32, s: u32| ((p >> s) & 0xff) as f32;
     let sample = |sx: f32, sy: f32| -> [f32; 4] {
         let sx = sx.clamp(0.0, (iw - 1) as f32);

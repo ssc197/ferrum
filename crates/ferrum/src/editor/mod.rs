@@ -48,6 +48,8 @@ pub enum Drag {
     Column { row: u32, x: f32 },
     VBar,
     HBar,
+    /// The minimap's slider (`view.minimap.drag` holds where it started).
+    Minimap,
 }
 
 /// Geometry of the last paint (for hit testing and reveal).
@@ -107,6 +109,7 @@ pub struct EditorView {
     pub fold_markers: Vec<(Rect, u32)>,
     /// A visible note while wrapping is incomplete ("Wrapping lines… 40%").
     pub wrap_note: Option<String>,
+    pub minimap: minimap::Minimap,
 }
 
 impl EditorView {
@@ -136,6 +139,7 @@ impl EditorView {
             gutter_hover: false,
             fold_markers: Vec::new(),
             wrap_note: None,
+            minimap: minimap::Minimap::default(),
         }
     }
 

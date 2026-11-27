@@ -788,6 +788,12 @@ impl Workbench {
                             v.gutter_hover = in_gutter;
                             cx.request_redraw();
                         }
+                        // `editor.minimap.showSlider: mouseover`.
+                        let in_mm = hover.is_none() && v.geo.minimap.contains(pos);
+                        if in_mm != v.minimap.hover {
+                            v.minimap.hover = in_mm;
+                            cx.request_redraw();
+                        }
                         if v.fold_markers.iter().any(|(m, _)| m.contains(pos)) {
                             cursor = CursorIcon::Pointer;
                         }
@@ -818,6 +824,7 @@ impl Workbench {
                     g.hover = None;
                     if let Some(v) = g.active_view_mut() {
                         v.gutter_hover = false;
+                        v.minimap.hover = false;
                     }
                 }
                 cx.request_redraw();
@@ -960,6 +967,7 @@ impl Workbench {
                 for g in &mut self.groups {
                     if let Some(v) = g.active_view_mut() {
                         v.drag = None;
+                        v.minimap.drag = None;
                         v.vbar.mouse_up();
                         v.hbar.mouse_up();
                     }
@@ -1139,6 +1147,10 @@ impl Workbench {
             self.drag = Some(WbDrag::Editor { group: gi });
             return;
         }
+        if button == MouseButton::Left && view.minimap_down(doc, pos, &m, &self.editor) {
+            self.drag = Some(WbDrag::Editor { group: gi });
+            return;
+        }
         if view.geo.hbar.h > 0.0
             && let Some(off) = view.hbar.mouse_down(pos, view.geo.hbar, view.hmetrics(), &theme_style)
         {
@@ -1229,6 +1241,7 @@ impl Workbench {
                             view.scroll_x = off;
                         }
                     }
+                    Some(Drag::Minimap) => view.minimap_drag(doc, pos, &m),
                     Some(_) => {
                         view.drag_pos = Some(pos);
                         view.drag_to(doc, pos, &m);

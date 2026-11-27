@@ -33,7 +33,9 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
 
 fn run_with(e: &Env, script: &str, args: &[&str], envs: &[(&str, &str)]) -> (i32, String) {
     let script_path = e.root.join("script.txt");
-    std::fs::write(&script_path, script).unwrap();
+    // Big files load for a while on a loaded machine (`settle` gives up after 10 s): every
+    // script starts once the file it opens is loaded.
+    std::fs::write(&script_path, format!("wait-for 120000 /active/loaded == true\n{script}")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render")
         .arg("--size")
@@ -484,4 +486,157 @@ fn idle_with_folds_costs_nothing() {
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["wakes"], b["wakes"]);
     assert_eq!(a["folding"]["computed"], b["folding"]["computed"], "no recomputation while idle");
+}
+
+// ------------------------------------------------------------------------------ minimap
+
+fn mm(s: &Value) -> &Value {
+    &s["active"]["minimapState"]
+}
+
+fn rect(v: &Value) -> Vec<f64> {
+    v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
+}
+
+fn numbered(n: usize) -> String {
+    (0..n).map(|i| format!("fn line_{i}() {{ let value = {i} * 2; }}\n")).collect()
+}
+
+#[test]
+fn minimap_settings() {
+    let cases = [
+        (json!({}), "default"),
+        (json!({ "editor.minimap.enabled": false }), "off"),
+        (json!({ "editor.minimap.side": "left" }), "left"),
+        (json!({ "editor.minimap.maxColumn": 30 }), "narrow"),
+        (json!({ "editor.minimap.scale": 2 }), "scale2"),
+    ];
+    let mut widths = std::collections::HashMap::new();
+    for (settings, name) in cases {
+        let e = env(settings);
+        let f = e.ws.join("a.rs");
+        std::fs::write(&f, numbered(300)).unwrap();
+        let (code, err) = run(&e, &format!("settle\n{}", dump(&e, "s.json")), &[&p(&f)]);
+        assert_eq!(code, 0, "{err}");
+        let s = state(&e, "s.json");
+        let r = rect(&mm(&s)["rect"]);
+        let t = rect(&display(&s)["text"]);
+        match name {
+            "off" => assert_eq!(r[2], 0.0, "editor.minimap.enabled: false"),
+            "left" => assert!(r[2] > 0.0 && r[0] < t[0], "on the left of the text: {r:?} {t:?}"),
+            _ => {
+                assert!(r[2] > 0.0 && r[0] >= t[0] + t[2] - 0.5, "right of the text: {r:?} {t:?}");
+                assert!(mm(&s)["layout"]["rowH"].as_f64().unwrap() >= 2.0);
+            }
+        }
+        widths.insert(name, r[2]);
+        if name == "scale2" {
+            assert_eq!(mm(&s)["layout"]["rowH"], 4.0);
+        }
+    }
+    assert!(widths["narrow"] <= 30.0 + 8.0 && widths["narrow"] < widths["default"], "maxColumn bounds the width: {widths:?}");
+}
+
+/// The slider: shown on hover, a click centres it there, dragging scrolls the editor.
+#[test]
+fn minimap_click_drag_and_hover() {
+    let e = env(json!({}));
+    let f = e.ws.join("a.rs");
+    std::fs::write(&f, numbered(3000)).unwrap();
+    let (code, err) = run(&e, &format!("settle\n{}", dump(&e, "g.json")), &[&p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let g = state(&e, "g.json");
+    let r = rect(&mm(&g)["rect"]);
+    // (Low, but not so low that the slider would have to leave the minimap to centre.)
+    let (x, ytop, ylow) = (r[0] + r[2] / 2.0, r[1] + 20.0, r[1] + r[3] * 0.7);
+    let s = format!(
+        "settle\nmove {x} {ytop}\n{}click {x} {ylow}\n{}drag {x} {ylow} {x} {}\n{}",
+        dump(&e, "hover.json"),
+        dump(&e, "clicked.json"),
+        ylow - 100.0,
+        dump(&e, "dragged.json")
+    );
+    let (code, err) = run(&e, &s, &[&p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let h = state(&e, "hover.json");
+    assert_eq!(mm(&h)["hover"], true);
+    let c = state(&e, "clicked.json");
+    let top_c = c["active"]["scrollTop"].as_f64().unwrap();
+    assert!(top_c > 0.0, "a click low in the minimap scrolls down");
+    let lay = &mm(&c)["layout"];
+    let slider_mid = r[1] + lay["sliderTop"].as_f64().unwrap() + lay["sliderH"].as_f64().unwrap() / 2.0;
+    assert!((slider_mid - ylow).abs() < 3.0, "the slider is centred on the click: {slider_mid} vs {ylow}");
+    let d = state(&e, "dragged.json");
+    assert!(d["active"]["scrollTop"].as_f64().unwrap() < top_c, "dragging the slider up scrolls up");
+}
+
+/// `editor.minimap.size: fit` on a long document samples rows; the slider stays exact.
+#[test]
+fn minimap_fit_samples_with_an_exact_slider() {
+    let e = env(json!({ "editor.minimap.size": "fit" }));
+    let f = e.ws.join("a.rs");
+    std::fs::write(&f, numbered(100_000)).unwrap();
+    let (code, err) = run(&e, &format!("settle\nkey ctrl+end\n{}", dump(&e, "s.json")), &[&p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let s = state(&e, "s.json");
+    let lay = &mm(&s)["layout"];
+    assert_eq!(lay["sampled"], true);
+    let r = rect(&mm(&s)["rect"]);
+    let bottom = lay["sliderTop"].as_f64().unwrap() + lay["sliderH"].as_f64().unwrap();
+    assert!(bottom <= r[3] + 1.0 && bottom > r[3] * 0.98, "at the end the slider reaches the bottom: {lay} in {r:?}");
+}
+
+/// Typing redraws only the minimap band of the edited row; a minimap over its frame budget
+/// pauses with a visible note.
+#[test]
+fn minimap_damage_and_budget() {
+    let e = env(json!({}));
+    // Plain text: no re-highlighting lands in the middle of the measurement.
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, numbered(400)).unwrap();
+    let s = format!(
+        "settle\nkey ctrl+g\ntext 20\nkey enter\nsettle\ntype x\n{}cmd workbench.test.minimapBudget {{\"us\": 0}}\ntype y\ntype z\ntype w\nsettle\n{}",
+        dump(&e, "typed.json"),
+        dump(&e, "paused.json")
+    );
+    let (code, err) = run(&e, &s, &[&p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let t = state(&e, "typed.json");
+    assert!(mm(&t)["lastBands"].as_u64().unwrap() <= 2, "one band (two when the row straddles) per keystroke: {}", mm(&t));
+    let p = state(&e, "paused.json");
+    assert_eq!(mm(&p)["paused"], "Minimap paused\nfor this file size", "{}", mm(&p));
+}
+
+/// A 100 MB file with the minimap on: per-key cost stays small, scrolling frames bounded,
+/// idle costs nothing.
+#[test]
+fn huge_file_with_minimap() {
+    let e = env(json!({}));
+    let f = e.ws.join("huge.rs");
+    {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&f).unwrap());
+        let mut n = 0;
+        let mut i = 0u64;
+        while n < 100 << 20 {
+            let l = format!("    let value_{i} = compute({i}, \"text\") + other; // comment\n");
+            w.write_all(l.as_bytes()).unwrap();
+            n += l.len();
+            i += 1;
+        }
+    }
+    let s = format!(
+        "settle\nkey ctrl+g\ntext 900000\nkey enter\nsettle\nbench-type 30\n{}bench-scroll 30 700 300 57\nblur\nsettle\n{}wait 1500\n{}",
+        dump(&e, "typed.json"),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, err) = run(&e, &s, &[&p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let t = state(&e, "typed.json");
+    assert!(t["benchType"]["median_ms"].as_f64().unwrap() < 25.0, "{}", t["benchType"]);
+    assert!(mm(&t)["lastUs"].as_u64().unwrap() < 20_000, "{}", mm(&t));
+    assert!(mm(&t)["paused"].is_null());
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["redraws"], b["redraws"], "idle with the minimap repainted");
 }

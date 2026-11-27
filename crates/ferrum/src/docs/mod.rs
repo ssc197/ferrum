@@ -237,6 +237,11 @@ impl Document {
         self.language.line_comment
     }
 
+    /// Generation of the highlight cache (changes when a new parse replaced the spans).
+    pub fn hl_generation(&self) -> u64 {
+        self.hl.generation
+    }
+
     /// Cached highlight spans for `row`.
     pub fn line_spans(&self, row: u32) -> Option<&LineSpans> {
         self.hl.lines.get(&row)
