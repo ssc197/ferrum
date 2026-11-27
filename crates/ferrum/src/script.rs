@@ -1141,6 +1141,8 @@ impl Workbench {
                 "readOnly": d.read_only,
                 "virtual": d.is_virtual(),
                 "deleted": d.deleted_on_disk,
+                "rereadFailed": self.docs.reread_failure(d.id).is_some(),
+                "tabTitle": crate::tabs::tab_title(&self.docs, d.id),
                 "conflict": d.conflict,
                 // (The length last OBSERVED on disk: of the file that differs, while it does.)
                 "diskBytes": d.disk_now.or(d.disk).map(|s| s.len),

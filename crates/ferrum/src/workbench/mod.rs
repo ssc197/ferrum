@@ -1735,6 +1735,8 @@ impl Workbench {
                 );
                 cx.request_redraw();
             }
+            // (The tab's "could not re-read" mark came or went.)
+            StoreEvent::RereadMark(_) => cx.request_redraw(),
             StoreEvent::RevertStale(id) => self.revert_stale(id),
             StoreEvent::SavedElsewhere { doc, saved_to } => self.saved_elsewhere(cx, doc, saved_to),
             StoreEvent::Duplicate { doc, existing } => {

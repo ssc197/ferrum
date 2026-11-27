@@ -461,6 +461,9 @@ pub enum StoreEvent {
     /// the editor may not show the file's current contents (the workbench says so, with
     /// Retry). The state ends when a read lands ([`DocStore::reread_failure`]).
     RereadFailed(DocId, String),
+    /// The document's "could not re-read" mark ([`DocStore::reread_failure`]) came or went
+    /// (shown at the FIRST failed re-read; its tab says so).
+    RereadMark(DocId),
     ExternalConflict(DocId),
     /// Loaded, but invalid bytes were replaced with U+FFFD.
     LoadedLossy(DocId),
@@ -489,6 +492,7 @@ impl StoreEvent {
             | StoreEvent::RevertStale(d)
             | StoreEvent::RevertFailed(d, _)
             | StoreEvent::RereadFailed(d, _)
+            | StoreEvent::RereadMark(d)
             | StoreEvent::ExternalConflict(d)
             | StoreEvent::LoadedLossy(d)
             | StoreEvent::RemoteDeleted(d)
@@ -1793,7 +1797,9 @@ impl DocStore {
                     let Some(d) = self.docs.get_mut(&id) else { continue };
                     let l = match res {
                         Ok(l) => {
-                            self.reread_failed.remove(&id);
+                            if self.reread_failed.remove(&id).is_some() {
+                                out.push(StoreEvent::RereadMark(id));
+                            }
                             l
                         }
                         Err(e) => {
@@ -1814,6 +1820,11 @@ impl DocStore {
                                 f.1 = e.clone();
                                 let n = f.0;
                                 log::warn!("re-reading a changed file failed ({n} in a row): {e}");
+                                // Marked at once ("could not re-read", in its
+                                // tab) — never clean-and-current-looking until the next event.
+                                if n == 1 {
+                                    out.push(StoreEvent::RereadMark(id));
+                                }
                                 if n == REREAD_FAILURES_SHOWN {
                                     out.push(StoreEvent::RereadFailed(id, e));
                                 }

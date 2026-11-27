@@ -1611,8 +1611,11 @@ impl World {
                 // the application cannot know the file's state; the re-read is owed
                 // (retried at the next watcher event, focus, save or revert) — whatever the
                 // document shows meanwhile ("deleted", "changed on disk", its old text).
-                let owed = (self.read_failed.contains(&path) || self.read_failed_new.contains(&path)) && std::env::var_os("LANE_MODEL_STRICT_READ").is_none();
-                if owed && self.wb().docs.reread_failure(id).is_some() {
+                // `LANE_MODEL_STRICT_READ`: only while the document SHOWS it
+                let strict = std::env::var_os("LANE_MODEL_STRICT_READ").is_some();
+                let owed = self.read_failed.contains(&path) || self.read_failed_new.contains(&path);
+                let shown = ferrum::tabs::tab_title(&self.wb().docs, id).ends_with("(could not re-read)");
+                if owed && self.wb().docs.reread_failure(id).is_some() && (!strict || shown) {
                     continue;
                 }
                 if deleted != on_disk.is_none() && (deleted || believed.is_some()) {
@@ -2252,6 +2255,36 @@ fn repeated_re_read_failures_are_shown_with_retry() {
     w.settle(&mut h).unwrap();
     w.check_rest().unwrap();
     assert!(!shown(&mut w), "the notification goes when a read lands");
+    drop(w.wb.take());
+    let _ = std::fs::remove_dir_all(&w.jroot);
+}
+
+/// A document whose re-read of a changed file FAILED is marked at
+/// once ("could not re-read", in its tab) — never clean-and-current-looking until the next
+/// event — and the mark goes when a read lands.
+#[test]
+fn a_failed_re_read_marks_the_document_at_once() {
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    let seed = (0u64..)
+        .find(|s| {
+            let mut r = Rng(s ^ 0x51ed_270b);
+            r.below(10) == 0 && !r.chance(25) && !r.chance(15) && !r.chance(15)
+        })
+        .unwrap();
+    let mut w = World::new(&mut h, seed, state, Skip::from_env(), false);
+    let id = w.docs[0].id;
+    let fail = Step::Job(0, Plan { ext: None, fail: Some((0, 1)), crash: None });
+    let title = |w: &mut World| ferrum::tabs::tab_title(&w.wb().docs, id);
+    assert!(!title(&mut w).contains("could not re-read"));
+    for s in [Step::Ext(6, 0), Step::Watch, fail, Step::Deliver] {
+        w.step(&mut h, s).unwrap();
+    }
+    assert!(title(&mut w).contains("(could not re-read)"), "marked after ONE failure: {}", title(&mut w));
+    w.step(&mut h, Step::FocusLost).unwrap();
+    w.settle(&mut h).unwrap();
+    w.check_rest().unwrap();
+    assert!(!title(&mut w).contains("could not re-read"), "the mark goes when a read lands: {}", title(&mut w));
     drop(w.wb.take());
     let _ = std::fs::remove_dir_all(&w.jroot);
 }

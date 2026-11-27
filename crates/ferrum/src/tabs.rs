@@ -22,6 +22,25 @@ pub enum TabHit {
     Strip,
 }
 
+/// The title a tab shows for `doc`: its name, then what the editor knows is wrong with its
+/// file — "(deleted)", or "(could not re-read)": the file changed on disk and reading it
+/// again failed, so the editor may not show its current contents (marked at
+/// the first failure; it goes when a read lands).
+pub fn tab_title(docs: &DocStore, doc: crate::docs::DocId) -> String {
+    docs.get(doc)
+        .map(|d| {
+            // (A failed re-read is the newer fact: the file is there again, unreadable.)
+            if docs.reread_failure(doc).is_some() {
+                format!("{} (could not re-read)", d.title())
+            } else if d.deleted_on_disk {
+                format!("{} (deleted)", d.title())
+            } else {
+                d.title()
+            }
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Default)]
 pub struct EditorGroup {
     pub tabs: Vec<Tab>,
@@ -201,7 +220,7 @@ impl EditorGroup {
         let titles: Vec<String> = self
             .tabs
             .iter()
-            .map(|t| docs.get(t.view.doc).map(|d| if d.deleted_on_disk { format!("{} (deleted)", d.title()) } else { d.title() }).unwrap_or_default())
+            .map(|t| tab_title(docs, t.view.doc))
             .collect();
         let pad = m.px(12.0);
         let close_w = m.px(28.0);
