@@ -1,9 +1,10 @@
 //! The window's host: where the workspace's files, git, search and terminals live.
 //!
 //! `Host::Local` is this machine (the services of `ferrum_workspace` / `ferrum_term`);
-//! `Host::Remote` is a `ferrum-server` inside a WSL distribution reached through
-//! `ferrum_remote::Connection` (or, in scripted tests, a server started directly as a child
-//! process: `--remote test+direct <path>`). Views ask the host's services (`services.rs`,
+//! `Host::Remote` is a `ferrum-server` inside a WSL distribution, on an SSH host or in a
+//! running container, reached through `ferrum_remote::Connection` over the host's launcher
+//! (`ferrum_remote::launcher`: `wsl.exe`, `ssh`, `docker exec`; or, in scripted tests, a
+//! server started directly as a child process: `--remote test+direct <path>`). Views ask the host's services (`services.rs`,
 //! `term.rs`) and use [`HostPath`]; they never know which host they are on.
 //!
 //! The connection manager (this file) owns the lifecycle: distro discovery, server
@@ -12,6 +13,8 @@
 //! [`on_wake`]. Nothing polls and nothing retries by itself.
 
 pub mod bundle;
+pub mod connect;
+pub mod hosts;
 pub mod launch;
 pub mod path;
 pub mod preview;
@@ -30,21 +33,34 @@ use ferrum_remote::{ConnEvent, Connection, Msg, RemotePath, ServerInfo, SpawnSpe
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Which remote: a WSL distribution (`wsl+Ubuntu`) or, in scripted tests only, a server
-/// spawned directly as a child process (`test+<name>`, shown like a distro named `<name>`).
+/// Which remote: a WSL distribution (`wsl+Ubuntu`), an SSH host (`ssh-remote+box`), a
+/// running container (`attached-container+<hex of its name>`, VS Code's form) or, in
+/// scripted tests only, a server spawned directly as a child process (`test+<name>`, shown
+/// like a distro named `<name>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Authority {
     /// `None`: the default distribution (resolved by the bootstrap).
     Wsl(Option<String>),
+    /// An SSH destination (`box`, `me@box`; validated: `launcher::valid_ssh_destination`).
+    Ssh(String),
+    /// A container name / id and the `docker exec -u` user (`None`: the image's default).
+    Container { name: String, user: Option<String> },
     Test(String),
 }
 
 impl Authority {
-    /// `wsl+Ubuntu`, `wsl` (default distro), `test+name`.
+    /// `wsl+Ubuntu`, `wsl` (default distro), `ssh-remote+<host>` (or VS Code's hex JSON),
+    /// `attached-container+<hex>`, `test+name`.
     pub fn parse(s: &str) -> Option<Authority> {
         let s = s.trim();
         if s.eq_ignore_ascii_case("wsl") {
             return Some(Authority::Wsl(None));
+        }
+        if let Some(h) = s.strip_prefix("ssh-remote+") {
+            return ferrum_remote::launcher::parse_ssh_authority(h).map(Authority::Ssh);
+        }
+        if let Some(h) = s.strip_prefix("attached-container+") {
+            return ferrum_remote::launcher::parse_container_authority(h).map(|(name, user)| Authority::Container { name, user });
         }
         if let Some(d) = s.strip_prefix("wsl+").or_else(|| s.strip_prefix("WSL+")) {
             return valid_distro_name(d).then(|| Authority::Wsl(Some(d.to_string())));
@@ -54,6 +70,42 @@ impl Authority {
             return valid_distro_name(n).then(|| Authority::Test(n.to_string()));
         }
         None
+    }
+
+    /// `WSL: Ubuntu`, `SSH: box`, `Container: web` (`name`: the resolved distro for a WSL
+    /// authority without one).
+    pub fn label_with(&self, name: &str) -> String {
+        match self {
+            Authority::Ssh(h) => format!("SSH: {h}"),
+            Authority::Container { name, .. } => format!("Container: {name}"),
+            Authority::Wsl(_) | Authority::Test(_) => {
+                if name.is_empty() {
+                    "WSL".into()
+                } else {
+                    format!("WSL: {name}")
+                }
+            }
+        }
+    }
+
+    /// The label of a stored key prefix (`wsl+Ubuntu` -> `WSL: Ubuntu`).
+    pub fn label_of_prefix(prefix: &str) -> String {
+        match Authority::parse(prefix) {
+            Some(a @ (Authority::Ssh(_) | Authority::Container { .. })) => a.label_with(""),
+            Some(Authority::Wsl(Some(d))) | Some(Authority::Test(d)) => format!("WSL: {d}"),
+            _ => format!("WSL: {}", prefix.split_once('+').map_or(prefix, |x| x.1)),
+        }
+    }
+}
+
+/// Is `auth` (the part of a remote key before `:`) a host key prefix? (`wsl+<distro>`,
+/// `test+<name>`, `ssh-remote+<host>`, `attached-container+<hex>`.)
+pub fn valid_key_prefix(auth: &str) -> bool {
+    let Some((scheme, name)) = auth.split_once('+') else { return false };
+    match scheme {
+        "wsl" | "test" => valid_distro_name(name),
+        "ssh-remote" | "attached-container" => Authority::parse(auth).is_some(),
+        _ => false,
     }
 }
 
@@ -72,6 +124,9 @@ pub enum Phase {
     /// Server started, waiting for the handshake.
     Connecting,
     Connected,
+    /// `ssh` needs the user (host key, password, 2FA): the connection runs in the
+    /// integrated terminal; the bootstrap goes on when that command ends.
+    SigningIn(String),
     /// Was connected; the server or the pipe is gone. Nothing reconnects by itself.
     Disconnected(String),
     /// Never got connected (no such distro, install failed, incompatible server...).
@@ -86,6 +141,11 @@ enum Boot {
     Launcher(String),
     Spawned(Connection),
     Failed(String),
+    /// Run this command in the integrated terminal (the user answers ssh there), then
+    /// bootstrap again.
+    NeedsSignIn { program: String, args: Vec<String>, why: String },
+    /// The SSH launcher (its control master is stopped when the window leaves the host).
+    Ssh(ferrum_remote::launcher::SshLauncher),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +186,10 @@ pub struct RemoteHost {
     pub mnt_checked: bool,
     /// The settings layer is being (re)read.
     pub settings_pending: bool,
+    /// SSH: the user went through the sign-in terminal for this connect attempt.
+    pub signed_in: bool,
+    /// SSH: the launcher of the current connection (control master).
+    pub ssh: Option<ferrum_remote::launcher::SshLauncher>,
 }
 
 pub enum Host {
@@ -178,6 +242,7 @@ impl Host {
                 Phase::Disconnected(_) => Some(format!("Disconnected from {}", r.label())),
                 Phase::Failed(why) => Some(format!("Could not connect to {}: {why}", r.label())),
                 Phase::Installing => Some(format!("Installing Ferrum server in {}…", r.distro_or_default())),
+                Phase::SigningIn(_) => Some(format!("Sign in to {} in the terminal…", r.label())),
                 Phase::Opening | Phase::Connecting => Some("Opening Remote…".into()),
             },
         }
@@ -198,6 +263,8 @@ impl RemoteHost {
         let distro = match &authority {
             Authority::Wsl(Some(d)) => d.clone(),
             Authority::Wsl(None) => String::new(),
+            Authority::Ssh(h) => h.clone(),
+            Authority::Container { name, .. } => name.clone(),
             Authority::Test(n) => n.clone(),
         };
         RemoteHost {
@@ -216,30 +283,49 @@ impl RemoteHost {
             restore_expanded: Vec::new(),
             mnt_checked: false,
             settings_pending: false,
+            signed_in: false,
+            ssh: None,
         }
     }
 
+    /// Where the server is installed, for messages: `Ubuntu` / `the default distribution`,
+    /// `box`, `container web`.
     pub fn distro_or_default(&self) -> String {
-        if self.distro.is_empty() { "the default distribution".into() } else { self.distro.clone() }
+        match &self.authority {
+            Authority::Container { name, .. } => format!("container {name}"),
+            _ if self.distro.is_empty() => "the default distribution".into(),
+            _ => self.distro.clone(),
+        }
     }
 
     pub fn label(&self) -> String {
-        if self.distro.is_empty() { "WSL".into() } else { format!("WSL: {}", self.distro) }
+        self.authority.label_with(&self.distro)
+    }
+
+    /// Is this a WSL distribution (or the test stand-in for one)?
+    pub fn is_wsl(&self) -> bool {
+        matches!(self.authority, Authority::Wsl(_) | Authority::Test(_))
     }
 
     pub fn key_prefix(&self) -> String {
         match &self.authority {
             Authority::Test(n) => format!("test+{n}"),
             Authority::Wsl(_) => format!("wsl+{}", self.distro),
+            Authority::Ssh(h) => format!("ssh-remote+{h}"),
+            Authority::Container { name, .. } => format!("attached-container+{}", ferrum_remote::launcher::hex_encode(name)),
         }
     }
 
     /// `wsl+Ubuntu:/home/me/proj` (`ferrum_remote::path::remote_key`'s encoding).
     pub fn key_of(&self, p: &RemotePath) -> String {
-        let k = ferrum_remote::path::remote_key(&self.distro, p);
+        ferrum_remote::path::remote_key_for(&self.key_prefix(), p)
+    }
+
+    /// The authority to open another folder of this host with (the distro resolved).
+    pub fn reopen_authority(&self) -> Authority {
         match &self.authority {
-            Authority::Wsl(_) => k,
-            Authority::Test(n) => format!("test+{n}:{}", k.split_once(':').map(|x| x.1).unwrap_or("")),
+            Authority::Wsl(None) if !self.distro.is_empty() => Authority::Wsl(Some(self.distro.clone())),
+            a => a.clone(),
         }
     }
 
@@ -290,6 +376,19 @@ pub fn start(host: &mut RemoteHost, waker: &Waker, test_mode: bool) {
         }
         Authority::Wsl(distro) => {
             let r = std::thread::Builder::new().name("ferrum-remote-boot".into()).spawn(move || bootstrap_wsl(distro, send, conn_waker));
+            if let Err(e) = r {
+                log::error!("remote: cannot start the bootstrap thread: {e}");
+            }
+        }
+        Authority::Ssh(dest) => {
+            let signed_in = host.signed_in;
+            let r = std::thread::Builder::new().name("ferrum-remote-boot".into()).spawn(move || connect::bootstrap_ssh(&dest, signed_in, send, conn_waker));
+            if let Err(e) = r {
+                log::error!("remote: cannot start the bootstrap thread: {e}");
+            }
+        }
+        Authority::Container { name, user } => {
+            let r = std::thread::Builder::new().name("ferrum-remote-boot".into()).spawn(move || connect::bootstrap_container(&name, user.as_deref(), send, conn_waker));
             if let Err(e) = r {
                 log::error!("remote: cannot start the bootstrap thread: {e}");
             }
@@ -394,6 +493,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 let label = r.label();
                 log::error!("remote: {label}: {why}");
                 ui::show_failed(wb, &label, &why);
+            }
+            Boot::Ssh(l) => r.ssh = Some(l),
+            Boot::NeedsSignIn { program, args, why } => {
+                r.boot = None;
+                r.phase = Phase::SigningIn(why.clone());
+                let label = r.label();
+                log::info!("remote: {label} needs the user to sign in ({why}): running ssh in the terminal");
+                connect::start_sign_in(wb, cx, &label, program, args, &why);
             }
         }
     }
@@ -603,9 +710,11 @@ pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
     let waker = wb.waker.clone();
     let test_mode = wb.start.test_mode;
     let Some(r) = wb.host.remote_mut() else { return };
-    if matches!(r.phase, Phase::Connected | Phase::Opening | Phase::Installing | Phase::Connecting) {
+    if matches!(r.phase, Phase::Connected | Phase::Opening | Phase::Installing | Phase::Connecting | Phase::SigningIn(_)) {
         return;
     }
+    // A new attempt: ssh is tried non-interactively first again.
+    r.signed_in = false;
     wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
     wb.toasts.dismiss_key(ui::TOAST_FAILED);
     let Some(r) = wb.host.remote_mut() else { return };
@@ -621,9 +730,13 @@ pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
 
 /// Stop the server at exit or when the window goes back to the local host.
 pub fn shutdown(host: &mut Host) {
-    if let Host::Remote(r) = host
-        && let Some(c) = r.conn.take()
-    {
-        c.shutdown();
+    if let Host::Remote(r) = host {
+        if let Some(c) = r.conn.take() {
+            c.shutdown();
+        }
+        // The ssh control master would otherwise stay for its ControlPersist time.
+        if let Some(l) = r.ssh.take() {
+            let _ = std::thread::Builder::new().name("ferrum-ssh-exit".into()).spawn(move || l.exit_master());
+        }
     }
 }

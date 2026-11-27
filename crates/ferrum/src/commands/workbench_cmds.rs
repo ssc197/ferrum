@@ -139,11 +139,11 @@ fn recent_picker(wb: &mut Workbench) {
     // Remote folders: "proj  ~/proj [WSL: Ubuntu]" (VS Code's recent list).
     for k in &wb.store.state.recent_remote_folders {
         let Some((auth, path)) = crate::trust::split_remote_key(k) else { continue };
-        let Some((_, distro)) = auth.split_once('+') else { continue };
+        let label = crate::host::Authority::label_of_prefix(auth);
         let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
         items.push(QuickItem {
             label: name,
-            description: format!("{path} [WSL: {distro}]"),
+            description: format!("{path} [{label}]"),
             id: format!("\u{0}{k}"),
             icon: Some(crate::icons::Icon::Remote),
             ..Default::default()

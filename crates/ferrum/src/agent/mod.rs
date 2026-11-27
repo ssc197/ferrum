@@ -1442,7 +1442,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         }
     }
     for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
-        welcome::task_exited(wb, &tag, code);
+        if !crate::host::connect::task_exited(wb, &tag, code) {
+            welcome::task_exited(wb, &tag, code);
+        }
     }
     // A remote window: the agent host follows the connection, the folder and the trust
     // decision (dropped when one of them changed: the server then kills what it started).

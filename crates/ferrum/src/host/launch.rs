@@ -15,7 +15,7 @@ pub struct RemoteArg {
 
 /// Parse `--remote <authority> [<path>]`. `path` must be an absolute Linux path.
 pub fn parse_remote(authority: &str, path: Option<&str>) -> Result<RemoteArg, String> {
-    let a = Authority::parse(authority).ok_or_else(|| format!("unknown remote '{authority}' (expected wsl+<distro>)"))?;
+    let a = Authority::parse(authority).ok_or_else(|| format!("unknown remote '{authority}' (expected wsl+<distro>, ssh-remote+<host> or attached-container+<hex>)"))?;
     let folder = match path {
         None => None,
         Some(p) if p.starts_with('/') => Some(RemotePath::parse(p).map_err(|e| format!("bad remote path: {e}"))?),
@@ -38,7 +38,7 @@ pub fn parse_folder_uri(uri: &str) -> Result<RemoteArg, String> {
     let auth = percent_decode(auth).ok_or("bad percent-encoding in the URI")?;
     let auth = String::from_utf8(auth).map_err(|_| "the URI authority is not UTF-8")?;
     let path = if path.is_empty() { None } else { Some(percent_decode(path).ok_or("bad percent-encoding in the URI")?) };
-    let a = Authority::parse(&auth).ok_or_else(|| format!("unknown remote '{auth}' (expected wsl+<distro>)"))?;
+    let a = Authority::parse(&auth).ok_or_else(|| format!("unknown remote '{auth}' (expected wsl+<distro>, ssh-remote+<host> or attached-container+<hex>)"))?;
     let folder = match path {
         None => None,
         Some(b) => Some(RemotePath::from_bytes(b).map_err(|e| format!("bad remote path: {e}"))?),
@@ -79,7 +79,7 @@ pub fn take_remote_args(args: Vec<String>) -> Result<(Option<RemoteArg>, Vec<Str
     while let Some(a) = it.next() {
         match a.as_str() {
             "--remote" => {
-                let auth = it.next().ok_or("--remote needs an authority (wsl+<distro>)")?;
+                let auth = it.next().ok_or("--remote needs an authority (wsl+<distro>, ssh-remote+<host>, attached-container+<hex>)")?;
                 let path = match it.peek() {
                     Some(p) if !p.starts_with("--") => it.next(),
                     _ => None,
@@ -256,6 +256,50 @@ mod tests {
         assert!(take_remote_args(vec!["--remote".into()]).is_err());
         let (r, rest) = take_remote_args(vec!["a.txt".into()]).unwrap();
         assert!(r.is_none() && rest == vec!["a.txt".to_string()]);
+    }
+
+    /// `--remote ssh-remote+<host>` / `attached-container+<hex>` and their `vscode-remote://`
+    /// URIs; option-like or malformed names are refused before anything runs.
+    #[test]
+    fn ssh_and_container_arguments() {
+        let hex = ferrum_remote::launcher::hex_encode;
+        let a = parse_remote("ssh-remote+me@box.example", Some("/srv/app")).unwrap();
+        assert_eq!(a, RemoteArg { authority: Authority::Ssh("me@box.example".into()), folder: Some(rp("/srv/app")) });
+        let u = parse_folder_uri("vscode-remote://ssh-remote+devbox/home/me/my%20proj").unwrap();
+        assert_eq!((u.authority, u.folder), (Authority::Ssh("devbox".into()), Some(rp("/home/me/my proj"))));
+        let u = parse_folder_uri("vscode-remote://ssh-remote%2Bdevbox/x").unwrap();
+        assert_eq!(u.authority, Authority::Ssh("devbox".into()));
+        // VS Code's hex-encoded JSON form of an SSH authority.
+        let u = parse_folder_uri(&format!("vscode-remote://ssh-remote+{}/x", hex(r#"{"hostName":"10.0.0.5","user":"me"}"#))).unwrap();
+        assert_eq!(u.authority, Authority::Ssh("me@10.0.0.5".into()));
+        for bad in ["ssh-remote+-oProxyCommand=sh", "ssh-remote+", "ssh-remote+a b", "ssh-remote+h:22", "ssh-remote+a;b"] {
+            assert!(parse_remote(bad, None).is_err(), "{bad}");
+        }
+        let c = parse_remote(&format!("attached-container+{}", hex("web")), Some("/work")).unwrap();
+        assert_eq!(c.authority, Authority::Container { name: "web".into(), user: None });
+        let c = parse_folder_uri(&format!("vscode-remote://attached-container+{}/workspaces/app", hex(r#"{"containerName":"/web"}"#))).unwrap();
+        assert_eq!((c.authority, c.folder), (Authority::Container { name: "web".into(), user: None }, Some(rp("/workspaces/app"))));
+        for bad in [format!("attached-container+{}", hex("--privileged")), "attached-container+web".into(), "attached-container+zz".into()] {
+            assert!(parse_remote(&bad, None).is_err(), "{bad}");
+        }
+        // Keys and labels.
+        let mut h = super::super::RemoteHost::new(Authority::Ssh("devbox".into()), None);
+        assert_eq!(h.key_prefix(), "ssh-remote+devbox");
+        assert_eq!(h.label(), "SSH: devbox");
+        assert_eq!(h.key_of(&rp("/home/me/a b")), "ssh-remote+devbox:/home/me/a%20b");
+        assert!(super::super::valid_key_prefix("ssh-remote+devbox") && !super::super::valid_key_prefix("ssh-remote+-x"));
+        h = super::super::RemoteHost::new(Authority::Container { name: "web".into(), user: Some("node".into()) }, None);
+        assert_eq!(h.key_prefix(), "attached-container+776562");
+        assert_eq!(h.label(), "Container: web");
+        assert_eq!(Authority::parse(&h.key_prefix()), Some(Authority::Container { name: "web".into(), user: None }));
+        assert_eq!(Authority::label_of_prefix("attached-container+776562"), "Container: web");
+        assert_eq!(Authority::label_of_prefix("wsl+Ubuntu"), "WSL: Ubuntu");
+        assert_eq!(Authority::label_of_prefix("test+Ubuntu"), "WSL: Ubuntu");
+        assert_eq!(crate::trust::split_remote_key("ssh-remote+me@box:/srv"), Some(("ssh-remote+me@box", "/srv")));
+        assert_eq!(crate::trust::split_remote_key("attached-container+776562:/w"), Some(("attached-container+776562", "/w")));
+        assert_eq!(crate::trust::split_remote_key("ssh-remote+-oX:/srv"), None);
+        assert!(crate::journal::is_remote_key("ssh-remote+box:/a") && crate::journal::is_remote_key("attached-container+776562:/a"));
+        assert_eq!(crate::journal::remote_key_label("ssh-remote+box:/a"), "SSH: box");
     }
 
     #[test]

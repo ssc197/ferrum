@@ -1,5 +1,6 @@
-//! Ferrum remote client: talks to a `ferrum-server` running inside a WSL distro (or, for
-//! tests, any Linux child process) and exposes proxies shaped like the local services, so
+//! Ferrum remote client: talks to a `ferrum-server` running inside a WSL distro, on an SSH
+//! host or in a container (each reached through a [`launcher::Launcher`]) or, for
+//! tests, any Linux child process, and exposes proxies shaped like the local services, so
 //! the app can switch a workspace between "local" and "remote" hosts mechanically.
 //!
 //! | Local service                 | Proxy                                   |
@@ -29,8 +30,10 @@ pub mod conn;
 pub mod docs;
 pub mod finder;
 pub mod git;
+pub mod launcher;
 pub mod lsp;
 pub mod sha256;
+pub mod sshconfig;
 pub mod term;
 pub mod tree;
 pub mod watch;

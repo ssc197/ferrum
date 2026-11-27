@@ -221,8 +221,7 @@ fn load_lists_from(f: &Path) -> (Vec<Record>, Vec<Record>) {
 /// `wsl+Ubuntu:/home/me` -> (`wsl+Ubuntu`, `/home/me`).
 pub fn split_remote_key(k: &str) -> Option<(&str, &str)> {
     let (auth, path) = k.split_once(':')?;
-    let (scheme, name) = auth.split_once('+')?;
-    (matches!(scheme, "wsl" | "test") && crate::host::valid_distro_name(name) && path.starts_with('/')).then_some((auth, path))
+    (crate::host::valid_key_prefix(auth) && path.starts_with('/')).then_some((auth, path))
 }
 
 /// Why the remote folder `path` (canonical Linux path; percent-encoded bytes are fine) can

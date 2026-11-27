@@ -28,6 +28,8 @@ pub const DONT_SHOW_LAUNCHER: &str = "remote.launcherHint";
 #[derive(Default)]
 pub struct RemoteUi {
     distros: Option<Receiver<Result<Vec<ferrum_remote::bootstrap::DistroInfo>, String>>>,
+    /// SSH hosts / running containers / an ssh config update (`hosts.rs`).
+    pub listing: Option<Receiver<super::hosts::Listing>>,
     /// Read-only views of remote files (`preview.rs`).
     pub previews: super::preview::Previews,
 }
@@ -55,7 +57,8 @@ pub fn decorate_status(wb: &mut Workbench) {
         Host::Remote(r) => match &r.phase {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
             Phase::Opening | Phase::Connecting => ("Opening Remote…".into(), format!("Connecting to {}", r.label())),
-            Phase::Installing => (format!("Installing Ferrum server in {}…", r.distro_or_default()), "Copying the Ferrum server into the distribution (once per Ferrum version)".into()),
+            Phase::Installing => (format!("Installing Ferrum server in {}…", r.distro_or_default()), format!("Copying the Ferrum server to {} (once per Ferrum version)", r.label())),
+            Phase::SigningIn(why) => (format!("{}: sign in in the terminal…", r.label()), format!("ssh needs you: {why}. Answer its prompts in the terminal.")),
             Phase::Disconnected(why) => (format!("Disconnected from {}", r.label()), format!("The connection was lost: {why}. Click for options.")),
             Phase::Failed(why) => (format!("{}: not connected", r.label()), format!("Could not connect: {why}. Click for options.")),
         },
@@ -197,6 +200,21 @@ pub fn show_menu(wb: &mut Workbench) {
         items.push(QuickItem { label: label.into(), id: id.into(), description: description.into(), ..Default::default() })
     };
     match &wb.host {
+        // SSH / container windows: VS Code's Remote-SSH / Dev Containers entries.
+        Host::Remote(r) if !r.is_wsl() => {
+            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)) {
+                add("Reconnect", "ferrum.remote.reconnect", &r.label());
+            }
+            add("Close Remote Connection", "workbench.action.remote.close", "Remote");
+            if r.folder.is_some() {
+                add("Reopen Folder Locally", "ferrum.remote.reopenLocally", "Remote");
+            }
+            add("Connect Current Window to Host...", "opensshremotes.openEmptyWindowInCurrentWindow", "Remote-SSH");
+            add("Attach to Running Container...", "remote-containers.attachToRunningContainer", "Dev Containers");
+            add("Connect to WSL", "remote-wsl.connect", "WSL");
+            add("Recent Remotes...", "ferrum.remote.showRecent", "Remote Explorer");
+            add("Show Log", "remote-wsl.showLog", "Remote");
+        }
         Host::Remote(r) => {
             if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)) {
                 add("Reconnect", "ferrum.remote.reconnect", &r.label());
@@ -214,8 +232,12 @@ pub fn show_menu(wb: &mut Workbench) {
             if reopen {
                 add("Reopen Folder in WSL", "remote-wsl.reopenInWSL", "WSL");
             }
+            add("Connect Current Window to Host...", "opensshremotes.openEmptyWindowInCurrentWindow", "Remote-SSH");
+            add("Add New SSH Host...", "opensshremotes.addNewSshHost", "Remote-SSH");
+            add("Attach to Running Container...", "remote-containers.attachToRunningContainer", "Dev Containers");
             add("Connect to WSL", "remote-wsl.connect", "WSL");
             add("Connect to WSL using Distro...", "remote-wsl.connectUsingDistro", "WSL");
+            add("Recent Remotes...", "ferrum.remote.showRecent", "Remote Explorer");
             add("Show Log", "remote-wsl.showLog", "WSL");
         }
     }
@@ -248,8 +270,9 @@ fn start_distro_list(wb: &mut Workbench) {
 
 /// Drain the distro list (from `Workbench::on_wake`).
 pub fn on_wake(wb: &mut Workbench) -> bool {
-    let Some(rx) = wb.remote_ui.distros.as_ref() else { return false };
-    let Ok(res) = rx.try_recv() else { return false };
+    let listed = super::hosts::on_wake(wb);
+    let Some(rx) = wb.remote_ui.distros.as_ref() else { return listed };
+    let Ok(res) = rx.try_recv() else { return listed };
     wb.remote_ui.distros = None;
     match res {
         Err(e) => wb.notify(Level::Error, &format!("Could not list the WSL distributions: {e}")),
@@ -277,6 +300,7 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
 }
 
 pub fn register(wb: &mut Workbench) {
+    super::hosts::register(wb);
     let r = &mut wb.commands;
     r.register(Command::new("workbench.action.remote.showMenu", "Show Remote Menu", |wb, _cx, _| show_menu(wb)).category("Remote"));
     r.register(
@@ -458,7 +482,7 @@ pub fn dump(wb: &Workbench) -> Value {
     // Test hosts (a local child process): the server's context switches, all threads
     // (the idle-energy tests compare two dumps).
     if let Some(r) = wb.host.remote()
-        && matches!(r.authority, Authority::Test(_))
+        && (matches!(r.authority, Authority::Test(_)) || wb.start.test_mode)
         && let Some(pid) = r.info.as_ref().map(|i| i.pid)
     {
         v["serverCtxt"] = json!(ctxt_switches(pid));
@@ -503,11 +527,12 @@ fn dump_host(wb: &Workbench) -> Value {
                 Phase::Opening => "opening",
                 Phase::Installing => "installing",
                 Phase::Connecting => "connecting",
+                Phase::SigningIn(_) => "signingIn",
                 Phase::Connected => "connected",
                 Phase::Disconnected(_) => "disconnected",
                 Phase::Failed(_) => "failed",
             },
-            "reason": match &r.phase { Phase::Disconnected(w) | Phase::Failed(w) => Value::from(w.clone()), _ => Value::Null },
+            "reason": match &r.phase { Phase::Disconnected(w) | Phase::Failed(w) | Phase::SigningIn(w) => Value::from(w.clone()), _ => Value::Null },
             "generation": r.generation,
             "folder": r.folder.as_ref().map(|f| f.display().into_owned()),
             "home": r.env.as_ref().map(|e| e.home.display().into_owned()),

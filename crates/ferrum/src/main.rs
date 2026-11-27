@@ -16,7 +16,7 @@ use workbench::StartOptions;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> [/linux/path]\n       ferrum --folder-uri vscode-remote://wsl+<distro>/linux/path"
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]\n       ferrum --folder-uri vscode-remote://<authority>/linux/path"
     );
     std::process::exit(2);
 }

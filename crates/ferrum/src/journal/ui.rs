@@ -426,7 +426,7 @@ fn status(wb: &mut Workbench) {
 fn remote_pending_summary(wb: &Workbench) -> Vec<(String, usize)> {
     let mut v: Vec<(String, usize)> = Vec::new();
     for k in &wb.pending_remote_recovery {
-        let distro = k.strip_prefix("wsl+").or_else(|| k.strip_prefix("test+")).and_then(|r| r.split(':').next()).unwrap_or(k).to_string();
+        let distro = crate::journal::remote_key_label(k);
         match v.iter_mut().find(|(d, _)| *d == distro) {
             Some(e) => e.1 += 1,
             None => v.push((distro, 1)),
@@ -438,7 +438,7 @@ fn remote_pending_summary(wb: &Workbench) -> Vec<(String, usize)> {
 /// The Review list's line for a host's remote leftovers (exact text).
 pub fn remote_pending_line(distro: &str, n: usize) -> String {
     // (they can be opened as a copy without connecting; connecting restores them.)
-    format!("{n} file{} in WSL: {distro} (not connected: Review… opens a copy now; connecting restores {})", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" })
+    format!("{n} file{} in {distro} (not connected: Review… opens a copy now; connecting restores {})", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" })
 }
 
 /// More leftover folders than one scan looks at (exact text).
@@ -449,7 +449,7 @@ pub fn scan_limit_message(max: usize) -> String {
 /// What Delete Recovery Data's confirmation adds for remote leftovers (exact text).
 pub fn remote_delete_note(remote: &[(String, usize)]) -> String {
     let n: usize = remote.iter().map(|r| r.1).sum();
-    let hosts: Vec<String> = remote.iter().map(|r| format!("WSL: {}", r.0)).collect();
+    let hosts: Vec<String> = remote.iter().map(|r| r.0.clone()).collect();
     format!("This includes the recovery data of {n} file{} in {}, which is not connected now.", if n == 1 { "" } else { "s" }, hosts.join(", "))
 }
 
