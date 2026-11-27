@@ -167,7 +167,10 @@ echo "tar.gz: $OUT/$TARNAME.tar.gz"
 
 # ---- .deb -------------------------------------------------------------------------------------
 # Depends: the shared libraries the binary is linked against (objdump NEEDED) -> glibc and libgcc.
-# glibc floor: the newest GLIBC_x.y symbol version the binary references.
+# glibc floor: the newest GLIBC_x.y symbol version the binary references (so it follows the
+# machine that built it: build on the oldest distribution you want to support).
+# Recommends: the window-system libraries the binary loads at run time (dlopen, so they are not
+# in NEEDED): X11, XCB, Xcursor, Xi, xkbcommon, Wayland, EGL.
 NEEDED="$(objdump -p "$BIN" | awk '/NEEDED/ {print $2}')"
 GLIBC="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
 DEPENDS="libc6 (>= ${GLIBC:-2.31})"
@@ -197,6 +200,7 @@ Section: editors
 Priority: optional
 Architecture: amd64
 Depends: $DEPENDS
+Recommends: libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1
 Installed-Size: $SIZE_KB
 Maintainer: Ferrum contributors <noreply@invalid>
 Description: Native, lightweight code editor
