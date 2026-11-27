@@ -122,6 +122,31 @@ impl Program {
     /// A program the policy already resolved to `path`: its `env` interpreter (resolved by
     /// `resolve`, never inside `roots`) runs it.
     pub fn of_path(path: PathBuf, roots: &[PathBuf], resolve: Resolve<'_>) -> Result<Program, String> {
+        // An npm `.cmd` shim: its interpreter by the policy, with its script —
+        // never cmd.exe searching the current directory for `node`.
+        if crate::program::is_batch(&path.to_string_lossy())
+            && let Some(shim) = std::fs::read(&path).ok().filter(|b| b.len() <= 64 * 1024).and_then(|b| crate::program::parse_npm_shim(&String::from_utf8_lossy(&b)))
+        {
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let mut target = dir.clone();
+            target.extend(shim.target.split('\\'));
+            if !target.is_file() {
+                return Err(format!("{} starts {}, which does not exist", path.display(), target.display()));
+            }
+            return match shim.prog {
+                Some(p) => {
+                    // the shim's own choice first: `<its folder>\node.exe` when it exists
+                    let local = dir.join(format!("{p}.exe"));
+                    let found = if local.is_file() { resolve(&local.to_string_lossy(), roots) } else { resolve(&p, roots) };
+                    let interp = found.map_err(|e| format!("the interpreter `{p}` of {}: {e}", path.display()))?;
+                    let mut pre: Vec<OsString> = shim.args.into_iter().map(OsString::from).collect();
+                    pre.push(target.into_os_string());
+                    Ok(Program { exec: interp, pre })
+                }
+                None if crate::program::is_batch(&target.to_string_lossy()) => Err(format!("{} starts another batch file", path.display())),
+                None => Program::of_path(resolve(&target.to_string_lossy(), roots)?, roots, resolve),
+            };
+        }
         match env_interpreter(&path) {
             Some((name, rest)) => {
                 let interp = resolve(&name, roots).map_err(|e| format!("the interpreter `{name}` of {}: {e}", path.display()))?;
@@ -213,7 +238,16 @@ pub fn invocation<S: AsRef<OsStr>>(program: &Program, args: &[S], cwd: Cwd, root
         Some(p) => Some(p.to_os_string()),
         None => std::env::var_os("PATH"),
     };
-    Invocation { program: program.exec.clone(), args: argv, cwd: cwd.path(), path: path.and_then(|p| sanitize_path(&p, roots)) }
+    // A batch program (`.cmd` / `.bat`, run by cmd.exe) that is not an npm shim: cmd.exe
+    // looks for the commands it runs in its CURRENT directory first — never an opened folder
+    // (see also `NoDefaultCurrentDirectoryInExePath` in [`Invocation::command`]).
+    let cwd = if is_batch_program(&program.exec) { neutral_dir() } else { cwd.path() };
+    Invocation { program: program.exec.clone(), args: argv, cwd, path: path.and_then(|p| sanitize_path(&p, roots)) }
+}
+
+/// A batch file (run through cmd.exe on Windows).
+fn is_batch_program(p: &Path) -> bool {
+    crate::program::is_batch(&p.to_string_lossy())
 }
 
 impl Invocation {
@@ -251,6 +285,11 @@ impl Invocation {
             Some(p) => c.env("PATH", p),
             None => c.env_remove("PATH"),
         };
+        // cmd.exe (and what it starts) then never searches the current directory for a
+        // bare program name.
+        if is_batch_program(&self.program) {
+            c.env("NoDefaultCurrentDirectoryInExePath", "1");
+        }
         c.current_dir(&self.cwd).stdin(std::process::Stdio::null());
     }
 
@@ -327,5 +366,48 @@ mod tests {
         // an option that is not known: no interpreter is guessed (fails closed)
         assert_eq!(parse("#!/usr/bin/env --frobnicate x node"), None);
         assert_eq!(parse("#!/usr/bin/env -u"), None);
+    }
+
+    /// An npm `.cmd` shim runs as the policy-resolved node with its script
+    /// (never through cmd.exe, which would search the current directory for `node`); a
+    /// batch program that is not a shim runs in the neutral folder with
+    /// `NoDefaultCurrentDirectoryInExePath=1`.
+    #[test]
+    fn npm_cmd_shims_run_as_node_and_their_script() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (npm, bin, ws) = (base.join("npm"), base.join("bin"), base.join("ws"));
+        for p in [&npm, &bin, &ws] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let real = |n: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/npm-shims").join(n)).unwrap();
+        std::fs::write(npm.join("codex.cmd"), real("codex.cmd")).unwrap();
+        std::fs::write(npm.join("claude-code-acp.cmd"), real("claude-code-acp.cmd")).unwrap();
+        std::fs::write(npm.join("npm.cmd"), real("npm.cmd")).unwrap();
+        let script = npm.join("node_modules/@openai/codex/bin/codex.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        exe(&bin.join("node"), "");
+        let resolve = |n: &str, _r: &[PathBuf]| if n.starts_with('/') { Ok(PathBuf::from(n)) } else { Ok(bin.join(n)) };
+        let p = Program::resolve_with(&npm.join("codex.cmd").to_string_lossy(), std::slice::from_ref(&ws), &resolve).unwrap();
+        assert_eq!(p, Program { exec: bin.join("node"), pre: vec![script.clone().into_os_string()] });
+        let inv = invocation(&p, &["exec"], Cwd::Folder(ws.clone()), std::slice::from_ref(&ws), None);
+        assert_eq!(inv.cwd, ws, "node itself runs in the folder");
+        // a node.exe next to the shim is what the shim would run: resolved by the policy
+        exe(&npm.join("node.exe"), "");
+        assert_eq!(Program::resolve_with(&npm.join("codex.cmd").to_string_lossy(), &[], &resolve).unwrap().exec, npm.join("node.exe"));
+        let refuse = |n: &str, _r: &[PathBuf]| if n.ends_with("node.exe") { Err("refused".to_string()) } else { resolve(n, _r) };
+        assert!(Program::resolve_with(&npm.join("codex.cmd").to_string_lossy(), &[], &refuse).is_err(), "the shim's node is judged by the policy too");
+        // the script of a shim must exist
+        assert!(Program::resolve_with(&npm.join("claude-code-acp.cmd").to_string_lossy(), &[], &resolve).unwrap_err().contains("index.js"));
+        // not a shim: the batch program itself, run in the neutral folder, with cmd.exe told
+        // not to search the current directory
+        let b = Program::resolve_with(&npm.join("npm.cmd").to_string_lossy(), &[], &resolve).unwrap();
+        assert_eq!(b, Program { exec: npm.join("npm.cmd"), pre: vec![] });
+        let inv = invocation(&b, &["x"], Cwd::Folder(ws.clone()), std::slice::from_ref(&ws), None);
+        assert_eq!(inv.cwd, neutral_dir());
+        let c = inv.command();
+        assert!(c.get_envs().any(|(k, v)| k == "NoDefaultCurrentDirectoryInExePath" && v == Some(OsStr::new("1"))));
+        assert!(!invocation(&p, &["x"], Cwd::Neutral, &[], None).command().get_envs().any(|(k, _)| k == "NoDefaultCurrentDirectoryInExePath"));
     }
 }

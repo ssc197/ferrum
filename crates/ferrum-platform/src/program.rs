@@ -64,6 +64,105 @@ pub fn is_batch(path: &str) -> bool {
     winpath::extension(path).is_some_and(|e| BATCH_EXTS.contains(&e.as_str()))
 }
 
+/// What an npm `.cmd` shim (written by npm's `cmd-shim`) starts. Run
+/// through `cmd.exe`, such a shim falls back to a bare `node` that cmd.exe looks up in the
+/// CURRENT directory first (an opened folder's `node.exe` / `node.cmd`); Ferrum instead
+/// runs `prog` (resolved by its own policy) with `args` and the script itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpmShim {
+    /// The interpreter's name (`node`): the shim runs `<its folder>\<prog>.exe` when that
+    /// exists, else `<prog>` by search. `None`: `target` is the program itself.
+    pub prog: Option<String>,
+    /// The interpreter's fixed args (from the script's `#!/usr/bin/env -S node --x` line).
+    pub args: Vec<String>,
+    /// The script (or program), relative to the shim's folder, `\`-separated.
+    pub target: String,
+}
+
+/// The fixed first lines of every shim `cmd-shim` writes.
+const SHIM_HEAD: &[&str] = &["@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0"];
+
+/// Read the text of a `.cmd` file as an npm shim: exactly the lines `cmd-shim` writes (its
+/// current format, with or without a `node.exe` fallback; checked against texts it
+/// generated), nothing else — no environment variables set, no other commands, a script
+/// inside the shim's folder. `None`: not a shim (it is then run as the batch program it is).
+pub fn parse_npm_shim(text: &str) -> Option<NpmShim> {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r').trim()).filter(|l| !l.is_empty()).collect();
+    if lines.len() < SHIM_HEAD.len() || !lines.iter().zip(SHIM_HEAD).all(|(l, h)| l.eq_ignore_ascii_case(h)) {
+        return None;
+    }
+    let rest = &lines[SHIM_HEAD.len()..];
+    // a word without anything cmd.exe would treat specially
+    let plain = |s: &str| !s.is_empty() && !s.chars().any(|c| matches!(c, '%' | '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '!' | '\0'..='\u{1f}'));
+    let target_of = |t: &str| -> Option<String> {
+        let rel = t.strip_prefix("%dp0%\\")?;
+        let ok = plain(rel) && !rel.contains(':') && !rel.starts_with('\\') && rel.split(['\\', '/']).all(|c| !c.is_empty() && c != "." && c != "..");
+        ok.then(|| rel.to_string())
+    };
+    // `<words> %*`: the words (a quoted word without its quotes)
+    let words = |l: &str| -> Option<Vec<String>> {
+        let body = l.strip_suffix("%*")?;
+        let mut out = Vec::new();
+        let mut it = body.chars().peekable();
+        loop {
+            while it.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
+                it.next();
+            }
+            let Some(&c) = it.peek() else { break };
+            let mut w = String::new();
+            if c == '"' {
+                it.next();
+                loop {
+                    match it.next() {
+                        Some('"') => break,
+                        Some(x) => w.push(x),
+                        None => return None,
+                    }
+                }
+            } else {
+                while let Some(&x) = it.peek() {
+                    if x == ' ' || x == '\t' {
+                        break;
+                    }
+                    w.push(x);
+                    it.next();
+                }
+            }
+            out.push(w);
+        }
+        Some(out)
+    };
+    match rest {
+        // the program itself (no interpreter)
+        [line] => {
+            let w = words(line)?;
+            let [t] = w.as_slice() else { return None };
+            Some(NpmShim { prog: None, args: Vec::new(), target: target_of(t)? })
+        }
+        [if_exist, set_local, else_, set_bare, pathext, close, run] => {
+            let p = if_exist.strip_prefix("IF EXIST \"%dp0%\\")?.strip_suffix(".exe\" (")?;
+            let simple = !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            let shape = simple
+                && *set_local == format!("SET \"_prog=%dp0%\\{p}.exe\"")
+                && *else_ == ") ELSE ("
+                && *set_bare == format!("SET \"_prog={p}\"")
+                && *pathext == "SET PATHEXT=%PATHEXT:;.JS;=;%"
+                && *close == ")";
+            if !shape {
+                return None;
+            }
+            let w = words(run.strip_prefix("endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ")?)?;
+            let (first, tail) = w.split_first()?;
+            let (t, args) = tail.split_last()?;
+            if first != "%_prog%" || !args.iter().all(|a| plain(a)) {
+                return None;
+            }
+            Some(NpmShim { prog: Some(p.to_string()), args: args.to_vec(), target: target_of(t)? })
+        }
+        _ => None,
+    }
+}
+
 /// Split a `PATH`-style list: `;` separated, a `"..."` entry may contain `;`.
 pub fn split_path_list(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -409,6 +508,40 @@ mod tests {
         let r = resolve_unix_here(&cmd.to_string_lossy(), &[ws.path().to_path_buf()]);
         assert!(matches!(r, Err(ResolveError::Refused(_))), "{r:?}");
         assert!(resolve_unix_here(&cmd.to_string_lossy(), &[]).is_ok());
+    }
+
+    /// The `.cmd` shims npm writes (texts generated by npm's own `cmd-shim`,
+    /// byte for byte, in `testdata/npm-shims`) are read as "node + script" (or the native
+    /// program they start); anything else is not a shim.
+    #[test]
+    fn npm_shims_are_parsed_from_their_real_texts() {
+        let shim = |n: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/npm-shims").join(n)).unwrap();
+        assert_eq!(
+            parse_npm_shim(&shim("codex.cmd")),
+            Some(NpmShim { prog: Some("node".into()), args: vec![], target: r"node_modules\@openai\codex\bin\codex.js".into() })
+        );
+        assert_eq!(
+            parse_npm_shim(&shim("claude-code-acp.cmd")),
+            Some(NpmShim { prog: Some("node".into()), args: vec!["--no-warnings".into()], target: r"node_modules\@zed-industries\claude-code-acp\dist\index.js".into() })
+        );
+        assert_eq!(parse_npm_shim(&shim("native-tool.cmd")), Some(NpmShim { prog: None, args: vec![], target: r"node_modules\tool.exe".into() }));
+        // npm's own `npm.cmd` (variables, a FOR loop) is not a cmd-shim: run as a batch program.
+        assert_eq!(parse_npm_shim(&shim("npm.cmd")), None);
+        // LF line endings parse the same
+        assert!(parse_npm_shim(&shim("codex.cmd").replace("\r\n", "\n")).is_some());
+        // anything that could do more than start the program is not a shim
+        let c = shim("codex.cmd");
+        for bad in [
+            c.replace(r#""%dp0%\node_modules\@openai\codex\bin\codex.js" %*"#, r#""%dp0%\node_modules\@openai\codex\bin\codex.js" & calc %*"#),
+            c.replace(r"node_modules\@openai", r"..\..\evil"),
+            c.replace(r"node_modules\@openai", r"%USERPROFILE%\x"),
+            c.replace("SETLOCAL\r\n", "SETLOCAL\r\n@SET NODE_OPTIONS=--require x\r\n"),
+            c.replace("\"%_prog%\"", "\"%_prog%\" --require %dp0%\\x.js"),
+            c.replace("SET \"_prog=node\"", "SET \"_prog=C:\\x\\node\""),
+            String::from("@ECHO off\r\nnode x.js %*\r\n"),
+        ] {
+            assert_eq!(parse_npm_shim(&bad), None, "{bad}");
+        }
     }
 
     #[test]
