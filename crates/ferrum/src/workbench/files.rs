@@ -883,6 +883,16 @@ impl Workbench {
                 self.move_failed(&m.from); // renamed back before it started: nothing to do
                 continue;
             }
+            // The target name is NOW the binding of another open editor (a
+            // rename that was to take it away failed or was cancelled meanwhile): the moved
+            // documents could not follow their file (one path, one document) and their next
+            // save would write the old name again. Not performed; the user is told.
+            if self.docs.iter().any(|d| !d.is_virtual() && !m.docs.contains(&d.id) && d.host_path().is_some_and(|p| p.starts_with(&m.to))) {
+                let (f, t) = (crate::pathfmt::escape(&m.from.file_name().unwrap_or_default()), crate::pathfmt::escape(&m.to.file_name().unwrap_or_default()));
+                self.notify(Level::Warning, &format!("'{f}' was not renamed to '{t}': '{t}' is open in another editor. Close that editor first, then rename again."));
+                self.move_failed(&m.from);
+                continue;
+            }
             match m.exec {
                 MoveExec::Lsp => {} // its job runs the file operation (`move_started`)
                 MoveExec::Tree => {

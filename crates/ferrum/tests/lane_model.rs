@@ -2244,3 +2244,27 @@ fn repeated_re_read_failures_are_shown_with_retry() {
     drop(w.wb.take());
     let _ = std::fs::remove_dir_all(&w.jroot);
 }
+
+/// A folder rename waits on a lane; the user renames a.txt away
+/// (that rename fails: another program took the file) and then the active b.txt to a.txt,
+/// and saves. The save never writes a stray b.txt and the journal never lets the recovery
+/// data go for a file that does not hold the text.
+#[test]
+fn save_after_a_chain_of_renames_writes_the_bound_file_only() {
+    case_holds(14387945097906215356).unwrap();
+}
+
+/// The shrunk case with the active document typed into first, at every position
+/// (unsaved changes: the false clean of the journal).
+#[test]
+fn with_typing_inserted_at_every_position() {
+    let cs = 14387945097906215356;
+    let state = state_dir();
+    let mut h = Headless::new(TextConfig::default()).unwrap();
+    let steps = vec![Step::Save, Step::RenameFolder, Step::Ext(10, 4), Step::Job(2, Plan { ext: None, fail: None, crash: None }), Step::RenameOther(0, 3), Step::Rename(0), Step::Save];
+    for at in 0..=steps.len() {
+        let mut v = steps.clone();
+        v.insert(at, Step::Type);
+        run_case(&mut h, state, cs, &v, Skip::from_env(), false).unwrap_or_else(|e| panic!("Type inserted at {at}: {}", report(cs, &v, &e)));
+    }
+}
