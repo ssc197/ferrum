@@ -551,7 +551,10 @@ impl DisplayMap {
                     ll.breaks.truncate(k + 1);
                     let rest: Vec<RowStart> = ll.tail[j + 1..].iter().map(|t| RowStart { byte: t.byte, col: (t.col as i64 + dc).max(0) as u32 }).collect();
                     ll.breaks.extend(rest);
-                    ll.resume = ll.tail_resume.take();
+                    // (The old wrap's frontier is in the old columns too: shifted like the
+                    // rest: it was once taken as it was, and every row wrapped
+                    // from it later was off by `dc` columns.)
+                    ll.resume = ll.tail_resume.take().map(|t| RowStart { byte: t.byte, col: (t.col as i64 + dc).max(0) as u32 });
                     ll.tail.clear();
                 }
             }
