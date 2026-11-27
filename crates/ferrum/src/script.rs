@@ -282,6 +282,47 @@ impl Runner {
                     self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0), "cpu_median_ms": qc(0.5), "cpu_p95_ms": qc(0.95)}));
                 }
             }
+            "bench-key" => {
+                // One key press (`bench-key ctrl+end`): its event + paint, wall and UI-thread
+                // CPU; then `bench-frames N` measures the frames that follow it.
+                let ks = Keystroke::parse(rest.trim()).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let text = key_text(&ks);
+                let t0 = Instant::now();
+                let c0 = ferrum_platform::process::thread_cpu_ns();
+                self.event(Event::ModifiersChanged(ks.mods));
+                self.event(Event::KeyDown { key: ks.key, mods: ks.mods, text, repeat: false });
+                self.event(Event::KeyUp { key: ks.key, mods: ks.mods });
+                self.event(Event::ModifiersChanged(Modifiers::NONE));
+                let cpu = match (c0, ferrum_platform::process::thread_cpu_ns()) {
+                    (Some(a), Some(b)) => format!("{:.3} ms", b.saturating_sub(a) as f64 / 1e6),
+                    _ => "n/a".into(),
+                };
+                println!("bench-key {}: wall {:.3} ms; thread CPU {cpu}", rest.trim(), t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            "bench-frames" => {
+                // The next N frames as the window would paint them while redraws are asked
+                // for (progressive work: wrapping a long line, ...): each frame's UI-thread CPU.
+                let n: usize = rest.trim().parse().unwrap_or(30);
+                let mut tcpu = Vec::with_capacity(n);
+                let mut frames = 0;
+                for _ in 0..n {
+                    let c0 = ferrum_platform::process::thread_cpu_ns();
+                    let cx = self.h.cx();
+                    self.wb.on_wake(cx);
+                    self.layout_pass();
+                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                        tcpu.push(b.saturating_sub(a) as f64 / 1e6);
+                    }
+                    frames += 1;
+                    if !self.h.cx().take_redraw_request() {
+                        break;
+                    }
+                }
+                tcpu.sort_by(|a, b| a.total_cmp(b));
+                let max = tcpu.last().copied().unwrap_or(0.0);
+                let med = tcpu.get(tcpu.len() / 2).copied().unwrap_or(0.0);
+                println!("bench-frames {frames} frames: thread CPU median {med:.3} ms, max {max:.3} ms");
+            }
             "bench-scroll" => {
                 // Scrolling frame cost: `bench-scroll N x y dy` — N precise wheel events of dy
                 // px at (x, y), each followed by a frame (scene build, and the software

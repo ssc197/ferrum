@@ -257,7 +257,28 @@ pub fn paint_editor(
         (Some(a), Some(b)) => a.0..b.0 + 1,
         _ => 0..0,
     };
-    doc.ensure_highlights(rows32.clone());
+    // A line longer than `HL_LONG_LINE` is highlighted only around what is shown
+    // its visible rows' bytes (wrap on), or the columns in view (wrap off).
+    let mut shown: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    for &(line, sub, _) in &vis {
+        let len = doc.buffer.line_len(line);
+        if len <= crate::docs::HL_LONG_LINE {
+            continue;
+        }
+        let r = match view.dm.row_bytes(&doc.buffer, line, sub) {
+            Some(r) if view.dm.wrap().is_some() => r,
+            _ => {
+                let first = ((scroll_x / adv).max(0.0) as usize).saturating_sub(64);
+                let cols = (text.w / adv) as usize + 256;
+                first.min(len)..(first + cols * 4).min(len)
+            }
+        };
+        match shown.iter_mut().find(|(l, _)| *l == line) {
+            Some((_, w)) => *w = w.start.min(r.start)..w.end.max(r.end),
+            None => shown.push((line, r)),
+        }
+    }
+    doc.ensure_highlights_in(rows32.clone(), &shown);
     // The minimap's rows get token colours too (proportional: the rows around the viewport;
     // a sampled whole-document minimap uses the plain foreground).
     if mm_w > 0.0 {
@@ -266,7 +287,7 @@ pub fn paint_editor(
         if !lay.sampled && lay.rows > 0 {
             let a = view.dm.line_at_row(lay.first, lines_n).0;
             let b = view.dm.line_at_row(lay.first + lay.rows as u64, lines_n).0;
-            doc.ensure_highlights(a..b + 1);
+            doc.ensure_highlights_in(a..b + 1, &shown);
         }
     }
     // A huge line still being wrapped: the rows the viewport shows come first.

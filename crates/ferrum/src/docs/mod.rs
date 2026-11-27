@@ -85,7 +85,18 @@ pub type LineSpans = Arc<[(u32, u32, ScopeId)]>;
 pub struct HighlightCache {
     generation: u64,
     lines: HashMap<u32, LineSpans>,
+    /// Lines longer than [`HL_LONG_LINE`]: the byte range (within the line) their cached
+    /// spans cover — only that window was highlighted.
+    windows: HashMap<u32, Range<usize>>,
 }
+
+/// A line longer than this is never highlighted whole on the UI thread: only a window
+/// around what is shown ([`HL_WINDOW_MARGIN`] on each side), so a keystroke on a 10 MB
+/// minified line costs what one screen of it costs.
+pub const HL_LONG_LINE: usize = 64 * 1024;
+/// Bytes highlighted beyond the shown part of a long line on each side (horizontal
+/// scrolling reuses the window until it leaves it).
+pub const HL_WINDOW_MARGIN: usize = 8 * 1024;
 
 pub struct Document {
     pub id: DocId,
@@ -250,6 +261,14 @@ impl Document {
     /// Fill the highlight cache for `rows` (visible window) from the latest tree, if
     /// it matches the current text. Cheap when already cached.
     pub fn ensure_highlights(&mut self, rows: Range<u32>) {
+        self.ensure_highlights_in(rows, &[]);
+    }
+
+    /// [`Document::ensure_highlights`]; `shown`: for lines longer than [`HL_LONG_LINE`], the
+    /// byte range (within the line) the view shows. Such a line is highlighted only in a
+    /// window around it ([`HL_WINDOW_MARGIN`]; a long line not listed: its start) — never
+    /// whole on the UI thread (2–4 s per key on a 10 MB JSON line).
+    pub fn ensure_highlights_in(&mut self, rows: Range<u32>, shown: &[(u32, Range<usize>)]) {
         let Some(syn) = &self.syntax else { return };
         let generation = syn.generation();
         if generation != self.hl.generation {
@@ -257,23 +276,64 @@ impl Document {
             // until then keep painting the (shifted) old spans.
             if syn.parsed_version() == Some(self.buffer.version()) {
                 self.hl.lines.clear();
+                self.hl.windows.clear();
                 self.hl.generation = generation;
             } else {
                 return;
             }
         }
-        let missing: Vec<u32> = rows.clone().filter(|r| !self.hl.lines.contains_key(r)).collect();
-        let (Some(&first), Some(&last)) = (missing.first(), missing.last()) else {
-            return;
-        };
         if self.hl.lines.len() > 4000 {
             self.hl.lines.clear();
+            self.hl.windows.clear();
         }
+        let long = |b: &Buffer, r: u32| b.line_len(r) > HL_LONG_LINE;
+        // Long lines: each its own window.
+        for row in rows.clone().filter(|r| long(&self.buffer, *r)) {
+            let len = self.buffer.line_len(row);
+            let want = shown.iter().find(|(r, _)| *r == row).map_or(0..len.min(HL_LONG_LINE), |(_, w)| w.start.min(len)..w.end.min(len));
+            if self.hl.lines.contains_key(&row) && self.hl.windows.get(&row).is_some_and(|w| w.start <= want.start && want.end <= w.end) {
+                continue;
+            }
+            let ls = self.buffer.line_start(row);
+            let a = self.buffer.clip_offset(ls + want.start.saturating_sub(HL_WINDOW_MARGIN));
+            let b = self.buffer.clip_offset(ls + (want.end + HL_WINDOW_MARGIN).min(len));
+            let Some(spans) = syn.highlights(a..b.max(a + 1), self.buffer.version()) else {
+                return;
+            };
+            let v: Vec<(u32, u32, ScopeId)> = spans
+                .into_iter()
+                .filter_map(|s| {
+                    let (x, y) = (s.range.start.max(a), s.range.end.min(b));
+                    (y > x).then(|| ((x - ls) as u32, (y - ls) as u32, s.scope))
+                })
+                .collect();
+            self.hl.lines.insert(row, v.into());
+            self.hl.windows.insert(row, a - ls..b - ls);
+        }
+        let missing: Vec<u32> = rows.clone().filter(|r| !self.hl.lines.contains_key(r) && !long(&self.buffer, *r)).collect();
+        // (The short lines between the first and last missing one, in one query; a long
+        // line among them is cut out of it.)
+        let mut groups: Vec<(u32, u32)> = Vec::new();
+        for &r in &missing {
+            match groups.last_mut() {
+                Some(g) if (g.1 + 1..r).all(|x| !long(&self.buffer, x)) => g.1 = r,
+                _ => groups.push((r, r)),
+            }
+        }
+        for (first, last) in groups {
+            self.highlight_rows(first, last, &missing);
+        }
+    }
+
+    /// Highlight the (short) lines `first..=last` in one query; `missing` are cached.
+    fn highlight_rows(&mut self, first: u32, last: u32, missing: &[u32]) {
+        let Some(syn) = &self.syntax else { return };
         let start = self.buffer.line_start(first);
         let end = self.buffer.line_end(last);
         let Some(spans) = syn.highlights(start..end.max(start + 1), self.buffer.version()) else {
             return;
         };
+        let missing: Vec<u32> = missing.iter().copied().filter(|r| (first..=last).contains(r)).collect();
         let mut per_line: HashMap<u32, Vec<(u32, u32, ScopeId)>> = HashMap::new();
         for s in spans {
             let mut r = s.range.clone();
@@ -310,15 +370,26 @@ impl Document {
             let first = e.start_point.row;
             let old_last = e.old_end_point.row;
             let delta = e.new_end_point.row as i64 - old_last as i64;
+            let keep = |row: u32| -> Option<u32> {
+                if row < first || (row == first && delta == 0) {
+                    // (Same line edited: keep (slightly stale) spans until the reparse.)
+                    Some(row)
+                } else if row > old_last {
+                    Some((row as i64 + delta) as u32)
+                } else {
+                    None
+                }
+            };
             let old = std::mem::take(&mut self.hl.lines);
             for (row, spans) in old {
-                if row < first {
-                    self.hl.lines.insert(row, spans);
-                } else if row > old_last {
-                    self.hl.lines.insert((row as i64 + delta) as u32, spans);
-                } else if row == first && delta == 0 {
-                    // Same line edited: keep (slightly stale) spans until the reparse.
-                    self.hl.lines.insert(row, spans);
+                if let Some(r) = keep(row) {
+                    self.hl.lines.insert(r, spans);
+                }
+            }
+            let old = std::mem::take(&mut self.hl.windows);
+            for (row, w) in old {
+                if let Some(r) = keep(row) {
+                    self.hl.windows.insert(r, w);
                 }
             }
         }

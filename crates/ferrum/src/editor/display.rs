@@ -888,6 +888,20 @@ impl DisplayMap {
         r
     }
 
+    /// The byte range (within the line) of row `sub` of a line longer than [`LONG_WRAP`]
+    /// while wrapping is on, as far as known (`None`: not such a line, or that row is not
+    /// wrapped yet). Never copies the line's row starts.
+    pub fn row_bytes(&self, buf: &Buffer, line: u32, sub: u32) -> Option<Range<usize>> {
+        self.wrap?;
+        let ll = self.long.get(&line)?;
+        let s = if sub == 0 { 0 } else { ll.breaks.get(sub as usize - 1)?.byte as usize };
+        let e = match ll.breaks.get(sub as usize) {
+            Some(b) => b.byte as usize,
+            None => ll.resume.map_or(buf.line_len(line), |r| (r.byte as usize).max(s)),
+        };
+        Some(s..e.max(s))
+    }
+
     /// A long line still being wrapped needs `rows` rows now (the viewport shows them):
     /// wrap up to `budget` bytes more. Returns true when it is still short of them.
     pub fn need_long_rows(&mut self, buf: &Buffer, line: u32, rows: u32, budget: usize) -> bool {
