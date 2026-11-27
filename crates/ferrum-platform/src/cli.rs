@@ -42,23 +42,56 @@ pub fn env_interpreter(script: &Path) -> Option<(String, Vec<String>)> {
     let n = f.read(&mut head).unwrap_or(0);
     let line = head[..n].strip_prefix(b"#!")?;
     let line = String::from_utf8_lossy(line.split(|b| *b == b'\n').next().unwrap_or(&[])).trim().to_string();
-    let mut words = line.split_whitespace();
-    let interp = words.next()?;
-    if Path::new(interp).file_name().and_then(|n| n.to_str()) != Some("env") {
+    let mut words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    if words.is_empty() {
         return None;
     }
-    let mut rest: Vec<String> = Vec::new();
-    let mut name = None;
-    for w in words {
-        if name.is_none() && (w.starts_with('-') || w.contains('=')) {
-            continue; // `env -S`, `env VAR=x node`
-        }
-        match name {
-            None => name = Some(w.to_string()),
-            Some(_) => rest.push(w.to_string()),
-        }
+    let interp = words.remove(0);
+    if Path::new(&interp).file_name().and_then(|n| n.to_str()) != Some("env") {
+        return None;
     }
-    Some((name?, rest))
+    // `env`'s own options before the name (an option's ARGUMENT is never
+    // taken for the interpreter): with an argument `-u NAME` / `-uNAME` / `--unset[=]NAME`,
+    // `-C DIR` / `--chdir[=]DIR`, `-P DIR` (BSD); without `-i`, `-`, `-0`, `-v`,
+    // `--ignore-environment`, `--null`, `--debug`; `-S` / `--split-string` (its string is
+    // split on whitespace like the rest of the line; `-Snode` carries the first word);
+    // `--` ends the options; `VAR=x` assignments are skipped. An unknown option: no guess.
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].clone();
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if w == "-" || (!w.starts_with('-') && w.contains('=')) {
+            i += 1; // `env -`, `env VAR=x node`
+            continue;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        if matches!(w.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-P") {
+            i += 2;
+            continue;
+        }
+        let short_with_arg = !w.starts_with("--") && w.len() > 2 && (w.starts_with("-u") || w.starts_with("-C") || w.starts_with("-P"));
+        if short_with_arg || w.starts_with("--unset=") || w.starts_with("--chdir=") {
+            i += 1;
+            continue;
+        }
+        if matches!(w.as_str(), "-i" | "-0" | "-v" | "--ignore-environment" | "--null" | "--debug" | "-S" | "--split-string") {
+            i += 1;
+            continue;
+        }
+        let split = w.strip_prefix("--split-string=").or_else(|| w.strip_prefix("-S").filter(|r| !r.is_empty() && !w.starts_with("--")));
+        if let Some(rest) = split {
+            words[i] = rest.to_string();
+            continue;
+        }
+        return None;
+    }
+    let name = words.get(i)?.clone();
+    Some((name, words[i + 1..].to_vec()))
 }
 
 /// This machine's program policy as a [`Resolve`].
@@ -267,5 +300,32 @@ mod tests {
         // a binary: no interpreter
         exe(&bin.join("tool"), "\x7fELF");
         assert_eq!(Program::resolve_with("tool", &[], &resolve).unwrap(), Program { exec: bin.join("tool"), pre: vec![] });
+    }
+
+    /// `env` options before the interpreter's name — with an argument
+    /// (`-u NAME`, `-C DIR`, `--unset=NAME`), without (`-i`, `-`, `--`), `-S` with the rest
+    /// split — never make an option's argument the interpreter.
+    #[test]
+    fn env_options_are_parsed() {
+        let d = tempfile::tempdir().unwrap();
+        let s = d.path().join("tool");
+        let parse = |line: &str| {
+            std::fs::write(&s, format!("{line}\n")).unwrap();
+            env_interpreter(&s)
+        };
+        let node = |rest: &[&str]| Some(("node".to_string(), rest.iter().map(|r| r.to_string()).collect::<Vec<_>>()));
+        assert_eq!(parse("#!/usr/bin/env -u NODE_OPTIONS node"), node(&[]));
+        assert_eq!(parse("#!/usr/bin/env -uNODE_OPTIONS node --x"), node(&["--x"]));
+        assert_eq!(parse("#!/usr/bin/env --unset=NODE_OPTIONS node"), node(&[]));
+        assert_eq!(parse("#!/usr/bin/env --unset NODE_OPTIONS -i A=b node"), node(&[]));
+        assert_eq!(parse("#!/usr/bin/env -C /tmp node"), node(&[]));
+        assert_eq!(parse("#!/usr/bin/env -i -- node a"), node(&["a"]));
+        assert_eq!(parse("#!/usr/bin/env -S node --no-warnings"), node(&["--no-warnings"]));
+        assert_eq!(parse("#!/usr/bin/env -S -u X node --a"), node(&["--a"]));
+        assert_eq!(parse("#!/usr/bin/env -Snode --a"), node(&["--a"]));
+        assert_eq!(parse("#!/usr/bin/env node"), node(&[]));
+        // an option that is not known: no interpreter is guessed (fails closed)
+        assert_eq!(parse("#!/usr/bin/env --frobnicate x node"), None);
+        assert_eq!(parse("#!/usr/bin/env -u"), None);
     }
 }
