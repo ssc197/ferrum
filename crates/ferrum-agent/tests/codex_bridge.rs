@@ -40,7 +40,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
     let log = root.parent().unwrap().join("native.log");
     let spec = SpawnSpec {
         program: fake_codex(),
-        args: vec!["ignored".into()], // replaced by the bridge's launch args (app-server)
+        args: vec![], // the bridge's launch args (app-server) come after the spec's own
         env: EnvSpec {
             inherit: true,
             set: vec![("FAKE_CODEX_SCRIPT".into(), script_path.clone().into()), ("FAKE_CODEX_LOG".into(), log.into())],
@@ -397,15 +397,16 @@ fn idle_bridged_session_causes_zero_wakeups() {
 fn launch_args_are_the_bridges() {
     let spec = SpawnSpec {
         program: "/opt/codex".into(),
-        args: vec!["--acp".into()],
+        args: vec!["/opt/lib/codex.js".into()],
         env: EnvSpec::default(),
         cwd: "/w".into(),
         target: SpawnTarget::Local,
         reaper: None,
         chosen_modes: Vec::new(),
     };
+    // the spec's own args (an interpreted script) stay first
     let s = bridge::native_spawn_spec(BridgeKind::Codex, spec);
-    assert_eq!(s.args, vec![std::ffi::OsString::from("app-server")]);
+    assert_eq!(s.args, vec![std::ffi::OsString::from("/opt/lib/codex.js"), std::ffi::OsString::from("app-server")]);
     assert_eq!(s.program, Path::new("/opt/codex"));
 }
 

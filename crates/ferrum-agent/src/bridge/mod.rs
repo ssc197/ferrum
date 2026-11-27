@@ -184,12 +184,14 @@ impl BridgeKind {
 }
 
 /// Merge a bridge's [`LaunchSpec`] into the registry's spawn spec (program, environment,
-/// working directory already resolved there): the bridge's args replace the entry's, its
-/// env is appended, its cwd (if any) replaces the process cwd.
+/// working directory already resolved there): the bridge's args come AFTER the spec's own
+/// (an `env` script's interpreter runs `<interpreter> [..] <script>`: dropping them would run
+/// the interpreter on a file named like the first bridge arg in the folder), its env is
+/// appended, its cwd (if any) replaces the process cwd.
 pub fn native_spawn_spec(kind: BridgeKind, mut spec: SpawnSpec) -> SpawnSpec {
     let l = kind.launch(&spec.program);
     spec.program = l.program;
-    spec.args = l.args;
+    spec.args.extend(l.args);
     spec.env.set.extend(l.env);
     if let Some(c) = l.cwd {
         spec.cwd = c;

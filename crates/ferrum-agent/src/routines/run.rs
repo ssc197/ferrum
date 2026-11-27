@@ -393,13 +393,20 @@ fn cloud_exec(spec: &RunSpec, env: &str, branch: Option<&str>, attempts: u32, ca
         return RunOutcome::fail("Only Codex routines can be submitted to Codex Cloud.");
     }
     let args = super::cloud::exec_args(env, branch, attempts, &r.prompt);
+    // The program as the registry resolved it: an npm `codex` is `<node> [..] <codex.js>`
+    // (`spawn.args` holds the script and the entry's fixed args); the cloud arguments come
+    // after them, never in the script's place.
     let mut c = std::process::Command::new(&spec.spawn.program);
-    c.args(&args).current_dir(&spec.root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    c.args(&spec.spawn.args).args(&args).current_dir(&spec.root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     if !spec.spawn.env.inherit {
         c.env_clear();
     }
     for (k, v) in &spec.spawn.env.set {
         c.env(k, v);
+    }
+    let path = spec.spawn.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spec.spawn.env.inherit { std::env::var_os("PATH") } else { None });
+    if let Some(p) = path.and_then(|p| crate::transport::sanitize_path_list(&p)) {
+        c.env("PATH", p);
     }
     let child = match c.spawn() {
         Ok(ch) => ch,
