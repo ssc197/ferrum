@@ -367,7 +367,7 @@ fn history(sh: &HostShared, json: &str) -> serde_json::Value {
 /// server's trust flag, program policy, environment rules and gate check; the run itself
 /// is `ferrum_agent::routines::run` (every permission request denied, the routine's
 /// unattended mode only). The limits and the gate profile are this server's own
-/// ([`routine_profile`]); `stop` is set by the client's cancel and by the channel's close.
+/// ([`routine_profile_for`]); `stop` is set by the client's cancel and by the channel's close.
 fn routine(sh: &HostShared, json: &str, stop: &AtomicBool) -> serde_json::Value {
     use ferrum_agent::routines::run;
     let fail = |why: String| run::outcome_to_json(&run::RunOutcome { status: Some(ferrum_agent::routines::store::RunStatus::Failed), transcript: format!("Not run: {why}\n"), reason: Some(why), ..Default::default() });
@@ -403,7 +403,7 @@ fn routine(sh: &HostShared, json: &str, stop: &AtomicBool) -> serde_json::Value 
     let mut options = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
     options.claude.limits.user_settings_only = true;
     options.claude.limits.no_hooks = true;
-    let profile = routine_profile(r.agent, v.get("profile").and_then(serde_json::Value::as_str).unwrap_or(""));
+    let profile = routine_profile_for(r.agent, v.get("profile").and_then(serde_json::Value::as_str).unwrap_or(""), sh.trusted);
     let spec = run::RunSpec {
         bridge: match r.agent {
             ferrum_agent::routines::AgentKind::Claude => ferrum_agent::bridge::BridgeKind::Claude,
@@ -514,14 +514,18 @@ impl Drop for AgentHost {
 /// project MCP servers / switches / instructions / project-skills choices of the window,
 /// which the run itself does not load). A client profile with other limits gives another
 /// key: the run then waits for approval.
-pub fn routine_profile(agent: ferrum_agent::routines::AgentKind, client_tag: &str) -> LaunchProfile {
+///
+/// In a folder this server's channel trusts (`trusted`) or not: the instruction / project-settings tokens (`instr=on`, `ps=on`) are kept only where such a
+/// choice exists — in a trusted folder; an untrusted one loads neither, whatever the client
+/// says.
+pub fn routine_profile_for(agent: ferrum_agent::routines::AgentKind, client_tag: &str, trusted: bool) -> LaunchProfile {
     match agent {
         ferrum_agent::routines::AgentKind::Codex => LaunchProfile { tag: "codex codex-bridge".into() },
         ferrum_agent::routines::AgentKind::Claude => {
             let mut tag = "claude-code claude-bridge user_settings_only=true no_hooks=true".to_string();
             for t in client_tag.split_whitespace().skip(4) {
                 let keep = (t.starts_with("mcp=") || t.starts_with("sw=")) && t.len() <= 24 && t[t.find('=').unwrap_or(0) + 1..].chars().all(|c| c.is_ascii_hexdigit());
-                if keep || t == "instr=on" || t == "ps=on" {
+                if keep || (trusted && (t == "instr=on" || t == "ps=on")) {
                     tag.push(' ');
                     tag.push_str(t);
                 }
@@ -794,10 +798,21 @@ mod routine_tests {
     #[test]
     fn routine_profiles_are_derived_by_the_server() {
         let strict = "claude-code claude-bridge user_settings_only=true no_hooks=true";
-        assert_eq!(routine_profile(AgentKind::Claude, &format!("{strict} mcp=0123456789abcdef instr=on ps=on")).tag, format!("{strict} mcp=0123456789abcdef instr=on ps=on"));
-        let loose = routine_profile(AgentKind::Claude, "claude-code claude-bridge user_settings_only=false no_hooks=false instr=on").tag;
+        assert_eq!(routine_profile_for(AgentKind::Claude, &format!("{strict} mcp=0123456789abcdef instr=on ps=on"), true).tag, format!("{strict} mcp=0123456789abcdef instr=on ps=on"));
+        let loose = routine_profile_for(AgentKind::Claude, "claude-code claude-bridge user_settings_only=false no_hooks=false instr=on", true).tag;
         assert!(loose.starts_with(strict) && loose.ends_with(" limits=server"), "{loose}");
-        assert_eq!(routine_profile(AgentKind::Claude, &format!("{strict} doc=abc evil=1 mcp=zz")).tag, strict);
-        assert_eq!(routine_profile(AgentKind::Codex, "anything at all").tag, "codex codex-bridge");
+        assert_eq!(routine_profile_for(AgentKind::Claude, &format!("{strict} doc=abc evil=1 mcp=zz"), true).tag, strict);
+        assert_eq!(routine_profile_for(AgentKind::Codex, "anything at all", true).tag, "codex codex-bridge");
+    }
+
+    /// `instr=on` / `ps=on` are the server's own decision — only in
+    /// a folder the server's channel trusts (an untrusted folder loads neither), whatever
+    /// the client's profile says.
+    #[test]
+    fn instructions_and_project_settings_tokens_are_derived_by_the_server() {
+        let strict = "claude-code claude-bridge user_settings_only=true no_hooks=true";
+        let t = format!("{strict} instr=on ps=on");
+        assert_eq!(routine_profile_for(AgentKind::Claude, &t, true).tag, t);
+        assert_eq!(routine_profile_for(AgentKind::Claude, &t, false).tag, strict);
     }
 }
