@@ -30,9 +30,25 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=ferrum=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bin=ferrum=/MANIFESTINPUT:{}", manifest.display());
     // The icon needs the resource compiler (Windows SDK). Optional: skipped when absent.
-    let rc = dir.join("ferrum.rc");
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default()).join("ferrum.res");
-    if !rc.exists() || !dir.join("ferrum.ico").exists() {
+    let template = dir.join("ferrum.rc");
+    let ico = dir.join("ferrum.ico");
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
+    let out = out_dir.join("ferrum.res");
+    if !template.exists() || !ico.exists() {
+        return;
+    }
+    // Fill the template (icon path, version from Cargo.toml) into OUT_DIR.
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).to_string();
+    let rc_text = std::fs::read_to_string(&template)
+        .unwrap_or_default()
+        .replace("@ICON@", &ico.to_string_lossy().replace('\\', "/"))
+        .replace("@VERSION@", &version)
+        .replace("@MAJOR@", &num("CARGO_PKG_VERSION_MAJOR"))
+        .replace("@MINOR@", &num("CARGO_PKG_VERSION_MINOR"))
+        .replace("@PATCH@", &num("CARGO_PKG_VERSION_PATCH"));
+    let rc = out_dir.join("ferrum_generated.rc");
+    if std::fs::write(&rc, rc_text).is_err() {
         return;
     }
     let Some(tool) = std::env::var("FERRUM_RC").ok().map(std::path::PathBuf::from).or_else(find_rc) else {
@@ -42,10 +58,25 @@ fn main() {
         }
         return;
     };
-    match std::process::Command::new(&tool).arg("/nologo").arg("/fo").arg(&out).arg(&rc).current_dir(&dir).status() {
-        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bin=ferrum={}", out.display()),
-        _ => println!("cargo:warning=ferrum: `{}` failed; building without the icon", tool.display()),
+    // winver.h comes from the SDK that rc.exe belongs to (the INCLUDE variable of an MSVC shell also works).
+    let mut cmd = std::process::Command::new(&tool);
+    cmd.arg("/nologo");
+    for d in sdk_include(&tool).unwrap_or_default() {
+        cmd.arg("/I").arg(d);
     }
+    match cmd.arg("/fo").arg(&out).arg(&rc).current_dir(&dir).status() {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bin=ferrum={}", out.display()),
+        _ => println!("cargo:warning=ferrum: `{}` failed; building without the icon and version info", tool.display()),
+    }
+}
+
+/// The `um` and `shared` include directories of the Windows SDK that `rc.exe` belongs to
+/// (`<kit>/bin/<ver>/x64/rc.exe` -> `<kit>/Include/<ver>/...`), for `winver.h`.
+fn sdk_include(rc: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    let ver_dir = rc.parent()?.parent()?;
+    let kit = ver_dir.parent()?.parent()?;
+    let inc = kit.join("Include").join(ver_dir.file_name()?);
+    Some(["um", "shared"].iter().map(|d| inc.join(d)).filter(|d| d.is_dir()).collect())
 }
 
 fn embed_server() {

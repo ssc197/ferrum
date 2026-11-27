@@ -4,3 +4,4 @@ target/
 .work/
 ferrum-preview
 .claude/
+dist/
