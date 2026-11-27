@@ -139,7 +139,19 @@ fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 fn stamp_w(s: &manifest::Stamp) -> AgentStampW {
-    AgentStampW { len: s.len, mtime_ns: s.mtime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ctime_ns: s.ctime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ino: s.ino, mode: s.mode, kind: s.kind as u8 }
+    AgentStampW { len: s.len, mtime_ns: s.mtime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ctime_ns: s.ctime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ino: s.ino, mode: s.mode, kind: s.kind as u8, dev: 0, born_ns: 0 }
+}
+
+/// [`stamp_w`] of `p` with its device and creation time (a folder's identity
+/// for the client's per-folder settings; a reused inode number is another folder).
+fn stamp_w_at(s: &manifest::Stamp, p: &Path) -> AgentStampW {
+    let mut w = stamp_w(s);
+    if let Ok(m) = std::fs::symlink_metadata(p) {
+        use std::os::unix::fs::MetadataExt;
+        w.dev = m.dev();
+        w.born_ns = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    }
+    w
 }
 
 // ---------------------------------------------------------------- the agent host channel
@@ -261,7 +273,7 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
                 .iter()
                 .map(|p| {
                     let p = np(p);
-                    let stamp = manifest::stamp_of(&p).as_ref().map(stamp_w);
+                    let stamp = manifest::stamp_of(&p).map(|s| stamp_w_at(&s, &p));
                     if !p.is_absolute() {
                         return AgentPathW { real: None, error: format!("`{}` is not an absolute path", p.display()), exists: false, is_symlink: false, is_dir: false, hard_links: 0, len: 0, stamp: None };
                     }

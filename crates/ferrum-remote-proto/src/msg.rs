@@ -624,6 +624,13 @@ record! {
 record! {
     /// One `lstat` identity (`ferrum_agent::manifest::Stamp`): `kind` is `f`, `l`, `d`, `o`.
     pub struct AgentStampW { len: u64, mtime_ns: i64, ctime_ns: i64, ino: u64, mode: u32, kind: u8 }
+    ext {
+        /// The device of the path and its creation (birth) time in ns where the file system
+        /// keeps one (0: unknown; an older server sends neither) — with `ino`, the identity
+        /// of a folder that a reused inode number alone does not give.
+        dev: u64 = 0,
+        born_ns: i64 = 0,
+    }
 }
 record! {
     /// Ground truth about one path: `real` = the longest existing prefix canonicalized plus

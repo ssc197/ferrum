@@ -93,6 +93,9 @@ pub struct Fact {
     pub stamp: Option<Stamp>,
     /// The file's text when it was asked for (`Err`: why it was not read).
     pub text: Option<Result<String, String>>,
+    /// The path's device and creation time as the server reported them (`None`: an older
+    /// server, or unknown) — a folder's identity next to its inode.
+    pub ident: Option<(u64, i64)>,
     /// When it was fetched (ms) and its number in the order of fetches.
     pub at_ms: u64,
     pub seq: u64,
@@ -138,7 +141,7 @@ impl Facts {
         lock(&self.map).get(p).cloned()
     }
 
-    fn put(&self, p: PathBuf, located: Result<Located, String>, stamp: Option<Stamp>, text: Option<Result<String, String>>) {
+    fn put(&self, p: PathBuf, located: Result<Located, String>, stamp: Option<Stamp>, text: Option<Result<String, String>>, ident: Option<(u64, i64)>) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut m = lock(&self.map);
         if m.len() >= FACTS_MAX {
@@ -147,7 +150,7 @@ impl Facts {
         }
         // a later fetch without text keeps the text of an earlier one only if nothing changed
         let text = text.or_else(|| m.get(&p).filter(|old| old.stamp == stamp).and_then(|old| old.text.clone()));
-        m.insert(p, Fact { located, stamp, text, at_ms: ferrum_agent::util::now_ms(), seq });
+        m.insert(p, Fact { located, stamp, text, ident, at_ms: ferrum_agent::util::now_ms(), seq });
     }
 
     pub fn forget(&self, p: &Path) {
@@ -247,7 +250,7 @@ impl RemoteAgents {
     fn fetch_chunk(&self, paths: &[PathBuf], want_text: bool) -> bool {
         let known: Vec<(PathBuf, RemotePath)> = paths.iter().filter_map(|p| Some((p.clone(), to_remote(p)?))).collect();
         for p in paths.iter().filter(|p| to_remote(p).is_none()) {
-            self.facts.put(p.clone(), Err(format!("`{}` is not an absolute path", p.display())), None, None);
+            self.facts.put(p.clone(), Err(format!("`{}` is not an absolute path", p.display())), None, None, None);
         }
         if known.is_empty() {
             return true;
@@ -266,13 +269,14 @@ impl RemoteAgents {
                 for ((p, rp), f) in known.into_iter().zip(facts) {
                     let stamp = f.stamp.as_ref().map(stamp_in);
                     let text = (want_text && stamp.is_some_and(|s| s.kind == 'f' && s.len <= OBSERVE_TEXT_MAX)).then(|| self.host.read(std::slice::from_ref(&self.root_remote), &rp, OBSERVE_TEXT_MAX).map_err(|e| e.1));
-                    self.facts.put(p, located_of(&f), stamp, text);
+                    let ident = f.stamp.as_ref().filter(|s| s.dev != 0).map(|s| (s.dev, s.born_ns));
+                    self.facts.put(p, located_of(&f), stamp, text, ident);
                 }
                 true
             }
             Err(e) => {
                 for (p, _) in known {
-                    self.facts.put(p, Err(format!("{} did not answer: {e}", self.label)), None, None);
+                    self.facts.put(p, Err(format!("{} did not answer: {e}", self.label)), None, None, None);
                 }
                 false
             }

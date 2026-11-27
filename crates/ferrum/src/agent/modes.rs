@@ -101,7 +101,8 @@ fn folder_key(wb: &Workbench) -> Option<String> {
 fn folder_identity(wb: &Workbench) -> Option<String> {
     let root = super::root(wb)?;
     if super::hostfs::folder_is_remote(wb) {
-        let id = super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino));
+        let ident = super::hostfs::remote(wb).and_then(|r| r.facts.get(&root)).and_then(|f| f.ident);
+        let id = super::hostfs::stamp(wb, &root).map(|s| remote_identity(s.ino, ident));
         if id.is_none()
             && let Some(r) = super::hostfs::remote(wb)
         {
@@ -121,6 +122,34 @@ fn folder_identity(wb: &Workbench) -> Option<String> {
     #[cfg(not(unix))]
     {
         super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino))
+    }
+}
+
+/// A remote folder's identity: its inode with the device and creation time the server
+/// reported (`ident`; the inode alone could be reused by another folder at
+/// the same path). An older server reports neither: `ino:<n>` (never equal to the full form,
+/// so an override stored under one is not taken for the other).
+fn remote_identity(ino: u64, ident: Option<(u64, i64)>) -> String {
+    match ident {
+        Some((dev, born)) => format!("{dev}:{ino}:{born}"),
+        None => format!("ino:{ino}"),
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    /// A remote folder whose inode number is reused by another folder (same
+    /// path, recreated) is another folder: its Auto default does not carry over.
+    #[test]
+    fn a_reused_inode_is_another_remote_folder() {
+        let a = super::remote_identity(42, Some((2049, 1_700_000_000_000_000_000)));
+        let b = super::remote_identity(42, Some((2049, 1_800_000_000_000_000_000)));
+        let c = super::remote_identity(42, Some((2050, 1_700_000_000_000_000_000)));
+        assert_ne!(a, b, "same inode, another creation time");
+        assert_ne!(a, c, "same inode, another device");
+        assert_eq!(a, super::remote_identity(42, Some((2049, 1_700_000_000_000_000_000))));
+        // an older server (no device / creation time): never the identity of a newer one's
+        assert_ne!(super::remote_identity(42, None), a);
     }
 }
 
