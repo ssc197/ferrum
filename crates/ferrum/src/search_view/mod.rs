@@ -95,6 +95,9 @@ struct FileResult {
 struct Row {
     fi: usize,
     mi: Option<usize>,
+    /// Which match of line `mi` (VS Code: one row per match, the line shown once per match
+    /// with that match highlighted; replace / dismiss act on exactly that match).
+    ri: usize,
 }
 
 enum BufEvent {
@@ -125,7 +128,7 @@ pub struct SearchView {
     rows: Vec<Row>,
     file_row_start: Vec<usize>,
     rows_dirty: bool,
-    selected: Option<(HostPath, Option<usize>)>,
+    selected: Option<(HostPath, Option<(usize, usize)>)>,
     status: Status,
     handle: Option<HostSearchHandle>,
     disk_done: bool,
@@ -539,22 +542,29 @@ impl SearchView {
         self.file_row_start.clear();
         for (fi, f) in self.files.iter().enumerate() {
             self.file_row_start.push(self.rows.len());
-            self.rows.push(Row { fi, mi: None });
+            self.rows.push(Row { fi, mi: None, ri: 0 });
             if !f.collapsed {
-                for mi in 0..f.matches.len() {
-                    self.rows.push(Row { fi, mi: Some(mi) });
+                for (mi, m) in f.matches.iter().enumerate() {
+                    for ri in 0..m.ranges.len().max(1) {
+                        self.rows.push(Row { fi, mi: Some(mi), ri });
+                    }
                 }
             }
         }
         self.rows_dirty = false;
     }
 
-    fn row_of(&self, key: &(HostPath, Option<usize>)) -> Option<usize> {
+    fn row_of(&self, key: &(HostPath, Option<(usize, usize)>)) -> Option<usize> {
         let fi = self.files.binary_search_by(|f| f.path.cmp(&key.0)).ok()?;
         let start = *self.file_row_start.get(fi)?;
+        let f = &self.files[fi];
         match key.1 {
             None => Some(start),
-            Some(mi) if !self.files[fi].collapsed && mi < self.files[fi].matches.len() => Some(start + 1 + mi),
+            Some((mi, ri)) if !f.collapsed && mi < f.matches.len() => {
+                let n = f.matches[mi].ranges.len().max(1);
+                let before: usize = f.matches[..mi].iter().map(|m| m.ranges.len().max(1)).sum();
+                Some(start + 1 + before + ri.min(n - 1))
+            }
             Some(_) => Some(start),
         }
     }
@@ -568,7 +578,7 @@ impl SearchView {
             self.rebuild_rows();
         }
         if let Some(r) = self.rows.get(row) {
-            self.selected = Some((self.files[r.fi].path.clone(), r.mi));
+            self.selected = Some((self.files[r.fi].path.clone(), r.mi.map(|mi| (mi, r.ri))));
             let vh = self.list_rect.h.max(self.row_h);
             self.scroll = ferrum_gfx::ui::scroll_to_reveal(self.scroll, vh, self.row_h, row);
         }
@@ -624,7 +634,7 @@ impl SearchView {
             }
             Some(mi) => {
                 let m = &f.matches[mi];
-                let rg = m.ranges.first().cloned().unwrap_or(0..0);
+                let rg = m.ranges.get(r.ri).or(m.ranges.first()).cloned().unwrap_or(0..0);
                 // Character column of the match start (the line text may be truncated; the
                 // editor fix-up below uses the real buffer line).
                 let col = m.line_text[..rg.start.min(m.line_text.len())].chars().count() as u32 + 1;
@@ -682,7 +692,13 @@ impl SearchView {
                 self.files.remove(r.fi);
             }
             Some(mi) => {
-                self.files[r.fi].matches.remove(mi);
+                // exactly this match: the line stays while it has others
+                let lm = &mut self.files[r.fi].matches[mi];
+                if lm.ranges.len() > 1 && r.ri < lm.ranges.len() {
+                    lm.ranges.remove(r.ri);
+                } else {
+                    self.files[r.fi].matches.remove(mi);
+                }
                 if self.files[r.fi].matches.is_empty() {
                     self.files.remove(r.fi);
                 }
@@ -699,7 +715,8 @@ impl SearchView {
     }
 
 
-    fn job_for(&self, fi: usize, only: Option<usize>) -> Option<FileJob> {
+    /// The replace job of file `fi`: every match, or `only` = (line, match on that line).
+    fn job_for(&self, fi: usize, only: Option<(usize, usize)>) -> Option<FileJob> {
         let f = self.files.get(fi)?;
         let live: usize = f.matches.iter().map(|m| m.ranges.len().max(1)).sum();
         let truncated = matches!(self.status, Status::Done { truncated: true });
@@ -709,13 +726,13 @@ impl SearchView {
         } else {
             let mut v = Vec::new();
             for (mi, m) in f.matches.iter().enumerate() {
-                if only.is_none_or(|o| o == mi) {
+                if only.is_none_or(|o| o.0 == mi) {
                     let text_of = |r: &std::ops::Range<usize>| m.line_text.get(r.clone()).map(str::to_string);
                     if m.ranges.is_empty() {
                         v.push(Expect { target: Target { line: m.line_number, start: None }, text: None });
-                    } else if only.is_some() {
-                        // One result row = the match it opens and highlights: its first range.
-                        let r = &m.ranges[0];
+                    } else if let Some((_, ri)) = only {
+                        // One result row = exactly the match it opens and highlights.
+                        let Some(r) = m.ranges.get(ri) else { continue };
                         v.push(Expect { target: Target { line: m.line_number, start: Some(m.offset + r.start) }, text: text_of(r) });
                     } else {
                         for r in &m.ranges {
@@ -737,7 +754,7 @@ impl SearchView {
         let jobs: Vec<FileJob> = match scope {
             Scope::All => (0..self.files.len()).filter_map(|fi| self.job_for(fi, None)).collect(),
             Scope::File(fi) => self.job_for(fi, None).into_iter().collect(),
-            Scope::Match(fi, mi) => self.job_for(fi, Some(mi)).into_iter().collect(),
+            Scope::Match(fi, mi, ri) => self.job_for(fi, Some((mi, ri))).into_iter().collect(),
         };
         if jobs.is_empty() {
             return;
@@ -939,7 +956,7 @@ impl SearchView {
             RAct::Dismiss => self.dismiss(row),
             RAct::ReplaceFile => self.replace_rows(wb, cx, Scope::File(r.fi)),
             RAct::ReplaceOne => match r.mi {
-                Some(mi) => self.replace_rows(wb, cx, Scope::Match(r.fi, mi)),
+                Some(mi) => self.replace_rows(wb, cx, Scope::Match(r.fi, mi, r.ri)),
                 None => self.replace_rows(wb, cx, Scope::File(r.fi)),
             },
         }
@@ -986,7 +1003,8 @@ impl SearchView {
 enum Scope {
     All,
     File(usize),
-    Match(usize, usize),
+    /// (file, line, match on that line)
+    Match(usize, usize, usize),
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1144,7 +1162,7 @@ fn register_commands(wb: &mut Workbench) {
             }
             if let Some(r) = v.selected_row().and_then(|i| v.rows.get(i).copied()) {
                 let scope = match r.mi {
-                    Some(mi) => Scope::Match(r.fi, mi),
+                    Some(mi) => Scope::Match(r.fi, mi, r.ri),
                     None => Scope::File(r.fi),
                 };
                 v.replace_rows(wb, cx, scope);
@@ -1331,7 +1349,7 @@ impl SidebarView for SearchView {
                 "path": f.path.display(),
                 "matches": f.matches.iter().map(|m| json!({"line": m.line_number, "text": m.line_text, "ranges": m.ranges.len()})).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
-            "selected": self.selected.as_ref().map(|(p, m)| json!({"path": p.display(), "match": m})),
+            "selected": self.selected.as_ref().map(|(p, m)| json!({"path": p.display(), "match": m.map(|x| x.0), "range": m.map(|x| x.1)})),
             "scroll": self.scroll,
             "rows": self.rows.len(),
             "replacing": self.replace_busy,
@@ -1546,7 +1564,8 @@ impl SidebarView for SearchView {
                     let mut hl: Vec<(std::ops::Range<usize>, Color)> = Vec::new();
                     let mut pos = 0usize;
                     let base = TextStyle::color(fg);
-                    for rg in lm.ranges.iter().take(30) {
+                    // this row's match only (VS Code: one row per match)
+                    for (ri, rg) in lm.ranges.iter().enumerate().skip(rw.ri).take(1) {
                         let (a, b) = (rg.start.saturating_sub(lead).min(text.len()), rg.end.saturating_sub(lead).min(text.len()));
                         if a < pos || b < a {
                             continue;
@@ -1566,7 +1585,6 @@ impl SidebarView for SearchView {
                             let r0 = shown.len();
                             if self.regex {
                                 // Expanded once per match (captures), not once per frame.
-                                let ri = lm.ranges.iter().position(|x| x == rg).unwrap_or(0);
                                 let rep = self.preview_cache.entry((rw.fi, mi, ri)).or_insert_with(|| {
                                     let fnd = self.finder_cache.as_ref().and_then(|c| c.4.as_ref());
                                     let buf = Buffer::from_str(&lm.line_text);

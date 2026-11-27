@@ -231,6 +231,49 @@ fn replace_one_replaces_only_the_targeted_match_on_a_line() {
 }
 
 #[test]
+fn each_match_is_its_own_row_and_replace_takes_exactly_the_clicked_one() {
+    let e = env();
+    std::fs::write(e.ws.join("a.txt"), "foo foo foo\nfoo\n").unwrap();
+    // rows: file, foo#1, foo#2, foo#3 (line 1), foo (line 2): the third match of line 1
+    let script = format!(
+        "settle\nkey ctrl+shift+h\ntype foo\nwait-state {S}/results 4\nwait-state {S}/rows 5\nkey tab\ntype baz\nkey down\nkey down\nkey down\nkey down\n\
+         assert-state {S}/selected/range 2\n\
+         cmd search.action.replaceSelected\nwait-state {S}/results 3\nwait-state {S}/replacing 0",
+        S = SEARCH
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(e.ws.join("a.txt")).unwrap(), "foo foo baz\nfoo\n");
+    assert_eq!(st["sidebarViews"][1]["state"]["rows"], 4);
+}
+
+#[test]
+fn replace_one_regex_match_among_adjacent_matches_expands_its_own_captures() {
+    let e = env();
+    std::fs::write(e.ws.join("r.txt"), "aaaa x aaaa\ngo to do\n").unwrap();
+    // `a{2}` matches "aa" at 0, 2, 7, 9 (adjacent, never overlapping); the second becomes <aa>
+    let script = format!(
+        "settle\nkey ctrl+shift+h\nkey alt+r\ntype a{{2}}\nwait-state {S}/results 4\nkey tab\ntype <$0>\nkey down\nkey down\nkey down\n\
+         assert-state {S}/selected/range 1\n\
+         cmd search.action.replaceSelected\nwait-state {S}/results 3\nwait-state {S}/replacing 0",
+        S = SEARCH
+    );
+    let (code, err, _) = run(&e, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(e.ws.join("r.txt")).unwrap(), "aa<aa> x aaaa\ngo to do\n");
+    // a capture group: the second of three matches on the line, `(\w)o` -> `$1_`
+    std::fs::write(e.ws.join("r.txt"), "go to do\n").unwrap();
+    let script = format!(
+        "settle\nkey ctrl+shift+h\nkey alt+r\ntype (\\w)o\nwait-state {S}/results 3\nkey tab\ntype $1_\nkey down\nkey down\nkey down\n\
+         cmd search.action.replaceSelected\nwait-state {S}/results 2\nwait-state {S}/replacing 0",
+        S = SEARCH
+    );
+    let (code, err, _) = run(&e, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(e.ws.join("r.txt")).unwrap(), "go t_ do\n");
+}
+
+#[test]
 fn replace_one_in_an_open_buffer_replaces_only_the_targeted_match() {
     let e = env();
     let f = e.ws.join("b.txt");
