@@ -535,6 +535,8 @@ impl SidebarView for CustomView {
         if wb.agent.custom.dirty && !wb.agent.custom.scanning {
             super::rescan(wb);
         }
+        // Codex Cloud enabled and never listed: list once (background, no tokens)
+        crate::routines::cloud_ui::on_view_shown(wb);
         self.sync_form(&wb.agent.custom);
         self.hits.clear();
         let m = wb.m;

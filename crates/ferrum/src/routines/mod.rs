@@ -684,6 +684,7 @@ fn register_commands(wb: &mut Workbench) {
 
 pub fn install(wb: &mut Workbench) {
     register_commands(wb);
+    cloud_ui::load_state(wb);
     // the scheduler starts with the window: times missed while Ferrum was closed are marked,
     // what is due runs, and the one timer is armed (nothing when no routine is enabled)
     if store().file().exists() {

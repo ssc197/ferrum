@@ -762,6 +762,9 @@ pub fn is_restricted_key(k: &str) -> bool {
         // (trusted or not); this keeps every other accessor honest too.
         "ferrum.agent.",
         "agent.",
+        // Routines: which cloud services Ferrum lists (Codex Cloud, Claude Code's routines,
+        // whose refresh costs tokens) is the user's choice only.
+        "ferrum.routines.",
     ];
     if PREFIXES.iter().any(|p| k == p.trim_end_matches('.') || k.starts_with(p)) {
         return true;
@@ -1470,6 +1473,8 @@ mod tests {
             "git.path",
             "python.defaultInterpreterPath",
             "foo.server.command",
+            "ferrum.routines.codexCloud.enabled",
+            "ferrum.routines.claudeCloud.enabled",
         ] {
             assert!(is_restricted_key(k), "{k}");
         }

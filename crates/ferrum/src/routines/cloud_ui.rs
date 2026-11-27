@@ -36,6 +36,134 @@ pub struct CloudUi {
     /// Commands run (tests, diagnostics).
     pub commands: Vec<String>,
     pub applied: Vec<String>,
+    /// Codex Cloud was listed once automatically this session (the view opened while the
+    /// section was enabled and never listed): never again on its own (no polling).
+    pub auto_listed: bool,
+    /// "Routines: Show Codex Cloud Tasks" asked for the list: its answer is reported.
+    pub list_reported: bool,
+    /// Persisted per user (`<config>/routines/cloud-state.json`): a task was created
+    /// through Ferrum, and how many routines the last Claude Code refresh returned.
+    pub codex_created: bool,
+    pub claude_count: Option<usize>,
+}
+
+/// User-layer settings (restricted: a workspace cannot set them) that turn the sections on.
+pub const CODEX_ENABLED_KEY: &str = "ferrum.routines.codexCloud.enabled";
+pub const CLAUDE_ENABLED_KEY: &str = "ferrum.routines.claudeCloud.enabled";
+
+fn user_bool(wb: &Workbench, key: &str) -> bool {
+    ferrum_workspace::settings::lookup(wb.settings.user_layer(), key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn codex_enabled(wb: &Workbench) -> bool {
+    user_bool(wb, CODEX_ENABLED_KEY)
+}
+
+pub fn claude_enabled(wb: &Workbench) -> bool {
+    user_bool(wb, CLAUDE_ENABLED_KEY)
+}
+
+/// The CODEX CLOUD TASKS section is shown: enabled, and there is something of Codex Cloud
+/// to show (tasks from the last list, a routine that submits to Codex Cloud, or a task
+/// created through Ferrum).
+pub fn codex_visible(wb: &Workbench) -> bool {
+    let s = &wb.agent.custom.routines;
+    codex_enabled(wb)
+        && (s.cloud.tasks.as_ref().and_then(|t| t.as_ref().ok()).is_some_and(|t| !t.is_empty())
+            || s.list.iter().any(|r| matches!(r.place, ferrum_agent::routines::Where::CodexCloud { .. }))
+            || s.cloud.codex_created)
+}
+
+/// How the CLAUDE CODE (CLAUDE.AI) section shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeVis {
+    Hidden,
+    /// Enabled, never refreshed: one row offering the Refresh (it costs tokens).
+    Compact,
+    Shown,
+}
+
+pub fn claude_vis(wb: &Workbench) -> ClaudeVis {
+    if !claude_enabled(wb) {
+        return ClaudeVis::Hidden;
+    }
+    let c = &wb.agent.custom.routines.cloud;
+    match (&c.claude, c.claude_count) {
+        // an answer Ferrum could not read is shown (read-only), an empty list hides it
+        (Some(l), _) => match &l.routines {
+            Ok(v) if v.is_empty() => ClaudeVis::Hidden,
+            _ => ClaudeVis::Shown,
+        },
+        (None, Some(0)) => ClaudeVis::Hidden,
+        (None, Some(_)) => ClaudeVis::Shown,
+        (None, None) => ClaudeVis::Compact,
+    }
+}
+
+fn state_file() -> PathBuf {
+    super::store().dir.join("cloud-state.json")
+}
+
+/// Read the persisted part (startup; a tiny file, absent until something was saved).
+pub fn load_state(wb: &mut Workbench) {
+    let Ok(t) = ferrum_agent::routines::store::read_private(&state_file()) else { return };
+    let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+    let c = &mut st(wb).cloud;
+    c.codex_created = v.get("codexCreated").and_then(Value::as_bool).unwrap_or(false);
+    c.claude_count = v.get("claudeCount").and_then(Value::as_u64).map(|n| n as usize);
+}
+
+fn save_state(wb: &mut Workbench) {
+    let c = &st(wb).cloud;
+    let v = json!({"codexCreated": c.codex_created, "claudeCount": c.claude_count});
+    let store = super::store();
+    let r = ferrum_platform::private::ensure_private_dir(&store.dir).and_then(|_| ferrum_agent::routines::store::write_private(&state_file(), &v.to_string()));
+    if let Err(e) = r {
+        log::warn!("saving {}: {e}", state_file().display());
+    }
+}
+
+/// The Agent Customizations view is on screen: Codex Cloud enabled and never listed this
+/// session lists once (`codex cloud list`, no tokens, in the background).
+pub fn on_view_shown(wb: &mut Workbench) {
+    let c = &st(wb).cloud;
+    if c.auto_listed || c.tasks.is_some() || c.busy.is_some() || !codex_enabled(wb) || crate::agent::hostfs::folder_is_remote(wb) {
+        return;
+    }
+    st(wb).cloud.auto_listed = true;
+    refresh(wb);
+}
+
+/// "Routines: Show Codex Cloud Tasks": turn the section on (user setting) and list.
+pub fn show_codex(wb: &mut Workbench, cx: &mut Cx) {
+    enable(wb, CODEX_ENABLED_KEY);
+    st(wb).cloud.auto_listed = true;
+    st(wb).cloud.list_reported = true;
+    wb.run_command(cx, "workbench.view.agentCustomizations", &json!({}));
+    refresh(wb);
+}
+
+/// "Routines: Show Claude Code Routines": turn the section on (user setting). Never asks
+/// Claude Code by itself (that costs tokens): the section offers the Refresh. After a
+/// refresh that returned none it offers it again.
+pub fn show_claude(wb: &mut Workbench, cx: &mut Cx) {
+    enable(wb, CLAUDE_ENABLED_KEY);
+    let c = &mut st(wb).cloud;
+    if c.claude.as_ref().is_some_and(|l| l.routines.as_ref().is_ok_and(|v| v.is_empty())) || c.claude_count == Some(0) {
+        c.claude = None;
+        c.claude_count = None;
+        save_state(wb);
+    }
+    wb.run_command(cx, "workbench.view.agentCustomizations", &json!({}));
+}
+
+fn enable(wb: &mut Workbench, key: &str) {
+    if user_bool(wb, key) {
+        return;
+    }
+    if let Err(e) = wb.settings.set_user(key, json!(true)) {
+        wb.notify(Level::Warning, &format!("{key} could not be saved to your settings ({e:#})."));
+    }
 }
 
 /// One file of a task's diff: (path, the text in the folder, the text after the hunks).
@@ -353,6 +481,16 @@ pub fn on_msg(wb: &mut Workbench, cx: &mut Cx, m: CloudMsg) {
                 },
                 Err(e) => Err(e),
             });
+            // asked for by the command: say why the section stays hidden
+            if std::mem::take(&mut c.list_reported) && !codex_visible(wb) {
+                let c = &st(wb).cloud;
+                let msg = match &c.tasks {
+                    Some(Err(e)) => format!("Codex Cloud tasks could not be listed: {e}"),
+                    _ if c.raw.is_some() => "codex cloud list did not answer with the JSON Ferrum reads; the section stays hidden.".to_string(),
+                    _ => "No Codex Cloud tasks: the section stays hidden until there are some (Routines: Show Codex Cloud Tasks lists again).".to_string(),
+                };
+                wb.notify(Level::Info, &msg);
+            }
         }
         CloudMsg::Status(task, r) => {
             let text = match r {
@@ -393,6 +531,8 @@ pub fn on_msg(wb: &mut Workbench, cx: &mut Cx, m: CloudMsg) {
             c.busy = None;
             match r {
                 Ok(out) => {
+                    c.codex_created = true;
+                    save_state(wb);
                     let id = cloud::parse_exec(&out);
                     wb.notify(Level::Info, &match id {
                         Some(id) => format!("Submitted to Codex Cloud as {id}."),
@@ -406,7 +546,19 @@ pub fn on_msg(wb: &mut Workbench, cx: &mut Cx, m: CloudMsg) {
         CloudMsg::Claude(r) => {
             c.claude_busy = false;
             match r {
-                Ok(out) => c.claude = Some(cloud::parse_claude_list(&out)),
+                Ok(out) => {
+                    let l = cloud::parse_claude_list(&out);
+                    // remembered per user: the section shows (or stays hidden) after a restart
+                    if let Ok(v) = &l.routines {
+                        c.claude_count = Some(v.len());
+                    }
+                    let none = l.routines.as_ref().is_ok_and(|v| v.is_empty());
+                    c.claude = Some(l);
+                    save_state(wb);
+                    if none && claude_enabled(wb) {
+                        wb.notify(Level::Info, "Claude Code reports no routines: the section is hidden (Routines: Show Claude Code Routines offers the Refresh again).");
+                    }
+                }
                 Err(e) => c.claude_error = Some(e),
             }
         }
@@ -503,6 +655,8 @@ pub fn register_commands(wb: &mut Workbench) {
         }
         let _ = cx;
     }).hidden());
+    c.register(Command::new("routines.showCodexCloud", "Show Codex Cloud Tasks", |wb, cx, _| show_codex(wb, cx)).category(super::CATEGORY));
+    c.register(Command::new("routines.showClaudeRoutines", "Show Claude Code Routines", |wb, cx, _| show_claude(wb, cx)).category(super::CATEGORY));
     c.register(Command::new("claudeRoutines.refresh", "Claude Code Routines: Refresh (uses a few tokens)", |wb, _cx, _| claude_refresh(wb)).category(super::CATEGORY));
     c.register(Command::new("claudeRoutines.openSite", "Claude Code Routines: Open claude.ai", |wb, _cx, _| open_site(wb)).category(super::CATEGORY));
     c.register(Command::new("claudeRoutines.askChange", "Claude Code Routines: Ask Claude Code to Change...", |wb, cx, a| ask_change(wb, cx, a.get("name").and_then(Value::as_str).map(str::to_string))).category(super::CATEGORY));
@@ -521,6 +675,16 @@ pub fn dump(wb: &Workbench) -> Value {
             Err(raw) => json!({"raw": raw}),
         }),
         "claudeBusy": c.claude_busy, "claudeError": c.claude_error,
+        "codexEnabled": codex_enabled(wb), "claudeEnabled": claude_enabled(wb),
+        "codexVisible": codex_visible(wb),
+        "claudeVisibility": match claude_vis(wb) { ClaudeVis::Hidden => "hidden", ClaudeVis::Compact => "compact", ClaudeVis::Shown => "shown" },
+        "claudeCount": c.claude_count, "codexCreated": c.codex_created, "autoListed": c.auto_listed,
+        // what the view shows: section headers and clickable lines
+        "sections": super::view::rows(wb, &[], None, 80).iter().filter_map(|r| match r {
+            super::view::RRow::Header(sec, n) => Some(format!("{} ({n})", sec.title())),
+            super::view::RRow::Link(l, _, _) => Some(l.clone()),
+            _ => None,
+        }).collect::<Vec<_>>(),
         "commands": c.commands, "applied": c.applied,
     })
 }

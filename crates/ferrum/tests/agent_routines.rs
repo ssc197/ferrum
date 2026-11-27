@@ -452,6 +452,9 @@ fn screenshots() {
     let e = setup(edit_and_ask_turn());
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     settings["workbench.colorTheme"] = json!("Default Dark Modern");
+    // the cloud sections show only when the user turned them on
+    settings["ferrum.routines.codexCloud.enabled"] = json!(true);
+    settings["ferrum.routines.claudeCloud.enabled"] = json!(true);
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let st = store(&e);
     let z = Zone::posix(TZ).unwrap();
@@ -521,4 +524,162 @@ fn screenshots() {
     cmd.arg("--size").arg("1500x900").arg("--script").arg(&sp).arg(&e.ws).env("FERRUM_ROUTINES_NOW", (now() * 1000).to_string());
     let o = cmd.output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+// ------------------------------------------------------------------ cloud sections: when they show
+
+const VIEW: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nsettle\n";
+
+fn cloud(s: &Value) -> Value {
+    s["agent"]["customize"]["routines"]["cloud"].clone()
+}
+
+fn sections(s: &Value) -> Vec<String> {
+    cloud(s)["sections"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+fn with_cloud_fakes(e: &Env, tasks: Value, claude_print: &str) {
+    let bin = e.root.join("bin");
+    let _ = std::fs::remove_file(bin.join("codex"));
+    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"cloud": {"list": {"tasks": tasks, "cursor": null}}}).to_string()).unwrap();
+    let mut sc: Value = serde_json::from_str(&std::fs::read_to_string(bin.join("claude.json")).unwrap()).unwrap();
+    sc["print"] = json!(claude_print);
+    std::fs::write(bin.join("claude.json"), sc.to_string()).unwrap();
+}
+
+fn set_user(e: &Env, k: &str, v: Value) {
+    let path = e.cfg.join("settings.json");
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    s[k] = v;
+    std::fs::write(path, s.to_string()).unwrap();
+}
+
+fn log_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path).map(|t| t.lines().count()).unwrap_or(0)
+}
+
+fn one_task() -> Value {
+    json!([{"id": "task_e_1", "title": "Greet the cloud", "status": "ready", "environment_label": "ferrum"}])
+}
+
+const ONE_ROUTINE: &str = r#"[{"name": "Daily digest", "schedule": "Weekdays at 09:00", "next_run": "2026-11-27T09:00:00Z", "last_status": "success"}]"#;
+
+#[test]
+fn cloud_sections_are_hidden_by_default_and_a_workspace_cannot_turn_them_on() {
+    let e = setup(json!([]));
+    with_cloud_fakes(&e, one_task(), ONE_ROUTINE);
+    // a (trusted) workspace's own settings cannot enable them: user settings only
+    std::fs::create_dir_all(e.ws.join(".vscode")).unwrap();
+    std::fs::write(e.ws.join(".vscode/settings.json"), json!({"ferrum.routines.codexCloud.enabled": true, "ferrum.routines.claudeCloud.enabled": true}).to_string()).unwrap();
+    let (code, out) = window(&e, &format!("{VIEW}wait 500\n{}", dump(&e, "a.json")), None);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(sections(&a), ["ROUTINES (0)"], "{}", cloud(&a));
+    assert_eq!(cloud(&a)["codexEnabled"], false);
+    assert_eq!(cloud(&a)["claudeVisibility"], "hidden");
+    assert_eq!(log_lines(&e.root.join("bin/codex.cloud.log")), 0, "nothing listed");
+    assert_eq!(log_lines(&e.root.join("bin/claude.print.log")), 0, "no tokens spent");
+}
+
+#[test]
+fn codex_cloud_lists_once_when_enabled_and_shows_only_with_something_to_show() {
+    let e = setup(json!([]));
+    with_cloud_fakes(&e, one_task(), "[]");
+    set_user(&e, "ferrum.routines.codexCloud.enabled", json!(true));
+    let log = e.root.join("bin/codex.cloud.log");
+    // enabled, never listed: one list when the view opens, the section shows its task;
+    // opening the view again lists nothing more (no polling)
+    let s = format!(
+        "{VIEW}wait-for 15000 /agent/customize/routines/cloud/tasks/0/id == \"task_e_1\"\n{}cmd workbench.view.explorer\nsettle\n{VIEW}wait 500\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(sections(&a), ["ROUTINES (0)", "CODEX CLOUD TASKS (1)"], "{}", cloud(&a));
+    assert_eq!(cloud(&state(&e, "b.json"))["autoListed"], true);
+    assert_eq!(log_lines(&log), 1, "listed once");
+    // no tasks: hidden; the command lists again and says why it stays hidden
+    with_cloud_fakes(&e, json!([]), "[]");
+    let s = format!(
+        "{VIEW}wait-for 15000 /agent/customize/routines/cloud/autoListed == true\nwait-for 15000 /agent/customize/routines/cloud/busy == null\n{}cmd routines.showCodexCloud\nwait 200\nwait-for 15000 /agent/customize/routines/cloud/busy == null\n{}",
+        dump(&e, "c.json"),
+        dump(&e, "d.json")
+    );
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    assert_eq!(sections(&c), ["ROUTINES (0)"], "{}", cloud(&c));
+    let d = state(&e, "d.json");
+    assert!(d["toasts"].to_string().contains("No Codex Cloud tasks"), "{}", d["toasts"]);
+    assert_eq!(log_lines(&log), 3);
+    // a routine that submits to Codex Cloud shows the section even with no tasks
+    let mut r = routine(&e, "r0000000000c1", Schedule::Daily { hh: 9, mm: 0 }, now());
+    r.agent = AgentKind::Codex;
+    r.place = Where::CodexCloud { env: "env_x".into(), branch: None, attempts: 1 };
+    store(&e).save(std::slice::from_ref(&r)).unwrap();
+    let (code, out) = window(&e, &format!("{VIEW}wait-for 15000 /agent/customize/routines/cloud/autoListed == true\nwait-for 15000 /agent/customize/routines/cloud/busy == null\n{}", dump(&e, "e.json")), Some(now()));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(sections(&state(&e, "e.json"))[1], "CODEX CLOUD TASKS (0)");
+}
+
+#[test]
+fn show_codex_cloud_tasks_turns_the_user_setting_on() {
+    let e = setup(json!([]));
+    with_cloud_fakes(&e, one_task(), "[]");
+    let s = format!("settle\ncmd routines.showCodexCloud\nwait-for 15000 /agent/customize/routines/cloud/tasks/0/id == \"task_e_1\"\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(cloud(&a)["codexEnabled"], true);
+    assert_eq!(sections(&a), ["ROUTINES (0)", "CODEX CLOUD TASKS (1)"]);
+    let user: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(user["ferrum.routines.codexCloud.enabled"], true, "{user}");
+}
+
+#[test]
+fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
+    let e = setup(json!([]));
+    with_cloud_fakes(&e, json!([]), ONE_ROUTINE);
+    set_user(&e, "ferrum.routines.claudeCloud.enabled", json!(true));
+    let plog = e.root.join("bin/claude.print.log");
+    // enabled, never refreshed: one compact row, no tokens spent
+    let s = format!(
+        "{VIEW}wait 500\n{}cmd claudeRoutines.refresh\nwait-for 30000 /agent/customize/routines/cloud/claudeBusy == false\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(cloud(&a)["claudeVisibility"], "compact");
+    assert_eq!(sections(&a), ["ROUTINES (0)", "Claude Code routines: Refresh (uses a few tokens)"]);
+    let b = state(&e, "b.json");
+    assert_eq!(sections(&b)[1], "CLAUDE CODE (CLAUDE.AI) (1)", "{}", cloud(&b));
+    assert_eq!(log_lines(&plog), 1);
+    // after a restart: shown from the remembered count, Claude Code not asked
+    let (code, out) = window(&e, &format!("{VIEW}wait 500\n{}", dump(&e, "c.json")), None);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    assert_eq!(cloud(&c)["claudeVisibility"], "shown");
+    assert_eq!(cloud(&c)["claudeCount"], 1);
+    assert_eq!(sections(&c)[1], "CLAUDE CODE (CLAUDE.AI) (1)");
+    assert_eq!(log_lines(&plog), 1, "never refreshed automatically");
+    // a refresh that returns none hides it (and says so), also after a restart; the
+    // command offers the refresh again
+    with_cloud_fakes(&e, json!([]), "[]");
+    let s = format!("{VIEW}cmd claudeRoutines.refresh\nwait-for 30000 /agent/customize/routines/cloud/claudeBusy == false\n{}", dump(&e, "d.json"));
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let d = state(&e, "d.json");
+    assert_eq!(sections(&d), ["ROUTINES (0)"], "{}", cloud(&d));
+    assert!(d["toasts"].to_string().contains("reports no routines"), "{}", d["toasts"]);
+    let s = format!("{VIEW}wait 300\n{}cmd routines.showClaudeRoutines\nsettle\n{}", dump(&e, "e.json"), dump(&e, "f.json"));
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(cloud(&state(&e, "e.json"))["claudeVisibility"], "hidden");
+    assert_eq!(cloud(&state(&e, "f.json"))["claudeVisibility"], "compact");
+    assert_eq!(log_lines(&plog), 2);
 }

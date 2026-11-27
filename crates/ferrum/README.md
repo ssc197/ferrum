@@ -232,7 +232,10 @@ runs) and Ferrum's index (`<state dir>/chat-history.json`, 0600), grouped Today 
 Rename Chat..., Delete Chat from History..., Clear Chat History.... State:
 `wb.agent.history`.
 
-CODE (CLAUDE.AI) sections of the same view (`routines/view.rs`, rows painted into
+CODE (CLAUDE.AI) sections of the same view (the two cloud sections only when the user
+settings `ferrum.routines.codexCloud.enabled` / `ferrum.routines.claudeCloud.enabled` turn
+them on and they have something to show: `cloud_ui::codex_visible`, `cloud_ui::claude_vis`;
+commands "Routines: Show Codex Cloud Tasks" / "Routines: Show Claude Code Routines") (`routines/view.rs`, rows painted into
 `CustomView` as `Row::R`), the Quick Input editor and time editor (`routines/editor.rs`), the
 scheduler (`routines/mod.rs`: one wall-clock timer on its own thread,
 `ferrum_platform::walltimer`; the plan is `ferrum_agent::routines::plan`), runs as child
