@@ -431,10 +431,13 @@ pub(crate) fn image(
     iw: u32,
     ih: u32,
     opacity: f32,
+    exact: bool,
 ) {
     let (iw, ih) = (iw as usize, ih as usize);
-    // Drawn at its own size on whole pixels (the minimap's bands): a copy, no filtering.
-    if opacity >= 1.0
+    // A pixel-exact image at its own size on whole pixels (the minimap's bands): a copy,
+    // no filtering.
+    if exact
+        && opacity >= 1.0
         && (rect[2] - iw as f32).abs() < 1e-3
         && (rect[3] - ih as f32).abs() < 1e-3
         && rect[0].fract() == 0.0

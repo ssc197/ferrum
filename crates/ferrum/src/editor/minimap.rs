@@ -601,7 +601,7 @@ pub fn paint(view: &mut EditorView, doc: &Document, scene: &mut Scene, inp: &Pai
                         }
                     }
                 }
-                match Image::from_rgba(w_px as u32, bh as u32, px) {
+                match Image::from_rgba_exact(w_px as u32, bh as u32, px) {
                     Some(img) => {
                         view.minimap.bands.insert(k, (key, img.clone()));
                         img
