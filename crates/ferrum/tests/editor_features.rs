@@ -416,8 +416,8 @@ fn language_server_folding_ranges() {
 fn folding_with_word_wrap() {
     let e = env(json!({ "editor.wordWrap": "wordWrapColumn", "editor.wordWrapColumn": 20 }));
     let f = e.ws.join("a.rs");
-    let text = format!("fn long_header_name_that_wraps(argument_one: u32, argument_two: u32) {{\n    first_body_line_is_long_enough_to_wrap_too();\n    second();\n}}\nafter();\n");
-    std::fs::write(&f, &text).unwrap();
+    let text = "fn long_header_name_that_wraps(argument_one: u32, argument_two: u32) {\n    first_body_line_is_long_enough_to_wrap_too();\n    second();\n}\nafter();\n";
+    std::fs::write(&f, text).unwrap();
     let s = format!("settle\n{}key ctrl+shift+[\n{}key end\nkey end\nkey down\n{}", dump(&e, "open.json"), dump(&e, "folded.json"), dump(&e, "down.json"));
     let (code, err) = run(&e, &s, &[&p(&f)]);
     assert_eq!(code, 0, "{err}");

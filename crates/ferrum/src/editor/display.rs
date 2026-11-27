@@ -309,13 +309,13 @@ impl DisplayMap {
         }
         if len > LONG_WRAP {
             let avail = self.avail();
-            if !self.long.contains_key(&line) {
+            let ll = self.long.entry(line).or_insert_with(|| {
                 let s = buf.line_start(line);
                 let head = buf.slice(s..buf.clip_offset(s + 4096.min(len)));
                 let indent = p.cont_indent(wrap::lead_cols(&head, p.tab));
-                self.long.insert(line, LongLine { breaks: Vec::new(), resume: Some(RowStart::default()), len, indent, tail: Vec::new(), tail_resume: None, edit_end: 0 });
-            }
-            return self.long[&line].rows(avail.saturating_sub(self.long[&line].indent).max(1));
+                LongLine { breaks: Vec::new(), resume: Some(RowStart::default()), len, indent, tail: Vec::new(), tail_resume: None, edit_end: 0 }
+            });
+            return ll.rows(avail.saturating_sub(ll.indent).max(1));
         }
         self.last_cost += len;
         let text = buf.line(line);
@@ -686,9 +686,9 @@ impl DisplayMap {
             let first = self.first_line[i];
             if self.chunks[i].exact {
                 let mut v = self.chunks[i].counts.take().unwrap_or_default();
-                for k in 0..v.len() {
-                    if v[k] == UNKNOWN {
-                        v[k] = self.wrap_count(buf, first + k as u32);
+                for (k, x) in v.iter_mut().enumerate() {
+                    if *x == UNKNOWN {
+                        *x = self.wrap_count(buf, first + k as u32);
                     }
                 }
                 self.chunks[i].counts = (!v.iter().all(|&x| x == 1)).then_some(v);

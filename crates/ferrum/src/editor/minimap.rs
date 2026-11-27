@@ -562,8 +562,8 @@ pub fn paint(view: &mut EditorView, doc: &Document, scene: &mut Scene, inp: &Pai
                 redrawn += 1;
                 let bh = BAND as usize;
                 let mut px = vec![0u8; w_px * bh * 4];
-                for p in px.chunks_exact_mut(4) {
-                    p.copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
+                for p in px.as_chunks_mut::<4>().0 {
+                    *p = [bg[0], bg[1], bg[2], 255];
                 }
                 let mut fill = |x0: usize, x1: usize, y0f: f64, y1f: f64, c: [u8; 4], alpha: f32| {
                     let y0 = ((y0f - py0).round().max(0.0) as usize).min(bh);

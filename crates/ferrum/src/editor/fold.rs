@@ -220,10 +220,10 @@ fn ranges_from_info(info: &[(i32, u8)], offside: bool, max: usize) -> (Vec<FoldR
     for line in (0..n).rev() {
         let (indent, mk) = info[line as usize];
         if indent == -1 {
-            if offside {
-                if let Some(p) = stack.last_mut() {
-                    p.end_above = line;
-                }
+            if offside
+                && let Some(p) = stack.last_mut()
+            {
+                p.end_above = line;
             }
             continue;
         }
