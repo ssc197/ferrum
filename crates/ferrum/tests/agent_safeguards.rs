@@ -114,3 +114,21 @@ fn project_skills_confirmation_and_gate_state_every_setting() {
     assert!(!gate2.contains("Not loaded because of these limits"), "{gate2}");
     assert!(gate2.contains("WebFetch"), "the new rule is listed from the gate's own scan: {gate2}");
 }
+
+/// "Allow Edits This Session" says, like the Always-allow label, that Auto-edit edits
+/// control files too (.git/hooks, .envrc, .claude/settings.json) unless the agent itself asks.
+#[test]
+fn allow_edits_this_session_warns_about_control_files() {
+    let e = claude_env();
+    std::fs::write(
+        e.root.join("bin/claude.json"),
+        json!({"turns": [[{"ask": {"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"te","input":{"file_path": format!("{}/a.txt", e.ws.display()),"old_string":"one","new_string":"b"}}, "id": "r1", "allow": [{"text": "allowed"}], "deny": [{"text": "refused"}]}]]}).to_string(),
+    )
+    .unwrap();
+    let s = format!("{OPEN_CLAUDE}{}wait-for 15000 /agent/cards >= 1\nsettle\n{}", submit("edit it"), dump(&e, "card.json"));
+    ok(&e, &s);
+    let card = &state(&e, "card.json")["agent"]["cards"][0];
+    let note = card["modeNote"].as_str().unwrap_or_default();
+    assert!(card["modeButtons"].to_string().contains("Allow Edits This Session"), "{card}");
+    assert!(note.contains("control files") && note.contains(".envrc") && note.contains(".claude/settings.json"), "{note}");
+}

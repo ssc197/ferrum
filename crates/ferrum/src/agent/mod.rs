@@ -2424,6 +2424,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "notShown": chat::card_shown(wb, c).0, "diffLinesShown": chat::card_shown(wb, c).1,
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
             "modeButtons": modes::card_modes(wb, c).iter().map(|m| m.label()).collect::<Vec<_>>(),
+            "modeNote": modes::card_note(&modes::card_modes(wb, c)),
         })).collect::<Vec<_>>(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
         "attribution": a.attribution.dump(),

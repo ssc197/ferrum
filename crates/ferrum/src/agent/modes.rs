@@ -321,7 +321,10 @@ pub fn card_modes(wb: &Workbench, c: &super::Card) -> Vec<CardMode> {
 pub fn card_note(modes: &[CardMode]) -> Option<String> {
     let mut parts = Vec::new();
     if modes.contains(&CardMode::AllowEdits) {
-        parts.push("\u{201c}Allow Edits This Session\u{201d} allows this edit and switches this chat to Auto-edit: later edits do not ask, commands still ask.");
+        // Ferrum cannot keep control files asking in Auto-edit (whether the CLI still
+        // asks for them there is the CLI's decision, not verified): said plainly, like the
+        // Always-allow label
+        parts.push("\u{201c}Allow Edits This Session\u{201d} allows this edit and switches this chat to Auto-edit: later edits do not ask \u{2014} control files included (.git/hooks, .envrc, .claude/settings.json, editor tasks), unless the agent itself still asks for them; commands still ask. Review lists every change and flags control files.");
     }
     if modes.contains(&CardMode::SwitchToAuto) {
         parts.push("\u{201c}Switch to Auto\u{201d} allows this request once and switches this chat to Claude Code's auto mode: what its safety check judges safe runs without asking.");
