@@ -62,9 +62,23 @@ pub struct ReviewState {
     pub replay_step: Option<usize>,
     /// Files the reverted turn created (still on disk): offered for deletion.
     pub created: Vec<PathBuf>,
+    /// The user's review decisions in this window: (path, "kept (marked reviewed)" /
+    /// "reverted" / "one hunk reverted"); the handoff's Facts list them.
+    pub decisions: Vec<(String, String)>,
     /// Changes from elsewhere under review (a routine's run, a Codex Cloud task):
     /// `crate::routines::review_ext`.
     pub external: Option<crate::routines::review_ext::External>,
+}
+
+impl ReviewState {
+    pub fn decided(&mut self, path: &Path, what: &str) {
+        let p = path.to_string_lossy().into_owned();
+        self.decisions.retain(|(x, _)| *x != p);
+        self.decisions.push((p, what.to_string()));
+        if self.decisions.len() > 500 {
+            self.decisions.remove(0);
+        }
+    }
 }
 
 impl ReviewState {
@@ -217,6 +231,7 @@ pub fn keep_turn_cmd(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
         for h in &f.hunks {
             wb.agent.review.state.mark_reviewed(h.key);
         }
+        wb.agent.review.decided(&f.path, "kept");
     }
     wb.agent.review.last_action = Some(format!("Kept the changes of turn {} ({} files).", c.turn.0, c.review.files.len()));
     wb.agent.review.invalidate();
@@ -258,6 +273,9 @@ pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
                     wb.focus = focus;
                     wb.agent.kept.remove(id);
                 }
+            }
+            for f in &c.review.files {
+                wb.agent.review.decided(&f.path, "reverted (whole turn)");
             }
             let created = created_files(wb, &c.conn, c.turn);
             let msg = format!(
@@ -363,6 +381,7 @@ pub fn revert_file(wb: &mut Workbench, path: &Path) {
     match r {
         Ok(edits) => {
             wb.notify_edit(id, None, &edits, EditOrigin::Command);
+            wb.agent.review.decided(path, "reverted");
             wb.agent.review.last_action = Some(format!("Reverted the turn's changes to {name} (the disk keeps them until you save)."));
         }
         Err(e) => wb.agent.review.last_action = Some(format!("{name} cannot be reverted alone: {e}. Nothing was changed.")),
@@ -383,6 +402,9 @@ pub fn revert_hunk(wb: &mut Workbench, path: &Path, key: HunkKey) {
     let end = if h.new_lines.end >= max { b.len_bytes() } else { b.line_start(h.new_lines.end as u32) };
     let version = b.version();
     let r = wb.apply_edits(id, &[(start..end, h.old_text.clone())], EditOrigin::Command, Some(version), UndoGroup::Separate);
+    if r.is_ok() {
+        wb.agent.review.decided(path, "one hunk reverted");
+    }
     wb.agent.review.last_action = Some(match r {
         Ok(_) => "Reverted one hunk (the disk keeps it until you save).".into(),
         Err(e) => format!("The hunk could not be reverted: {e:?}"),

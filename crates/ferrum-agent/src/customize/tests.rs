@@ -59,7 +59,12 @@ fn every_scope_and_state() {
     assert_eq!(by(&inv, Section::Skills, Scope::User, "pdf").description, "Fill PDF forms");
     assert!(matches!(st(by(&inv, Section::Skills, Scope::Project, "release")), State::Error(e) if e.contains("description")));
     assert_eq!(st(by(&inv, Section::Commands, Scope::Project, "review")), State::Off(OFF_PROJECT_DIRS.into()), "verified: not loaded with --setting-sources user");
-    assert_eq!(st(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md")), State::Off(OFF_PROJECT_MEMORY.into()));
+    // "Load this project's instructions" is on by default in a trusted folder: Ferrum
+    // passes them (Claude Code would not read them under --setting-sources user)
+    assert_eq!(st(by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md")), State::Active);
+    let off = LaunchCtx { instructions_off: true, ..ctx.clone() };
+    assert_eq!(state_of(&inv, by(&inv, Section::Instructions, Scope::Project, "CLAUDE.md"), &off), State::Disabled(OFF_INSTRUCTIONS.into()));
+    assert!(matches!(st(by(&inv, Section::Instructions, Scope::Project, "@missing.md")), State::Error(e) if e.contains("does not exist")));
     assert!(!inv.items.iter().any(|i| matches!(st(i), State::Maybe(_))), "nothing is left as May load");
     assert_eq!(by(&inv, Section::Commands, Scope::Project, "git:sync").description, "Sync with upstream");
     assert_eq!(by(&inv, Section::Subagents, Scope::Project, "tester").detail, "model: haiku");
@@ -154,4 +159,25 @@ fn no_link_is_followed_out_of_the_project() {
         assert!(!inv.items.iter().any(|i| i.name == "x"));
         assert!(inv.problems.iter().any(|(p, w)| p.ends_with(".mcp.json") && w.contains("link")));
     }
+}
+
+#[test]
+fn the_project_source_loads_project_skills_and_keeps_hooks_off() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let inv = scan(Some(&root), Some(&homes));
+    let off = LaunchCtx { trusted: true, ..Default::default() };
+    let on = LaunchCtx { project_skills: true, ..off.clone() };
+    let cmd = by(&inv, Section::Commands, Scope::Project, "review");
+    assert_eq!(state_of(&inv, cmd, &off), State::Off(OFF_PROJECT_DIRS.into()));
+    assert_eq!(state_of(&inv, cmd, &on), State::Active);
+    assert_eq!(state_of(&inv, by(&inv, Section::Hooks, Scope::Project, "PreToolUse (Bash)"), &on), State::Off(OFF_HOOKS_PROJECT_SOURCE.into()));
+    assert_eq!(control::claude_launch_settings(&inv, &on)["disableAllHooks"], json!(true));
+    // the master switch and Restricted Mode win
+    assert!(!LaunchCtx { project_off: true, ..on.clone() }.loads_project_skills());
+    assert!(!LaunchCtx { trusted: false, ..on.clone() }.loads_project_skills());
+    let fx = settings_effects(&json!({"permissions": {"allow": ["Bash(npm test)"], "defaultMode": "acceptEdits"}, "env": {"FOO": "bar", "API_TOKEN": "x"}, "hooks": {}, "model": "opus"}));
+    assert!(fx.contains(&"allows Bash(npm test)".to_string()) && fx.contains(&"sets env FOO=bar".to_string()) && fx.contains(&"sets model = \"opus\"".to_string()), "{fx:?}");
+    assert!(fx.contains(&"sets env API_TOKEN=\u{2022}\u{2022}\u{2022}\u{2022}".to_string()) && fx.contains(&"sets permissions.defaultMode = \"acceptEdits\"".to_string()), "{fx:?}");
+    assert!(!fx.iter().any(|x| x.contains("hooks")));
 }

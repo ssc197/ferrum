@@ -129,7 +129,8 @@ fn view_lists_every_scope_with_states(remote: bool) {
     // settled from Claude Code's own code (2.1.332): not loaded with --setting-sources user
     assert_eq!(item(&st, "claude:project:commands:review")["state"], "off");
     assert_eq!(item(&st, "claude:project:subagents:tester")["state"], "off");
-    assert_eq!(item(&st, "claude:project:instructions:CLAUDE.md")["state"], "off");
+    // ... but Ferrum loads the project's instructions itself (on by default when trusted)
+    assert_eq!(item(&st, "claude:project:instructions:CLAUDE.md")["state"], "active");
     assert!(!items(&st).iter().any(|i| i["state"] == "maybe"), "nothing is May load any more");
     assert_eq!(item(&st, "claude:project:hooks:PreToolUse (Bash)")["state"], "off");
     assert_eq!(item(&st, "claude:user:plugins:caveman@caveman")["state"], "active");

@@ -136,7 +136,11 @@ pub fn claude_launch_settings(inv: &Inventory, ctx: &LaunchCtx) -> Value {
     let mut doc = Map::new();
     let plan = hook_plan(inv, ctx);
     if !ctx.claude_project_settings {
-        if plan.lift {
+        // the project's setting source is loaded for its skills: every hook stays off at the
+        // flag level (a lifted `disableAllHooks` would merge the project's own hooks too)
+        if ctx.loads_project_skills() {
+            doc.insert("disableAllHooks".into(), json!(true));
+        } else if plan.lift {
             let mut hooks: Map<String, Value> = Map::new();
             for it in claude_hooks(inv).filter(|i| plan.project.contains(&i.key())) {
                 let Some((event, matcher, hook)) = hook_parts(it) else { continue };

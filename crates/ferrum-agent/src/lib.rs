@@ -34,6 +34,7 @@ pub mod customize;
 pub mod diff;
 pub mod follow;
 pub mod glob;
+pub mod handoff;
 pub mod history;
 pub mod host;
 pub mod hostops;

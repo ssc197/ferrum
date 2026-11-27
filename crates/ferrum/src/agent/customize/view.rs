@@ -64,6 +64,10 @@ enum Hit {
     MoreActions,
     /// This folder's master switch (all project customizations).
     ProjectSwitch,
+    /// This folder's "Load this project's instructions".
+    InstructionsSwitch,
+    /// This folder's "Load this project's skills, commands and subagents".
+    SkillsSwitch,
     FormAgent,
     FormTest,
     FormSave,
@@ -290,7 +294,8 @@ impl CustomView {
 
     /// Rows with an inline ON / OFF switch (everything Ferrum can switch).
     fn has_switch(it: &Item) -> bool {
-        it.agent == Agent::Claude && !it.marketplace && it.section != Section::Instructions
+        // instructions: the project's files (the folder's switch); the user's own have none
+        it.agent == Agent::Claude && !it.marketplace && (it.section != Section::Instructions || (it.scope != Scope::User && !it.name.starts_with('@')))
     }
 
     /// Enable / Disable entries (VS Code's Extensions view: Enable, Enable (Workspace), ...).
@@ -570,6 +575,27 @@ impl SidebarView for CustomView {
             paint_switch(scene, &th, sw, on, self.hover == Some(Hit::ProjectSwitch));
             self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::ProjectSwitch));
             y = lr.bottom() + m.px(4.0);
+            // "Load this project's instructions" (Claude Code with the safe launch)
+            let ctx = super::launch_ctx(wb);
+            if !ctx.claude_project_settings {
+                let on = ctx.loads_project_instructions();
+                let lr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(20.0));
+                let text = "Load this project's instructions (CLAUDE.md, rules) \u{2014} without its settings, hooks or MCP servers";
+                shape_clip(scene, cx, text, m.ui_small, th.desc_fg, Point::new(lr.x, lr.y), lr.w - m.px(40.0), lr.h);
+                let sw = Rect::new(lr.right() - m.px(30.0), lr.y + (lr.h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
+                paint_switch(scene, &th, sw, on, self.hover == Some(Hit::InstructionsSwitch));
+                self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::InstructionsSwitch));
+                y = lr.bottom() + m.px(4.0);
+                // "Load this project's skills, commands and subagents" (the project setting source)
+                let on = ctx.loads_project_skills();
+                let lr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(20.0));
+                let text = "Load this project's skills, commands and subagents (also its settings; hooks and MCP stay off)";
+                shape_clip(scene, cx, text, m.ui_small, th.desc_fg, Point::new(lr.x, lr.y), lr.w - m.px(40.0), lr.h);
+                let sw = Rect::new(lr.right() - m.px(30.0), lr.y + (lr.h - m.px(14.0)) * 0.5, m.px(28.0), m.px(14.0));
+                paint_switch(scene, &th, sw, on, self.hover == Some(Hit::SkillsSwitch));
+                self.hits.push((Rect::new(sw.x - m.px(3.0), sw.y - m.px(3.0), sw.w + m.px(6.0), sw.h + m.px(6.0)), Hit::SkillsSwitch));
+                y = lr.bottom() + m.px(4.0);
+            }
         }
         // ---- Restricted Mode
         let restricted = wb.workspace.is_some() && !wb.is_trusted();
@@ -763,6 +789,9 @@ impl SidebarView for CustomView {
                             };
                         } else if !matches!(stt, State::Active) {
                             tag = stt.label().to_string();
+                        } else if it.section == Section::Instructions {
+                            // instruction files: say WHO reads them
+                            tag = if it.agent == Agent::Codex { "Read by Codex".into() } else if it.scope == Scope::User { "Loaded".into() } else { "Loaded by Ferrum".into() };
                         }
                         let scope = format!("{}{}", if it.agent == Agent::Codex { "Codex · " } else { "" }, if it.marketplace { "Marketplace" } else { it.scope.name() });
                         let sw = cx.text().shape(&scope, FontId::UI, m.ui_small, th.desc_fg).width();
@@ -1009,6 +1038,14 @@ impl CustomView {
             Hit::ProjectSwitch => {
                 let off = super::launch_ctx(wb).project_off;
                 wb.run_command(cx, if off { "agentCustomizations.projectOn" } else { "agentCustomizations.projectOff" }, &json!({}));
+            }
+            Hit::SkillsSwitch => {
+                let on = super::launch_ctx(wb).project_skills;
+                wb.run_command(cx, if on { "agentCustomizations.projectSkillsOff" } else { "agentCustomizations.projectSkillsOn" }, &json!({}));
+            }
+            Hit::InstructionsSwitch => {
+                let off = super::launch_ctx(wb).instructions_off;
+                wb.run_command(cx, if off { "agentCustomizations.instructionsOn" } else { "agentCustomizations.instructionsOff" }, &json!({}));
             }
             Hit::Toggle(r) => {
                 if let Some((it, _)) = self.row_item(wb, r) {

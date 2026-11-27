@@ -186,6 +186,22 @@ Choices are the USER setting `ferrum.agent.mcp` (`enabled`, `disabled`, `userHoo
 `folders.<folder>`), part of the project-configuration gate's key; a master switch turns
 off all project customizations of a folder. Restricted Mode: read-only, no process.
 Output channels "Agent Customizations" and "Agent Plugins" show every command line.
+"Load this project's instructions (CLAUDE.md, rules) — without its settings, hooks or MCP
+servers" (a switch under the master switch, on by default in a trusted folder; off:
+`folders.<folder>.noInstructions`): Ferrum assembles the folder's `CLAUDE.md`,
+`.claude/CLAUDE.md`, `.claude/rules/**/*.md`, `CLAUDE.local.md` and their `@imports`
+inside the folder and passes them with `--append-system-prompt-file` (a private file),
+because the safe launch's `--setting-sources user` keeps Claude Code from reading them;
+the gate dialog says "Loads: CLAUDE.md (instructions)". Codex reads `AGENTS.md` itself.
+
+chat header shows the context meter (used / window and %, as the agent reported it at the
+end of a turn). "Start Fresh with Handoff" (title action, `workbench.action.chat.handoff`)
+asks the agent ONE notes request in Plan / Read-only mode at a turn boundary, writes a
+Markdown document (Facts from Ferrum's records + the agent's Notes, at most 300 words,
+secrets masked) into Ferrum's state folder (0600) and opens it; Continue in New Session
+sends it as the first message of a new chat; the old chat stays read-only in the history.
+User settings `ferrum.agent.handoff.auto` (off | 30-95: offer it at that percentage) and
+`ferrum.agent.handoff.confirm` (default true; false starts it without asking).
 
 chat's clock icon) lists the folder's past chats from Claude Code's own store
 (`ferrum_agent::history::claude`, bounded, read-only), Codex's `thread/list` (while Codex

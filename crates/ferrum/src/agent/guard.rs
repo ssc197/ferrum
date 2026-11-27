@@ -440,6 +440,14 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             summary.bullets.push((l, crate::modal::Tone::Normal));
         }
     }
+    if matches!(family, Family::ClaudeBridge { limits: true })
+        && let Some(l) = super::customize::instructions_line(wb)
+    {
+        summary.details.push(crate::modal::DetailRow::para(l.clone()));
+        if summary.bullets.len() < 3 {
+            summary.bullets.push((l, crate::modal::Tone::Normal));
+        }
+    }
     if !program.is_empty() {
         summary.details.push(crate::modal::DetailRow::para(program.clone()));
     }

@@ -356,6 +356,10 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
         if cur.as_ref().is_some_and(|(a, i)| *a == s.agent && *i == s.id) {
             desc.push("current".into());
         }
+        // a chat of this window that was handed off: it opens read-only (`handoff.rs`)
+        if let Some(h) = super::handoff::handed_off(wb, &s.agent, &s.id) {
+            desc.push(format!("handed off at {}", h.at));
+        }
         let label = ferrum_agent::policy::reveal(if s.title.is_empty() { "(untitled chat)" } else { &s.title });
         let description = desc.join(" \u{00b7} ");
         let first = group != last_group;

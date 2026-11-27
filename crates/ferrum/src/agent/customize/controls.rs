@@ -65,7 +65,7 @@ pub fn apply_live(wb: &mut Workbench, what: Live) -> usize {
     n
 }
 
-fn next_start_note(wb: &mut Workbench, what: &str) {
+pub(super) fn next_start_note(wb: &mut Workbench, what: &str) {
     // from a row's switch: the row says it (no toast)
     if let Some(k) = wb.agent.custom.progress.note_for.clone() {
         super::progress::note(wb, &k, "Applies when the agent next starts");
@@ -113,8 +113,22 @@ pub fn switch(wb: &mut Workbench, it: &Item, on: bool, here: bool) {
                 _ => "--settings skillOverrides.<name> = \"off\"",
             };
             out(OUTPUT, &format!("  Claude Code gets it through Ferrum's launch: {launched}"));
-            if it.scope != Scope::User && !launch_ctx(wb).claude_project_settings && it.section != Section::Mcp {
-                wb.notify(Level::Info, &format!("{} {}", it.name, "is a project item: Ferrum's safe launch does not load it anyway. Your choice is kept for when project settings are loaded."));
+            let ctx = launch_ctx(wb);
+            if it.scope != Scope::User && !ctx.claude_project_settings && !ctx.loads_project_skills() && it.section != Section::Mcp {
+                // the item itself is on again; the folder's switch decides whether it loads
+                let msg = format!(
+                    "{} is a project {}: it loads once \"Load this project's skills, commands and subagents\" is on for this folder (the switch at the top of Agent Customizations). {}",
+                    it.name,
+                    match it.section { Section::Commands => "command", Section::Subagents => "subagent", _ => "skill" },
+                    if on { "Your item is ready to load." } else { "It stays off when the switch is on." }
+                );
+                wb.toasts.push_keyed(
+                    "agentCustomizations.projectSkills",
+                    Level::Info,
+                    &msg,
+                    vec![crate::notify::ToastAction::new("Load This Project's Skills...", "agentCustomizations.projectSkillsOn", json!({}))],
+                    false,
+                );
                 return;
             }
             let n = match it.section {
@@ -160,9 +174,11 @@ pub fn switch(wb: &mut Workbench, it: &Item, on: bool, here: bool) {
                 set_hook(wb, it, false);
             }
         }
+        // the project's files: the folder's "Load this project's instructions" (all of them)
+        (Agent::Claude, Section::Instructions) if it.scope != Scope::User => super::set_instructions(wb, on),
         (_, Section::Instructions) => wb.notify(
             Level::Info,
-            "Claude Code has no switch for a single instruction file (only --bare / --safe-mode, which turn off much more). Edit or rename the file to change what it says; Ferrum's safe launch already keeps the project's CLAUDE.md out.",
+            "Claude Code has no switch for a single instruction file of your own (only --bare / --safe-mode, which turn off much more). Edit or rename the file to change what it says. The project's files load with \"Load this project's instructions\".",
         ),
     }
 }
@@ -641,6 +657,8 @@ pub fn title_menu(wb: &Workbench) -> Vec<crate::menu::MenuEntry> {
     if wb.workspace.is_some() {
         v.push(MenuEntry::Separator);
         v.push(if off { MenuEntry::item("Turn On Project Customizations", "agentCustomizations.projectOn") } else { MenuEntry::item("Turn Off All Project Customizations", "agentCustomizations.projectOff") });
+        v.push(if launch_ctx(wb).instructions_off { MenuEntry::item("Load This Project's Instructions (CLAUDE.md, rules)", "agentCustomizations.instructionsOn") } else { MenuEntry::item("Do Not Load This Project's Instructions", "agentCustomizations.instructionsOff") });
+        v.push(if launch_ctx(wb).project_skills { MenuEntry::item("Do Not Load This Project's Skills, Commands and Subagents", "agentCustomizations.projectSkillsOff") } else { MenuEntry::item("Load This Project's Skills, Commands and Subagents...", "agentCustomizations.projectSkillsOn") });
         v.push(MenuEntry::item("Reset Ferrum's Choices for This Folder", "agentCustomizations.resetFolder"));
     }
     v.push(MenuEntry::Separator);
@@ -699,6 +717,12 @@ pub fn install(wb: &mut Workbench) {
     c.register(Command::new("agentCustomizations.checkUpdates", "Check for Plugin Updates", |wb, _cx, _| check_updates(wb)).category(cat));
     c.register(Command::new("agentCustomizations.projectOff", "Turn Off All Project Customizations", |wb, _cx, _| set_project_off(wb, true)).category(cat));
     c.register(Command::new("agentCustomizations.projectOn", "Turn On Project Customizations", |wb, _cx, _| set_project_off(wb, false)).category(cat));
+    c.register(
+        Command::new("agentCustomizations.projectSkillsOn", "Load This Project's Skills, Commands and Subagents...", |wb, _cx, _| super::set_project_skills(wb, true, false)).category(cat),
+    );
+    c.register(Command::new("agentCustomizations.projectSkillsOff", "Do Not Load This Project's Skills, Commands and Subagents", |wb, _cx, _| super::set_project_skills(wb, false, false)).category(cat));
+    c.register(Command::new("agentCustomizations.instructionsOn", "Load This Project's Instructions (CLAUDE.md, rules)", |wb, _cx, _| super::set_instructions(wb, true)).category(cat));
+    c.register(Command::new("agentCustomizations.instructionsOff", "Do Not Load This Project's Instructions", |wb, _cx, _| super::set_instructions(wb, false)).category(cat));
     c.register(Command::new("agentCustomizations.resetFolder", "Reset Ferrum's Choices for This Folder", |wb, _cx, a| reset_folder(wb, a.get("confirmed").and_then(Value::as_bool) == Some(true))).category(cat));
     c.register(
         Command::new("agentCustomizations.moreActions", "More Actions...", |wb, _cx, a| {

@@ -44,6 +44,10 @@ use crate::workbench::{OpenOptions, Workbench};
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     NewChat,
+    /// "Start Fresh with Handoff" (title action).
+    Handoff,
+    /// A handed-off chat's banner: open its document.
+    OpenHandoff(PathBuf),
     History,
     Follow,
     Review,
@@ -128,6 +132,8 @@ const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
 type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
 
 pub struct ChatView {
+    /// The context meter as painted: (used, window, %).
+    meter: Option<(u64, u64, u64)>,
     input: TextArea,
     /// `/` suggestions (slash commands and skills).
     slash: super::customize::slash::Slash,
@@ -193,6 +199,7 @@ impl ChatView {
         let mut input = TextArea::new();
         input.max_lines = 10;
         ChatView {
+            meter: None,
             input,
             scroll: 0.0,
             stick_bottom: true,
@@ -715,6 +722,48 @@ impl SidebarView for ChatView {
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::History, false, |s, r, c| icons::draw(s, Icon::History, r, c));
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+        // "Start Fresh with Handoff": a page with an arrow out of it
+        let has_session = wb.agent.current().is_some();
+        if has_session {
+            x -= b + m.px(2.0);
+            self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Handoff, wb.agent.handoff.job.is_some(), |s, r, c| {
+                let (l, t, w, h) = (r.x + r.w * 0.22, r.y + r.h * 0.2, r.w * 0.4, r.h * 0.6);
+                s.line(Point::new(l, t), Point::new(l + w, t), 1.2, c);
+                s.line(Point::new(l, t), Point::new(l, t + h), 1.2, c);
+                s.line(Point::new(l, t + h), Point::new(l + w, t + h), 1.2, c);
+                let (ax, ay) = (l + w * 0.45, t + h * 0.5);
+                s.line(Point::new(ax, ay), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
+                s.line(Point::new(r.x + r.w * 0.68, ay - h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
+                s.line(Point::new(r.x + r.w * 0.68, ay + h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
+            });
+        }
+        // the context meter: used / window as the agent last reported it (no polling)
+        if let Some((used, size)) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0) {
+            let pct = used * 100 / size;
+            let k = |n: u64| if n >= 10_000 { format!("{}k", n / 1000) } else { n.to_string() };
+            let label = format!("{pct}% \u{00b7} {}/{}", k(used), k(size));
+            let warn = wb.agent.settings.handoff_auto.is_some_and(|t| pct >= t) || pct >= 90;
+            let col = if warn { th.warning_icon } else { th.desc_fg };
+            let right = x - m.px(6.0);
+            let left = review_tab.right() + m.px(8.0);
+            let mut bar_w = m.px(36.0);
+            let mut l = shape(cx, &label, m.ui_small, col);
+            // a narrow view: the percentage alone (the full numbers are in the toolbar line)
+            if right - left <= l.width() + bar_w + m.px(6.0) {
+                l = shape(cx, &format!("{pct}%"), m.ui_small, col);
+                bar_w = m.px(24.0);
+            }
+            if right - left > l.width() + bar_w + m.px(6.0) {
+                let lx = right - l.width();
+                scene.draw_text_line(&l, Point::new(lx, title.y), title.h);
+                let br = Rect::new(lx - bar_w - m.px(6.0), title.y + title.h * 0.5 - m.px(2.0), bar_w, m.px(4.0));
+                scene.fill_rounded(br, 2.0, th.desc_fg.fade(0.25));
+                scene.fill_rounded(Rect::new(br.x, br.y, br.w * (pct.min(100) as f32 / 100.0), br.h), 2.0, if warn { th.warning_icon } else { th.focus_border });
+            }
+            self.meter = Some((used, size, pct));
+        } else {
+            self.meter = None;
+        }
 
         // ---- the welcome (no agent chosen yet, or the chosen one cannot be used): the whole
         // view, no input box
@@ -876,6 +925,19 @@ impl SidebarView for ChatView {
             }
         }
         let mut bottom = input_box.y - m.px(6.0);
+
+        // ---- a handed-off chat: read-only, with its document
+        if let Some(h) = wb.agent.current().and_then(|(c, _, s)| super::handoff::handed_off(wb, &c.id, s)) {
+            let h_ = m.px(24.0);
+            let row = Rect::new(rect.x + pad * 0.66, bottom - h_, rect.w - pad * 1.33, h_);
+            let k = self.push(row, Act::OpenHandoff(h.doc.clone()));
+            scene.fill_rounded(row, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.45 } else { 0.25 }));
+            let l = shape(cx, &format!("Handed off at {} \u{2014} open the handoff document (this chat is read-only)", h.at), m.ui_small, th.fg);
+            scene.push_clip(row);
+            scene.draw_text_line(&l, Point::new(row.x + m.px(8.0), row.y), row.h);
+            scene.pop_clip();
+            bottom = row.y - m.px(4.0);
+        }
 
         // ---- run control (while a turn runs)
         if running {
@@ -1388,6 +1450,12 @@ impl ChatView {
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             Act::NewChat => super::new_chat(wb, cx),
+            Act::Handoff => {
+                wb.run_command(cx, "workbench.action.chat.handoff", &serde_json::json!({}));
+            }
+            Act::OpenHandoff(p) => {
+                wb.open_file(cx, &p, OpenOptions::default());
+            }
             Act::History => show_history(wb, cx),
             Act::Follow => super::follow::toggle(wb, cx),
             Act::Review | Act::ReviewTab => super::review::open_last(wb, cx),
@@ -1470,6 +1538,7 @@ impl ChatView {
             "history": self.history.len(),
             "welcome": welcome.map(|s| s.name()),
             "inputShown": welcome.is_none(),
+            "meter": self.meter.map(|(u, s, p)| json!({"used": u, "size": s, "percent": p})),
         });
     }
 

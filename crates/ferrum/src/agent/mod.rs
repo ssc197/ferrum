@@ -17,6 +17,7 @@ pub mod customize;
 pub mod follow;
 pub mod perf;
 pub mod guard;
+pub mod handoff;
 pub mod history;
 pub mod host;
 pub mod hostfs;
@@ -261,6 +262,12 @@ pub struct AgentService {
     pub remote_error: Option<String>,
     /// The Agent Customizations view (`customize`).
     pub custom: customize::Custom,
+    /// Context handoff (`handoff.rs`).
+    pub handoff: handoff::Handoff,
+    /// The chat's mode before a handoff's notes request switched it (the Facts state it).
+    pub handoff_prev_mode: Option<String>,
+    /// The agent refused the handoff's read-only mode: (conn, session), handled on the wake.
+    pub handoff_failed_mode: Option<(String, String)>,
     /// Chat history: past chats of the folder, the one reopened, Ferrum's index (`history`).
     pub history: history::History,
 }
@@ -390,6 +397,9 @@ impl Default for AgentService {
             remote: None,
             remote_error: None,
             custom: Default::default(),
+            handoff: Default::default(),
+            handoff_prev_mode: None,
+            handoff_failed_mode: None,
             history: Default::default(),
         }
     }
@@ -439,6 +449,7 @@ pub fn install(wb: &mut Workbench) {
     wb.file_decorations.insert(0, Box::new(follow::AgentFileDecorations::new(wb.agent.decor.clone())));
     wb.add_extension(Box::new(follow::AgentDecorations::new(wb.agent.decor.clone())));
     register_commands(wb);
+    handoff::register(wb);
     history::register(wb);
     customize::install(wb);
 }
@@ -709,12 +720,16 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             };
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
-            let opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            let mut opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            // "Load this project's skills, commands and subagents" (per folder): the project
+            // setting source too (MCP strict and hooks off stay)
+            opts.claude.limits.project_source = opts.claude.limits.user_settings_only && customize::launch_ctx(wb).loads_project_skills();
             // the MCP servers of each `claude`: the user's own and the project servers they
             // turned on, computed from a fresh scan right before it starts (`customize`)
             if matches!(bridge, ferrum_agent::bridge::BridgeKind::Claude) {
                 opts.claude.mcp.set_source(customize::mcp_source(wb));
                 opts.claude.settings.set_source(customize::settings_source(wb));
+                opts.claude.instructions.set_source(customize::instructions_source(wb));
             }
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
         }
@@ -1061,6 +1076,12 @@ pub fn submit_how(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachment
     let id = wb.agent.selected.clone();
     if text.trim().is_empty() {
         return Ok(());
+    }
+    // a chat that was handed off is read-only (it stays in the history)
+    if let Some((c, _, s)) = wb.agent.current()
+        && let Some(h) = handoff::handed_off(wb, &c.id, s)
+    {
+        return Err(format!("This chat was handed off at {}: it is read-only. Continue in the new chat (New Chat).", h.at));
     }
     if send::busy(wb, &id) {
         send::enqueue(wb, send::Message { agent: id.clone(), text: text.to_string(), blocks, attachments });
@@ -1477,6 +1498,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         }
         scan_activity(wb, &id);
     }
+    if !wb.agent.conns.is_empty() {
+        handoff::on_wake(wb, cx);
+    }
     guard::poll_gate(wb);
     if let Some(ms) = guard::poll_scans(wb)
         && !wb.timers.list.iter().any(|t| t.1 == TIMER_WORK)
@@ -1885,6 +1909,9 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
             RuntimeEvent::Steered { key, .. } => send::steered(wb, key, Ok(())),
             RuntimeEvent::SteerFailed { key, error, .. } => send::steered(wb, key, Err(error)),
             RuntimeEvent::UserModeFailed { session, mode, .. } => {
+                if wb.agent.handoff.job.as_ref().is_some_and(|j| j.conn == id && j.session == session) {
+                    wb.agent.handoff_failed_mode = Some((id.to_string(), session.clone()));
+                }
                 if let Some(c) = wb.agent.conns.get_mut(id)
                     && c.session.as_deref() == Some(session.as_str())
                     && c.release_held.as_deref() == Some(mode.as_str())
@@ -2382,6 +2409,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "detecting": a.detect_rx.is_some(),
         "detectRuns": a.detect_runs,
         "conns": conns,
+        "handoff": handoff::state(wb),
         "cards": a.cards.values().map(|c| json!({
             "id": c.prompt.id.0, "conn": c.conn, "session": c.session, "expanded": c.expanded, "title": c.prompt.title, "facts": c.prompt.facts, "claims": c.prompt.claims,
             "options": c.prompt.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(),

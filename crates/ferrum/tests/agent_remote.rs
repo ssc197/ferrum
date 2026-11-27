@@ -25,6 +25,8 @@ mod agent_env;
 mod attach_suite;
 #[path = "agent_queue.rs"]
 mod queue_suite;
+#[path = "agent_handoff.rs"]
+mod handoff_suite;
 #[path = "agent_auto_mode.rs"]
 mod auto_mode_suite;
 #[path = "agent_ask.rs"]
