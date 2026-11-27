@@ -150,7 +150,7 @@ pub fn default_settings() -> Value {
             "**/node_modules": true, "**/bower_components": true, "**/*.code-search": true
         },
         "search.useIgnoreFiles": true,
-        "workbench.colorTheme": "Default Dark Modern",
+        "workbench.colorTheme": "Ferrum",
         "workbench.iconTheme": null,
         "workbench.sideBar.location": "left",
         "explorer.confirmDelete": true,
@@ -908,7 +908,7 @@ mod tests {
         assert_eq!(s.auto_save(), "afterDelay");
         assert_eq!(s.word_wrap(), "off");
         assert!(s.minimap_enabled());
-        assert_eq!(s.color_theme(), "Default Dark Modern");
+        assert_eq!(s.color_theme(), "Ferrum");
         assert_eq!(s.terminal_shell(), None);
         let ex = s.files_exclude();
         assert!(ex.contains(&"**/target".to_string()) && !ex.contains(&"**/.git".to_string()));
@@ -1027,7 +1027,7 @@ mod tests {
         assert!(format!("{err:#}").contains("fix the file"));
         assert_eq!(fs::read_to_string(&user).unwrap(), broken);
         // The in-memory view must not have been mutated either.
-        assert_eq!(s.color_theme(), "Default Dark Modern");
+        assert_eq!(s.color_theme(), "Ferrum");
     }
 
     #[test]

@@ -390,7 +390,7 @@ pub fn list_themes() -> Vec<ThemeEntry> {
 }
 
 /// Load a theme by its display name. VS Code's default theme names map to the
-/// built-in Ferrum themes. Unknown names fall back to Ferrum Dark.
+/// built-in Ferrum themes. Unknown names fall back to the default "Ferrum" theme.
 /// Load a theme file from the user theme directory through `safe_read` (regular files
 /// within the size cap; includes resolved relative to the theme's directory and read the
 /// same way).
@@ -417,9 +417,11 @@ pub fn load_theme(name: &str) -> Theme {
             }
         }
     }
+    // VS Code's default dark theme names (and any unknown dark name) map to the default
+    // "Ferrum" theme; light names to Ferrum Light. "Ferrum Dark" stays available by name.
     if name.to_ascii_lowercase().contains("light") {
         Theme::ferrum_light()
     } else {
-        Theme::ferrum_dark()
+        Theme::ferrum()
     }
 }
