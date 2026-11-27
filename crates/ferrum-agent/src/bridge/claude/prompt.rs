@@ -8,6 +8,35 @@ pub const MAX_PROMPT_BYTES: usize = 16 << 20;
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// `file:///a/b%20c` → `/a/b c` (other URIs are returned as they are).
+/// A file reference as Claude Code reads `@` mentions in a user message (2.1.332, from its
+/// strings): `@path` is one token up to the next whitespace; `@"path"` (after whitespace or
+/// the start) is one token up to the next `"`; and EVERY `@` after whitespace starts a
+/// token of its own, inside quotes too. So: a name without whitespace is `@path`; a name
+/// with spaces or tabs is quoted; a name that would break out of its token or add a line —
+/// a quote, an `@` after whitespace, a line break or other control / line-separator
+/// character — is refused (`Err` says why, for the user).
+pub fn mention(path: &str) -> Result<String, String> {
+    let bad = path.chars().find(|c| c.is_control() || matches!(*c, '\u{2028}' | '\u{2029}' | '\u{0085}' | '"'));
+    if let Some(c) = bad {
+        return Err(format!("its name contains {} (Claude Code would read the rest of the name as more of your message)", if c == '"' { "a quotation mark".to_string() } else { format!("the hidden character {}", crate::policy::reveal(c.encode_utf8(&mut [0; 4]))) }));
+    }
+    let ws = |c: char| c.is_whitespace();
+    let chars: Vec<char> = path.chars().collect();
+    if chars.windows(2).any(|w| ws(w[0]) && w[1] == '@') {
+        return Err("its name has an `@` after a space (Claude Code would read it as another file reference)".into());
+    }
+    if path.is_empty() {
+        return Err("it has no name".into());
+    }
+    Ok(if chars.iter().any(|c| ws(*c)) { format!("@\"{path}\"") } else { format!("@{path}") })
+}
+
+/// [`mention`], or a one-line note that the file was not referenced (without its name: the
+/// name is what could not be sent).
+fn mention_or_note(path: &str) -> String {
+    mention(path).unwrap_or_else(|why| format!("[an attached file was not referenced: {why}]"))
+}
+
 pub fn uri_to_path(uri: &str) -> String {
     let Some(rest) = uri.strip_prefix("file://") else { return uri.to_string() };
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -78,7 +107,7 @@ pub fn to_claude_content(prompt: &[Value]) -> Vec<Value> {
             "audio" => json!({ "type": "text", "text": "[an audio clip was attached but cannot be sent]" }),
             "resource_link" => {
                 let uri = b.get("uri").and_then(Value::as_str).unwrap_or("");
-                json!({ "type": "text", "text": format!("@{}", uri_to_path(uri)) })
+                json!({ "type": "text", "text": mention_or_note(&uri_to_path(uri)) })
             }
             "resource" => {
                 let r = b.get("resource").cloned().unwrap_or(Value::Null);
@@ -87,9 +116,10 @@ pub fn to_claude_content(prompt: &[Value]) -> Vec<Value> {
                     Some(t) => {
                         let f = fence(t);
                         let nl = if t.ends_with('\n') { "" } else { "\n" };
-                        json!({ "type": "text", "text": format!("Contents of {path}:\n{f}\n{t}{nl}{f}") })
+                        // the name on one line, hidden characters revealed
+                        json!({ "type": "text", "text": format!("Contents of {}:\n{f}\n{t}{nl}{f}", crate::policy::reveal(&path)) })
                     }
-                    None => json!({ "type": "text", "text": format!("@{path}") }),
+                    None => json!({ "type": "text", "text": mention_or_note(&path) }),
                 }
             }
             other => json!({ "type": "text", "text": format!("[an attachment of type {} was not sent]", other.chars().take(40).collect::<String>()) }),

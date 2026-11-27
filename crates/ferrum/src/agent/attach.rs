@@ -144,6 +144,10 @@ pub fn dropped(wb: &Workbench, p: &Path) -> Result<Attachment, String> {
         (p.to_path_buf(), p.to_path_buf())
     };
     let name = name_of(&spelled);
+    // a name that would break out of its `@` reference or add lines to the message
+    if let Err(why) = ferrum_agent::bridge::claude::prompt::mention(&agent_path.to_string_lossy()) {
+        return Err(format!("{} was not attached: {why}. Rename it to attach it.", ferrum_agent::policy::reveal(&name)));
+    }
     // an image file: its bytes, read here
     if let Some(mime) = image_mime(&agent_path) {
         if let Some(why) = refused(wb, &agent_path) {
