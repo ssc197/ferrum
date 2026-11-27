@@ -1449,10 +1449,9 @@ fn caret_point(wb: &Workbench) -> Option<Point> {
     let (d, v) = wb.active_doc_view()?;
     let head = v.sels.primary().head;
     let row = d.buffer.row_of(head);
-    let l = v.lines.iter().find(|l| l.row == row)?;
-    let x = v.geo.text.x - v.scroll_x + l.x_of(head - l.line_start);
-    let y = v.geo.text.y + row as f32 * v.geo.line_h - v.scroll.value() + v.geo.line_h;
-    Some(Point::new(x, y))
+    v.lines.iter().find(|l| l.row == row)?;
+    let p = v.point_of(d, head, &wb.m);
+    Some(Point::new(p.x, p.y + v.geo.line_h))
 }
 
 fn show_menu(wb: &mut Workbench, actions: &[Value]) {
@@ -1862,7 +1861,8 @@ pub fn mouse_event(wb: &mut Workbench, ev: &Event, _cx: &mut Cx) -> bool {
         if pos.x < v.geo.rect.x || pos.x > v.geo.rect.x + lane_w || pos.y < v.geo.text.y {
             return None;
         }
-        let r = ((pos.y - v.geo.text.y + v.scroll.value()) / v.geo.line_h.max(1.0)).floor() as u32;
+        let d = wb.docs.get(doc)?;
+        let r = v.line_at_y(d, pos.y, &wb.m);
         (r == row).then_some(())
     })();
     if hit.is_some() {

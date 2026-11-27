@@ -684,7 +684,7 @@ impl RasterCtx<'_> {
                 opacity,
             } => {
                 if let Some(im) = self.images.get(*image) {
-                    raster::image(t, a, *rect, &im.data, im.w, im.h, *opacity);
+                    raster::image(t, a, *rect, &im.data, im.w, im.h, *opacity, im.exact);
                 }
             }
         }

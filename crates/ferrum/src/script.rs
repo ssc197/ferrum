@@ -249,11 +249,17 @@ impl Runner {
                 let n: usize = rest.parse().unwrap_or(100);
                 let mut cpu = Vec::with_capacity(n);
                 let mut full = Vec::with_capacity(n);
+                // The UI thread's own CPU time per key (event + paint), next to wall time.
+                let mut tcpu = Vec::with_capacity(n);
                 for i in 0..n {
                     let ch = (b'a' + (i % 26) as u8) as char;
                     let t0 = Instant::now();
+                    let c0 = ferrum_platform::process::thread_cpu_ns();
                     self.event(Event::KeyDown { key: Key::Char(ch), mods: Modifiers::NONE, text: Some(ch.to_string()), repeat: false });
                     cpu.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                        tcpu.push(b.saturating_sub(a) as f64 / 1e6);
+                    }
                     if self.render {
                         let (size, scale) = (self.size, self.scale);
                         let wb = &mut self.wb;
@@ -269,11 +275,44 @@ impl Runner {
                     let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
                     format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
                 };
-                println!("bench-type {n} keys: event+paint {}; with GPU render+readback {}", stat(&mut cpu), stat(&mut full));
+                println!("bench-type {n} keys: event+paint {}; thread CPU {}; with GPU render+readback {}", stat(&mut cpu), stat(&mut tcpu), stat(&mut full));
                 {
                     let q = |f: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * f).round() as usize] };
-                    self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0)}));
+                    let qc = |f: f64| if tcpu.is_empty() { 0.0 } else { tcpu[((tcpu.len() - 1) as f64 * f).round() as usize] };
+                    self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0), "cpu_median_ms": qc(0.5), "cpu_p95_ms": qc(0.95)}));
                 }
+            }
+            "bench-scroll" => {
+                // Scrolling frame cost: `bench-scroll N x y dy` — N precise wheel events of dy
+                // px at (x, y), each followed by a frame (scene build, and the software
+                // render when rendering is on). Prints wall time and the UI thread's CPU time.
+                let v: Vec<f32> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                let n = v.first().copied().unwrap_or(100.0) as usize;
+                let (x, y, dy) = (v.get(1).copied().unwrap_or(600.0), v.get(2).copied().unwrap_or(300.0), v.get(3).copied().unwrap_or(19.0));
+                let (mut wall, mut tcpu) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                for _ in 0..n {
+                    let t0 = Instant::now();
+                    let c0 = ferrum_platform::process::thread_cpu_ns();
+                    self.event(Event::Scroll { delta: ferrum_gfx::Point::new(0.0, dy), pos: Point::new(x, y), mods: Modifiers::NONE, precise: true });
+                    if self.render {
+                        let (size, scale) = (self.size, self.scale);
+                        let wb = &mut self.wb;
+                        let _ = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                    }
+                    wall.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let (Some(a), Some(b)) = (c0, ferrum_platform::process::thread_cpu_ns()) {
+                        tcpu.push(b.saturating_sub(a) as f64 / 1e6);
+                    }
+                }
+                let stat = |v: &mut Vec<f64>| -> String {
+                    if v.is_empty() {
+                        return "n/a".into();
+                    }
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+                    format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", q(0.5), q(0.95), v[v.len() - 1])
+                };
+                println!("bench-scroll {n} frames: wall {}; thread CPU {}", stat(&mut wall), stat(&mut tcpu));
             }
             "bench-save" => {
                 // Save latency: Ctrl+S delivery -> the active document is clean again (the
@@ -1017,6 +1056,14 @@ impl Workbench {
         if self.docs.iter().any(|d| d.syntax.as_ref().is_some_and(|s| s.is_busy())) {
             return false;
         }
+        // Word wrap still being completed progressively (one step per frame).
+        if self.groups.iter().any(|g| g.active_view().is_some_and(|v| v.dm.pending() || v.wrap_note.is_some())) {
+            return false;
+        }
+        // Fold ranges being computed (worker or language server).
+        if self.folding.docs.values().any(|r| r.requested.is_some()) {
+            return false;
+        }
         if let Some(ws) = &self.workspace {
             if ws.finder.is_indexing() || ws.tree.has_pending_ops() || ws.tree.visible_rows().iter().any(|r| r.loading) {
                 return false;
@@ -1075,6 +1122,8 @@ impl Workbench {
                 .filter(|s| !s.is_empty())
                 .map(|s| b.slice(s.range()).into_owned())
                 .collect();
+            let vp = v.vpos(b, v.sels.primary().head);
+            let caret_v = json!({ "line": vp.line + 1, "sub": vp.sub, "vrow": vp.vrow });
             json!({
                 "path": d.host_path().map(|p| p.display()),
                 "remote": d.is_remote(),
@@ -1101,6 +1150,31 @@ impl Workbench {
                 "selections": selections,
                 "scrollTop": v.scroll.value(),
                 "scrollX": v.scroll_x,
+                "display": {
+                    "wrap": v.dm.wrap().map(|w| w.width),
+                    "visualRows": v.total_rows(d),
+                    "caret": caret_v,
+                    "pending": v.dm.pending(),
+                    "note": v.wrap_note,
+                    "rows": v.lines.iter().map(|l| json!([l.row + 1, l.sub])).collect::<Vec<_>>(),
+                    "rowText": v.lines.iter().map(|l| b.slice(l.line_start + l.win.start..l.line_start + if l.wrapped { l.seg_end } else { l.len }).into_owned()).take(200).collect::<Vec<_>>(),
+                    "folds": v.folds.collapsed.iter().map(|f| json!([f.0 + 1, f.1 + 1])).collect::<Vec<_>>(),
+                    "lastCost": v.dm.last_cost,
+                    "lineH": v.geo.line_h,
+                    "text": [v.geo.text.x, v.geo.text.y, v.geo.text.w, v.geo.text.h],
+                    "foldLane": [v.geo.fold_lane.x, v.geo.fold_lane.y, v.geo.fold_lane.w, v.geo.fold_lane.h],
+                    "minimap": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
+                    "foldMarkers": v.fold_markers.iter().map(|(r, l)| json!([r.x, r.y, r.w, r.h, l + 1])).collect::<Vec<_>>(),
+                    "gutterHover": v.gutter_hover,
+                },
+                "minimapState": {
+                    "rect": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
+                    "hover": v.minimap.hover,
+                    "paused": v.minimap.paused,
+                    "lastUs": v.minimap.last_us,
+                    "lastBands": v.minimap.last_bands,
+                    "layout": v.minimap.layout.map(|l| json!({ "first": l.first, "rows": l.rows, "sampled": l.sampled, "sliderTop": l.slider_top, "sliderH": l.slider_h, "rowH": l.row_h })),
+                },
                 "find": {
                     "visible": v.find.visible,
                     "query": v.find.query(),
@@ -1255,6 +1329,8 @@ impl Workbench {
         out["auxVisible"] = Value::from(self.aux.visible);
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);
+        out["folding"] = self.folding_dump();
+        out["foldMemos"] = json!(self.store.state.folds.iter().map(|(k, v)| (k.clone(), json!(v.folds))).collect::<serde_json::Map<String, Value>>());
         out
     }
 }

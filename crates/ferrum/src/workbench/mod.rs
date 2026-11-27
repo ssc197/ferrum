@@ -2,6 +2,7 @@
 
 pub mod edit;
 mod files;
+pub mod folding;
 pub use files::restored_close_detail;
 pub mod history;
 mod input;
@@ -103,6 +104,64 @@ pub enum LineNumbers {
     Relative,
 }
 
+/// `editor.wordWrap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordWrap {
+    Off,
+    /// At the viewport width.
+    On,
+    /// At `editor.wordWrapColumn`.
+    Column,
+    /// At the smaller of the two.
+    Bounded,
+}
+
+impl WordWrap {
+    pub fn parse(s: &str) -> WordWrap {
+        match s {
+            "on" => WordWrap::On,
+            "wordWrapColumn" => WordWrap::Column,
+            "bounded" => WordWrap::Bounded,
+            _ => WordWrap::Off,
+        }
+    }
+}
+
+/// `editor.showFoldingControls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldingControls {
+    Always,
+    Never,
+    Mouseover,
+}
+
+/// `editor.minimap.size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinimapSize {
+    Proportional,
+    Fill,
+    Fit,
+}
+
+/// `editor.minimap.*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinimapSettings {
+    pub enabled: bool,
+    pub left: bool,
+    pub render_characters: bool,
+    pub max_column: u32,
+    pub scale: u32,
+    /// `showSlider: always` (else `mouseover`).
+    pub slider_always: bool,
+    pub size: MinimapSize,
+}
+
+impl Default for MinimapSettings {
+    fn default() -> Self {
+        MinimapSettings { enabled: true, left: false, render_characters: true, max_column: 120, scale: 1, slider_always: false, size: MinimapSize::Proportional }
+    }
+}
+
 /// Editor rendering settings (from settings.json).
 #[derive(Clone, Debug)]
 pub struct EditorSettings {
@@ -113,7 +172,16 @@ pub struct EditorSettings {
     pub render_whitespace_selection: bool,
     pub block_cursor: bool,
     pub blink: bool,
-    pub word_wrap: bool,
+    pub word_wrap: WordWrap,
+    pub word_wrap_column: u32,
+    pub wrapping_indent: crate::editor::wrap::WrapIndent,
+    pub folding: bool,
+    /// `editor.foldingStrategy: indentation` (else `auto`).
+    pub folding_indentation: bool,
+    pub folding_controls: FoldingControls,
+    pub folding_highlight: bool,
+    pub folding_max_regions: usize,
+    pub minimap: MinimapSettings,
     pub smooth_scrolling: bool,
     pub trim_trailing_whitespace: bool,
     pub insert_final_newline: bool,
@@ -132,7 +200,15 @@ impl Default for EditorSettings {
             render_whitespace_selection: true,
             block_cursor: false,
             blink: true,
-            word_wrap: false,
+            word_wrap: WordWrap::Off,
+            word_wrap_column: 80,
+            wrapping_indent: crate::editor::wrap::WrapIndent::Same,
+            folding: true,
+            folding_indentation: false,
+            folding_controls: FoldingControls::Mouseover,
+            folding_highlight: true,
+            folding_max_regions: crate::editor::fold::MAX_REGIONS,
+            minimap: MinimapSettings::default(),
             smooth_scrolling: true,
             trim_trailing_whitespace: false,
             insert_final_newline: false,
@@ -451,6 +527,8 @@ pub struct Workbench {
     pub agent: crate::agent::AgentService,
     /// "Unable to watch for file changes" was said this session.
     pub watch_unavailable_told: bool,
+    /// Fold ranges of the documents and their worker (`folding.rs`).
+    pub folding: folding::Folding,
 }
 
 impl Workbench {
@@ -583,6 +661,7 @@ impl Workbench {
             window_title: "Ferrum".into(),
             agent: Default::default(),
             watch_unavailable_told: false,
+            folding: Default::default(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -626,6 +705,18 @@ impl Workbench {
                     wb.blink.idle_stop = Duration::from_millis(ms);
                 }
                 wb.reset_blink(cx);
+            })
+            .test_only(),
+        );
+        // Scripted tests only: `{"us": 0}` sets the minimap's frame budget (its pause path).
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.minimapBudget", "Minimap Budget (test)", |wb, _, a| {
+                let us = a.get("us").and_then(Value::as_u64).unwrap_or(6000);
+                for g in &mut wb.groups {
+                    for t in &mut g.tabs {
+                        t.view.minimap.budget = Some(Duration::from_micros(us));
+                    }
+                }
             })
             .test_only(),
         );
@@ -773,7 +864,31 @@ impl Workbench {
         );
         e.block_cursor = s.get_string("editor.cursorStyle") == "block";
         e.blink = s.get_string("editor.cursorBlinking") != "solid";
-        e.word_wrap = false; // not supported yet (see README)
+        e.word_wrap = WordWrap::parse(&s.get_string("editor.wordWrap"));
+        e.word_wrap_column = s.get_i64("editor.wordWrapColumn").clamp(1, 10_000) as u32;
+        e.wrapping_indent = crate::editor::wrap::WrapIndent::parse(&s.get_string("editor.wrappingIndent"));
+        e.folding = s.get_bool("editor.folding");
+        e.folding_indentation = s.get_string("editor.foldingStrategy") == "indentation";
+        e.folding_controls = match s.get_string("editor.showFoldingControls").as_str() {
+            "always" => FoldingControls::Always,
+            "never" => FoldingControls::Never,
+            _ => FoldingControls::Mouseover,
+        };
+        e.folding_highlight = s.get_bool("editor.foldingHighlight");
+        e.folding_max_regions = s.get_i64("editor.foldingMaximumRegions").clamp(10, 65_000) as usize;
+        e.minimap = MinimapSettings {
+            enabled: s.get_bool("editor.minimap.enabled"),
+            left: s.get_string("editor.minimap.side") == "left",
+            render_characters: s.get_bool("editor.minimap.renderCharacters"),
+            max_column: s.get_i64("editor.minimap.maxColumn").clamp(1, 10_000) as u32,
+            scale: s.get_i64("editor.minimap.scale").clamp(1, 3) as u32,
+            slider_always: s.get_string("editor.minimap.showSlider") == "always",
+            size: match s.get_string("editor.minimap.size").as_str() {
+                "fill" => MinimapSize::Fill,
+                "fit" => MinimapSize::Fit,
+                _ => MinimapSize::Proportional,
+            },
+        };
         e.trim_trailing_whitespace = s.get_bool("files.trimTrailingWhitespace");
         e.insert_final_newline = s.get_bool("files.insertFinalNewline");
         e.auto_save = s.auto_save();
@@ -913,6 +1028,7 @@ impl Workbench {
             k.set("editorHasSelection", view.sels.iter().any(|s| !s.is_empty()));
             k.set("editorHasMultipleSelections", view.sels.len() > 1);
             k.set("editorReadonly", doc.read_only.is_some() || !doc.is_ready());
+            k.set("foldingEnabled", self.editor.folding && !doc.is_virtual());
             k.set_str("editorLangId", doc.language.id);
             k.set_str("resourceLangId", doc.language.id);
             if let Some(p) = doc.path() {
@@ -1157,6 +1273,8 @@ impl Workbench {
         // documents) costs no frame.
         let sig_before = self.visible_signature();
         let mut redraw = false;
+        // Fold ranges computed on the folding worker.
+        redraw |= self.poll_folding();
         // The remote connection manager (bootstrap, connect, disconnect, replies, remote
         // watcher events) and the remote commands' background answers.
         redraw |= crate::host::on_wake(self, cx);

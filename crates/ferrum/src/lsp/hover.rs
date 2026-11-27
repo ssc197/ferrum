@@ -84,9 +84,9 @@ fn show(wb: &mut Workbench, doc: DocId, range: Range<usize>, blocks: Vec<Block>,
     }
     let m = wb.m;
     let Some((d, v)) = wb.active_doc_view() else { return };
-    let row = d.buffer.row_of(range.start);
     let lh = v.geo.line_h.max(1.0);
-    let anchor_y = v.geo.text.y + row as f32 * lh - v.scroll.value();
+    let anchor_y = v.point_of(d, range.start, &m).y;
+    let _ = lh;
     let caret = (d.id, v.sels.primary().head, d.buffer.version());
     let lang = Some(d.language.id);
     let win_h = wb.size.h;
@@ -334,10 +334,11 @@ pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 }
                 let off = v.offset_at(d, *pos, &m);
                 // Past the end of the line is not "over" text.
-                let row = d.buffer.row_of(off);
-                let l = v.lines.iter().find(|l| l.row == row)?;
+                let (row, sub) = v.dm.line_at_row(v.vrow_at_y(pos.y, &m), d.buffer.len_lines() as u32);
+                let l = v.lines.iter().find(|l| l.row == row && l.sub == sub)?;
                 let x = pos.x - v.geo.text.x + v.scroll_x;
-                if x > l.end_x() + v.geo.adv * 0.5 {
+                let end = if l.wrapped { l.win_x + l.shaped.width() } else { l.end_x() };
+                if x > end + v.geo.adv * 0.5 {
                     return None;
                 }
                 let word = d.buffer.word_range_at(off).filter(|w| w.start <= off && off < w.end).unwrap_or(off..off + 1);

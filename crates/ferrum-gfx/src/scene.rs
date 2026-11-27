@@ -18,9 +18,23 @@ pub struct Image {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    /// Drawn at its own pixel size on whole pixels, the software renderer copies it
+    /// without filtering ([`Image::from_rgba_exact`]).
+    exact: bool,
 }
 
 impl Image {
+    /// Like [`Image::from_rgba`], for an image meant to be drawn 1:1 on whole physical
+    /// pixels (the minimap's bands): the software renderer copies it unfiltered then.
+    pub fn from_rgba_exact(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<Image>> {
+        let img = Self::from_rgba(width, height, rgba)?;
+        let mut img = Arc::try_unwrap(img).ok()?;
+        img.exact = true;
+        Some(Arc::new(img))
+    }
+    pub(crate) fn exact(&self) -> bool {
+        self.exact
+    }
     /// `rgba.len()` must equal `width * height * 4`; returns None otherwise.
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<Image>> {
         if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
@@ -32,6 +46,7 @@ impl Image {
             width,
             height,
             rgba,
+            exact: false,
         }))
     }
     pub fn width(&self) -> u32 {

@@ -24,6 +24,16 @@ struct TabSpan {
 #[derive(Clone, Debug)]
 pub struct LineLayout {
     pub row: u32,
+    /// Visual row within the line (word wrap; 0 otherwise).
+    pub sub: u32,
+    /// Visual row in the view (folds and wrap applied).
+    pub vrow: u64,
+    /// Byte column where this visual row ends (`len` for the line's last row).
+    pub seg_end: usize,
+    /// The line's last visual row.
+    pub last: bool,
+    /// A row of a wrapped line (`win` is the row's text, `win_x` its indent).
+    pub wrapped: bool,
     /// Absolute byte offset of the line start.
     pub line_start: usize,
     /// Byte length of the line (without `\n`).
@@ -75,6 +85,9 @@ impl LineLayout {
 
     /// Byte column closest to `x`.
     pub fn col_at_x(&self, x: f32) -> usize {
+        if self.wrapped && x <= self.win_x {
+            return self.win.start;
+        }
         if x <= self.win_x && self.win.start > 0 {
             return ((x / self.adv).max(0.0) as usize).min(self.win.start);
         }
@@ -125,6 +138,15 @@ pub struct LayoutParams<'a> {
     pub view_x: Range<f32>,
 }
 
+/// One visual row of a wrapped line: its byte range, the line's display column at its
+/// start (tab stops), and its indent in px.
+#[derive(Clone, Debug)]
+pub struct Seg {
+    pub range: Range<usize>,
+    pub start_col: u32,
+    pub indent_px: f32,
+}
+
 /// Lay out `row`. `spans` are cached highlight spans (byte columns).
 pub fn layout_line(
     ts: &mut TextSystem,
@@ -132,10 +154,13 @@ pub fn layout_line(
     row: u32,
     spans: Option<&LineSpans>,
     p: &LayoutParams<'_>,
+    seg: Option<&Seg>,
 ) -> LineLayout {
     let line_start = buf.line_start(row);
     let len = buf.line_len(row);
-    let (win, win_x) = if len > LONG_LINE {
+    let (win, win_x) = if let Some(sg) = seg {
+        (sg.range.start.min(len)..sg.range.end.min(len), sg.indent_px)
+    } else if len > LONG_LINE {
         let first = ((p.view_x.start / p.adv).max(0.0) as usize).saturating_sub(64);
         let cols = ((p.view_x.end - p.view_x.start) / p.adv) as usize + 256;
         let s = buf.clip_offset(line_start + first.min(len)) - line_start;
@@ -151,7 +176,10 @@ pub fn layout_line(
     let mut indent_cols = None;
     let display: std::borrow::Cow<'_, str> = if has_tab {
         let mut s = String::with_capacity(raw.len() + 16);
-        let mut colw: u32 = (win.start as u32) % p.tab_width.max(1);
+        let mut colw: u32 = match seg {
+            Some(sg) => sg.start_col,
+            None => (win.start as u32) % p.tab_width.max(1),
+        };
         for (i, ch) in raw.char_indices() {
             if ch == '\t' {
                 let n = p.tab_width.max(1) - (colw % p.tab_width.max(1));
@@ -204,6 +232,11 @@ pub fn layout_line(
     let shaped = ts.shape_line(&display, p.font, p.size, &runs);
     LineLayout {
         row,
+        sub: 0,
+        vrow: row as u64,
+        seg_end: if seg.is_some() { win.end } else { len },
+        last: seg.is_none() || win.end >= len,
+        wrapped: seg.is_some(),
         line_start,
         len,
         win,

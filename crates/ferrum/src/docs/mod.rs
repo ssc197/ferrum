@@ -143,6 +143,9 @@ pub struct Document {
     /// an earlier generation is for another path (only possible when the store is rebound
     /// directly, outside the lane).
     pub path_gen: u64,
+    /// View: Toggle Word Wrap (Alt+Z) for this file, over `editor.wordWrap` (VS Code keeps
+    /// it per file for the session; never written to settings).
+    pub wrap_override: Option<bool>,
 }
 
 /// Length (UTF-8 bytes) and 128-bit hash of a document's text.
@@ -232,6 +235,11 @@ impl Document {
     /// Line comment token of the language.
     pub fn line_comment(&self) -> Option<&'static str> {
         self.language.line_comment
+    }
+
+    /// Generation of the highlight cache (changes when a new parse replaced the spans).
+    pub fn hl_generation(&self) -> u64 {
+        self.hl.generation
     }
 
     /// Cached highlight spans for `row`.
@@ -932,6 +940,7 @@ impl DocStore {
                 save_uncertain: None,
                 disk_text: None,
                 path_gen: 0,
+                wrap_override: None,
             },
         );
         id

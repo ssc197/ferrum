@@ -27,6 +27,7 @@ pub mod completion;
 pub mod config;
 pub mod diagnostics;
 pub mod edits;
+pub mod folding;
 pub mod hover;
 pub mod limits;
 pub mod markdown;
@@ -819,10 +820,15 @@ fn on_response(
                 match &p {
                     Pending::Rename { .. } | Pending::PrepareRename { .. } => wb.notify(Level::Info, &e.message),
                     Pending::Format { doc, save_after: true, .. } => edits::finish_pending_save(wb, cx, *doc),
+                    Pending::FoldingRange { doc, .. } => wb.fold_lsp_failed(*doc),
                     _ => {}
                 }
             } else if let Pending::Format { doc, save_after: true, .. } = &p {
                 edits::finish_pending_save(wb, cx, *doc);
+            } else if let Pending::FoldingRange { doc, .. } = &p
+                && let Some(e) = wb.folding.docs.get_mut(doc)
+            {
+                e.requested = None;
             }
             return;
         }
@@ -840,6 +846,10 @@ fn on_response(
         | Pending::CodeActions { .. }
         | Pending::CodeActionResolve { .. }
         | Pending::ExecuteCommand => edits::on_response(wb, cx, p, result),
+        Pending::FoldingRange { doc, buf } => {
+            folding::on_response(wb, doc, buf, &result);
+            cx.request_redraw();
+        }
     }
 }
 

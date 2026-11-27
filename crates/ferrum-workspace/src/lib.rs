@@ -4,6 +4,9 @@
 //! Every background component takes a [`Waker`], pushes results onto a channel
 //! and calls the waker; the UI thread drains with `poll()`-style methods.
 
+// The built-in settings defaults are one `json!` literal.
+#![recursion_limit = "256"]
+
 use std::sync::Arc;
 
 pub mod finder;

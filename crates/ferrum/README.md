@@ -28,7 +28,7 @@ latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measur
 | `lsp/limits.rs`, `lsp/supervision.rs` | Language-server resource limits from settings (live) and everything the user sees about them (status badges, toasts, tooltip, menus, commands); see "Language-server resource supervision" |
 | `trust.rs` | Workspace trust service (decision store, restricted settings keys, prompt, status item) |
 | `workbench/views.rs` | `SidebarView`, `PanelView`, `ViewHost`, `FileDecorationProvider` |
-| `editor/` | `EditorView` (selections, scroll, mouse), `layout.rs` (tabs, long lines, x mapping), `paint.rs`, `find.rs` (find/replace widget), `ext.rs` (extension seam) |
+| `workbench/folding.rs` | Per-document fold ranges (worker thread / language server, on demand), fold commands, chevron / `⋯` clicks, fold persistence in `state.json` |
 | `docs/` | `DocStore` / `Document` (shared by all views of a file; file or virtual), background load/save, `bus.rs` (document event bus), `syntax.rs` (per-document parse thread), `diff.rs` (recovers `TextEdit`s, minimal replacements) |
 | `commands/` | `CommandRegistry` + built-in workbench / editor commands |
 | `keymap/` | VS Code default keybindings, chords, `when` evaluator, user `keybindings.json` |
@@ -364,6 +364,21 @@ Implement `EditorOverlay` (`doc`, `anchor` byte offset, `size`, `paint`, `event`
 `is_closed`, `prefer_above`, `context_keys`) and `wb.show_overlay(Box::new(o))`. Overlays
 are painted on a top layer under/above the anchor line of the active view and get key /
 text events **before** keybindings while the editor has focus (return true to consume).
+
+### Rows on screen (word wrap, folds)
+A view shows visual rows, not buffer lines. Code that places something at a buffer
+offset uses `EditorView::point_of(doc, offset, m)` (top-left of the caret cell, window
+coordinates) and `line_at_y` / `vrow_at_y` for the reverse; `view.lines` holds one
+`LineLayout` per visible row (`row` = line, `sub` = row within it, `vrow`). Never compute
+`row * line_height`. Edits reach every view through `Workbench::notify_edit` →
+`EditorView::on_edits` (folds move or open, the display map and the minimap's row cache
+follow). Settings: `editor.wordWrap`, `editor.wordWrapColumn`, `editor.wrappingIndent`,
+`editor.folding`, `editor.foldingStrategy`, `editor.showFoldingControls`,
+`editor.foldingHighlight`, `editor.foldingMaximumRegions`, `editor.minimap.{enabled, side,
+renderCharacters, maxColumn, scale, showSlider, size}`. Scripted tests: `dump-state` →
+`/active/display` (wrap width, visual rows, caret row, rows on screen with their text,
+folds, fold lane / ⋯ rects), `/active/minimapState`, `/folding`; `bench-type` prints the UI
+thread's CPU time too; `bench-scroll N x y dy` measures scrolling frames.
 
 ### Opening files / locations
 `wb.open_file(cx, path, OpenOptions { goto: Some((line, col)), preview: false, ..Default::default() })`

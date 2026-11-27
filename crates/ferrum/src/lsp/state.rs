@@ -182,6 +182,8 @@ pub enum Pending {
     CodeActions { doc: DocId, version: i32, buf: u64, menu: bool, only_apply_first: bool, row: u32, snapshot: super::edits::Snapshot },
     CodeActionResolve { index: usize },
     ExecuteCommand,
+    /// `buf`: the buffer version asked for.
+    FoldingRange { doc: DocId, buf: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

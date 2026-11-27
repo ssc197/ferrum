@@ -62,6 +62,23 @@ pub struct AppState {
     /// Folders (`wsl+<distro>:<linux path>` keys) for which the user chose "Don't Ask Again
     /// for This Folder".
     pub wsl_unc_never_folders: Vec<String>,
+    /// Collapsed folds per file (keyed by its path; applied only to the same text).
+    pub folds: BTreeMap<String, FoldMemo>,
+}
+
+/// Files whose folds are remembered (least recently saved forgotten first).
+pub const MAX_FOLD_FILES: usize = 200;
+
+/// The collapsed folds of one file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FoldMemo {
+    /// Identity of the text they were made for (`<length>:<hash>`).
+    pub text: String,
+    /// (header line, last hidden line), 0-based.
+    pub folds: Vec<(u32, u32)>,
+    /// Recency counter.
+    pub used: u64,
 }
 
 impl AppState {
@@ -94,6 +111,23 @@ impl AppState {
 
     pub fn remote_workspace_mut(&mut self, key: &str) -> &mut WorkspaceState {
         self.workspaces.entry(key.to_string()).or_default()
+    }
+
+    /// Remember (or with `None` forget) the folds of the file `key`.
+    pub fn set_folds(&mut self, key: &str, memo: Option<FoldMemo>) {
+        let Some(mut m) = memo else {
+            self.folds.remove(key);
+            return;
+        };
+        if self.folds.get(key).is_some_and(|old| old.text == m.text && old.folds == m.folds) {
+            return;
+        }
+        m.used = self.folds.values().map(|f| f.used).max().unwrap_or(0) + 1;
+        self.folds.insert(key.to_string(), m);
+        while self.folds.len() > MAX_FOLD_FILES {
+            let Some(oldest) = self.folds.iter().min_by_key(|(_, f)| f.used).map(|(k, _)| k.clone()) else { break };
+            self.folds.remove(&oldest);
+        }
     }
 }
 
@@ -151,6 +185,23 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_are_capped_and_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let mut s = StateStore::load(p.clone());
+        for i in 0..MAX_FOLD_FILES + 5 {
+            s.state.set_folds(&format!("/f{i}"), Some(FoldMemo { text: "3:ab".into(), folds: vec![(1, 4)], used: 0 }));
+        }
+        assert_eq!(s.state.folds.len(), MAX_FOLD_FILES);
+        assert!(!s.state.folds.contains_key("/f0"), "the least recent go first");
+        s.state.set_folds("/f10", None);
+        assert!(!s.state.folds.contains_key("/f10"));
+        s.save().unwrap();
+        let again = StateStore::load(p);
+        assert_eq!(again.state.folds.get("/f20").map(|m| m.folds.clone()), Some(vec![(1, 4)]));
+    }
 
     #[test]
     fn roundtrip_recent_and_corrupt() {

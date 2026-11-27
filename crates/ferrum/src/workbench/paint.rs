@@ -231,6 +231,14 @@ impl Workbench {
 
         // ---- editor groups
         let ce0 = cpu();
+        // Expanded folding chevrons on screen need fresh ranges (computed off this thread).
+        if self.editor.folding && self.editor.folding_controls != super::FoldingControls::Never {
+            let always = self.editor.folding_controls == super::FoldingControls::Always;
+            let want: Vec<crate::docs::DocId> = self.groups.iter().filter_map(|g| g.active_view()).filter(|v| always || v.gutter_hover).map(|v| v.doc).collect();
+            for d in want {
+                self.want_fold_ranges(d);
+            }
+        }
         let exts = std::mem::take(&mut self.extensions);
         for gi in 0..self.groups.len() {
             let focused_group = gi == self.active_group;
@@ -262,6 +270,7 @@ impl Workbench {
                     caret_on: self.blink.on,
                     exts: &exts,
                     settings: &self.editor,
+                    fold_ranges: if self.editor.folding { self.folding.docs.get(&view.doc).map(|r| r.ranges.as_slice()) } else { None },
                 };
                 scene.push_clip(body);
                 paint_editor(view, doc, scene, cx, body, &inp);
@@ -504,7 +513,6 @@ impl Workbench {
         let Some(view) = self.active_view() else { return };
         let doc_id = view.doc;
         let Some(doc) = self.docs.get(doc_id) else { return };
-        let text = view.geo.text;
         let lh = view.geo.line_h.max(1.0);
         let mut placements = Vec::new();
         for (i, o) in self.overlays.iter().enumerate() {
@@ -513,10 +521,11 @@ impl Workbench {
             }
             let off = doc.buffer.clip_offset(o.anchor());
             let row = doc.buffer.row_of(off);
-            let Some(l) = view.lines.iter().find(|l| l.row == row) else { continue };
-            let x = text.x - view.scroll_x + l.x_of(off - l.line_start);
-            let y = text.y + row as f32 * lh - view.scroll.value();
-            placements.push((i, x, y));
+            if !view.lines.iter().any(|l| l.row == row) {
+                continue;
+            }
+            let p = view.point_of(doc, off, &m);
+            placements.push((i, p.x, p.y));
         }
         let size = self.size;
         for (i, x, y) in placements {

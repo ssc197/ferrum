@@ -780,6 +780,23 @@ impl Workbench {
                         if in_text {
                             cursor = CursorIcon::Text;
                         }
+                        // `editor.showFoldingControls: mouseover`: chevrons while the pointer
+                        // is over the gutter (one frame when it enters / leaves).
+                        let r = v.geo.rect;
+                        let in_gutter = hover.is_none() && pos.x >= r.x && pos.x < r.x + v.geo.gutter_w && pos.y >= r.y && pos.y < r.bottom();
+                        if in_gutter != v.gutter_hover {
+                            v.gutter_hover = in_gutter;
+                            cx.request_redraw();
+                        }
+                        // `editor.minimap.showSlider: mouseover`.
+                        let in_mm = hover.is_none() && v.geo.minimap.contains(pos);
+                        if in_mm != v.minimap.hover {
+                            v.minimap.hover = in_mm;
+                            cx.request_redraw();
+                        }
+                        if v.fold_markers.iter().any(|(m, _)| m.contains(pos)) {
+                            cursor = CursorIcon::Pointer;
+                        }
                         let doc = self.docs.get(v.doc);
                         if let Some(doc) = doc {
                             let vm = v.vmetrics(doc, &m);
@@ -805,6 +822,10 @@ impl Workbench {
                 self.status.hover = None;
                 for g in &mut self.groups {
                     g.hover = None;
+                    if let Some(v) = g.active_view_mut() {
+                        v.gutter_hover = false;
+                        v.minimap.hover = false;
+                    }
                 }
                 cx.request_redraw();
             }
@@ -946,6 +967,7 @@ impl Workbench {
                 for g in &mut self.groups {
                     if let Some(v) = g.active_view_mut() {
                         v.drag = None;
+                        v.minimap.drag = None;
                         v.vbar.mouse_up();
                         v.hbar.mouse_up();
                     }
@@ -1076,6 +1098,12 @@ impl Workbench {
     fn editor_mouse_down(&mut self, gi: usize, button: MouseButton, pos: Point, clicks: u32, mods: ferrum_gfx::Modifiers, cx: &mut Cx) {
         let m = self.m;
         let theme_style = paint_style(&self.theme);
+        // Folding chevrons in the gutter, the `⋯` of a folded line.
+        let on_find = self.groups[gi].active_view().is_some_and(|v| v.find.hit(pos).is_some());
+        if button == MouseButton::Left && !on_find && !mods.shift && self.fold_click(gi, pos) {
+            cx.request_redraw();
+            return;
+        }
         let Some(view) = self.groups[gi].active_view_mut() else { return };
         // Find widget.
         if let Some(h) = view.find.hit(pos) {
@@ -1116,6 +1144,10 @@ impl Workbench {
         if let Some(off) = view.vbar.mouse_down(pos, view.geo.vbar, vm, &theme_style) {
             view.scroll.jump(off);
             view.drag = Some(Drag::VBar);
+            self.drag = Some(WbDrag::Editor { group: gi });
+            return;
+        }
+        if button == MouseButton::Left && view.minimap_down(doc, pos, &m, &self.editor) {
             self.drag = Some(WbDrag::Editor { group: gi });
             return;
         }
@@ -1209,6 +1241,7 @@ impl Workbench {
                             view.scroll_x = off;
                         }
                     }
+                    Some(Drag::Minimap) => view.minimap_drag(doc, pos, &m),
                     Some(_) => {
                         view.drag_pos = Some(pos);
                         view.drag_to(doc, pos, &m);

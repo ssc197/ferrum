@@ -153,6 +153,7 @@ pub(crate) struct CachedImage {
     pub w: u32,
     pub h: u32,
     pub data: Box<[u32]>,
+    pub exact: bool,
     source: Weak<Image>,
 }
 
@@ -176,6 +177,7 @@ impl ImageCache {
             w: img.width(),
             h: img.height(),
             data: pack_rgba_premul(img.rgba()),
+            exact: img.exact(),
             source: Arc::downgrade(img),
         };
         let i = match self.slots.iter().position(|s| s.is_none()) {

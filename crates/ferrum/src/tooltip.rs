@@ -257,6 +257,16 @@ impl Workbench {
                 _ => {}
             }
         }
+        // A folded line's `⋯`: how many lines it hides.
+        for g in &self.groups {
+            if let Some(v) = g.active_view()
+                && let Some((r, h)) = v.fold_markers.iter().find(|(r, _)| r.contains(pos))
+                && let Some(f) = v.folds.collapsed.iter().find(|f| f.0 == *h)
+            {
+                let n = f.1 - f.0;
+                return Some(Target::new(*r, format!("{n} line{} folded", if n == 1 { "" } else { "s" }), Place::Below));
+            }
+        }
         // Editor groups: tabs, their close buttons, the toolbar.
         for g in &self.groups {
             match g.hit(pos) {
