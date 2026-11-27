@@ -2655,6 +2655,20 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
                 pending += 1;
             }
         }
+        // The window's ssh control master stops with it (a local socket request; bounded too).
+        if let Some(l) = self.host.remote_mut().and_then(|r| r.ssh.take()) {
+            let tx = tx.clone();
+            if std::thread::Builder::new()
+                .name("ferrum-quit-ssh".into())
+                .spawn(move || {
+                    l.exit_master();
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                pending += 1;
+            }
+        }
         // Meanwhile (the servers and shells are already stopping): whatever is pending is
         // journaled and the writer stops (journals of documents with unsaved changes stay: no
         // decision was made).

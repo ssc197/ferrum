@@ -211,7 +211,9 @@ fn connect_and_upload(l: Launcher) {
     match l {
         Launcher::Ssh => {
             assert!(lines.iter().all(|x| x.contains("[BatchMode=yes]")), "{lines:#?}");
-            assert!(lines.iter().all(|x| x.contains("[-T] [--] [devbox]")), "{lines:#?}");
+            assert!(lines.iter().all(|x| x.contains("[-T] [--] [devbox]") || x.contains("[-O] [exit] [--] [devbox]")), "{lines:#?}");
+            // Quitting stops the control master.
+            assert!(lines.last().is_some_and(|x| x.contains("[-O] [exit]")), "{lines:#?}");
             assert!(lines.iter().any(|x| x.contains("[ControlMaster=auto]") && x.contains("[ControlPersist=600]")), "the master: {lines:#?}");
             let ctl = e.root.join("run").join("ferrum-ssh");
             assert!(lines.iter().all(|x| x.contains(&format!("[ControlPath={}/%C]", ctl.display()))), "{lines:#?}");
@@ -388,6 +390,52 @@ fn ssh_errors_are_shown_and_nothing_retries() {
     assert_eq!(remote_fakes::log_lines(&e.log).len(), n, "nothing was run");
 }
 
+/// A macOS host, an architecture without a server build, and an aarch64 host: the server for
+/// `uname -m` is chosen (`FERRUM_SERVER_BIN_AARCH64`, here a fake aarch64 ELF that cannot
+/// run on this machine: it is uploaded and verified, then the start fails).
+#[test]
+fn unsupported_hosts_and_the_server_per_architecture() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let fake_uname = |s: &str, m: &str| {
+        let d = e.root.join(format!("uname-{s}-{m}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("uname"), format!("#!/bin/sh\ncase \"$1\" in -s) echo {s};; -m) echo {m};; *) echo {s};; esac\n")).unwrap();
+        std::fs::set_permissions(d.join("uname"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        d.display().to_string()
+    };
+    let failed = |path: String, extra: &[(&str, &str)]| {
+        let mut env = vec![("FAKE_REMOTE_PATH", path.as_str())];
+        env.extend_from_slice(extra);
+        run_full(&e, Some(Launcher::Ssh), "wait-for 60000 /remote/state == \"failed\"", &env, false)
+    };
+    let r = failed(fake_uname("Darwin", "arm64"), &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let why = r.state["remote"]["reason"].as_str().unwrap_or("").to_string();
+    assert!(why.contains("runs macOS") && why.contains("not supported yet"), "{why}");
+    let r = failed(fake_uname("Linux", "riscv64"), &[]);
+    let why = r.state["remote"]["reason"].as_str().unwrap_or("").to_string();
+    assert!(why.contains("this server's architecture is not supported yet: riscv64"), "{why}");
+    assert!(installed(&e).is_empty(), "nothing installed for an unsupported host");
+    // aarch64: a minimal ELF header with e_machine = AArch64 (static: no program headers).
+    let mut elf = vec![0u8; 128];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[18] = 0xB7;
+    let blob = e.root.join("aarch64-server");
+    std::fs::write(&blob, &elf).unwrap();
+    let r = failed(fake_uname("Linux", "aarch64"), &[("FERRUM_SERVER_BIN_AARCH64", &blob.to_string_lossy())]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let inst = installed(&e);
+    assert_eq!(inst.len(), 1, "{inst:?}");
+    assert_eq!(std::fs::read(&inst[0]).unwrap(), elf, "the aarch64 build was installed");
+    // No aarch64 build available: said so.
+    let r = failed(fake_uname("Linux", "aarch64"), &[("FERRUM_SERVER_BIN_AARCH64", "")]);
+    let why = r.state["remote"]["reason"].as_str().unwrap_or("").to_string();
+    assert!(why.contains("not supported yet: aarch64"), "{why}");
+}
+
 /// "Connect to Host..." lists the user's ssh config hosts (no wildcards); "+ Add New SSH
 /// Host..." shows the lines and writes them only after Add; picking a host connects.
 #[test]
@@ -408,6 +456,103 @@ fn connect_to_host_pick_and_add_new_host() {
     assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["toasts"]);
     let after = std::fs::read_to_string(&cfg).unwrap();
     assert_eq!(after, format!("{before}\nHost newbox.example\n  HostName newbox.example\n  User me\n  Port 2222\n"));
+}
+
+/// Optional: the REAL OpenSSH client against a REAL `sshd` started at user level on a
+/// loopback port with a temp host key (no root). `FERRUM_TEST_SSHD` = an sshd binary
+/// (absolute; e.g. extracted from the distribution's `openssh-server` package),
+/// `FERRUM_TEST_SSHD_LIBS` = an extra `LD_LIBRARY_PATH` for it. The client gets its options
+/// through a wrapper that adds `-F <temp config>` (the user's `~/.ssh` is never read or
+/// written); sshd sets the session's `HOME` to a temp folder (`SetEnv`), so the server is
+/// installed there. Exercises the real ControlMaster, the login shell's parsing of the quoted
+/// bootstrap commands, the upload and the server channel.
+#[test]
+#[ignore]
+fn real_sshd_loopback() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = std::env::var_os("FERRUM_TEST_SSHD") else {
+        eprintln!("FERRUM_TEST_SSHD is not set: skipped");
+        return;
+    };
+    let e = env();
+    let d = e.root.join("sshd");
+    let rhome = d.join("home");
+    std::fs::create_dir_all(&rhome).unwrap();
+    std::fs::write(rhome.join(".gitconfig"), "[user]\n\tname = Remote Tester\n\temail = r@t.example\n").unwrap();
+    for k in ["hostkey", "clientkey"] {
+        let st = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(d.join(k)).status().unwrap();
+        assert!(st.success());
+    }
+    std::fs::copy(d.join("clientkey.pub"), d.join("authorized_keys")).unwrap();
+    let port = 20000 + (std::process::id() % 20000) as u16;
+    let ds = d.display();
+    std::fs::write(
+        d.join("sshd_config"),
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {ds}/hostkey\nPidFile {ds}/sshd.pid\nAuthorizedKeysFile {ds}/authorized_keys\n\
+             StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nSetEnv HOME={}\n",
+            rhome.display()
+        ),
+    )
+    .unwrap();
+    let mut sshd_cmd = Command::new(&sshd);
+    sshd_cmd.arg("-D").arg("-e").arg("-f").arg(d.join("sshd_config")).stdout(std::process::Stdio::null()).stderr(std::fs::File::create(d.join("sshd.log")).unwrap());
+    if let Some(libs) = std::env::var_os("FERRUM_TEST_SSHD_LIBS") {
+        sshd_cmd.env("LD_LIBRARY_PATH", libs);
+    }
+    let mut child = sshd_cmd.spawn().expect("start sshd");
+    let t = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(t.elapsed().as_secs() < 10, "sshd did not listen: {}", std::fs::read_to_string(d.join("sshd.log")).unwrap_or_default());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap().trim().to_string();
+    std::fs::write(
+        d.join("ssh_config"),
+        format!(
+            "Host loopback\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  IdentityFile {ds}/clientkey\n  IdentitiesOnly yes\n  UserKnownHostsFile {ds}/known_hosts\n  StrictHostKeyChecking no\n"
+        ),
+    )
+    .unwrap();
+    let bin = e.root.join("realbin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("ssh"), format!("#!/bin/sh\nexec /usr/bin/ssh -F '{ds}/ssh_config' \"$@\"\n")).unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = format!("ssh-remote+loopback:{}", e.ws.display());
+    ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), false, None).unwrap();
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "wait-for 60000 /remote/state == \"connected\"\nwait-for 20000 /remote/tree contains \"src/\"\nsettle\n\
+         {}key ctrl+end\ntype REAL\nkey ctrl+s\nwait-for 10000 /active/dirty == false\n\
+         cmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         type echo REAL-$((6*7)) $HOME\\n\nwait-term 10000 REAL-42",
+        open_cmd(&f)
+    );
+    let state = e.root.join("real.json");
+    let sp = e.root.join("real.txt");
+    std::fs::write(&sp, format!("{}\ndump-state {}\n", deliberate(&script), state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--script").arg(&sp).arg("--remote").arg("ssh-remote+loopback").arg(&e.ws);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("FERRUM_SERVER_BIN", server_bin())
+        .env("HOME", &e.client)
+        .env("XDG_RUNTIME_DIR", e.root.join("run"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("FERRUM_LOG", "info");
+    let t0 = std::time::Instant::now();
+    let out = common::output(&mut cmd);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(out.status.code(), Some(0), "{}\nsshd:\n{}", tail(&err), std::fs::read_to_string(d.join("sshd.log")).unwrap_or_default());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a needle\nb changed\nREAL");
+    let inst: Vec<PathBuf> = std::fs::read_dir(rhome.join(".ferrum-server")).unwrap().flatten().map(|x| x.path().join("ferrum-server")).filter(|p| p.is_file()).collect();
+    assert_eq!(inst.len(), 1, "installed into the session's HOME");
+    assert!(err.contains("sha256 verified on the host"), "{}", tail(&err));
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(st["remote"]["label"], "SSH: loopback");
+    eprintln!("real sshd loopback: connected, edited, saved, terminal in {:?}", t0.elapsed());
 }
 
 // ------------------------------------------------------------------------ containers only

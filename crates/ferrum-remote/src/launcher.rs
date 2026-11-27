@@ -239,7 +239,8 @@ impl SshLauncher {
 
     /// Stop the control master (best effort; quick: talks to the local socket only).
     pub fn exit_master(&self) {
-        if self.control.as_ref().is_none_or(|p| !p.exists()) {
+        // The path holds `%C` (expanded by ssh): its directory tells whether sharing is on.
+        if self.control.as_ref().and_then(|p| p.parent()).is_none_or(|d| !d.is_dir()) {
             return;
         }
         let mut c = self.command(SshMode::Exit, None);

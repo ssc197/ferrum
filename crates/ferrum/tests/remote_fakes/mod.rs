@@ -9,7 +9,8 @@
 //! names). `FAKE_SSH_NEED_SIGNIN=<marker>`: until the marker exists, a `BatchMode=yes`
 //! connection fails with "Permission denied" (255) and an interactive one asks for a
 //! password on its terminal (`secret`), then creates the marker. `FAKE_SSH_REFUSE=1`:
-//! "Connection refused". Fake docker: `ps` lists one container `devbox`; `exec -i [-u u] --
+//! "Connection refused". `FAKE_REMOTE_PATH`: prepended to the remote PATH (a fake `uname`).
+//! Fake docker: `ps` lists one container `devbox`; `exec -i [-u u] --
 //! devbox argv...` runs argv.
 #![allow(dead_code)]
 
@@ -46,6 +47,7 @@ if [ -n "${FAKE_SSH_NEED_SIGNIN:-}" ] && [ ! -e "$FAKE_SSH_NEED_SIGNIN" ]; then
   : > "$FAKE_SSH_NEED_SIGNIN"
 fi
 cd "$FAKE_REMOTE_HOME" || exit 255
+if [ -n "${FAKE_REMOTE_PATH:-}" ]; then PATH="$FAKE_REMOTE_PATH:$PATH"; export PATH; fi
 HOME="$FAKE_REMOTE_HOME"
 export HOME
 case "$*" in

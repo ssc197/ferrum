@@ -809,6 +809,10 @@ untrusted folder). Rules:
    filesystem reports it); any mismatch is undecided; undecided counts as untrusted.
 6. `Workspaces: Manage Trusted Folders` (`workbench.trust.manageFolders`) lists every record
    and removes one.
+**Remote folders** (WSL, SSH, containers) follow the same rules, keyed by host AND path:
+`wsl+<distro>:<path>`, `ssh-remote+<host>:<path>`, `attached-container+<hex of the name>:<path>`,
+with the identity the SERVER reports; a decision for one host never applies to another (a
+`/srv/app` trusted on `ssh-remote+box` is undecided on `ssh-remote+other` and in a container).
 Nested git repositories / submodules below a trusted open folder are part of it (no separate
 prompt) unless recorded untrusted — and then rule 4 stops servers rooted above them.
 **What the identity does and does not defend against**: `rm -rf proj && git clone evil proj`
