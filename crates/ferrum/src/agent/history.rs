@@ -91,6 +91,10 @@ pub struct History {
     pub last_pick: Vec<(String, String, String, String)>,
     pub last_notes: Vec<String>,
     pub picks_opened: u64,
+    /// The rows of the open pick (its items name them by index into this) and the listing
+    /// it belongs to (its items are completed when the stores answer).
+    pick_rows: Vec<Summary>,
+    pick_live: Option<u64>,
     pub reads: u64,
     pub resumed: u64,
 }
@@ -112,6 +116,8 @@ impl Default for History {
             last_pick: Vec::new(),
             last_notes: Vec::new(),
             picks_opened: 0,
+            pick_rows: Vec::new(),
+            pick_live: None,
             reads: 0,
             resumed: 0,
         }
@@ -256,6 +262,12 @@ fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
         Some(Listing::default())
     };
     wb.agent.history.gather = Some(Gather { generation, purpose, claude: None, codex });
+    // the pick opens at once with Ferrum's own entries (this window's chats included) and
+    // is completed when the agents' stores answer
+    if let Some((key, _)) = folder(wb) {
+        let first = index(wb).merge(&key, &[]);
+        open_list(wb, purpose, first, Vec::new(), generation, false);
+    }
     claude_request(wb, json!({"op": "list"}), move |v| Msg::ClaudeList {
         generation,
         result: match h::ops::error_of(&v) {
@@ -279,7 +291,7 @@ fn gather_done(wb: &mut Workbench) {
         notes.push("Codex is not running: only its chats started in Ferrum are listed.".into());
     }
     let all = index(wb).merge(&key, &sources);
-    open_list(wb, g.purpose, all, notes);
+    open_list(wb, g.purpose, all, notes, g.generation, true);
 }
 
 /// Today / Yesterday / Last 7 days / Older (local time), and the time to show.
@@ -317,7 +329,17 @@ fn current(wb: &Workbench) -> Option<(String, String)> {
     wb.agent.history.restored.as_ref().map(|r| (r.agent.clone(), r.id.clone()))
 }
 
-fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Vec<String>) {
+fn pick_title(purpose: Purpose2) -> &'static str {
+    match purpose {
+        Purpose2::Open => "Select a chat",
+        Purpose2::Rename => "Select a chat to rename",
+        Purpose2::Delete => "Select a chat to delete from the history",
+    }
+}
+
+/// Open the pick, or complete the one open for this listing (`complete`: every source
+/// answered).
+fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Vec<String>, generation: u64, complete: bool) {
     let cur = current(wb);
     let mut items = Vec::new();
     let mut last_group = "";
@@ -341,23 +363,40 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
         shown.push((group.to_string(), label.clone(), description.clone(), format!("{}\n{}", s.agent, s.id)));
         items.push(QuickItem { label, description, id: format!("{}\n{}", s.agent, s.id), group: first.then(|| group.to_string()), ..Default::default() });
     }
+    let title = pick_title(purpose);
+    let ours_open = wb.agent.history.pick_live == Some(generation) && wb.quick.as_ref().is_some_and(|q| q.input.placeholder == title && q.mode.name() == "pick");
     let hs = &mut wb.agent.history;
     hs.last_pick = shown;
     hs.last_notes = notes.clone();
-    hs.picks_opened += 1;
-    if items.is_empty() {
-        let msg = if notes.is_empty() { "No chats in this folder yet.".to_string() } else { format!("No chats listed. {}", notes.join(" ")) };
-        wb.notify(Level::Info, &msg);
+    if ours_open {
+        // completed in place: what the user typed and the filter stay
+        hs.pick_rows = all;
+        if let Some(q) = wb.quick.as_mut() {
+            if let crate::quick_input::QuickMode::Pick { items: it, .. } = &mut q.mode {
+                *it = items;
+            }
+            q.message = notes.join(" ");
+            q.computed_for = None;
+        }
+        crate::quick_input::refresh(wb);
         return;
     }
-    let title = match purpose {
-        Purpose2::Open => "Select a chat".to_string(),
-        Purpose2::Rename => "Select a chat to rename".to_string(),
-        Purpose2::Delete => "Select a chat to delete from the history".to_string(),
-    };
-    let by_id: Vec<Summary> = all;
-    crate::quick_input::open_pick(wb, &title, items, move |wb, cx, it| {
-        let Some(s) = by_id.iter().find(|s| format!("{}\n{}", s.agent, s.id) == it.id).cloned() else { return };
+    if hs.pick_live == Some(generation) && complete {
+        // the user closed the pick meanwhile
+        return;
+    }
+    if items.is_empty() {
+        if complete {
+            let msg = if notes.is_empty() { "No chats in this folder yet.".to_string() } else { format!("No chats listed. {}", notes.join(" ")) };
+            wb.notify(Level::Info, &msg);
+        }
+        return;
+    }
+    hs.picks_opened += 1;
+    hs.pick_live = Some(generation);
+    hs.pick_rows = all;
+    crate::quick_input::open_pick(wb, title, items, move |wb, cx, it| {
+        let Some(s) = wb.agent.history.pick_rows.iter().find(|s| format!("{}\n{}", s.agent, s.id) == it.id).cloned() else { return };
         match purpose {
             Purpose2::Open => open_past(wb, cx, s),
             Purpose2::Rename => rename(wb, s),

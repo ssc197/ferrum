@@ -124,7 +124,7 @@ fn pick(text: &str) -> String {
 #[test]
 fn the_list_is_grouped_ordered_searchable_and_this_folders_only() {
     let e = env_claude();
-    let s = format!("{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}type docs\nwait 100\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let s = format!("{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}type docs\nwait 100\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run_home(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
@@ -159,7 +159,7 @@ fn the_list_is_grouped_ordered_searchable_and_this_folders_only() {
 fn a_picked_chat_shows_its_transcript_and_resumes_with_the_limits() {
     let e = env_claude();
     let s = format!(
-        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\n{}cmd workbench.action.chat.submit {{\"text\": \"and now the tests\"}}\n{}{}",
+        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\n{}cmd workbench.action.chat.submit {{\"text\": \"and now the tests\"}}\n{}{}",
         pick("parser"),
         dump(&e, "a.json"),
         turn_done(0),
@@ -200,7 +200,7 @@ fn the_gate_comes_before_a_resumed_chat_starts() {
     let e = env_claude();
     std::fs::write(e.ws.join("CLAUDE.md"), "Be helpful.\n").unwrap();
     let s = format!(
-        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 15000 /modal != null\nwait 300\n{}",
+        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 15000 /modal != null\nwait 300\n{}",
         pick("parser"),
         dump(&e, "a.json")
     );
@@ -214,7 +214,7 @@ fn the_gate_comes_before_a_resumed_chat_starts() {
 #[test]
 fn a_restart_reopens_the_last_chat_without_starting_anything_and_idles() {
     let e = env_claude();
-    let s1 = format!("{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}wait-for 15000 /agent/history/restored/id == \"{YESTERDAY}\"\nwait 300\n", pick("docs"));
+    let s1 = format!("{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"{YESTERDAY}\"\nwait 300\n", pick("docs"));
     let (code, out) = run_home(&e, &s1);
     assert_eq!(code, 0, "{out}");
     // the second start: the chat shows the same past chat, nothing runs
@@ -239,7 +239,7 @@ fn rename_delete_and_clear() {
         "{OPEN_CLAUDE}cmd agent.test.history {{\"do\": \"rename\", \"agent\": \"claude-code\", \"id\": \"{WEEK}\", \"title\": \"My renamed chat\"}}\n\
          cmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"id\": \"{YESTERDAY}\"}}\n\
          cmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"id\": \"{OLD}\", \"agentToo\": true}}\n\
-         wait 1500\n{SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}key escape\n\
+         wait 1500\n{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}key escape\n\
          cmd agent.test.history {{\"do\": \"clear\"}}\n{SHOW}wait 1500\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json")
@@ -280,16 +280,16 @@ fn codex_threads_are_listed_read_and_resumed() {
     let e = env_codex();
     let s = format!(
         "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"hi\"}}\n{}\
-         {SHOW}wait-for 15000 /agent/history/picksOpened == 1\n{}{}wait-for 15000 /agent/history/restored/id == \"019a0000-0000-7000-8000-0000000000aa\"\n{}\
+         {SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}{}wait-for 15000 /agent/history/restored/id == \"019a0000-0000-7000-8000-0000000000aa\"\n{}\
          cmd workbench.action.chat.submit {{\"text\": \"go on\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\nwait-for 20000 /agent/conns/0/session == \"019a0000-0000-7000-8000-0000000000aa\"\nwait-for 120000 /agent/conns/0/transcript contains \"Continued in Codex\"\n{}",
         turn_done(0),
         dump(&e, "a.json"),
-        pick("Codex old"),
+        format!("{}type Codex old\nwait 100\n{}key enter\n", "", dump(&e, "q.json")),
         dump(&e, "b.json"),
         dump(&e, "c.json")
     );
     let (code, out) = run_home(&e, &s);
-    assert_eq!(code, 0, "{out}");
+    assert_eq!(code, 0, "{out}\nquick: {}\nhistory: {}", state(&e, "q.json")["quickInput"], state(&e, "q.json")["agent"]["history"]);
     let a = state(&e, "a.json");
     let labels = a["agent"]["history"]["pick"].to_string();
     assert!(labels.contains("Codex old chat") && !labels.contains("Not ours"), "{labels}");
@@ -313,7 +313,7 @@ fn wsl_reads_the_distributions_store_through_the_server() {
     // the folder is trusted as the remote host's folder
     let key = format!("test+Ubuntu:{}", e.ws.display());
     ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
-    let s = format!("{OPEN_CLAUDE}{SHOW}wait-for 20000 /agent/history/picksOpened == 1\n{}{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\n{}", dump(&e, "a.json"), pick("parser"), dump(&e, "b.json"));
+    let s = format!("{OPEN_CLAUDE}{SHOW}wait-for 20000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\n{}", dump(&e, "a.json"), pick("parser"), dump(&e, "b.json"));
     let (code, out) = run_remote(&e, &s, &[&p(&e.ws)], &[]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
@@ -332,7 +332,7 @@ fn history_screenshots() {
     std::fs::create_dir_all(&dir).unwrap();
     let e = env_claude();
     let s = format!(
-        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait 300\nshot {}\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\nwait 500\nshot {}\n",
+        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\nwait 300\nshot {}\n{}wait-for 15000 /agent/history/restored/id == \"{TODAY}\"\nwait 500\nshot {}\n",
         dir.join("history-pick.png").display(),
         pick("parser"),
         dir.join("history-resumed-transcript.png").display()
