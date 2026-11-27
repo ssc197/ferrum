@@ -114,7 +114,7 @@ fn folder_identity(wb: &Workbench) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
-        ferrum_agent::manifest::stamp_of(&root).map(|s| format!("ino:{}", s.ino))
+        super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino))
     }
 }
 
