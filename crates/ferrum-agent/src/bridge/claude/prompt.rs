@@ -14,7 +14,9 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 /// token of its own, inside quotes too. So: a name without whitespace is `@path`; a name
 /// with spaces or tabs is quoted; a name that would break out of its token or add a line —
 /// a quote, an `@` after whitespace, a line break or other control / line-separator
-/// character — is refused (`Err` says why, for the user).
+/// character — is refused (`Err` says why, for the user). So is a path with a `#` (Claude Code
+/// reads only the part before it as the file) and a name ending in " (agent)" (an agent
+/// mention).
 pub fn mention(path: &str) -> Result<String, String> {
     let bad = path.chars().find(|c| c.is_control() || matches!(*c, '\u{2028}' | '\u{2029}' | '\u{0085}' | '"'));
     if let Some(c) = bad {
@@ -27,6 +29,16 @@ pub fn mention(path: &str) -> Result<String, String> {
     }
     if path.is_empty() {
         return Err("it has no name".into());
+    }
+    // Claude Code takes everything from the first `#` of a mention as a line
+    // range / fragment (`^([^#]+)(?:#…)?(?:#[^#]*)?$`): `/ws/.env#notes.md` would read
+    // `/ws/.env`. And a quoted mention ending in " (agent)" names an agent, not a file.
+    // (Refused rather than rewritten: the part before the `#` is another file.)
+    if path.contains('#') {
+        return Err("its path contains `#` (Claude Code would read only the part before the `#` as the file name — another file)".into());
+    }
+    if path.to_lowercase().ends_with(" (agent)") {
+        return Err("its name ends in \" (agent)\" (Claude Code would read it as a mention of an agent, not of a file)".into());
     }
     Ok(if chars.iter().any(|c| ws(*c)) { format!("@\"{path}\"") } else { format!("@{path}") })
 }
@@ -175,5 +187,27 @@ mod tests {
         assert_eq!(uri_to_path("file:///C:/x/y"), "C:/x/y");
         assert_eq!(uri_to_path("file:///a%"), "/a%");
         assert_eq!(uri_to_path("https://x"), "https://x");
+    }
+
+    /// Claude Code reads an `@` mention as
+    /// `^([^#]+)(?:#(L|…)(\d+)(?:-(\d+))?)?(?:#[^#]*)?$` — the FILE is the part before the
+    /// first `#` — and a quoted name ending in " (agent)" as a mention of an agent. Such
+    /// names are refused (the user is told to rename the file), never sent.
+    #[test]
+    fn a_hash_or_an_agent_suffix_in_a_name_is_refused() {
+        for p in ["/ws/.env#notes.md", "/ws/a#b/c.rs", "/ws/x.rs#L1-9", "#"] {
+            let r = mention(p);
+            assert!(r.as_ref().is_err_and(|w| w.contains('#')), "{p}: {r:?}");
+        }
+        for p in ["/ws/my helper (agent)", "/ws/x (agent)", "/ws/x (AGENT)"] {
+            let r = mention(p);
+            assert!(r.as_ref().is_err_and(|w| w.contains("(agent)")), "{p}: {r:?}");
+        }
+        // what stays allowed
+        assert_eq!(mention("/ws/a (agentic).md").unwrap(), "@\"/ws/a (agentic).md\"");
+        assert_eq!(mention("/ws/agent.rs").unwrap(), "@/ws/agent.rs");
+        assert_eq!(mention("/ws/(agent)").unwrap(), "@/ws/(agent)");
+        // the note sent instead never carries the name
+        assert!(!mention_or_note("/ws/.env#notes.md").contains(".env"));
     }
 }
