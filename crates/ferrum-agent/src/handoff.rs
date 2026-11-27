@@ -271,28 +271,26 @@ fn pct(used: u64, size: u64) -> u64 {
 /// diff is stored. Secret-looking values are masked in the whole document.
 pub fn render(f: &Facts, notes: Option<&str>, when: &str, diff_path: Option<&str>) -> (String, usize) {
     let mut d = String::new();
-    d.push_str(&format!("# Handoff \u{2014} {} \u{2014} {when}\n\n", if f.folder.is_empty() { "this folder" } else { &f.folder }));
+    let one = |s: &str| reported_line(s, REPORTED_CHARS);
+    d.push_str(&format!("# Handoff \u{2014} {} \u{2014} {when}\n\n", if f.folder.is_empty() { "this folder".to_string() } else { one(&f.folder) }));
     d.push_str(&format!(
-        "> Written by Ferrum for a fresh {} session. **Facts** come from Ferrum's own records of the session; **Notes** were written by the agent (at most {NOTES_WORD_CAP} words). Edit anything before you continue. Values that look like secrets are masked.\n\n",
-        if f.agent.is_empty() { "agent" } else { &f.agent }
+        "> Written by Ferrum for a fresh {} session. **Facts** come from Ferrum's own records of the session; **Reported by the agent** is what the agent said it read, ran and planned (one line per item, not checked by Ferrum); **Notes** were written by the agent (at most {NOTES_WORD_CAP} words). Edit anything before you continue. Values that look like secrets are masked.\n\n",
+        if f.agent.is_empty() { "agent".to_string() } else { one(&f.agent) }
     ));
     d.push_str("## Facts (recorded by Ferrum)\n\n");
-    let mut line = format!("- Agent: {}", if f.agent.is_empty() { "?" } else { &f.agent });
+    let mut line = format!("- Agent: {}", if f.agent.is_empty() { "?".to_string() } else { one(&f.agent) });
     if let Some(m) = &f.mode {
-        line.push_str(&format!(" \u{00b7} Mode: {m}"));
+        line.push_str(&format!(" \u{00b7} Mode: {}", one(m)));
     }
     if let Some(m) = &f.model {
-        line.push_str(&format!(" \u{00b7} Model: {m}"));
+        line.push_str(&format!(" \u{00b7} Model: {}", one(m)));
     }
     if let Some(b) = &f.branch {
-        line.push_str(&format!(" \u{00b7} Branch: {b}"));
+        line.push_str(&format!(" \u{00b7} Branch: {}", one(b)));
     }
     d.push_str(&line);
     d.push('\n');
-    if let Some((u, s)) = f.usage {
-        d.push_str(&format!("- Context when handed off: {}% ({u} of {s} tokens, as the agent reported)\n", pct(u, s)));
-    }
-    d.push_str(&format!("- Previous session: {} ({} message{} from you)\n", f.session, f.messages.len(), if f.messages.len() == 1 { "" } else { "s" }));
+    d.push_str(&format!("- Previous session: {} ({} message{} from you)\n", one(&f.session), f.messages.len(), if f.messages.len() == 1 { "" } else { "s" }));
     let list = |d: &mut String, title: &str, items: Vec<String>, empty: &str| {
         d.push_str(&format!("\n### {title}\n\n"));
         if items.is_empty() {
@@ -308,34 +306,78 @@ pub fn render(f: &Facts, notes: Option<&str>, when: &str, diff_path: Option<&str
             d.push_str(&format!("- \u{2026} and {} more\n", total - LIST_CAP));
         }
     };
+    // the user's own words, verbatim: hidden characters revealed, every further line
+    // indented into its list item (no line of a message starts at column 0)
     list(
         &mut d,
         "Your messages (verbatim)",
-        f.messages.iter().enumerate().map(|(i, m)| format!("{}. {}", i + 1, m.replace('\n', "\n   "))).collect(),
+        f.messages.iter().enumerate().map(|(i, m)| format!("{}. {}", i + 1, crate::policy::reveal_text(m).replace('\r', "").replace('\n', "\n   "))).collect(),
         "None.",
     );
-    list(&mut d, "Files read", f.reads.iter().map(|p| format!("- `{p}`")).collect(), "None reported.");
-    let mut edits: Vec<String> = f.edits.iter().map(|e| format!("- `{}` (+{} \u{2212}{})", e.path, e.added, e.removed)).collect();
+    let code = |s: &str| one(s).replace('`', "'");
+    let mut edits: Vec<String> = f.edits.iter().map(|e| format!("- `{}` (+{} \u{2212}{})", code(&e.path), e.added, e.removed)).collect();
     if let (Some(p), false) = (diff_path, f.edits.is_empty()) {
-        edits.push(format!("\nFull diff: [{}]({})", Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p));
+        let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        edits.push(format!("\nFull diff: [{}](<{}>)", one(&name).replace([']', '['], "_"), one(p).replace(['<', '>'], "_")));
     }
     list(&mut d, "Files edited", edits, "None.");
-    list(&mut d, "Commands run", f.commands.iter().map(|c| format!("- `{}` \u{2014} {}", c.command.replace('`', "'"), c.status)).collect(), "None.");
-    list(&mut d, "Review decisions", f.reviews.iter().map(|(p, w)| format!("- `{p}` \u{2014} {w}")).collect(), "None yet.");
-    list(&mut d, "Open permission denials", f.denials.iter().map(|x| format!("- {x}")).collect(), "None.");
-    list(
+    list(&mut d, "Review decisions", f.reviews.iter().map(|(p, w)| format!("- `{}` \u{2014} {}", code(p), one(w))).collect(), "None yet.");
+    list(&mut d, "Open permission denials", f.denials.iter().map(|x| format!("- {}", one(x))).collect(), "None.");
+    // what the agent reported about itself: one revealed, capped line per item, fenced
+    d.push_str("\n## Reported by the agent (not checked by Ferrum)\n\n");
+    if let Some((u, s)) = f.usage {
+        d.push_str(&format!("- Context when handed off: {}% ({u} of {s} tokens, as the agent reported)\n", pct(u, s)));
+    }
+    let fenced = |d: &mut String, title: &str, items: Vec<String>, empty: &str| {
+        d.push_str(&format!("\n### {title}\n\n"));
+        if items.is_empty() {
+            d.push_str(&format!("{empty}\n"));
+            return;
+        }
+        let total = items.len();
+        let shown: Vec<String> = items.into_iter().take(LIST_CAP).collect();
+        let f = fence_for(&shown);
+        d.push_str(&format!("{f}text\n"));
+        for i in &shown {
+            d.push_str(i);
+            d.push('\n');
+        }
+        d.push_str(&format!("{f}\n"));
+        if total > LIST_CAP {
+            d.push_str(&format!("- \u{2026} and {} more\n", total - LIST_CAP));
+        }
+    };
+    fenced(&mut d, "Files read", f.reads.iter().map(|p| format!("- {}", one(p))).collect(), "None reported.");
+    fenced(&mut d, "Commands run", f.commands.iter().map(|c| format!("- {} \u{2014} {}", one(&c.command), one(&c.status))).collect(), "None.");
+    fenced(
         &mut d,
-        "Plan (as the agent reported it)",
-        f.plan.iter().map(|p| format!("- [{}] {} ({})", if p.status == "completed" { "x" } else { " " }, p.content, p.status)).collect(),
+        "Plan",
+        f.plan.iter().map(|p| format!("- [{}] {} ({})", if p.status == "completed" { "x" } else { " " }, one(&p.content), one(&p.status))).collect(),
         "No plan reported.",
     );
-    d.push_str(&format!("\n## Notes (written by {})\n\n", if f.agent.is_empty() { "the agent" } else { &f.agent }));
+    d.push_str(&format!("\n## Notes (written by {})\n\n", if f.agent.is_empty() { "the agent".to_string() } else { one(&f.agent) }));
     match notes {
         Some(n) if !n.trim().is_empty() => d.push_str(n.trim()),
         _ => d.push_str("The agent wrote no notes."),
     }
     d.push('\n');
     mask_secrets(&d)
+}
+
+/// Characters of one agent-reported item in the document (then "…").
+pub const REPORTED_CHARS: usize = 300;
+
+/// One line of text Ferrum did not write: every hidden character and line break revealed
+/// (`\u{000a}` ...), so it cannot start a line, a heading or a list of its own; at most
+/// `cap` characters.
+pub fn reported_line(s: &str, cap: usize) -> String {
+    trim_chars(&crate::policy::reveal(s.trim()), cap)
+}
+
+/// A code fence longer than every backtick run in `items` (at least three).
+fn fence_for(items: &[String]) -> String {
+    let longest = items.iter().map(|i| i.split(|c| c != '`').map(str::len).max().unwrap_or(0)).max().unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
 }
 
 /// The Notes part of a document (to check the cap): the text after the Notes heading.
