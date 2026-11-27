@@ -97,7 +97,9 @@ fn window(e: &Env, script: &str, now: Option<i64>) -> (i32, String) {
 
 fn run_routine(e: &Env, id: &str) -> (i32, String) {
     let mut c = ferrum(e);
-    c.arg("--run-routine").arg(id).arg("--trigger").arg("manual");
+    // the fixed clock: a run recorded at the wall time would make the window's view of
+    // the schedule depend on the time of day
+    c.arg("--run-routine").arg(id).arg("--trigger").arg("manual").env("FERRUM_ROUTINES_NOW", (now() * 1000).to_string());
     let o = agent_env::common::output(&mut c);
     (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).into_owned())
 }
@@ -203,7 +205,7 @@ fn the_gate_stops_an_unattended_run_until_the_user_accepts_the_configuration() {
     // the window: the row says so, Review Configuration... shows the folder's dialog; accepted,
     // the next run starts
     let s = format!("settle\n{}{ACCEPT}wait 300\n{}", cmd("routines.approve", json!({"id": r.id})), dump(&e, "a.json"));
-    let (code, out) = window(&e, &s, None);
+    let (code, out) = window(&e, &s, Some(now()));
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["agent"]["customize"]["routines"]["routines"][0]["state"], "Waiting for approval", "{}", a["agent"]["customize"]["routines"]);
@@ -276,7 +278,9 @@ fn missed_while_closed_is_marked_and_run_if_missed_runs_once() {
 #[test]
 fn routines_far_in_the_future_cost_zero_wakes() {
     let e = setup(json!([]));
-    let r = routine(&e, "r0000000000e1", Schedule::Once { at: Civil::new(2027, 6, 1, 9, 0) }, now());
+    // the real clock (the timer must be armed): a year after the wall time, whenever this runs
+    let year = 1970 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 31_556_952 + 1;
+    let r = routine(&e, "r0000000000e1", Schedule::Once { at: Civil::new(year as i64, 6, 1, 9, 0) }, now());
     store(&e).save(std::slice::from_ref(&r)).unwrap();
     let s = format!("cmd workbench.view.agentCustomizations\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = window(&e, &s, None);
