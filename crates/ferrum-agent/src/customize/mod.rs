@@ -340,7 +340,8 @@ pub fn settings_effects(v: &Value) -> Vec<String> {
             }
             "enabledPlugins" => {
                 for (pk, pv) in x.as_object().into_iter().flatten() {
-                    if pv.as_bool() == Some(true) {
+                    // (Claude Code: any value but null / false is "on")
+                    if !(pv.is_null() || *pv == Value::Bool(false)) {
                         out.push(format!("enables the plugin {} \u{2014} turned off by Ferrum (enabledPlugins false in its --settings): its skills, hooks and MCP servers do not load", reveal(pk)));
                     } else {
                         out.push(format!("sets enabledPlugins.{} = {}", reveal(pk), effect_value(&reveal(&pv.to_string()))));
@@ -876,6 +877,12 @@ fn scan_claude_dir(inv: &mut Inventory, dir: &Path, scope: Scope, follow: bool) 
     }
 }
 
+/// A plugin id as Claude Code compares them (claude 2.1.332, `Kt`): NFC, lower-case.
+pub fn plugin_key(id: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    id.nfc().collect::<String>().to_lowercase()
+}
+
 fn scan_claude_settings(inv: &mut Inventory, p: &Path, scope: Scope, follow: bool) {
     let text = match read_bounded(p, MAX_FILE, follow) {
         Ok(Some(t)) => t,
@@ -891,15 +898,20 @@ fn scan_claude_settings(inv: &mut Inventory, p: &Path, scope: Scope, follow: boo
     {
         inv.skill_overrides = o.iter().take(500).filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
     }
-    let enabled = |v: &Value| -> Vec<String> { v.get("enabledPlugins").and_then(Value::as_object).map(|m| m.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).take(500).collect()).unwrap_or_default() };
+    // Claude Code counts any value other than undefined / null / false as
+    // "on". The project's keys: EVERY key it lists (whatever its value) — each is forced off
+    // in the flag layer unless the user's own settings enable that plugin.
+    let keys = |v: &Value, all: bool| -> Vec<String> {
+        v.get("enabledPlugins").and_then(Value::as_object).map(|m| m.iter().filter(|(_, on)| all || !(on.is_null() || **on == Value::Bool(false))).map(|(k, _)| k.clone()).take(500).collect()).unwrap_or_default()
+    };
     if scope == Scope::Project {
         inv.project_settings_effects = settings_effects(&v);
         inv.project_helper_keys = FLAG_NEUTRALISED.iter().filter(|k| v.get(**k).is_some()).map(|k| k.to_string()).collect();
-        inv.project_plugins = enabled(&v);
+        inv.project_plugins = keys(&v, true);
     }
     if scope == Scope::User {
         inv.user_helpers = FLAG_NEUTRALISED.iter().filter_map(|k| Some((k.to_string(), v.get(*k)?.clone()))).collect();
-        inv.user_plugins = enabled(&v);
+        inv.user_plugins = keys(&v, false);
     }
     let Some(hooks) = v.get("hooks").and_then(Value::as_object) else { return };
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
@@ -982,7 +994,7 @@ fn scan_plugins(inv: &mut Inventory, h: &Homes, root: Option<&Path>) {
             .ok()
             .flatten()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("enabledPlugins").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false))).collect()))
+            .and_then(|v| v.get("enabledPlugins").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| (k.clone(), !(v.is_null() || *v == Value::Bool(false)))).collect()))
             .unwrap_or_default()
     };
     let user_on = enabled_in(&h.claude_dir.join("settings.json"));

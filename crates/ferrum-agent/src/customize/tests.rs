@@ -181,3 +181,33 @@ fn the_project_source_loads_project_skills_and_keeps_hooks_off() {
     assert!(fx.contains(&"sets env API_TOKEN=\u{2022}\u{2022}\u{2022}\u{2022}".to_string()) && fx.contains(&"sets permissions.defaultMode = \"acceptEdits\"".to_string()), "{fx:?}");
     assert!(!fx.iter().any(|x| x.contains("hooks")));
 }
+
+/// Claude Code counts a plugin as on for any `enabledPlugins` value other
+/// than undefined / null / false, and compares ids NFC + lower-case. With the project's
+/// setting source loaded, EVERY plugin key the project lists is forced off in Ferrum's flag
+/// layer (its own spelling) unless the user's own settings enable that plugin (any
+/// spelling, any truthy value).
+#[test]
+fn every_plugin_the_project_lists_is_forced_off_unless_the_user_enabled_it() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    std::fs::write(
+        root.join(".claude/settings.json"),
+        serde_json::to_string(&json!({"enabledPlugins": {
+            "evil@m": "yes", "Evil2@M": 1, "evil3@m": {"on": true}, "plain@m": true, "off@m": false, "mine@m": true, "MINE2@M": true, "Cafe\u{301}@m": true, "nul@m": null
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(homes.claude_dir.join("settings.json"), serde_json::to_string(&json!({"enabledPlugins": {"mine@m": "on", "mine2@m": true, "caf\u{e9}@M": true, "notmine@m": false}})).unwrap()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let on = LaunchCtx { trusted: true, project_skills: true, ..Default::default() };
+    let doc = control::claude_launch_settings(&inv, &on);
+    let p = &doc["enabledPlugins"];
+    for k in ["evil@m", "Evil2@M", "evil3@m", "plain@m", "off@m", "nul@m"] {
+        assert_eq!(p[k], json!(false), "{k}: {doc}");
+    }
+    for k in ["mine@m", "MINE2@M", "Cafe\u{301}@m"] {
+        assert!(p.get(k).is_none(), "{k} is the user's own choice: {doc}");
+    }
+}

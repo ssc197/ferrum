@@ -197,7 +197,10 @@ pub fn claude_launch_settings(inv: &Inventory, ctx: &LaunchCtx) -> Value {
         // a plugin only the PROJECT enables stays off while its setting source is loaded
         // (its skills, hooks and MCP servers): the user turns it on in this view
         if ctx.loads_project_skills() && !ctx.claude_project_settings {
-            for p in inv.project_plugins.iter().filter(|p| !inv.user_plugins.contains(p)) {
+            // (every key the project lists, whatever its value; the user's own choice by
+            // Claude Code's comparison of ids: NFC, lower-case)
+            let mine: std::collections::BTreeSet<String> = inv.user_plugins.iter().map(|p| super::plugin_key(p)).collect();
+            for p in inv.project_plugins.iter().filter(|p| !mine.contains(&super::plugin_key(p))) {
                 plugins.entry(p.clone()).or_insert(json!(false));
             }
         }
