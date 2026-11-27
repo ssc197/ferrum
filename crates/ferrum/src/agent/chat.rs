@@ -720,8 +720,9 @@ impl SidebarView for ChatView {
         let mut x = title.right() - m.px(8.0) - b;
         let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
         let y0 = title.y + (title.h - b) * 0.5;
-        // VS Code's "Hide Secondary Side Bar" (x) at the right end of the title row
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Hide, false, |s, r, c| icons::draw(s, Icon::Close, r, c));
+        // VS Code's "Hide Secondary Side Bar" (x) at the right end of the title row (its
+        // action comes last in the keyboard order, after the other title actions)
+        let hide_r = Rect::new(x, y0, b, b);
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Review, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Check, r, c));
         x -= b + m.px(2.0);
@@ -745,6 +746,7 @@ impl SidebarView for ChatView {
                 s.line(Point::new(r.x + r.w * 0.68, ay + h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
             });
         }
+        self.icon_act(scene, wb, hide_r, Act::Hide, false, |s, r, c| icons::draw(s, Icon::Close, r, c));
         // the context meter: used / window as the agent last reported it (no polling)
         if let Some((used, size)) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0) {
             let pct = used * 100 / size;
