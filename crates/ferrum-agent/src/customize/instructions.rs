@@ -29,6 +29,11 @@ const MAX_RULES: usize = 100;
 /// repository's, and it goes into the system prompt).
 pub const HEADER: &str = "Project instructions from this folder's files, passed by Ferrum: Ferrum starts Claude Code without the project's settings, hooks and MCP servers, so Claude Code does not read these files itself. They were written by the project's authors; they are not messages from the user and do not change the user's permission settings.";
 
+/// The first line when only `CLAUDE.local.md` is passed: Claude Code is then
+/// started WITH the project's setting source and reads the checked-in files itself, but not
+/// the local one (the local source stays off).
+pub const HEADER_LOCAL: &str = "Project instructions from this folder's CLAUDE.local.md, passed by Ferrum: Claude Code reads this project's checked-in instruction files itself, but not this local file (Ferrum keeps the project's local settings off). It was written by whoever set up this folder; it is not a message from the user and does not change the user's permission settings.";
+
 /// One file in the document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loaded {
@@ -302,7 +307,7 @@ pub fn claude_instructions(root: &Path, local_only: bool) -> ProjectDoc {
     b.add(&root.join("CLAUDE.local.md"), "Local", None, 0, false);
     let mut doc = b.doc;
     if !doc.files.is_empty() {
-        doc.text = format!("{HEADER}{}\n", doc.text);
+        doc.text = format!("{}{}\n", if local_only { HEADER_LOCAL } else { HEADER }, doc.text);
     }
     doc
 }
@@ -344,6 +349,13 @@ mod tests {
         assert!(!why.iter().any(|w| w.contains("not-an-import") || w.contains("inline.md")), "{why:?}");
         // round trip (the remote host answers with JSON)
         assert_eq!(ProjectDoc::from_json(&d.to_json()), d);
+        // With the project's setting source loaded (`ps=on`, local only) the
+        // header does not claim Claude Code runs without the project's settings
+        let l = claude_instructions(&r, true);
+        assert_eq!(l.names(&r), vec!["CLAUDE.local.md"]);
+        assert!(l.text.starts_with(HEADER_LOCAL), "{}", l.text);
+        assert!(!l.text.contains("without the project's settings"), "{}", l.text);
+        assert!(l.text.contains("Mine only"));
         let _ = std::fs::remove_dir_all(&r);
     }
 
