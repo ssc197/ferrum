@@ -53,17 +53,20 @@ pub enum CloudMsg {
 /// Output bound of one command.
 const MAX_OUT: usize = 8 << 20;
 
-/// Run `program args` in `cwd` (no shell, stdin closed) with a deadline.
-pub fn run_cmd(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Result<(i32, String, String), String> {
+/// Run `program args` (the shared invocation of `ferrum_platform::cli`: the program as
+/// Ferrum's policy resolved it with its `env` interpreter, a PATH without relative, empty or
+/// in-folder entries, the stated `cwd`; no shell, stdin closed) with a deadline; the whole
+/// process tree is killed at the deadline.
+pub fn run_cmd(program: &ferrum_platform::cli::Program, args: &[String], cwd: ferrum_platform::cli::Cwd, timeout: Duration) -> Result<(i32, String, String), String> {
     use std::io::Read;
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let roots: Vec<PathBuf> = match &cwd {
+        ferrum_platform::cli::Cwd::Folder(r) => vec![r.clone()],
+        _ => Vec::new(),
+    };
+    let inv = ferrum_platform::cli::invocation(program, args, cwd, &roots, None);
+    let mut cmd = inv.command();
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd).map_err(|e| format!("{}: {e}", program.exec.display()))?;
     let mut readers = Vec::new();
     for s in [child.stdout.take().map(|x| Box::new(x) as Box<dyn Read + Send>), child.stderr.take().map(|x| Box::new(x) as Box<dyn Read + Send>)].into_iter().flatten() {
         readers.push(std::thread::spawn(move || {
@@ -78,9 +81,10 @@ pub fn run_cmd(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -
             Ok(Some(s)) => break s.code().unwrap_or(-1),
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
+                tree.kill();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("`{} {}` did not finish within {} s", program.display(), args.first().cloned().unwrap_or_default(), timeout.as_secs()));
+                return Err(format!("`{} {}` did not finish within {} s", program.exec.display(), args.first().cloned().unwrap_or_default(), timeout.as_secs()));
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -89,19 +93,17 @@ pub fn run_cmd(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -
     Ok((code, outs.next().unwrap_or_default(), outs.next().unwrap_or_default()))
 }
 
-/// The agent's own program, resolved by Ferrum's program policy.
-fn program(agent: AgentKind) -> Result<PathBuf, String> {
+/// The agent's own program, resolved by Ferrum's program policy, with its `env`
+/// interpreter (`ferrum_platform::cli`).
+fn program(agent: AgentKind) -> Result<ferrum_platform::cli::Program, String> {
     let e = super::headless::entry(agent);
     match ferrum_agent::registry::detect_on(&e, &[], &ferrum_agent::hostops::LocalPrograms).0.installed {
-        ferrum_agent::registry::Installed::Yes { program } => Ok(program),
+        ferrum_agent::registry::Installed::Yes { program } => ferrum_agent::registry::launch_of(program, &[], &ferrum_agent::registry::resolve_program),
         ferrum_agent::registry::Installed::No { hint } => Err(format!("{} is not installed. {hint}", e.display_name)),
         ferrum_agent::registry::Installed::Refused { reason } => Err(reason),
     }
 }
 
-fn home() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(std::env::temp_dir)
-}
 
 fn job(wb: &mut Workbench, what: &str, f: impl FnOnce() -> CloudMsg + Send + 'static) {
     let (tx, waker) = (st(wb).tx.clone(), wb.waker.clone());
@@ -113,9 +115,9 @@ fn job(wb: &mut Workbench, what: &str, f: impl FnOnce() -> CloudMsg + Send + 'st
     });
 }
 
-fn codex(args: Vec<String>, cwd: PathBuf, timeout: Duration) -> Result<String, String> {
+fn codex(args: Vec<String>, cwd: ferrum_platform::cli::Cwd, timeout: Duration) -> Result<String, String> {
     let p = program(AgentKind::Codex)?;
-    match run_cmd(&p, &args, &cwd, timeout)? {
+    match run_cmd(&p, &args, cwd, timeout)? {
         (0, out, _) => Ok(out),
         (code, out, err) => Err(cloud::failure_reason(code, &out, &err)),
     }
@@ -134,7 +136,7 @@ pub fn refresh(wb: &mut Workbench) {
         return;
     }
     st(wb).cloud.busy = Some("Listing Codex Cloud tasks".into());
-    job(wb, "codex cloud list --json", || CloudMsg::List(codex(cloud::list_args(None), home(), Duration::from_secs(60))));
+    job(wb, "codex cloud list --json", || CloudMsg::List(codex(cloud::list_args(None), ferrum_platform::cli::Cwd::Neutral, Duration::from_secs(60))));
 }
 
 fn task_arg(a: &Value) -> Option<String> {
@@ -143,7 +145,7 @@ fn task_arg(a: &Value) -> Option<String> {
 
 pub fn status(wb: &mut Workbench, task: String) {
     let t = task.clone();
-    job(wb, &format!("codex cloud status {task}"), move || CloudMsg::Status(t, codex(cloud::status_args(&task), home(), Duration::from_secs(60))));
+    job(wb, &format!("codex cloud status {task}"), move || CloudMsg::Status(t, codex(cloud::status_args(&task), ferrum_platform::cli::Cwd::Neutral, Duration::from_secs(60))));
 }
 
 /// The folder Codex Cloud diffs are applied to (the open folder, trusted).
@@ -167,7 +169,7 @@ pub fn diff(wb: &mut Workbench, task: String, then_apply: bool) {
     let t = task.clone();
     st(wb).cloud.busy = Some(format!("Fetching the diff of {task}"));
     job(wb, &format!("codex cloud diff {task}"), move || {
-        let result = codex(cloud::diff_args(&task), home(), Duration::from_secs(120)).map(|d| {
+        let result = codex(cloud::diff_args(&task), ferrum_platform::cli::Cwd::Neutral, Duration::from_secs(120)).map(|d| {
             // the text before (the folder's file) and after (the hunks applied) of each file
             let files = cloud::split_diff(&d)
                 .into_iter()
@@ -240,7 +242,7 @@ fn apply_now(wb: &mut Workbench, task: String, root: PathBuf, files: Vec<String>
             return CloudMsg::Applied { task: t, root, result: Err(format!("{e}: start a Codex chat in this folder once and accept it, then Apply again.")), files: Vec::new() };
         }
         let before: Vec<(String, Option<String>)> = files.iter().map(|f| (f.clone(), std::fs::read_to_string(root.join(f)).ok())).collect();
-        let result = codex(cloud::apply_args(&task), root.clone(), Duration::from_secs(300));
+        let result = codex(cloud::apply_args(&task), ferrum_platform::cli::Cwd::Folder(root.clone()), Duration::from_secs(300));
         let contents = before.into_iter().map(|(path, before)| {
             let after = std::fs::read_to_string(root.join(&path)).ok();
             FileContent { path, before, after, omitted: None }
@@ -273,7 +275,7 @@ pub fn new_task(wb: &mut Workbench) {
                 if let Err(e) = ferrum_agent::routines::run::gate(&root, &profile, accepted.as_deref()) {
                     return CloudMsg::Exec(Err(e));
                 }
-                CloudMsg::Exec(codex(cloud::exec_args(&env, None, 1, &prompt), root, Duration::from_secs(120)))
+                CloudMsg::Exec(codex(cloud::exec_args(&env, None, 1, &prompt), ferrum_platform::cli::Cwd::Folder(root), Duration::from_secs(120)))
             });
         });
     });
@@ -291,12 +293,12 @@ pub fn claude_refresh(wb: &mut Workbench) {
         let r = (|| {
             let p = program(AgentKind::Claude)?;
             // the flags this claude defines (its help, in the user's home)
-            let help = run_cmd(&p, &["--help".to_string()], &home(), Duration::from_secs(15)).map(|x| x.1).unwrap_or_default();
+            let help = run_cmd(&p, &["--help".to_string()], ferrum_platform::cli::Cwd::Neutral, Duration::from_secs(15)).map(|x| x.1).unwrap_or_default();
             let args = cloud::claude_list_args(&help);
             if let Some(f) = ferrum_agent::launchguard::forbidden_in(&args) {
                 return Err(format!("refused: {f}"));
             }
-            match run_cmd(&p, &args, &home(), Duration::from_secs(180))? {
+            match run_cmd(&p, &args, ferrum_platform::cli::Cwd::Neutral, Duration::from_secs(180))? {
                 (0, out, _) => Ok(out),
                 (code, out, err) => Err(format!("Claude Code ended with code {code}: {}", err.lines().chain(out.lines()).find(|l| !l.trim().is_empty()).unwrap_or("no output"))),
             }

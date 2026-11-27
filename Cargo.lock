@@ -756,6 +756,7 @@ dependencies = [
  "clipboard-win",
  "cosmic-text",
  "env_logger",
+ "ferrum-platform",
  "fontdb",
  "log",
  "png",

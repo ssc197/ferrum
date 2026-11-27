@@ -122,15 +122,9 @@ pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (b
     }
     let path = resolve_command(name, roots)?;
     let resolve = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
-    let launch = match ferrum_agent::registry::resolve_interpreter(&path, roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))? {
-        Some((interp, pre)) => {
-            let mut v = vec![interp.into_os_string()];
-            v.extend(pre.into_iter().map(OsString::from));
-            v.push(path.clone().into_os_string());
-            v
-        }
-        None => vec![path.clone().into_os_string()],
-    };
+    // the shared program rule (`ferrum_platform::cli`): an `env` script's interpreter by the
+    // same policy
+    let launch = ferrum_platform::cli::Program::of_path(path.clone(), roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))?.launch();
     let md = std::fs::metadata(&path).ok();
     let mtime = md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| (d.as_secs() as i64, d.subsec_nanos()));
     Ok(Found { len: md.map_or(0, |m| m.len()), mtime, path, launch })
@@ -416,15 +410,7 @@ fn customize(sh: &HostShared, req: &ferrum_agent::customize::ops::Request) -> se
         // an MCP server's program by name: the same policy (login PATH, never the folder)
         let path = resolve_command(name, roots)?;
         let r = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
-        match ferrum_agent::registry::resolve_interpreter(&path, roots, &r).map_err(|e| (true, e))? {
-            Some((interp, pre)) => {
-                let mut v = vec![interp.into_os_string()];
-                v.extend(pre.into_iter().map(OsString::from));
-                v.push(path.into_os_string());
-                Ok(v)
-            }
-            None => Ok(vec![path.into_os_string()]),
-        }
+        ferrum_platform::cli::Program::of_path(path, roots, &r).map(|p| p.launch()).map_err(|e| (true, e))
     };
     let trash = |p: &Path| -> Result<(), String> {
         let base = p.parent().map(Path::to_path_buf).unwrap_or_default();

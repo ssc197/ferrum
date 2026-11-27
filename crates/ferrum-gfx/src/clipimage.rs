@@ -30,14 +30,26 @@ pub struct ClipImage {
 }
 
 static LOCAL: Mutex<Option<ClipImage>> = Mutex::new(None);
+/// The open workspace folders: a clipboard tool is never one of their programs, and their
+/// directories never reach the tool's `PATH` (`ferrum_platform::cli`).
+static ROOTS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 /// The in-process clipboard image (offscreen contexts, scripted tests).
 pub fn set_local(img: Option<ClipImage>) {
     *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = img;
 }
 
+/// The workspace folders the clipboard tools must not come from (set before a paste).
+pub fn set_workspace_roots(roots: Vec<std::path::PathBuf>) {
+    *ROOTS.lock().unwrap_or_else(|e| e.into_inner()) = roots;
+}
+
+/// The child process of a read in progress (killed when the read times out).
+type Running = std::sync::Arc<Mutex<Option<std::process::Child>>>;
+
 /// The image on the clipboard, if any (`system`: read the system clipboard; otherwise only
-/// the in-process one). Waits at most [`READ_TIMEOUT`].
+/// the in-process one). Waits at most [`READ_TIMEOUT`]; a read that takes longer is ended
+/// (its tool killed, so its reader thread ends too).
 pub(crate) fn read(system: bool) -> Option<ClipImage> {
     if let Some(i) = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(i);
@@ -45,21 +57,37 @@ pub(crate) fn read(system: bool) -> Option<ClipImage> {
     if !system {
         return None;
     }
+    let roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let running: Running = Default::default();
+    let r2 = running.clone();
     let spawned = std::thread::Builder::new().name("ferrum-clip-image".into()).spawn(move || {
-        let _ = tx.send(platform::read());
+        let _ = tx.send(platform::read(&roots, &r2));
     });
     if spawned.is_err() {
         return None;
     }
-    rx.recv_timeout(READ_TIMEOUT).ok().flatten().filter(|i| i.bytes.len() <= MAX_IMAGE_BYTES)
+    match rx.recv_timeout(READ_TIMEOUT) {
+        Ok(i) => i.filter(|i| i.bytes.len() <= MAX_IMAGE_BYTES),
+        Err(_) => {
+            kill(&running);
+            None
+        }
+    }
+}
+
+fn kill(running: &Running) {
+    if let Some(mut c) = running.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }
 
 #[cfg(windows)]
 mod platform {
     use super::ClipImage;
 
-    pub fn read() -> Option<ClipImage> {
+    pub fn read(_roots: &[std::path::PathBuf], _running: &super::Running) -> Option<ClipImage> {
         use clipboard_win::{Clipboard, formats, get, raw};
         let _clip = Clipboard::new_attempts(10).ok()?;
         if let Some(png) = raw::register_format("PNG")
@@ -82,42 +110,40 @@ mod platform {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::ClipImage;
+    use super::{ClipImage, Running};
+    use ferrum_platform::cli;
     use std::io::Read;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    /// `name` on the absolute entries of `PATH` (never a relative one).
-    fn find(name: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.is_file())
-    }
-
-    fn run(program: PathBuf, args: &[&str]) -> Option<Vec<u8>> {
-        let mut c = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    /// The shared invocation (`ferrum_platform::cli`): `name` by Ferrum's program policy
+    /// (absolute PATH entries only, never inside a workspace folder, an `env` interpreter by
+    /// the same policy), in the neutral directory, a sanitized PATH; the child is kept in
+    /// `running` so a timed-out read kills it.
+    fn run(name: &str, args: &[&str], roots: &[PathBuf], running: &Running) -> Option<Vec<u8>> {
+        let p = cli::Program::resolve(name, roots).ok()?;
+        let mut c = cli::invocation(&p, args, cli::Cwd::Neutral, roots, None).command();
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let stdout = child.stdout.take();
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         let mut out = Vec::new();
-        let r = c.stdout.take()?.take(super::MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut out);
-        let _ = c.kill();
-        let _ = c.wait();
+        let r = stdout?.take(super::MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut out);
+        super::kill(running);
         r.ok()?;
         out.starts_with(b"\x89PNG").then_some(out)
     }
 
-    pub fn read() -> Option<ClipImage> {
+    pub fn read(roots: &[PathBuf], running: &Running) -> Option<ClipImage> {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let bytes = if wayland {
-            find("wl-paste").and_then(|p| run(p, &["--no-newline", "--type", "image/png"]))
-        } else {
-            None
-        }
-        .or_else(|| find("xclip").and_then(|p| run(p, &["-selection", "clipboard", "-t", "image/png", "-o"])))?;
+        let bytes = if wayland { run("wl-paste", &["--no-newline", "--type", "image/png"], roots, running) } else { None }
+            .or_else(|| run("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"], roots, running))?;
         Some(ClipImage { mime: "image/png".into(), bytes })
     }
 }
 
 #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 mod platform {
-    pub fn read() -> Option<super::ClipImage> {
+    pub fn read(_roots: &[std::path::PathBuf], _running: &super::Running) -> Option<super::ClipImage> {
         None
     }
 }

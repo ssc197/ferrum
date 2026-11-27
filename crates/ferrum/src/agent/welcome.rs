@@ -290,15 +290,10 @@ pub fn sign_in_command(wb: &Workbench, id: &str) -> Result<(std::path::PathBuf, 
         return Ok((prog, launch));
     }
     let roots: Vec<std::path::PathBuf> = super::hostfs::root_display(wb).into_iter().collect();
-    let prog = registry::resolve_program(&program, &roots)?;
-    match registry::resolve_interpreter(&prog, &roots, &registry::resolve_program)? {
-        Some((interp, mut pre)) => {
-            pre.push(prog.to_string_lossy().into_owned());
-            pre.extend(args);
-            Ok((interp, pre))
-        }
-        None => Ok((prog, args)),
-    }
+    // the shared program rule (`ferrum_platform::cli`): the policy, the `env` interpreter,
+    // then the sign-in args; the terminal runs it in the neutral directory (below)
+    let l = registry::local_launch(&program, &roots)?.with_fixed(&args);
+    Ok((l.exec, l.pre.iter().map(|a| a.to_string_lossy().into_owned()).collect()))
 }
 
 /// "Sign In to <agent>": run the agent's own sign-in command in a terminal tab.

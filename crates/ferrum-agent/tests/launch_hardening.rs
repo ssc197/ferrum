@@ -106,3 +106,40 @@ fn codex_chat_keeps_the_interpreted_script_before_the_bridge_args() {
     let args: Vec<String> = s.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(args, vec![codex.to_string_lossy().into_owned(), "app-server".to_string()], "program {:?}", s.program);
 }
+
+/// Every CLI invocation is built by `ferrum_platform::cli`: the Codex Cloud command of
+/// a routine gets a PATH without relative, empty or in-folder entries and runs in the
+/// folder; an `env` script's interpreter is never looked up by the kernel.
+#[cfg(unix)]
+#[test]
+fn cli_invocations_get_a_sanitized_path_and_a_resolved_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (root, bin) = (base.join("ws"), base.join("bin"));
+    std::fs::create_dir_all(root.join("tools")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let out = base.join("path.txt");
+    let codex = bin.join("codex");
+    exec(&codex, &format!("#!/bin/sh\nprintf '%s\\n%s' \"$PATH\" \"$PWD\" > {:?}\n", out.to_string_lossy()));
+    let entry = ferrum_agent::registry::builtin().into_iter().find(|e| e.id == "codex").unwrap();
+    let mut spawn = ferrum_agent::registry::spawn_spec(&entry, codex.clone(), &root, std::slice::from_ref(&root), &ferrum_agent::registry::resolve_program).unwrap();
+    spawn.env.set.push(("PATH".into(), format!(".:tools::{}:/usr/bin:/bin", root.join("tools").display()).into()));
+    let st = ferrum_agent::routines::run::cloud_command(&spawn, &root, &["cloud".into(), "exec".into()]).status().unwrap();
+    assert!(st.success());
+    let text = std::fs::read_to_string(&out).unwrap();
+    let (path, pwd) = text.split_once('\n').unwrap();
+    assert_eq!(path, "/usr/bin:/bin", "relative, empty and in-folder entries are dropped");
+    assert_eq!(pwd, root.to_string_lossy());
+    // an `env` script: the interpreter Ferrum resolved runs it, never `env` searching PATH
+    let script = bin.join("tool");
+    exec(&script, "#!/usr/bin/env sh\necho hi\n");
+    let l = ferrum_agent::registry::local_launch(&script.to_string_lossy(), std::slice::from_ref(&root)).unwrap();
+    assert!(l.exec.is_absolute() && l.exec.file_name().unwrap() == "sh", "{l:?}");
+    assert_eq!(l.pre, vec![std::ffi::OsString::from(&script)]);
+    // and never one inside the folder
+    exec(&root.join("tools/node"), "");
+    let planted = root.join("tools/x");
+    exec(&planted, "#!/bin/sh\n");
+    assert!(ferrum_agent::registry::local_launch(&planted.to_string_lossy(), std::slice::from_ref(&root)).is_err());
+}
+

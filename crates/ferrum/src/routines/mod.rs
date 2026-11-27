@@ -343,11 +343,14 @@ pub fn start_run(wb: &mut Workbench, id: &str, trigger: Trigger, due: Option<i64
         cloud_ui::start_remote_run(wb, &r, trigger, due);
         return;
     }
-    let mut cmd = std::process::Command::new(headless::exe());
-    cmd.arg(headless::ARG).arg(id).arg("--trigger").arg(trigger.id());
+    // the shared invocation (`ferrum_platform::cli`): Ferrum's own binary, in the neutral
+    // directory, a sanitized PATH (the run resolves the agent itself)
+    let mut args: Vec<String> = vec![headless::ARG.into(), id.to_string(), "--trigger".into(), trigger.id().to_string()];
     if let Some(d) = due {
-        cmd.arg("--due").arg(d.to_string());
+        args.extend(["--due".to_string(), d.to_string()]);
     }
+    let me = ferrum_platform::cli::Program { exec: headless::exe(), pre: Vec::new() };
+    let mut cmd = ferrum_platform::cli::invocation(&me, &args, ferrum_platform::cli::Cwd::Neutral, &[], None).command();
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     let (tx, waker, id2) = (st(wb).tx.clone(), wb.waker.clone(), id.to_string());
     match cmd.spawn() {

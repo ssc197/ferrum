@@ -568,18 +568,16 @@ impl ProbeRunner for StdRunner {
 pub fn run_probe(program: &Path, args: &[String], timeout: Duration, env: &[(String, String)], cwd: &Path) -> Option<(i32, String)> {
     {
         use std::io::Read;
-        use std::process::{Command, Stdio};
-        let mut cmd = Command::new(program);
-        // A neutral working directory (the user's home, else the temp folder): agent CLIs read
-        // project configuration from their cwd, and a probe must never be the repository's.
-        cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| std::ffi::OsString::from(v)).or_else(|| std::env::var_os("PATH"));
-        if let Some(p) = path.and_then(|p| crate::transport::sanitize_path_list(&p)) {
-            cmd.env("PATH", p);
-        }
+        use ferrum_platform::cli;
+        use std::process::Stdio;
+        // The shared invocation (`ferrum_platform::cli`): the program as resolved (an `env`
+        // script's interpreter already applied by the caller), a sanitized PATH, the given
+        // neutral working directory (agent CLIs read project configuration from their cwd,
+        // and a probe must never be the repository's).
+        let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| std::ffi::OsString::from(v));
+        let inv = cli::invocation(&cli::Program { exec: program.to_path_buf(), pre: Vec::new() }, args, cli::Cwd::Home(cwd.to_path_buf()), &[], path.as_deref());
+        let mut cmd = inv.command_env(false, env.iter().filter(|(k, _)| k != "PATH").map(|(k, v)| (k.as_str(), v.as_str())));
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd).ok()?;
         let mut out = child.stdout.take()?;
         let mut err = child.stderr.take()?;
@@ -615,8 +613,7 @@ pub fn run_probe(program: &Path, args: &[String], timeout: Duration, env: &[(Str
 
 /// The working directory of probes: home, else the temp folder (never a workspace).
 pub fn neutral_dir() -> PathBuf {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|h| h.is_absolute() && h.is_dir());
-    home.unwrap_or_else(std::env::temp_dir)
+    ferrum_platform::cli::neutral_dir()
 }
 
 /// A script started by an interpreter through `#!/usr/bin/env <name>` (npm installs the
@@ -625,34 +622,23 @@ pub fn neutral_dir() -> PathBuf {
 /// as `<interpreter> [args] <script>`, instead of letting `env` search `PATH`. Returns
 /// `Ok(None)` for anything else (a binary, an absolute interpreter the kernel runs).
 pub fn resolve_interpreter(script: &Path, workspace_roots: &[PathBuf], resolve: &ResolveFn) -> Result<Option<(PathBuf, Vec<String>)>, String> {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(script) else { return Ok(None) };
-    let mut head = [0u8; 256];
-    let n = f.read(&mut head).unwrap_or(0);
-    let Some(line) = head[..n].strip_prefix(b"#!") else { return Ok(None) };
-    let line = String::from_utf8_lossy(line.split(|b| *b == b'\n').next().unwrap_or(&[])).trim().to_string();
-    let mut words = line.split_whitespace();
-    let Some(interp) = words.next() else { return Ok(None) };
-    if Path::new(interp).file_name().and_then(|n| n.to_str()) != Some("env") {
-        return Ok(None);
-    }
-    let mut rest: Vec<String> = Vec::new();
-    let mut name = None;
-    for w in words {
-        if name.is_none() && w.starts_with('-') {
-            continue; // `env -S`, `env -i` ...
-        }
-        if name.is_none() && w.contains('=') {
-            continue; // `env VAR=x node`
-        }
-        match name {
-            None => name = Some(w.to_string()),
-            Some(_) => rest.push(w.to_string()),
-        }
-    }
-    let Some(name) = name else { return Ok(None) };
+    let Some((name, rest)) = ferrum_platform::cli::env_interpreter(script) else { return Ok(None) };
     let real = resolve(&name, workspace_roots).map_err(|e| format!("the interpreter `{name}` of {}: {e}", script.display()))?;
     Ok(Some((real, rest)))
+}
+
+/// The program as Ferrum runs it (`ferrum_platform::cli::Program`): `program` (already
+/// resolved by `resolve`'s policy) and, for an `env` script, its interpreter resolved by the
+/// same policy.
+pub fn launch_of(program: PathBuf, workspace_roots: &[PathBuf], resolve: &ResolveFn) -> Result<ferrum_platform::cli::Program, String> {
+    ferrum_platform::cli::Program::of_path(program, workspace_roots, &|n: &str, r: &[PathBuf]| resolve(n, r))
+}
+
+/// `command` (a bare name or an absolute path) resolved by this machine's program policy,
+/// with its `env` interpreter: the start of every CLI invocation on this machine
+/// (`ferrum_platform::cli`).
+pub fn local_launch(command: &str, workspace_roots: &[PathBuf]) -> Result<ferrum_platform::cli::Program, String> {
+    launch_of(resolve_program(command, workspace_roots)?, workspace_roots, &resolve_program)
 }
 
 /// Detect an agent: installed (and where), signed in. Never reads credential files and
@@ -687,13 +673,9 @@ pub fn detect(
     let signed_in = match (&installed, &entry.sign_in) {
         (Installed::Yes { .. }, Some(probe)) => match resolve(&probe.program, workspace_roots) {
             Err(_) => SignedIn::No { hint: format!("`{}` was not found. {}", probe.program, entry.sign_in_hint) },
-            Ok(prog) => match resolve_interpreter(&prog, workspace_roots, resolve).map(|i| match i {
-                Some((interp, mut pre)) => {
-                    pre.push(prog.to_string_lossy().into_owned());
-                    pre.extend(probe.args.iter().cloned());
-                    (interp, pre)
-                }
-                None => (prog.clone(), probe.args.clone()),
+            Ok(prog) => match launch_of(prog, workspace_roots, resolve).map(|l| {
+                let l = l.with_fixed(&probe.args);
+                (l.exec, l.pre.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<String>>())
             }) {
                 Err(why) => SignedIn::Unknown { why },
                 Ok((prog, args)) => match runner.run(&prog, &args, Duration::from_secs(15)) {
@@ -829,18 +811,10 @@ pub fn spawn_spec(
     for (k, v) in &entry.env {
         set.push((k.into(), v.into()));
     }
-    let mut args: Vec<OsString> = entry.args.iter().map(OsString::from).collect();
-    // `#!/usr/bin/env node` scripts: run the interpreter Ferrum resolved, explicitly.
-    let program = match resolve_interpreter(&program, workspace_roots, resolve)? {
-        Some((interp, pre)) => {
-            let mut a: Vec<OsString> = pre.into_iter().map(OsString::from).collect();
-            a.push(program.into_os_string());
-            a.extend(args);
-            args = a;
-            interp
-        }
-        None => program,
-    };
+    // `#!/usr/bin/env node` scripts: run the interpreter Ferrum resolved, explicitly; the
+    // entry's fixed args after the script (`ferrum_platform::cli`).
+    let l = launch_of(program, workspace_roots, resolve)?.with_fixed(&entry.args);
+    let (program, args) = (l.exec, l.pre);
     Ok(SpawnSpec { program, args, env: EnvSpec { inherit: true, set, remove: vec![] }, cwd: cwd.to_path_buf(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() })
 }
 

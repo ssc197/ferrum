@@ -15,6 +15,7 @@
 //!   Windows picker under WSL; pure path / output logic tested everywhere). On Unix they keep the exact behaviour the
 //!   crates had before this layer existed.
 
+pub mod cli;
 pub mod dialog;
 pub mod fsid;
 pub mod fsx;

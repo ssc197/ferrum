@@ -143,15 +143,9 @@ impl ProgramHost for LocalPrograms {
     }
 
     fn probe(&self, _program: &ProgramRef, resolved: &Path, workspace_roots: &[PathBuf], args: &[String], timeout: Duration) -> Option<(i32, String)> {
-        let (prog, args) = match crate::registry::resolve_interpreter(resolved, workspace_roots, &crate::registry::resolve_program).ok()? {
-            Some((interp, mut pre)) => {
-                pre.push(resolved.to_string_lossy().into_owned());
-                pre.extend(args.iter().cloned());
-                (interp, pre)
-            }
-            None => (resolved.to_path_buf(), args.to_vec()),
-        };
-        crate::registry::StdRunner.run(&prog, &args, timeout)
+        let l = crate::registry::launch_of(resolved.to_path_buf(), workspace_roots, &crate::registry::resolve_program).ok()?.with_fixed(args);
+        let args: Vec<String> = l.pre.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::registry::StdRunner.run(&l.exec, &args, timeout)
     }
 }
 

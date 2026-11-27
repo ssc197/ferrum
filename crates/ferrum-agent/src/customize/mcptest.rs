@@ -47,15 +47,17 @@ const MAX_LINE: usize = 4 << 20;
 const PROTOCOL: &str = "2025-06-18";
 
 /// Run the handshake against `launch` (program + its argv prefix) with `args`, in `cwd`,
-/// with exactly `env` (nothing inherited).
+/// with exactly `env` (nothing inherited; its PATH without relative, empty or in-folder
+/// entries: the shared invocation of `ferrum_platform::cli`). `cwd` is the folder (the
+/// agent starts its MCP servers there).
 pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)], cwd: &Path, timeout: Duration) -> TestOutcome {
     let started = Instant::now();
-    let Some((prog, pre)) = launch.split_first() else { return TestOutcome::fail("no program") };
-    let mut cmd = std::process::Command::new(prog);
-    cmd.args(pre).args(args).current_dir(cwd).env_clear().stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+    let Some(program) = ferrum_platform::cli::Program::from_launch(launch) else { return TestOutcome::fail("no program") };
+    let prog = program.exec.clone().into_os_string();
+    let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| OsString::from(v)).unwrap_or_default();
+    let inv = ferrum_platform::cli::invocation(&program, args, ferrum_platform::cli::Cwd::Folder(cwd.to_path_buf()), &[cwd.to_path_buf()], Some(&path));
+    let mut cmd = inv.command_env(true, env.iter().filter(|(k, _)| k != "PATH").map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -63,7 +65,7 @@ pub fn test_stdio(launch: &[OsString], args: &[String], env: &[(String, String)]
     }
     let (mut child, tree) = match ferrum_platform::process::spawn_contained(&mut cmd) {
         Ok(c) => c,
-        Err(e) => return TestOutcome::fail(format!("could not start {}: {e}", Path::new(prog).display())),
+        Err(e) => return TestOutcome::fail(format!("could not start {}: {e}", Path::new(&prog).display())),
     };
     #[cfg(unix)]
     let pid = child.id();

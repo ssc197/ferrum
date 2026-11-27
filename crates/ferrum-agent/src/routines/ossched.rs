@@ -30,9 +30,13 @@ pub struct StdRunner;
 impl CommandRunner for StdRunner {
     fn run(&self, program: &str, args: &[String], stdin: Option<&[u8]>) -> Result<(i32, String, String), String> {
         use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut c = Command::new(program);
-        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        use ferrum_platform::cli;
+        use std::process::Stdio;
+        // the shared invocation: `systemctl` / `crontab` / `schtasks` by Ferrum's program
+        // policy (never a relative PATH entry), in the neutral directory, a sanitized PATH
+        let p = cli::Program::resolve(program, &[])?;
+        let mut c = cli::invocation(&p, args, cli::Cwd::Neutral, &[], None).command();
+        c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
         if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
             let _ = si.write_all(data);

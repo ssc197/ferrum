@@ -5,6 +5,7 @@ edition = "2024"
 description = "Ferrum window, GPU renderer, text shaping, input events, clipboard and UI primitives"
 
 [dependencies]
+ferrum-platform = { path = "../ferrum-platform" }
 anyhow = "1"
 log = "0.4"
 bytemuck = { version = "1", features = ["derive"] }

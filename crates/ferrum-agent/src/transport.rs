@@ -136,8 +136,15 @@ pub fn sanitized_path() -> Option<OsString> {
 
 /// [`sanitized_path`] of a given list.
 pub fn sanitize_path_list(p: &std::ffi::OsStr) -> Option<OsString> {
-    let keep: Vec<PathBuf> = std::env::split_paths(p).filter(|e| !e.as_os_str().is_empty() && e.is_absolute()).collect();
-    std::env::join_paths(keep).ok()
+    ferrum_platform::cli::sanitize_path(p, &[])
+}
+
+/// The folders whose `PATH` entries an agent process does not get: its working directory
+/// (the workspace folder) unless that is the neutral directory or contains it (an agent
+/// started in the home folder keeps `~/.local/bin`).
+pub fn workspace_of(cwd: &Path) -> Vec<PathBuf> {
+    let neutral = ferrum_platform::cli::neutral_dir();
+    if neutral.starts_with(cwd) { Vec::new() } else { vec![cwd.to_path_buf()] }
 }
 
 /// Start a local agent process.
@@ -152,14 +159,25 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
         return Err(anyhow!("agent working directory is not a directory: {}", spec.cwd.display()));
     }
     let reaper = if cfg!(target_os = "linux") { spec.reaper.clone() } else { None };
+    // The shared invocation (`ferrum_platform::cli`): the spec's program and args (built by
+    // `registry::spawn_spec` / a host's launch), its cwd (the folder), a PATH without relative,
+    // empty or in-folder entries applied after the spec's environment.
+    let path = spec.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spec.env.inherit { std::env::var_os("PATH") } else { None });
+    let inv = ferrum_platform::cli::invocation(
+        &ferrum_platform::cli::Program { exec: spec.program.clone(), pre: spec.args.clone() },
+        &[] as &[&str],
+        ferrum_platform::cli::Cwd::Folder(spec.cwd.clone()),
+        &workspace_of(&spec.cwd),
+        Some(path.as_deref().unwrap_or_default()),
+    );
+    let set: Vec<(OsString, OsString)> = spec.env.set.iter().filter(|(k, _)| k != "PATH").cloned().collect();
     let mut cmd = match &reaper {
-        Some(r) => {
-            let mut c = Command::new(r);
-            c.arg(REAPER_ARG).arg(&spec.program);
-            c
-        }
-        None => Command::new(&spec.program),
+        Some(r) => inv.command_via(r, &[std::ffi::OsStr::new(REAPER_ARG)], !spec.env.inherit, set),
+        None => inv.command_env(!spec.env.inherit, set),
     };
+    for k in &spec.env.remove {
+        cmd.env_remove(k);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // A cgroup v2 scope for the reaper's tree when the session delegates one (`contain`).
@@ -191,21 +209,7 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
             });
         }
     }
-    if !spec.env.inherit {
-        cmd.env_clear();
-    }
-    for k in &spec.env.remove {
-        cmd.env_remove(k);
-    }
-    for (k, v) in &spec.env.set {
-        cmd.env(k, v);
-    }
-    // No relative PATH entry reaches the agent (or anything it starts).
-    let path = spec.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spec.env.inherit { std::env::var_os("PATH") } else { None });
-    if let Some(p) = path.and_then(|p| sanitize_path_list(&p)) {
-        cmd.env("PATH", p);
-    }
-    cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut cmd)
         .with_context(|| format!("failed to start agent `{}`", spec.program.display()))?;
     drop(procs);

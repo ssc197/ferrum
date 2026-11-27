@@ -1420,6 +1420,8 @@ impl ChatView {
     /// Ctrl+V with an image on the clipboard: an image attachment (`true`); otherwise the
     /// paste is text, handled by the input as before (`false`).
     fn paste_image(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
+        // the clipboard tools (wl-paste / xclip) are never the folder's programs
+        ferrum_gfx::clipimage::set_workspace_roots(super::hostfs::root_display(wb).into_iter().collect());
         let Some(img) = cx.clipboard_image() else { return false };
         let n = self.attachments.iter().filter(|a| a.image.is_some()).count() + 1;
         let ext = super::attach::IMAGE_TYPES.iter().find(|(_, m)| *m == img.mime).map(|(e, _)| *e).unwrap_or("png");

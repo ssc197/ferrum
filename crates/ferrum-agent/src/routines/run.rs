@@ -386,6 +386,18 @@ pub fn run(mut spec: RunSpec, cancel: &AtomicBool) -> RunOutcome {
     out
 }
 
+/// The `codex cloud ...` command of a routine (`ferrum_platform::cli`): the program as the
+/// registry resolved it (an npm `codex` is `<node> [..] <codex.js>`: `spawn.args` holds the
+/// script and the entry's fixed args) + the cloud arguments after them, never in the
+/// script's place; in the folder (`codex cloud exec` reads the repository there); the run's
+/// environment with a PATH without relative, empty or in-folder entries.
+pub fn cloud_command(spawn: &SpawnSpec, root: &Path, args: &[String]) -> std::process::Command {
+    use ferrum_platform::cli;
+    let path = spawn.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spawn.env.inherit { std::env::var_os("PATH") } else { None });
+    let inv = cli::invocation(&cli::Program { exec: spawn.program.clone(), pre: spawn.args.clone() }, args, cli::Cwd::Folder(root.to_path_buf()), &[root.to_path_buf()], Some(path.as_deref().unwrap_or_default()));
+    inv.command_env(!spawn.env.inherit, spawn.env.set.iter().filter(|(k, _)| k != "PATH").cloned())
+}
+
 /// `codex cloud exec` in the folder (the task runs in Codex Cloud; nothing changes here).
 fn cloud_exec(spec: &RunSpec, env: &str, branch: Option<&str>, attempts: u32, cancel: &AtomicBool) -> RunOutcome {
     let r = &spec.routine;
@@ -393,21 +405,8 @@ fn cloud_exec(spec: &RunSpec, env: &str, branch: Option<&str>, attempts: u32, ca
         return RunOutcome::fail("Only Codex routines can be submitted to Codex Cloud.");
     }
     let args = super::cloud::exec_args(env, branch, attempts, &r.prompt);
-    // The program as the registry resolved it: an npm `codex` is `<node> [..] <codex.js>`
-    // (`spawn.args` holds the script and the entry's fixed args); the cloud arguments come
-    // after them, never in the script's place.
-    let mut c = std::process::Command::new(&spec.spawn.program);
-    c.args(&spec.spawn.args).args(&args).current_dir(&spec.root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    if !spec.spawn.env.inherit {
-        c.env_clear();
-    }
-    for (k, v) in &spec.spawn.env.set {
-        c.env(k, v);
-    }
-    let path = spec.spawn.env.set.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| if spec.spawn.env.inherit { std::env::var_os("PATH") } else { None });
-    if let Some(p) = path.and_then(|p| crate::transport::sanitize_path_list(&p)) {
-        c.env("PATH", p);
-    }
+    let mut c = cloud_command(&spec.spawn, &spec.root, &args);
+    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return RunOutcome::fail(format!("codex could not be started: {e}")),

@@ -502,9 +502,13 @@ fn run_cli(env: &Env<'_>, cli: &Cli, stdin: Option<&str>) -> Value {
         Err((_, why)) => return refused(format!("{} was not found: {why}", cli.agent().name())),
     };
     // the CLI takes the project of a local / project scope from its working directory
-    let cwd = if cli.project_scoped() { env.root.clone() } else { None }.or_else(|| env.homes.as_ref().map(|h| h.home.clone())).unwrap_or_else(std::env::temp_dir);
+    let cwd = match (cli.project_scoped(), &env.root, &env.homes) {
+        (true, Some(r), _) => ferrum_platform::cli::Cwd::Folder(r.clone()),
+        (_, _, Some(h)) => ferrum_platform::cli::Cwd::Home(h.home.clone()),
+        _ => ferrum_platform::cli::Cwd::Home(std::env::temp_dir()),
+    };
     let timeout = if cli.network() { Duration::from_secs(300) } else { Duration::from_secs(60) };
-    let (code, output) = run(&launch, &args, stdin, &cwd, &env.base_env, timeout);
+    let (code, output) = run(&launch, &args, stdin, cwd, &roots, &env.base_env, timeout);
     json!({"ok": code == Some(0), "code": code, "output": output, "error": if code == Some(0) { String::new() } else if code.is_none() { format!("did not finish within {} s", timeout.as_secs()) } else { format!("exited with code {}", code.unwrap_or(-1)) }})
 }
 
@@ -554,19 +558,16 @@ fn mcp_replace(env: &Env<'_>, agent: Agent, scope: Scope, old: &str, old_def: &V
 }
 
 /// Run a program to completion (bounded output, timeout, the whole tree killed after it).
-pub fn run(launch: &[OsString], args: &[String], stdin: Option<&str>, cwd: &Path, env: &[(String, String)], timeout: Duration) -> (Option<i32>, String) {
+pub fn run(launch: &[OsString], args: &[String], stdin: Option<&str>, cwd: ferrum_platform::cli::Cwd, roots: &[PathBuf], env: &[(String, String)], timeout: Duration) -> (Option<i32>, String) {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let Some((prog, pre)) = launch.split_first() else { return (None, "no program".into()) };
-    let mut cmd = Command::new(prog);
-    cmd.args(pre).args(args).current_dir(cwd).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.env_clear();
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    if let Some(p) = env.iter().rev().find(|(k, _)| k == "PATH").and_then(|(_, v)| crate::transport::sanitize_path_list(std::ffi::OsStr::new(v))) {
-        cmd.env("PATH", p);
-    }
+    use std::process::Stdio;
+    let Some(program) = ferrum_platform::cli::Program::from_launch(launch) else { return (None, "no program".into()) };
+    let prog = program.exec.clone();
+    // the shared invocation: exactly `env`, its PATH sanitized (no relative, empty or in-folder entries)
+    let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| OsString::from(v)).unwrap_or_default();
+    let inv = ferrum_platform::cli::invocation(&program, args, cwd, roots, Some(&path));
+    let mut cmd = inv.command_env(true, env.iter().filter(|(k, _)| k != "PATH").map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -574,7 +575,7 @@ pub fn run(launch: &[OsString], args: &[String], stdin: Option<&str>, cwd: &Path
     }
     let (mut child, tree) = match ferrum_platform::process::spawn_contained(&mut cmd) {
         Ok(c) => c,
-        Err(e) => return (None, format!("could not start {}: {e}", Path::new(prog).display())),
+        Err(e) => return (None, format!("could not start {}: {e}", prog.display())),
     };
     if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
         let t = text.to_string();
@@ -699,7 +700,17 @@ pub fn program_of(env: &Env<'_>, command: &str) -> Result<Program, String> {
     let p = if p.is_absolute() { p.to_path_buf() } else { env.root.as_ref().ok_or("a relative program needs a folder")?.join(p) };
     let real = std::fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let inside = env.root.as_ref().is_some_and(|r| real.starts_with(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())) || p.starts_with(r));
-    if inside { Ok(Program::InWorkspace(real)) } else { Ok(Program::Resolved(vec![real.into_os_string()])) }
+    if inside {
+        return Ok(Program::InWorkspace(real));
+    }
+    // an absolute program outside the folder: its `env` interpreter by the same policy
+    let roots: Vec<PathBuf> = env.root.iter().cloned().collect();
+    let resolve = |n: &str, r: &[PathBuf]| -> Result<PathBuf, String> {
+        let l = (env.resolve)(n, r).map_err(|(_, why)| why)?;
+        // a launch vector: the interpreter of an interpreter is not run
+        if l.len() == 1 { Ok(PathBuf::from(&l[0])) } else { Err(format!("`{n}` is itself a script")) }
+    };
+    ferrum_platform::cli::Program::of_path(real, &roots, &resolve).map(|p| Program::Resolved(p.launch()))
 }
 
 fn mcp_test(env: &Env<'_>, def: &Value, allow_in_workspace: bool, timeout: Duration) -> Value {
@@ -729,15 +740,7 @@ fn mcp_test(env: &Env<'_>, def: &Value, allow_in_workspace: bool, timeout: Durat
 /// Local resolution (this machine): the program policy, then an `env` script's interpreter.
 pub fn local_resolve(name: &str, roots: &[PathBuf]) -> Result<Vec<OsString>, (bool, String)> {
     let path = crate::registry::resolve_program(name, roots).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))?;
-    match crate::registry::resolve_interpreter(&path, roots, &crate::registry::resolve_program).map_err(|e| (true, e))? {
-        Some((interp, pre)) => {
-            let mut v = vec![interp.into_os_string()];
-            v.extend(pre.into_iter().map(OsString::from));
-            v.push(path.into_os_string());
-            Ok(v)
-        }
-        None => Ok(vec![path.into_os_string()]),
-    }
+    crate::registry::launch_of(path, roots, &crate::registry::resolve_program).map(|p| p.launch()).map_err(|e| (true, e))
 }
 
 #[cfg(test)]
