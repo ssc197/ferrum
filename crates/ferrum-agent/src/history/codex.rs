@@ -32,7 +32,8 @@ pub fn listing(result: &Value, folder: &str) -> Listing {
     };
     for t in data.iter().take(LIST_MAX) {
         let Some(id) = t.get("id").and_then(Value::as_str).filter(|i| valid_id(i)) else { continue };
-        if t.get("cwd").and_then(Value::as_str).is_some_and(|c| c != folder) || t.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+        // exactly this folder: a thread that reports none is not one of its chats
+        if t.get("cwd").and_then(Value::as_str) != Some(folder) || t.get("ephemeral").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         let name = t.get("name").and_then(Value::as_str).map(|s| one_line(s, TITLE_MAX)).filter(|s| !s.is_empty());

@@ -95,11 +95,39 @@ fn folder_key(wb: &Workbench) -> Option<String> {
     super::root(wb).map(|r| super::guard::decision_name(wb, &r))
 }
 
-/// The per-folder override of the start mode (user state, never workspace settings).
+/// The folder's identity (device and inode of its root; a remote host's: the inode the server
+/// reported): a folder override is bound to it, so a different folder later at the same path
+/// does not inherit it. `None`: not known (no override applies, none is stored).
+fn folder_identity(wb: &Workbench) -> Option<String> {
+    let root = super::root(wb)?;
+    if super::hostfs::folder_is_remote(wb) {
+        return super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // with its creation time where the file system has one (inode numbers are reused)
+        std::fs::metadata(&root).ok().map(|m| {
+            let born = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            format!("{}:{}:{born}", m.dev(), m.ino())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        ferrum_agent::manifest::stamp_of(&root).map(|s| format!("ino:{}", s.ino))
+    }
+}
+
+/// The per-folder override of the start mode (user state, never workspace settings), only
+/// while the folder is the one it was set for.
 pub fn folder_mode(wb: &Workbench, agent: &str) -> Option<String> {
     let key = folder_key(wb)?;
     let v = read_modes();
-    let m = v.get("folders")?.get(&key)?.get(agent)?.as_str()?;
+    let entry = v.get("folders")?.get(&key)?;
+    if entry.get("_id").and_then(Value::as_str) != Some(folder_identity(wb)?.as_str()) {
+        return None;
+    }
+    let m = entry.get(agent)?.as_str()?;
     known_modes(agent).iter().any(|(id, _)| *id == m).then(|| m.to_string())
 }
 
@@ -110,9 +138,12 @@ pub fn set_folder_mode(wb: &Workbench, agent: &str, mode: Option<&str>) -> std::
     if !v.get("folders").is_some_and(Value::is_object) {
         v["folders"] = json!({});
     }
-    if !v["folders"].get(&key).is_some_and(Value::is_object) {
+    let Some(id) = folder_identity(wb) else { return Err(std::io::Error::other("the folder's identity is not known yet")) };
+    // another folder at this path before: its choices do not carry over
+    if !v["folders"].get(&key).is_some_and(Value::is_object) || v["folders"][&key].get("_id").and_then(Value::as_str) != Some(id.as_str()) {
         v["folders"][&key] = json!({});
     }
+    v["folders"][&key]["_id"] = json!(id);
     match mode {
         Some(m) => v["folders"][&key][agent] = json!(m),
         None => {
@@ -125,8 +156,18 @@ pub fn set_folder_mode(wb: &Workbench, agent: &str, mode: Option<&str>) -> std::
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
     }
+    // only this user can read it (written privately, then renamed into place)
     let tmp = f.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut file = o.open(&tmp)?;
+        file.write_all(serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes())?;
+    }
     std::fs::rename(&tmp, &f)
 }
 

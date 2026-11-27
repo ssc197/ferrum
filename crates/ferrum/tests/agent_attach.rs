@@ -213,6 +213,29 @@ fn wsl_paths_dropped_on_the_chat() {
     }
 }
 
+/// A link in the folder to a secret is judged by what it points to, also in a WSL
+/// window (the server's facts of the path: its real location), never by its name alone.
+#[test]
+fn a_link_to_a_secret_is_not_attached_locally_or_on_the_remote_host() {
+    let e = claude_env();
+    let outside = e.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("id_rsa"), "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("id_rsa"), e.ws.join("notes.txt")).unwrap();
+    ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
+    let (x, y) = center(&state(&e, "layout.json")["rects"]["aux"]);
+    let link = e.ws.join("notes.txt").display().to_string();
+    // a remote window may attach it before the server reported the path: it is judged again
+    // before the message is sent
+    let s = format!("{OPEN_CLAUDE}move {x} {y}\ndrop {link}\nsettle\nwait 500\nsettle\ncmd workbench.action.chat.submit {{\"text\": \"look\"}}\n{}{}", turn_done(0), dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    let sent = serde_json::to_string(&user_messages(&e)).unwrap();
+    assert!(!sent.contains("notes.txt") && !sent.contains("id_rsa"), "the link to a secret was sent: {sent}");
+    let extras = d["agent"]["extras"].to_string();
+    assert!(extras.contains("was not attached") || extras.contains("was not sent"), "{extras}");
+}
+
 /// Screenshot (run manually): chips with a thumbnail and an outside-the-folder file.
 #[test]
 #[ignore]

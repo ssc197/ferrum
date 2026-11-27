@@ -112,8 +112,10 @@ fn refused(wb: &Workbench, p: &Path) -> Option<String> {
     }
     let root = super::root(wb)?;
     if super::hostfs::folder_is_remote(wb) {
-        // the remote host's facts are not at hand here: the names decide (above)
-        return None;
+        // the server's facts of the path: what it really is (a link is judged by its
+        // target); not known yet: asked for and attached for now, then checked again
+        // before the message is sent ([`recheck`], which fails closed)
+        return remote_refusal(wb, p, &root).filter(|w| w != UNKNOWN);
     }
     let mut cfg = super::policy_config_for(wb, &root);
     if let Some(parent) = p.parent().filter(|d| !super::hostfs::within(wb, p, &root) && !d.as_os_str().is_empty()) {
@@ -124,6 +126,48 @@ fn refused(wb: &Workbench, p: &Path) -> Option<String> {
         ferrum_agent::policy::Verdict::Allow => None,
         ferrum_agent::policy::Verdict::Deny(why) => Some(format!("{name} was not attached: {why}.")),
         ferrum_agent::policy::Verdict::Ask { title, .. } => Some(format!("{name} was not attached: {}", title.replace("Allow the agent to read", "the agent's read policy asks first for").trim_end_matches('?').to_string() + ".")),
+    }
+}
+
+/// [`remote_refusal`]'s answer while the server has not reported the path yet.
+const UNKNOWN: &str = "\u{0}unknown";
+
+/// A path of a WSL window judged by the server's facts (its real location: a link is judged
+/// by its target). The facts not known yet: asked for, and [`UNKNOWN`].
+fn remote_refusal(wb: &Workbench, p: &Path, root: &Path) -> Option<String> {
+    let name = name_of(&p.to_string_lossy());
+    let host = wb.host.label();
+    let Some(r) = super::hostfs::remote(wb) else { return Some(format!("{name} was not attached: {host} is not connected.")) };
+    let Some(f) = r.facts.get(p) else {
+        r.want(std::slice::from_ref(&p.to_path_buf()));
+        return Some(UNKNOWN.to_string());
+    };
+    match &f.located {
+        Err(e) => Some(format!("{name} was not attached: {}.", ferrum_agent::policy::reveal(e))),
+        Ok(l) => {
+            let link = l.meta.is_some_and(|m| m.is_symlink);
+            if let Some(g) = ferrum_agent::policy::looks_secret(&l.real.to_string_lossy()) {
+                Some(format!("{name} was not attached: it is {} that looks like it holds secrets (`{g}`). The agent can still ask to read it; Ferrum then asks you.", if link { "a link to a file" } else { "a file" }))
+            } else if link && !super::hostfs::within(wb, &l.real, root) {
+                Some(format!("{name} was not attached: it is a link to {}, outside this folder.", ferrum_agent::policy::reveal(&l.real.to_string_lossy())))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Before a message is sent (a WSL window): an attachment the server has meanwhile
+/// reported as a link to a secret / out of the folder is not sent; one it has still not
+/// reported is not sent either (fail closed). `Some(why)` for the chat's notice.
+pub fn recheck(wb: &Workbench, a: &Attachment) -> Option<String> {
+    if !super::hostfs::folder_is_remote(wb) || a.image.is_some() || a.text.is_some() {
+        return None;
+    }
+    let root = super::root(wb)?;
+    match remote_refusal(wb, &a.path, &root)? {
+        w if w == UNKNOWN => Some(format!("{} was not sent: Ferrum could not check it on {} yet. Send it again in a moment.", a.label, wb.host.label())),
+        w => Some(w.replace("was not attached", "was not sent")),
     }
 }
 

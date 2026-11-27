@@ -115,6 +115,25 @@ fn project_skills_confirmation_and_gate_state_every_setting() {
     assert!(gate2.contains("WebFetch"), "the new rule is listed from the gate's own scan: {gate2}");
 }
 
+/// The per-folder start mode is private (0600) and bound to the folder's identity: a
+/// different folder later at the same path does not inherit it.
+#[test]
+fn folder_default_modes_are_private_and_bound_to_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = claude_env();
+    let s = format!("settle\ncmd agent.setFolderDefaultMode {{\"mode\": \"plan\"}}\nsettle\n{}", dump(&e, "a.json"));
+    ok(&e, &s);
+    assert_eq!(state(&e, "a.json")["agent"]["startMode"], "plan");
+    let f = e.cfg.join("agent-modes.json");
+    let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "agent-modes.json is {mode:o}");
+    // another repository at the same path
+    std::fs::remove_dir_all(&e.ws).unwrap();
+    std::fs::create_dir_all(&e.ws).unwrap();
+    ok(&e, &format!("settle\n{}", dump(&e, "b.json")));
+    assert_ne!(state(&e, "b.json")["agent"]["startMode"], "plan", "a new folder at the same path inherited the Plan default");
+}
+
 /// "Allow Edits This Session" says, like the Always-allow label, that Auto-edit edits
 /// control files too (.git/hooks, .envrc, .claude/settings.json) unless the agent itself asks.
 #[test]

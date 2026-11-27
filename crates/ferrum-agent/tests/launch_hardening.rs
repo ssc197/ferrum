@@ -338,3 +338,17 @@ fn flag_settings_neutralise_the_projects_command_helpers() {
     let inv2 = Inventory { project_helper_keys: vec!["apiKeyHelper".into()], ..Default::default() };
     assert_eq!(control::claude_launch_settings(&inv2, &ctx)["apiKeyHelper"], "", "no user helper: empty (not set)");
 }
+
+/// Codex chat history lists only threads of exactly this folder (a thread that
+/// reports no folder is not one of them).
+#[test]
+fn codex_history_lists_only_threads_of_this_folder() {
+    let r = serde_json::json!({"data": [
+        {"id": "019a0000-0000-7000-8000-0000000000a1", "cwd": "/w", "preview": "mine"},
+        {"id": "019a0000-0000-7000-8000-0000000000a2", "preview": "no folder"},
+        {"id": "019a0000-0000-7000-8000-0000000000a3", "cwd": "/other", "preview": "other"},
+    ]});
+    let l = ferrum_agent::history::codex::listing(&r, "/w");
+    let titles: Vec<&str> = l.items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, vec!["mine"]);
+}

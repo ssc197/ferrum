@@ -2880,6 +2880,11 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
         None => wb.agent.entry(&sel).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { .. })),
     };
     for a in &v.attachments {
+        // a WSL window: judged again by the server's facts of the path
+        if let Some(why) = super::attach::recheck(wb, a) {
+            super::push_extra(wb, &sel, Extra::Notice(why));
+            continue;
+        }
         if let Some(img) = &a.image {
             if images_ok {
                 blocks.push(json!({"type": "image", "mimeType": img.mime, "data": super::attach::base64(&img.bytes)}));
