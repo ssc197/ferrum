@@ -101,7 +101,13 @@ fn folder_key(wb: &Workbench) -> Option<String> {
 fn folder_identity(wb: &Workbench) -> Option<String> {
     let root = super::root(wb)?;
     if super::hostfs::folder_is_remote(wb) {
-        return super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino));
+        let id = super::hostfs::stamp(wb, &root).map(|s| format!("ino:{}", s.ino));
+        if id.is_none()
+            && let Some(r) = super::hostfs::remote(wb)
+        {
+            r.want(std::slice::from_ref(&root));
+        }
+        return id;
     }
     #[cfg(unix)]
     {
@@ -132,7 +138,34 @@ pub fn folder_mode(wb: &Workbench, agent: &str) -> Option<String> {
 }
 
 /// Set (`Some`) or clear the folder override.
-pub fn set_folder_mode(wb: &Workbench, agent: &str, mode: Option<&str>) -> std::io::Result<()> {
+pub fn set_folder_mode(wb: &mut Workbench, agent: &str, mode: Option<&str>) -> std::io::Result<()> {
+    // a remote folder whose identity the server has not reported yet: asked for (ensuring
+    // the window's agent host), stored when it arrives (`store_pending`)
+    if super::hostfs::folder_is_remote(wb) && folder_identity(wb).is_none() {
+        if let (Some(r), Some(root)) = (super::ensure_remote(wb), super::root(wb)) {
+            r.want(std::slice::from_ref(&root));
+            wb.agent.pending_folder_modes.retain(|(a, _)| a != agent);
+            wb.agent.pending_folder_modes.push((agent.to_string(), mode.map(str::to_string)));
+            return Ok(());
+        }
+    }
+    store_folder_mode(wb, agent, mode)
+}
+
+/// The folder modes waiting for the remote folder's identity (on every wake of the agent
+/// state; nothing to do while none waits).
+pub fn store_pending(wb: &mut Workbench) {
+    if wb.agent.pending_folder_modes.is_empty() || folder_identity(wb).is_none() {
+        return;
+    }
+    for (agent, mode) in std::mem::take(&mut wb.agent.pending_folder_modes) {
+        if let Err(e) = store_folder_mode(wb, &agent, mode.as_deref()) {
+            wb.notify(Level::Warning, &format!("The folder's default mode could not be saved ({e})."));
+        }
+    }
+}
+
+fn store_folder_mode(wb: &Workbench, agent: &str, mode: Option<&str>) -> std::io::Result<()> {
     let Some(key) = folder_key(wb) else { return Ok(()) };
     let mut v = read_modes();
     if !v.get("folders").is_some_and(Value::is_object) {

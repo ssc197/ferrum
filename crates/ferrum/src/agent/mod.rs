@@ -258,6 +258,9 @@ pub struct AgentService {
     /// touches the agent's files and processes goes through it (`remote.rs`). `None` in a
     /// local window, and while the remote folder is not connected / trusted / supported.
     pub remote: Option<std::sync::Arc<remote::RemoteAgents>>,
+    /// Folder default modes waiting for the remote host's identity of the folder (agent,
+    /// mode): stored once the server reported it (`modes::set_folder_mode`).
+    pub pending_folder_modes: Vec<(String, Option<String>)>,
     /// Why the remote host's agent service failed, when it did (shown in the chat).
     pub remote_error: Option<String>,
     /// The Agent Customizations view (`customize`).
@@ -395,6 +398,7 @@ impl Default for AgentService {
             task_exits: Vec::new(),
             learn_more_opened: 0,
             remote: None,
+            pending_folder_modes: Vec::new(),
             remote_error: None,
             custom: Default::default(),
             handoff: Default::default(),
@@ -1429,6 +1433,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     let mut visible = customize::on_wake(wb, cx);
     visible |= history::on_wake(wb, cx);
+    modes::store_pending(wb);
     if !wb.agent.conns.is_empty() {
         if unavailable_reason(wb).is_some() {
             stop_keeping_message(wb, "agents became unavailable in this window");
