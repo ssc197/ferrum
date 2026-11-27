@@ -2268,3 +2268,11 @@ fn with_typing_inserted_at_every_position() {
         run_case(&mut h, state, cs, &v, Skip::from_env(), false).unwrap_or_else(|e| panic!("Type inserted at {at}: {}", report(cs, &v, &e)));
     }
 }
+
+/// A Revert pending; the user renames a.txt to f.txt, then
+/// a.txt to b.txt (composed): the document follows its file to b.txt and is never shown
+/// saved at a.txt.
+#[test]
+fn composed_rename_behind_a_revert_rebinds_the_document() {
+    case_holds(12841550419130483741).unwrap();
+}

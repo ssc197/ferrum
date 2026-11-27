@@ -2546,6 +2546,10 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         }
         let names: Vec<String> = self.docs.lane_docs().into_iter().filter_map(|d| self.docs.get(d).map(|d| d.title())).collect();
         if names.is_empty() {
+            if !self.moves.is_empty() {
+                // (a rename / delete of files no open document is bound to: look again later)
+                self.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
+            }
             self.continue_batch(cx);
             return;
         }
@@ -2580,7 +2584,10 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         // A write already on its way is never killed half-way by the exit (an in-place write
         // would leave neither the old nor the new file): quit when it landed, bounded by
         // the same Wait / Quit Anyway question.
-        if self.docs.any_writing() {
+        // (Also a rename / delete through Ferrum that waits or is being performed — found by
+        // the model test, the quit went while the rename's completion was on
+        // its way, the document still bound to the old name and "saved" there.)
+        if self.docs.any_writing() || !self.moves.is_empty() {
             // Only what is being written lands; the saves queued behind it (a second save,
             // a Save As) do not start any more: the user decided (found by the model test:
             // a queued Save As went on after "Don't Save"). A rename / delete the user asked
@@ -2596,7 +2603,8 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
             self.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
             // The user decided; the window says it is quitting and takes no
             // more edits (`Workbench::quitting`) while the write lands.
-            self.status.set(crate::statusbar::StatusItem::new("status.quitting", "Quitting\u{2026} finishing a save".to_string()).left(41).tooltip("Ferrum quits as soon as the file being written is complete. Editing is off meanwhile."));
+            let what = if self.docs.any_writing() { "a save" } else { "a rename" };
+            self.status.set(crate::statusbar::StatusItem::new("status.quitting", format!("Quitting\u{2026} finishing {what}")).left(41).tooltip("Ferrum quits as soon as the file being written is complete. Editing is off meanwhile."));
             cx.request_redraw();
             return;
         }
