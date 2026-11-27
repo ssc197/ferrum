@@ -2,7 +2,10 @@
 #
 #   .\build-windows.ps1                 # release build (target\release\ferrum.exe)
 #   .\build-windows.ps1 -Test           # cargo test --workspace (twice), then build
-#   .\build-windows.ps1 -Package        # build with the embedded Linux server + portable zip + MSI (if WiX is installed)
+#   .\build-windows.ps1 -Package        # build with the embedded Linux server, then dist\:
+#                                       #   Ferrum-<version>-x64.msi (per-user installer, needs WiX)
+#                                       #   Ferrum-<version>-x64.zip (portable)
+#                                       # <version> is read from crates\ferrum\Cargo.toml.
 #
 # Prerequisites (see docs\WINDOWS.md): rustup with the stable-x86_64-pc-windows-msvc
 # toolchain, Visual Studio Build Tools with the "Desktop development with C++" workload
@@ -11,16 +14,81 @@
 # (WiX 5, MS-RL). WiX 7 also works but first requires accepting its Open Source Maintenance
 # Fee EULA (`wix eula accept wix7`, see https://wixtoolset.org/osmf/): accepting it is a decision for the maintainer of the build.
 # Nothing here needs administrator rights, changes PATH, the registry or system settings.
+#
+# Signing (optional). With -Package the script signs automatically when configured and
+# otherwise skips with one line. No secret is stored in the repository: only environment
+# variables are read.
+#   FERRUM_SIGN=pfx    FERRUM_SIGN_PFX=<path to .pfx>  FERRUM_SIGN_PFX_PASSWORD=<password>
+#   FERRUM_SIGN=azure  FERRUM_SIGN_AZURE_DLIB=<path to Azure.CodeSigning.Dlib.dll>
+#                      FERRUM_SIGN_AZURE_METADATA=<metadata.json with Endpoint,
+#                      CodeSigningAccountName, CertificateProfileName>; the credentials come from
+#                      the usual AZURE_* variables (or `az login`) read by the Azure client library.
+#   FERRUM_SIGN_TIMESTAMP_URL=<RFC 3161 server> (default: DigiCert for pfx, Microsoft for azure)
+#   signtool.exe comes from PATH or the newest Windows SDK (Windows Kits\10\bin\*\x64).
+# ferrum.exe is signed before it goes into the zip and the MSI; the MSI is signed after it is built;
+# each signature is verified.
 
 param(
     [switch]$Test,
     [switch]$Package,
-    [string]$Version = "0.1.0"
+    [string]$Version = ""
 )
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+
+if (-not $Version) {
+    $m = Select-String -Path (Join-Path $PSScriptRoot "crates\ferrum\Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $m) { throw "no version in crates\ferrum\Cargo.toml" }
+    $Version = $m.Matches[0].Groups[1].Value
+}
+
+# ---- signing (see the header) ----------------------------------------------------------------
+$script:SignNoticeShown = $false
+function Find-SignTool {
+    $c = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+    if (Test-Path $kits) {
+        $f = Get-ChildItem -Path $kits -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName | Select-Object -Last 1
+        if ($f) { return $f.FullName }
+    }
+    return $null
+}
+function Sign-File([string]$path) {
+    $mode = $env:FERRUM_SIGN
+    if (-not $mode) {
+        if (-not $script:SignNoticeShown) {
+            Write-Host "unsigned build (SmartScreen will warn on other PCs)"
+            $script:SignNoticeShown = $true
+        }
+        return
+    }
+    $tool = Find-SignTool
+    if (-not $tool) { throw "FERRUM_SIGN=$mode but signtool.exe was not found (install the Windows SDK or add it to PATH)" }
+    $ts = $env:FERRUM_SIGN_TIMESTAMP_URL
+    switch ($mode) {
+        "pfx" {
+            if (-not $env:FERRUM_SIGN_PFX -or -not (Test-Path $env:FERRUM_SIGN_PFX)) { throw "FERRUM_SIGN=pfx needs FERRUM_SIGN_PFX (path to a .pfx)" }
+            if (-not $env:FERRUM_SIGN_PFX_PASSWORD) { throw "FERRUM_SIGN=pfx needs FERRUM_SIGN_PFX_PASSWORD" }
+            if (-not $ts) { $ts = "http://timestamp.digicert.com" }
+            & $tool sign /fd SHA256 /tr $ts /td SHA256 /d "Ferrum" /f $env:FERRUM_SIGN_PFX /p $env:FERRUM_SIGN_PFX_PASSWORD $path
+        }
+        "azure" {
+            if (-not $env:FERRUM_SIGN_AZURE_DLIB -or -not (Test-Path $env:FERRUM_SIGN_AZURE_DLIB)) { throw "FERRUM_SIGN=azure needs FERRUM_SIGN_AZURE_DLIB (Azure.CodeSigning.Dlib.dll)" }
+            if (-not $env:FERRUM_SIGN_AZURE_METADATA -or -not (Test-Path $env:FERRUM_SIGN_AZURE_METADATA)) { throw "FERRUM_SIGN=azure needs FERRUM_SIGN_AZURE_METADATA (metadata.json)" }
+            if (-not $ts) { $ts = "http://timestamp.acs.microsoft.com" }
+            & $tool sign /v /fd SHA256 /tr $ts /td SHA256 /d "Ferrum" /dlib $env:FERRUM_SIGN_AZURE_DLIB /dmdf $env:FERRUM_SIGN_AZURE_METADATA $path
+        }
+        default { throw "FERRUM_SIGN must be 'pfx' or 'azure' (got '$mode')" }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $path" }
+    & $tool verify /pa $path | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "signature verification failed for $path" }
+    Write-Host "signed: $path"
+}
 
 if ($Test) {
     foreach ($run in 1, 2) {
@@ -59,32 +127,39 @@ if ($Package) {
     $dist = Join-Path $PSScriptRoot "dist"
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-    # ---- SIGNING PLACEHOLDER -------------------------------------------------------------
-    # No certificate exists yet. When one does, sign here, BEFORE zipping and
-    # before building the MSI, e.g.:
-    #   signtool sign /fd SHA256 /tr <timestamp-url> /td SHA256 /f <cert.pfx> /p <password> $exe
-    # and sign the MSI after `wix build` the same way. Do not commit certificates.
-    # --------------------------------------------------------------------------------------
+    # Sign a copy, not cargo's output, BEFORE it goes into the zip and the MSI.
+    $bin = Join-Path $dist "bin"
+    Remove-Item -Recurse -Force $bin -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    Copy-Item $exe $bin
+    $pexe = Join-Path $bin "ferrum.exe"
+    Sign-File $pexe
 
     Step "portable zip"
-    $stage = Join-Path $dist "Ferrum-$Version-x64-portable"
+    $stage = Join-Path $dist "Ferrum-$Version-x64"
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Copy-Item $exe $stage
+    Copy-Item $pexe $stage
+    Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
-    $zip = Join-Path $dist "Ferrum-$Version-x64-portable.zip"
+    $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
     Remove-Item -Force $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-    Write-Host "zip: $zip"
+    Remove-Item -Recurse -Force $stage
+    Write-Host ("zip: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
     $wix = Get-Command wix -ErrorAction SilentlyContinue
     if ($wix) {
         Step "MSI (WiX)"
         $msi = Join-Path $dist "Ferrum-$Version-x64.msi"
-        wix build packaging\windows\ferrum.wxs -arch x64 -d "BinDir=target\release" -d "Version=$Version" -o $msi
+        Remove-Item -Force $msi -ErrorAction SilentlyContinue
+        wix build packaging\windows\ferrum.wxs -arch x64 -d "BinDir=$bin" -d "Version=$Version" -o $msi
         if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
-        Write-Host "msi: $msi"
+        Sign-File $msi
+        Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64.wixpdb") -ErrorAction SilentlyContinue
+        Write-Host ("msi: {0} ({1:N1} MB)" -f $msi, ((Get-Item $msi).Length / 1MB))
     } else {
         Write-Warning "WiX not found: skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"
     }
+    Remove-Item -Recurse -Force $bin
 }

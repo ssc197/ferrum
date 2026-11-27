@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Linux packages for Ferrum, written to <repo>/dist:
+#   ferrum-<version>-x86_64.tar.gz   binary + desktop file + icons + README + install.sh (per-user, ~/.local)
+#   ferrum_<version>_amd64.deb       built with dpkg-deb (nothing else needed on Ubuntu / Debian)
+#   .rpm                             only when `rpmbuild` exists (it is skipped with a note otherwise)
+#   AppImage                         never built here: needs `appimagetool`
+#
+# Usage: scripts/package-linux.sh [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+#   --bin PATH        use this ferrum binary instead of building target/release/ferrum
+#   --no-build        do not run cargo (the binary must already exist)
+#   --out DIR         output directory (default <repo>/dist)
+#   --target-dir DIR  cargo target directory (default <repo>/target)
+# The version comes from crates/ferrum/Cargo.toml. Nothing is installed and no root is needed
+# (the .deb is built with fakeroot when available so the files are owned by root:root inside).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+OUT="$REPO/dist"
+TARGET_DIR="$REPO/target"
+BIN=""
+BUILD=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bin) BIN="$2"; BUILD=0; shift 2;;
+    --no-build) BUILD=0; shift;;
+    --out) OUT="$2"; shift 2;;
+    --target-dir) TARGET_DIR="$2"; shift 2;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    *) echo "unknown argument: $1" >&2; exit 2;;
+  esac
+done
+
+VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
+[ -n "$VERSION" ] || { echo "no version in crates/ferrum/Cargo.toml" >&2; exit 1; }
+ARCH="$(uname -m)"
+[ "$ARCH" = x86_64 ] || { echo "package-linux.sh only packages x86_64 (this machine is $ARCH)" >&2; exit 1; }
+
+if [ -z "$BIN" ]; then
+  if [ "$BUILD" = 1 ]; then
+    echo "==> cargo build --release -p ferrum --locked"
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p ferrum --locked)
+  fi
+  BIN="$TARGET_DIR/release/ferrum"
+fi
+[ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-pkg.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$OUT"
+
+# ---- shared pieces: stripped binary, desktop entry, icons -------------------------------------
+STAGE="$WORK/stage"
+mkdir -p "$STAGE"
+cp "$BIN" "$STAGE/ferrum"
+strip --strip-unneeded "$STAGE/ferrum" 2>/dev/null || true
+chmod 755 "$STAGE/ferrum"
+
+cat > "$STAGE/ferrum.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Ferrum
+GenericName=Code Editor
+Comment=A native, lightweight code editor
+Exec=ferrum %F
+Icon=ferrum
+Terminal=false
+Categories=Development;TextEditor;IDE;
+MimeType=text/plain;text/x-rust;text/x-csrc;text/x-python;application/json;inode/directory;
+StartupWMClass=ferrum
+Keywords=editor;code;programming;
+EOF
+
+# Icons: the PNG frames of the Windows icon (crates/ferrum/windows/ferrum.ico), same artwork.
+ICONS="$STAGE/icons"
+python3 -I - "$REPO/crates/ferrum/windows/ferrum.ico" "$ICONS" <<'PY'
+import os, struct, sys
+ico, out = sys.argv[1], sys.argv[2]
+d = open(ico, "rb").read()
+_, _, n = struct.unpack("<HHH", d[:6])
+for i in range(n):
+    w, h, _c, _r, _p, _b, size, off = struct.unpack("<BBBBHHII", d[6 + 16 * i:22 + 16 * i])
+    w = w or 256
+    h = h or 256
+    png = d[off:off + size]
+    if png[:4] != b"\x89PNG":
+        continue
+    p = os.path.join(out, f"{w}x{h}")
+    os.makedirs(p, exist_ok=True)
+    open(os.path.join(p, "ferrum.png"), "wb").write(png)
+PY
+ls "$ICONS" | grep -q . || { echo "no PNG frames found in ferrum.ico" >&2; exit 1; }
+
+cat > "$STAGE/README.txt" <<EOF
+Ferrum $VERSION  (Linux x86_64)
+
+A native, lightweight code editor.
+
+Install for your user (no root):   ./install.sh          (into ~/.local; make sure ~/.local/bin is on PATH)
+Uninstall:                         ~/.local/share/ferrum/uninstall.sh   (or ./install.sh --uninstall)
+Run without installing:            ./ferrum [FOLDER-OR-FILE...]
+
+Settings live in ~/.config/ferrum; nothing is removed from there on uninstall.
+Full instructions: INSTALL.md (shipped beside this file).
+EOF
+
+# ---- tar.gz -----------------------------------------------------------------------------------
+TARNAME="ferrum-$VERSION-x86_64"
+T="$WORK/$TARNAME"
+mkdir -p "$T"
+cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/README.txt" "$T/"
+cp -r "$ICONS" "$T/icons"
+cp "$REPO/packaging/guides/INSTALL.md" "$T/INSTALL.md"
+cat > "$T/install.sh" <<'EOF'
+#!/bin/sh
+# Per-user install of Ferrum into ~/.local (no root). Usage: ./install.sh [--uninstall]
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
+PREFIX="${PREFIX:-${HOME:?HOME is not set}/.local}"
+BIN="$PREFIX/bin"
+APPS="$PREFIX/share/applications"
+ICONS="$PREFIX/share/icons/hicolor"
+SHARE="$PREFIX/share/ferrum"
+
+if [ "${1:-}" = "--uninstall" ]; then
+  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
+  for d in "$HERE"/icons/*; do
+    [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png"
+  done
+  rm -rf "$SHARE"
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" 2>/dev/null || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
+  echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum were left alone)."
+  exit 0
+fi
+
+mkdir -p "$BIN" "$APPS" "$SHARE"
+install -m 755 "$HERE/ferrum" "$BIN/ferrum"
+for d in "$HERE"/icons/*; do
+  [ -d "$d" ] || continue
+  mkdir -p "$ICONS/$(basename "$d")/apps"
+  install -m 644 "$d/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.png"
+done
+# The Exec line names the installed binary by absolute path, so the menu entry works even when
+# ~/.local/bin is not on PATH.
+sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum.desktop" > "$APPS/ferrum.desktop"
+chmod 644 "$APPS/ferrum.desktop"
+# a small uninstaller that needs no unpacked archive
+cat > "$SHARE/uninstall.sh" <<UN
+#!/bin/sh
+rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
+for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
+rm -rf "$SHARE"
+echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum were left alone)."
+UN
+chmod 755 "$SHARE/uninstall.sh"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" 2>/dev/null || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
+echo "Ferrum installed: $BIN/ferrum"
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) echo "Note: $BIN is not on your PATH. Add it (for example in ~/.profile) to run 'ferrum' from a terminal." ;;
+esac
+EOF
+chmod 755 "$T/install.sh"
+tar --owner=0 --group=0 --numeric-owner --sort=name -C "$WORK" -czf "$OUT/$TARNAME.tar.gz" "$TARNAME"
+echo "tar.gz: $OUT/$TARNAME.tar.gz"
+
+# ---- .deb -------------------------------------------------------------------------------------
+# Depends: the shared libraries the binary is linked against (objdump NEEDED) -> glibc and libgcc.
+# glibc floor: the newest GLIBC_x.y symbol version the binary references (so it follows the
+# machine that built it: build on the oldest distribution you want to support).
+# Recommends: the window-system libraries the binary loads at run time (dlopen, so they are not
+# in NEEDED): X11, XCB, Xcursor, Xi, xkbcommon, Wayland, EGL.
+NEEDED="$(objdump -p "$BIN" | awk '/NEEDED/ {print $2}')"
+GLIBC="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
+DEPENDS="libc6 (>= ${GLIBC:-2.31})"
+echo "$NEEDED" | grep -q '^libgcc_s' && DEPENDS="$DEPENDS, libgcc-s1"
+echo "$NEEDED" | grep -v -E '^(libc|libm|libgcc_s|libdl|libpthread|librt|ld-linux)' | grep -q . && \
+  echo "warning: the binary needs more libraries than the .deb declares: $(echo "$NEEDED" | tr '\n' ' ')" >&2
+
+D="$WORK/deb"
+mkdir -p "$D/DEBIAN" "$D/usr/lib/ferrum" "$D/usr/bin" "$D/usr/share/applications" "$D/usr/share/doc/ferrum"
+install -m 755 "$STAGE/ferrum" "$D/usr/lib/ferrum/ferrum"
+ln -s ../lib/ferrum/ferrum "$D/usr/bin/ferrum"
+install -m 644 "$STAGE/ferrum.desktop" "$D/usr/share/applications/ferrum.desktop"
+for s in "$ICONS"/*; do
+  mkdir -p "$D/usr/share/icons/hicolor/$(basename "$s")/apps"
+  install -m 644 "$s/ferrum.png" "$D/usr/share/icons/hicolor/$(basename "$s")/apps/ferrum.png"
+done
+install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
+install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
+cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
+Ferrum $VERSION. MIT licence (see the source repository).
+EOF
+SIZE_KB="$(du -sk "$D" | cut -f1)"
+cat > "$D/DEBIAN/control" <<EOF
+Package: ferrum
+Version: $VERSION
+Section: editors
+Priority: optional
+Architecture: amd64
+Depends: $DEPENDS
+Recommends: libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1
+Installed-Size: $SIZE_KB
+Maintainer: Ferrum contributors <noreply@invalid>
+Description: Native, lightweight code editor
+ Ferrum is a native code editor with VS Code's layout and keybindings, built for
+ low idle CPU and energy use. Settings are in ~/.config/ferrum.
+EOF
+cat > "$D/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+cp "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
+chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
+find "$D" -type d -exec chmod 755 {} +
+DEB="$OUT/ferrum_${VERSION}_amd64.deb"
+rm -f "$DEB"
+if command -v fakeroot >/dev/null 2>&1; then
+  fakeroot dpkg-deb --build -Zxz "$D" "$DEB" >/dev/null
+else
+  dpkg-deb --root-owner-group --build -Zxz "$D" "$DEB" >/dev/null
+fi
+echo "deb: $DEB  (Depends: $DEPENDS)"
+
+# ---- .rpm / AppImage --------------------------------------------------------------------------
+if command -v rpmbuild >/dev/null 2>&1; then
+  echo "rpmbuild found, but no .spec is maintained yet: .rpm not built"
+else
+  echo "rpm: skipped (rpmbuild not installed)"
+fi
+echo "AppImage: not built (needs appimagetool)"
+ls -l "$OUT"/ferrum-"$VERSION"-x86_64.tar.gz "$DEB"
