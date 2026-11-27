@@ -141,13 +141,14 @@ pub fn folder_mode(wb: &Workbench, agent: &str) -> Option<String> {
 pub fn set_folder_mode(wb: &mut Workbench, agent: &str, mode: Option<&str>) -> std::io::Result<()> {
     // a remote folder whose identity the server has not reported yet: asked for (ensuring
     // the window's agent host), stored when it arrives (`store_pending`)
-    if super::hostfs::folder_is_remote(wb) && folder_identity(wb).is_none() {
-        if let (Some(r), Some(root)) = (super::ensure_remote(wb), super::root(wb)) {
-            r.want(std::slice::from_ref(&root));
-            wb.agent.pending_folder_modes.retain(|(a, _)| a != agent);
-            wb.agent.pending_folder_modes.push((agent.to_string(), mode.map(str::to_string)));
-            return Ok(());
-        }
+    if super::hostfs::folder_is_remote(wb)
+        && folder_identity(wb).is_none()
+        && let (Some(r), Some(root)) = (super::ensure_remote(wb), super::root(wb))
+    {
+        r.want(std::slice::from_ref(&root));
+        wb.agent.pending_folder_modes.retain(|(a, _)| a != agent);
+        wb.agent.pending_folder_modes.push((agent.to_string(), mode.map(str::to_string)));
+        return Ok(());
     }
     store_folder_mode(wb, agent, mode)
 }
