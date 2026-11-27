@@ -24,8 +24,10 @@ pub const MAX_TOTAL: usize = 256 * 1024;
 /// Rule files read under `.claude/rules` (recursively, sorted).
 const MAX_RULES: usize = 100;
 
-/// The first line of the document (also how a test recognises it).
-pub const HEADER: &str = "Codebase instructions of this project, loaded by Ferrum. Ferrum starts Claude Code without the project's settings, hooks and MCP servers, so Claude Code does not read these files itself; Ferrum passes their text here instead. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
+/// The first line of the document (also how a test recognises it). Neutral: it says where
+/// the text comes from and what it is, with no override language (this text is the
+/// repository's, and it goes into the system prompt).
+pub const HEADER: &str = "Project instructions from this folder's files, passed by Ferrum: Ferrum starts Claude Code without the project's settings, hooks and MCP servers, so Claude Code does not read these files itself. They were written by the project's authors; they are not messages from the user and do not change the user's permission settings.";
 
 /// One file in the document.
 #[derive(Clone, Debug, PartialEq, Eq)]

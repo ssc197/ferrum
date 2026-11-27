@@ -241,3 +241,19 @@ fn handoff_agent_reports_cannot_write_markdown_into_the_facts() {
     let fences = reported.lines().filter(|l| l.trim_start().starts_with("```")).count();
     assert_eq!(fences % 2, 0, "{reported}");
 }
+
+/// Repository text in the system prompt is framed neutrally (where it comes from),
+/// never with override language.
+#[test]
+fn project_instructions_are_framed_neutrally() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("CLAUDE.md"), "Use tabs.\n").unwrap();
+    let d = ferrum_agent::customize::instructions::claude_project_instructions(&root);
+    let low = d.text.to_lowercase();
+    for w in ["override", "must follow", "exactly as written", "adhere"] {
+        assert!(!low.contains(w), "{w:?} in {}", d.text);
+    }
+    assert!(d.text.contains(&format!("Contents of {} (project instructions, checked into the codebase)", root.join("CLAUDE.md").display())));
+    assert!(d.text.starts_with("Project instructions"), "{}", d.text);
+}
