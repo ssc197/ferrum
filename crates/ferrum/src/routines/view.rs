@@ -34,11 +34,24 @@ impl RSec {
     /// The header's actions: (glyph, command, tooltip).
     fn actions(self) -> &'static [(Act, &'static str, &'static str)] {
         match self {
-            RSec::Routines => &[(Act::Add, "routines.new", "New Routine...")],
+            RSec::Routines => &[(Act::Add, "routines.new", "New Routine..."), (Act::More, SECTION_MENU, "More Actions...")],
             RSec::CodexCloud => &[(Act::Add, "codexCloud.newTask", "New Cloud Task..."), (Act::Refresh, "codexCloud.refresh", "Refresh")],
             RSec::ClaudeAi => &[(Act::Refresh, "claudeRoutines.refresh", "Refresh (asks Claude Code, uses a few tokens)")],
         }
     }
+}
+
+/// The ROUTINES header's "..." (a menu, not a command run).
+pub const SECTION_MENU: &str = "routines.sectionMenu";
+
+/// The ROUTINES section's "..." menu.
+pub fn section_menu() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item("Show Codex Cloud Tasks", "routines.showCodexCloud"),
+        MenuEntry::item("Show Claude Code Routines", "routines.showClaudeRoutines"),
+        MenuEntry::Separator,
+        MenuEntry::item("Refresh Routines", "routines.refresh"),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,10 +346,13 @@ pub fn rows(wb: &Workbench, collapsed: &[RSec], selected: Option<&str>, wrap_n: 
             link(&mut out, "Change Time...", "routines.changeTime", a);
         }
     }
-    // ---- CODEX CLOUD TASKS
+    // ---- CODEX CLOUD TASKS: only when enabled and there is something of Codex Cloud
     let c = &s.cloud;
-    out.push(RRow::Header(RSec::CodexCloud, c.tasks.as_ref().and_then(|t| t.as_ref().ok()).map_or(0, Vec::len)));
-    if !collapsed.contains(&RSec::CodexCloud) {
+    let codex = super::cloud_ui::codex_visible(wb);
+    if codex {
+        out.push(RRow::Header(RSec::CodexCloud, c.tasks.as_ref().and_then(|t| t.as_ref().ok()).map_or(0, Vec::len)));
+    }
+    if codex && !collapsed.contains(&RSec::CodexCloud) {
         if let Some(b) = &c.busy {
             out.push(RRow::Note(format!("{b}..."), Tone::Dim));
         }
@@ -367,15 +383,31 @@ pub fn rows(wb: &Workbench, collapsed: &[RSec], selected: Option<&str>, wrap_n: 
             }
         }
     }
-    // ---- CLAUDE CODE (CLAUDE.AI)
+    // ---- CLAUDE CODE (CLAUDE.AI): only when enabled and the last refresh returned routines;
+    // enabled but never refreshed: one row offering the refresh (it costs tokens)
     let cl = &c.claude;
-    out.push(RRow::Header(RSec::ClaudeAi, cl.as_ref().and_then(|l| l.routines.as_ref().ok()).map_or(0, Vec::len)));
-    if !collapsed.contains(&RSec::ClaudeAi) {
+    let vis = super::cloud_ui::claude_vis(wb);
+    if vis == super::cloud_ui::ClaudeVis::Compact {
+        if c.claude_busy {
+            out.push(RRow::Note("Asking Claude Code for your routines...".into(), Tone::Dim));
+        } else {
+            link(&mut out, "Claude Code routines: Refresh (uses a few tokens)", "claudeRoutines.refresh", json!({}));
+        }
+        if let Some(e) = &c.claude_error {
+            note(&mut out, e, Tone::Error, wrap_n);
+        }
+    }
+    let shown = vis == super::cloud_ui::ClaudeVis::Shown;
+    if shown {
+        let n = cl.as_ref().and_then(|l| l.routines.as_ref().ok()).map_or(c.claude_count.unwrap_or(0), Vec::len);
+        out.push(RRow::Header(RSec::ClaudeAi, n));
+    }
+    if shown && !collapsed.contains(&RSec::ClaudeAi) {
         if c.claude_busy {
             out.push(RRow::Note("Asking Claude Code for your routines...".into(), Tone::Dim));
         }
         match cl {
-            None => note(&mut out, "Claude Code's own routines (/schedule) run in claude.ai; Claude Code has no command that lists them, so Refresh asks Claude Code (one short request in Plan mode; it uses a few tokens). Ferrum never sees your claude.ai sign-in.", Tone::Dim, wrap_n),
+            None => note(&mut out, &format!("{} routine{} at the last refresh. Claude Code has no command that lists them, so Refresh asks Claude Code (one short request in Plan mode; it uses a few tokens). Ferrum never sees your claude.ai sign-in.", c.claude_count.unwrap_or(0), if c.claude_count == Some(1) { "" } else { "s" }), Tone::Dim, wrap_n),
             Some(l) => match &l.routines {
                 Ok(v) if v.is_empty() => out.push(RRow::Note("Claude Code reports no routines.".into(), Tone::Dim)),
                 Ok(v) => {
@@ -650,6 +682,9 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &RHit, pos: Point, clicks: u32,
             } else {
                 collapsed.push(*sec);
             }
+        }
+        RHit::HeaderAct(cmd) if *cmd == SECTION_MENU => {
+            wb.open_context_menu(pos, section_menu());
         }
         RHit::HeaderAct(cmd) => {
             wb.run_command(cx, cmd, &json!({}));

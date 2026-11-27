@@ -19,7 +19,7 @@
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
 //! system file dialog: scripted runs never open a real one).
 
-use crate::workbench::{Focus, StartOptions, TIMER_AUTOSCROLL, Workbench};
+use crate::workbench::{Focus, Hit, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
 use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
 use serde_json::{Value, json};
@@ -884,6 +884,10 @@ impl Runner {
             // growth to real elapsed time (a rate bound) without a clock of its own.
             static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             o.insert("nowMs".into(), json!(T0.get_or_init(Instant::now).elapsed().as_millis() as u64));
+            // the software renderer's last frame (`shot`): what it repainted
+            if let Some(st) = self.h.software_stats() {
+                o.insert("render".into(), json!({"tilesTotal": st.tiles_total, "tilesDirty": st.tiles_dirty, "tilesRepainted": st.tiles_repainted, "pixelsRepainted": st.pixels_repainted, "full": st.full_repaint}));
+            }
         }
         v
     }
@@ -1181,6 +1185,9 @@ impl Workbench {
                     "matches": v.find.matches.len(),
                     "current": v.find.current,
                     "label": v.find.count_label(),
+                    "total": v.find.total,
+                    "searching": v.find.progress().is_some(),
+                    "progress": v.find.progress().map(|(a, b)| json!([a, b])),
                     "replaceVisible": v.find.replace_visible,
                 },
             })
@@ -1326,6 +1333,14 @@ impl Workbench {
         out["remote"] = crate::host::ui::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        out["titleBar"] = json!({
+            "controls": self.title_controls().iter().map(|(r, h)| json!({
+                "id": match h { Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "rect": [r.x, r.y, r.w, r.h],
+                "hover": self.hover == Some(*h),
+            })).collect::<Vec<_>>(),
+            "chatBadge": crate::agent::attention_count(self),
+        });
         out["auxVisible"] = Value::from(self.aux.visible);
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);

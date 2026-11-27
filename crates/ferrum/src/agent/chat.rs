@@ -44,6 +44,8 @@ use crate::workbench::{OpenOptions, Workbench};
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     NewChat,
+    /// The title row's close button: hide the Secondary Side Bar.
+    Hide,
     /// "Start Fresh with Handoff" (title action).
     Handoff,
     /// A handed-off chat's banner: open its document.
@@ -665,6 +667,9 @@ impl SidebarView for ChatView {
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
         self.focused = focused;
+        // on screen: what waited for the user while it was hidden is seen now
+        super::clear_attention(wb);
+        wb.agent.chat_paints += 1;
         if std::mem::take(&mut wb.agent.chat_layout_due) {
             self.layout_due = true;
         }
@@ -715,6 +720,10 @@ impl SidebarView for ChatView {
         let mut x = title.right() - m.px(8.0) - b;
         let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
         let y0 = title.y + (title.h - b) * 0.5;
+        // VS Code's "Hide Secondary Side Bar" (x) at the right end of the title row (its
+        // action comes last in the keyboard order, after the other title actions)
+        let hide_r = Rect::new(x, y0, b, b);
+        x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Review, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Check, r, c));
         x -= b + m.px(2.0);
         self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Follow, follow_on, super::follow::draw_eye);
@@ -737,6 +746,7 @@ impl SidebarView for ChatView {
                 s.line(Point::new(r.x + r.w * 0.68, ay + h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
             });
         }
+        self.icon_act(scene, wb, hide_r, Act::Hide, false, |s, r, c| icons::draw(s, Icon::Close, r, c));
         // the context meter: used / window as the agent last reported it (no polling)
         if let Some((used, size)) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0) {
             let pct = used * 100 / size;
@@ -1372,6 +1382,20 @@ impl SidebarView for ChatView {
         false
     }
 
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let (r, a) = self.acts.iter().find(|(r, _)| r.contains(pos))?;
+        let t = match a {
+            Act::Hide => wb.tip_with_key("Hide Secondary Side Bar", "workbench.action.toggleAuxiliaryBar"),
+            Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
+            Act::History => wb.tip_with_key("Show Chats...", "workbench.action.chat.history"),
+            Act::Handoff => "Start Fresh with Handoff".to_string(),
+            Act::Follow => "Follow the Agent".to_string(),
+            Act::Review => "Review Changes".to_string(),
+            _ => return None,
+        };
+        Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
+    }
+
     fn dump_state(&self) -> Value {
         json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
     }
@@ -1452,6 +1476,7 @@ impl ChatView {
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             Act::NewChat => super::new_chat(wb, cx),
+            Act::Hide => super::hide_chat(wb, cx),
             Act::Handoff => {
                 wb.run_command(cx, "workbench.action.chat.handoff", &serde_json::json!({}));
             }
@@ -1563,7 +1588,7 @@ impl ChatView {
             Screen::Blocked(super::Unavailable::Restricted) => Some(Act::Trust),
             Screen::Blocked(_) => None,
         };
-        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::History | Act::Follow | Act::Review | Act::ReviewTab)));
+        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::Hide | Act::History | Act::Follow | Act::Review | Act::ReviewTab)));
         self.focus_at(at);
     }
 

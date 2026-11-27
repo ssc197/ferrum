@@ -227,7 +227,12 @@ impl ScmView {
         if let Some(RowKind::File(sec, i)) = self.rows.get(row).copied()
             && let Some(p) = self.entry(sec, i).map(|e| e.path.clone())
         {
-            request_diff(wb, &self.s, &p);
+            // VS Code: a Staged Changes row shows HEAD against the index, "file (Index)"
+            if sec == Section::Staged {
+                run_op(wb, &self.s, Op::DiffStaged(p));
+            } else {
+                request_diff(wb, &self.s, &p);
+            }
         }
     }
 

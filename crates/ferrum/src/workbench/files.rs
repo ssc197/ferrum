@@ -2961,6 +2961,10 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let Some(ws) = self.workspace.as_ref() else { return };
         let root = crate::host::ui::trust_key(&self.host, &ws.root);
         let v = Self::read_ui_state();
+        // VS Code's per-workspace layout: a folder without a saved layout starts with the
+        // Secondary Side Bar (chat) hidden, whatever the previous folder / empty window had.
+        let saved_aux = v.get("workspaces").and_then(|w| w.get(&root)).and_then(|w| w.get("layout")).and_then(|l| l.get("auxiliaryBarVisible")).and_then(Value::as_bool);
+        self.aux.visible = saved_aux.unwrap_or(false);
         let Some(w) = v.get("workspaces").and_then(|w| w.get(&root)).cloned() else { return };
         if let Some(l) = w.get("layout") {
             self.apply_layout_state(l);

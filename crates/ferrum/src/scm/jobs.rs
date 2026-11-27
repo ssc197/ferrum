@@ -29,7 +29,8 @@ pub enum OpKind {
 pub enum JobResult {
     Op { kind: OpKind, result: Result<(), String> },
     Branches(Result<Vec<BranchEntry>, String>),
-    Diff { path: crate::host::HostPath, head: Option<String>, work: Option<String> },
+    /// `staged`: `work` is the index's text (a Staged Changes row: VS Code's "(Index)").
+    Diff { path: crate::host::HostPath, head: Option<String>, work: Option<String>, staged: bool },
     /// A network operation (`scm::sync`) ended.
     Net { id: u64, outcome: git::net::NetOutcome },
 }
@@ -166,7 +167,14 @@ pub fn diff_inputs(root: PathBuf, path: PathBuf) -> JobResult {
     let head = git::head_content(&root, &path);
     let policy = ferrum_workspace::safe_read::ReadPolicy::config().with_max(GUTTER_MAX_BYTES as u64);
     let work = ferrum_workspace::safe_read::read_file(&path, &policy).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-    JobResult::Diff { path: crate::host::HostPath::Local(path), head, work }
+    JobResult::Diff { path: crate::host::HostPath::Local(path), head, work, staged: false }
+}
+
+/// HEAD and index contents for the diff view of a staged change.
+pub fn diff_staged_inputs(root: PathBuf, path: PathBuf) -> JobResult {
+    let head = git::head_content(&root, &path);
+    let index = git::index_content(&root, &path);
+    JobResult::Diff { path: crate::host::HostPath::Local(path), head, work: index, staged: true }
 }
 
 pub(crate) fn norm(s: &str) -> String {

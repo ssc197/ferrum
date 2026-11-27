@@ -249,6 +249,22 @@ impl Workbench {
                     return Some(Target::new(r, self.tip_with_key(&title, &cmd), Place::Right));
                 }
                 Hit::ActivityManage => return Some(Target::new(r, "Manage", Place::Right)),
+                Hit::TitleChat => {
+                    let n = crate::agent::attention_count(self);
+                    let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");
+                    if n > 0 {
+                        t.push_str(&format!("\n{n} request{} waiting for you", if n == 1 { "" } else { "s" }));
+                    }
+                    return Some(Target::new(r, t, Place::Below));
+                }
+                Hit::TitleLayout(i) => {
+                    let (title, cmd) = match i {
+                        0 => ("Toggle Primary Side Bar", "workbench.action.toggleSidebarVisibility"),
+                        1 => ("Toggle Panel", "workbench.action.togglePanel"),
+                        _ => ("Toggle Secondary Side Bar", "workbench.action.toggleAuxiliaryBar"),
+                    };
+                    return Some(Target::new(r, self.tip_with_key(title, cmd), Place::Below));
+                }
                 Hit::PanelMaximize => {
                     let t = if self.panel_maximized { "Restore Panel Size" } else { "Maximize Panel Size" };
                     return Some(Target::new(r, t, Place::Above));
@@ -294,6 +310,11 @@ impl Workbench {
             }
             let ai = self.sidebar.active;
             return crate::workbench::views::with_sidebar(self, ai, |v, wb| v.tooltip_at(wb, pos)).flatten();
+        }
+        // Secondary Side Bar: the view's own items (the chat's title actions).
+        if l.aux.contains(pos) {
+            let ai = self.aux.active;
+            return crate::workbench::views::with_aux(self, ai, |v, wb| v.tooltip_at(wb, pos)).flatten();
         }
         None
     }

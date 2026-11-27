@@ -395,6 +395,8 @@ fn run_ended(wb: &mut Workbench, id: &str) {
         RunStatus::NeedsApproval => {
             let msg = format!("Routine \u{201c}{}\u{201d} did not start: {}.", r.name, ferrum_agent::routines::run::NEEDS_APPROVAL);
             wb.toasts.push_keyed(&key, Level::Warning, &msg, vec![ToastAction::new("Review Configuration...", "routines.approve", json!({"id": id})), show], false);
+            // the title bar's Chat button counts it until the chat is shown
+            crate::agent::note_attention(wb, &format!("routine.{id}.{}", last.id), None);
         }
         RunStatus::Completed if r.notify_success => {
             let files = if last.files.is_empty() { String::new() } else { format!(" ({} file{} changed)", last.files.len(), if last.files.len() == 1 { "" } else { "s" }) };
@@ -682,6 +684,7 @@ fn register_commands(wb: &mut Workbench) {
 
 pub fn install(wb: &mut Workbench) {
     register_commands(wb);
+    cloud_ui::load_state(wb);
     // the scheduler starts with the window: times missed while Ferrum was closed are marked,
     // what is due runs, and the one timer is armed (nothing when no routine is enabled)
     if store().file().exists() {

@@ -857,6 +857,23 @@ impl Workbench {
                         cx.request_redraw();
                         return;
                     }
+                    Some(Hit::TitleChat) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, "workbench.action.chat.toggle", &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleLayout(i)) => {
+                        self.tooltip_hide(cx, true);
+                        let cmd = match i {
+                            0 => "workbench.action.toggleSidebarVisibility",
+                            1 => "workbench.action.togglePanel",
+                            _ => "workbench.action.toggleAuxiliaryBar",
+                        };
+                        self.run_command(cx, cmd, &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
                     Some(Hit::Activity(i)) => {
                         self.activity_clicked(i, cx);
                         return;
