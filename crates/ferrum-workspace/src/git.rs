@@ -815,6 +815,18 @@ pub fn blob_content(root: &Path, oid: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Blocking: the staged (index) content of `path` (`git show :path`; `None` when the index
+/// has no such file).
+pub fn index_content(root: &Path, path: &Path) -> Option<String> {
+    CONTENT_READS.fetch_add(1, Ordering::Relaxed);
+    let rel = rel_under(root, path)?;
+    let mut spec = os(":");
+    spec.push(path_arg(&rel));
+    let args = [os("show"), os("--no-ext-diff"), os("--no-textconv"), spec];
+    let out = exec(root, &args, Mode::AUTO).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Blocking: `git show HEAD:path`. `path` may be spelled under either the
 /// canonical or the opened (symlinked) root.
 pub fn head_content(root: &Path, path: &Path) -> Option<String> {

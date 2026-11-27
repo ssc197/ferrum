@@ -53,11 +53,13 @@ pub fn build(head: &str, work: &str) -> (String, Vec<(u32, DiffRow)>) {
 /// Create / refresh the diff document and open it in a (preview) tab. The document is
 /// virtual (no file identity: LSP, search, session and reopen-closed skip it) and is
 /// refreshed through the workbench edit path, so views keep valid selections.
-pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &HostPath, head: Option<String>, work: Option<String>) {
+/// `staged`: `work` is the index's text: the tab is `file (Index)` (VS Code's title for a
+/// staged change), a document of its own beside the working-tree diff.
+pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &HostPath, head: Option<String>, work: Option<String>, staged: bool) {
     let (text, marks) = build(head.as_deref().unwrap_or(""), work.as_deref().unwrap_or(""));
     let name = path.file_name().unwrap_or_default();
-    let key = format!("diff:{}", crate::host::ui::trust_key(&wb.host, path));
-    let id = wb.docs.open_virtual(&key, &format!("{name} (Working Tree)"), "Diff view");
+    let key = format!("diff:{}{}", if staged { "staged:" } else { "" }, crate::host::ui::trust_key(&wb.host, path));
+    let id = wb.docs.open_virtual(&key, &format!("{name} ({})", if staged { "Index" } else { "Working Tree" }), "Diff view");
     // Language from the name only (a remote path is never looked up locally).
     let lang = wb.docs.registry.detect(Some(std::path::Path::new(&name)), None);
     shared.borrow_mut().diffs.insert(id, marks);

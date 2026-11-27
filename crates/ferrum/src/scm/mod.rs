@@ -647,7 +647,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
         sh.remote_diff.as_ref().is_some_and(|d| d.head.is_some() && d.work.is_some())
     };
     if ready && let Some(d) = shared.borrow_mut().remote_diff.take() {
-        results.push(JobResult::Diff { path: d.path.unwrap_or(HostPath::Local(PathBuf::new())), head: d.head.flatten(), work: d.work.flatten() });
+        results.push(JobResult::Diff { path: d.path.unwrap_or(HostPath::Local(PathBuf::new())), head: d.head.flatten(), work: d.work.flatten(), staged: false });
     }
     for r in results {
         redraw = true;
@@ -685,7 +685,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             }
             JobResult::Branches(Ok(list)) => open_branch_picker(wb, shared, list),
             JobResult::Branches(Err(e)) => wb.notify(Level::Error, &format!("Git: {e}")),
-            JobResult::Diff { path, head, work } => diffdoc::open_diff(wb, cx, shared, &path, head, work),
+            JobResult::Diff { path, head, work, staged } => diffdoc::open_diff(wb, cx, shared, &path, head, work, staged),
             JobResult::Net { id, outcome } => sync::finished(wb, cx, shared, id, outcome),
         }
     }
@@ -878,7 +878,12 @@ fn register_commands(wb: &mut Workbench, shared: &Shared) {
     wb.commands.register(
         Command::new("git.openChange", "Open Changes", move |wb, _cx, a| {
             if let Some(p) = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p)) {
-                view::request_diff(wb, &sh, &p);
+                // `{"staged": true}`: the staged change (HEAD against the index)
+                if a.get("staged").and_then(Value::as_bool) == Some(true) {
+                    run_op(wb, &sh, Op::DiffStaged(p));
+                } else {
+                    view::request_diff(wb, &sh, &p);
+                }
             } else if let Some(p) = wb.active_doc_view().and_then(|(d, _)| d.path().map(|p| HostPath::Local(p.to_path_buf()))) {
                 view::request_diff(wb, &sh, &p);
             }
@@ -901,6 +906,8 @@ pub enum Op {
     CreateBranch(String),
     Branches,
     Diff(HostPath),
+    /// A Staged Changes row: HEAD against the index.
+    DiffStaged(HostPath),
     Init,
 }
 
@@ -939,7 +946,9 @@ pub fn run_op(wb: &mut Workbench, shared: &Shared, op: Op) {
             Op::Checkout(b) => g.checkout(&b),
             Op::CreateBranch(b) => g.create_branch(&b),
             Op::Branches => g.list_branches(),
-            Op::Diff(p) => {
+            // (a staged row in a WSL window: the server's git service has no index read
+            // yet, so it shows the working-tree diff)
+            Op::Diff(p) | Op::DiffStaged(p) => {
                 let Some(rp) = p.as_remote().cloned() else { return };
                 g.head_content(&rp);
                 s.remote_diff = Some(RemoteDiff { path: Some(p), head: None, work: None });
@@ -980,6 +989,11 @@ pub fn run_op(wb: &mut Workbench, shared: &Shared, op: Op) {
         Op::Diff(p) => {
             if let Some(p) = p.as_local().map(|p| p.to_path_buf()) {
                 s.jobs.spawn("diff", move || jobs::diff_inputs(root, p));
+            }
+        }
+        Op::DiffStaged(p) => {
+            if let Some(p) = p.as_local().map(|p| p.to_path_buf()) {
+                s.jobs.spawn("diff", move || jobs::diff_staged_inputs(root, p));
             }
         }
         Op::Init => {

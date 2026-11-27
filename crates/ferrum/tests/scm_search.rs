@@ -658,6 +658,31 @@ fn diff_view_opens_read_only_working_tree_tab() {
 }
 
 #[test]
+fn a_staged_row_shows_the_staged_diff_not_the_working_tree() {
+    let e = env();
+    repo(&e, &[("d.txt", "a\nb\nc\n")]);
+    // staged: b -> B; then a further, unstaged line in the working tree
+    std::fs::write(e.ws.join("d.txt"), "a\nB\nc\n").unwrap();
+    git(&e.ws, &["add", "d.txt"]);
+    std::fs::write(e.ws.join("d.txt"), "a\nB\nc\nd\n").unwrap();
+    let a = p(&e.ws.join("d.txt"));
+    let script = [
+        format!("settle\nwait-state {SCM}/badge 1"),
+        cmd("git.openChange", json!({ "path": a, "staged": true })),
+        "wait-state /active/title \"d.txt (Index)\"".to_string(),
+        "assert-state /active/readOnly \"Diff view\"".to_string(),
+        "assert-text a\\nb\\nB\\nc\\n".to_string(),
+        "assert-no-text d".to_string(),
+        cmd("git.openChange", json!({ "path": a })),
+        "wait-state /active/title \"d.txt (Working Tree)\"".to_string(),
+        "assert-text a\\nb\\nB\\nc\\nd".to_string(),
+    ]
+    .join("\n");
+    let (code, err, _) = run(&e, &script, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
 fn closed_diff_view_is_not_reopened_as_a_file() {
     let e = env();
     repo(&e, &[("d.txt", "a\nb\nc\n")]);
