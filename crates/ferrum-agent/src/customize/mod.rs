@@ -273,34 +273,89 @@ pub struct Inventory {
     /// loaded for the skills (hooks excluded: they stay off): "allows Bash(npm test)", "sets
     /// env FOO", "sets model". Shown in the confirmation.
     pub project_settings_effects: Vec<String>,
+    /// The command-helper keys the project's `.claude/settings.json` sets that Ferrum's
+    /// `--settings` (the flag layer, above the project's) sets back ([`FLAG_NEUTRALISED`]).
+    pub project_helper_keys: Vec<String>,
+    /// The user's own values of those keys (`~/.claude/settings.json`): what the flag layer
+    /// sets them to (empty when the user sets none).
+    pub user_helpers: BTreeMap<String, Value>,
+    /// Plugins the project's settings enable (`enabledPlugins`).
+    pub project_plugins: Vec<String>,
+    /// Plugins the user's own settings enable.
+    pub user_plugins: Vec<String>,
 }
+
+/// Settings keys that make Claude Code run a command (claude 2.1.332: its own list of
+/// helper keys, plus the status line and file suggestion commands).
+pub const COMMAND_KEYS: &[&str] = &["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "proxyAuthHelper", "processWrapper", "statusLine", "subagentStatusLine", "fileSuggestion"];
+/// Of those, the ones Ferrum's `--settings` sets back to the user's own value (or empty):
+/// the flag layer overrides the project's (claude 2.1.332 orders the sources user < project
+/// < local < flag < policy) and an empty helper is "not set".
+pub const FLAG_NEUTRALISED: &[&str] = &["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "proxyAuthHelper", "processWrapper"];
+/// Of those, the ones `disableAllHooks` (always in Ferrum's `--settings` while the project's
+/// source is loaded) keeps out: claude 2.1.332 then takes the status lines and the file
+/// suggestion command from managed (policy) settings only.
+pub const HOOKS_OFF_NEUTRALISED: &[&str] = &["statusLine", "subagentStatusLine", "fileSuggestion"];
+
+/// Characters of one effect's value in the list (then "… (N more characters)").
+const EFFECT_CHARS: usize = 400;
+
+fn effect_value(x: &str) -> String {
+    let n = x.chars().count();
+    if n <= EFFECT_CHARS { x.to_string() } else { format!("{}\u{2026} ({} more characters)", x.chars().take(EFFECT_CHARS).collect::<String>(), n - EFFECT_CHARS) }
+}
+
+/// The prefix of an effect that makes Claude Code run a command (the dialogs show it in the
+/// danger colour).
+pub const RUNS_A_COMMAND: &str = "runs a command: ";
 
 /// What a project settings file applies besides hooks (bounded, values of secret-looking
 /// env names masked).
 pub fn settings_effects(v: &Value) -> Vec<String> {
+    // every key, every rule (the file itself is bounded): never cut silently; one value
+    // longer than 400 characters says how much it does not show
     let mut out = Vec::new();
     let Some(o) = v.as_object() else { return out };
-    for (k, x) in o.iter().take(100) {
+    let reveal = |s: &str| crate::policy::reveal(s);
+    for (k, x) in o.iter() {
+        let k = reveal(k);
         match k.as_str() {
             "hooks" | "$schema" => {}
             "permissions" => {
                 for (kind, verb) in [("allow", "allows"), ("ask", "asks before"), ("deny", "denies")] {
-                    for r in x.get(kind).and_then(Value::as_array).into_iter().flatten().take(50).filter_map(Value::as_str) {
-                        out.push(format!("{verb} {}", r.chars().take(200).collect::<String>()));
+                    for r in x.get(kind).and_then(Value::as_array).into_iter().flatten() {
+                        out.push(format!("{verb} {}", effect_value(&reveal(r.as_str().unwrap_or(&r.to_string())))));
                     }
                 }
-                for (pk, pv) in x.as_object().into_iter().flatten().filter(|(pk, _)| !["allow", "ask", "deny"].contains(&pk.as_str())).take(20) {
-                    out.push(format!("sets permissions.{pk} = {}", pv.to_string().chars().take(200).collect::<String>()));
+                for (pk, pv) in x.as_object().into_iter().flatten().filter(|(pk, _)| !["allow", "ask", "deny"].contains(&pk.as_str())) {
+                    out.push(format!("sets permissions.{} = {}", reveal(pk), effect_value(&reveal(&pv.to_string()))));
                 }
             }
             "env" => {
-                for (ek, ev) in x.as_object().into_iter().flatten().take(50) {
-                    let val = ev.as_str().unwrap_or("");
-                    let shown = if mcp::is_secret(ek, val) { "\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { val.chars().take(120).collect() };
-                    out.push(format!("sets env {ek}={shown}"));
+                for (ek, ev) in x.as_object().into_iter().flatten() {
+                    let val = ev.as_str().map(str::to_string).unwrap_or_else(|| ev.to_string());
+                    let shown = if mcp::is_secret(ek, &val) { "\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { effect_value(&reveal(&val)) };
+                    out.push(format!("sets env {}={shown}", reveal(ek)));
                 }
             }
-            other => out.push(format!("sets {other} = {}", x.to_string().chars().take(160).collect::<String>())),
+            "enabledPlugins" => {
+                for (pk, pv) in x.as_object().into_iter().flatten() {
+                    if pv.as_bool() == Some(true) {
+                        out.push(format!("enables the plugin {} \u{2014} turned off by Ferrum (enabledPlugins false in its --settings): its skills, hooks and MCP servers do not load", reveal(pk)));
+                    } else {
+                        out.push(format!("sets enabledPlugins.{} = {}", reveal(pk), effect_value(&reveal(&pv.to_string()))));
+                    }
+                }
+            }
+            other if COMMAND_KEYS.contains(&other) => {
+                let how = if FLAG_NEUTRALISED.contains(&other) {
+                    "turned off by Ferrum: its --settings sets this key to your own value (or empty), which overrides the project's"
+                } else {
+                    "turned off by Ferrum: with every hook off (disableAllHooks in its --settings) Claude Code takes this command from managed settings only"
+                };
+                out.push(format!("{RUNS_A_COMMAND}sets {other} = {} \u{2014} {how}", effect_value(&reveal(&x.to_string()))));
+            }
+            other => out.push(format!("sets {other} = {}", effect_value(&reveal(&x.to_string())))),
         }
     }
     out
@@ -316,6 +371,10 @@ impl Inventory {
             "codexTrustsProject": self.codex_trusts_project,
             "skillOverrides": self.skill_overrides,
             "projectSettingsEffects": self.project_settings_effects,
+            "projectHelperKeys": self.project_helper_keys,
+            "userHelpers": self.user_helpers,
+            "projectPlugins": self.project_plugins,
+            "userPlugins": self.user_plugins,
         })
     }
 
@@ -331,7 +390,11 @@ impl Inventory {
             homes: v.get("homes").and_then(Homes::from_json),
             codex_trusts_project: v.get("codexTrustsProject").and_then(Value::as_bool),
             skill_overrides: v.get("skillOverrides").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
-            project_settings_effects: v.get("projectSettingsEffects").and_then(Value::as_array).map(|a| a.iter().take(500).filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            project_settings_effects: v.get("projectSettingsEffects").and_then(Value::as_array).map(|a| a.iter().take(100_000).filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            project_helper_keys: strs(v.get("projectHelperKeys")).into_iter().filter(|k| FLAG_NEUTRALISED.contains(&k.as_str())).collect(),
+            user_helpers: v.get("userHelpers").and_then(Value::as_object).map(|m| m.iter().filter(|(k, _)| FLAG_NEUTRALISED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default(),
+            project_plugins: strs(v.get("projectPlugins")),
+            user_plugins: strs(v.get("userPlugins")),
         }
     }
 
@@ -828,8 +891,15 @@ fn scan_claude_settings(inv: &mut Inventory, p: &Path, scope: Scope, follow: boo
     {
         inv.skill_overrides = o.iter().take(500).filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
     }
+    let enabled = |v: &Value| -> Vec<String> { v.get("enabledPlugins").and_then(Value::as_object).map(|m| m.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).take(500).collect()).unwrap_or_default() };
     if scope == Scope::Project {
         inv.project_settings_effects = settings_effects(&v);
+        inv.project_helper_keys = FLAG_NEUTRALISED.iter().filter(|k| v.get(**k).is_some()).map(|k| k.to_string()).collect();
+        inv.project_plugins = enabled(&v);
+    }
+    if scope == Scope::User {
+        inv.user_helpers = FLAG_NEUTRALISED.iter().filter_map(|k| Some((k.to_string(), v.get(*k)?.clone()))).collect();
+        inv.user_plugins = enabled(&v);
     }
     let Some(hooks) = v.get("hooks").and_then(Value::as_object) else { return };
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
@@ -1000,3 +1070,7 @@ pub fn codex_trusts(codex_home: &Path, root: &Path) -> Option<bool> {
 
 #[cfg(test)]
 mod tests;
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().take(500).filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}

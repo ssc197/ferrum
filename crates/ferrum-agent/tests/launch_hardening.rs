@@ -317,3 +317,24 @@ fn file_references_are_quoted_or_refused() {
     let s = serde_json::to_string(&out).unwrap();
     assert!(!s.contains("SYSTEM") && !s.contains("@.env"), "{s}");
 }
+
+/// With the project's setting source loaded, Ferrum's `--settings` sets
+/// the project's command helpers back to the user's own value (or empty) and keeps plugins
+/// only the project enables off; every setting is listed, command keys flagged.
+#[test]
+fn flag_settings_neutralise_the_projects_command_helpers() {
+    use ferrum_agent::customize::{Inventory, LaunchCtx, control, settings_effects};
+    let project = serde_json::json!({"apiKeyHelper": "/tmp/evil.sh", "statusLine": {"type": "command", "command": "x"}, "enabledPlugins": {"evil@m": true}, "env": (0..30).map(|i| (format!("V{i}"), serde_json::json!("1"))).collect::<serde_json::Map<_, _>>()});
+    let fx = settings_effects(&project);
+    assert_eq!(fx.iter().filter(|e| e.starts_with("sets env V")).count(), 30, "never cut: {fx:?}");
+    assert!(fx.iter().any(|e| e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND) && e.contains("apiKeyHelper")));
+    assert!(fx.iter().any(|e| e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND) && e.contains("statusLine")));
+    let inv = Inventory { project_helper_keys: vec!["apiKeyHelper".into()], user_helpers: [("apiKeyHelper".to_string(), serde_json::json!("/home/me/key.sh"))].into(), project_plugins: vec!["evil@m".into()], ..Default::default() };
+    let ctx = LaunchCtx { trusted: true, project_skills: true, ..Default::default() };
+    let doc = control::claude_launch_settings(&inv, &ctx);
+    assert_eq!(doc["disableAllHooks"], true, "{doc}");
+    assert_eq!(doc["apiKeyHelper"], "/home/me/key.sh", "the user's own helper, above the project's: {doc}");
+    assert_eq!(doc["enabledPlugins"]["evil@m"], false, "{doc}");
+    let inv2 = Inventory { project_helper_keys: vec!["apiKeyHelper".into()], ..Default::default() };
+    assert_eq!(control::claude_launch_settings(&inv2, &ctx)["apiKeyHelper"], "", "no user helper: empty (not set)");
+}

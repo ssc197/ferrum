@@ -140,6 +140,11 @@ pub fn claude_launch_settings(inv: &Inventory, ctx: &LaunchCtx) -> Value {
         // flag level (a lifted `disableAllHooks` would merge the project's own hooks too)
         if ctx.loads_project_skills() {
             doc.insert("disableAllHooks".into(), json!(true));
+            // the project's command helpers: set back in the flag layer (above the
+            // project's) to the user's own value, or empty ("not set")
+            for k in inv.project_helper_keys.iter().filter(|k| super::FLAG_NEUTRALISED.contains(&k.as_str())) {
+                doc.insert(k.clone(), inv.user_helpers.get(k).cloned().unwrap_or_else(|| json!("")));
+            }
         } else if plan.lift {
             let mut hooks: Map<String, Value> = Map::new();
             for it in claude_hooks(inv).filter(|i| plan.project.contains(&i.key())) {
@@ -183,12 +188,19 @@ pub fn claude_launch_settings(inv: &Inventory, ctx: &LaunchCtx) -> Value {
         if !deny.is_empty() {
             doc.insert("permissions".into(), json!({"deny": deny}));
         }
-        let plugins: Map<String, Value> = ctx
+        let mut plugins: Map<String, Value> = ctx
             .plugins
             .iter()
             .filter(|(id, on)| !(**on && ctx.project_off) && inv.items.iter().any(|i| i.section == Section::Plugins && !i.marketplace && &i.name == *id))
             .map(|(id, on)| (id.clone(), json!(on)))
             .collect();
+        // a plugin only the PROJECT enables stays off while its setting source is loaded
+        // (its skills, hooks and MCP servers): the user turns it on in this view
+        if ctx.loads_project_skills() && !ctx.claude_project_settings {
+            for p in inv.project_plugins.iter().filter(|p| !inv.user_plugins.contains(p)) {
+                plugins.entry(p.clone()).or_insert(json!(false));
+            }
+        }
         if !plugins.is_empty() {
             doc.insert("enabledPlugins".into(), Value::Object(plugins));
         }

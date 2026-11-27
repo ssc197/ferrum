@@ -392,20 +392,38 @@ pub fn set_project_skills(wb: &mut Workbench, on: bool, confirmed: bool) {
     if on && !confirmed {
         let effects = wb.agent.custom.inv.as_ref().map(|i| i.project_settings_effects.clone()).unwrap_or_default();
         let names: Vec<String> = wb.agent.custom.inv.as_ref().map(|i| i.items.iter().filter(|x| x.agent == Agent::Claude && x.scope != Scope::User && matches!(x.section, Section::Skills | Section::Commands | Section::Subagents)).map(|x| x.name.clone()).collect()).unwrap_or_default();
+        let cmds = effects.iter().filter(|e| e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND)).count();
         let also = if effects.is_empty() {
             "The project's .claude/settings.json applies nothing else (no permission rules, no environment).".to_string()
         } else {
-            format!("This also applies the project's settings (.claude/settings.json): {}.", effects.iter().take(20).cloned().collect::<Vec<_>>().join("; "))
+            // every effect, none cut (the dialog's details list them one per line too)
+            format!("This also applies the project's settings (.claude/settings.json), all {} of them{}:\n{}", effects.len(), if cmds > 0 { format!(" ({cmds} would run a command: Ferrum turns those off)") } else { String::new() }, effects.iter().map(|e| format!("\u{2022} {e}")).collect::<Vec<_>>().join("\n"))
         };
         let detail = format!(
             "Claude Code loads a project's skills, commands and subagents only with the project's setting source, so Ferrum starts it with --setting-sources user,project for this folder. Loads: {}.\n\n{also}\n\nStill off: the project's MCP servers (--strict-mcp-config), every hook (--settings disableAllHooks, which overrides the project's settings), .claude/settings.local.json. Each item can still be turned off on its own. Ferrum asks again before the next start when any of these files changes.",
             if names.is_empty() { "none found yet".to_string() } else { names.join(", ") }
         );
-        let m = crate::modal::Modal::new("Load this project's skills, commands and subagents?", &detail, &["Load Them", "Cancel"], 1, move |wb, _cx, choice| {
+        let mut m = crate::modal::Modal::new("Load this project's skills, commands and subagents?", &detail, &["Load Them", "Cancel"], 1, move |wb, _cx, choice| {
             if choice == 0 {
                 set_project_skills(wb, true, true);
             }
         });
+        if !effects.is_empty() {
+            use crate::modal::{DetailRow, Tone};
+            let n = effects.len();
+            let bullets = vec![
+                (format!("The project's settings (.claude/settings.json) apply too: {n} setting{}{}", if n == 1 { "" } else { "s" }, if cmds > 0 { format!(", {cmds} would run a command (Ferrum turns those off)") } else { String::new() }), Tone::Warning),
+                (format!("Loads: {}", if names.is_empty() { "none found yet".to_string() } else { names.join(", ") }), Tone::Normal),
+                ("Still off: the project's MCP servers, every hook, .claude/settings.local.json".to_string(), Tone::Normal),
+            ];
+            let mut rows = vec![DetailRow::head(".claude/settings.json \u{2014} every setting it applies", Some(("Applies", Tone::Warning)))];
+            for e in &effects {
+                rows.push(DetailRow::line(e.clone(), if e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND) { Tone::Danger } else { Tone::Normal }));
+            }
+            rows.push(DetailRow::para(""));
+            rows.push(DetailRow::para(detail.clone()));
+            m = m.with_summary(crate::modal::Summary::new(bullets, "Ferrum asks again before the next start when any of these files changes.", rows));
+        }
         // the project's settings apply too: a deliberate focus move, Cancel the default
         wb.show_modal(if effects.is_empty() { m } else { m.irreversible(0) });
         return;
@@ -606,13 +624,9 @@ pub fn gate_line(wb: &Workbench) -> Option<String> {
         format!("Project MCP servers you turned on load: {}. Every other project server stays off.", on.join(", "))
     };
     if ctx.loads_project_skills() {
-        let effects = wb.agent.custom.inv.as_ref().map(|i| i.project_settings_effects.clone()).unwrap_or_default();
-        line.push_str(" The project's skills, commands and subagents load (--setting-sources user,project; hooks stay off, MCP strict)");
-        if effects.is_empty() {
-            line.push('.');
-        } else {
-            line.push_str(&format!("; the project's settings also apply: {}.", effects.iter().take(8).cloned().collect::<Vec<_>>().join("; ")));
-        }
+        // what the project's settings apply is listed from the gate's own fresh scan (the
+        // dialog's details), never from this view's (possibly older or missing) scan
+        line.push_str(" The project's skills, commands and subagents load (--setting-sources user,project; hooks stay off, MCP strict); the project's settings apply too (listed above).");
         return Some(line);
     }
     let hooks: Vec<&str> = ctx.hooks.keys().filter(|k| !k.starts_with("user:")).map(|k| k.split_once(':').map(|x| x.1).unwrap_or(k)).collect();

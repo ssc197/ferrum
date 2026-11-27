@@ -122,8 +122,10 @@ pub fn launch_profile(id: &str, kind: Option<&ferrum_agent::registry::AgentKind>
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }) => {
             let l = settings.claude_options(id).limits;
             let limits = l.user_settings_only && l.no_hooks;
+            // "Load this project's skills": the project's setting source is loaded too
+            let family = if limits && gate_tag.split_whitespace().any(|t| t == "ps=on") { Family::ClaudeBridgeProject } else { Family::ClaudeBridge { limits } };
             // the project MCP servers the user turned on are part of the decision
-            (Family::ClaudeBridge { limits }, format!("claude-bridge user_settings_only={} no_hooks={}{gate_tag}", l.user_settings_only, l.no_hooks))
+            (family, format!("claude-bridge user_settings_only={} no_hooks={}{gate_tag}", l.user_settings_only, l.no_hooks))
         }
         Some(ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. }) => (Family::CodexBridge, "codex-bridge".to_string()),
         _ if id == "claude-code" => (Family::ClaudeAdapter, "claude-adapter".to_string()),
@@ -277,6 +279,18 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         bullets.push((format!("Not searched: {n} dependency or build folder{}", if n == 1 { "" } else { "s" }), Tone::Muted));
     }
     bullets.truncate(3);
+    // the project's settings that apply with its setting source: from THIS scan, every one
+    if matches!(family, Family::ClaudeBridgeProject) && cfg.findings.iter().any(|f| f.kind == project_config::Kind::ClaudeSettings) {
+        let n = cfg.settings_effects.len();
+        let cmds = cfg.settings_effects.iter().filter(|e| e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND)).count();
+        let line = if n == 0 {
+            "The project's settings (.claude/settings.json) apply: Ferrum could not list what they set (Show Details)".to_string()
+        } else {
+            format!("The project's settings (.claude/settings.json) apply: {n} setting{}{} (Show Details lists every one)", if n == 1 { "" } else { "s" }, if cmds > 0 { format!(", {cmds} would run a command (Ferrum turns those off)") } else { String::new() })
+        };
+        bullets.insert(0, (line, Tone::Warning));
+        bullets.truncate(3);
+    }
     let closed = cfg.key.is_none();
     let footer = if closed { "Ferrum will ask again next time because some items could not be checked." } else { "Ferrum asks again only if these files change." };
     // ---- details: nothing the long form said is dropped
@@ -305,6 +319,13 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         let what = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
         rows.push(DetailRow::head(what, Some(("Not searched", Tone::Muted))));
         rows.push(DetailRow::line(why, Tone::Muted));
+    }
+    if matches!(family, Family::ClaudeBridgeProject) && !cfg.settings_effects.is_empty() {
+        rows.push(DetailRow::head(".claude/settings.json \u{2014} what it sets (applies with the project's setting source)", Some(("Loaded", Tone::Warning))));
+        for e in &cfg.settings_effects {
+            let tone = if e.starts_with(ferrum_agent::customize::RUNS_A_COMMAND) { Tone::Danger } else { Tone::Normal };
+            rows.push(DetailRow::line(e.clone(), tone));
+        }
     }
     rows.push(DetailRow::para(""));
     for p in agent_sentences(name, family, cfg, verified) {
@@ -341,6 +362,18 @@ fn agent_sentences(name: &str, family: Family, cfg: &ProjectConfig, verified: Op
             }
             if !a.may.is_empty() {
                 out.push(format!("May still be read by {name} (not verified with these limits): {}. Instruction files become part of its prompt and can ask it to do anything it is allowed to.", list(&a.may)));
+            }
+        }
+        Family::ClaudeBridgeProject => {
+            out.push(format!("{name} is started with the project's setting source (--setting-sources user,project: you turned on \u{201c}Load this project's skills, commands and subagents\u{201d} for this folder), --strict-mcp-config and Ferrum's --settings with every hook off. The project's .claude/settings.json applies: its permission rules, environment, extra directories and the other settings listed (Ferrum turns off the ones that run a command: the helpers are set back to your own values, the status line and file suggestion stay off with the hooks; plugins only the project enables are turned off)."));
+            if !a.applies.is_empty() {
+                out.push(format!("Loaded: {}.", list(&a.applies)));
+            }
+            if !a.not_loaded.is_empty() {
+                out.push(format!("Not loaded: {} (.claude/settings.local.json, the project's MCP servers and hooks).", list(&a.not_loaded)));
+            }
+            if !a.may.is_empty() {
+                out.push(format!("May still be read by {name}: {}.", list(&a.may)));
             }
         }
         Family::ClaudeBridge { limits: false } => {
@@ -432,7 +465,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     let key = cfg.key;
     let r2 = root.clone();
     let (message, mut summary) = gate_summary(&name, family, &cfg, verified);
-    if matches!(family, Family::ClaudeBridge { limits: true })
+    if matches!(family, Family::ClaudeBridge { limits: true } | Family::ClaudeBridgeProject)
         && let Some(l) = super::customize::gate_line(wb)
     {
         summary.details.push(crate::modal::DetailRow::para(l.clone()));
@@ -440,7 +473,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             summary.bullets.push((l, crate::modal::Tone::Normal));
         }
     }
-    if matches!(family, Family::ClaudeBridge { limits: true })
+    if matches!(family, Family::ClaudeBridge { limits: true } | Family::ClaudeBridgeProject)
         && let Some(l) = super::customize::instructions_line(wb)
     {
         summary.details.push(crate::modal::DetailRow::para(l.clone()));

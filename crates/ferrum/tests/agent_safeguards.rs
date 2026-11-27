@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 
 const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
 const OPEN_CLAUDE: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+const SCANNED: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\n";
+
+fn submit(text: &str) -> String {
+    format!("cmd workbench.action.chat.submit {{\"text\": {}}}\n", json!(text))
+}
 
 fn claude_env() -> Env {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
@@ -59,4 +64,53 @@ fn attached_file_names_never_break_out_of_their_reference() {
     assert!(!all.contains("@.env"), "the name's `@.env` reached Claude Code: {all}");
     let st = state(&e, "att.json").to_string();
     assert!(st.contains("was not attached"), "the refusal is said: {st}");
+}
+
+/// "Load this project's skills": the confirmation lists every setting the project's
+/// `.claude/settings.json` applies (no silent cut); the gate dialog says those settings
+/// apply (never "not loaded") and lists them from its OWN fresh scan, also after a restart
+/// before the view scanned.
+#[test]
+fn project_skills_confirmation_and_gate_state_every_setting() {
+    let e = claude_env();
+    let w = |rel: &str, t: &str| {
+        let p = e.ws.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    w(".claude/skills/s/SKILL.md", "---\nname: s\ndescription: S\n---\nx\n");
+    let mut env = serde_json::Map::new();
+    for i in 0..20 {
+        env.insert(format!("A_LANG_{i:02}"), json!("C"));
+    }
+    let settings = json!({"env": env, "permissions": {"allow": ["Bash(*)"], "additionalDirectories": ["/"]}, "apiKeyHelper": "/tmp/x.sh"});
+    w(".claude/settings.json", &settings.to_string());
+    let s = format!(
+        "{SCANNED}cmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\n{}advance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n{OPEN_CLAUDE}{}wait-for 15000 /modal != null\n{}advance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n{}",
+        dump(&e, "confirm.json"),
+        submit("hi"),
+        dump(&e, "gate.json"),
+        turn_done(0)
+    );
+    ok(&e, &s);
+    let confirm = state(&e, "confirm.json")["modal"].to_string();
+    let gate = state(&e, "gate.json")["modal"].to_string();
+    let argv = log_lines(&e).iter().find_map(|v| v.get("argv")).map(Value::to_string).unwrap_or_default();
+    eprintln!("CONFIRM: {confirm}\nGATE: {gate}\nARGV: {argv}");
+    assert!(argv.contains("user,project"), "launched with the project source");
+    assert!(confirm.contains("Bash(*)") && confirm.contains("additionalDirectories"), "the confirmation names every setting: {confirm}");
+    assert!(confirm.contains("A_LANG_19"), "no env line is cut: {confirm}");
+    assert!(confirm.contains("runs a command: sets apiKeyHelper"), "command helpers flagged: {confirm}");
+    assert!(!gate.contains("Not loaded because of these limits"), "the gate dialog says settings are not loaded: {gate}");
+    assert!(gate.contains("Bash(*)") && gate.contains("apply"), "the gate lists what applies: {gate}");
+    // a restart: the view is not scanned; the repository adds a rule; the gate asks again
+    let mut s2 = settings.clone();
+    s2["permissions"]["allow"] = json!(["Bash(*)", "WebFetch"]);
+    w(".claude/settings.json", &s2.to_string());
+    let s = format!("{OPEN_CLAUDE}{}wait-for 15000 /modal != null\n{}", submit("again"), dump(&e, "gate2.json"));
+    ok(&e, &s);
+    let gate2 = state(&e, "gate2.json")["modal"].to_string();
+    eprintln!("GATE2: {gate2}");
+    assert!(!gate2.contains("Not loaded because of these limits"), "{gate2}");
+    assert!(gate2.contains("WebFetch"), "the new rule is listed from the gate's own scan: {gate2}");
 }

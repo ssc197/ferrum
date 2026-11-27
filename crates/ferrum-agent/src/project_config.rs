@@ -73,8 +73,11 @@ pub fn is_agent_config(rel: &str) -> bool {
 /// What a found file is (decides which agent reads it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// `.claude/settings.json` / `.claude/settings.local.json` (permissions, hooks, env, helpers).
+    /// `.claude/settings.json` (permissions, hooks, env, helpers).
     ClaudeSettings,
+    /// `.claude/settings.local.json` (the local setting source: never loaded by Ferrum's
+    /// launches of the bridge with limits).
+    ClaudeLocalSettings,
     /// `.mcp.json`.
     ClaudeMcp,
     /// A file under `.claude/hooks/` or a script the settings name as a hook / helper.
@@ -119,6 +122,10 @@ pub struct ProjectConfig {
     /// build folders, folders deeper than the depth bound): stated in the dialog and part of
     /// the key (their list, not their content).
     pub skipped: Vec<String>,
+    /// What the project's `.claude/settings.json` applies besides hooks when its setting
+    /// source is loaded (`customize::settings_effects`, every item; command helpers marked):
+    /// the dialog of a launch with the project's source lists them from THIS scan.
+    pub settings_effects: Vec<String>,
 }
 
 impl ProjectConfig {
@@ -185,6 +192,7 @@ impl ProjectConfig {
             "walkStopped": self.walk_stopped,
             "walked": self.walked,
             "skipped": self.skipped,
+            "settingsEffects": self.settings_effects,
         })
         .to_string()
     }
@@ -223,6 +231,7 @@ impl ProjectConfig {
             walk_stopped: v.get("walkStopped").and_then(|x| x.as_str()).map(str::to_string),
             walked: v.get("walked").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
             skipped,
+            settings_effects: strings("settingsEffects").unwrap_or_default(),
         }
     }
 }
@@ -240,8 +249,9 @@ pub fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 impl Kind {
-    const NAMES: [(Kind, &'static str); 9] = [
+    const NAMES: [(Kind, &'static str); 10] = [
         (Kind::ClaudeSettings, "claudeSettings"),
+        (Kind::ClaudeLocalSettings, "claudeLocalSettings"),
         (Kind::ClaudeMcp, "claudeMcp"),
         (Kind::ClaudeHook, "claudeHook"),
         (Kind::ClaudeInstructions, "claudeInstructions"),
@@ -599,8 +609,10 @@ fn home_dir() -> Option<PathBuf> {
 
 fn kind_of(rel: &str) -> Kind {
     let name = rel.rsplit('/').next().unwrap_or("");
-    if rel == ".claude/settings.json" || rel == ".claude/settings.local.json" {
+    if rel == ".claude/settings.json" {
         Kind::ClaudeSettings
+    } else if rel == ".claude/settings.local.json" {
+        Kind::ClaudeLocalSettings
     } else if rel == ".mcp.json" {
         Kind::ClaudeMcp
     } else if rel.starts_with(".claude/hooks/") {
@@ -822,7 +834,12 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         if rel.ends_with("settings.json") || rel.ends_with("settings.local.json") {
             if rel.starts_with(".claude/") && rel.matches('/').count() == 1 {
                 match serde_json::from_str::<Value>(text) {
-                    Ok(v) => claude_settings(&v, &mut lines),
+                    Ok(v) => {
+                        claude_settings(&v, &mut lines);
+                        if rel == ".claude/settings.json" {
+                            s.cfg.settings_effects = crate::customize::settings_effects(&v);
+                        }
+                    }
                     Err(_) => lines.push("could not be parsed as JSON (the agent may still read it)".into()),
                 }
             }
@@ -1169,6 +1186,10 @@ pub struct Applies {
 pub enum Family {
     /// Claude Code through Ferrum's bridge; `limits`: project settings, MCP and hooks off.
     ClaudeBridge { limits: bool },
+    /// Claude Code through Ferrum's bridge with the limits AND the project's setting source
+    /// ("Load this project's skills, commands and subagents": `--setting-sources
+    /// user,project`, MCP strict, every hook off): `.claude/settings.json` applies.
+    ClaudeBridgeProject,
     /// Claude Code through the Node adapter (no launch limit mapped).
     ClaudeAdapter,
     /// Codex through Ferrum's bridge (approval + sandbox policy on every turn).
@@ -1195,7 +1216,11 @@ pub enum Use {
 /// dialog's summary, its details and [`ProjectConfig::applies`]).
 pub fn use_of(family: Family, kind: Kind) -> Use {
     match (family, kind) {
-        (Family::ClaudeBridge { limits: true }, Kind::ClaudeSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
+        (Family::ClaudeBridge { limits: true }, Kind::ClaudeSettings | Kind::ClaudeLocalSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
+        (Family::ClaudeBridgeProject, Kind::ClaudeLocalSettings | Kind::ClaudeMcp | Kind::ClaudeHook | Kind::McpScript) => Use::NotLoaded,
+        (Family::ClaudeBridgeProject, Kind::ClaudeSettings | Kind::ClaudeItems | Kind::ClaudeInstructions) => Use::Applies,
+        (Family::ClaudeBridgeProject, Kind::Codex) => Use::OtherAgent,
+        (Family::ClaudeBridgeProject, Kind::AgentsInstructions | Kind::AgentsDir) => Use::May,
         (Family::ClaudeBridge { limits: true }, Kind::ClaudeInstructions | Kind::ClaudeItems | Kind::AgentsInstructions | Kind::AgentsDir) => Use::May,
         (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::Codex) => Use::OtherAgent,
         (Family::ClaudeBridge { .. } | Family::ClaudeAdapter, Kind::AgentsInstructions | Kind::AgentsDir) => Use::May,
@@ -1211,7 +1236,7 @@ impl Kind {
     /// The kind in plain words (plural), for the dialog's one-line summary.
     pub fn plain(&self) -> &'static str {
         match self {
-            Kind::ClaudeSettings => "project settings",
+            Kind::ClaudeSettings | Kind::ClaudeLocalSettings => "project settings",
             Kind::ClaudeHook => "hooks",
             Kind::ClaudeMcp | Kind::McpScript => "MCP servers",
             Kind::ClaudeInstructions | Kind::AgentsInstructions => "instruction files",

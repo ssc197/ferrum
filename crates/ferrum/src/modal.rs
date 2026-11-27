@@ -93,6 +93,8 @@ pub enum Tone {
     Muted,
     Warning,
     Good,
+    /// Something dangerous (a setting that runs a command): the error colour.
+    Danger,
 }
 
 impl Tone {
@@ -102,6 +104,7 @@ impl Tone {
             Tone::Muted => "muted",
             Tone::Warning => "warning",
             Tone::Good => "good",
+            Tone::Danger => "danger",
         }
     }
 
@@ -111,6 +114,7 @@ impl Tone {
             Tone::Muted => th.desc_fg,
             Tone::Warning => th.warning_icon,
             Tone::Good => th.get("testing.iconPassed", ferrum_gfx::Color::rgb(0x73c991)),
+            Tone::Danger => th.error_icon,
         }
     }
 }
