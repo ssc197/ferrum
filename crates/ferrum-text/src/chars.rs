@@ -210,8 +210,9 @@ pub fn display_col(line: &str, byte_col: usize, tab_width: u32) -> u32 {
     col
 }
 
+/// The display column after `c` at column `col` (tabs go to the next stop; `tab_width` >= 1).
 #[inline]
-pub(crate) fn advance_col(col: u32, c: char, tab_width: u32) -> u32 {
+pub fn advance_col(col: u32, c: char, tab_width: u32) -> u32 {
     if c == '\t' { (col / tab_width + 1) * tab_width } else { col + char_width(c) }
 }
 

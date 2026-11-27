@@ -497,11 +497,14 @@ impl Workbench {
                 v.sels.clip(&doc.buffer);
             }
         }
+        // Folds remembered for this file (same text).
+        self.restore_folds(doc_id);
     }
 
     /// A view was removed from its group: drop the document if nobody shows it.
     pub(crate) fn release_view(&mut self, view: EditorView) {
         let doc_id = view.doc;
+        self.remember_view_folds(&view);
         // Only file documents can be reopened (virtual documents have no path).
         if let Some(d) = self.docs.get(doc_id)
             && !d.is_virtual()
@@ -528,6 +531,7 @@ impl Workbench {
 
     /// Forget a document nobody shows any more (publishes `Closed`).
     pub(crate) fn drop_doc(&mut self, doc_id: DocId) {
+        self.fold_doc_closed(doc_id);
         let path = self.docs.get(doc_id).and_then(|d| d.host_path());
         if let Some(p) = path.as_ref().and_then(|p| p.as_local())
             && let Some(w) = &self.watcher
@@ -2710,12 +2714,17 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
 
     /// Persist open tabs / layout for the current workspace.
     pub fn save_session(&mut self) {
+        let folds_before = self.store.state.folds.clone();
+        self.save_folds();
         if self.workspace.as_ref().is_some_and(|w| w.root.is_remote()) {
             self.save_remote_session();
             self.save_ui_state();
             return;
         }
         let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()) else {
+            if self.store.state.folds != folds_before {
+                self.store.save_in_background();
+            }
             self.save_ui_state();
             return;
         };

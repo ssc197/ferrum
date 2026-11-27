@@ -16,9 +16,45 @@ fn mv(wb: &mut Workbench, f: MoveFn, select: bool) {
         if v.sel_history.len() > 50 {
             v.sel_history.remove(0);
         }
+        v.end_affinity = None;
         f(&d.buffer, &mut v.sels, select);
         v.reveal(d, m, false);
     });
+}
+
+/// Movement by visual row (Up / Down / Home / End) when folds or word wrap change what
+/// a row is; the logical command otherwise.
+#[derive(Clone, Copy)]
+enum VMove {
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+fn vmv(wb: &mut Workbench, kind: VMove, logical: MoveFn, select: bool) {
+    wb.with_active(|v, d, m| {
+        v.sel_history.push(v.sels.clone());
+        if v.sel_history.len() > 50 {
+            v.sel_history.remove(0);
+        }
+        if v.identity_map() {
+            v.end_affinity = None;
+            logical(&d.buffer, &mut v.sels, select);
+        } else {
+            match kind {
+                VMove::Up => v.move_vertical(&d.buffer, -1, select),
+                VMove::Down => v.move_vertical(&d.buffer, 1, select),
+                VMove::Home => v.move_home(&d.buffer, select),
+                VMove::End => v.move_end(&d.buffer, select),
+            }
+        }
+        v.reveal(d, m, false);
+    });
+}
+
+fn reg_vmove(r: &mut CommandRegistry, id: &str, title: &str, kind: VMove, f: MoveFn, select: bool) {
+    r.register(Command::new(id, title, move |wb, _cx, _a| vmv(wb, kind, f, select)).hidden());
 }
 
 fn reg_move(r: &mut CommandRegistry, id: &str, title: &str, f: MoveFn, select: bool) {
@@ -34,7 +70,9 @@ fn reg_edit(r: &mut CommandRegistry, id: &str, title: &str, f: fn(&mut Buffer, &
 fn page(wb: &mut Workbench, down: bool, select: bool) {
     wb.with_active(|v, d, m| {
         let rows = v.page_rows(m);
-        if down {
+        if !v.identity_map() {
+            v.move_vertical(&d.buffer, if down { rows as i64 } else { -(rows as i64) }, select);
+        } else if down {
             tc::page_down(&d.buffer, &mut v.sels, rows, select);
         } else {
             tc::page_up(&d.buffer, &mut v.sels, rows, select);
@@ -280,20 +318,54 @@ pub fn register(r: &mut CommandRegistry) {
     // Movement.
     reg_move(r, "cursorLeft", "Cursor Left", tc::move_left, false);
     reg_move(r, "cursorRight", "Cursor Right", tc::move_right, false);
-    reg_move(r, "cursorUp", "Cursor Up", tc::move_up, false);
-    reg_move(r, "cursorDown", "Cursor Down", tc::move_down, false);
+    reg_vmove(r, "cursorUp", "Cursor Up", VMove::Up, tc::move_up, false);
+    reg_vmove(r, "cursorDown", "Cursor Down", VMove::Down, tc::move_down, false);
     reg_move(r, "cursorLeftSelect", "Cursor Left Select", tc::move_left, true);
     reg_move(r, "cursorRightSelect", "Cursor Right Select", tc::move_right, true);
-    reg_move(r, "cursorUpSelect", "Cursor Up Select", tc::move_up, true);
-    reg_move(r, "cursorDownSelect", "Cursor Down Select", tc::move_down, true);
+    reg_vmove(r, "cursorUpSelect", "Cursor Up Select", VMove::Up, tc::move_up, true);
+    reg_vmove(r, "cursorDownSelect", "Cursor Down Select", VMove::Down, tc::move_down, true);
     reg_move(r, "cursorWordLeft", "Cursor Word Left", tc::move_word_left, false);
     reg_move(r, "cursorWordRight", "Cursor Word Right", tc::move_word_right, false);
     reg_move(r, "cursorWordLeftSelect", "Cursor Word Left Select", tc::move_word_left, true);
     reg_move(r, "cursorWordRightSelect", "Cursor Word Right Select", tc::move_word_right, true);
-    reg_move(r, "cursorHome", "Cursor Home", tc::move_line_start, false);
-    reg_move(r, "cursorEnd", "Cursor End", tc::move_line_end, false);
-    reg_move(r, "cursorHomeSelect", "Cursor Home Select", tc::move_line_start, true);
-    reg_move(r, "cursorEndSelect", "Cursor End Select", tc::move_line_end, true);
+    reg_vmove(r, "cursorHome", "Cursor Home", VMove::Home, tc::move_line_start, false);
+    reg_vmove(r, "cursorEnd", "Cursor End", VMove::End, tc::move_line_end, false);
+    reg_vmove(r, "cursorHomeSelect", "Cursor Home Select", VMove::Home, tc::move_line_start, true);
+    reg_vmove(r, "cursorEndSelect", "Cursor End Select", VMove::End, tc::move_line_end, true);
+    {
+        use crate::workbench::folding::FoldCmd;
+        let folds: [(&str, &str, FoldCmd); 11] = [
+            ("editor.fold", "Fold", FoldCmd::Fold),
+            ("editor.unfold", "Unfold", FoldCmd::Unfold),
+            ("editor.toggleFold", "Toggle Fold", FoldCmd::Toggle),
+            ("editor.foldRecursively", "Fold Recursively", FoldCmd::FoldRecursive),
+            ("editor.unfoldRecursively", "Unfold Recursively", FoldCmd::UnfoldRecursive),
+            ("editor.foldAll", "Fold All", FoldCmd::FoldAll),
+            ("editor.unfoldAll", "Unfold All", FoldCmd::UnfoldAll),
+            ("editor.foldAllMarkerRegions", "Fold All Regions", FoldCmd::FoldRegions),
+            ("editor.unfoldAllMarkerRegions", "Unfold All Regions", FoldCmd::UnfoldRegions),
+            ("editor.foldAllBlockComments", "Fold All Block Comments", FoldCmd::FoldComments),
+            ("editor.foldLevel1", "Fold Level 1", FoldCmd::FoldLevel(1)),
+        ];
+        for (id, title, cmd) in folds {
+            r.register(Command::new(id, title, move |wb, cx, _| wb.fold_command(cmd, cx)));
+        }
+        for n in 2..=7u32 {
+            r.register(Command::new(&format!("editor.foldLevel{n}"), &format!("Fold Level {n}"), move |wb, cx, _| wb.fold_command(FoldCmd::FoldLevel(n), cx)));
+        }
+    }
+    r.register(Command::new("editor.action.toggleWordWrap", "Toggle Word Wrap", |wb, _, _| {
+        let mode = wb.active_doc_view().map(|(d, _)| crate::editor::paint_wrap_mode(&wb.editor, d));
+        if let Some(mode) = mode
+            && let Some(id) = wb.active_doc_id()
+            && let Some(d) = wb.docs.get_mut(id)
+        {
+            if d.is_virtual() {
+                return;
+            }
+            d.wrap_override = Some(mode == crate::workbench::WordWrap::Off);
+        }
+    }).category("View"));
     reg_move(r, "cursorTop", "Cursor Top", tc::move_doc_start, false);
     reg_move(r, "cursorBottom", "Cursor Bottom", tc::move_doc_end, false);
     reg_move(r, "cursorTopSelect", "Cursor Top Select", tc::move_doc_start, true);

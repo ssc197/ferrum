@@ -780,6 +780,17 @@ impl Workbench {
                         if in_text {
                             cursor = CursorIcon::Text;
                         }
+                        // `editor.showFoldingControls: mouseover`: chevrons while the pointer
+                        // is over the gutter (one frame when it enters / leaves).
+                        let r = v.geo.rect;
+                        let in_gutter = hover.is_none() && pos.x >= r.x && pos.x < r.x + v.geo.gutter_w && pos.y >= r.y && pos.y < r.bottom();
+                        if in_gutter != v.gutter_hover {
+                            v.gutter_hover = in_gutter;
+                            cx.request_redraw();
+                        }
+                        if v.fold_markers.iter().any(|(m, _)| m.contains(pos)) {
+                            cursor = CursorIcon::Pointer;
+                        }
                         let doc = self.docs.get(v.doc);
                         if let Some(doc) = doc {
                             let vm = v.vmetrics(doc, &m);
@@ -805,6 +816,9 @@ impl Workbench {
                 self.status.hover = None;
                 for g in &mut self.groups {
                     g.hover = None;
+                    if let Some(v) = g.active_view_mut() {
+                        v.gutter_hover = false;
+                    }
                 }
                 cx.request_redraw();
             }
@@ -1076,6 +1090,12 @@ impl Workbench {
     fn editor_mouse_down(&mut self, gi: usize, button: MouseButton, pos: Point, clicks: u32, mods: ferrum_gfx::Modifiers, cx: &mut Cx) {
         let m = self.m;
         let theme_style = paint_style(&self.theme);
+        // Folding chevrons in the gutter, the `⋯` of a folded line.
+        let on_find = self.groups[gi].active_view().is_some_and(|v| v.find.hit(pos).is_some());
+        if button == MouseButton::Left && !on_find && !mods.shift && self.fold_click(gi, pos) {
+            cx.request_redraw();
+            return;
+        }
         let Some(view) = self.groups[gi].active_view_mut() else { return };
         // Find widget.
         if let Some(h) = view.find.hit(pos) {

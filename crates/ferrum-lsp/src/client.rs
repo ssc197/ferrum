@@ -1693,6 +1693,15 @@ pub trait Requests {
         )
     }
 
+    /// Decode as `FoldingRangeRequest` (`Option<Vec<FoldingRange>>`). Supersedes an older one.
+    fn folding_range(&self, uri: &Uri) -> RequestId {
+        self.request_raw_superseding(
+            "textDocument/foldingRange",
+            uri.as_str(),
+            json!({"textDocument": {"uri": uri}}),
+        )
+    }
+
     /// Decode as `SemanticTokensFullRequest`.
     fn semantic_tokens_full(&self, uri: &Uri) -> RequestId {
         self.request_raw_superseding(

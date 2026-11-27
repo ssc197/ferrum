@@ -143,6 +143,9 @@ pub struct Document {
     /// an earlier generation is for another path (only possible when the store is rebound
     /// directly, outside the lane).
     pub path_gen: u64,
+    /// View: Toggle Word Wrap (Alt+Z) for this file, over `editor.wordWrap` (VS Code keeps
+    /// it per file for the session; never written to settings).
+    pub wrap_override: Option<bool>,
 }
 
 /// Length (UTF-8 bytes) and 128-bit hash of a document's text.
@@ -932,6 +935,7 @@ impl DocStore {
                 save_uncertain: None,
                 disk_text: None,
                 path_gen: 0,
+                wrap_override: None,
             },
         );
         id

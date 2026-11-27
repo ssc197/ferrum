@@ -403,9 +403,6 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.zoomIn", "Zoom In", "View", |wb, cx, _| zoom(wb, cx, 1.0)));
     r.register(c("workbench.action.zoomOut", "Zoom Out", "View", |wb, cx, _| zoom(wb, cx, -1.0)));
     r.register(c("workbench.action.zoomReset", "Reset Zoom", "View", |wb, cx, _| zoom(wb, cx, 0.0)));
-    r.register(c("editor.action.toggleWordWrap", "Toggle Word Wrap", "View", |wb, _, _| {
-        wb.notify(Level::Info, "Word wrap is not supported yet.");
-    }));
     // Preferences.
     r.register(c("workbench.action.openSettingsJson", "Open User Settings (JSON)", "Preferences", |wb, cx, _| {
         let p = wb.settings.user_path().to_path_buf();

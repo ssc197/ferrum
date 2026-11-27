@@ -168,6 +168,7 @@ impl Workbench {
         }
         self.docs.after_edit(doc_id, edits);
         self.journal.note_edit_from(doc_id, origin);
+        self.fold_ranges_edited(doc_id, edits);
         let Some(doc) = self.docs.get(doc_id) else { return };
         let unpreview = !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual);
         for g in &mut self.groups {
@@ -179,6 +180,7 @@ impl Workbench {
                     t.view.sels.map_through(edits);
                     t.view.sels.clip(&doc.buffer);
                 }
+                t.view.on_edits(&doc.buffer, edits);
                 t.view.find.invalidate();
                 t.view.bracket_cache = None;
                 if unpreview {
