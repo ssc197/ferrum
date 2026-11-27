@@ -270,7 +270,10 @@ struct MDoc {
     press: Option<String>,
     /// Revert File was pressed for this text (with unsaved changes) and has not landed, been
     /// refused (told) or been overtaken by an edit yet: (the text, toasts + dialogs then).
-    reverting: Option<(Vec<u8>, u64)>,
+    /// (And the file it was pressed for: a Revert that LANDED with exactly the pressed text —
+    /// the file held it, e.g. after a write in place that failed half-way and wrote it all —
+    /// leaves that text, which a later save may write.)
+    reverting: Option<(Vec<u8>, u64, Option<PathBuf>)>,
     /// An explicit Save / Revert whose outcome the user has not seen yet (toast + modal count at the press).
     owed: Option<(&'static str, u64)>,
     /// The buffer's texts since that press: a save that wrote one of them ran for it.
@@ -940,7 +943,8 @@ impl World {
                         self.sync_jobs();
                         let id = self.docs[i].id;
                         if !self.wb().docs.save_pending(id) {
-                            self.docs[i].reverting = Some((before[i].0.clone().into_bytes(), before_told));
+                            let p = self.doc_path(id);
+                            self.docs[i].reverting = Some((before[i].0.clone().into_bytes(), before_told, p));
                         }
                     }
                     self.wb().run_command(h.cx(), "workbench.action.files.revert", &Value::Null);
@@ -1319,7 +1323,14 @@ impl World {
         // started are looked at (a save that follows a FAILED revert may write the text).
         let told_now = self.told();
         for i in 0..self.docs.len() {
-            if self.docs[i].reverting.as_ref().is_some_and(|r| told_now > r.1 || user_edit || self.wb.as_ref().and_then(|wb| wb.docs.get(self.docs[i].id)).is_none_or(|d| !d.is_dirty() || d.buffer.text().as_bytes() != r.0.as_slice())) {
+            // (Landed with the pressed text: no Revert left on the lane and the file it was
+            // pressed for holds exactly that text — what it read.)
+            let id = self.docs[i].id;
+            let landed_same = self.docs[i].reverting.as_ref().is_some_and(|r| {
+                let on_lane = self.wb.as_ref().and_then(|wb| wb.docs.lane(id)).is_some_and(|l| l.head.as_ref().is_some_and(|h| matches!(h.req, ferrum::docs::lane::Req::Revert { .. })) || l.queue.iter().any(|(_, q)| matches!(q, ferrum::docs::lane::Req::Revert { .. })));
+                !on_lane && r.2.as_ref().and_then(|p| self.sim.fs.read(p)).is_some_and(|b| b == r.0)
+            });
+            if landed_same || self.docs[i].reverting.as_ref().is_some_and(|r| told_now > r.1 || user_edit || self.wb.as_ref().and_then(|wb| wb.docs.get(self.docs[i].id)).is_none_or(|d| !d.is_dirty() || d.buffer.text().as_bytes() != r.0.as_slice())) {
                 self.docs[i].reverting = None;
             }
         }
@@ -2267,6 +2278,13 @@ fn with_typing_inserted_at_every_position() {
         v.insert(at, Step::Type);
         run_case(&mut h, state, cs, &v, Skip::from_env(), false).unwrap_or_else(|e| panic!("Type inserted at {at}: {}", report(cs, &v, &e)));
     }
+}
+
+/// A failed Save As (written in place half-way), then Revert File,
+/// then Save As e.txt: e.txt never gets the text the user asked to revert.
+#[test]
+fn revert_after_a_failed_save_as_then_save_as() {
+    case_holds(3360202053848126808).unwrap();
 }
 
 /// A Revert pending; the user renames a.txt to f.txt, then
