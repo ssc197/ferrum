@@ -108,6 +108,26 @@ concrete view with `views::with_sidebar_of::<MyView, _>(wb, ID, |v, wb| ...)`. V
 saved per workspace in `ui-state.json`), commands `workbench.action.toggleAuxiliaryBar`
 (`ctrl+alt+b`) / `workbench.action.focusAuxiliaryBar`, `when` keys `auxiliaryBarVisible`,
 `auxiliaryBarFocus`. An aux view paints its own title row above its content rect.
+The chat is hidden on a first start and in every folder without a saved layout (VS Code's
+per-workspace layout); its state is remembered per folder, and the empty window keeps its
+own last state. The chat's title row ends with VS Code's "Hide Secondary Side Bar" (x);
+"Chat: Hide Chat" (`workbench.action.chat.close`) does the same. Hidden, the chat costs no
+layout and no paint (`/agent/chatPaints` stays put, `/agent/chatSkipped` counts what it
+skipped) and no wakes.
+
+### Title bar controls
+At the right end of the title bar, like VS Code with `workbench.layoutControl.enabled`
+(default true; false drops the three toggles) and type "icons": the Chat button
+(`workbench.action.chat.toggle`, codicon `comment-discussion`), then Toggle Primary Side
+Bar (Ctrl+B), Toggle Panel (Ctrl+J), Toggle Secondary Side Bar (Ctrl+Alt+B), whose codicon
+(`layout-sidebar-left` / `layout-panel` / `layout-sidebar-right`, `-off` when hidden) shows
+the part filled while it is visible. 22 px buttons, 4 px apart, `toolbar.hoverBackground`
+on hover, tooltips through the tooltip system ("Toggle Chat (Ctrl+Alt+I)", ...); a hover
+changes only the button's tiles. `Workbench::title_controls` gives the rects (`Hit::TitleChat`,
+`Hit::TitleLayout(0..3)`); `dump-state` shows them under `/titleBar`. A permission or
+question card, or a routine waiting for approval, that arrives while the chat is hidden
+badges the Chat button (`agent::note_attention`; the toast with "Show" stays); showing the
+chat clears it; nothing is answered while it is hidden.
 
 ### AI agents (`agent/`)
 What Ferrum does and does not do with an agent (also behind the chat's "Learn more"):

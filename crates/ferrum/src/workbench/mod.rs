@@ -257,6 +257,10 @@ impl Workspace {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     MenuTitle(usize),
+    /// The title bar's Chat button (toggles the chat).
+    TitleChat,
+    /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
+    TitleLayout(u8),
     Activity(usize),
     ActivityManage,
     SidebarSash,
@@ -1459,6 +1463,8 @@ impl Workbench {
         self.host.offline().hash(&mut h);
         self.host.generation().hash(&mut h);
         self.aux.visible.hash(&mut h);
+        // the title bar's Chat badge
+        crate::agent::attention_count(self).hash(&mut h);
         for i in self.status.items() {
             i.id.hash(&mut h);
             i.text.hash(&mut h);

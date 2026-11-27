@@ -19,7 +19,7 @@
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
 //! system file dialog: scripted runs never open a real one).
 
-use crate::workbench::{Focus, StartOptions, TIMER_AUTOSCROLL, Workbench};
+use crate::workbench::{Focus, Hit, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
 use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
 use serde_json::{Value, json};
@@ -1326,6 +1326,14 @@ impl Workbench {
         out["remote"] = crate::host::ui::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        out["titleBar"] = json!({
+            "controls": self.title_controls().iter().map(|(r, h)| json!({
+                "id": match h { Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "rect": [r.x, r.y, r.w, r.h],
+                "hover": self.hover == Some(*h),
+            })).collect::<Vec<_>>(),
+            "chatBadge": crate::agent::attention_count(self),
+        });
         out["auxVisible"] = Value::from(self.aux.visible);
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);

@@ -198,6 +198,12 @@ pub struct AgentService {
     pub decor_dirty: bool,
     /// Something the chat shows changed (repaint when visible, coalesced).
     pub chat_dirty: bool,
+    /// Requests that need the user and arrived while the chat was hidden (a card: its
+    /// id; a routine waiting for approval: `None`), keyed by the toast key. The title
+    /// bar's Chat button shows how many are still pending; showing the chat clears them.
+    pub attention: BTreeMap<String, Option<CardId>>,
+    /// Paints of the chat view (tests: none while it is hidden).
+    pub chat_paints: u64,
     last_chat_frame_ms: u64,
     repaint_armed: bool,
     /// The next paint may lay out new chat text (its throttled frame is due and no key was
@@ -366,6 +372,8 @@ impl Default for AgentService {
             decor: Rc::new(RefCell::new(follow::Decor::default())),
             decor_dirty: false,
             chat_dirty: false,
+            attention: BTreeMap::new(),
+            chat_paints: 0,
             last_chat_frame_ms: 0,
             repaint_armed: false,
             chat_layout_due: false,
@@ -1030,6 +1038,35 @@ pub fn chat_visible(wb: &Workbench) -> bool {
     wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID)
 }
 
+/// How many requests that arrived while the chat was hidden still wait for the user (the
+/// title bar's Chat badge). Zero while the chat is shown. Nothing is answered from here.
+pub fn attention_count(wb: &Workbench) -> usize {
+    if chat_visible(wb) {
+        return 0;
+    }
+    wb.agent
+        .attention
+        .values()
+        .filter(|c| match c {
+            Some(pid) => wb.agent.cards.get(pid).is_some_and(|c| c.answer.is_none()),
+            None => true,
+        })
+        .count()
+}
+
+/// Something needs the user while the chat may be hidden: badge it (cleared when the chat
+/// is shown).
+pub fn note_attention(wb: &mut Workbench, key: &str, card: Option<CardId>) {
+    if !chat_visible(wb) {
+        wb.agent.attention.insert(key.to_string(), card);
+    }
+}
+
+/// The chat is on screen: the user has seen what waits there.
+pub fn clear_attention(wb: &mut Workbench) {
+    wb.agent.attention.clear();
+}
+
 // ---------------------------------------------------------------- user actions
 
 /// Open the chat (and focus its input).
@@ -1038,9 +1075,29 @@ pub fn open_chat(wb: &mut Workbench, cx: &mut Cx) {
         wb.aux.active = i;
     }
     wb.aux.visible = true;
+    clear_attention(wb);
     wb.focus_aux(cx);
     wb.agent.focus_input = true;
     ensure_detect(wb, false);
+    cx.request_redraw();
+}
+
+/// The title bar's Chat button.
+pub fn toggle_chat(wb: &mut Workbench, cx: &mut Cx) {
+    if chat_visible(wb) {
+        hide_chat(wb, cx);
+    } else {
+        open_chat(wb, cx);
+    }
+}
+
+/// Hide the Secondary Side Bar (the chat's own close button, "Hide Chat"). Nothing that
+/// waits there is answered: cards stay pending and badge the title bar's Chat button.
+pub fn hide_chat(wb: &mut Workbench, cx: &mut Cx) {
+    wb.aux.visible = false;
+    if wb.focus == crate::workbench::Focus::Aux {
+        wb.focus_editor(cx);
+    }
     cx.request_redraw();
 }
 
@@ -1940,6 +1997,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let asking = !p.questions.is_empty();
                 wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
+                note_attention(wb, &pid.toast_key(), Some(pid));
                 if asking && (!chat_visible(wb) || !wb.window_focused) {
                     // a question is never answered from the toast: it only leads to the card
                     let name = wb.agent.display_name(id);
@@ -2159,6 +2217,10 @@ fn register_commands(wb: &mut Workbench) {
     );
     c.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
     c.register(Command::new("workbench.action.chat.open", "Open Chat", |wb, cx, _| open_chat(wb, cx)).category("Chat"));
+    // The title bar's Chat button: shows the chat (focused), or hides the Secondary Side Bar
+    // when the chat is what it shows.
+    c.register(Command::new("workbench.action.chat.toggle", "Toggle Chat", |wb, cx, _| toggle_chat(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.close", "Hide Chat", |wb, cx, _| hide_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.newChat", "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.history", "Show Chats...", |wb, cx, _| chat::show_history(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
@@ -2443,6 +2505,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "chatCatchUpMs": a.chat_catch_up_ms,
         "rssKb": std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())),
         "chatSkipped": a.chat_skipped,
+        "chatPaints": a.chat_paints,
+        "attention": a.attention.keys().collect::<Vec<_>>(),
         "chatVisible": chat_visible(wb),
         "awaySince": a.away_since,
         "catchup": a.catchup.as_ref().map(|(_, c)| json!({

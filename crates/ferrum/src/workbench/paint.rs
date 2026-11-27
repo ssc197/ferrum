@@ -25,6 +25,18 @@ pub struct Layout {
     pub group_sashes: Vec<Rect>,
 }
 
+/// The count on the title bar's Chat button (VS Code's action badge: a small pill at the
+/// icon's lower right, `activityBarBadge.*` colours).
+fn paint_title_badge(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &super::Metrics, button: Rect, n: usize) {
+    let s = if n > 9 { "9+".to_string() } else { n.to_string() };
+    let l = cx.text().shape(&s, FontId::UI, m.px(9.0), th.badge_fg);
+    let h = m.px(13.0);
+    let w = (l.width() + m.px(6.0)).max(h);
+    let r = Rect::new(button.right() - w + m.px(3.0), button.bottom() - h + m.px(2.0), w, h);
+    scene.fill_rounded(r, h * 0.5, th.badge_bg);
+    scene.draw_text_line(&l, Point::new(r.x + (w - l.width()) * 0.5, r.y), r.h);
+}
+
 /// Welcome page shortcuts: (label, command).
 pub const WELCOME: &[(&str, &str)] = &[
     ("Show All Commands", "workbench.action.showCommands"),
@@ -146,10 +158,36 @@ impl Workbench {
             self.hits.push(r, Hit::MenuTitle(i));
             x = r.right() + m.px(2.0);
         }
+        // ---- title bar controls (right): Chat, then the layout controls
+        let controls = self.title_controls();
+        let controls_x = controls.first().map_or(l.titlebar.right(), |(r, _)| r.x - m.px(8.0));
+        // VS Code's `toolbar.hoverBackground` defaults (dark #5a5d5e50, light #b8b8b850)
+        let hover_bg = th.get("toolbar.hoverBackground", Color::rgba(if th.dark { 0x5a5d5e50 } else { 0xb8b8b850 }));
+        for (r, hit) in &controls {
+            if self.hover == Some(*hit) {
+                scene.fill_rounded(*r, m.px(5.0), hover_bg);
+            }
+            let icon = match hit {
+                Hit::TitleChat => Icon::Chat,
+                Hit::TitleLayout(0) => Icon::LayoutSidebarLeft(self.sidebar.visible),
+                Hit::TitleLayout(1) => Icon::LayoutPanel(self.panel.visible),
+                _ => Icon::LayoutSidebarRight(self.aux.visible),
+            };
+            let isz = m.px(16.0);
+            let ir = Rect::new(r.x + (r.w - isz) * 0.5, r.y + (r.h - isz) * 0.5, isz, isz);
+            icons::draw(scene, icon, ir, th.title_fg);
+            if *hit == Hit::TitleChat {
+                let n = crate::agent::attention_count(self);
+                if n > 0 {
+                    paint_title_badge(scene, cx, &th, &m, *r, n);
+                }
+            }
+            self.hits.push(*r, *hit);
+        }
         let title = self.window_title();
         let tl = cx.text().shape(&title, FontId::UI, m.ui, th.title_fg.fade(0.85));
         let tx = (l.titlebar.x + (l.titlebar.w - tl.width()) * 0.5).max(x + m.px(20.0));
-        scene.push_clip(l.titlebar);
+        scene.push_clip(Rect::new(l.titlebar.x, l.titlebar.y, (controls_x - l.titlebar.x).max(0.0), l.titlebar.h));
         scene.draw_text_line(&tl, Point::new(tx, l.titlebar.y), l.titlebar.h);
         scene.pop_clip();
 
@@ -384,6 +422,34 @@ impl Workbench {
         log::trace!("paint {:?}", t0.elapsed());
         let d = |a: Option<u64>, b: Option<u64>| b.zip(a).map(|(b, a)| b.saturating_sub(a)).unwrap_or(0);
         crate::agent::perf::PAINT_CPU.set(crate::agent::perf::PaintCpu { total_ns: d(c0, cpu()), editor_ns: d(ce0, ce1), aux_ns: d(ca0, ca1) });
+    }
+
+    /// The title bar's controls at its right end, left to right: the Chat button, a gap,
+    /// then (`workbench.layoutControl.enabled`, default true) Toggle Primary Side Bar,
+    /// Toggle Panel, Toggle Secondary Side Bar — VS Code's layout controls of type "icons":
+    /// 22 px buttons (16 px codicons, 3 px padding), 4 px apart, 8 px from the edge.
+    pub fn title_controls(&self) -> Vec<(Rect, Hit)> {
+        let m = self.m;
+        let t = self.layout.titlebar;
+        if t.w <= 0.0 {
+            return Vec::new();
+        }
+        let b = m.px(22.0);
+        let gap = m.px(4.0);
+        let y = (t.y + (t.h - b) * 0.5).round();
+        let mut right = t.right() - m.px(8.0);
+        let mut out = Vec::new();
+        let layout = self.settings.value("workbench.layoutControl.enabled").as_bool().unwrap_or(true);
+        if layout {
+            for i in (0..3u8).rev() {
+                out.push((Rect::new((right - b).round(), y, b, b), Hit::TitleLayout(i)));
+                right -= b + gap;
+            }
+            right -= m.px(6.0);
+        }
+        out.push((Rect::new((right - b).round(), y, b, b), Hit::TitleChat));
+        out.reverse();
+        out
     }
 
     fn window_title(&self) -> String {

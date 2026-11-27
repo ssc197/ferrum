@@ -55,6 +55,14 @@ pub enum Icon {
     File,
     Folder,
     FolderOpen,
+    /// Codicon `comment-discussion`: two overlapping speech bubbles (the title bar's Chat).
+    Chat,
+    /// Codicons `layout-sidebar-left` / `-off`, `layout-panel` / `-off`,
+    /// `layout-sidebar-right` / `-off`: a window outline with the part filled when it is
+    /// shown (`true`) and only its divider drawn when it is hidden.
+    LayoutSidebarLeft(bool),
+    LayoutPanel(bool),
+    LayoutSidebarRight(bool),
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -359,6 +367,43 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(0.0, 0.4), p(0.0, 0.0), lw, c);
             scene.line(p(-0.12, 0.12), p(0.0, 0.0), lw, c);
             scene.line(p(0.12, 0.12), p(0.0, 0.0), lw, c);
+        }
+        Icon::Chat => {
+            // back bubble (upper right), outline only where the front one does not cover it
+            scene.line(p(-0.08, -0.36), p(0.4, -0.36), lw, c);
+            scene.line(p(0.4, -0.36), p(0.4, 0.06), lw, c);
+            scene.line(p(0.4, 0.06), p(0.28, 0.06), lw, c);
+            scene.line(p(0.28, 0.06), p(0.28, 0.2), lw, c);
+            scene.line(p(-0.08, -0.36), p(-0.08, -0.2), lw, c);
+            // front bubble (lower left) with its tail
+            let front = Rect::new(cx - 0.42 * s, cy - 0.2 * s, 0.6 * s, 0.4 * s);
+            scene.border(front, lw, 1.5, c);
+            scene.line(p(-0.3, 0.2), p(-0.3, 0.38), lw, c);
+            scene.line(p(-0.3, 0.38), p(-0.12, 0.2), lw, c);
+        }
+        Icon::LayoutSidebarLeft(on) | Icon::LayoutPanel(on) | Icon::LayoutSidebarRight(on) => {
+            let outer = Rect::new((cx - 0.4 * s).round(), (cy - 0.34 * s).round(), (0.8 * s).round(), (0.68 * s).round());
+            scene.border(outer, lw, 1.0, c);
+            let part = match icon {
+                Icon::LayoutSidebarLeft(_) => Rect::new(outer.x, outer.y, (outer.w * 0.36).round(), outer.h),
+                Icon::LayoutSidebarRight(_) => {
+                    let w = (outer.w * 0.36).round();
+                    Rect::new(outer.right() - w, outer.y, w, outer.h)
+                }
+                _ => {
+                    let h = (outer.h * 0.42).round();
+                    Rect::new(outer.x, outer.bottom() - h, outer.w, h)
+                }
+            };
+            if on {
+                scene.fill_rect(part, c);
+            } else {
+                match icon {
+                    Icon::LayoutSidebarLeft(_) => scene.fill_rect(Rect::new(part.right() - lw, part.y, lw, part.h), c),
+                    Icon::LayoutSidebarRight(_) => scene.fill_rect(Rect::new(part.x, part.y, lw, part.h), c),
+                    _ => scene.fill_rect(Rect::new(part.x, part.y, part.w, lw), c),
+                }
+            }
         }
         Icon::Lightbulb => crate::lsp::symbols::draw_lightbulb(scene, r, c),
         Icon::Symbol(k) => crate::lsp::symbols::draw_symbol(scene, k, r, c),
