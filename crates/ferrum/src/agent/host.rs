@@ -214,9 +214,9 @@ impl Host for AppHost<'_> {
                 self.wb.host.label()
             )));
         }
-        let Some(prog) = cmd.argv.first() else { return Err(HostError::Io("empty command".into())) };
-        let mut c = Command::new(prog);
-        c.args(&cmd.argv[1..]).current_dir(&cmd.cwd).envs(cmd.env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let roots: Vec<PathBuf> = super::root(self.wb).into_iter().collect();
+        let mut c = terminal_command(cmd, &roots).ok_or_else(|| HostError::Io("empty command".into()))?;
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, tree) = ferrum_platform::process::spawn_contained(&mut c).map_err(|e| HostError::Io(e.to_string()))?;
         let out = Arc::new(Mutex::new((Vec::new(), false)));
         let limit = cmd.output_byte_limit as usize;
@@ -293,5 +293,43 @@ impl Host for AppHost<'_> {
             let _ = term.child.wait();
         }
         Ok(())
+    }
+}
+
+/// The process of an approved `terminal/create` command, built by the shared launcher
+/// (`ferrum_platform::cli`): its already resolved program and args, in the
+/// approved folder, stdin closed, the agent's environment, and a `PATH` without relative,
+/// empty or in-folder entries (the agent's own `PATH`, if it gave one, sanitized the same).
+/// `None`: an empty command.
+fn terminal_command(cmd: &ApprovedCommand, roots: &[PathBuf]) -> Option<Command> {
+    use ferrum_platform::cli;
+    let (prog, args) = cmd.argv.split_first()?;
+    let path = cmd.env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| std::ffi::OsString::from(v));
+    let inv = cli::invocation(&cli::Program { exec: PathBuf::from(prog), pre: Vec::new() }, args, cli::Cwd::Folder(cmd.cwd.clone()), roots, path.as_deref());
+    let env: Vec<(String, String)> = cmd.env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    Some(inv.command_env(false, env))
+}
+
+#[cfg(all(test, unix))]
+mod terminal_tests {
+    use super::*;
+
+    /// An agent's command runs through the shared launcher — the child's
+    /// PATH has no relative, empty or in-folder entry (a planted `node` in the folder is
+    /// never what a bare name inside the command finds).
+    #[test]
+    fn terminal_commands_get_a_sanitized_path() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(ws.join("bin")).unwrap();
+        let agent_path = format!("rel/bin::{}:/usr/bin", ws.join("bin").display());
+        let cmd = ApprovedCommand { argv: vec!["/usr/bin/env".into(), "true".into()], cwd: ws.clone(), env: vec![("PATH".into(), agent_path), ("X".into(), "1".into())], output_byte_limit: 1 };
+        let c = terminal_command(&cmd, std::slice::from_ref(&ws)).unwrap();
+        let envs: Vec<(String, Option<String>)> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert!(envs.contains(&("PATH".into(), Some("/usr/bin".into()))), "{envs:?}");
+        assert!(envs.contains(&("X".into(), Some("1".into()))), "{envs:?}");
+        assert_eq!(c.get_program(), "/usr/bin/env");
+        assert_eq!(c.get_current_dir(), Some(ws.as_path()));
+        assert!(terminal_command(&ApprovedCommand { argv: vec![], cwd: ws, env: vec![], output_byte_limit: 1 }, &[]).is_none());
     }
 }
