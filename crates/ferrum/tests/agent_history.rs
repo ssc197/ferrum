@@ -284,12 +284,12 @@ fn codex_threads_are_listed_read_and_resumed() {
          cmd workbench.action.chat.submit {{\"text\": \"go on\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\nwait-for 20000 /agent/conns/0/session == \"019a0000-0000-7000-8000-0000000000aa\"\nwait-for 120000 /agent/conns/0/transcript contains \"Continued in Codex\"\n{}",
         turn_done(0),
         dump(&e, "a.json"),
-        format!("{}type Codex old\nwait 100\n{}key enter\n", "", dump(&e, "q.json")),
+        pick("Codex old"),
         dump(&e, "b.json"),
         dump(&e, "c.json")
     );
     let (code, out) = run_home(&e, &s);
-    assert_eq!(code, 0, "{out}\nquick: {}\nhistory: {}", state(&e, "q.json")["quickInput"], state(&e, "q.json")["agent"]["history"]);
+    assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let labels = a["agent"]["history"]["pick"].to_string();
     assert!(labels.contains("Codex old chat") && !labels.contains("Not ours"), "{labels}");
