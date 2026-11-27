@@ -242,6 +242,49 @@ fn handoff_agent_reports_cannot_write_markdown_into_the_facts() {
     assert_eq!(fences % 2, 0, "{reported}");
 }
 
+/// `codex cloud exec` of a routine has the run's deadline and is cancelled by the
+/// run's stop flag (the process tree is killed; the run is not recorded Completed).
+#[cfg(unix)]
+#[test]
+fn cloud_exec_has_a_deadline_and_a_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (root, bin) = (base.join("ws"), base.join("bin"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    exec(&codex, "#!/bin/sh\nsleep 30\necho 'Submitted as task_e_1'\n");
+    let entry = ferrum_agent::registry::builtin().into_iter().find(|e| e.id == "codex").unwrap();
+    let spec = |deadline: Duration| RunSpec {
+        routine: routine_cloud(),
+        root: root.clone(),
+        trusted: true,
+        spawn: ferrum_agent::registry::spawn_spec(&entry, codex.clone(), &root, std::slice::from_ref(&root), &ferrum_agent::registry::resolve_program).unwrap(),
+        bridge: BridgeKind::Codex,
+        options: BridgeOptions::default(),
+        profile: LaunchProfile { tag: "test".into() },
+        accepted: None,
+        policy: PolicyConfig { trusted: true, roots: vec![root.clone()], ..Default::default() },
+        deadline,
+    };
+    let t = std::time::Instant::now();
+    let out = run(spec(Duration::from_secs(1)), &AtomicBool::new(false));
+    assert!(t.elapsed() < Duration::from_secs(10), "the deadline was not applied: {:?}", t.elapsed());
+    assert_eq!(out.status, Some(ferrum_agent::routines::store::RunStatus::Failed), "{:?}", out.reason);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        c2.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t = std::time::Instant::now();
+    let out = run(spec(Duration::from_secs(600)), &cancel);
+    stopper.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "the stop flag was not honoured: {:?}", t.elapsed());
+    assert_eq!(out.status, Some(ferrum_agent::routines::store::RunStatus::Failed));
+    assert_eq!(out.reason.as_deref(), Some("Stopped."));
+}
+
 /// Repository text in the system prompt is framed neutrally (where it comes from),
 /// never with override language.
 #[test]

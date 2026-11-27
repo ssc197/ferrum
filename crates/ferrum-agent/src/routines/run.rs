@@ -405,22 +405,63 @@ fn cloud_exec(spec: &RunSpec, env: &str, branch: Option<&str>, attempts: u32, ca
         return RunOutcome::fail("Only Codex routines can be submitted to Codex Cloud.");
     }
     let args = super::cloud::exec_args(env, branch, attempts, &r.prompt);
-    let mut c = cloud_command(&spec.spawn, &spec.root, &args);
-    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = match c.spawn() {
-        Ok(ch) => ch,
-        Err(e) => return RunOutcome::fail(format!("codex could not be started: {e}")),
-    };
     if cancel.load(Ordering::SeqCst) {
         return RunOutcome::fail("Stopped.");
     }
-    let o = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return RunOutcome::fail(format!("codex: {e}")),
+    let mut c = cloud_command(&spec.spawn, &spec.root, &args);
+    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // its own process group: the deadline and Stop end the whole tree
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let (mut child, tree) = match ferrum_platform::process::spawn_contained(&mut c) {
+        Ok(ch) => ch,
+        Err(e) => return RunOutcome::fail(format!("codex could not be started: {e}")),
     };
-    let (stdout, stderr) = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
+    let readers: Vec<std::thread::JoinHandle<String>> = [child.stdout.take().map(|x| Box::new(x) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|x| Box::new(x) as Box<dyn std::io::Read + Send>)]
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut v = Vec::new();
+                let _ = s.take(8 << 20).read_to_end(&mut v);
+                String::from_utf8_lossy(&v).into_owned()
+            })
+        })
+        .collect();
+    // waits with the run's deadline and its stop flag (the waiting thread is the run's own:
+    // it wakes every 200 ms while a run is in progress, never while idle)
+    let start = Instant::now();
+    let stopped = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if cancel.load(Ordering::SeqCst) => break Err("Stopped.".to_string()),
+            Ok(None) if start.elapsed() > spec.deadline => break Err(format!("Stopped after {} minutes (the run's time limit).", spec.deadline.as_secs() / 60)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => break Err(format!("codex: {e}")),
+        }
+    };
+    if stopped.is_err() {
+        #[cfg(unix)]
+        // SAFETY: kill(2) on the process group the child leads (process_group(0) above).
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        tree.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let mut outs = readers.into_iter().map(|h| h.join().unwrap_or_default());
+    let (stdout, stderr) = (outs.next().unwrap_or_default(), outs.next().unwrap_or_default());
     let mut t = format!("## Prompt\n\n{}\n\n## codex {}\n\n```\n{}{}```\n", r.prompt, args[..args.len() - 1].join(" "), stdout, stderr);
-    let code = o.status.code().unwrap_or(-1);
+    let status = match stopped {
+        Ok(s) => s,
+        Err(why) => {
+            t.push_str(&format!("\n{why}\n"));
+            return RunOutcome { status: Some(RunStatus::Failed), reason: Some(why), transcript: t, ..Default::default() };
+        }
+    };
+    let code = status.code().unwrap_or(-1);
     if code != 0 {
         let why = super::cloud::failure_reason(code, &stdout, &stderr);
         t.push_str(&format!("\n{why}\n"));

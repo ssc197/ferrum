@@ -154,6 +154,9 @@ pub struct HostShared {
     running: AtomicUsize,
     /// Requests answered (tests, diagnostics).
     done: AtomicU64,
+    /// The stop flags of the routine runs in progress, by request id: set by the client's
+    /// `Cancel` of that request and by the channel's close (a run never outlives its window).
+    cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 pub struct AgentHost {
@@ -176,6 +179,7 @@ impl AgentHost {
             slots: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
             done: AtomicU64::new(0),
+            cancels: Mutex::new(HashMap::new()),
         });
         lock(&cx.host.agent_hosts).insert(cx.chan, sh.clone());
         Ok(AgentHost { sh })
@@ -285,7 +289,13 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             };
             msg::AgentCustomizeDone { id: q.id, json: answer.to_string() }.into()
         }
-        Msg::AgentRoutine(q) => msg::AgentRoutineDone { id: q.id, json: routine(sh, &q.json).to_string() }.into(),
+        Msg::AgentRoutine(q) => {
+            let stop = Arc::new(AtomicBool::new(false));
+            lock(&sh.cancels).insert(q.id, stop.clone());
+            let json = routine(sh, &q.json, &stop).to_string();
+            lock(&sh.cancels).remove(&q.id);
+            msg::AgentRoutineDone { id: q.id, json }.into()
+        }
         Msg::AgentHistory(q) => msg::AgentHistoryDone { id: q.id, json: history(sh, &q.json).to_string() }.into(),
         Msg::AgentRead(q) => {
             // only inside this channel's folder, whatever roots the client names: every root
@@ -344,8 +354,9 @@ fn history(sh: &HostShared, json: &str) -> serde_json::Value {
 /// A routine run of a WSL window (protocol 11): in THIS channel's folder only, with this
 /// server's trust flag, program policy, environment rules and gate check; the run itself
 /// is `ferrum_agent::routines::run` (every permission request denied, the routine's
-/// unattended mode only).
-fn routine(sh: &HostShared, json: &str) -> serde_json::Value {
+/// unattended mode only). The limits and the gate profile are this server's own
+/// ([`routine_profile`]); `stop` is set by the client's cancel and by the channel's close.
+fn routine(sh: &HostShared, json: &str, stop: &AtomicBool) -> serde_json::Value {
     use ferrum_agent::routines::run;
     let fail = |why: String| run::outcome_to_json(&run::RunOutcome { status: Some(ferrum_agent::routines::store::RunStatus::Failed), transcript: format!("Not run: {why}\n"), reason: Some(why), ..Default::default() });
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return fail("refused: not a routine request".into()) };
@@ -376,10 +387,11 @@ fn routine(sh: &HostShared, json: &str) -> serde_json::Value {
         reaper: std::env::current_exe().ok(),
         chosen_modes: Vec::new(),
     };
+    // the server's own limits, whatever the request says (`limits` in it is ignored)
     let mut options = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
-    let lim = &v["limits"];
-    options.claude.limits.user_settings_only = lim.get("userSettingsOnly").and_then(serde_json::Value::as_bool).unwrap_or(true);
-    options.claude.limits.no_hooks = lim.get("noHooks").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    options.claude.limits.user_settings_only = true;
+    options.claude.limits.no_hooks = true;
+    let profile = routine_profile(r.agent, v.get("profile").and_then(serde_json::Value::as_str).unwrap_or(""));
     let spec = run::RunSpec {
         bridge: match r.agent {
             ferrum_agent::routines::AgentKind::Claude => ferrum_agent::bridge::BridgeKind::Claude,
@@ -389,13 +401,13 @@ fn routine(sh: &HostShared, json: &str) -> serde_json::Value {
         trusted: sh.trusted,
         spawn,
         options,
-        profile: LaunchProfile { tag: v.get("profile").and_then(serde_json::Value::as_str).unwrap_or("").to_string() },
+        profile,
         accepted: v.get("accepted").and_then(serde_json::Value::as_str).map(str::to_string),
         policy: ferrum_agent::policy::PolicyConfig { trusted: sh.trusted, roots: vec![sh.root.clone()], editor_dirs: vec![home().join(".ferrum-server")], home: Some(home()), ..Default::default() },
         deadline: run::DEFAULT_DEADLINE,
         routine: r,
     };
-    run::outcome_to_json(&run::run(spec, &AtomicBool::new(false)))
+    run::outcome_to_json(&run::run(spec, stop))
 }
 
 /// The Agent Customizations view's requests, with this server's program policy and the
@@ -432,10 +444,14 @@ fn customize(sh: &HostShared, req: &ferrum_agent::customize::ops::Request) -> se
 
 impl Service for AgentHost {
     fn on_msg(&mut self, cx: &Cx, m: Msg) {
-        let Some(id) = m.request_id() else { return };
-        if matches!(m, Msg::Cancel(_)) {
+        if let Msg::Cancel(c) = &m {
+            // a routine run of this channel stops (the others ignore a cancel)
+            if let Some(f) = lock(&self.sh.cancels).get(&c.id) {
+                f.store(true, Ordering::SeqCst);
+            }
             return;
         }
+        let Some(id) = m.request_id() else { return };
         // No probe, scan, snapshot or read for a folder the client has not marked trusted
         // (the customizations scan is a bounded read of configuration files and is answered
         // there too: `customize::ops::serve` refuses everything else of an untrusted one).
@@ -463,6 +479,47 @@ impl Service for AgentHost {
     }
 
     fn on_wake(&mut self, _cx: &Cx) {}
+
+    /// The window's channel closes: every routine run of it stops.
+    fn shutdown(&mut self, _cx: &Cx) {
+        for f in lock(&self.sh.cancels).values() {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for AgentHost {
+    fn drop(&mut self) {
+        for f in lock(&self.sh.cancels).values() {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The gate profile of a routine run on this server: the limits are the server's own
+/// (Claude Code: user settings only, no hooks, always — never what the client's JSON says);
+/// of the client's profile only the tokens that make the key MORE specific are kept (the
+/// project MCP servers / switches / instructions / project-skills choices of the window,
+/// which the run itself does not load). A client profile with other limits gives another
+/// key: the run then waits for approval.
+pub fn routine_profile(agent: ferrum_agent::routines::AgentKind, client_tag: &str) -> LaunchProfile {
+    match agent {
+        ferrum_agent::routines::AgentKind::Codex => LaunchProfile { tag: "codex codex-bridge".into() },
+        ferrum_agent::routines::AgentKind::Claude => {
+            let mut tag = "claude-code claude-bridge user_settings_only=true no_hooks=true".to_string();
+            for t in client_tag.split_whitespace().skip(4) {
+                let keep = (t.starts_with("mcp=") || t.starts_with("sw=")) && t.len() <= 24 && t[t.find('=').unwrap_or(0) + 1..].chars().all(|c| c.is_ascii_hexdigit());
+                if keep || t == "instr=on" || t == "ps=on" {
+                    tag.push(' ');
+                    tag.push_str(t);
+                }
+            }
+            if !client_tag.starts_with("claude-code claude-bridge user_settings_only=true no_hooks=true") {
+                tag.push_str(" limits=server");
+            }
+            LaunchProfile { tag }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- one agent process
@@ -712,5 +769,23 @@ impl Service for AgentChild {
 impl Drop for AgentChild {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod routine_tests {
+    use super::*;
+    use ferrum_agent::routines::AgentKind;
+
+    /// The limits of a WSL routine run are the server's; the client's profile can
+    /// only make the key more specific.
+    #[test]
+    fn routine_profiles_are_derived_by_the_server() {
+        let strict = "claude-code claude-bridge user_settings_only=true no_hooks=true";
+        assert_eq!(routine_profile(AgentKind::Claude, &format!("{strict} mcp=0123456789abcdef instr=on ps=on")).tag, format!("{strict} mcp=0123456789abcdef instr=on ps=on"));
+        let loose = routine_profile(AgentKind::Claude, "claude-code claude-bridge user_settings_only=false no_hooks=false instr=on").tag;
+        assert!(loose.starts_with(strict) && loose.ends_with(" limits=server"), "{loose}");
+        assert_eq!(routine_profile(AgentKind::Claude, &format!("{strict} doc=abc evil=1 mcp=zz")).tag, strict);
+        assert_eq!(routine_profile(AgentKind::Codex, "anything at all").tag, "codex codex-bridge");
     }
 }
