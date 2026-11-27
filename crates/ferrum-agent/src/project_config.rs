@@ -549,29 +549,11 @@ fn instructions(text: &str, out: &mut Vec<String>) {
     }
 }
 
-/// The `@path` imports of an instruction file (`@docs/x.md`, `@~/notes.md`, `@./a`),
-/// outside fenced code (as Claude Code reads them).
+/// The `@path` imports of an instruction file: THE parser of the instruction builder
+/// (`customize::instructions::import_targets`), so the gate hashes exactly the files the
+/// document Ferrum passes can load.
 fn import_targets(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut fence = false;
-    for l in text.lines() {
-        if l.trim_start().starts_with("```") {
-            fence = !fence;
-            continue;
-        }
-        if fence {
-            continue;
-        }
-        for w in l.split_whitespace() {
-            if let Some(t) = w.strip_prefix('@') {
-                let t = t.trim_end_matches(['.', ',', ';', ':', ')', ']']);
-                if !t.is_empty() && !t.contains("://") && (t.contains('/') || t.contains('.')) {
-                    out.push(t.to_string());
-                }
-            }
-        }
-    }
-    out
+    crate::customize::instructions::import_targets(text)
 }
 
 fn codex_toml(text: &str, out: &mut Vec<String>) {
@@ -767,7 +749,9 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
     let mut imported: Vec<(String, String)> = Vec::new();
     {
         let mut queue: Vec<(PathBuf, String, usize)> = Vec::new();
-        for (rel, text) in files.iter().filter(|(r, _)| INSTRUCTION_FILES.contains(&r.rsplit('/').next().unwrap_or("")) || r.ends_with(".claude/CLAUDE.md")) {
+        // every file the instruction builder starts from (also `.claude/rules/**/*.md`)
+        let starts = |r: &str| INSTRUCTION_FILES.contains(&r.rsplit('/').next().unwrap_or("")) || r.ends_with(".claude/CLAUDE.md") || (r.contains(".claude/rules/") && r.ends_with(".md"));
+        for (rel, text) in files.iter().filter(|(r, _)| starts(r)) {
             let base = root.join(rel).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
             queue.push((base, text.clone(), 0));
         }
@@ -905,11 +889,32 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         let outside = label.starts_with("(imported)");
         s.cfg.findings.push(Finding { file: reveal(&label), kind: Kind::ClaudeInstructions, outside, lines });
     }
+    // The instruction document Ferrum itself passes ("Load this project's instructions",
+    // `instr=on` in the profile): its exact text is part of the key (whatever the files
+    // import), and a spawn's claim (`doc=<sha>`, the document it wrote) must be that text.
+    let (key_tag, claim) = match profile.tag.rsplit_once(" doc=") {
+        Some((base, d)) if !d.contains(' ') => (base, Some(d)),
+        _ => (profile.tag.as_str(), None),
+    };
+    let doc_sha = key_tag.split_whitespace().any(|t| t == "instr=on").then(|| {
+        let local_only = key_tag.split_whitespace().any(|t| t == "ps=on");
+        document_sha(&crate::customize::instructions::claude_instructions(root, local_only).text)
+    });
+    let mismatch = claim.is_some() && claim != doc_sha.as_deref();
+    if mismatch {
+        // never "nothing to show" (the files may be gone again)
+        s.cfg.findings.push(Finding { kind: Kind::ClaudeInstructions, file: "(the project's instructions)".into(), outside: false, lines: vec!["changed while Ferrum started Claude Code: not started".into()] });
+    }
     if s.cfg.failures.is_empty() {
         let mut h = Sha256::new();
         h.update(b"ferrum project agent configuration v2\n");
-        h.update(profile.tag.as_bytes());
+        h.update(key_tag.as_bytes());
         h.update(b"\n");
+        if let Some(d) = &doc_sha {
+            h.update(b"instruction document ");
+            h.update(d.as_bytes());
+            h.update(b"\n");
+        }
         for (rel, (ty, ch)) in &s.entries {
             h.update(rel.as_bytes());
             h.update(&[0, *ty as u8, 0]);
@@ -924,7 +929,13 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
             h.update(d.as_bytes());
             h.update(b"\n");
         }
-        s.cfg.key = Some(h.finish());
+        let key = h.finish();
+        // the document the spawn passes is not the one the files give now: a key that matches
+        // no decision (never "fail closed", which a once-only decision would let pass)
+        s.cfg.key = Some(if mismatch { crate::sha256::sha256(&[b"ferrum: the instruction document changed during the start\n".as_slice(), &key].concat()) } else { key });
+    } else if mismatch {
+        // also when the scan failed closed: a once-only decision does not let it pass
+        s.cfg.key = Some(crate::sha256::sha256(b"ferrum: the instruction document changed during the start\n"));
     }
     s.cfg
 }
@@ -964,6 +975,16 @@ pub struct SpawnGate {
     /// How the folder is scanned: `None` = this machine ([`scan_with`]); a remote host's
     /// scanner runs the same scan there.
     scanner: Option<std::sync::Arc<ScanFn>>,
+    /// The SHA-256 (hex) of the instruction document the spawn about to happen passes
+    /// (`--append-system-prompt-file`), set by the bridge in the same step that wrote it
+    /// ([`Self::set_document`]): the spawn's scan builds the document again from the files
+    /// and refuses when it differs.
+    document: std::sync::Mutex<Option<String>>,
+}
+
+/// The hex SHA-256 of an instruction document (the `doc=` token of a spawn's profile).
+pub fn document_sha(text: &str) -> String {
+    crate::sha256::hex(&crate::sha256::sha256(text.as_bytes()))
 }
 
 /// A project-configuration scanner (root, launch profile) -> scan. Blocking.
@@ -1003,6 +1024,7 @@ impl SpawnGate {
             last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
             last_scan_wall_us: std::sync::atomic::AtomicU64::new(0),
             scanner: None,
+            document: std::sync::Mutex::new(None),
         }
     }
 
@@ -1042,6 +1064,21 @@ impl SpawnGate {
 
     pub fn profile(&self) -> &LaunchProfile {
         &self.profile
+    }
+
+    /// The profile of the spawn about to happen: [`Self::profile`] with the `doc=<sha>` of
+    /// the instruction document it passes (see [`Self::set_document`]).
+    pub fn spawn_profile(&self) -> LaunchProfile {
+        match self.document.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+            Some(d) => LaunchProfile { tag: format!("{} doc={d}", self.profile.tag) },
+            None => self.profile.clone(),
+        }
+    }
+
+    /// The instruction document the next spawn passes (its [`document_sha`]; `None`: none).
+    /// The bridge sets it right after it wrote the document and right before the spawn.
+    pub fn set_document(&self, sha: Option<String>) {
+        *self.document.lock().unwrap_or_else(|e| e.into_inner()) = sha;
     }
 
     /// The user accepted (or there was nothing to show for) `key`. `once` matters only for
@@ -1087,9 +1124,11 @@ impl SpawnGate {
     fn verdict(&self, consume: bool) -> Result<(), String> {
         self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (cpu0, wall0) = (ferrum_platform::process::thread_cpu_ns(), Instant::now());
+        // a spawn's scan also verifies the instruction document it passes
+        let profile = if consume { self.spawn_profile() } else { self.profile.clone() };
         let c = match &self.scanner {
-            Some(f) => f(&self.root, &self.profile),
-            None => scan_with(&self.root, &self.profile, MAX_WALK, MAX_TIME),
+            Some(f) => f(&self.root, &profile),
+            None => scan_with(&self.root, &profile, MAX_WALK, MAX_TIME),
         };
         let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
         self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);

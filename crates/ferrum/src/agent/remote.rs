@@ -614,7 +614,7 @@ impl Spawner for RemoteSpawner {
         // The decision goes WITH the spawn: the server scans, compares and spawns in one step.
         let ticket = gate.map(|g| {
             let (accepted, once, decision) = g.ticket();
-            AgentGateW { tag: g.profile().tag.clone(), accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once, decision }
+            AgentGateW { tag: g.spawn_profile().tag, accepted: accepted.map(|k| ferrum_remote::wire::Bytes(k.to_vec())), once, decision }
         });
         let open = OpenAgentChild {
             program: program_w(&self.program),

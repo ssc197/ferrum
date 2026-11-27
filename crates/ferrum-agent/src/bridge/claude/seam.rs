@@ -370,6 +370,11 @@ impl Inner {
                     args.remove(i);
                 }
                 args.extend(["--append-system-prompt-file".into(), path.into_os_string()]);
+                // the spawn's gate check builds the document again from the files and
+                // refuses when it is not exactly this text (same step as the write)
+                if let Some(g) = &self.gate {
+                    g.set_document(Some(crate::project_config::document_sha(&doc)));
+                }
                 let mut f = lock(&self.private_files);
                 if !f.contains(&name) {
                     f.push(name);
@@ -387,6 +392,9 @@ impl Inner {
         env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
+        if let Some(g) = &self.gate {
+            g.set_document(None);
+        }
         let a = self.mcp_args(l.args);
         let a = self.settings_args(a);
         args.extend(self.instructions_args(a));
@@ -401,7 +409,11 @@ impl Inner {
         };
         // The gate (a fresh scan compared with what the user accepted) and the spawn are the
         // spawner's ONE step: on a remote host both happen there, in one request.
-        let t = self.spawner.spawn(&spec, self.gate.as_deref(), gone)?;
+        let t = self.spawner.spawn(&spec, self.gate.as_deref(), gone);
+        if let Some(g) = &self.gate {
+            g.set_document(None);
+        }
+        let t = t?;
         self.stats.spawns.fetch_add(1, Ordering::Relaxed);
         let Transport { reader, writer, stderr, supervisor } = t;
         let stdin = match child_writer("claude-write", writer, NATIVE_QUEUE) {
