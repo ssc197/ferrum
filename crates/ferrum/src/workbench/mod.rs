@@ -537,6 +537,8 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(start: StartOptions, waker: Waker, cx: &mut Cx) -> Workbench {
+        // background searches of huge documents (the find widget) wake this window
+        crate::editor::find::set_waker(waker.clone());
         let settings = crate::trust::load_settings(None, true);
         let theme_name = settings.color_theme();
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
@@ -1415,6 +1417,31 @@ impl Workbench {
         {
             crate::quick_input::refresh(self);
             redraw = true;
+        }
+        // The find widget's background search of a huge document: its matches stream in.
+        let m = self.m;
+        for g in &mut self.groups {
+            if let Some(v) = g.active_view_mut()
+                && v.find.poll()
+            {
+                // the first match after the caret, like typing in a small document's widget
+                if v.find.current.is_none() {
+                    let p = v.sels.primary();
+                    if p.is_empty()
+                        && let Some(i) = v.find.next_index(p.start(), true).filter(|&i| v.find.matches[i].start >= p.start())
+                    {
+                        let mr = v.find.matches[i].clone();
+                        v.sels.set_single(ferrum_text::Selection::new(mr.start, mr.end));
+                        v.find.current = Some(i);
+                        if let Some(doc) = self.docs.get(v.doc) {
+                            v.reveal(doc, &m, true);
+                        }
+                    } else {
+                        v.find.sync_current(&v.sels);
+                    }
+                }
+                redraw = true;
+            }
         }
         // Views and extensions.
         for i in 0..self.sidebar.views.len() {

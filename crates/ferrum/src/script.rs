@@ -1181,6 +1181,9 @@ impl Workbench {
                     "matches": v.find.matches.len(),
                     "current": v.find.current,
                     "label": v.find.count_label(),
+                    "total": v.find.total,
+                    "searching": v.find.progress().is_some(),
+                    "progress": v.find.progress().map(|(a, b)| json!([a, b])),
                     "replaceVisible": v.find.replace_visible,
                 },
             })

@@ -548,3 +548,30 @@ fn caret_blink_timer_stops_when_idle_and_on_blur() {
     let (code, err, _) = run_deadline(&e, script, &[&p(&f)], 60);
     assert_eq!(code, 0, "{err}");
 }
+
+#[test]
+fn find_in_a_huge_file_searches_all_of_it_in_the_background() {
+    // 40 MB (over the 16 MB large-file mark): needles at the start, in the middle and at the
+    // very end, far from the caret; the old search looked only 2 MB around the caret
+    let e = env();
+    let f = e.ws.join("big.txt");
+    let line = "abcdefghij klmnopqrstuvwxyz 0123456789 abcdefghij klmnopqrstuvwxyz 0123456789\n";
+    let n = 40 * 1024 * 1024 / line.len();
+    let mut text = String::with_capacity(n * line.len() + 64);
+    for i in 0..n {
+        if i == 3 || i == n / 2 || i == n - 1 {
+            text.push_str("needle here and a needle there\n");
+        } else {
+            text.push_str(line);
+        }
+    }
+    std::fs::write(&f, &text).unwrap();
+    drop(text);
+    let script = "wait-for 60000 /active/loaded == true\nsettle\nkey ctrl+f\ntype needle\n\
+         wait-for 60000 /active/find/searching == false\nassert-state /active/find/matches 6\nassert-state /active/find/total 6\n\
+         key enter\nkey enter\nkey enter\nkey enter\nkey enter\nassert-state /active/find/label \"6 of 6\"\n\
+         key alt+r\nkey ctrl+a\ntype ^needle\nwait-for 60000 /active/find/searching == false\nassert-state /active/find/total 3";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["active"]["find"]["searching"], false, "{}", st["active"]["find"]);
+}

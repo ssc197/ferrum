@@ -33,8 +33,114 @@ pub enum FindHit {
     Body,
 }
 
-/// Matches are capped to keep huge documents responsive.
+/// Matches are capped to keep huge documents responsive (memory stays bounded: beyond the
+/// cap a background search of a huge document only counts).
 const MAX_MATCHES: usize = 20_000;
+
+/// A document above [`LARGE_FILE_BYTES`] is searched on a worker thread, in chunks of this
+/// many bytes (cut at line starts), never on the UI thread.
+const CHUNK: usize = 4 << 20;
+/// Extra bytes searched past a chunk's end so a match spanning the cut is found once.
+const OVERLAP: usize = 64 << 10;
+
+/// The window's waker (set once by the workbench): a background search wakes it for each
+/// chunk it finished.
+static WAKER: std::sync::OnceLock<crate::workbench::Waker> = std::sync::OnceLock::new();
+
+pub fn set_waker(w: crate::workbench::Waker) {
+    let _ = WAKER.set(w);
+}
+
+/// What a background search sends after each chunk.
+struct ChunkDone {
+    matches: Vec<Range<usize>>,
+    /// Matches found in the chunk (including those past the cap, not sent).
+    count: usize,
+    /// Bytes searched so far.
+    scanned: usize,
+    done: bool,
+}
+
+/// The background search of a huge document (whole file, streamed, cancellable).
+struct BgFind {
+    rx: crossbeam_channel::Receiver<ChunkDone>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    total_bytes: usize,
+    scanned: usize,
+    /// Every match found so far (the stored ones are capped at [`MAX_MATCHES`]).
+    count: usize,
+}
+
+impl Drop for BgFind {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The worker: `rope` (a snapshot: ropes clone in O(1)) in line-aligned chunks; each
+/// chunk's text is searched on its own (memory: one chunk, not the document).
+fn search_chunks(rope: ferrum_text::Rope, finder: Finder, tx: crossbeam_channel::Sender<ChunkDone>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    let len = rope.len_bytes();
+    let line_start_at_or_after = |b: usize| -> usize {
+        if b >= len {
+            return len;
+        }
+        let line = rope.byte_to_line(b);
+        let ls = rope.line_to_byte(line);
+        if ls == b { b } else { rope.line_to_byte((line + 1).min(rope.len_lines())).min(len) }
+    };
+    let t0 = std::time::Instant::now();
+    let mut start = 0usize;
+    let mut last_end = 0usize;
+    let mut stored = 0usize;
+    let mut found = 0usize;
+    while start < len {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut end = line_start_at_or_after((start + CHUNK).min(len));
+        if end <= start {
+            end = len;
+        }
+        let scan_end = line_start_at_or_after((end + OVERLAP).min(len)).max(end);
+        let text = rope.byte_slice(start..scan_end).to_string();
+        let chunk = ferrum_text::Buffer::from_str(&text);
+        let mut matches = Vec::new();
+        let mut count = 0;
+        for m in finder.find_all(&chunk) {
+            let (a, b) = (m.start + start, m.end + start);
+            // a match belongs to the chunk it starts in; never one overlapping the last
+            if a >= end || a < last_end {
+                continue;
+            }
+            count += 1;
+            last_end = b;
+            if stored < MAX_MATCHES {
+                stored += 1;
+                matches.push(a..b);
+            }
+        }
+        start = end;
+        found += count;
+        let done = start >= len;
+        if done {
+            log::info!("find: {} MB searched in {:?} on a worker, {found} matches", len >> 20, t0.elapsed());
+        }
+        if tx.send(ChunkDone { matches, count, scanned: start, done }).is_err() {
+            return;
+        }
+        if let Some(w) = WAKER.get() {
+            w();
+        }
+    }
+    if len == 0 {
+        let _ = tx.send(ChunkDone { matches: Vec::new(), count: 0, scanned: 0, done: true });
+        if let Some(w) = WAKER.get() {
+            w();
+        }
+    }
+}
 
 pub struct FindWidget {
     pub visible: bool,
@@ -47,8 +153,12 @@ pub struct FindWidget {
     pub current: Option<usize>,
     key: Option<(u64, String, SearchOptions)>,
     pub error: bool,
-    /// Matches were capped (or only searched near the caret in a huge file).
+    /// Matches were capped (stored up to [`MAX_MATCHES`]; the count goes on).
     pub limited: bool,
+    /// A huge document's search running in the background (the matches stream in).
+    bg: Option<BgFind>,
+    /// Every match of the last search (above the cap too).
+    pub total: usize,
     pub rect: Rect,
     hits: HitMap<FindHit>,
     pub hover: Option<FindHit>,
@@ -74,6 +184,8 @@ impl FindWidget {
             key: None,
             error: false,
             limited: false,
+            bg: None,
+            total: 0,
             rect: Rect::ZERO,
             hits: HitMap::new(),
             hover: None,
@@ -103,7 +215,8 @@ impl FindWidget {
 
     /// Recompute matches if the query, options or document changed. Returns true when
     /// the match list changed.
-    pub fn refresh(&mut self, doc: &Document, caret: usize) -> bool {
+    /// (`_caret`: kept for the callers; a huge document is searched whole, not around it.)
+    pub fn refresh(&mut self, doc: &Document, _caret: usize) -> bool {
         if !self.visible {
             return false;
         }
@@ -115,6 +228,9 @@ impl FindWidget {
         self.matches.clear();
         self.error = false;
         self.limited = false;
+        self.total = 0;
+        // a running search of an older text / query is cancelled (dropping it)
+        self.bg = None;
         if self.query().is_empty() {
             self.current = None;
             return true;
@@ -122,15 +238,19 @@ impl FindWidget {
         match Finder::new(self.query(), self.opts) {
             Ok(f) => {
                 let buf = &doc.buffer;
-                let range = if buf.len_bytes() > LARGE_FILE_BYTES {
-                    self.limited = true;
-                    let s = buf.clip_offset(caret.saturating_sub(2 << 20));
-                    let e = buf.clip_offset((caret + (2 << 20)).min(buf.len_bytes()));
-                    s..e
-                } else {
-                    0..buf.len_bytes()
-                };
-                let mut all = f.find_in_range(buf, range);
+                if buf.len_bytes() > LARGE_FILE_BYTES {
+                    // the whole file, on a worker, streamed (no silent cutoff)
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (rope, c2) = (buf.rope().clone(), cancel.clone());
+                    let spawned = std::thread::Builder::new().name("ferrum-find".into()).spawn(move || search_chunks(rope, f, tx, c2));
+                    if spawned.is_ok() {
+                        self.bg = Some(BgFind { rx, cancel, total_bytes: buf.len_bytes(), scanned: 0, count: 0 });
+                    }
+                    return true;
+                }
+                let mut all = f.find_in_range(buf, 0..buf.len_bytes());
+                self.total = all.len();
                 if all.len() > MAX_MATCHES {
                     all.truncate(MAX_MATCHES);
                     self.limited = true;
@@ -140,6 +260,35 @@ impl FindWidget {
             Err(_) => self.error = true,
         }
         true
+    }
+
+    /// Take what a background search found since the last call (a wake). Returns true when
+    /// anything changed (matches, progress, done).
+    pub fn poll(&mut self) -> bool {
+        let Some(bg) = self.bg.as_mut() else { return false };
+        let mut changed = false;
+        let mut done = false;
+        for c in bg.rx.try_iter() {
+            changed = true;
+            bg.count += c.count;
+            bg.scanned = c.scanned;
+            let room = MAX_MATCHES.saturating_sub(self.matches.len());
+            if c.matches.len() > room || bg.count > MAX_MATCHES {
+                self.limited = true;
+            }
+            self.matches.extend(c.matches.into_iter().take(room));
+            done |= c.done;
+        }
+        self.total = bg.count;
+        if done {
+            self.bg = None;
+        }
+        changed
+    }
+
+    /// A background search is running: (bytes searched, bytes in all).
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.bg.as_ref().map(|b| (b.scanned, b.total_bytes))
     }
 
     /// Set `current` to the match equal to the primary selection, else the first
@@ -180,14 +329,20 @@ impl FindWidget {
         if self.error {
             return "Invalid".into();
         }
+        // a huge document still being searched: what is found so far and how far it got
+        if let Some((done, all)) = self.progress() {
+            let pct = (done as u128 * 100 / all.max(1) as u128) as usize;
+            return match (self.current, self.total) {
+                (_, 0) => format!("Searching {pct}%"),
+                (Some(i), n) => format!("{} of {n}+ ({pct}%)", i + 1),
+                (None, n) => format!("{n}+ ({pct}%)"),
+            };
+        }
         if self.matches.is_empty() {
             return "No results".into();
         }
-        let total = if self.limited {
-            format!("{}+", self.matches.len())
-        } else {
-            self.matches.len().to_string()
-        };
+        // stored matches are capped; the count is exact
+        let total = self.total.max(self.matches.len()).to_string();
         match self.current {
             Some(i) => format!("{} of {}", i + 1, total),
             None => format!("? of {total}"),
