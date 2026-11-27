@@ -235,6 +235,22 @@ fn idle_costs_zero_wakes_with_the_chat_hidden_and_shown() {
 }
 
 #[test]
+fn hovering_a_control_repaints_only_its_tiles() {
+    let e = env(true, "claude", json!([]));
+    let shot = e.root.join("hover.png");
+    // frame 1: nothing hovered; frame 2: the Panel toggle hovered (no tooltip yet)
+    let s = format!("settle\nmove 640 400\nsettle\nshot {}\nmove {}\nshot {}\n{}", shot.display(), at(PANEL), shot.display(), dump(&e, "h.json"));
+    let (code, out) = window(&e, &s, Some(&e.ws), Some(&shot));
+    assert_eq!(code, 0, "{out}");
+    let h = state(&e, "h.json");
+    let r = &h["render"];
+    assert_eq!(r["full"], false, "{r}");
+    let dirty = r["tilesDirty"].as_u64().unwrap();
+    assert!((1..=4).contains(&dirty), "only the button's tiles: {r}");
+    assert!(r["pixelsRepainted"].as_u64().unwrap() < 64 * 64 * 4, "{r}");
+}
+
+#[test]
 #[ignore]
 fn screenshots() {
     let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
