@@ -130,6 +130,7 @@ pub fn menubar() -> Vec<MenuDef> {
                 it("Toggle Primary Side Bar", "workbench.action.toggleSidebarVisibility"),
                 it("Toggle Panel", "workbench.action.togglePanel"),
                 it("Toggle Word Wrap", "editor.action.toggleWordWrap"),
+                it("Toggle Minimap", "editor.action.toggleMinimap"),
                 SEP,
                 it("Zoom In", "workbench.action.zoomIn"),
                 it("Zoom Out", "workbench.action.zoomOut"),

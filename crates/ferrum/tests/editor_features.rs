@@ -640,3 +640,23 @@ fn huge_file_with_minimap() {
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     assert_eq!(a["redraws"], b["redraws"], "idle with the minimap repainted");
 }
+
+/// `editor.action.toggleMinimap` (VS Code's View > Appearance > Minimap) turns
+/// `editor.minimap.enabled` off and on in the user settings; the View menu has it.
+#[test]
+fn toggle_minimap_writes_the_user_setting() {
+    let e = env(json!({}));
+    let f = e.ws.join("a.txt");
+    std::fs::write(&f, sample()).unwrap();
+    let s = format!("settle\n{}cmd editor.action.toggleMinimap\nsettle\n{}cmd editor.action.toggleMinimap\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"), dump(&e, "c.json"));
+    let (code, out) = run(&e, &s, &[&p(&f)]);
+    assert_eq!(code, 0, "{out}");
+    let w = |n: &str| display(&state(&e, n))["minimap"][2].as_f64().unwrap_or(-1.0);
+    assert!(w("a.json") > 0.0, "on by default");
+    assert_eq!(w("b.json"), 0.0, "off after the toggle");
+    assert!(w("c.json") > 0.0, "on again");
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["editor.minimap.enabled"], json!(true), "{settings}");
+    let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/menu.rs")).unwrap();
+    assert!(menu.contains("\"editor.action.toggleMinimap\""), "in the View menu");
+}

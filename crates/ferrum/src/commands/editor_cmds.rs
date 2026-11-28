@@ -366,6 +366,16 @@ pub fn register(r: &mut CommandRegistry) {
             d.wrap_override = Some(mode == crate::workbench::WordWrap::Off);
         }
     }).category("View"));
+    // VS Code's View > Appearance > Minimap: the user setting `editor.minimap.enabled`.
+    r.register(Command::new("editor.action.toggleMinimap", "Toggle Minimap", |wb, cx, _| {
+        let next = !wb.editor.minimap.enabled;
+        if let Err(e) = wb.settings.set_user("editor.minimap.enabled", serde_json::Value::Bool(next)) {
+            wb.notify(crate::notify::Level::Error, &format!("Could not update settings: {e:#}"));
+            return;
+        }
+        wb.editor.minimap.enabled = next;
+        cx.request_redraw();
+    }).category("View"));
     reg_move(r, "cursorTop", "Cursor Top", tc::move_doc_start, false);
     reg_move(r, "cursorBottom", "Cursor Bottom", tc::move_doc_end, false);
     reg_move(r, "cursorTopSelect", "Cursor Top Select", tc::move_doc_start, true);
