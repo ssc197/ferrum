@@ -16,7 +16,11 @@ struct Env {
 }
 
 fn env() -> Env {
-    let dir = tempfile::tempdir().expect("tempdir");
+    env_in(&std::env::temp_dir())
+}
+
+fn env_in(base: &Path) -> Env {
+    let dir = tempfile::tempdir_in(base).expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let ws = root.join("ws");
     let cfg = root.join("cfg");
@@ -750,7 +754,15 @@ fn status_bar_shows_ahead_behind_counts() {
 
 #[test]
 fn non_repository_shows_empty_state() {
-    let e = env();
+    // A folder in no repository: the temp folder, unless it lies inside one (a
+    // TMPDIR inside a checkout) — then the first of /dev/shm, /tmp that does not.
+    let in_repo = |d: &Path| d.ancestors().any(|a| a.join(".git").exists());
+    let base = [std::env::temp_dir(), std::path::PathBuf::from("/dev/shm"), std::path::PathBuf::from("/tmp")].into_iter().find(|d| d.is_dir() && !in_repo(d));
+    let Some(base) = base else {
+        eprintln!("skipped: every temp folder lies inside a repository");
+        return;
+    };
+    let e = env_in(&base);
     let (code, err, st) = run(&e, "settle\ncmd workbench.view.scm\nwait-state /sidebarViews/2/state/repo false", &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(st["sidebarViews"][2]["state"]["repo"], false);

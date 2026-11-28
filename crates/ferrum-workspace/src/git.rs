@@ -1431,10 +1431,12 @@ mod tests {
     fn init_creates_a_repository_via_the_hardened_path() {
         let d = tempfile::tempdir().unwrap();
         let root = ferrum_platform::paths::canonicalize(d.path()).unwrap();
-        assert!(discover(&root).is_none());
+        // (The temp folder may itself lie inside a repository: then that one is found, never
+        // one at `root`.)
+        assert!(discover(&root).is_none_or(|r| r.root != root), "no repository at the folder yet");
         init(&root).unwrap();
         assert!(root.join(".git").is_dir());
-        assert!(discover(&root).is_some());
+        assert_eq!(discover(&root).map(|r| r.root), Some(root.clone()), "the folder is its own repository now");
         // Idempotent, and a missing directory is an error, not a panic.
         init(&root).unwrap();
         assert!(init(&root.join("nope")).is_err());
