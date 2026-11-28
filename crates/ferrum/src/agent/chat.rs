@@ -103,8 +103,17 @@ impl Act {
     fn focusable(&self) -> bool {
         !matches!(self, Act::Input)
     }
+    /// The act as the state dump names it (tests): its kind first and, for a long one, the
+    /// END too (a link's file name survives a long folder path: tests once failed
+    /// with a long temp folder).
     fn label(&self) -> String {
-        format!("{self:?}").chars().take(60).collect()
+        let s: Vec<char> = format!("{self:?}").chars().collect();
+        if s.len() <= 120 {
+            return s.into_iter().collect();
+        }
+        let head: String = s[..60].iter().collect();
+        let tail: String = s[s.len() - 50..].iter().collect();
+        format!("{head}\u{2026}{tail}")
     }
 }
 

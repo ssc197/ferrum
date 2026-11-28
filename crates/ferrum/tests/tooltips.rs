@@ -113,7 +113,8 @@ fn tab_tooltip_shows_the_full_path_after_the_delay_and_leaves_no_timer() {
     assert!(r.tip("resting")["shown"].is_null());
     assert_eq!(r.tip("resting")["target"], path.as_str());
     // After the delay the tooltip shows exactly the full path (no `~`).
-    assert_eq!(r.tip("shown")["shown"], path.as_str(), "{}", r.tip("shown"));
+    // (A long path is wrapped onto several lines: the text without its line breaks.)
+    assert_eq!(r.tip("shown")["shown"].as_str().map(|t| t.replace('\n', "")).as_deref(), Some(path.as_str()), "{}", r.tip("shown"));
     assert_eq!(r.tip("shown")["armed"], false);
     // Moving away hides it and no timer is left.
     assert!(r.tip("away")["shown"].is_null() && r.tip("away")["armed"] == false && r.tip("away")["target"].is_null());
@@ -122,7 +123,7 @@ fn tab_tooltip_shows_the_full_path_after_the_delay_and_leaves_no_timer() {
     assert!(r.tip("key")["shown"].is_null() && r.tip("key")["armed"] == false);
     assert!(r.tip("after_key")["shown"].is_null() && r.tip("after_key")["armed"] == false);
     // Leaving and coming back shows it again.
-    assert_eq!(r.tip("again")["shown"], path.as_str());
+    assert_eq!(r.tip("again")["shown"].as_str().map(|t| t.replace('\n', "")).as_deref(), Some(path.as_str()));
     // At the end: no tooltip timer, nothing shown.
     assert!(r.tip("end")["shown"].is_null() && !r.states["end"]["timers"].as_array().unwrap().iter().any(|t| t == 10));
 }

@@ -1344,7 +1344,7 @@ fn tooltips_and_explorer_polish_in_a_remote_window() {
     let r = run_with(&e, &script, &[], Some(&shot));
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     let tip: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("tip.json")).unwrap()).unwrap();
-    assert_eq!(tip["tooltip"]["shown"], f.display().to_string().as_str(), "{}", tip["tooltip"]);
+    assert_eq!(tip["tooltip"]["shown"].as_str().map(|t| t.replace('\n', "")).as_deref(), Some(f.display().to_string().as_str()), "{}", tip["tooltip"]);
     let rows = r.state["sidebarViews"][0]["state"]["rows"].as_array().expect("rows");
     assert!(rows.iter().any(|x| x["twistie"].is_array()) && rows.iter().all(|x| x["icon"].is_array()), "{rows:?}");
 }
