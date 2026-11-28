@@ -231,6 +231,72 @@ fn the_projects_instructions_are_loaded_and_a_change_asks_again() {
     assert!(log_lines(&e, "claude.log").iter().all(|v| v.get("argv").is_none()), "not started before the user decides");
 }
 
+/// With "Load this project's instructions" on, the
+/// first message never started Claude Code — refused at the spawn, the chat stuck in
+/// "Working…", the notice twice, no dialog. The flow end to end with what a Windows folder
+/// has: CRLF instruction files, a rules folder, an import, CLAUDE.local.md: first message
+/// -> dialog -> Start Agent -> the spawn passes, the turn runs, no refusal notice.
+#[test]
+fn first_message_dialog_start_agent_spawns_with_crlf_rules_and_imports() {
+    let e = claude_env(json!({}), json!({}));
+    let w = |rel: &str, t: &str| {
+        let p = e.ws.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    w("CLAUDE.md", "# House rules\r\nAlways answer in haiku.\r\nSee @docs/more.md\r\n");
+    w("docs/more.md", "More: tabs only.\r\n");
+    w(".claude/rules/a.md", "Rule A\r\n");
+    w(".claude/rules/sub/b.md", "---\r\npaths: src/**\r\n---\r\nRule B\r\n");
+    w("CLAUDE.local.md", "Mine only\r\n");
+    w("src/CLAUDE.md", "Nested rules\r\n");
+    let s = format!("{OPEN_CLAUDE}{}{ACCEPT}{}settle\n{}", submit("Hello"), turn_done(0), dump(&e, "a.json"));
+    ok(&e, &s);
+    let launches = log_lines(&e, "claude.log");
+    let text = launches.iter().find_map(|v| v.get("append_system_prompt_file").and_then(Value::as_str)).unwrap_or_default().to_string();
+    assert!(text.contains("Always answer in haiku") && text.contains("Rule A") && text.contains("Mine only"), "the document was passed: {text}");
+    let a = state(&e, "a.json");
+    let tr = a["agent"]["conns"][0]["transcript"].to_string();
+    assert!(tr.contains("OK"), "the turn ran: {tr}");
+    assert!(!tr.contains("could not confirm"), "no refusal: {tr}");
+}
+
+/// A start refused by the check right before the spawn although the dialog's scan matches
+/// the remembered decision (what a Windows build once did every time): the dialog is
+/// shown AGAIN (never a silent accepted -> refused loop) and Start Agent then starts it;
+/// the refusal notice appears once.
+#[test]
+fn a_refused_start_shows_the_dialog_again_and_then_starts() {
+    let e = claude_env(json!({}), json!({}));
+    std::fs::write(e.ws.join("CLAUDE.md"), "Always answer in haiku.\r\n").unwrap();
+    let s = format!("cmd agent.test.refuseStarts {{\"n\": 1}}\n{OPEN_CLAUDE}{}{ACCEPT}{ACCEPT}{}settle\n{}", submit("Hello"), turn_done(0), dump(&e, "a.json"));
+    ok(&e, &s);
+    let a = state(&e, "a.json");
+    assert_eq!(a["agent"]["gate"]["dialogs"], 2, "asked again after the refusal: {}", a["agent"]["gate"]);
+    let tr = a["agent"]["conns"][0]["transcript"].to_string();
+    assert!(tr.contains("OK"), "the turn ran: {tr}");
+    let chat = a["agent"].to_string();
+    assert!(chat.matches("asks you again").count() <= 1, "one notice: {chat}");
+    assert_eq!(a["agent"]["send"]["phase"], "idle", "{}", a["agent"]["send"]);
+}
+
+/// The check refuses every start: after the second refusal in a row the chat gives up —
+/// idle, the message back in the box, one error that says so — never "Working…" forever.
+#[test]
+fn a_start_refused_again_returns_the_chat_to_idle_with_the_message() {
+    let e = claude_env(json!({}), json!({}));
+    std::fs::write(e.ws.join("CLAUDE.md"), "Always answer in haiku.\r\n").unwrap();
+    let s = format!("cmd agent.test.refuseStarts {{\"n\": 100}}\n{OPEN_CLAUDE}{}{ACCEPT}{ACCEPT}wait-for 15000 /agent/gate/gaveUp == 1\nsettle\n{}", submit("Hello"), dump(&e, "a.json"));
+    ok(&e, &s);
+    let a = state(&e, "a.json");
+    let send = &a["agent"]["send"];
+    assert_eq!(send["phase"], "idle", "{send}");
+    assert_eq!(send["restorePending"].as_str().or(a["agent"]["view"]["input"].as_str()), Some("Hello"), "{send}");
+    let chat = a["agent"].to_string();
+    assert_eq!(chat.matches("was not started: the check right before the start").count(), 1, "{chat}");
+    assert!(log_lines(&e, "claude.log").iter().all(|v| v.get("argv").is_none()), "nothing started");
+}
+
 #[test]
 fn turning_the_instructions_off_launches_without_them() {
     let e = claude_env(json!({}), json!({}));

@@ -54,6 +54,15 @@ pub struct ProjectGate {
     pub dialogs: u64,
     /// Dialogs withdrawn because their message was taken back (tests, diagnostics).
     pub withdrawn: u64,
+    /// Starts / prompts refused by the configuration check in a row (reset when a prompt
+    /// reaches the agent): the second gives up instead of asking forever.
+    pub refusals: u32,
+    /// The next decision is ASKED even when the fresh scan's key is the remembered one: a
+    /// check refused although the dialog's scan matches the decision (never a silent
+    /// "accepted -> refused -> accepted" loop).
+    force_ask: bool,
+    /// Refusal loops given up (tests, diagnostics).
+    pub gave_up: u64,
 }
 
 impl ProjectGate {
@@ -66,6 +75,8 @@ impl ProjectGate {
     /// or finished) is forgotten, so the next attempt scans afresh, and a decision that
     /// was not used yet is not kept for a later start. A dialog that is up stays.
     pub fn forget_attempt(&mut self) {
+        self.refusals = 0;
+        self.force_ask = false;
         self.job = None;
         self.cfg = None;
         self.pass_once = None;
@@ -182,11 +193,13 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         }
         if let Some(k) = cfg.key_hex()
             && load_decision(&decision).as_deref() == Some(k.as_str())
+            && !g.force_ask
         {
             return Ok(cfg.key);
         }
         if !g.asking {
             g.asking = true;
+            g.force_ask = false;
             show_dialog(wb, root, id.to_string(), cfg);
         }
         return Err(format!("{GATE_PENDING}."));
@@ -569,6 +582,30 @@ pub fn withdraw_dialog(wb: &mut Workbench) -> bool {
 /// accepted it (`project_config::GATE_CHANGED`): scan again and ask; `queued` is sent after
 /// the user's decision.
 pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>) {
+    // A refusal right after a decision: the user is asked (also when the fresh scan matches
+    // the remembered decision). A second refusal in a row is given up: the chat returns to
+    // idle with the message back in the box and says why — never a refusal loop.
+    let g = &mut wb.agent.project;
+    g.refusals += 1;
+    if g.refusals > 1 {
+        g.refusals = 0;
+        g.force_ask = false;
+        g.gave_up += 1;
+        g.forget_attempt();
+        let profile = wb.agent.gates.get(id).map(|g| g.profile().tag).unwrap_or_default();
+        log::warn!("the configuration check refused {id} twice in a row (profile `{profile}`); giving up");
+        let name = wb.agent.display_name(id);
+        super::push_extra(
+            wb,
+            id,
+            super::Extra::Error(format!(
+                "{name} was not started: the check right before the start did not match the configuration you accepted, again. Your message was not sent and is back in the message box. Send it again to review the configuration once more."
+            )),
+        );
+        super::send::on_agent(wb, id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+        return;
+    }
+    wb.agent.project.force_ask = true;
     if queued.is_some() {
         wb.agent.project.queued = queued;
         // the message waits for the question again
@@ -584,8 +621,11 @@ pub fn regate(wb: &mut Workbench, id: &str, queued: Option<(String, Vec<Value>)>
 /// decision may then be used once (by the start, and by the check before that message).
 fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: bool) {
     if wb.agent.conns.get(id).is_some_and(|c| c.exited.is_none()) {
+        // the profile the decision's scan used (`project_gate` scanned with it): every check
+        // of the connection compares with the same inputs from now on
+        let (_, profile) = family_and_profile(wb, id);
         if let Some(g) = wb.agent.gates.get(id) {
-            g.accept(key, for_message);
+            g.accept_for(key, for_message, profile);
         }
     } else {
         wb.agent.project.pass_once = Some((id.to_string(), key));

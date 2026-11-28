@@ -240,6 +240,8 @@ pub struct AgentService {
     /// Per connection: the project-configuration gate its bridge checks before every
     /// process it starts itself.
     pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
+    /// `agent.test.refuseStarts` before the gate exists: given to the next gate created.
+    pub test_refuse_starts: u32,
     pub next_conn_seq: u64,
     /// Most connection messages one wake handled (tests: bounded by [`POLL_BATCH`]).
     pub wake_events_max: usize,
@@ -396,6 +398,7 @@ impl Default for AgentService {
             project: Default::default(),
             scans: Default::default(),
             gates: BTreeMap::new(),
+            test_refuse_starts: 0,
             next_conn_seq: 1,
             wake_events_max: 0,
             saves: std::collections::VecDeque::new(),
@@ -682,6 +685,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     if let Some(g) = &gate {
         // the first process of this connection is the one just decided for
         g.accept(key, true);
+        g.force_refusals.store(std::mem::take(&mut wb.agent.test_refuse_starts), std::sync::atomic::Ordering::SeqCst);
         wb.agent.gates.insert(id.to_string(), g.clone());
     }
     // Where the process runs: this machine, or (a WSL window) inside the distribution,
@@ -1320,7 +1324,16 @@ pub fn run_control(wb: &mut Workbench, what: &str) {
 pub fn push_extra(wb: &mut Workbench, conn: &str, e: Extra) {
     let sid = wb.agent.conns.get(conn).and_then(|c| c.session.clone()).unwrap_or_else(|| format!("~{conn}"));
     let at = wb.agent.rt(conn).and_then(|rt| rt.session(&sid)).map(|s| s.transcript.len()).unwrap_or(0);
-    wb.agent.extras.entry(extras_key(conn, &sid)).or_default().push((at, e));
+    let list = wb.agent.extras.entry(extras_key(conn, &sid)).or_default();
+    // The same notice twice in a row at the same place says nothing new (Windows report
+    // the check before the prompt both said it).
+    if let (Extra::Notice(n), Some((a, Extra::Notice(last)))) = (&e, list.last())
+        && *a == at
+        && n == last
+    {
+        return;
+    }
+    list.push((at, e));
     wb.agent.chat_dirty = true;
 }
 
@@ -2344,6 +2357,19 @@ fn register_commands(wb: &mut Workbench) {
         .hidden(),
     );
     c.register(
+        // Scripted tests only: the configuration check before the next `n` process starts of
+        // the default agent refuses as if the folder had changed in between (the refusal
+        // loop of an accepted decision that was refused again).
+        Command::new("agent.test.refuseStarts", "Refuse Agent Starts (test)", |wb, _cx, a| {
+            let n = a.get("n").and_then(Value::as_u64).unwrap_or(1) as u32;
+            wb.agent.test_refuse_starts = n;
+            for g in wb.agent.gates.values() {
+                g.force_refusals.store(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .test_only(),
+    );
+    c.register(
         Command::new("agent.test.expandCard", "Expand Permission Card (test)", |wb, _cx, a| {
             if let Some(id) = card_from_args(wb, a)
                 && let Some(c) = wb.agent.cards.get_mut(&id)
@@ -2519,6 +2545,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "gate": json!({
             "dialogs": a.project.dialogs,
             "withdrawn": a.project.withdrawn,
+            "gaveUp": a.project.gave_up,
             "scans": a.project.scans,
             "spawnChecks": a.gates.values().map(|g| g.checks.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
             "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),

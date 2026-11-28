@@ -172,7 +172,7 @@ mod tests {
         let r = LocalSpawner.spawn(&spec, Some(&gate), &|| false);
         assert!(matches!(&r, Err(SpawnError::Gate(m)) if m.contains(crate::project_config::GATE_CHANGED)), "{:?}", r.as_ref().err());
         // accepted: the gate passes and the spawn itself fails
-        let key = crate::project_config::scan_with(&root, gate.profile(), crate::project_config::MAX_WALK, crate::project_config::MAX_TIME).key;
+        let key = crate::project_config::scan_with(&root, &gate.profile(), crate::project_config::MAX_WALK, crate::project_config::MAX_TIME).key;
         gate.accept(key, false);
         assert!(matches!(LocalSpawner.spawn(&spec, Some(&gate), &|| false), Err(SpawnError::Failed(_))));
         assert!(matches!(LocalSpawner.spawn(&spec, Some(&gate), &|| true), Err(SpawnError::Cancelled)));

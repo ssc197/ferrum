@@ -696,11 +696,16 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
     }
     // nested instruction files (bounded walk, links not followed)
     let mut stack = vec![(root.to_path_buf(), 0usize)];
+    // (Stopped by the time budget: how far the walk got depends on the machine's state — a
+    // cold cache, an antivirus scan — so its key would differ from scan to scan; such a scan
+    // fails closed. Stopped by the entry count: the same entries every time.)
+    let mut timed_out = false;
     'walk: while let Some((dir, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             s.cfg.walked += 1;
-            if s.cfg.walked > max_walk || Instant::now() > s.deadline {
+            timed_out = s.cfg.walked <= max_walk && Instant::now() > s.deadline;
+            if s.cfg.walked > max_walk || timed_out {
                 s.cfg.walk_stopped = Some(format!(
                     "Ferrum stopped after looking at {} entries ({} s): instruction files (AGENTS.md, CLAUDE.md) further down this folder were not checked.",
                     s.cfg.walked - 1,
@@ -922,7 +927,7 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
         // never "nothing to show" (the files may be gone again)
         s.cfg.findings.push(Finding { kind: Kind::ClaudeInstructions, file: "(the project's instructions)".into(), outside: false, lines: vec!["changed while Ferrum started Claude Code: not started".into()] });
     }
-    if s.cfg.failures.is_empty() {
+    if s.cfg.failures.is_empty() && !timed_out {
         let mut h = Sha256::new();
         h.update(b"ferrum project agent configuration v2\n");
         h.update(key_tag.as_bytes());
@@ -969,7 +974,9 @@ pub const GATE_CHANGED: &str = "The folder's agent configuration changed since y
 /// again).
 pub struct SpawnGate {
     root: PathBuf,
-    profile: LaunchProfile,
+    /// The profile every check scans with: the one the accepted decision's scan used
+    /// ([`Self::accept_for`]; one function, the same inputs as the dialog).
+    profile: std::sync::Mutex<LaunchProfile>,
     accepted: std::sync::Mutex<Option<[u8; 32]>>,
     /// The user accepted a scan that could not be remembered (it failed closed: no key):
     /// the next spawn whose scan also fails closed passes once.
@@ -986,6 +993,8 @@ pub struct SpawnGate {
     pub checks: std::sync::atomic::AtomicU64,
     /// Spawns refused (tests, diagnostics).
     pub refused: std::sync::atomic::AtomicU64,
+    /// Tests: the next this-many spawn checks refuse as if the folder had changed.
+    pub force_refusals: std::sync::atomic::AtomicU32,
     /// Thread CPU time of the last scan, microseconds (where measurable), and its wall time.
     pub last_scan_cpu_us: std::sync::atomic::AtomicU64,
     pub last_scan_wall_us: std::sync::atomic::AtomicU64,
@@ -1031,13 +1040,14 @@ impl SpawnGate {
     pub fn new(root: PathBuf, profile: LaunchProfile) -> SpawnGate {
         SpawnGate {
             root,
-            profile,
+            profile: std::sync::Mutex::new(profile),
             accepted: std::sync::Mutex::new(None),
             once: std::sync::atomic::AtomicBool::new(false),
             decision: std::sync::atomic::AtomicU64::new(0),
             message: std::sync::atomic::AtomicBool::new(false),
             checks: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicU64::new(0),
+            force_refusals: std::sync::atomic::AtomicU32::new(0),
             last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
             last_scan_wall_us: std::sync::atomic::AtomicU64::new(0),
             scanner: None,
@@ -1079,16 +1089,17 @@ impl SpawnGate {
         format!("{GATE_CHANGED} (or it could not be checked): nothing was started.")
     }
 
-    pub fn profile(&self) -> &LaunchProfile {
-        &self.profile
+    pub fn profile(&self) -> LaunchProfile {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The profile of the spawn about to happen: [`Self::profile`] with the `doc=<sha>` of
     /// the instruction document it passes (see [`Self::set_document`]).
     pub fn spawn_profile(&self) -> LaunchProfile {
+        let p = self.profile();
         match self.document.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
-            Some(d) => LaunchProfile { tag: format!("{} doc={d}", self.profile.tag) },
-            None => self.profile.clone(),
+            Some(d) => LaunchProfile { tag: format!("{} doc={d}", p.tag) },
+            None => p,
         }
     }
 
@@ -1109,6 +1120,14 @@ impl SpawnGate {
         self.decision.store(NEXT_DECISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         self.once.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
         self.message.store(once && key.is_none(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`Self::accept`] of a decision made for a scan with `profile`: every later check
+    /// scans with that profile (the key the user accepted and the key a check computes come
+    /// from ONE function over the same inputs).
+    pub fn accept_for(&self, key: Option<[u8; 32]>, once: bool, profile: LaunchProfile) {
+        *self.profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
+        self.accept(key, once);
     }
 
     /// The message the unremembered decision was made for is on its way (or was given up):
@@ -1142,7 +1161,7 @@ impl SpawnGate {
         self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (cpu0, wall0) = (ferrum_platform::process::thread_cpu_ns(), Instant::now());
         // a spawn's scan also verifies the instruction document it passes
-        let profile = if consume { self.spawn_profile() } else { self.profile.clone() };
+        let profile = if consume { self.spawn_profile() } else { self.profile() };
         let c = match &self.scanner {
             Some(f) => f(&self.root, &profile),
             None => scan_with(&self.root, &profile, MAX_WALK, MAX_TIME),
@@ -1150,6 +1169,11 @@ impl SpawnGate {
         let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
         self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);
         self.last_scan_wall_us.store(wall0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if consume && self.force_refusals.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            self.force_refusals.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Self::refusal());
+        }
         if c.is_empty() {
             return Ok(());
         }
@@ -1330,6 +1354,63 @@ mod tests {
         g.accept(Some([7; 32]), true);
         assert!(g.peek().is_err() && g.check().is_err(), "an unverifiable scan never matches a key");
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On Windows the key the user accepted and the key the
+    /// spawn's check computed differed, every start was refused. A walk cut by its TIME
+    /// budget (a cold NTFS cache / an antivirus scan: the first scan stops early, the next
+    /// one gets further) gave a key that depended on how far it got. Such a scan now fails
+    /// closed (no key: the decision covers the start it was made for and the dialog says
+    /// it asks again); a walk cut by its entry COUNT stays deterministic.
+    #[test]
+    fn a_scan_key_never_depends_on_how_far_a_timed_walk_got() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..40 {
+            std::fs::create_dir_all(dir.join(format!("d{i}"))).unwrap();
+            std::fs::write(dir.join(format!("d{i}/CLAUDE.md")), format!("rule {i}\r\n")).unwrap();
+        }
+        std::fs::write(dir.join("CLAUDE.md"), "top\r\n").unwrap();
+        let p = LaunchProfile { tag: "claude-code claude-bridge user_settings_only=true no_hooks=true instr=on".into() };
+        let timed = scan_with(&dir, &p, MAX_WALK, Duration::ZERO);
+        assert!(timed.walk_stopped.is_some());
+        assert_eq!(timed.key, None, "a walk stopped by time fails closed");
+        let counted = scan_with(&dir, &p, 5, MAX_TIME);
+        assert!(counted.walk_stopped.is_some() && counted.key.is_some());
+        assert_eq!(scan_with(&dir, &p, 5, MAX_TIME).key, counted.key, "count-limited: the same key every time");
+        let full = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
+        assert_eq!(scan_with(&dir, &p, MAX_WALK, MAX_TIME).key, full.key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key the dialog's decision was made for and the key every later check computes
+    /// come from ONE function over the same inputs: accepting a decision also sets the
+    /// profile it was scanned with (a connection whose profile changed since it started —
+    /// a switch, "Load this project's instructions" — never compares a new decision with
+    /// an old profile's scan). With the instruction document passed (`doc=`) the key is
+    /// the same as without (its hash is in both).
+    #[test]
+    fn the_gate_checks_with_the_profile_of_the_accepted_decision() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude/rules/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "# Rules\r\nSee @docs/more.md\r\n").unwrap();
+        std::fs::write(dir.join("docs/more.md"), "more\r\n").unwrap();
+        std::fs::write(dir.join(".claude/rules/sub/b.md"), "rule b\r\n").unwrap();
+        let old = LaunchProfile { tag: "claude-code claude-bridge user_settings_only=true no_hooks=true".into() };
+        let new = LaunchProfile { tag: format!("{} instr=on", old.tag) };
+        let g = SpawnGate::new(dir.clone(), old);
+        let k = scan_with(&dir, &new, MAX_WALK, MAX_TIME).key;
+        assert!(k.is_some());
+        g.accept_for(k, false, new.clone());
+        assert!(g.peek().is_ok(), "the decision's own profile");
+        let doc = crate::customize::instructions::claude_instructions(&dir, false).text;
+        g.set_document(Some(document_sha(&doc)));
+        assert!(g.check().is_ok(), "the spawn passing that document");
+        g.set_document(Some(document_sha("another text")));
+        assert!(g.check().is_err(), "a document the files do not give is refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

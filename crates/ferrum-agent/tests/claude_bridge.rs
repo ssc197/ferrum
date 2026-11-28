@@ -616,7 +616,7 @@ const HOOKED: &str = r#"{"permissions":{"allow":["Read"]},"hooks":{"SessionStart
 type Gate = Arc<ferrum_agent::project_config::SpawnGate>;
 
 fn scan_key(root: &std::path::Path, g: &Gate) -> Option<[u8; 32]> {
-    ferrum_agent::project_config::scan_with(root, g.profile(), ferrum_agent::project_config::MAX_WALK, ferrum_agent::project_config::MAX_TIME).key
+    ferrum_agent::project_config::scan_with(root, &g.profile(), ferrum_agent::project_config::MAX_WALK, ferrum_agent::project_config::MAX_TIME).key
 }
 
 /// A seam whose `claude` spawns pass the project-configuration gate; the folder has a
@@ -801,7 +801,7 @@ fn gate_scan_cost_on_a_large_folder() {
     let g: Gate = Arc::new(ferrum_agent::project_config::SpawnGate::new(root.clone(), Default::default()));
     for _ in 0..3 {
         let _ = g.check();
-        let c = ferrum_agent::project_config::scan_with(&root, g.profile(), ferrum_agent::project_config::MAX_WALK, ferrum_agent::project_config::MAX_TIME);
+        let c = ferrum_agent::project_config::scan_with(&root, &g.profile(), ferrum_agent::project_config::MAX_WALK, ferrum_agent::project_config::MAX_TIME);
         eprintln!("{} entries walked, stopped: {:?}; {}", c.walked, c.walk_stopped, gate_scan(&g));
     }
 }

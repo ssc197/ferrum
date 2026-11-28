@@ -288,6 +288,11 @@ pub fn claude_project_instructions(root: &Path) -> ProjectDoc {
 /// project setting source itself ("Load this project's skills ...") it reads the checked-in
 /// files on its own, but not the local one (that is the local source, which stays off).
 pub fn claude_instructions(root: &Path, local_only: bool) -> ProjectDoc {
+    // One spelling of the folder (canonical, without a `\\?\` prefix): the document — whose
+    // hash the gate's key and a spawn's `doc=` claim carry — never depends on how the caller
+    // spelled it (separators, `.` components, letter case on Windows).
+    let canon = ferrum_platform::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = canon.as_path();
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut b = Builder { root, real_root, doc: ProjectDoc::default(), total: 0 };
     if !local_only {
@@ -356,6 +361,24 @@ mod tests {
         assert!(l.text.starts_with(HEADER_LOCAL), "{}", l.text);
         assert!(!l.text.contains("without the project's settings"), "{}", l.text);
         assert!(l.text.contains("Mine only"));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// The document (and so its hash in the gate's key and in a spawn's `doc=` claim) does
+    /// not depend on how the folder is spelled: a trailing separator, `.` components (and on
+    /// Windows `/` vs `\`, a `\\?\` prefix, letter case) give the same text.
+    #[test]
+    fn the_document_does_not_depend_on_the_spelling_of_the_folder() {
+        let r = tmp("spelling");
+        std::fs::create_dir_all(r.join(".claude/rules/sub")).unwrap();
+        std::fs::create_dir_all(r.join("docs")).unwrap();
+        std::fs::write(r.join("CLAUDE.md"), "# Rules\r\nSee @docs/more.md\r\n").unwrap();
+        std::fs::write(r.join("docs/more.md"), "more\r\n").unwrap();
+        std::fs::write(r.join(".claude/rules/sub/b.md"), "rule b\r\n").unwrap();
+        let plain = claude_instructions(&r, false).text;
+        let spelled = PathBuf::from(format!("{}{}.{}", r.display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR));
+        assert_eq!(claude_instructions(&spelled, false).text, plain);
+        assert!(plain.contains("more") && plain.contains("rule b"));
         let _ = std::fs::remove_dir_all(&r);
     }
 

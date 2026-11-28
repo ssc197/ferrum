@@ -494,6 +494,10 @@ pub fn on(wb: &mut Workbench, ev: Event, notice: Option<String>) -> Effect {
 
 /// `ev` only when the message on its way belongs to `agent` (events of a connection).
 pub fn on_agent(wb: &mut Workbench, agent: &str, ev: Event, notice: Option<String>) -> Effect {
+    if matches!(ev, Event::PromptSent) {
+        // a prompt reached the agent: the configuration check passed
+        wb.agent.project.refusals = 0;
+    }
     let mine = wb.agent.send.message.as_ref().is_some_and(|m| m.agent == agent);
     let turn = wb.agent.send.phase() == Phase::Streaming;
     if mine || turn { on(wb, ev, notice) } else { Effect::None }
