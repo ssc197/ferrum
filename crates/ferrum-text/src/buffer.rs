@@ -428,6 +428,9 @@ impl SaveSnapshot {
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// [`Buffer::display_col_of`]'s memo: (version, line start, offset, tab width, column).
+type ColMemo = (u64, usize, usize, u32, u32);
+
 /// The text buffer.
 #[derive(Debug)]
 pub struct Buffer {
@@ -461,6 +464,11 @@ pub struct Buffer {
     seg_buf: Vec<Seg>,
     /// Path-independent identity of the document (journal header).
     document_id: DocumentId,
+    /// The last exact display column computed ([`Buffer::display_col_of`]): (version, line
+    /// start, offset, tab width, column). A caret far into a huge line is asked for several
+    /// times per keystroke (status bar, caret, rulers): one scan, the others reuse or
+    /// continue it.
+    col_memo: std::sync::Mutex<Option<ColMemo>>,
 }
 
 impl Default for Buffer {
@@ -494,6 +502,7 @@ impl Buffer {
             ctx: EditContext::default(),
             seg_buf: Vec::new(),
             document_id: DocumentId::random(),
+            col_memo: std::sync::Mutex::new(None),
         }
     }
 
@@ -905,9 +914,23 @@ impl Buffer {
         let start = self.line_start(self.row_of(offset));
         let exact_end = self.clip_offset(offset.min(start + Self::EXACT_DISPLAY_COL_LIMIT));
         let tw = self.tab_width.max(1);
-        let mut col = 0u32;
-        for c in self.rope.byte_slice(start..exact_end).chars() {
+        // (Short spans are scanned directly; a long one reuses or continues the last scan of
+        // this line at this version.)
+        let memo = (exact_end - start > 4096).then(|| *self.col_memo.lock().unwrap_or_else(|e| e.into_inner())).flatten();
+        let (mut from, mut col) = (start, 0u32);
+        if let Some((v, ls, o, t, c)) = memo
+            && v == self.version
+            && ls == start
+            && t == tw
+            && o <= exact_end
+        {
+            (from, col) = (o, c);
+        }
+        for c in self.rope.byte_slice(from..exact_end).chars() {
             col = chars::advance_col(col, c, tw);
+        }
+        if exact_end - start > 4096 {
+            *self.col_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.version, start, exact_end, tw, col));
         }
         let rest = u32::try_from(offset - exact_end).unwrap_or(u32::MAX);
         col.saturating_add(rest)
