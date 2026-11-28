@@ -1144,6 +1144,26 @@ impl SpawnGate {
         self.message.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests (`force_refusals`): the next spawn check refuses (counted); for a host that
+    /// checks in one step on the other side too.
+    pub fn take_forced_refusal(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut n = self.force_refusals.load(SeqCst);
+        let r = loop {
+            if n == 0 {
+                break false;
+            }
+            match self.force_refusals.compare_exchange(n, n - 1, SeqCst, SeqCst) {
+                Ok(_) => break true,
+                Err(now) => n = now,
+            }
+        };
+        if r {
+            self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
     /// May a process start now? Called right before EVERY spawn. Blocking and bounded (one
     /// scan: [`MAX_WALK`] entries / [`MAX_TIME`]): never on the UI thread.
     pub fn check(&self) -> Result<(), String> {
@@ -1169,9 +1189,7 @@ impl SpawnGate {
         let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
         self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);
         self.last_scan_wall_us.store(wall0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        if consume && self.force_refusals.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            self.force_refusals.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if consume && self.take_forced_refusal() {
             return Err(Self::refusal());
         }
         if c.is_empty() {

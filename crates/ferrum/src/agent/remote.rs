@@ -591,6 +591,9 @@ impl Spawner for RemoteSpawner {
     }
 
     fn spawn(&self, spec: &SpawnSpec, gate: Option<&SpawnGate>, _cancelled: &dyn Fn() -> bool) -> Result<Transport, SpawnError> {
+        if gate.is_some_and(SpawnGate::take_forced_refusal) {
+            return Err(SpawnError::Gate(SpawnGate::refusal()));
+        }
         let a = &self.agents;
         let fail = |m: String| SpawnError::Failed(format!("{m} ({})", a.label));
         let cwd = to_remote(&spec.cwd).ok_or_else(|| fail(format!("the working directory {} is not a path of the remote host", spec.cwd.display())))?;
