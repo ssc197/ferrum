@@ -310,7 +310,8 @@ fn terminal_command(cmd: &ApprovedCommand, roots: &[PathBuf]) -> Option<Command>
     Some(inv.command_env(false, env))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod terminal_tests {
     use super::*;
 
