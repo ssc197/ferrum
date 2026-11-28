@@ -12,6 +12,7 @@
 //! `R5_LIGHT` (mix without write / start faults), `R5_KEEP` (copy failing runs there).
 //! A strict harness: bucket fractions are printed per
 //! scenario and `mix` fails when fewer than 40% of its runs exercise "protected durable work
+//! is offered" (with fewer than 10 `mix` runs it fails as unjudgeable). Further scenarios: `revert_type_crash` (Revert, typing
 //! while its read is in flight, a kill anywhere in that window: the pre-revert work or the
 //! reverted state is recovered, never neither) and `rename_during_save` (explorer renames of
 //! a document while it is being saved: never a clean document whose file does not hold it,
@@ -430,6 +431,30 @@ fn one(scenario: &str, iter: u64, seed: u64) -> Outcome {
 
 /// The least share of `mix` runs that must end in "protected durable work is offered".
 const MIX_CLAIM_MIN: f64 = 0.40;
+/// Fewer `mix` runs than this cannot judge the share: the run fails and says so
+const MIX_CLAIM_RUNS: usize = 10;
+
+/// Why the `mix` runs (`claim` of `n` exercised the main claim) fail the matrix, if they do.
+fn mix_claim_failure(n: usize, claim: usize) -> Option<String> {
+    if n == 0 {
+        return None;
+    }
+    if n < MIX_CLAIM_RUNS {
+        return Some(format!("mix: {n} runs are too few to check that at least {:.0}% exercise the main claim (run at least {MIX_CLAIM_RUNS})", MIX_CLAIM_MIN * 100.0));
+    }
+    let share = claim as f64 / n as f64;
+    (share < MIX_CLAIM_MIN).then(|| format!("mix: only {:.0}% of runs exercise the main claim (minimum {:.0}%)", share * 100.0, MIX_CLAIM_MIN * 100.0))
+}
+
+/// The kill matrix's `mix` floor is enforced at the run counts it is used with.
+#[test]
+fn the_mix_claim_floor_is_enforced() {
+    assert!(mix_claim_failure(15, 4).is_some(), "27% < 40% fails");
+    assert!(mix_claim_failure(15, 6).is_none(), "40% passes");
+    assert!(mix_claim_failure(20, 7).is_some());
+    assert!(mix_claim_failure(5, 5).is_some(), "too few runs to judge");
+    assert!(mix_claim_failure(0, 0).is_none(), "mix not run");
+}
 
 #[test]
 #[ignore]
@@ -486,8 +511,10 @@ fn kill_matrix() {
             + b.iter().filter(|(c, _)| c.starts_with("ok:offered=") && !c.ends_with("=0")).map(|x| *x.1).sum::<usize>();
         let share = claim as f64 / n as f64;
         eprintln!("CLAIM {s}: {claim} of {n} runs exercise 'protected durable work is offered' ({:.0}%)", share * 100.0);
-        if s == "mix" && n >= 20 && share < MIX_CLAIM_MIN {
-            share_fail.push(format!("mix: only {:.0}% of runs exercise the main claim (minimum {:.0}%)", share * 100.0, MIX_CLAIM_MIN * 100.0));
+        if s == "mix"
+            && let Some(f) = mix_claim_failure(n, claim)
+        {
+            share_fail.push(f);
         }
     }
     let bad: Vec<_> = r.iter().filter(|o| o.category.starts_with("CRITICAL") || o.category.starts_with("LOST")).collect();
