@@ -4,6 +4,8 @@
 
 #[path = "../common/mod.rs"]
 pub mod common;
+#[path = "../remote_fakes/mod.rs"]
+pub mod remote_fakes;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,25 @@ pub const FAKE: &str = env!("CARGO_BIN_EXE_ferrum-fake-acp-agent");
 /// but `wsl.exe`), so the agent is started, supervised and relayed by the server.
 pub fn remote() -> bool {
     std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().starts_with("agent_remote"))).unwrap_or(false)
+}
+
+/// The same suites through the SSH / container launchers (`tests/agent_remote_ssh.rs`,
+/// `tests/agent_remote_container.rs`): the fake `ssh` / `docker` of `remote_fakes` run the
+/// server on this machine; `None`: the direct test host.
+pub fn launcher() -> Option<remote_fakes::Launcher> {
+    let name = std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    if name.starts_with("agent_remote_ssh") {
+        Some(remote_fakes::Launcher::Ssh)
+    } else if name.starts_with("agent_remote_container") {
+        Some(remote_fakes::Launcher::Container)
+    } else {
+        None
+    }
+}
+
+/// The trust / recent-folder key prefix of this run's remote host.
+pub fn remote_key_prefix() -> String {
+    launcher().map(|l| l.key_prefix()).unwrap_or_else(|| "test+Ubuntu".into())
 }
 
 /// The server binary next to the test's `ferrum` (built by `cargo build --workspace --bins`;
@@ -52,7 +73,7 @@ pub fn record_trust(e: &Env, dir: &Path, trusted: bool) {
     let store = e.cfg.join("workspace-trust.json");
     ferrum::trust::record_to(&store, dir, trusted).unwrap();
     if remote() {
-        let key = format!("test+Ubuntu:{}", dir.display());
+        let key = format!("{}:{}", remote_key_prefix(), dir.display());
         ferrum::trust::record_key_to(&store, &key, ferrum::trust::identity_full(dir), trusted, None).unwrap();
     }
 }
@@ -72,7 +93,7 @@ pub fn env_with(trusted: bool, profile: &str, turns: Value, extra_settings: Valu
     std::fs::create_dir_all(&cfg).unwrap();
     ferrum::trust::record_to(&cfg.join("workspace-trust.json"), &ws, trusted).unwrap();
     if remote() {
-        let key = format!("test+Ubuntu:{}", ws.display());
+        let key = format!("{}:{}", remote_key_prefix(), ws.display());
         ferrum::trust::record_key_to(&cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&ws), trusted, None).unwrap();
         // the "distribution user's" home
         std::fs::create_dir_all(root.join("home")).unwrap();
@@ -136,7 +157,8 @@ pub fn run_remote(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)]) ->
     std::fs::create_dir_all(e.root.join("home")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--script").arg(&script_path);
-    cmd.args(opts).arg("--remote").arg("test+direct:Ubuntu").args(paths.first());
+    let authority = launcher().map(|l| l.authority()).unwrap_or_else(|| "test+direct:Ubuntu".into());
+    cmd.args(opts).arg("--remote").arg(authority).args(paths.first());
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn")
@@ -147,6 +169,18 @@ pub fn run_remote(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)]) ->
         .env("SHELL", "/bin/sh")
         .env("XDG_DATA_HOME", e.root.join("xdg"))
         .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display())));
+    if launcher().is_some() {
+        // ssh / docker are found on the client's PATH; they run the server as the "remote
+        // user" (home `home`), which the bootstrap installs there first.
+        let fakes = remote_fakes::install(&e.root.join("fakebin"));
+        let path = std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        cmd.env("PATH", format!("{}:{path}", fakes.display()))
+            .env("FAKE_REMOTE_HOME", e.root.join("home"))
+            .env("FAKE_REMOTE_LOG", e.root.join("remote.log"))
+            .env("FERRUM_SERVER_BIN", server_bin())
+            .env("XDG_RUNTIME_DIR", e.root.join("run"));
+        std::fs::create_dir_all(e.root.join("run")).unwrap();
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

@@ -528,7 +528,7 @@ fn accept_remote(wb: &mut Workbench, cx: &mut Cx, q: QuickInput, item: Option<Qu
     drop(q);
     match purpose {
         Purpose::OpenFolder => {
-            if let Some(a) = wb.host.remote().and_then(|r| crate::host::Authority::parse(&r.key_prefix())) {
+            if let Some(a) = wb.host.remote().map(|r| r.reopen_authority()) {
                 wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
             }
         }

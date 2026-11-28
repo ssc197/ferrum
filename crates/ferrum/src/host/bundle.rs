@@ -35,6 +35,31 @@ pub fn server_binary() -> Result<Cow<'static, [u8]>, String> {
     }
 }
 
+/// The server for a remote host whose `uname -m` is `arch`: x86_64 is [`server_binary`];
+/// aarch64 is `FERRUM_SERVER_BIN_AARCH64`, else `ferrum-server-aarch64` next to the
+/// executable (built by `scripts/build-server.sh --target aarch64-unknown-linux-musl`);
+/// anything else (or a missing aarch64 build) is "not supported yet". The binary's ELF
+/// architecture must match.
+pub fn server_binary_for(arch: &str) -> Result<Cow<'static, [u8]>, String> {
+    let unsupported = || format!("this server's architecture is not supported yet: {arch}");
+    let (want, bin) = match arch {
+        "x86_64" | "amd64" => ("x86_64", server_binary()?),
+        "aarch64" | "arm64" => {
+            let p = std::env::var_os("FERRUM_SERVER_BIN_AARCH64")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ferrum-server-aarch64"))).filter(|p| p.is_file()))
+                .ok_or_else(unsupported)?;
+            ("aarch64", std::fs::read(&p).map(Cow::Owned).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
+        }
+        _ => return Err(unsupported()),
+    };
+    match ferrum_remote::bootstrap::elf_info(&bin) {
+        Some((a, _)) if a != want => Err(unsupported()),
+        _ => Ok(bin),
+    }
+}
+
 /// Whether this build carries the server itself.
 pub fn embedded() -> bool {
     EMBEDDED_SERVER.is_some_and(|b| !b.is_empty())

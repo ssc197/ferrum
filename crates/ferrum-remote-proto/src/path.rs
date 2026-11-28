@@ -198,7 +198,13 @@ impl Wire for RemotePath {
 /// the lossy display form with every `%` and non-printable byte percent-encoded, so two
 /// different byte paths never share a key.
 pub fn remote_key(distro: &str, path: &RemotePath) -> String {
-    let mut s = format!("wsl+{distro}:");
+    remote_key_for(&format!("wsl+{distro}"), path)
+}
+
+/// [`remote_key`] for any host authority: `<prefix>:<path>` (`ssh-remote+box:/srv/app`,
+/// `attached-container+<hex>:/work`).
+pub fn remote_key_for(prefix: &str, path: &RemotePath) -> String {
+    let mut s = format!("{prefix}:");
     for &c in path.as_bytes() {
         if (0x21..0x7f).contains(&c) && c != b'%' {
             s.push(c as char);

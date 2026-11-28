@@ -79,7 +79,7 @@ pub trait WslRunner {
     fn list_verbose(&self) -> std::io::Result<Vec<u8>>;
 }
 
-fn run_with_timeout(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> std::io::Result<Output> {
+pub(crate) fn run_with_timeout(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> std::io::Result<Output> {
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     ferrum_platform::process::harden(&mut cmd);
     let mut child = cmd.spawn()?;
@@ -126,6 +126,46 @@ fn run_with_timeout(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -
         let _ = w.join();
     }
     Ok(Output { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() })
+}
+
+/// Run `cmd` with stdin from `/dev/null` and stdout / stderr into private temp files (not
+/// pipes: a process it leaves behind, such as an ssh control master, must not keep a pipe we
+/// read to EOF open), waiting for its exit at most `timeout`.
+pub(crate) fn run_to_files(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    let dir = std::env::temp_dir();
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let po = dir.join(format!("ferrum-run-{}-{n}.out", std::process::id()));
+    let pe = dir.join(format!("ferrum-run-{}-{n}.err", std::process::id()));
+    let fo = ferrum_platform::private::create_new_private(&po)?;
+    let fe = match ferrum_platform::private::create_new_private(&pe) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&po);
+            return Err(e);
+        }
+    };
+    cmd.stdin(Stdio::null()).stdout(fo).stderr(fe);
+    ferrum_platform::process::harden(cmd);
+    let res = (|| {
+        let mut child = cmd.spawn()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(st) = child.try_wait()? {
+                return Ok(st);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    let stdout = std::fs::read(&po).unwrap_or_default();
+    let stderr = std::fs::read(&pe).unwrap_or_default();
+    let _ = std::fs::remove_file(&po);
+    let _ = std::fs::remove_file(&pe);
+    Ok(Output { status: res?, stdout, stderr })
 }
 
 /// `%SystemRoot%\System32\wsl.exe -d <distro> -e <argv...>` (Windows).
@@ -180,6 +220,8 @@ impl WslRunner for LocalRunner {
 /// Facts about the distro relevant to installing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
+    /// `uname -s`: `Linux`, `Darwin`, ... (empty from an older probe).
+    pub os: String,
     /// `uname -m`: `x86_64`, `aarch64`, ...
     pub arch: String,
     pub home: String,
@@ -226,6 +268,7 @@ const PROBE_SCRIPT: &str = r#"set -u
 root="${1:-}"; build="$2"
 [ -n "$root" ] || root="$HOME/.ferrum-server"
 printf 'root=%s\n' "$root"
+printf 'os=%s\n' "$(uname -s)"
 printf 'arch=%s\n' "$(uname -m)"
 printf 'home=%s\n' "$HOME"
 if ls /lib/ld-musl-* >/dev/null 2>&1; then printf 'libc=musl\n'; else printf 'libc=glibc\n'; fi
@@ -252,8 +295,12 @@ trap 'rm -f "$t"' EXIT
 cat > "$t"
 got=$(wc -c < "$t" | tr -d ' ')
 [ "$got" = "$size" ] || { echo "size mismatch: got $got, expected $size" >&2; exit 3; }
-if command -v sha256sum >/dev/null 2>&1; then
-  h=$(sha256sum "$t" | cut -d' ' -f1)
+h=
+if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum "$t" | cut -d' ' -f1)
+elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 "$t" | cut -d' ' -f1)
+elif command -v openssl >/dev/null 2>&1; then h=$(openssl dgst -sha256 -r "$t" | cut -d' ' -f1)
+fi
+if [ -n "$h" ]; then
   [ "$h" = "$hash" ] || { echo "hash mismatch" >&2; exit 4; }
   echo "verified=sha256"
 else
@@ -444,6 +491,17 @@ pub fn launcher_path_hint(root: &str) -> String {
     format!("To open folders from a WSL shell with `ferrum .`, add {bin} to your PATH, for example: echo '{line}' >> ~/.profile")
 }
 
+/// The outcome of [`Installer::ensure_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// Absolute path of the server binary on the remote host.
+    pub path: String,
+    /// The binary was streamed over (false: this exact build was already there).
+    pub uploaded: bool,
+    /// How the remote side checked it: `sha256` / `size`.
+    pub verified: Option<String>,
+}
+
 pub struct Installer<'a, R: WslRunner> {
     pub runner: &'a R,
     pub distro: String,
@@ -510,6 +568,7 @@ impl<'a, R: WslRunner> Installer<'a, R> {
         let installed = (kv(&out, "installed").as_deref() == Some("1"))
             .then(|| (kv(&out, "size").and_then(|s| s.parse().ok()).unwrap_or(0), kv(&out, "sha256")));
         Ok(Probe {
+            os: kv(&out, "os").unwrap_or_default(),
             arch: kv(&out, "arch").unwrap_or_default(),
             home: kv(&out, "home").unwrap_or_default(),
             libc: kv(&out, "libc").unwrap_or_default(),
@@ -520,9 +579,23 @@ impl<'a, R: WslRunner> Installer<'a, R> {
 
     /// Make sure `bin` is installed; returns the absolute Linux path of the server binary.
     pub fn ensure(&self, version: &str, bin: &[u8]) -> Result<String, InstallError> {
+        self.ensure_detailed(version, bin).map(|i| i.path)
+    }
+
+    /// [`Installer::ensure`] with what happened: uploaded or already there, and how the
+    /// upload was verified on the remote side (`sha256`, or `size` where the host has no
+    /// SHA-256 tool).
+    pub fn ensure_detailed(&self, version: &str, bin: &[u8]) -> Result<Installed, InstallError> {
+        let build = build_id(version, bin);
+        let p = self.probe(&build)?;
+        self.ensure_probed(version, bin, &p)
+    }
+
+    /// [`Installer::ensure_detailed`] with a probe the caller already made for this build.
+    pub fn ensure_probed(&self, version: &str, bin: &[u8], p: &Probe) -> Result<Installed, InstallError> {
         let build = build_id(version, bin);
         let hash = sha256_hex(bin);
-        let p = self.probe(&build)?;
+        let p = p.clone();
         if let Some((barch, dynamic)) = elf_info(bin) {
             if barch != p.arch {
                 return Err(InstallError::WrongArch { binary: barch.into(), distro: p.arch });
@@ -536,7 +609,7 @@ impl<'a, R: WslRunner> Installer<'a, R> {
             && *size == bin.len() as u64
             && sum.as_deref().is_none_or(|s| s == hash)
         {
-            return Ok(path);
+            return Ok(Installed { path, uploaded: false, verified: sum.as_ref().map(|_| "sha256".to_string()) });
         }
         let root = self.root.clone().unwrap_or_default();
         let size = bin.len().to_string();
@@ -549,7 +622,7 @@ impl<'a, R: WslRunner> Installer<'a, R> {
             return Err(InstallError::Failed(format!("install failed ({}): {}", o.status, decode_wsl_output(&o.stderr).trim())));
         }
         match kv(&out, "installed") {
-            Some(p) => Ok(p),
+            Some(p) => Ok(Installed { path: p, uploaded: true, verified: kv(&out, "verified") }),
             None => Err(InstallError::Failed(format!("install script said: {out}"))),
         }
     }

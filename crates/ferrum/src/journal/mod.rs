@@ -129,7 +129,7 @@ pub fn dir_key_for_remote(key: &str) -> String {
 
 /// A header `path` that names a remote file (`wsl+Ubuntu:/..` / `test+name:/..`).
 pub fn is_remote_key(path: &str) -> bool {
-    (path.starts_with("wsl+") || path.starts_with("test+")) && path.contains(":/")
+    ["wsl+", "test+", "ssh-remote+", "attached-container+"].iter().any(|p| path.starts_with(p)) && path.contains(":/")
 }
 
 /// The directory a journal must live in, from its own header: untitled documents by
@@ -329,8 +329,7 @@ pub struct Leftover {
 
 /// The distro / host label of a remote key (`wsl+Ubuntu:/a` -> `WSL: Ubuntu`).
 pub fn remote_key_label(key: &str) -> String {
-    let host = key.strip_prefix("wsl+").or_else(|| key.strip_prefix("test+")).and_then(|r| r.split(':').next()).unwrap_or(key);
-    format!("WSL: {host}")
+    crate::host::Authority::label_of_prefix(key.split(':').next().unwrap_or(key))
 }
 
 /// Does the remote key `key` belong to the host with key prefix `prefix` (`wsl+Ubuntu`)? The
