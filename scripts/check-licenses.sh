@@ -9,6 +9,9 @@
 #
 # A crate passes when its SPDX expression can be satisfied with the allowed licences ("A
 # OR B": one side; "A AND B": both; "A WITH exception": A; the legacy "A/B" is "A OR B").
+# Bundled assets (fonts) are listed in the allow-list's [assets] section with their licence
+# and licence file; the check fails when a file or its licence file is missing, or when a
+# font file in a listed directory is not listed.
 # A crate with no licence field (only a licence file) fails until it is listed. Prints the
 # failing crates and exits 1 if there is any; never changes a crate. Needs cargo and
 # python3; reads Cargo.lock as is (--locked). FERRUM_LICENSES_ALLOWED names another allow-list file.
@@ -22,7 +25,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -p) [ $# -ge 2 ] || { echo "-p needs a package" >&2; exit 2; }; ROOTS+=("$2"); shift 2;;
     --list) LIST=1; shift;;
-    -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -36,9 +39,15 @@ import json, re, sys
 
 meta_path, allowed_path, list_all, roots = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4:]
 allowed = {}  # licence -> rank (its line in the file): "A OR B" reports the better ranked side
+assets = []   # (path, licence, licence file) from the [assets] section
+section = "crates"
 for line in open(allowed_path, encoding="utf-8"):
     line = line.split("#", 1)[0].strip()
-    if line and line not in allowed:
+    if line == "[assets]":
+        section = "assets"
+    elif section == "assets" and line:
+        assets.append(tuple(line.split()))
+    elif line and line not in allowed:
         allowed[line] = len(allowed)
 meta = json.load(open(meta_path, encoding="utf-8"))
 pkgs = {p["id"]: p for p in meta["packages"]}
@@ -160,10 +169,42 @@ print("%d third-party %s checked against %s" % (checked, scope, allowed_path))
 for g in sorted(used):
     names = sorted(set(used[g]))
     print("  %-34s %4d  %s" % (g, len(names), ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")))
+# Bundled assets: each listed file and its licence file exist, the licence file is the
+# licence named, and no font file in a listed directory is missing from the list.
+import os
+repo = os.path.dirname(os.path.abspath(allowed_path)) + "/.."
+asset_failed = []
+LICENCE_TEXT = {"OFL-1.1": "SIL OPEN FONT LICENSE Version 1.1"}
+listed = set()
+for entry in assets:
+    if len(entry) != 3:
+        asset_failed.append("malformed [assets] line: %s" % " ".join(entry))
+        continue
+    path, lic, lic_file = entry
+    listed.add(os.path.normpath(path))
+    if not os.path.isfile(os.path.join(repo, path)):
+        asset_failed.append("%s: listed but missing" % path)
+    lf = os.path.join(repo, lic_file)
+    if not os.path.isfile(lf):
+        asset_failed.append("%s: licence file %s missing" % (path, lic_file))
+    elif lic in LICENCE_TEXT and LICENCE_TEXT[lic] not in open(lf, encoding="utf-8", errors="replace").read():
+        asset_failed.append("%s: %s is not the %s text" % (path, lic_file, lic))
+for d in sorted({os.path.dirname(p) for p in listed}):
+    for f in sorted(os.listdir(os.path.join(repo, d))):
+        rel = os.path.normpath(os.path.join(d, f))
+        if f.lower().endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2")) and rel not in listed:
+            asset_failed.append("%s: bundled but not listed under [assets]" % rel)
+print("%d bundled asset(s) checked: %s" % (len(assets), ", ".join(sorted({e[1] for e in assets if len(e) == 3})) or "none"))
+if asset_failed:
+    print("%d asset problem(s):" % len(asset_failed))
+    for f in asset_failed:
+        print("  " + f)
 if failed:
     print("%d crate(s) outside the allowed licences:" % len(failed))
     for f in failed:
         print("  " + f)
+    sys.exit(1)
+if asset_failed:
     sys.exit(1)
 print("all allowed")
 PY

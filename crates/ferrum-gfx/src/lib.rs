@@ -12,6 +12,7 @@ mod backend;
 mod clipboard;
 pub mod clipimage;
 mod draw;
+pub mod fonts;
 pub mod geometry;
 mod headless;
 pub mod input;

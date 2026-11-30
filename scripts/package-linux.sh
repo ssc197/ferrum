@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux packages for Ferrum, written to <repo>/dist:
-#   ferrum-<version>-x86_64.tar.gz   binary + desktop file + icons + README + install.sh (per-user, ~/.local)
+#   ferrum-<version>-x86_64.tar.gz   binary + desktop file + icons + README + licenses/ + install.sh (per-user, ~/.local)
 #   ferrum_<version>_amd64.deb       built with dpkg-deb (nothing else needed on Ubuntu / Debian)
 #   .rpm                             only when `rpmbuild` exists (it is skipped with a note otherwise)
 #   AppImage                         never built here: needs `appimagetool`
@@ -110,6 +110,9 @@ mkdir -p "$T"
 cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/README.txt" "$T/"
 cp -r "$ICONS" "$T/icons"
 cp "$REPO/packaging/guides/INSTALL.md" "$T/INSTALL.md"
+# The fonts compiled into the binary are OFL-1.1: their licences travel with it.
+mkdir -p "$T/licenses"
+cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$T/licenses/"
 cat > "$T/install.sh" <<'EOF'
 #!/bin/sh
 # Per-user install of Ferrum into ~/.local (no root). Usage: ./install.sh [--uninstall]
@@ -189,8 +192,15 @@ for s in "$ICONS"/*; do
 done
 install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
+install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
 Ferrum $VERSION. MIT licence (see the source repository).
+
+Bundled fonts (compiled into the binary), SIL Open Font License 1.1:
+  Inter (InterVariable.ttf), Copyright (c) 2016 The Inter Project Authors
+    licence: /usr/share/doc/ferrum/OFL-Inter.txt
+  JetBrains Mono (Regular, Italic, Bold, Bold Italic), Copyright 2020 The JetBrains Mono
+    Project Authors; licence: /usr/share/doc/ferrum/OFL-JetBrainsMono.txt
 EOF
 SIZE_KB="$(du -sk "$D" | cut -f1)"
 cat > "$D/DEBIAN/control" <<EOF

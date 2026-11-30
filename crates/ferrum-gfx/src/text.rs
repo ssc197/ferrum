@@ -67,8 +67,9 @@ pub struct TextConfig {
 impl Default for TextConfig {
     fn default() -> Self {
         Self {
-            mono_family: "Cascadia Code, Cascadia Mono, JetBrains Mono, Fira Code, Hack, DejaVu Sans Mono, Ubuntu Mono, Liberation Mono, Noto Sans Mono, monospace".into(),
-            ui_family: "Segoe UI, Ubuntu, Cantarell, Noto Sans, DejaVu Sans, Liberation Sans, sans-serif".into(),
+            // The bundled fonts first (`crate::fonts`): the same look on every machine.
+            mono_family: "JetBrains Mono, Cascadia Code, Cascadia Mono, Fira Code, Hack, DejaVu Sans Mono, Ubuntu Mono, Liberation Mono, Noto Sans Mono, monospace".into(),
+            ui_family: "Inter, Segoe UI, Ubuntu, Cantarell, Noto Sans, sans-serif".into(),
             mono_ligatures: false,
             hinting: true,
             line_cache_capacity: 4096,
@@ -389,7 +390,8 @@ pub struct TextStats {
 }
 
 impl TextSystem {
-    /// Create with system fonts (metadata scan only; face data is loaded on demand).
+    /// Create with the system fonts and the bundled ones (metadata scan only; face data is
+    /// loaded on demand).
     pub fn new(config: TextConfig) -> Self {
         Self::with_font_system(load_font_system(), config)
     }
@@ -1026,11 +1028,14 @@ fn generic_from_list(list: &str) -> Option<GenericFamily> {
 }
 
 fn family_installed(fs: &FontSystem, name: &str) -> Option<String> {
-    fs.db()
-        .faces()
-        .flat_map(|f| f.families.iter())
-        .find(|(fam, _)| fam.eq_ignore_ascii_case(name))
-        .map(|(fam, _)| fam.clone())
+    let find = |name: &str| {
+        fs.db()
+            .faces()
+            .flat_map(|f| f.families.iter())
+            .find(|(fam, _)| fam.eq_ignore_ascii_case(name))
+            .map(|(fam, _)| fam.clone())
+    };
+    find(name).or_else(|| crate::fonts::alias(name).and_then(find))
 }
 
 /// First installed family from a comma-separated list; else any monospaced face (for mono).
@@ -1063,10 +1068,12 @@ fn resolve_family(fs: &FontSystem, list: &str, want_mono: bool) -> Option<String
     None
 }
 
-/// Build the font database. Only metadata is parsed; data is mmapped on first use.
+/// Build the font database: the system fonts plus the bundled ones (`crate::fonts`). Only
+/// metadata is parsed; system font data is mmapped on first use, bundled data is already
+/// in the binary.
 pub(crate) fn load_font_system() -> FontSystem {
     let t = std::time::Instant::now();
-    let fs = FontSystem::new();
+    let fs = FontSystem::new_with_fonts(crate::fonts::sources());
     log::debug!("font db: {} faces in {:?}", fs.db().len(), t.elapsed());
     fs
 }
@@ -1182,6 +1189,59 @@ mod tests {
             &[(2..3, TextStyle::default()), (50..60, TextStyle::default())],
         );
         let _ = t.shape_line("", FontId::UI, 14.0, &[]);
+    }
+
+    /// A text system that knows only the bundled faces (a machine with no fonts installed).
+    fn bundled_only() -> TextSystem {
+        let mut db = fontdb::Database::new();
+        for s in crate::fonts::sources() {
+            db.load_font_source(s);
+        }
+        TextSystem::with_font_system(FontSystem::new_with_locale_and_db("en-US".into(), db), TextConfig::default())
+    }
+
+    #[test]
+    fn bundled_fonts_resolve_with_no_system_fonts() {
+        let t = bundled_only();
+        assert_eq!(t.resolved_family(FontId::MONO), Some("JetBrains Mono"));
+        assert_eq!(t.resolved_family(FontId::UI), Some(crate::fonts::UI_FAMILY_VARIABLE));
+        assert!(t.has_family("JetBrains Mono") && t.has_family("Inter"));
+    }
+
+    #[test]
+    fn default_families_prefer_the_bundled_fonts() {
+        let c = TextConfig::default();
+        assert!(c.ui_family.starts_with("Inter,"), "{}", c.ui_family);
+        assert!(c.mono_family.starts_with("JetBrains Mono,"), "{}", c.mono_family);
+        // The system default text system resolves them too (bundled fonts are always loaded).
+        let t = ts();
+        assert_eq!(t.resolved_family(FontId::MONO), Some("JetBrains Mono"));
+        assert!(t.resolved_family(FontId::UI).is_some_and(|f| f.starts_with("Inter")), "{:?}", t.resolved_family(FontId::UI));
+    }
+
+    #[test]
+    fn inter_semibold_shapes_wider_than_regular() {
+        let mut t = bundled_only();
+        let regular = t.font(&FontSpec { weight: 400, ..FontSpec::new("Inter") });
+        let semibold = t.font(&FontSpec { weight: 600, ..FontSpec::new("Inter") });
+        assert_ne!(regular, semibold);
+        assert_eq!(t.resolved_family(semibold), Some(crate::fonts::UI_FAMILY_VARIABLE));
+        let text = "Explorer Settings Welcome";
+        let a = t.shape_line(text, regular, 13.0, &[]).width();
+        let b = t.shape_line(text, semibold, 13.0, &[]).width();
+        assert!(b > a + 1.0, "600 ({b}) must be wider than 400 ({a})");
+    }
+
+    #[test]
+    fn jetbrains_mono_has_real_bold_and_italic_faces() {
+        let t = bundled_only();
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (id, _, flags) = t.query_face(FontId::MONO, bold, italic).expect("face");
+            let face = t.fs.db().face(id).expect("face info");
+            assert_eq!(face.families[0].0, "JetBrains Mono");
+            assert_eq!(face.weight.0 >= 700, bold, "{bold} {italic}: weight {}", face.weight.0);
+            assert!(!flags.contains(CacheKeyFlags::FAKE_ITALIC), "{bold} {italic}: real italic face");
+        }
     }
 
     #[test]
