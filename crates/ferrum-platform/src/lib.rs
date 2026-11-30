@@ -12,13 +12,15 @@
 //!   containment with Job Objects), [`open`] (open a URL / folder in the OS), `console`
 //!   (Windows: attach to the parent console), [`dialog`] (system file / folder dialogs on
 //!   their own thread: Windows common item dialog, XDG portal / zenity / kdialog, the
-//!   Windows picker under WSL; pure path / output logic tested everywhere). On Unix they keep the exact behaviour the
+//!   Windows picker under WSL; pure path / output logic tested everywhere), [`net`] (interface
+//!   addresses: `getifaddrs` / `GetAdaptersAddresses`; their classification is pure). On Unix they keep the exact behaviour the
 //!   crates had before this layer existed.
 
 pub mod cli;
 pub mod dialog;
 pub mod fsid;
 pub mod fsx;
+pub mod net;
 pub mod open;
 pub mod paths;
 pub mod private;
