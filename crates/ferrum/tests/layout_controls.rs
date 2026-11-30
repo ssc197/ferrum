@@ -88,9 +88,9 @@ fn first_start_hides_the_chat_and_the_controls_toggle_each_part() {
     // right edge, centred in the 38 px title bar; the Chat button (26 high) 12 px left of them
     let title = start["layout"]["title"].clone();
     let (tw, th) = (title[2].as_f64().unwrap(), title[3].as_f64().unwrap());
-    for k in 1..4 {
-        assert_eq!((c[k].1[2], c[k].1[3]), (22.0, 22.0), "{:?}", c[k]);
-        assert_eq!(c[k].1[1], ((th - 22.0) / 2.0).round(), "{:?}", c[k]);
+    for b in &c[1..4] {
+        assert_eq!((b.1[2], b.1[3]), (22.0, 22.0), "{b:?}");
+        assert_eq!(b.1[1], ((th - 22.0) / 2.0).round(), "{b:?}");
     }
     assert_eq!(c[3].1[0] + 22.0, tw - 12.0, "{c:?}");
     assert_eq!(c[2].1[0] + 22.0 + 10.0, c[3].1[0], "{c:?}");
