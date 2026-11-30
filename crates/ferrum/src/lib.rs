@@ -8,6 +8,7 @@ pub mod agent;
 pub mod app;
 pub mod brand;
 pub mod clock;
+pub mod collab;
 pub mod applog;
 pub mod commands;
 pub mod dialogs;

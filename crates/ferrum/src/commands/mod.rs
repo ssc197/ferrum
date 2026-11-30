@@ -117,6 +117,7 @@ impl CommandRegistry {
         workbench_cmds::register(&mut r);
         editor_cmds::register(&mut r);
         crate::terminal::register_commands(&mut r);
+        crate::collab::commands::register(&mut r);
         r
     }
 

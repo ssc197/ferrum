@@ -46,6 +46,10 @@ pub enum Authority {
     /// A container name / id and the `docker exec -u` user (`None`: the image's default).
     Container { name: String, user: Option<String> },
     Test(String),
+    /// A collaboration guest window: the hosting Ferrum process
+    /// serves it over the secure transport (`collab+<session>`, the session id in lower-case
+    /// hex). Never parsed from a command line: `--join <link>` makes it.
+    Collab(String),
 }
 
 impl Authority {
@@ -78,6 +82,9 @@ impl Authority {
         match self {
             Authority::Ssh(h) => format!("SSH: {h}"),
             Authority::Container { name, .. } => format!("Container: {name}"),
+            // `Collaboration: <host name>` once the host's name is known.
+            Authority::Collab(_) if name.is_empty() => "Collaboration".into(),
+            Authority::Collab(_) => format!("Collaboration: {name}"),
             Authority::Wsl(_) | Authority::Test(_) => {
                 if name.is_empty() {
                     "WSL".into()
@@ -252,6 +259,17 @@ impl Host {
         self.remote().map_or(0, |r| r.generation)
     }
 
+    /// A collaboration guest window.
+    pub fn is_collab(&self) -> bool {
+        self.remote().is_some_and(RemoteHost::is_collab)
+    }
+
+    /// The short form of the label for the explorer's root row: `Collaboration` in a guest
+    /// window (`PROJ [COLLABORATION]`), else the label.
+    pub fn short_label(&self) -> String {
+        if self.is_collab() { "Collaboration".into() } else { self.label() }
+    }
+
     /// Prefix of trust / recent-folder keys (`wsl+Ubuntu`), `None` locally.
     pub fn key_prefix(&self) -> Option<String> {
         self.remote().map(RemoteHost::key_prefix)
@@ -266,6 +284,7 @@ impl RemoteHost {
             Authority::Ssh(h) => h.clone(),
             Authority::Container { name, .. } => name.clone(),
             Authority::Test(n) => n.clone(),
+            Authority::Collab(_) => String::new(),
         };
         RemoteHost {
             authority,
@@ -293,6 +312,7 @@ impl RemoteHost {
     pub fn distro_or_default(&self) -> String {
         match &self.authority {
             Authority::Container { name, .. } => format!("container {name}"),
+            Authority::Collab(_) => "the host's window".into(),
             _ if self.distro.is_empty() => "the default distribution".into(),
             _ => self.distro.clone(),
         }
@@ -313,7 +333,13 @@ impl RemoteHost {
             Authority::Wsl(_) => format!("wsl+{}", self.distro),
             Authority::Ssh(h) => format!("ssh-remote+{h}"),
             Authority::Container { name, .. } => format!("attached-container+{}", ferrum_remote::launcher::hex_encode(name)),
+            Authority::Collab(s) => format!("collab+{s}"),
         }
+    }
+
+    /// A collaboration guest window.
+    pub fn is_collab(&self) -> bool {
+        matches!(self.authority, Authority::Collab(_))
     }
 
     /// `wsl+Ubuntu:/home/me/proj` (`ferrum_remote::path::remote_key`'s encoding).
@@ -393,6 +419,12 @@ pub fn start(host: &mut RemoteHost, waker: &Waker, test_mode: bool) {
                 log::error!("remote: cannot start the bootstrap thread: {e}");
             }
         }
+        // A guest window dials instead of launching (`crate::collab::guest`): the join
+        // runs on its own thread and hands over a connection over the secure stream.
+        Authority::Collab(_) => {
+            host.boot = None;
+            host.phase = Phase::Connecting;
+        }
     }
 }
 
@@ -459,6 +491,8 @@ fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker)
 /// something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut changed = false;
+    // A guest window's join (dial, handshake, the host's decision).
+    changed |= crate::collab::guest::poll_join(wb, cx);
     // Bootstrap progress.
     let boot: Vec<Boot> = match wb.host.remote() {
         Some(r) => r.boot.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default(),
@@ -549,13 +583,20 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
     // continue; changed -> the external-change / conflict flow; gone -> marked deleted).
     let ident = crate::docs::RemoteIdent { prefix: r.key_prefix(), label: r.label() };
     let generation = r.generation;
-    wb.docs.attach_remote(&conn, generation, ident);
+    if r.is_collab() {
+        // A guest window: documents come through the collaboration channel.
+        crate::collab::guest::connected(wb, &conn, ident);
+    } else {
+        wb.docs.attach_remote(&conn, generation, ident);
+    }
     wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
     wb.toasts.dismiss_key(ui::TOAST_SAVE_OFFLINE);
     if was_reconnect {
         wb.notify(Level::Info, &format!("Reconnected to {}.", wb.host.label()));
     }
-    crate::journal::ui::open_remote_recoveries(wb, _cx);
+    if !wb.host.is_collab() {
+        crate::journal::ui::open_remote_recoveries(wb, _cx);
+    }
 }
 
 fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
@@ -580,7 +621,11 @@ fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
         }
     }
     log::warn!("remote: disconnected from {label}: {reason}");
-    ui::show_disconnected(wb, &label);
+    if wb.host.is_collab() {
+        crate::collab::guest::disconnected(wb, &reason);
+    } else {
+        ui::show_disconnected(wb, &label);
+    }
     wb.update_builtin_status();
     cx.request_redraw();
 }
@@ -657,6 +702,10 @@ fn maybe_open_folder(wb: &mut Workbench, cx: &mut Cx) {
 /// Ask the server for the workspace settings layer of the open remote folder.
 pub fn request_settings(wb: &mut Workbench) {
     let Some(r) = wb.host.remote_mut() else { return };
+    // A guest window never applies the host folder's workspace settings.
+    if r.is_collab() {
+        return;
+    }
     let (Some(conn), Some(root)) = (r.conn.clone().filter(|_| r.phase == Phase::Connected), r.folder.clone()) else { return };
     let id = conn.next_id();
     r.pending.insert(id, Pending::Settings);

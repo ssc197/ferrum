@@ -253,6 +253,7 @@ impl Workbench {
                     let t = format!("Search files{} · Commands{}", key("workbench.action.quickOpen"), key("workbench.action.showCommands"));
                     return Some(Target::new(r, t, Place::Below));
                 }
+                Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
                 Hit::TitleChat => {
                     let n = crate::agent::attention_count(self);
                     let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");

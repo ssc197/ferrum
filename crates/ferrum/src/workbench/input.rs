@@ -38,6 +38,11 @@ impl Workbench {
                 self.on_wake(cx);
                 return;
             }
+            // The collaboration popover holds keyboard focus while it is open.
+            _ if self.modal.is_none() && self.quick.is_none() && crate::collab::ui::popover_event(self, &ev, cx) => {
+                self.after_event(cx);
+                return;
+            }
             Event::Timer(id) => {
                 self.on_timer(*id, cx);
                 self.flush_doc_events();
@@ -178,6 +183,8 @@ impl Workbench {
 
     fn after_event(&mut self, cx: &mut Cx) {
         crate::lsp::after_event(self, cx);
+        // Shared documents send what this turn changed.
+        crate::collab::end_of_turn(self);
         self.flush_doc_events();
         // The dialog on screen is about a document that was closed meanwhile: cancel it.
         if self.modal.as_ref().is_some_and(|m| m.doc.is_some_and(|d| self.docs.get(d).is_none())) {
@@ -862,6 +869,11 @@ impl Workbench {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "workbench.action.quickOpen", &Value::Null);
                         cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleShare) => {
+                        self.tooltip_hide(cx, true);
+                        crate::collab::ui::share_clicked(self, cx);
                         return;
                     }
                     Some(Hit::TitleChat) => {

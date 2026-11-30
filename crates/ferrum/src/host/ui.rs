@@ -54,6 +54,13 @@ pub fn decorate_status(wb: &mut Workbench) {
             ("Open in WSL".to_string(), format!("This folder is in the WSL distribution '{d}': click to reopen it in WSL"))
         }
         Host::Local => (String::new(), "Open a Remote Window".to_string()),
+        // A collaboration guest window.
+        Host::Remote(r) if r.is_collab() => match &r.phase {
+            Phase::Connected => (r.label(), format!("Joined {}'s collaboration session", r.distro)),
+            Phase::Disconnected(why) => ("Disconnected from collaboration session".into(), format!("The connection was lost: {why}.")),
+            Phase::Failed(why) => ("Collaboration: not connected".into(), why.clone()),
+            _ => ("Joining…".into(), "Joining the collaboration session".into()),
+        },
         Host::Remote(r) => match &r.phase {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
             Phase::Opening | Phase::Connecting => ("Opening Remote…".into(), format!("Connecting to {}", r.label())),

@@ -366,6 +366,7 @@ impl Workbench {
         if let Some(menu) = self.context_menu.as_mut() {
             menu.paint(scene, cx, full, &th, &m);
         }
+        crate::collab::ui::paint_popover(self, scene, cx);
         if let Some(q) = self.quick.as_mut() {
             q.paint(scene, cx, full, l.titlebar.bottom() + m.px(6.0), &th, &m);
         }
@@ -424,6 +425,12 @@ impl Workbench {
             None => ch,
         };
         out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
+        // The Share button, 8 px left of Chat.
+        if crate::collab::ui::share_visible(self) {
+            let sw = crate::collab::ui::share_width(self);
+            let x = (right - cw).round() - m.px(8.0) - sw;
+            out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
+        }
         out.reverse();
         out
     }
@@ -510,7 +517,9 @@ impl Workbench {
         let subtle = th.text_subtle;
         for (r, hit) in &controls {
             let hovered = self.hover == Some(*hit);
-            if *hit == Hit::TitleChat {
+            if *hit == Hit::TitleShare {
+                crate::collab::ui::paint_share(self, scene, cx, *r, hovered);
+            } else if *hit == Hit::TitleChat {
                 let shown = self.aux.visible;
                 if shown {
                     scene.fill_rounded(*r, m.px(8.0), th.surface_active);

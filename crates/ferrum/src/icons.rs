@@ -63,6 +63,10 @@ pub enum Icon {
     LayoutSidebarLeft(bool),
     LayoutPanel(bool),
     LayoutSidebarRight(bool),
+    /// A person (`status.collab.participants`; codicon `person`).
+    Person,
+    /// A person with a plus.
+    LiveShare,
 }
 
 /// Draw `icon` centered in `r` with stroke color `c`. `s` is the nominal icon size (px).
@@ -73,6 +77,21 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
     let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
     let lw = (s / 14.0).clamp(1.0, 2.2);
     match icon {
+        Icon::Person | Icon::LiveShare => {
+            // Head and shoulders; the share form shifts left and adds a plus.
+            let dx = if icon == Icon::LiveShare { -0.12 } else { 0.0 };
+            let hr = 0.15 * s;
+            scene.border(Rect::new(cx + dx * s - hr, cy - 0.32 * s, hr * 2.0, hr * 2.0), lw, hr, c);
+            scene.line(p(dx - 0.3, 0.36), p(dx - 0.26, 0.16), lw, c);
+            scene.line(p(dx - 0.26, 0.16), p(dx - 0.12, 0.04), lw, c);
+            scene.line(p(dx - 0.12, 0.04), p(dx + 0.12, 0.04), lw, c);
+            scene.line(p(dx + 0.12, 0.04), p(dx + 0.26, 0.16), lw, c);
+            scene.line(p(dx + 0.26, 0.16), p(dx + 0.3, 0.36), lw, c);
+            if icon == Icon::LiveShare {
+                scene.line(p(0.34, -0.24), p(0.34, 0.04), lw, c);
+                scene.line(p(0.2, -0.1), p(0.48, -0.1), lw, c);
+            }
+        }
         Icon::Files => {
             // Back page + front page with folded corner.
             scene.border(

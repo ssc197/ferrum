@@ -157,6 +157,9 @@ pub struct Document {
     /// View: Toggle Word Wrap (Alt+Z) for this file, over `editor.wordWrap` (VS Code keeps
     /// it per file for the session; never written to settings).
     pub wrap_override: Option<bool>,
+    /// A collaboration guest's document (`crate::collab::docs`): the host's text, never
+    /// journaled, saved or prompted for on the guest.
+    pub collab: bool,
 }
 
 /// Length (UTF-8 bytes) and 128-bit hash of a document's text.
@@ -231,6 +234,7 @@ impl Document {
     pub fn is_dirty(&self) -> bool {
         self.load == LoadState::Ready
             && self.virtual_name.is_none()
+            && !self.collab
             && if self.untitled.is_some() { !self.buffer.is_empty() } else { self.buffer.is_dirty() }
     }
 
@@ -550,6 +554,9 @@ pub enum StoreEvent {
     /// The remote file behind an open document is gone (stat after a watcher event or a
     /// reconnect): the buffer stays, marked deleted.
     RemoteDeleted(DocId),
+    /// A collaboration guest's document received the host's edits (already applied to the
+    /// buffer): views, syntax and the other observers follow, as for an edit by a tool.
+    CollabEdited { doc: DocId, edits: Vec<TextEdit> },
 }
 
 impl StoreEvent {
@@ -575,7 +582,8 @@ impl StoreEvent {
             | StoreEvent::SavedElsewhere { doc, .. }
             | StoreEvent::Recovered { doc, .. }
             | StoreEvent::Duplicate { doc, .. }
-            | StoreEvent::Rebound { doc, .. } => *doc,
+            | StoreEvent::Rebound { doc, .. }
+            | StoreEvent::CollabEdited { doc, .. } => *doc,
         }
     }
 }
@@ -682,6 +690,9 @@ pub struct DocStore {
     remote: Option<RemoteBackend>,
     /// The window's remote host (kept while disconnected: journal keys, messages).
     pub remote_ident: Option<RemoteIdent>,
+    /// A collaboration guest window's documents (`crate::collab::docs`), instead of
+    /// [`RemoteBackend`].
+    pub collab: Option<crate::collab::docs::CollabBackend>,
     /// Remote documents whose load failed because the link was down: loaded again when a
     /// backend is attached.
     retry_load: HashSet<DocId>,
@@ -928,6 +939,7 @@ impl DocStore {
             by_remote: HashMap::new(),
             remote: None,
             remote_ident: None,
+            collab: None,
             retry_load: HashSet::new(),
             first_load: HashSet::new(),
             resource_results: HashMap::new(),
@@ -1016,6 +1028,7 @@ impl DocStore {
                 disk_text: None,
                 path_gen: 0,
                 wrap_override: None,
+                collab: false,
             },
         );
         id
@@ -1781,6 +1794,9 @@ impl DocStore {
     pub fn poll(&mut self) -> Vec<StoreEvent> {
         let mut out = std::mem::take(&mut self.deferred);
         self.poll_remote(&mut out);
+        if let Some(c) = self.collab.as_mut() {
+            c.poll(&mut self.docs, self.tab_width, &mut out);
+        }
         for (id, why) in std::mem::take(&mut self.revert_failed) {
             out.push(StoreEvent::RevertFailed(id, why));
         }
@@ -2200,6 +2216,9 @@ impl DocStore {
 
     /// Drop a document (no views left).
     pub fn close(&mut self, id: DocId) {
+        if let Some(c) = self.collab.as_mut() {
+            c.close(id);
+        }
         if let Some(d) = self.docs.remove(&id) {
             if let Some(p) = d.buffer.path()
                 && self.by_path.get(p) == Some(&id)
@@ -2430,6 +2449,9 @@ impl DocStore {
         if let Some(id) = self.by_remote(&path) {
             return id;
         }
+        if self.collab.is_some() {
+            return self.open_collab(&path);
+        }
         let mut b = Buffer::new();
         b.tab_width = self.tab_width;
         let id = self.new_doc(b, LoadState::Loading);
@@ -2443,6 +2465,36 @@ impl DocStore {
         self.first_load.insert(id);
         self.queue_load(id);
         id
+    }
+
+    /// A collaboration guest window: the document at the host's virtual `path`, loaded from
+    /// the host's snapshot (`crate::collab::docs`). Read-only until it is loaded, and for now
+    /// afterwards too.
+    fn open_collab(&mut self, path: &RemotePath) -> DocId {
+        let mut b = Buffer::new();
+        b.tab_width = self.tab_width;
+        let id = self.new_doc(b, LoadState::Loading);
+        if let Some(d) = self.docs.get_mut(&id) {
+            d.remote = Some(path.clone());
+            d.collab = true;
+            d.read_only = Some(crate::collab::docs::READ_ONLY.into());
+        }
+        self.by_remote.insert(path.clone(), id);
+        if let Some(c) = self.collab.as_mut() {
+            c.open(id, path);
+        }
+        id
+    }
+
+    /// Attach a collaboration guest's documents channel (the window joined a session).
+    pub fn attach_collab(&mut self, backend: crate::collab::docs::CollabBackend, ident: RemoteIdent) {
+        self.collab = Some(backend);
+        self.remote_ident = Some(ident);
+    }
+
+    /// The collaboration guest's documents as dump-state shows them.
+    pub fn collab_dump(&self) -> serde_json::Value {
+        self.collab.as_ref().map_or(serde_json::Value::Null, |c| c.dump(&self.docs))
     }
 
     /// Bind remote document `id` to `new` (canonical path, explorer move, Save As within

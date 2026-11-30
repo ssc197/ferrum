@@ -1465,6 +1465,7 @@ impl Workbench {
         out["journal"] = self.journal.dump(&self.docs);
         out["statusRects"] = Value::Object(status_rects);
         out["remote"] = crate::host::ui::dump(self);
+        out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
         out["titleBar"] = json!({
@@ -1476,7 +1477,7 @@ impl Workbench {
             },
             "titleText": self.title_paint.title_text,
             "controls": self.title_controls().iter().map(|(r, h)| json!({
-                "id": match h { Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "id": match h { Hit::TitleShare => "share", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),

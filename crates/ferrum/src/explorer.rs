@@ -368,7 +368,7 @@ impl Explorer {
             Some(w) => {
                 let n = w.root.file_name().unwrap_or_else(|| "/".into()).to_uppercase();
                 // VS Code: "PROJ [WSL: UBUNTU]".
-                let label = wb.host.label();
+                let label = wb.host.short_label();
                 if label.is_empty() { n } else { format!("{n} [{}]", label.to_uppercase()) }
             }
             None if wb.host.is_remote() => "NO FOLDER OPENED".into(),

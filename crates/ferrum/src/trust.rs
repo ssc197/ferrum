@@ -323,6 +323,10 @@ fn remote_folder(wb: &Workbench) -> Option<(String, crate::host::FolderFacts, Op
 
 /// The decision for the open remote folder (undecided until the server answered).
 pub fn decide_remote_folder(wb: &Workbench) -> Decision {
+    // A collaboration guest window is always restricted and never asks.
+    if wb.host.is_collab() {
+        return Decision::Untrusted;
+    }
     match remote_folder(wb) {
         Some((key, facts, refusal)) => match decide_key(&key, facts.ident) {
             Decision::Trusted if refusal.is_some() => Decision::Undecided,
@@ -735,6 +739,11 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
     u.retain(|x| !same_key(&x.path, path));
     write_lists(store, &t, &u)
 }
+
+/// Settings read from the user layer only, in every folder, trusted or not:
+/// 3.9: a workspace must not change who can reach the host or what is excluded).
+/// `crate::collab::setting` is how they are read.
+pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab."];
 
 /// Settings whose workspace (`.vscode/settings.json`) value is ignored while the folder is
 /// untrusted: anything that selects a program, its arguments / environment, a resource

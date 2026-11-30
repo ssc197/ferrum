@@ -413,6 +413,8 @@ pub enum Hit {
     CommandCenter,
     /// The title bar's Chat button (toggles the chat).
     TitleChat,
+    /// The title bar's Share button.
+    TitleShare,
     /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
     TitleLayout(u8),
     Activity(usize),
@@ -516,6 +518,8 @@ pub struct StartOptions {
     pub test_mode: bool,
     /// `--remote wsl+<distro> <path>` / `--folder-uri vscode-remote://...`.
     pub remote: Option<crate::host::launch::RemoteArg>,
+    /// `--join <link>`: join a collaboration session.
+    pub join: Option<String>,
     /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
     /// script, `FERRUM_EXIT_AFTER` (crash recovery: see `journal::Journal::for_run`).
     pub unattended: bool,
@@ -599,6 +603,8 @@ pub struct Workbench {
     pub headless: bool,
     /// File > New Window requests a headless (scripted) run recorded instead of opening.
     pub new_windows_requested: u32,
+    /// Real-time collaboration: the session this window hosts, or the one it joined.
+    pub collab: crate::collab::Collab,
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
@@ -780,6 +786,7 @@ impl Workbench {
             },
             headless: start.headless,
             new_windows_requested: 0,
+            collab: Default::default(),
             quit_requested: false,
             keep_journals_at_exit: false,
             test_hold_saves: false,
@@ -1449,6 +1456,7 @@ impl Workbench {
         // watcher events) and the remote commands' background answers.
         redraw |= crate::host::on_wake(self, cx);
         redraw |= crate::host::ui::on_wake(self);
+        redraw |= crate::collab::on_wake(self, cx);
         // File watcher -> tree, finder, git, settings, keybindings, open documents.
         // Their visible effects arrive through the pollers below (tree reloads, git
         // state, document reloads), not through the raw events.
@@ -1817,6 +1825,7 @@ impl Workbench {
                 }
             }
             StoreEvent::Recovered { doc, info } => crate::journal::ui::recovered(self, cx, doc, *info),
+            StoreEvent::CollabEdited { doc, edits } => self.notify_edit(doc, None, &edits, EditOrigin::Reload),
             StoreEvent::LoadFailed(id, e) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 log::warn!("{title}: {e}");

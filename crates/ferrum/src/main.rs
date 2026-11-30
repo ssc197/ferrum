@@ -54,6 +54,8 @@ fn main() {
     let mut paths = Vec::new();
     // `--new-window` (File > New Window): an empty window, no folder restored.
     let mut new_window = false;
+    // `--join <link>`: join a collaboration session.
+    let mut join: Option<String> = None;
     // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
     // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
     let (remote, rest) = match ferrum::host::launch::take_remote_args(std::env::args().skip(1).collect()) {
@@ -86,6 +88,7 @@ fn main() {
             "--no-render" => no_render = true,
             "--windowed" => windowed = true,
             "-n" | "--new-window" => new_window = true,
+            "--join" => join = Some(args.next().unwrap_or_else(|| usage())),
             "-h" | "--help" => usage(),
             "--" => paths.extend(args.by_ref()),
             _ => paths.push(a),
@@ -117,6 +120,7 @@ fn main() {
             // Test-only commands exist only in scripted test mode.
             test_mode: opts.script.is_some(),
             remote: remote.clone(),
+            join: join.clone(),
             unattended: true,
             model: None,
         };
@@ -149,10 +153,11 @@ fn main() {
         paths,
         headless: false,
         size: None,
-        restore_last: !windowed_script && !new_window,
+        restore_last: !windowed_script && !new_window && join.is_none(),
         // Test-only commands exist only in scripted test mode.
         test_mode: windowed_script,
         remote,
+        join,
         // A windowed script or a timed exit is not a user at a window (crash recovery).
         unattended: windowed_script || std::env::var_os("FERRUM_EXIT_AFTER").is_some(),
         model: None,
