@@ -759,6 +759,146 @@ record! {
     pub struct AgentGateUsed {}
 }
 
+// ---- collaboration (protocol 13, capability `collab`) -----------------
+//
+// Served by a hosting Ferrum process to its guests, never by `ferrum-server`. Two channels
+// per guest connection: the session channel (`OpenCollabSession`) and the documents channel
+// (`OpenCollabDocs`). Presence travels on the documents channel: it must arrive after the
+// ops it refers to, and order is guaranteed within a channel only. `generation` is the
+// per-guest, per-document sync generation ("gen" in the design text; `gen` is a reserved
+// word in Rust 2024): a message of an older generation is ignored by both sides.
+
+code_enum! {
+    /// A participant's role.
+    pub enum RoleW { Host = 0, ReadWrite = 1, ReadOnly = 2 }
+}
+record! {
+    /// One participant of the roster. `owner`: for an agent, the participant it acts for.
+    pub struct ParticipantW { id: u8, name: String, color: u8, role: RoleW, agent: bool, owner: Option<u8> }
+}
+record! {
+    /// Where a participant is: the active document (host `DocId` and its
+    /// virtual path), up to 64 selections as (anchor, head) char offsets in the sender's
+    /// version, and the viewport.
+    pub struct PresenceW { doc: Option<u32>, path: Option<RemotePath>, sels: Vec<(u64, u64)>, top_line: u32, lines: u32 }
+}
+record! { pub struct OpenCollabSession {} }
+record! { pub struct OpenCollabDocs {} }
+record! {
+    /// The whole roster, sent on every change. `you`: the receiver's participant id.
+    pub struct Roster { you: u8, host_name: String, folder_name: String, read_only_session: bool, participants: Vec<ParticipantW> }
+}
+record! { pub struct FocusRequested { from: u8 } }
+record! {
+    /// `reason`: 1 the host ended it, 2 the guest was removed, 3 the host closed its window.
+    pub struct SessionEnded { reason: u8 }
+}
+record! { pub struct Notice { code: u16, text: String } }
+record! { pub struct FocusRequest {} }
+record! { pub struct Leave {} }
+record! {
+    /// Guest: open the document at a virtual path (answered `DocOpened` + the snapshot, or
+    /// `DocOpenFailed`).
+    pub struct DocOpen { id: u64, path: RemotePath }
+}
+record! {
+    /// Guest: the snapshot of `generation` is loaded; `replica` is the guest buffer's.
+    pub struct DocReady { doc: u32, generation: u32, replica: u64 }
+}
+record! {
+    /// Guest: its new local wire ops (`ferrum_text::oplog::encode`, format 1) and the host
+    /// storage index it has integrated up to.
+    pub struct DocOps { doc: u32, generation: u32, ops: Vec<Bytes>, ack: u64 }
+}
+record! { pub struct DocAck { doc: u32, generation: u32, upto: u64 } }
+record! { pub struct DocSave { id: u64, doc: u32 } }
+record! {
+    /// Guest: please resynchronise (a merge error, a convergence mismatch, a gap).
+    pub struct DocResync { doc: u32, generation: u32 }
+}
+record! { pub struct DocClose { doc: u32 } }
+record! {
+    /// Guest, after a reconnect: its state (`replica`, the host index it integrated up to)
+    /// and every local op the host has not confirmed. The host continues from there or
+    /// answers `DocReset`. `replica` 0: the guest has no loaded state.
+    pub struct DocResume { doc: u32, generation: u32, replica: u64, upto: u64, ops: Vec<Bytes> }
+}
+record! { pub struct PresenceMine { presence: PresenceW } }
+record! {
+    /// Host: the document is open; the snapshot of `size` bytes follows.
+    pub struct DocOpened { id: u64, doc: u32, generation: u32, canonical: RemotePath, size: u64 }
+}
+record! {
+    /// `kind`: a [`code`] value (`NOT_FOUND` for anything the jail refuses).
+    pub struct DocOpenFailed { id: u64, kind: u16, message: String }
+}
+record! {
+    /// One chunk of the snapshot text (LF-only UTF-8, at most 256 KiB, split at char
+    /// boundaries).
+    pub struct DocSnap { doc: u32, generation: u32, data: String }
+}
+record! {
+    /// The end of a snapshot: the text's char count and `hash128` (high, low), the floor
+    /// (`(replica, seq)`), the document length at the floor, the graph ops since the floor
+    /// (encoded wire ops, storage order) and the host storage index the snapshot is at.
+    pub struct DocSnapEnd {
+        doc: u32,
+        generation: u32,
+        chars: u64,
+        hash: (u64, u64),
+        floor: Option<(u64, u64)>,
+        floor_chars: u64,
+        tail: Vec<Bytes>,
+        upto: u64,
+        eol: EolW,
+        encoding: EncodingW,
+        readonly: bool,
+        dirty: bool,
+    }
+}
+record! { pub struct DocReplicaRefused { doc: u32, generation: u32 } }
+record! {
+    /// Host: graph ops with storage index `from..upto` except the receiver's own (the
+    /// host-to-guest `DocOps` of the design text; a distinct type because its fields
+    /// differ). `your_seq`: one past the highest seq of the receiver's ops the host has
+    /// integrated (0: none). `floor`: the host's current floor.
+    pub struct DocRelay { doc: u32, generation: u32, from: u64, ops: Vec<Bytes>, upto: u64, your_seq: u64, floor: Option<(u64, u64)> }
+}
+record! { pub struct DocFloor { doc: u32, generation: u32, floor: (u64, u64) } }
+record! {
+    /// Host: the document's saved state. The guest is clean iff `!dirty`, it has
+    /// integrated exactly up to `at_index` and it has no local op at or beyond `your_seq`.
+    /// `serial` grows with every `DocState` sent to this guest.
+    pub struct DocState {
+        doc: u32,
+        generation: u32,
+        serial: u64,
+        dirty: bool,
+        at_index: u64,
+        your_seq: u64,
+        readonly: bool,
+        eol: EolW,
+        encoding: EncodingW,
+    }
+}
+record! {
+    /// Host: its text at `upto` (with the receiver's ops below `your_seq`) has `chars`
+    /// chars and, for a document of at most 1 MiB, this `hash128`.
+    pub struct DocCheck { doc: u32, generation: u32, upto: u64, your_seq: u64, chars: u64, hash: Option<(u64, u64)> }
+}
+record! { pub struct DocSaveDone { id: u64, ok: bool, message: String } }
+record! {
+    /// Host: the guest's state of this document is replaced; a snapshot of `size` bytes in
+    /// `generation` follows. `reason`: see `ferrum_collab::sync::ResyncReason`.
+    pub struct DocReset { doc: u32, generation: u32, reason: u8, size: u64 }
+}
+record! { pub struct DocMoved { doc: u32, path: RemotePath } }
+record! {
+    /// `reason`: 0 closed, 1 deleted, 2 no longer shared.
+    pub struct DocClosed { doc: u32, reason: u8 }
+}
+record! { pub struct PresenceOf { participant: u8, presence: PresenceW } }
+
 impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
     fn put(&self, w: &mut Vec<u8>) {
         self.0.put(w);
@@ -890,6 +1030,8 @@ messages! {
     0x010A => OpenAgentHost,
     0x010B => OpenAgentChild,
     0x0110 => Opened,
+    0x0111 => OpenCollabSession,
+    0x0112 => OpenCollabDocs,
 
     0x8201 => DocLoad,
     0x0202 => DocHead,
@@ -1007,6 +1149,37 @@ messages! {
     0x0A1B => AgentRoutineDone,
     0x8A1C => AgentHistory,
     0x0A1D => AgentHistoryDone,
+
+    0x0C01 => Roster,
+    0x0C02 => FocusRequested,
+    0x0C03 => SessionEnded,
+    0x0C04 => Notice,
+    0x0C05 => FocusRequest,
+    0x0C06 => Leave,
+
+    0x8D01 => DocOpen,
+    0x0D02 => DocReady,
+    0x0D03 => DocOps,
+    0x0D04 => DocAck,
+    0x8D05 => DocSave,
+    0x0D06 => DocResync,
+    0x0D07 => DocClose,
+    0x0D08 => DocResume,
+    0x0D09 => PresenceMine,
+    0x0D20 => DocOpened,
+    0x0D21 => DocOpenFailed,
+    0x0D22 => DocSnap,
+    0x0D23 => DocSnapEnd,
+    0x0D24 => DocReplicaRefused,
+    0x0D25 => DocRelay,
+    0x0D26 => DocFloor,
+    0x0D27 => DocState,
+    0x0D28 => DocCheck,
+    0x0D29 => DocSaveDone,
+    0x0D2A => DocReset,
+    0x0D2B => DocMoved,
+    0x0D2C => DocClosed,
+    0x0D2D => PresenceOf,
 }
 
 impl Msg {
