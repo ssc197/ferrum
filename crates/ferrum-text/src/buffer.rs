@@ -1376,11 +1376,9 @@ impl Buffer {
         let runs = self.history.node(cur).runs.clone();
         let lg = self.inverse_ctx();
         let mut edits = Vec::new();
-        let first = self.log.len() as u32;
         for r in runs.rev() {
             edits.extend(self.invert_run(r, OriginKind::Undo, &lg));
         }
-        self.history.node_mut(cur).undone = Some(first..self.log.len() as u32);
         let parent = self.history.node(cur).parent;
         self.state_id = self.history.node(parent).state;
         let selections = self.history.node(cur).before.get();
@@ -1403,7 +1401,7 @@ impl Buffer {
         }
         self.history.break_group();
         self.log.seal();
-        self.history.node_mut(c).undone = None;
+        self.history.set_undone(c, None);
         let runs = self.history.node(c).runs.clone();
         let lg = self.inverse_ctx();
         let mut edits = Vec::new();
@@ -1575,10 +1573,9 @@ impl Buffer {
         self.log.try_commit();
         let ids: Vec<u64> = self.history.ids().collect();
         for id in ids {
-            for r in self.history.held_runs(id) {
-                // Pending runs keep their text until committed (`OpLog::needs_text`).
-                self.log.evict_text(r);
-            }
+            let log = &mut self.log;
+            // Pending runs keep their text until committed (`OpLog::needs_text`).
+            self.history.for_each_held(id, |r| log.evict_text(r));
         }
         let t = self.history.merge_timeout;
         let budget = self.history.budget;
@@ -1617,8 +1614,8 @@ impl Buffer {
             return; // pending ops must keep their text; enforced after the commit
         }
         while self.history.bytes + self.log.retained_bytes() > self.history.budget {
-            let Some((state, runs)) = self.history.evict_one() else { break };
-            for r in runs {
+            let Some((state, runs, held)) = self.history.evict_one() else { break };
+            for r in runs.chain(held) {
                 if (r as usize) < self.log.len() {
                     self.log.evict_text(r);
                 }
@@ -1643,9 +1640,7 @@ impl Buffer {
         let n = self.log.len();
         let mut keep = vec![false; n];
         for id in self.history.ids() {
-            for r in self.history.held_runs(id) {
-                keep[r as usize] = true;
-            }
+            self.history.for_each_held(id, |r| keep[r as usize] = true);
         }
         self.attr.for_each(&mut |_, s| {
             if s.run != attr::BASE {
@@ -2122,7 +2117,7 @@ impl Buffer {
             }
         };
         self.adopt_inverse(cur, made.clone());
-        self.history.node_mut(cur).undone = Some(made);
+        self.history.set_undone(cur, Some(made));
         let parent = self.history.node(cur).parent;
         let s = self.fresh_state();
         self.history.node_mut(parent).state = s;
@@ -2136,7 +2131,7 @@ impl Buffer {
     fn shared_redo_into(&mut self, c: u64) -> Option<UndoResult> {
         self.history.break_group();
         self.log.seal();
-        let Some(undone) = self.history.node(c).undone.clone() else {
+        let Some(undone) = self.history.undone(c).or_else(|| self.plain_undo_of(c)) else {
             log::warn!("redo in a shared document: the undo of this step is not in memory");
             return None;
         };
@@ -2157,7 +2152,7 @@ impl Buffer {
                 }
             }
         };
-        self.history.node_mut(c).undone = None;
+        self.history.set_undone(c, None);
         let s = self.fresh_state();
         self.history.node_mut(c).state = s;
         self.history.moved_down(c);
@@ -2186,7 +2181,7 @@ impl Buffer {
             let own = self.log.runs[r as usize].own_bytes as usize;
             if own > 0 {
                 self.log.adopt_text(r);
-                self.history.node_mut(node).extra.push(r);
+                self.history.push_extra(node, r);
                 bytes += own;
             }
         }
@@ -2194,6 +2189,23 @@ impl Buffer {
             self.history.node_mut(node).text += bytes;
             self.history.recost(node);
         }
+    }
+
+    /// The runs of the last undo of node `c` made while the buffer was not shared (plain
+    /// inverse ops: origin `Undo` of one of its runs, contiguous at the end of the log's
+    /// last such group).
+    fn plain_undo_of(&self, c: u64) -> Option<Range<u32>> {
+        let runs = self.history.node(c).runs.clone();
+        let is_undo = |i: usize| {
+            let r = &self.log.runs[i];
+            r.origin.kind == OriginKind::Undo && runs.contains(&r.origin.run)
+        };
+        let end = (0..self.log.len()).rev().find(|&i| is_undo(i))? + 1;
+        let mut start = end - 1;
+        while start > 0 && is_undo(start - 1) {
+            start -= 1;
+        }
+        Some(start as u32..end as u32)
     }
 
     /// A new state id for the current text (not any saved or undo state).
@@ -2434,9 +2446,7 @@ impl Buffer {
         self.log.check_text()?;
         let mut in_node = vec![false; self.log.len()];
         for id in self.history.ids() {
-            for r in self.history.held_runs(id) {
-                in_node[r as usize] = true;
-            }
+            self.history.for_each_held(id, |r| in_node[r as usize] = true);
         }
         self.log.check_retention(&in_node)?;
         if self.attr.len_chars() != self.rope.len_chars() as u64 {
