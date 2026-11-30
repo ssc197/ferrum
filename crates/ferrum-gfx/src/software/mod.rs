@@ -255,6 +255,13 @@ impl SoftwareRenderer {
         &self.repainted
     }
 
+    /// The index of the first item drawn for the device-pixel region `x0..x1, y0..y1` of
+    /// the last frame (after its occluder), and the number of items in that frame.
+    #[cfg(test)]
+    pub(crate) fn occluder_start(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> (usize, usize) {
+        (occluder(&self.items, 0, IRect::new(x0, y0, x1, y1)).0, self.items.len())
+    }
+
     /// Forget the previous frame: the next `render` repaints everything.
     pub fn invalidate(&mut self) {
         self.prev_tiles.clear();
@@ -618,6 +625,24 @@ impl SoftwareRenderer {
     }
 }
 
+/// Occlusion: rasterising `reg` starts after the last opaque fill that covers it whole
+/// (the editor background or a floating panel's fill, usually), skipping the clear and
+/// everything under it. Returns that start index and the base colour.
+fn occluder(items: &[Item], clear: u32, reg: IRect) -> (usize, u32) {
+    let mut first = 0;
+    let mut base = clear;
+    for (i, it) in items.iter().enumerate() {
+        if let ItemKind::Fill(c) = it.kind
+            && c >> 24 == 255
+            && it.bbox.intersect(&reg) == reg
+        {
+            first = i + 1;
+            base = c;
+        }
+    }
+    (first, base)
+}
+
 struct RasterCtx<'a> {
     items: &'a [Item],
     glyphs: &'a GlyphCache,
@@ -634,19 +659,7 @@ impl RasterCtx<'_> {
             if reg.is_empty() {
                 continue;
             }
-            // Occlusion: start at the last opaque fill covering the whole region (the
-            // editor background usually), skipping the clear and everything under it.
-            let mut first = 0;
-            let mut base = self.clear;
-            for (i, it) in self.items.iter().enumerate() {
-                if let ItemKind::Fill(c) = it.kind
-                    && c >> 24 == 255
-                    && it.bbox.intersect(&reg) == reg
-                {
-                    first = i + 1;
-                    base = c;
-                }
-            }
+            let (first, base) = occluder(self.items, self.clear, reg);
             raster::fill(t, reg, base);
             for it in &self.items[first..] {
                 let a = it.bbox.intersect(&reg);

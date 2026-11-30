@@ -392,3 +392,55 @@ fn present_plan_keeps_the_compositor_texture_exact() {
         }
     }
 }
+
+/// A Forge panel (square opaque fill, content, corner masks clipped to
+/// four 12 x 12 squares): its interior tiles start at the panel's fill (nothing under it is
+/// drawn there), and a caret blink inside it dirties one tile.
+#[test]
+fn forge_panel_interior_starts_at_its_occluder_and_a_blink_dirties_one_tile() {
+    let (w, h) = (640u32, 480u32);
+    let frame = Color::rgb(0x0f0d0b);
+    let panel = Rect::new(60.0, 38.0, 500.0, 400.0);
+    let paint = |scene: &mut Scene, caret: bool| {
+        scene.clear(Size::new(w as f32, h as f32), 1.0);
+        scene.clear_color = frame;
+        scene.fill_rect(Rect::new(0.0, 0.0, w as f32, 30.0), Color::rgb(0x201c18));
+        scene.fill_rect(panel, Color::rgb(0x141210));
+        scene.push_clip(panel);
+        for i in 0..12 {
+            let y = panel.y + 20.0 + i as f32 * 22.0;
+            scene.fill_rect(Rect::new(panel.x + 70.0, y + 6.0, 120.0 + i as f32 * 9.0, 10.0), Color::rgb(0xd9d2c7));
+        }
+        if caret {
+            scene.fill_rect(Rect::new(200.0, 140.0, 2.0, 18.0), Color::rgb(0xc8551f));
+        }
+        scene.pop_clip();
+        let r = 12.0;
+        for c in [
+            Rect::new(panel.x, panel.y, r, r),
+            Rect::new(panel.right() - r, panel.y, r, r),
+            Rect::new(panel.x, panel.bottom() - r, r, r),
+            Rect::new(panel.right() - r, panel.bottom() - r, r, r),
+        ] {
+            scene.push_clip(c);
+            scene.rect(panel.inset(-6.0), RectStyle { fill: Color::TRANSPARENT, border_color: frame, border_width: 6.0, radius: 18.0 });
+            scene.border(panel, 1.0, r, Color::rgb(0x231f1a));
+            scene.pop_clip();
+        }
+    };
+    let mut r = SoftwareRenderer::new();
+    r.set_threads(1);
+    let mut fb = vec![0u32; (w * h) as usize];
+    let mut scene = Scene::new(Size::new(w as f32, h as f32), 1.0);
+    paint(&mut scene, true);
+    r.render(&scene, &mut ts(), &mut fb, w, h, 0);
+    // Tile (128..192, 128..192) lies inside the panel: drawing starts after the panel's
+    // fill (after the title bar strip), so neither the clear nor the strip is drawn.
+    let (first, n) = r.occluder_start(128, 128, 192, 192);
+    assert_eq!(first, 2, "{first} of {n}");
+    // A corner tile is not covered by the fill: it starts from the clear.
+    assert_eq!(r.occluder_start(0, 0, 64, 64).0, 0);
+    paint(&mut scene, false);
+    r.render(&scene, &mut ts(), &mut fb, w, h, 1);
+    assert_eq!(r.stats().tiles_dirty, 1, "{:?}", r.stats());
+}
