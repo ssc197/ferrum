@@ -473,6 +473,11 @@ pub struct Buffer {
     /// The merge state while the document is shared; `None` costs
     /// nothing.
     merger: Option<Box<Merger>>,
+    /// The buffer was shared since its history was last cleared: echo runs may sit behind
+    /// transactions of the undo tree, so undo and redo keep the lenient revert of
+    ///  after `collab_end` (the plain inverse would apply at stale
+    /// positions).
+    lenient_undo: bool,
 }
 
 impl Default for Buffer {
@@ -508,6 +513,7 @@ impl Buffer {
             document_id: DocumentId::random(),
             col_memo: std::sync::Mutex::new(None),
             merger: None,
+            lenient_undo: false,
         }
     }
 
@@ -1362,7 +1368,7 @@ impl Buffer {
     /// Undo the last transaction: move to the parent node of the undo tree, appending the
     /// inverse ops (authored by the current context) to the log.
     pub fn undo(&mut self) -> Option<UndoResult> {
-        if self.merger.is_some() {
+        if self.merger.is_some() || self.lenient_undo {
             return self.shared_undo();
         }
         self.history.break_group();
@@ -1396,7 +1402,7 @@ impl Buffer {
     }
 
     fn redo_into(&mut self, c: u64) -> Option<UndoResult> {
-        if self.merger.is_some() {
+        if self.merger.is_some() || self.lenient_undo {
             return self.shared_redo_into(c);
         }
         self.history.break_group();
@@ -1580,6 +1586,8 @@ impl Buffer {
         let t = self.history.merge_timeout;
         let budget = self.history.budget;
         self.history = History::new(self.state_id);
+        // No transaction is left behind an echo run (until the next sharing).
+        self.lenient_undo = self.merger.is_some();
         self.history.merge_timeout = t;
         self.history.budget = budget;
         self.history.journal_on = !self.log.holds.is_empty();
@@ -2233,6 +2241,7 @@ impl Buffer {
         self.history.break_group();
         self.log.collab = Some(Vec::new());
         self.merger = Some(Box::new(Merger::new(self.rope.len_chars() as u64)));
+        self.lenient_undo = true;
         Ok(())
     }
 
@@ -2252,6 +2261,7 @@ impl Buffer {
         self.history.break_group();
         self.log.collab = Some(Vec::new());
         self.merger = Some(Box::new(m));
+        self.lenient_undo = true;
         Ok(())
     }
 
