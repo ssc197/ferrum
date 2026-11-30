@@ -99,16 +99,17 @@ pub fn parse_jsonc(src: &str) -> Result<Value> {
 /// Built-in defaults (VS Code names and values).
 pub fn default_settings() -> Value {
     json!({
-        "editor.fontSize": 14,
+        // Forge: the bundled JetBrains Mono at 13.5 px on 22 px lines.
+        "editor.fontSize": 13.5,
         // Git sync (VS Code's `extensions/git/package.json` defaults).
         "git.confirmSync": true,
         "git.rebaseWhenSync": false,
         "git.autofetch": false,
         "git.autofetchPeriod": 180,
         "git.showActionButton": { "commit": true, "publish": true, "sync": true },
-        "editor.fontFamily": "'Droid Sans Mono', 'monospace', monospace",
+        "editor.fontFamily": "'JetBrains Mono', monospace",
         "editor.fontWeight": "normal",
-        "editor.lineHeight": 0,
+        "editor.lineHeight": 1.63,
         "editor.tabSize": 4,
         "editor.insertSpaces": true,
         "editor.detectIndentation": true,
@@ -122,8 +123,9 @@ pub fn default_settings() -> Value {
         "editor.foldingMaximumRegions": 5000,
         "editor.minimap.enabled": true,
         "editor.minimap.side": "right",
-        "editor.minimap.renderCharacters": true,
-        "editor.minimap.maxColumn": 120,
+        // A quieter minimap: blocks, 80 columns.
+        "editor.minimap.renderCharacters": false,
+        "editor.minimap.maxColumn": 80,
         "editor.minimap.scale": 1,
         "editor.minimap.showSlider": "mouseover",
         "editor.minimap.size": "proportional",
@@ -150,7 +152,9 @@ pub fn default_settings() -> Value {
             "**/node_modules": true, "**/bower_components": true, "**/*.code-search": true
         },
         "search.useIgnoreFiles": true,
-        "workbench.colorTheme": "Ferrum",
+        "workbench.colorTheme": "Ferrum Forge",
+        // Row and bar heights of the chrome: "compact" | "comfortable" | "spacious".
+        "ferrum.density": "comfortable",
         "workbench.iconTheme": null,
         "workbench.sideBar.location": "left",
         "explorer.confirmDelete": true,
@@ -158,7 +162,7 @@ pub fn default_settings() -> Value {
         "explorer.confirmDragAndDrop": true,
         "window.zoomLevel": 0,
         "terminal.integrated.shell.linux": null,
-        "terminal.integrated.fontSize": 14,
+        "terminal.integrated.fontSize": 13.5,
         "terminal.integrated.defaultProfile.linux": null
     })
 }
@@ -883,6 +887,24 @@ mod tests {
         assert!(parse_jsonc("{ broken").is_err());
     }
 
+    /// The Forge defaults.
+    #[test]
+    fn forge_defaults() {
+        let d = default_settings();
+        assert_eq!(d["workbench.colorTheme"], "Ferrum Forge");
+        assert_eq!(d["editor.fontFamily"], "'JetBrains Mono', monospace");
+        assert_eq!(d["editor.fontSize"], 13.5);
+        assert_eq!(d["editor.lineHeight"], 1.63);
+        assert_eq!(d["terminal.integrated.fontSize"], 13.5);
+        assert_eq!(d["editor.minimap.renderCharacters"], false);
+        assert_eq!(d["editor.minimap.maxColumn"], 80);
+        assert_eq!(d["editor.minimap.enabled"], true);
+        assert_eq!(d["ferrum.density"], "comfortable");
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings::load(dir.path().join("settings.json"), None);
+        assert_eq!(s.font_size(), 13.5);
+    }
+
     #[test]
     fn defaults_and_precedence() {
         let d = tempfile::tempdir().unwrap();
@@ -908,7 +930,7 @@ mod tests {
         assert_eq!(s.auto_save(), "afterDelay");
         assert_eq!(s.word_wrap(), "off");
         assert!(s.minimap_enabled());
-        assert_eq!(s.color_theme(), "Ferrum");
+        assert_eq!(s.color_theme(), "Ferrum Forge");
         assert_eq!(s.terminal_shell(), None);
         let ex = s.files_exclude();
         assert!(ex.contains(&"**/target".to_string()) && !ex.contains(&"**/.git".to_string()));
@@ -918,7 +940,7 @@ mod tests {
         // Missing files -> pure defaults.
         let s = Settings::load(d.path().join("none.json"), None);
         assert_eq!(s.tab_size(), 4);
-        assert_eq!(s.font_size(), 14.0);
+        assert_eq!(s.font_size(), 13.5);
     }
 
     #[test]
@@ -1027,7 +1049,7 @@ mod tests {
         assert!(format!("{err:#}").contains("fix the file"));
         assert_eq!(fs::read_to_string(&user).unwrap(), broken);
         // The in-memory view must not have been mutated either.
-        assert_eq!(s.color_theme(), "Ferrum");
+        assert_eq!(s.color_theme(), "Ferrum Forge");
     }
 
     #[test]

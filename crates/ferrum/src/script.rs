@@ -1341,6 +1341,11 @@ impl Workbench {
             "panelVisible": self.panel.visible,
             "panelActive": self.panel.active_id(),
             "theme": self.theme.name,
+            "layout": {
+                "density": self.m.density.name(),
+                "rowH": self.m.row_h,
+                "tabH": self.m.tab_h,
+            },
             "zoom": self.zoom_level,
             "editorFontSize": self.m.editor_font,
             "workspace": self.workspace.as_ref().map(|w| w.root.display()),

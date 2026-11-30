@@ -66,6 +66,57 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// The caret stops blinking (stays solid) after this much inactivity.
 const BLINK_IDLE_STOP: Duration = Duration::from_secs(10);
 
+/// `ferrum.density`: row and bar heights of the chrome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl Density {
+    /// The setting's value; anything unknown is the default, `comfortable`.
+    pub fn parse(s: &str) -> Density {
+        match s {
+            "compact" => Density::Compact,
+            "spacious" => Density::Spacious,
+            _ => Density::Comfortable,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Density::Compact => "compact",
+            Density::Comfortable => "comfortable",
+            Density::Spacious => "spacious",
+        }
+    }
+}
+
+/// The medium (500) weight of the UI font (Inter), registered at start-up.
+pub const UI_MEDIUM: FontId = FontId::UI_MEDIUM;
+/// The semibold (600) weight of the UI font: titles, setting names, headings.
+pub const UI_SEMIBOLD: FontId = FontId::UI_SEMIBOLD;
+
+/// The editor font size at `zoom`, rounded to the nearest half pixel (13.5 stays 13.5).
+pub fn editor_font_px(editor_font: f32, zoom: f32) -> f32 {
+    ((editor_font * zoom * 2.0).round() / 2.0).max(6.0)
+}
+
+/// `editor.lineHeight` with VS Code's meaning, in pixels for a `font_px` font at `zoom`:
+/// 0 (or anything invalid) = automatic, the font's own line height or 1.36 × the size,
+/// whichever is larger; 0 < v < 8 = a multiple of the font size; v ≥ 8 = pixels (at zoom 1).
+pub fn editor_line_height_px(setting: f64, font_px: f32, zoom: f32, natural: f32) -> f32 {
+    let v = setting as f32;
+    if !v.is_finite() || v <= 0.0 {
+        natural.max((font_px * 1.36).round())
+    } else if v < 8.0 {
+        (font_px * v).round().max(font_px.ceil())
+    } else {
+        (v.min(150.0) * zoom).round().max(font_px.ceil())
+    }
+}
+
 /// Zoom-dependent sizes. All UI code reads sizes from here.
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
@@ -75,25 +126,116 @@ pub struct Metrics {
     pub editor_font: f32,
     pub editor_line_h: f32,
     pub editor_adv: f32,
+    /// `ferrum.density` and the sizes it sets. The chrome reads
+    pub density: Density,
+    pub row_h: f32,
+    pub tab_h: f32,
+    pub tab_strip_h: f32,
+    pub panel_header_h: f32,
+    pub activity_btn: f32,
+    pub activity_gap: f32,
+    pub quick_row_h: f32,
+    pub menu_row_h: f32,
+    pub settings_row_pad: f32,
+    pub status_h: f32,
+    pub title_h: f32,
+    pub breadcrumb_h: f32,
 }
 
 impl Metrics {
+    /// Metrics with the default line height (automatic) and density (comfortable).
     pub fn new(zoom_level: f32, editor_font: f32, cx: &mut Cx) -> Metrics {
+        Self::with(zoom_level, editor_font, 0.0, Density::Comfortable, cx)
+    }
+
+    /// Metrics for `editor.lineHeight` = `line_height` and `ferrum.density` = `density`.
+    pub fn with(zoom_level: f32, editor_font: f32, line_height: f64, density: Density, cx: &mut Cx) -> Metrics {
         let zoom = 1.2f32.powf(zoom_level);
-        let ef = (editor_font * zoom).round().max(6.0);
+        let ef = editor_font_px(editor_font, zoom);
         let mm = cx.text().monospace_metrics(FontId::MONO, ef);
+        let px = |v: f32| (v * zoom).round();
+        // compact / comfortable / spacious
+        let d = |c: f32, m: f32, sp: f32| {
+            px(match density {
+                Density::Compact => c,
+                Density::Comfortable => m,
+                Density::Spacious => sp,
+            })
+        };
         Metrics {
             zoom,
             ui: (13.0 * zoom).round(),
             ui_small: (11.0 * zoom).round(),
             editor_font: ef,
-            editor_line_h: mm.line_height.max((ef * 1.36).round()),
+            editor_line_h: editor_line_height_px(line_height, ef, zoom, mm.line_height),
             editor_adv: mm.advance,
+            density,
+            row_h: d(22.0, 26.0, 30.0),
+            tab_h: d(28.0, 32.0, 36.0),
+            tab_strip_h: d(34.0, 40.0, 44.0),
+            panel_header_h: d(34.0, 40.0, 44.0),
+            activity_btn: d(32.0, 36.0, 40.0),
+            activity_gap: d(4.0, 6.0, 6.0),
+            quick_row_h: d(24.0, 28.0, 32.0),
+            menu_row_h: d(24.0, 28.0, 30.0),
+            settings_row_pad: d(12.0, 18.0, 22.0),
+            status_h: d(26.0, 30.0, 30.0),
+            title_h: d(34.0, 38.0, 38.0),
+            breadcrumb_h: d(24.0, 28.0, 28.0),
         }
     }
+
+    /// Metrics from the settings (`editor.lineHeight`, `ferrum.density`).
+    pub fn from_settings(zoom_level: f32, editor_font: f32, s: &Settings, cx: &mut Cx) -> Metrics {
+        let density = Density::parse(&s.get_string("ferrum.density"));
+        Self::with(zoom_level, editor_font, s.get_f64("editor.lineHeight"), density, cx)
+    }
+
     /// Scale a zoom-1 size.
     pub fn px(&self, v: f32) -> f32 {
         (v * self.zoom).round()
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    #[test]
+    fn editor_font_rounds_to_half_pixels() {
+        assert_eq!(editor_font_px(13.5, 1.0), 13.5);
+        assert_eq!(editor_font_px(14.0, 1.0), 14.0);
+        assert_eq!(editor_font_px(13.3, 1.0), 13.5);
+        assert_eq!(editor_font_px(13.2, 1.0), 13.0);
+        assert_eq!(editor_font_px(13.5, 1.2), 16.0); // 16.2
+        assert_eq!(editor_font_px(2.0, 1.0), 6.0);
+    }
+
+    #[test]
+    fn editor_line_height_follows_vs_code() {
+        // 0: automatic (the font's height or 1.36 x the size).
+        assert_eq!(editor_line_height_px(0.0, 14.0, 1.0, 17.0), 19.0);
+        assert_eq!(editor_line_height_px(0.0, 14.0, 1.0, 21.0), 21.0);
+        assert_eq!(editor_line_height_px(-3.0, 14.0, 1.0, 17.0), 19.0);
+        assert_eq!(editor_line_height_px(f64::NAN, 14.0, 1.0, 17.0), 19.0);
+        // 0 < v < 8: a multiplier (the Forge default: 1.63 x 13.5 = 22).
+        assert_eq!(editor_line_height_px(1.63, 13.5, 1.0, 17.0), 22.0);
+        assert_eq!(editor_line_height_px(1.5, 20.0, 1.0, 25.0), 30.0);
+        // v >= 8: pixels, scaled with the window zoom like every other size.
+        assert_eq!(editor_line_height_px(22.0, 13.5, 1.0, 17.0), 22.0);
+        assert_eq!(editor_line_height_px(22.0, 16.0, 1.2, 20.0), 26.0);
+        // never smaller than the glyphs
+        assert_eq!(editor_line_height_px(8.0, 13.5, 1.0, 17.0), 14.0);
+        assert_eq!(editor_line_height_px(0.5, 13.5, 1.0, 17.0), 14.0);
+    }
+
+    #[test]
+    fn density_parses_with_comfortable_default() {
+        assert_eq!(Density::parse("compact"), Density::Compact);
+        assert_eq!(Density::parse("spacious"), Density::Spacious);
+        assert_eq!(Density::parse("comfortable"), Density::Comfortable);
+        assert_eq!(Density::parse("tight"), Density::Comfortable);
+        assert_eq!(Density::default().name(), "comfortable");
     }
 }
 
@@ -544,7 +686,7 @@ impl Workbench {
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
         let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
         let zoom_level = settings.get_f64("window.zoomLevel") as f32;
-        let m = Metrics::new(zoom_level, base_font, cx);
+        let m = Metrics::from_settings(zoom_level, base_font, &settings, cx);
         let keymap = Keymap::load(&keybindings_path());
         if let Some(e) = &keymap.load_error {
             log::warn!("keybindings: {e}");
@@ -937,7 +1079,7 @@ impl Workbench {
     }
 
     pub fn recompute_metrics(&mut self, cx: &mut Cx) {
-        self.m = Metrics::new(self.zoom_level, self.base_editor_font, cx);
+        self.m = Metrics::from_settings(self.zoom_level, self.base_editor_font, &self.settings, cx);
     }
 
     /// Switch the color theme. `persist` writes `workbench.colorTheme`.

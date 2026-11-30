@@ -95,7 +95,7 @@ fn read_settings(wb: &Workbench) -> TermSettings {
     let fs = s.get_f64("terminal.integrated.fontSize");
     let sb = s.get_f64("terminal.integrated.scrollback");
     TermSettings {
-        font_size: if fs >= 6.0 { fs.min(72.0) as f32 } else { 14.0 },
+        font_size: if fs >= 6.0 { fs.min(72.0) as f32 } else { 13.5 },
         family: s.get_string("terminal.integrated.fontFamily").replace(['\'', '"'], ""),
         scrollback: clamp_scrollback(sb, s.value("terminal.integrated.scrollback").is_number()),
         cursor_style: match s.get_string("terminal.integrated.cursorStyle").as_str() {
@@ -426,7 +426,8 @@ impl TerminalView {
             }
             changed = true;
         }
-        let size = (self.settings.font_size * wb.m.zoom).round().max(6.0);
+        // Half pixels are kept (the default is 13.5), like the editor font.
+        let size = crate::workbench::editor_font_px(self.settings.font_size, wb.m.zoom);
         let mm = cx.text().monospace_metrics(self.font, size);
         let ch = mm.line_height.max((size * 1.15).round());
         let (font, cw) = (self.font, mm.advance);

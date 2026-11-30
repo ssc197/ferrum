@@ -23,6 +23,10 @@ impl FontId {
     pub const MONO: FontId = FontId(0);
     /// The UI sans-serif font.
     pub const UI: FontId = FontId(1);
+    /// The UI font at weight 500 (registered by every text system).
+    pub const UI_MEDIUM: FontId = FontId(2);
+    /// The UI font at weight 600.
+    pub const UI_SEMIBOLD: FontId = FontId(3);
 }
 
 /// Description of a font to register.
@@ -425,10 +429,19 @@ impl TextSystem {
         ));
         ts_fonts.push(FontEntry::new(
             FontSpec::new(config.ui_family.clone()),
-            ui,
+            ui.clone(),
             GenericFamily::SansSerif,
             false,
         ));
+        // FontId::UI_MEDIUM and FontId::UI_SEMIBOLD.
+        for weight in [500, 600] {
+            ts_fonts.push(FontEntry::new(
+                FontSpec { weight, ..FontSpec::new(config.ui_family.clone()) },
+                ui.clone(),
+                GenericFamily::SansSerif,
+                false,
+            ));
+        }
         let mut ts = Self {
             fs,
             swash: SwashCache::new(),
@@ -1225,8 +1238,13 @@ mod tests {
         let regular = t.font(&FontSpec { weight: 400, ..FontSpec::new("Inter") });
         let semibold = t.font(&FontSpec { weight: 600, ..FontSpec::new("Inter") });
         assert_ne!(regular, semibold);
-        assert_eq!(t.resolved_family(semibold), Some(crate::fonts::UI_FAMILY_VARIABLE));
         let text = "Explorer Settings Welcome";
+        // The fixed ids of the configured UI family at 500 and 600.
+        let ui = t.shape_line(text, FontId::UI, 13.0, &[]).width();
+        let medium = t.shape_line(text, FontId::UI_MEDIUM, 13.0, &[]).width();
+        let ui_semibold = t.shape_line(text, FontId::UI_SEMIBOLD, 13.0, &[]).width();
+        assert!(ui < medium && medium < ui_semibold, "{ui} {medium} {ui_semibold}");
+        assert_eq!(t.resolved_family(semibold), Some(crate::fonts::UI_FAMILY_VARIABLE));
         let a = t.shape_line(text, regular, 13.0, &[]).width();
         let b = t.shape_line(text, semibold, 13.0, &[]).width();
         assert!(b > a + 1.0, "600 ({b}) must be wider than 400 ({a})");
