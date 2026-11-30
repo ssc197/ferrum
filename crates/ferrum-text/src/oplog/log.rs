@@ -517,6 +517,13 @@ impl OpLog {
         self.deferred_evict.iter().map(|&i| self.runs[i as usize].own_bytes as usize).sum()
     }
 
+    /// An undo node takes over run `i`'s text (the inverse ops of its last undo in a
+    /// shared buffer): it is no longer released when committed / delivered, only when the
+    /// node lets it go (`evict_text`).
+    pub fn adopt_text(&mut self, i: u32) {
+        self.deferred_evict.retain(|&x| x != i);
+    }
+
     /// Keep run `i`'s text until it is no longer needed (`evict_deferred`).
     fn defer(&mut self, i: u32) {
         if !self.deferred_evict.contains(&i) {

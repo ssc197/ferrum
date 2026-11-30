@@ -50,8 +50,9 @@ pub(crate) struct Node {
     /// Log runs of the transaction (empty for the root).
     pub runs: Range<u32>,
     /// Log runs of the inverse ops of the last undo of this transaction
-    /// A redo in a shared buffer reverts them
-    pub undone: Range<u32>,
+    /// A redo in
+    /// a shared buffer reverts them.
+    pub undone: Option<Range<u32>>,
     pub before: Sels,
     pub after: Sels,
     pub kind: EditKind,
@@ -163,7 +164,7 @@ impl History {
             mru: NO_NODE,
             prev_parent_mru: NO_NODE,
             runs: 0..0,
-            undone: 0..0,
+            undone: None,
             before: Sels::None,
             after: Sels::None,
             kind: EditKind::Other,
@@ -342,7 +343,7 @@ impl History {
             mru: NO_NODE,
             prev_parent_mru: prev_mru,
             runs: runs_start..runs_start,
-            undone: 0..0,
+            undone: None,
             before: Sels::from(before),
             after: Sels::None,
             kind,
@@ -463,8 +464,9 @@ impl History {
         }
     }
 
-    /// Remove an off-path leaf. Returns (state id dropped, runs whose text to release).
-    fn remove_leaf(&mut self, id: u64) -> (u64, Range<u32>) {
+    /// Remove an off-path leaf. Returns (state id dropped, runs whose text to release: its
+    /// own and those of its last undo).
+    fn remove_leaf(&mut self, id: u64) -> (u64, Range<u32>, Range<u32>) {
         let n = self.node(id).clone();
         self.detach(id);
         if n.parent != NO_NODE && self.node(n.parent).mru == id {
@@ -478,13 +480,13 @@ impl History {
             self.push_leaf(v, n.parent);
         }
         self.compact_leaves();
-        (n.state, n.runs)
+        (n.state, n.runs, n.undone.unwrap_or(0..0))
     }
 
     /// One eviction step while over budget: the least recently visited off-path leaf,
     /// else the oldest transaction on the path (its parent state becomes unreachable).
     /// The current transaction is always kept. Returns (state dropped, runs to release).
-    pub fn evict_one(&mut self) -> Option<(u64, Range<u32>)> {
+    pub fn evict_one(&mut self) -> Option<(u64, Range<u32>, Range<u32>)> {
         while let Some(Reverse((v, id))) = self.leaves.pop() {
             if self.is_evictable(v, id) {
                 return Some(self.remove_leaf(id));
@@ -501,6 +503,7 @@ impl History {
         self.bytes -= rb;
         self.alive -= 1;
         self.nodes[root as usize] = None;
+        let undone = self.node_mut(child).undone.take().unwrap_or(0..0);
         let runs = {
             let c = self.node_mut(child);
             c.parent = NO_NODE;
@@ -516,7 +519,7 @@ impl History {
         self.bytes = self.bytes - old + nb;
         self.root = child;
         self.compact_leaves();
-        Some((dropped, runs))
+        Some((dropped, runs, undone))
     }
 
     /// Recompute the budget bytes of node `id`.
@@ -615,11 +618,11 @@ impl History {
             let start = lower[n.runs.start as usize];
             debug_assert_eq!(lower[n.runs.end as usize] - start, len, "a live node lost runs");
             n.runs = start..start + len;
-            if !n.undone.is_empty() {
-                let len = n.undone.end - n.undone.start;
-                let start = lower[n.undone.start as usize];
-                debug_assert_eq!(lower[n.undone.end as usize] - start, len, "a node lost the runs of its undo");
-                n.undone = start..start + len;
+            if let Some(u) = n.undone.clone() {
+                let len = u.end - u.start;
+                let start = lower[u.start as usize];
+                debug_assert_eq!(lower[u.end as usize] - start, len, "a node lost the runs of its undo");
+                n.undone = Some(start..start + len);
             }
         }
     }
@@ -627,8 +630,8 @@ impl History {
     /// Forget undo runs at or after log index `from` (dropped by a restore).
     pub fn forget_undone_from(&mut self, from: u32) {
         for n in self.nodes.iter_mut().flatten() {
-            if n.undone.end > from {
-                n.undone = 0..0;
+            if n.undone.as_ref().is_some_and(|u| u.end > from || u.start >= from) {
+                n.undone = None;
             }
         }
     }

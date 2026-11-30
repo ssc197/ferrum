@@ -423,6 +423,7 @@ fn plan_with(log: &OpLog, in_set: &[bool], current_chars: u64, lenient: bool) ->
     let mut conflict_runs: Vec<u32> = Vec::new();
     let mut compact_at = 64usize;
     let mut ids: Vec<u32> = Vec::new();
+    let mut seg_buf = Vec::new();
     for (i, r) in log.runs.iter().enumerate().skip(first) {
         if tree.n.len() > compact_at {
             let mut spans = tree.to_vec();
@@ -432,7 +433,10 @@ fn plan_with(log: &OpLog, in_set: &[bool], current_chars: u64, lenient: bool) ->
         }
         let member = in_set[i];
         let run = i as u32;
-        if member && r.kind != RunKind::Ins && !log.has_text(run) {
+        // A member delete's text is needed only to restore what it deleted. Lenient: only
+        // when that text comes back (below): an undo's own deletes remove the set's chars,
+        // which leave nothing to restore, and keep no text once committed.
+        if member && r.kind != RunKind::Ins && !lenient && !log.has_text(run) {
             return Err(RevertError::Evicted);
         }
         let n = r.len as u64;
@@ -464,13 +468,39 @@ fn plan_with(log: &OpLog, in_set: &[bool], current_chars: u64, lenient: bool) ->
                     }
                 }
             }
-            let mut sp = Span::pre(n);
-            if member {
+            let t = if member {
+                let mut sp = Span::pre(n);
                 sp.set_ins = true;
                 sp.ins_run = run;
                 sp.ins_unit = 0;
-            }
-            let t = tree.node(sp);
+                tree.node(sp)
+            } else if lenient && r.origin.kind != OriginKind::Edit {
+                // Lenient: a local op that restores text (an undo of a later delete) gives
+                // back the set's own chars where their attribution says so; they are the
+                // set's chars again. (Echo runs are attributed to their remote author.)
+                log.segs(run, &mut seg_buf);
+                let mut t = NIL;
+                let mut off = 0u64;
+                for sg in &seg_buf {
+                    let mut sp = Span::pre(sg.chars);
+                    if sg.run != super::attr::BASE && in_set.get(sg.run as usize).copied().unwrap_or(false) {
+                        sp.set_ins = true;
+                        sp.ins_run = run;
+                        sp.ins_unit = off as u32;
+                    }
+                    off += sg.chars;
+                    let x = tree.node(sp);
+                    t = tree.merge(t, x);
+                }
+                if off != n {
+                    // (Attribution always covers the run; keep the rest plain if not.)
+                    let x = tree.node(Span::pre(n - off.min(n)));
+                    t = tree.merge(t, x);
+                }
+                t
+            } else {
+                tree.node(Span::pre(n))
+            };
             tree.root = if before_gap {
                 let x = tree.merge(g, rest);
                 let x = tree.merge(t, x);
@@ -552,6 +582,9 @@ fn plan_with(log: &OpLog, in_set: &[bool], current_chars: u64, lenient: bool) ->
             }
             cur += s.chars;
         } else if s.is_tomb() {
+            if !log.has_text(s.del_run) {
+                return Err(RevertError::Evicted);
+            }
             match pieces.last_mut() {
                 Some(Piece::Insert { at, chars, run, off }) if *at == cur && *run == s.del_run && *off + *chars == s.del_off => {
                     *chars += s.chars;
