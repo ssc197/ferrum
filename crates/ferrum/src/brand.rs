@@ -209,9 +209,12 @@ pub fn rasterize(mark: Mark, px: u32) -> Vec<u8> {
     out
 }
 
+/// Built mark images by `(mark, px)`.
+type ImageCache = HashMap<(Mark, u32), Arc<Image>>;
+
 /// The mark as an image of `px` × `px` physical pixels, built once per `(mark, px)`.
 pub fn image(mark: Mark, px: u32) -> Arc<Image> {
-    static CACHE: Mutex<Option<HashMap<(Mark, u32), Arc<Image>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<ImageCache>> = Mutex::new(None);
     let px = px.clamp(1, 1024);
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
