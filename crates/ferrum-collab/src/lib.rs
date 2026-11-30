@@ -2,11 +2,18 @@
 //! threads and channels only, every thread blocks until there is work, services take a
 //! [`Waker`].
 //!
-//! Built so far: [`keys`] (session id and secret) and [`net`]
+//! The secure transport: [`keys`] (session id and secret) and [`net`]
 //! (listener, dialer, Noise handshake and records, admission, resource limits). The
+//! headless models: [`sync`] (the per-document sync state machines of host and guest,
+//! messages in and messages out, no threads, no IO), [`presence`] (clamp, replace,
+//! re-publish, caret mapping), [`jail`] (virtual paths, exclusions; the link check behind a
 
+pub mod invite;
+pub mod jail;
 pub mod keys;
 pub mod net;
+pub mod presence;
+pub mod sync;
 
 /// Called from background threads after they enqueue something (the same shape as
 /// `ferrum_remote::Waker`).

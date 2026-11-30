@@ -63,7 +63,12 @@
 /// `AgentHistoryDone` on the agent host channel (list / read / trash of Claude Code's own
 /// session store for the channel's folder, inside the distribution). Without it a WSL
 /// window lists only Ferrum's own index and Codex's threads and says to reconnect to update.
-pub const PROTOCOL_VERSION: u16 = 12;
+/// 13 = real-time collaboration: the
+/// collaboration session and documents channels (`OpenCollabSession`, `OpenCollabDocs`) and
+/// their messages. Spoken only between two Ferrum processes (a host and its guests);
+/// `ferrum-server` neither implements nor announces it, and a protocol 12 peer skips the new
+/// types as `Unknown`.
+pub const PROTOCOL_VERSION: u16 = 13;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -98,6 +103,10 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_ROUTINES,
     CAP_AGENT_HISTORY,
 ];
+
+/// The peer serves a collaboration session (protocol 13): announced by a hosting Ferrum
+/// process to its guests, never by `ferrum-server` (so it is not in [`CAPABILITIES`]).
+pub const CAP_COLLAB: &str = "collab";
 
 /// The agent host channel serves chat history (`AgentHistory`, protocol 12).
 pub const CAP_AGENT_HISTORY: &str = "agent-history";

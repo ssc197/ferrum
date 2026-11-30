@@ -369,3 +369,37 @@ fn apply_remote_is_busy_inside_a_hold_or_a_transaction() {
     q.commit(&cp);
     q.collab_begin().unwrap();
 }
+
+/// After `collab_end` the undo tree still holds transactions with echo runs
+/// (other participants' edits) behind them in the log; the plain inverse would undo them at
+/// stale positions (a panic in the rope, or the wrong chars). A buffer that was shared keeps
+/// the lenient undo of 5.10.
+#[test]
+fn undo_after_sharing_ended_keeps_foreign_text() {
+    for end_first in [false, true] {
+        let mut p = Pair::new("0123456789\n");
+        type_at(&mut p.h, 10, "HOST");
+        p.sync();
+        // A remote insert before the host's text, and a remote delete after it.
+        type_at(&mut p.g, 0, "GUEST-");
+        let n = p.g.text().chars().count();
+        let mut sels = SelectionSet::single(Selection::new(n - 1, n - 1));
+        c::backspace(&mut p.g, &mut sels, &EditConfig::default());
+        p.sync();
+        assert_eq!(p.h.text(), "GUEST-0123456789HOS\n");
+        p.h.collab_end();
+        if end_first {
+            // A transaction made after sharing ended undoes first, as usual.
+            type_at(&mut p.h, 0, "L");
+            p.h.undo().expect("the later transaction");
+            assert_eq!(p.h.text(), "GUEST-0123456789HOS\n");
+        }
+        let before = p.h.text();
+        let u = p.h.undo().expect("the host's own transaction");
+        assert!(!u.edits.is_empty());
+        assert_eq!(p.h.text(), "GUEST-0123456789\n", "from {before:?}: only the host's chars go");
+        p.h.redo().expect("redo");
+        assert_eq!(p.h.text(), before);
+        p.h.debug_check().unwrap();
+    }
+}

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 /// Answers `Hello` with `Welcome` and `Ping` with `Pong`; records why it closed.
 struct MiniServer {
     closed: Mutex<Option<String>>,
+    /// The protocol version it announces.
+    proto: u16,
 }
 
 impl Handler for MiniServer {
@@ -25,7 +27,7 @@ impl Handler for MiniServer {
                 link.send(
                     CONTROL,
                     &Msg::Welcome(m::Welcome {
-                        proto: PROTOCOL_VERSION,
+                        proto: self.proto,
                         min_compat: MIN_COMPATIBLE,
                         build_id: "mini".into(),
                         version: "0".into(),
@@ -70,7 +72,7 @@ fn wait_for(conn: &Connection, what: impl Fn(&ConnEvent) -> bool) -> Vec<ConnEve
 #[test]
 fn over_stream_handshake_ping_and_no_reconnect() {
     let (c, s) = pair();
-    let server = Arc::new(MiniServer { closed: Mutex::new(None) });
+    let server = Arc::new(MiniServer { closed: Mutex::new(None), proto: PROTOCOL_VERSION });
     let _sl = Link::start(s.try_clone().unwrap(), s, server.clone(), LinkOptions::default()).unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = wakes.clone();
@@ -96,7 +98,7 @@ fn over_stream_handshake_ping_and_no_reconnect() {
 #[test]
 fn over_stream_peer_gone_is_a_disconnect() {
     let (c, s) = pair();
-    let server = Arc::new(MiniServer { closed: Mutex::new(None) });
+    let server = Arc::new(MiniServer { closed: Mutex::new(None), proto: PROTOCOL_VERSION });
     let sl = Link::start(s.try_clone().unwrap(), s.try_clone().unwrap(), server.clone(), LinkOptions::default()).unwrap();
     let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "peer").unwrap();
     wait_for(&conn, |e| matches!(e, ConnEvent::Connected(_)));
@@ -109,7 +111,7 @@ fn over_stream_peer_gone_is_a_disconnect() {
 #[test]
 fn dropping_the_connection_ends_the_stream() {
     let (c, s) = pair();
-    let server = Arc::new(MiniServer { closed: Mutex::new(None) });
+    let server = Arc::new(MiniServer { closed: Mutex::new(None), proto: PROTOCOL_VERSION });
     let _sl = Link::start(s.try_clone().unwrap(), s, server.clone(), LinkOptions::default()).unwrap();
     // The writer half carries the shutdown: when the link's writer thread ends, the stream
     // is shut down, so the peer sees the end even though the reader half is a clone.
@@ -135,4 +137,20 @@ fn dropping_the_connection_ends_the_stream() {
         assert!(t.elapsed() < Duration::from_secs(10), "the server never saw the end of the stream");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Protocol 13 (collaboration) is additive: a protocol 13 client uses a
+/// protocol 12 server (which announces no `collab` capability) exactly as before.
+#[test]
+fn a_protocol_12_server_is_still_accepted() {
+    assert_eq!(PROTOCOL_VERSION, 13);
+    let (c, s) = pair();
+    let server = Arc::new(MiniServer { closed: Mutex::new(None), proto: 12 });
+    let _sl = Link::start(s.try_clone().unwrap(), s, server.clone(), LinkOptions::default()).unwrap();
+    let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "old server").unwrap();
+    let ev = wait_for(&conn, |e| matches!(e, ConnEvent::Connected(_)));
+    let info = ev.iter().find_map(|e| if let ConnEvent::Connected(i) = e { Some(i.clone()) } else { None }).unwrap();
+    assert_eq!(info.proto, 12);
+    assert!(!conn.server_has(ferrum_remote_proto::version::CAP_COLLAB));
+    assert!(conn.ping_blocking(1, Duration::from_secs(5)).is_some());
 }
