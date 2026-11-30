@@ -130,6 +130,16 @@ pub struct Decor {
     pub unread: HashMap<PathBuf, Vec<Range<u32>>>,
     /// Inline chat: the selection being edited (byte range).
     pub inline_range: Option<(PathBuf, Range<usize>)>,
+    /// `ferrum.agent.readMark` / `.writeMark` of the current theme ([`set_colors`]).
+    pub read_mark: Color,
+    pub write_mark: Color,
+}
+
+/// Take the agent mark colours from the current theme (start-up and every theme change).
+pub fn set_colors(wb: &Workbench) {
+    let mut d = wb.agent.decor.borrow_mut();
+    d.read_mark = wb.theme.agent_read_mark;
+    d.write_mark = wb.theme.agent_write_mark;
 }
 
 /// The selected agent's current (running or last) chat turn.
@@ -401,13 +411,6 @@ fn refresh_decor_now(wb: &mut Workbench) {
     }
 }
 
-fn read_color(dark: bool) -> Color {
-    if dark { Color::rgb(0x3794ff) } else { Color::rgb(0x1a85ff) }
-}
-fn write_color(dark: bool) -> Color {
-    if dark { Color::rgb(0xcca700) } else { Color::rgb(0xbf8803) }
-}
-
 /// Editor decorations from the shared presence snapshot.
 pub struct AgentDecorations {
     decor: Rc<RefCell<Decor>>,
@@ -431,7 +434,7 @@ impl EditorExtension for AgentDecorations {
         if let Some(u) = d.unread.get(p) {
             for r in u {
                 for row in r.start.max(rows.start)..r.end.min(rows.end) {
-                    out.push(GutterDecoration { row, lane: GutterLane::Change, mark: GutterMark::Dot(Color::rgb(0x3794ff)) });
+                    out.push(GutterDecoration { row, lane: GutterLane::Change, mark: GutterMark::Dot(d.read_mark) });
                 }
             }
         }
@@ -439,12 +442,12 @@ impl EditorExtension for AgentDecorations {
         let fade = if d.active { 0.9 } else { 0.45 };
         for r in &f.read_lines {
             for row in r.start.max(rows.start)..r.end.min(rows.end) {
-                out.push(GutterDecoration { row, lane: GutterLane::Glyph, mark: GutterMark::Dot(read_color(true).fade(fade * 0.7)) });
+                out.push(GutterDecoration { row, lane: GutterLane::Glyph, mark: GutterMark::Dot(d.read_mark.fade(fade * 0.7)) });
             }
         }
         for r in &f.written_lines {
             for row in r.start.max(rows.start)..r.end.min(rows.end) {
-                out.push(GutterDecoration { row, lane: GutterLane::Glyph, mark: GutterMark::Bar(write_color(true).fade(fade)) });
+                out.push(GutterDecoration { row, lane: GutterLane::Glyph, mark: GutterMark::Bar(d.write_mark.fade(fade)) });
             }
         }
     }
@@ -457,7 +460,7 @@ impl EditorExtension for AgentDecorations {
             && r.start < range.end
             && r.end > range.start
         {
-            out.push(InlineDecoration { range: r.start..r.end.min(doc.buffer.len_bytes()), style: InlineStyle::Background(Color::rgb(0x3794ff).with_alpha(0.10)) });
+            out.push(InlineDecoration { range: r.start..r.end.min(doc.buffer.len_bytes()), style: InlineStyle::Background(d.read_mark.with_alpha(0.10)) });
         }
         let Some((p, lines, doing)) = &d.loc else { return };
         if doc_path.as_deref() != Some(p.as_path()) {
@@ -473,7 +476,7 @@ impl EditorExtension for AgentDecorations {
         if e < range.start || a > range.end {
             return;
         }
-        let c = if *doing == Doing::Writing { write_color(true) } else { read_color(true) };
+        let c = if *doing == Doing::Writing { d.write_mark } else { d.read_mark };
         out.push(InlineDecoration { range: a..e.max(a + 1).min(b.len_bytes()), style: InlineStyle::Background(c.with_alpha(0.13)) });
     }
 }
@@ -494,9 +497,9 @@ impl FileDecorationProvider for AgentFileDecorations {
         let d = self.decor.borrow();
         let f = d.files.get(&super::hostfs::agent_path(path))?;
         let (badge, color) = if f.edits > 0 {
-            (format!("E{}", f.edits), write_color(true))
+            (format!("E{}", f.edits), d.write_mark)
         } else if f.reads + f.claimed_reads > 0 {
-            (format!("R{}", f.reads + f.claimed_reads), read_color(true))
+            (format!("R{}", f.reads + f.claimed_reads), d.read_mark)
         } else {
             return None;
         };
@@ -543,7 +546,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             if n == 0 && !f.reading_now && !f.writing_now {
                 continue;
             }
-            let c = if writing { write_color(th.dark) } else { read_color(th.dark) };
+            let c = if writing { th.agent_write_mark } else { th.agent_read_mark };
             let c = if d.active { c } else { c.fade(0.55) };
             // A colored bar along the tab's bottom edge (VS Code decorates tabs by color),
             // a short one per read / write up to five.

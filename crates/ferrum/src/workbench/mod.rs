@@ -1054,6 +1054,7 @@ impl Workbench {
         if !self.theme.is_named(&theme) {
             self.set_theme(&theme, false);
         }
+        crate::agent::follow::set_colors(self);
         if let Some(ws) = self.workspace.as_mut() {
             // A remote tree lists again on every change: only send what changed.
             let cfg = (excludes.clone(), trash);
@@ -1086,6 +1087,7 @@ impl Workbench {
     pub fn set_theme(&mut self, name: &str, persist: bool) {
         let t = crate::theme::load_theme(name);
         self.theme = UiTheme::new(t);
+        crate::agent::follow::set_colors(self);
         if persist
             && let Err(e) = self
                 .settings

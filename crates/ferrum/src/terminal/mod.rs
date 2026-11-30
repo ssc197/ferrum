@@ -309,8 +309,8 @@ impl TerminalView {
             font: FontId::MONO,
             cursor_color: Color::WHITE,
             cursor_fg: Color::BLACK,
-            selection_color: Color::rgba(0x264f78ff),
-            match_color: Color::rgba(0x515c6aff),
+            selection_color: Color::TRANSPARENT,
+            match_color: Color::TRANSPARENT,
             geo: Geo::default(),
             scrollbar: Scrollbar::vertical(),
             focused: false,
@@ -419,8 +419,8 @@ impl TerminalView {
             self.style.pal = Palette { ansi, fg, bg };
             self.cursor_color = col(t.color("terminalCursor.foreground").unwrap_or(fg));
             self.cursor_fg = col(t.color("terminalCursor.background").unwrap_or(bg));
-            self.selection_color = col(t.color("terminal.selectionBackground").unwrap_or([38, 79, 120, 255]));
-            self.match_color = col(t.color("terminal.findMatchHighlightBackground").unwrap_or([0x51, 0x5c, 0x6a, 255]));
+            self.selection_color = t.color("terminal.selectionBackground").map(col).unwrap_or(wb.theme.selection);
+            self.match_color = t.color("terminal.findMatchHighlightBackground").map(col).unwrap_or(wb.theme.find_match_highlight);
             for tab in &self.tabs {
                 tab.term.set_palette(self.style.pal.clone());
             }

@@ -52,7 +52,7 @@ use crate::modal::Modal;
 use crate::notify::Level;
 use crate::statusbar::StatusItem;
 use crate::workbench::Workbench;
-use ferrum_gfx::{Color, Cx};
+use ferrum_gfx::Cx;
 use ferrum_workspace::Settings;
 use ferrum_workspace::safe_read::{ReadPolicy, read_optional};
 use serde_json::{Value, json};
@@ -1190,8 +1190,8 @@ pub fn decorate_status(wb: &mut Workbench) {
     }
     let mut it = StatusItem::new("status.workspace.trust", "Restricted Mode").left(1000).command("workbench.trust.manage");
     it.tooltip = "Restricted Mode: language servers and Git hooks are disabled and security-relevant workspace settings are ignored. Click to manage workspace trust.".into();
-    it.background = Some(Color::rgb(0x6c4b00));
-    it.color = Some(Color::rgb(0xffffff));
+    it.background = Some(wb.theme.status_warning_bg);
+    it.color = Some(wb.theme.status_warning_fg);
     wb.status.set(it);
 }
 

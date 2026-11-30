@@ -245,14 +245,15 @@ fn nonzero_exit_keeps_a_banner_until_a_key_is_pressed() {
 
 #[test]
 fn colors_render_in_the_screenshot() {
+    // Truecolor backgrounds: cells (0,0) red, (0,1) green, (0,2) blue; (0,6) is the default
+    // background, `terminal.background` of the default theme (Ferrum Forge #141210).
     let e = env();
-    // Truecolor backgrounds: cells (0,0) red, (0,1) green, (0,2) blue.
     let script = r#"printf '\033[48;2;255;0;0m \033[48;2;0;255;0m \033[48;2;0;0;255m \033[0m\n'; echo COLORS-DONE"#;
     std::fs::write(e.root.join("colors.sh"), script).unwrap();
     let o = run(
         &e,
         &format!(
-            "{PRELUDE}type clear; bash {}\\n\nwait-term 10000 COLORS-DONE\nassert-term-pixel 0 0 255 0 0\nassert-term-pixel 0 1 0 255 0\nassert-term-pixel 0 2 0 0 255\nassert-term-pixel 0 6 20 22 27",
+            "{PRELUDE}type clear; bash {}\\n\nwait-term 10000 COLORS-DONE\nassert-term-pixel 0 0 255 0 0\nassert-term-pixel 0 1 0 255 0\nassert-term-pixel 0 2 0 0 255\nassert-term-pixel 0 6 20 18 16",
             e.root.join("colors.sh").display()
         ),
         &["--size", "1000x600"],

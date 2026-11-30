@@ -113,7 +113,7 @@ impl Tone {
             Tone::Normal => th.fg,
             Tone::Muted => th.desc_fg,
             Tone::Warning => th.warning_icon,
-            Tone::Good => th.get("testing.iconPassed", ferrum_gfx::Color::rgb(0x73c991)),
+            Tone::Good => th.state_success,
             Tone::Danger => th.error_icon,
         }
     }
@@ -662,7 +662,7 @@ impl Modal {
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.hits.clear();
         scene.push_layer();
-        scene.fill_rect(area, ferrum_gfx::Color::rgba(0x0000004d));
+        scene.fill_rect(area, th.scrim);
         if self.summary.is_some() {
             self.paint_summary(scene, cx, area, th, m);
             scene.pop_layer();

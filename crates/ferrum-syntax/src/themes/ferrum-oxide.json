@@ -107,6 +107,7 @@
     "statusBarItem.remoteForeground": "#FFFFFF",
     "statusBarItem.errorBackground": "#f7768e",
     "statusBarItem.warningBackground": "#f0a35e",
+    "statusBarItem.warningForeground": "#0b1220",
     "titleBar.activeBackground": "#0e1014",
     "titleBar.activeForeground": "#b4bcc8",
     "titleBar.inactiveBackground": "#0e1014",

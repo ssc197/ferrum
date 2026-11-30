@@ -329,7 +329,7 @@ fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiThem
     let lw = (z / 10.0).max(1.2);
     match s {
         Status::Done => {
-            let c = th.get("testing.iconPassed", Color::rgb(0x73c991));
+            let c = th.state_success;
             scene.line(p(-0.3, 0.02), p(-0.08, 0.24), lw, c);
             scene.line(p(-0.08, 0.24), p(0.32, -0.22), lw, c);
         }
@@ -1618,7 +1618,7 @@ impl ChatView {
     fn link(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, at: Point, label: &str, act: Act) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
-        let col = th.get("textLink.foreground", Color::rgb(0x3794ff));
+        let col = th.link_fg;
         let l = shape(cx, label, m.ui, col);
         let r = Rect::new(at.x, at.y, l.width(), m.px(20.0));
         let i = self.push(r, act);
@@ -1643,7 +1643,7 @@ impl ChatView {
         let x = r.x + pad;
         let w = (r.w - pad * 2.0).max(m.px(120.0));
         let mut y = r.y + m.px(22.0);
-        let green = th.get("testing.iconPassed", Color::rgb(0x73c991));
+        let green = th.state_success;
         let title = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str| {
             for line in crate::modal::wrap_detail(text, w, |t| shape_bold(cx, t, m.ui + 3.0, th.fg).width()) {
                 let l = shape_bold(cx, &line, m.ui + 3.0, th.fg);
@@ -1971,7 +1971,7 @@ impl ChatView {
                 if let Some(s) = status {
                     status_glyph(scene, Rect::new(rr.x + m.px(8.0), rr.y + m.px(4.0), m.px(14.0), m.px(14.0)), s, th);
                 }
-                let pl = shape(cx, prov, m.ui_small - 1.0, if prov.starts_with("claimed") { th.desc_fg.fade(0.8) } else { th.get("testing.iconPassed", Color::rgb(0x73c991)).fade(0.9) });
+                let pl = shape(cx, prov, m.ui_small - 1.0, if prov.starts_with("claimed") { th.desc_fg.fade(0.8) } else { th.state_success.fade(0.9) });
                 let px = rr.right() - pl.width() - m.px(8.0);
                 let tail = flag.map(|f| format!("  \u{2691} {f}")).unwrap_or_default();
                 let tl = fit(cx, &format!("{text}{tail}"), m.ui_small, if tail.is_empty() { color } else { th.warning_icon }, px - rr.x - m.px(30.0));
@@ -2413,7 +2413,7 @@ impl ChatView {
         scene.draw_text_line(&tl, Point::new(row.x + m.px(22.0), row.y), row.h);
         let loc = loc.filter(|l| self.link_allowed(wb, &l.path));
         if let (Some(t), Some(l)) = (loc_text, loc) {
-            let link_c = th.get("textLink.foreground", if th.dark { Color::rgb(0x3794ff) } else { Color::rgb(0x006ab1) });
+            let link_c = th.link_fg;
             let ll = fit(cx, &t, m.ui_small, link_c, lw);
             let lr = Rect::new(row.x + m.px(26.0) + tl.width(), row.y, ll.width(), row.h);
             let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));

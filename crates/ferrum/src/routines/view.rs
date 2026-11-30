@@ -448,7 +448,7 @@ fn tone_color(wb: &Workbench, t: Tone) -> Color {
         Tone::Dim => th.desc_fg,
         Tone::Warn => th.warning_icon,
         Tone::Error => th.error_fg,
-        Tone::Good => th.get("testing.iconPassed", Color::rgb(0x73c991)),
+        Tone::Good => th.state_success,
     }
 }
 
@@ -559,7 +559,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, row: &RRow, rr:
             text(scene, cx, t, m.ui_small, tone_color(wb, *tone), Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
         }
         RRow::Link(label, cmd, args) => {
-            let col = th.get("textLink.foreground", Color::rgb(0x3794ff));
+            let col = th.link_fg;
             let w = text(scene, cx, label, m.ui_small, col, Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
             let r = Rect::new(rr.x + m.px(40.0), yy, w + m.px(4.0), row_h);
             if matches!(hover, Some(RHit::Link(c, a)) if c == cmd && a == args) {

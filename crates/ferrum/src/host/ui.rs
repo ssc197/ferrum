@@ -10,7 +10,7 @@ use crate::quick_input::{self, QuickItem};
 use crate::statusbar::StatusItem;
 use crate::workbench::Workbench;
 use crossbeam_channel::Receiver;
-use ferrum_gfx::{Color, Cx};
+use ferrum_gfx::Cx;
 use ferrum_remote::RemotePath;
 use serde_json::{Value, json};
 
@@ -43,8 +43,8 @@ pub enum HostTarget {
 
 /// The remote indicator (called from `Workbench::update_builtin_status`).
 pub fn decorate_status(wb: &mut Workbench) {
-    let bg = wb.theme.get("statusBarItem.remoteBackground", Color::rgb(0x16825d));
-    let fg = wb.theme.get("statusBarItem.remoteForeground", Color::rgb(0xffffff));
+    let bg = wb.theme.status_remote_bg;
+    let fg = wb.theme.status_remote_fg;
     let in_wsl = local_folder_in_wsl(wb);
     let (text, tooltip) = match &wb.host {
         // A Windows window on a folder that is inside a distro: an inviting state (VS Code's
@@ -66,7 +66,7 @@ pub fn decorate_status(wb: &mut Workbench) {
     // Lost / failed: the warning colors (nothing on this host works until reconnected).
     let lost = wb.host.remote().is_some_and(|r| matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)));
     let (bg, fg) = if lost {
-        (wb.theme.get("statusBarItem.warningBackground", Color::rgb(0x7a6400)), wb.theme.get("statusBarItem.warningForeground", Color::rgb(0xffffff)))
+        (wb.theme.status_warning_bg, wb.theme.status_warning_fg)
     } else {
         (bg, fg)
     };

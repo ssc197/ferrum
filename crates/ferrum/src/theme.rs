@@ -211,6 +211,15 @@ pub struct UiTheme {
     /// `statusBarItem.warningBackground` / `.warningForeground` (Restricted Mode).
     pub status_warning_bg: Color,
     pub status_warning_fg: Color,
+    /// `statusBarItem.remoteBackground` / `.remoteForeground` (the remote indicator).
+    pub status_remote_bg: Color,
+    pub status_remote_fg: Color,
+    /// `textLink.foreground`.
+    pub link_fg: Color,
+    /// `button.secondaryHoverBackground`.
+    pub button_secondary_hover_bg: Color,
+    /// The dialog scrim: `widget.shadow` at 30 % (one opaque-free `fill_rect`).
+    pub scrim: Color,
     /// The source theme (token colors and any key not resolved above).
     pub source: Theme,
 }
@@ -304,6 +313,11 @@ impl UiTheme {
             follow_fg: fk("ferrum.collab.followForeground", fg),
             status_warning_bg: c("statusBarItem.warningBackground", 0x7a6400ff, 0x725102ff),
             status_warning_fg: c("statusBarItem.warningForeground", 0xffffffff, 0xffffffff),
+            status_remote_bg: c("statusBarItem.remoteBackground", 0x16825dff, 0x16825dff),
+            status_remote_fg: c("statusBarItem.remoteForeground", 0xffffffff, 0xffffffff),
+            link_fg: c("textLink.foreground", 0x3794ffff, 0x006ab1ff),
+            button_secondary_hover_bg: col(&t, "button.secondaryHoverBackground", secondary_bg.to_u8_hex()),
+            scrim: c("widget.shadow", 0x00000066, 0x00000029).with_alpha(0.3),
             name: t.name.clone(),
             dark,
             fg,
@@ -621,6 +635,8 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.state.info", "ferrum.tag.infoBackground", 4.5),
     ("ferrum.state.warning", "ferrum.tag.warningBackground", 4.5),
     ("ferrum.collab.followForeground", "ferrum.collab.followBackground", 4.5),
+    ("statusBarItem.warningForeground", "statusBarItem.warningBackground", 4.5),
+    ("statusBarItem.remoteForeground", "statusBarItem.remoteBackground", 4.5),
     // icons, marks, focus rings
     ("editorCursor.foreground", "editor.background", 3.0),
     ("ferrum.accent.mark", "editor.background", 3.0),

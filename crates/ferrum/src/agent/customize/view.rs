@@ -177,6 +177,7 @@ impl CustomView {
     fn build_rows(&self, wb: &Workbench) -> Vec<Row> {
         let all = rows(wb);
         let live = super::live(wb, Agent::Claude);
+        let th = &wb.theme;
         let mut out = Vec::new();
         for sec in Section::ALL {
             let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
@@ -199,22 +200,22 @@ impl CustomView {
                 out.push(Row::Item(it.clone(), st.clone()));
                 // what the last action of the row did ("Updated to 1.1", an error)
                 if let Some((t, err, _)) = wb.agent.custom.progress.notes.get(&it.key()) {
-                    out.push(Row::Detail(t.clone(), if *err { Color::rgb(0xf48771) } else { Color::rgb(0x3794ff) }));
+                    out.push(Row::Detail(t.clone(), if *err { th.error_fg } else { th.state_info }));
                 }
                 if self.selected.as_deref() == Some(&it.key()) {
-                    let th_err = Color::rgb(0xf48771);
+                    let th_err = th.error_fg;
                     if let Some(t) = wb.agent.custom.tests.get(&it.key()) {
-                        let (text, col) = test_text(t);
-                        out.push(Row::Detail(text, col.unwrap_or(Color::rgb(0x9d9d9d))));
+                        let (text, col) = test_text(t, th);
+                        out.push(Row::Detail(text, col.unwrap_or(th.desc_fg)));
                     }
                     if let Some((s, e)) = live.get(&it.name).filter(|_| it.section == Section::Mcp && it.agent == Agent::Claude) {
-                        out.push(Row::Detail(format!("Running agent: {s}{}", if e.is_empty() { String::new() } else { format!(" — {e}") }), if s == "failed" { th_err } else { Color::rgb(0x9d9d9d) }));
+                        out.push(Row::Detail(format!("Running agent: {s}{}", if e.is_empty() { String::new() } else { format!(" — {e}") }), if s == "failed" { th_err } else { th.desc_fg }));
                     }
                     let reason = st.reason();
                     if !reason.is_empty() {
-                        out.push(Row::Detail(reason.to_string(), if matches!(st, State::Error(_)) { th_err } else { Color::rgb(0x9d9d9d) }));
+                        out.push(Row::Detail(reason.to_string(), if matches!(st, State::Error(_)) { th_err } else { th.desc_fg }));
                     }
-                    let grey = Color::rgb(0x9d9d9d);
+                    let grey = th.desc_fg;
                     if let Some(p) = it.mcp.as_ref().and_then(ferrum_agent::customize::control::package_pin) {
                         out.push(Row::Detail(match &p.version {
                             Some(v) => format!("Package {} pinned to {v} (Use Latest Version / Pin Version... in the menu)", p.package),
@@ -225,7 +226,7 @@ impl CustomView {
                         let x = &it.extra;
                         let ver = x.get("version").and_then(Value::as_str).unwrap_or("");
                         match x.get("latest").and_then(Value::as_str) {
-                            Some(l) => out.push(Row::Detail(format!("Version {ver} · {l} available"), Color::rgb(0x3794ff))),
+                            Some(l) => out.push(Row::Detail(format!("Version {ver} · {l} available"), th.state_info)),
                             None if !ver.is_empty() => out.push(Row::Detail(format!("Version {ver} · no newer version known (... > Check for Plugin Updates)"), grey)),
                             None => {}
                         }
@@ -240,7 +241,7 @@ impl CustomView {
                         }
                     }
                     if !it.detail.is_empty() && !matches!(it.section, Section::Mcp | Section::Plugins) {
-                        out.push(Row::Detail(it.detail.clone(), Color::rgb(0x9d9d9d)));
+                        out.push(Row::Detail(it.detail.clone(), th.desc_fg));
                     }
                 }
             }
@@ -406,22 +407,22 @@ impl Default for CustomView {
     }
 }
 
-fn test_text(t: &TestState) -> (String, Option<Color>) {
+fn test_text(t: &TestState, th: &crate::theme::UiTheme) -> (String, Option<Color>) {
     match t {
         TestState::Running => ("Testing: starting the server and asking for its tools...".into(), None),
-        TestState::Confirm(p) => (format!("Waiting for your answer: the program is inside this folder ({p})"), Some(Color::rgb(0xcca700))),
+        TestState::Confirm(p) => (format!("Waiting for your answer: the program is inside this folder ({p})"), Some(th.state_warning)),
         TestState::Done(o) if o.ok => (
             format!("✓ {} tool{}: {}", o.tools.len(), if o.tools.len() == 1 { "" } else { "s" }, o.tools.iter().map(|t| t.0.as_str()).take(12).collect::<Vec<_>>().join(", ")),
-            Some(Color::rgb(0x73c991)),
+            Some(th.state_success),
         ),
-        TestState::Done(o) => (format!("✗ Test failed: {}", o.error), Some(Color::rgb(0xf48771))),
+        TestState::Done(o) => (format!("✗ Test failed: {}", o.error), Some(th.error_fg)),
     }
 }
 
 fn state_color(wb: &Workbench, st: &State) -> Color {
     let th = &wb.theme;
     match st {
-        State::Active => th.get("testing.iconPassed", Color::rgb(0x73c991)),
+        State::Active => th.state_success,
         State::Error(_) => th.error_fg,
         State::Maybe(_) => th.warning_icon,
         State::Off(_) | State::Disabled(_) => th.desc_fg,
@@ -606,7 +607,7 @@ impl SidebarView for CustomView {
             let lines = wrap(cx, text, m.ui_small, rect.w - pad * 3.0);
             let bh = lines.len() as f32 * m.px(16.0) + m.px(40.0);
             let br = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, bh);
-            scene.fill_rounded(br, 3.0, th.get("inputValidation.warningBackground", Color::rgb(0x352a05)));
+            scene.fill_rounded(br, 3.0, th.get("inputValidation.warningBackground", th.tag_warning_bg));
             scene.border(br, 1.0, 3.0, th.warning_icon);
             for (i, l) in lines.iter().enumerate() {
                 let s = cx.text().shape(l, FontId::UI, m.ui_small, th.fg);
@@ -760,9 +761,9 @@ impl SidebarView for CustomView {
                         && let Some(v) = ferrum_agent::customize::control::plugin_update(it)
                     {
                         let label = "Update";
-                        let l = cx.text().shape(label, FontId::UI, m.ui_small, th.get("button.foreground", Color::rgb(0xffffff)));
+                        let l = cx.text().shape(label, FontId::UI, m.ui_small, th.button_fg);
                         let b = Rect::new(right - l.width() - m.px(12.0), yy + m.px(3.0), l.width() + m.px(12.0), row_h - m.px(6.0));
-                        let bg = th.get("extensionButton.prominentBackground", th.get("button.background", Color::rgb(0x0e639c)));
+                        let bg = th.get("extensionButton.prominentBackground", th.button_bg);
                         scene.fill_rounded(b, 2.0, if self.hover == Some(Hit::RowAct(vi, Act::Update)) { bg.fade(0.85) } else { bg });
                         scene.draw_text_line(&l, Point::new(b.x + m.px(6.0), b.y), b.h);
                         self.hits.push((b, Hit::RowAct(vi, Act::Update)));
@@ -1205,7 +1206,7 @@ impl CustomView {
         y += lh + gap;
         // test result
         if let Some(t) = &f.test {
-            let (text, col) = test_text(t);
+            let (text, col) = test_text(t, &th);
             for l in wrap(cx, &text, m.ui_small, w).into_iter().take(3) {
                 let s = cx.text().shape(&l, FontId::UI, m.ui_small, col.unwrap_or(th.desc_fg));
                 scene.draw_text_line(&s, Point::new(x0, y), m.px(18.0));
@@ -1258,24 +1259,22 @@ fn paint_spinner(scene: &mut Scene, r: Rect, step: u8, c: Color) {
     }
 }
 
-/// An ON / OFF switch (a pill with a knob; the accent colour when on).
+/// An ON / OFF switch (a pill with a knob; `ferrum.switch.*`: ivory when on in Forge).
 fn paint_switch(scene: &mut Scene, th: &crate::theme::UiTheme, r: Rect, on: bool, hover: bool) {
-    let accent = th.get("button.background", Color::rgb(0x0e639c));
-    let off_bg = th.get("input.background", Color::rgb(0x3c3c3c));
-    let bg = if on { accent } else { off_bg };
+    let bg = if on { th.switch_on_bg } else { th.switch_off_bg };
     scene.fill_rounded(r, r.h * 0.5, if hover { bg.fade(0.85) } else { bg });
-    scene.border(r, 1.0, r.h * 0.5, if on { accent } else { th.get("checkbox.border", Color::rgb(0x6b6b6b)) });
+    scene.border(r, 1.0, r.h * 0.5, if on { th.switch_on_bg } else { th.switch_off_border });
     let d = r.h - 4.0;
     let x = if on { r.right() - d - 2.0 } else { r.x + 2.0 };
-    scene.fill_rounded(Rect::new(x, r.y + 2.0, d, d), d * 0.5, if on { Color::rgb(0xffffff) } else { th.get("foreground", Color::rgb(0xbbbbbb)).fade(0.8) });
+    scene.fill_rounded(Rect::new(x, r.y + 2.0, d, d), d * 0.5, if on { th.switch_on_knob } else { th.switch_off_knob });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &crate::workbench::Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
-    let bg = th.get("button.secondaryBackground", Color::rgb(0x3a3d41));
-    let bg = if hover && enabled { th.get("button.secondaryHoverBackground", Color::rgb(0x45494e)) } else { bg };
+    let bg = th.button_secondary_bg;
+    let bg = if hover && enabled { th.button_secondary_hover_bg } else { bg };
     scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.5) });
-    let fg = th.get("button.secondaryForeground", Color::rgb(0xcccccc));
+    let fg = th.button_secondary_fg;
     let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { fg } else { fg.fade(0.6) });
     scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
 }

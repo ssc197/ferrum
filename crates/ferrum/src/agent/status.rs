@@ -70,8 +70,8 @@ pub fn update(wb: &mut Workbench, _cx: &mut Cx) {
             if let Some(m) = reported_mode(wb)
                 && super::modes::acts_without_asking(wb, &wb.agent.selected, &m)
             {
-                it.background = Some(wb.theme.get("statusBarItem.warningBackground", ferrum_gfx::Color::rgb(0x7a6400)));
-                it.color = Some(wb.theme.get("statusBarItem.warningForeground", ferrum_gfx::Color::rgb(0xffffff)));
+                it.background = Some(wb.theme.status_warning_bg);
+                it.color = Some(wb.theme.status_warning_fg);
                 it.tooltip = format!("{} This mode acts without asking you about some actions; the mode picker in the chat switches back to Ask.", it.tooltip);
             }
             wb.status.set(it);
