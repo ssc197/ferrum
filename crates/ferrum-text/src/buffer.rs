@@ -2266,6 +2266,14 @@ impl Buffer {
         self.merger.is_some()
     }
 
+    /// An atomic hold or an explicit transaction is open: the text holds edits the graph
+    /// does not have yet, so it is not the graph's state (a snapshot or a convergence hash
+    /// taken now would be wrong) and [`Buffer::apply_remote`] would answer `Busy`. The
+    /// collaboration layer waits for the end of the turn.
+    pub fn collab_busy(&self) -> bool {
+        !self.log.holds.is_empty() || self.history.depth > 0
+    }
+
     /// The graph frontier (wire op ids; what travels). Not [`Buffer::frontier`], the log's.
     pub fn collab_frontier(&self) -> Frontier {
         match (&self.merger, self.log.collab.as_ref().and_then(|c| c.last())) {

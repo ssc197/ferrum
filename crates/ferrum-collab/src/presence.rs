@@ -117,6 +117,12 @@ impl Publisher {
         }
     }
 
+    /// Send the current presence again at the end of the turn (after a reconnect: what was
+    /// in flight was lost).
+    pub fn resend(&mut self) {
+        self.republish = true;
+    }
+
     /// End of the turn: what to send, if anything.
     pub fn take(&mut self) -> Option<PresenceW> {
         let cur = self.current.as_ref()?;
