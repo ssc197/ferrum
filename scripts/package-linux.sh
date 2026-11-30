@@ -102,9 +102,10 @@ mkdir -p "$T"
 cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/README.txt" "$T/"
 cp -r "$ICONS" "$T/icons"
 cp "$REPO/packaging/guides/INSTALL.md" "$T/INSTALL.md"
-# The fonts compiled into the binary are OFL-1.1: their licences travel with it.
+# The licences of the fonts compiled into the binary travel with it: OFL-1.1 (Inter,
+# JetBrains Mono) and the Symbols Nerd Font's licences with its attribution NOTICE.
 mkdir -p "$T/licenses"
-cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$T/licenses/"
+cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$T/licenses/"
 cat > "$T/install.sh" <<'EOF'
 #!/bin/sh
 # Per-user install of Ferrum into ~/.local (no root). Usage: ./install.sh [--uninstall]
@@ -189,7 +190,7 @@ for s in "$ICONS"/*; do
 done
 install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
-install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
+install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$D/usr/share/doc/ferrum/"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
 Ferrum $VERSION. MIT licence (see the source repository).
 
@@ -198,6 +199,15 @@ Bundled fonts (compiled into the binary), SIL Open Font License 1.1:
     licence: /usr/share/doc/ferrum/OFL-Inter.txt
   JetBrains Mono (Regular, Italic, Bold, Bold Italic), Copyright 2020 The JetBrains Mono
     Project Authors; licence: /usr/share/doc/ferrum/OFL-JetBrainsMono.txt
+
+Bundled symbol font (compiled into the binary, the terminal's symbol fallback):
+  Symbols Nerd Font Mono (SymbolsNerdFontMono-Regular.ttf), Nerd Fonts v3.5.1,
+    Copyright (c) 2014 Ryan L McIntyre; MIT: /usr/share/doc/ferrum/SymbolsNerdFont-LICENSE.txt
+  Its icon sets keep their own licences: MIT, Apache-2.0, CC BY 4.0 (Codicons, Font
+  Awesome), SIL OFL 1.1 and the Unlicense. Every set and its authors are credited in
+    /usr/share/doc/ferrum/SymbolsNerdFont-NOTICE.txt
+  with the licence texts SymbolsNerdFont-Apache-2.0.txt, SymbolsNerdFont-CC-BY-4.0.txt
+  and SymbolsNerdFont-OFL-1.1.txt in the same directory.
 EOF
 SIZE_KB="$(du -sk "$D" | cut -f1)"
 cat > "$D/DEBIAN/control" <<EOF

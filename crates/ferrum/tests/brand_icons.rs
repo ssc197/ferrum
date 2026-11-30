@@ -52,6 +52,33 @@ fn title_bar_mark_is_the_brand_art() {
     assert_eq!(pixel(&img, x0 + 26, y0 + 24), RUST, "no spark in the simple mark");
 }
 
+/// Licence and notice files of the bundled Symbols Nerd Font that every package ships.
+const SYMBOLS_LICENCE_FILES: [&str; 5] = [
+    "SymbolsNerdFont-LICENSE.txt",
+    "SymbolsNerdFont-NOTICE.txt",
+    "SymbolsNerdFont-Apache-2.0.txt",
+    "SymbolsNerdFont-CC-BY-4.0.txt",
+    "SymbolsNerdFont-OFL-1.1.txt",
+];
+
+/// The text of member `name` of an uncompressed tar archive (empty when absent).
+fn tar_member(tar: &[u8], name: &str) -> String {
+    let mut off = 0;
+    while off + 512 <= tar.len() {
+        let h = &tar[off..off + 512];
+        let n = String::from_utf8_lossy(&h[..100]).trim_end_matches('\0').to_string();
+        if n.is_empty() {
+            break;
+        }
+        let size = usize::from_str_radix(String::from_utf8_lossy(&h[124..136]).trim_matches(|c: char| c == '\0' || c == ' '), 8).unwrap_or(0);
+        if n == name {
+            return String::from_utf8_lossy(&tar[off + 512..off + 512 + size]).into_owned();
+        }
+        off += 512 + size.div_ceil(512) * 512;
+    }
+    String::new()
+}
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -89,6 +116,13 @@ fn package_linux_installs_every_icon() {
     }
     assert!(list.contains("usr/share/icons/hicolor/scalable/apps/ferrum.svg"), "{list}");
     assert!(list.contains("usr/share/doc/ferrum/OFL-Inter.txt"), "{list}");
+    // The symbols font's licences and attribution notice.
+    for f in SYMBOLS_LICENCE_FILES {
+        assert!(list.contains(&format!("usr/share/doc/ferrum/{f}")), "{f} missing:\n{list}");
+    }
+    let copyright = Command::new("dpkg-deb").arg("--fsys-tarfile").arg(&deb).output().expect("dpkg-deb --fsys-tarfile");
+    let doc = tar_member(&copyright.stdout, "./usr/share/doc/ferrum/copyright");
+    assert!(doc.contains("Symbols Nerd Font") && doc.contains("CC BY 4.0") && doc.contains("SymbolsNerdFont-NOTICE.txt"), "{doc}");
     let tgz = std::fs::read_dir(out_dir.path())
         .unwrap()
         .flatten()
@@ -99,4 +133,7 @@ fn package_linux_installs_every_icon() {
     let t = String::from_utf8_lossy(&t.stdout);
     assert!(t.contains("/icons/512x512/ferrum.png") && t.contains("/icons/scalable/ferrum.svg"), "{t}");
     assert!(t.contains("/licenses/OFL-JetBrainsMono.txt"), "{t}");
+    for f in SYMBOLS_LICENCE_FILES {
+        assert!(t.contains(&format!("/licenses/{f}")), "{f} missing:\n{t}");
+    }
 }

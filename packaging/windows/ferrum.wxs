@@ -39,6 +39,13 @@
         <!-- Licences of the fonts compiled into ferrum.exe (SIL OFL 1.1). -->
         <File Id="OFL_Inter.txt" Source="$(var.BinDir)\OFL-Inter.txt" KeyPath="no" />
         <File Id="OFL_JetBrainsMono.txt" Source="$(var.BinDir)\OFL-JetBrainsMono.txt" KeyPath="no" />
+        <!-- Symbols Nerd Font Mono (Nerd Fonts v3.5.1, MIT): its icon sets' licences and the
+             attribution NOTICE that credits each set (CC BY 4.0 among them). -->
+        <File Id="SymbolsNerdFont_LICENSE.txt" Source="$(var.BinDir)\SymbolsNerdFont-LICENSE.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_NOTICE.txt" Source="$(var.BinDir)\SymbolsNerdFont-NOTICE.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_Apache_2.0.txt" Source="$(var.BinDir)\SymbolsNerdFont-Apache-2.0.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_CC_BY_4.0.txt" Source="$(var.BinDir)\SymbolsNerdFont-CC-BY-4.0.txt" KeyPath="no" />
+        <File Id="SymbolsNerdFont_OFL_1.1.txt" Source="$(var.BinDir)\SymbolsNerdFont-OFL-1.1.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />

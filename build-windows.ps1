@@ -132,8 +132,10 @@ if ($Package) {
     Remove-Item -Recurse -Force $bin -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     Copy-Item $exe $bin
-    # The fonts compiled into the exe are OFL-1.1: their licences travel with it (zip and MSI).
+    # The licences of the fonts compiled into the exe travel with it (zip and MSI): OFL-1.1
+    # (Inter, JetBrains Mono) and the Symbols Nerd Font's licences with its attribution NOTICE.
     Copy-Item (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts\OFL-*.txt") $bin
+    Copy-Item (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts\SymbolsNerdFont-*.txt") $bin
     $pexe = Join-Path $bin "ferrum.exe"
     Sign-File $pexe
 
@@ -143,6 +145,7 @@ if ($Package) {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item $pexe $stage
     Copy-Item (Join-Path $bin "OFL-*.txt") $stage
+    Copy-Item (Join-Path $bin "SymbolsNerdFont-*.txt") $stage
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
