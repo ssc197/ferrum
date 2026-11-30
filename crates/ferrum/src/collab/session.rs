@@ -38,6 +38,7 @@ pub const TOAST_JOIN: &str = "collab.join";
 pub const TOAST_STARTED: &str = "collab.started";
 
 /// What a guest's sender thread sends, in order.
+#[allow(clippy::large_enum_variant)] // one per message in flight, like `Msg` itself
 enum Out {
     Msg(CollabChannel, Msg),
     Snapshot(Snapshot),

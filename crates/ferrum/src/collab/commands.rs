@@ -88,7 +88,7 @@ pub fn register(r: &mut CommandRegistry) {
             if let Some(id) = a.get("participant").and_then(Value::as_u64) {
                 return session::remove(wb, id as u8);
             }
-            pick_participant(wb, "Select a participant to remove", |wb, id| session::remove(wb, id));
+            pick_participant(wb, "Select a participant to remove", session::remove);
         })
         .category(CAT),
     );

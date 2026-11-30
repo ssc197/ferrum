@@ -457,7 +457,8 @@ fn excluded_and_escaping_paths() {
     for (i, path) in hostile.iter().enumerate() {
         link.send(5, &m::DocOpen { id: 200 + i as u64, path: rp(path) }.into());
     }
-    let wait = |pred: &dyn Fn(&[(u32, Msg)]) -> bool| {
+    type Pred<'a> = &'a dyn Fn(&[(u32, Msg)]) -> bool;
+    let wait = |pred: Pred| {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !pred(&inbox.0.lock().unwrap()) {
             assert!(Instant::now() < deadline, "timed out: {:?}", inbox.0.lock().unwrap().iter().map(|(c, x)| (*c, x.name())).collect::<Vec<_>>());

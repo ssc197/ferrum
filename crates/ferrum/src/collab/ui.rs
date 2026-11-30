@@ -127,6 +127,7 @@ fn wrap(cx: &mut Cx, text: &str, font: FontId, fs: f32, w: f32) -> Vec<String> {
     crate::modal::wrap_detail(text, w, |s| cx.text().shape(s, font, fs, Color::rgb(0)).width())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn button(scene: &mut Scene, cx: &mut Cx, m: &Metrics, r: Rect, label: &str, fill: Color, fg: Color, font: FontId) {
     if fill.a > 0.0 {
         scene.fill_rounded(r, m.px(8.0), fill);
@@ -134,6 +135,9 @@ fn button(scene: &mut Scene, cx: &mut Cx, m: &Metrics, r: Rect, label: &str, fil
     let l = cx.text().shape(label, font, m.ui, fg);
     scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
 }
+
+/// One deferred drawing step of the popover (its height is known only after the layout).
+type PaintOp = Box<dyn FnOnce(&mut Scene, &mut Cx)>;
 
 /// Paint the popover (on a top layer) and record its controls.
 pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
@@ -149,7 +153,7 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
     let inner = w - pad * 2.0;
     let mut hits: Vec<(&'static str, Rect)> = Vec::new();
     // Lay out first (the height depends on the content), then paint.
-    let mut ops: Vec<Box<dyn FnOnce(&mut Scene, &mut Cx)>> = Vec::new();
+    let mut ops: Vec<PaintOp> = Vec::new();
     let mut cy = y + pad;
     let title_h = m.px(22.0);
     {
