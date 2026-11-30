@@ -1,0 +1,22 @@
+[package]
+name = "ferrum-collab"
+version = "0.1.0"
+edition = "2024"
+description = "Ferrum real-time collaboration, headless: secure transport (listener, dialer, Noise records, admission, limits)"
+
+# `snow` without its `std` feature: `std` names `ring/std` and
+# `sha2/std` without `?`, which would pull in `ring` (C and assembly) and `sha2`. Without
+# it snow builds as `no_std + alloc` with exactly the suite of 9.2. `blake2` derives the
+# psk (keyed BLAKE2s) and `getrandom` makes ids and secrets: both are the versions snow
+# already uses, so no new crate is compiled for them.
+[dependencies]
+snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+blake2 = { version = "0.10", default-features = false }
+getrandom = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+log = "0.4"
+crossbeam-channel = "0.5"
+ferrum-remote-proto = { path = "../ferrum-remote-proto" }
+
+[dev-dependencies]
+ferrum-remote = { path = "../ferrum-remote" }
