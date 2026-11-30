@@ -225,7 +225,6 @@ impl Workbench {
     /// The tooltip of the item under `pos`, if it has one.
     fn tooltip_target(&mut self, pos: Point) -> Option<Target> {
         let l = self.layout.clone();
-        let m = self.m;
         // Status bar: above the item, like VS Code.
         if l.status.contains(pos) {
             let i = self.status.hit(pos)?;
@@ -249,6 +248,11 @@ impl Workbench {
                     return Some(Target::new(r, self.tip_with_key(&title, &cmd), Place::Right));
                 }
                 Hit::ActivityManage => return Some(Target::new(r, "Manage", Place::Right)),
+                Hit::CommandCenter => {
+                    let key = |cmd: &str| self.spaced_key(cmd).map(|k| format!(" ({k})")).unwrap_or_default();
+                    let t = format!("Search files{} · Commands{}", key("workbench.action.quickOpen"), key("workbench.action.showCommands"));
+                    return Some(Target::new(r, t, Place::Below));
+                }
                 Hit::TitleChat => {
                     let n = crate::agent::attention_count(self);
                     let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");
@@ -304,7 +308,7 @@ impl Workbench {
         }
         // Side bar: the view's own items, and the title row's "more actions" button.
         if l.sidebar.contains(pos) {
-            let more = Rect::new(l.sidebar.right() - m.px(30.0), l.sidebar.y + (m.px(35.0) - m.px(20.0)) * 0.5, m.px(20.0), m.px(20.0));
+            let more = self.sidebar_more_button();
             if more.contains(pos) {
                 return Some(Target::new(more, "Views and More Actions...", Place::Below));
             }

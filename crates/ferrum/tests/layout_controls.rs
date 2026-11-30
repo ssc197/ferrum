@@ -1,7 +1,7 @@
 //! The title bar's controls (VS Code's `workbench.layoutControl` "icons" + the Chat
-//! button) and the chat hidden by default, on the real `ferrum` binary in scripted mode
-//! (1280 px wide: Chat at x 1166, Primary Side Bar 1198, Panel 1224, Secondary Side Bar
-//! 1250, all 22 px square at y 4).
+//! button) and the chat hidden by default, on the real `ferrum` binary in scripted mode.
+//! Positions come from dump-state (`/titleBar/controls/<i>/rect`, read by the `click-at`
+//! and `move-to` steps), never from literal coordinates.
 //!
 //! `FERRUM_SHOTS=dir cargo test -p ferrum --test layout_controls -- --ignored screenshots`
 //! writes the screenshots.
@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
 
-const CHAT: (u32, u32) = (1177, 15);
-const SIDEBAR: (u32, u32) = (1209, 15);
-const PANEL: (u32, u32) = (1235, 15);
-const AUX: (u32, u32) = (1261, 15);
+const CHAT: &str = "/titleBar/controls/0/rect";
+const SIDEBAR: &str = "/titleBar/controls/1/rect";
+const PANEL: &str = "/titleBar/controls/2/rect";
+const AUX: &str = "/titleBar/controls/3/rect";
 
-fn at(p: (u32, u32)) -> String {
-    format!("{} {}", p.0, p.1)
+/// A dump-state pointer for the `click-at` / `move-to` steps.
+fn at(p: &str) -> String {
+    p.to_string()
 }
 
 /// Run `script` in a window of `folder` (`None`: an empty window), 1280x800.
@@ -58,7 +59,7 @@ fn controls(s: &Value) -> Vec<(String, Vec<f64>, bool)> {
 fn first_start_hides_the_chat_and_the_controls_toggle_each_part() {
     let e = env(true, "claude", json!([]));
     let s = format!(
-        "settle\n{}click {}\nsettle\n{}click {}\nsettle\n{}key ctrl+alt+i\nsettle\n{}key ctrl+alt+b\nsettle\n{}cmd workbench.action.chat.toggle\nsettle\n{}cmd workbench.action.chat.toggle\nsettle\nclick {}\nsettle\nclick {}\nsettle\n{}click {}\nclick {}\nsettle\n{}",
+        "settle\n{}click-at {}\nsettle\n{}click-at {}\nsettle\n{}key ctrl+alt+i\nsettle\n{}key ctrl+alt+b\nsettle\n{}cmd workbench.action.chat.toggle\nsettle\n{}cmd workbench.action.chat.toggle\nsettle\nclick-at {}\nsettle\nclick-at {}\nsettle\n{}click-at {}\nclick-at {}\nsettle\n{}",
         dump(&e, "start.json"),
         at(CHAT),
         dump(&e, "chat-open.json"),
@@ -83,10 +84,19 @@ fn first_start_hides_the_chat_and_the_controls_toggle_each_part() {
     let c = controls(&start);
     let ids: Vec<&str> = c.iter().map(|x| x.0.as_str()).collect();
     assert_eq!(ids, ["chat", "sidebar", "panel", "auxiliaryBar"]);
-    assert_eq!(c[0].1, vec![1166.0, 4.0, 22.0, 22.0]);
-    assert_eq!(c[1].1, vec![1198.0, 4.0, 22.0, 22.0]);
-    assert_eq!(c[2].1, vec![1224.0, 4.0, 22.0, 22.0]);
-    assert_eq!(c[3].1, vec![1250.0, 4.0, 22.0, 22.0]);
+    // The layout controls are 22 px squares 10 px apart, 12 px from the
+    // right edge, centred in the 38 px title bar; the Chat button (26 high) 12 px left of them
+    let title = start["layout"]["title"].clone();
+    let (tw, th) = (title[2].as_f64().unwrap(), title[3].as_f64().unwrap());
+    for k in 1..4 {
+        assert_eq!((c[k].1[2], c[k].1[3]), (22.0, 22.0), "{:?}", c[k]);
+        assert_eq!(c[k].1[1], ((th - 22.0) / 2.0).round(), "{:?}", c[k]);
+    }
+    assert_eq!(c[3].1[0] + 22.0, tw - 12.0, "{c:?}");
+    assert_eq!(c[2].1[0] + 22.0 + 10.0, c[3].1[0], "{c:?}");
+    assert_eq!(c[1].1[0] + 22.0 + 10.0, c[2].1[0], "{c:?}");
+    assert_eq!(c[0].1[0] + c[0].1[2] + 12.0, c[1].1[0], "{c:?}");
+    assert_eq!(c[0].1[3], 26.0, "{c:?}");
     // the Chat button shows the chat focused, and hides it again
     let o = st("chat-open.json");
     assert_eq!(o["auxVisible"], true);
@@ -115,7 +125,7 @@ fn the_chat_state_is_remembered_per_folder_and_for_the_empty_window() {
     std::fs::create_dir_all(&other).unwrap();
     record_trust(&e, &other, true);
     // folder ws: open the chat, quit
-    let (code, out) = window(&e, &format!("settle\nclick {}\nsettle\n", at(CHAT)), Some(&e.ws), None);
+    let (code, out) = window(&e, &format!("settle\nclick-at {}\nsettle\n", at(CHAT)), Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
     // ws again: shown; another folder without a saved layout: hidden
     let (code, out) = window(&e, &format!("settle\n{}", dump(&e, "ws.json")), Some(&e.ws), None);
@@ -125,7 +135,7 @@ fn the_chat_state_is_remembered_per_folder_and_for_the_empty_window() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "other.json")["auxVisible"], false, "a new folder starts with the chat hidden");
     // ws: hide it; it stays hidden there
-    let (code, out) = window(&e, &format!("settle\nclick {}\nsettle\n", at(CHAT)), Some(&e.ws), None);
+    let (code, out) = window(&e, &format!("settle\nclick-at {}\nsettle\n", at(CHAT)), Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
     let (code, out) = window(&e, &format!("settle\n{}", dump(&e, "ws2.json")), Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
@@ -151,10 +161,10 @@ fn tooltips_name_the_toggles_with_their_keys_and_hover_marks_one_button() {
     let e = env(true, "claude", json!([]));
     let mut s = String::from("settle\n");
     for (n, p) in [("t-chat", CHAT), ("t-side", SIDEBAR), ("t-panel", PANEL), ("t-aux", AUX)] {
-        s.push_str(&format!("move 640 400\nwait 50\nmove {}\nwait 700\n{}", at(p), dump(&e, &format!("{n}.json"))));
+        s.push_str(&format!("move 640 400\nwait 50\nmove-to {}\nwait 700\n{}", at(p), dump(&e, &format!("{n}.json"))));
     }
     // a click hides the tooltip; the chat's own Hide button has one too
-    s.push_str(&format!("click {}\nsettle\n{}", at(CHAT), dump(&e, "clicked.json")));
+    s.push_str(&format!("click-at {}\nsettle\n{}", at(CHAT), dump(&e, "clicked.json")));
     let (code, out) = window(&e, &s, Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
     let tip = |n: &str| state(&e, n)["tooltip"]["shown"].as_str().unwrap_or("").to_string();
@@ -172,9 +182,13 @@ fn tooltips_name_the_toggles_with_their_keys_and_hover_marks_one_button() {
 #[test]
 fn the_chats_hide_button_closes_it_with_its_tooltip() {
     let e = env(true, "claude", json!([]));
-    // the Secondary Side Bar is 340 px wide at the right: its title row's x is the last
-    // 30 px (8 px margin + 22 px button), 35 px high below the 30 px title bar
-    let s = format!("settle\ncmd workbench.action.chat.open\nsettle\nmove 640 400\nmove 1261 47\nwait 700\n{}click 1261 47\nsettle\n{}", dump(&e, "tip.json"), dump(&e, "hidden.json"));
+    // the chat's Hide button: where the chat view last painted it (its `acts` in dump-state)
+    let (code, out) = window(&e, &format!("settle\ncmd workbench.action.chat.open\nsettle\n{}", dump(&e, "open.json")), Some(&e.ws), None);
+    assert_eq!(code, 0, "{out}");
+    let acts = state(&e, "open.json")["agent"]["view"]["acts"].clone();
+    let hide = acts.as_array().unwrap().iter().find(|a| a["act"] == "Hide").unwrap_or_else(|| panic!("no Hide act: {acts}"))["rect"].clone();
+    let (x, y) = (hide[0].as_f64().unwrap() + hide[2].as_f64().unwrap() / 2.0, hide[1].as_f64().unwrap() + hide[3].as_f64().unwrap() / 2.0);
+    let s = format!("settle\nassert-state /auxVisible true\nmove 640 400\nmove {x} {y}\nwait 700\n{}click {x} {y}\nsettle\n{}", dump(&e, "tip.json"), dump(&e, "hidden.json"));
     let (code, out) = window(&e, &s, Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "tip.json")["tooltip"]["shown"], "Hide Secondary Side Bar (Ctrl+Alt+B)");
@@ -188,7 +202,7 @@ fn a_card_while_the_chat_is_hidden_badges_the_chat_button_until_the_chat_opens()
     let turns = json!([[{"permission": {"tool_id": "t1", "tool_call": {"kind": "execute", "title": "Run rm", "rawInput": {"command": "rm -rf build"}}, "stop_if_rejected": true}}]]);
     let e = env(true, "claude", turns);
     let s = format!(
-        "{OPEN}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\ncmd workbench.action.chat.close\nsettle\n{}wait-for 15000 /toasts >= 1\nsettle\n{}wait 1500\n{}move 640 400\nmove {}\nwait 700\n{}click {}\nsettle\n{}cmd workbench.action.chat.close\nsettle\n{}",
+        "{OPEN}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\ncmd workbench.action.chat.close\nsettle\n{}wait-for 15000 /toasts >= 1\nsettle\n{}wait 1500\n{}move 640 400\nmove-to {}\nwait 700\n{}click-at {}\nsettle\n{}cmd workbench.action.chat.close\nsettle\n{}",
         dump(&e, "before.json"),
         dump(&e, "badge.json"),
         dump(&e, "idle-hidden.json"),
@@ -239,7 +253,7 @@ fn hovering_a_control_repaints_only_its_tiles() {
     let e = env(true, "claude", json!([]));
     let shot = e.root.join("hover.png");
     // frame 1: nothing hovered; frame 2: the Panel toggle hovered (no tooltip yet)
-    let s = format!("settle\nmove 640 400\nsettle\nshot {}\nmove {}\nshot {}\n{}", shot.display(), at(PANEL), shot.display(), dump(&e, "h.json"));
+    let s = format!("settle\nmove 640 400\nsettle\nshot {}\nmove-to {}\nshot {}\n{}", shot.display(), at(PANEL), shot.display(), dump(&e, "h.json"));
     let (code, out) = window(&e, &s, Some(&e.ws), Some(&shot));
     assert_eq!(code, 0, "{out}");
     let h = state(&e, "h.json");
@@ -272,9 +286,9 @@ fn screenshots() {
         let o = common::output(&mut c);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     };
-    shot("1-hidden-hover-panel", &format!("settle\nmove {}\nwait 700\n", at(PANEL)));
-    shot("2-hover-chat", &format!("settle\nmove {}\nwait 700\n", at(CHAT)));
+    shot("1-hidden-hover-panel", &format!("settle\nmove-to {}\nwait 700\n", at(PANEL)));
+    shot("2-hover-chat", &format!("settle\nmove-to {}\nwait 700\n", at(CHAT)));
     shot("3-chat-open", "settle\ncmd workbench.action.chat.open\nsettle\nwait 300\nmove 640 400\n");
-    shot("4-all-hidden", &format!("settle\nclick {}\nsettle\nclick {}\nmove 640 400\nsettle\n", at(SIDEBAR), at(AUX)));
-    shot("5-badge", &format!("{OPEN}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\ncmd workbench.action.chat.close\nwait-for 15000 /toasts >= 1\nsettle\nmove {}\nwait 700\n", at(CHAT)));
+    shot("4-all-hidden", &format!("settle\nclick-at {}\nsettle\nclick-at {}\nmove 640 400\nsettle\n", at(SIDEBAR), at(AUX)));
+    shot("5-badge", &format!("{OPEN}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\ncmd workbench.action.chat.close\nwait-for 15000 /toasts >= 1\nsettle\nmove-to {}\nwait 700\n", at(CHAT)));
 }

@@ -647,7 +647,7 @@ impl SidebarView for ReviewView {
         self.rect = rect;
         let th = wb.theme.clone();
         let m = wb.m;
-        let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
+        let title = Rect::new(rect.x, rect.y - m.panel_header_h, rect.w, m.panel_header_h);
         let (chat_tab, _) = paint_container_tabs(wb, scene, cx, title, true);
         self.push(chat_tab, Act::TabChat);
         let pad = m.px(12.0);

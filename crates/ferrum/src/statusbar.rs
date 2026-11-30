@@ -110,9 +110,8 @@ impl StatusBar {
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, rect: Rect, th: &UiTheme, m: &Metrics, bg: Color) {
         self.hits.clear();
-        scene.fill_rect(rect, bg);
-        if th.status_border.a > 0.0 {
-            scene.fill_rect(Rect::new(rect.x, rect.y, rect.w, 1.0), th.status_border);
+        if bg.a > 0.0 {
+            scene.fill_rect(rect, bg);
         }
         let pad = m.px(5.0);
         let gap = m.px(2.0);

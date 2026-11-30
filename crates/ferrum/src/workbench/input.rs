@@ -857,6 +857,13 @@ impl Workbench {
                         cx.request_redraw();
                         return;
                     }
+                    Some(Hit::CommandCenter) => {
+                        // What VS Code's command centre does: Quick Open.
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, "workbench.action.quickOpen", &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
                     Some(Hit::TitleChat) => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "workbench.action.chat.toggle", &Value::Null);
@@ -1214,8 +1221,12 @@ impl Workbench {
         match self.drag {
             Some(WbDrag::Sash { hit, start, start_size }) => {
                 match hit {
-                    Hit::SidebarSash => self.sidebar.size = (start_size + pos.x - start.x).clamp(140.0, self.size.w - 300.0),
-                    Hit::AuxSash => self.aux.size = (start_size - (pos.x - start.x)).clamp(220.0, (self.size.w - 300.0).max(220.0)),
+                    Hit::SidebarSash => {
+                        self.sidebar.size = (start_size + pos.x - start.x).clamp(super::paint::SIDEBAR_MIN, (self.size.w - 300.0).max(super::paint::SIDEBAR_MIN))
+                    }
+                    Hit::AuxSash => {
+                        self.aux.size = (start_size - (pos.x - start.x)).clamp(super::paint::AUX_MIN, (self.size.w - 300.0).max(super::paint::AUX_MIN))
+                    }
                     Hit::PanelSash => self.panel.size = (start_size - (pos.y - start.y)).clamp(80.0, self.size.h - 150.0),
                     Hit::GroupSash(i) => {
                         let total: f32 = self.layout.editor_area.w;
