@@ -448,11 +448,13 @@ fn scrollback_commands_and_keys() {
 #[test]
 fn tab_list_click_switches_and_trash_kills() {
     let e = env();
-    // Maximized panel at 1000x600: the tab list is the right-hand column, rows start at y=125.
+    // Maximized panel at 1000x600: the tab list is the right-hand column (its rows and kill
+    // buttons come from dump-state).
+    let t = "/panelViews/1/state";
     let o = run(
         &e,
         &format!(
-            "cmd workbench.action.toggleMaximizedPanel\n{PRELUDE}key ctrl+shift+`\nwait-term 20000 $\nassert-state /panelViews/1/state/active 1\nclick 900 137\nassert-state /panelViews/1/state/active 0\nclick 900 161\nassert-state /panelViews/1/state/active 1\nclick 978 161"
+            "cmd workbench.action.toggleMaximizedPanel\n{PRELUDE}key ctrl+shift+`\nwait-term 20000 $\nassert-state {t}/active 1\nclick-at {t}/listRows/0\nassert-state {t}/active 0\nclick-at {t}/listRows/1\nassert-state {t}/active 1\nclick-at {t}/killButtons/1"
         ),
         &["--no-render", "--size", "1000x600"],
     );

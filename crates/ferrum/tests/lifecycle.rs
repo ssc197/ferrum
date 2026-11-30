@@ -249,10 +249,10 @@ fn dirty_preview_tab_is_never_replaced() {
     std::fs::write(e.ws.join("b.txt"), "zzz\n").unwrap();
     let s = "/sidebarViews/1/state";
     let script = format!(
-        "settle\nclick 120 98\nwait-for 3000 /tabs/0/preview == true\n\
+        "settle\nclick-at /sidebarViews/0/state/rows/0/rect\nwait-for 3000 /tabs/0/preview == true\n\
          cmd workbench.action.replaceInFiles\ntype foo\nwait-for 5000 {s}/results >= 1\nkey tab\ntype bar\n\
          cmd search.action.replaceAllNoConfirm\nwait-for 3000 /tabs/0/dirty == true\nassert-state /tabs/0/preview false\n\
-         cmd workbench.view.explorer\nclick 120 120\nwait-for 3000 /tabs/1/title == \"b.txt\""
+         cmd workbench.view.explorer\nsettle\nclick-at /sidebarViews/0/state/rows/1/rect\nwait-for 3000 /tabs/1/title == \"b.txt\""
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{err}\n{}", st["tabs"]);

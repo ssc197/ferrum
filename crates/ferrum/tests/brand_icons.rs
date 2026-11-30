@@ -36,20 +36,20 @@ fn pixel(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 3] {
 
 #[test]
 fn title_bar_mark_is_the_brand_art() {
-    // 1x: a 16 px box at (14, 7) of the 30 px title bar: the pixel-grid drawing, so the
-    // stem starts exactly at x = 5 and the ingot is solid at x = 1.
+    // 1x: an 18 px box at (14, 10) of the 38 px title bar: the simple
+    // drawing (ingot + F) at 18/200 of the art: the F's stem covers x 5.9-8.1, y 4.5-13.5.
     let img = screenshot("1");
-    let (x0, y0) = (14, 7);
-    assert_eq!(pixel(&img, x0 + 5, y0 + 4), IVORY, "stem top-left");
-    assert_eq!(pixel(&img, x0 + 1, y0 + 8), RUST, "ingot left edge");
-    assert_eq!(pixel(&img, x0 + 4, y0 + 8), RUST, "left of the stem");
-    assert_eq!(pixel(&img, x0 + 6, y0 + 11), IVORY, "stem bottom");
-    // 2x: 32 physical pixels, the simple drawing (no spark).
+    let (x0, y0) = (14, 10);
+    assert_eq!(pixel(&img, x0 + 7, y0 + 6), IVORY, "stem top");
+    assert_eq!(pixel(&img, x0 + 1, y0 + 9), RUST, "ingot left edge");
+    assert_eq!(pixel(&img, x0 + 4, y0 + 9), RUST, "left of the stem");
+    assert_eq!(pixel(&img, x0 + 7, y0 + 12), IVORY, "stem bottom");
+    // 2x: 36 physical pixels, the simple drawing (no spark).
     let img = screenshot("2");
-    let (x0, y0) = (28, 14);
-    assert_eq!(pixel(&img, x0 + 12, y0 + 16), IVORY, "F stem");
+    let (x0, y0) = (28, 20);
+    assert_eq!(pixel(&img, x0 + 14, y0 + 18), IVORY, "F stem");
     assert_eq!(pixel(&img, x0 + 16, y0 + 4), RUST, "ingot above the F");
-    assert_eq!(pixel(&img, x0 + 24, y0 + 22), RUST, "no spark in the simple mark");
+    assert_eq!(pixel(&img, x0 + 26, y0 + 24), RUST, "no spark in the simple mark");
 }
 
 fn repo() -> PathBuf {

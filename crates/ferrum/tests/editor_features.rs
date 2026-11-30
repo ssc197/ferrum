@@ -534,7 +534,10 @@ fn minimap_settings() {
             assert_eq!(mm(&s)["layout"]["rowH"], 4.0);
         }
     }
-    assert!(widths["narrow"] <= 30.0 + 8.0 && widths["narrow"] < widths["default"], "maxColumn bounds the width: {widths:?}");
+    // (30 columns + the 8 px decorations lane + a 10 px margin each
+    // side; at most 72 px)
+    assert!(widths["narrow"] <= 30.0 + 8.0 + 20.0 && widths["narrow"] < widths["default"], "maxColumn bounds the width: {widths:?}");
+    assert!(widths["default"] <= 72.0, "{widths:?}");
 }
 
 /// The slider: shown on hover, a click centres it there, dragging scrolls the editor.
