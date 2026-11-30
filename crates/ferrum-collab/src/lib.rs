@@ -12,6 +12,7 @@ pub mod invite;
 pub mod jail;
 pub mod keys;
 pub mod net;
+pub mod presence;
 
 /// Called from background threads after they enqueue something (the same shape as
 /// `ferrum_remote::Waker`).
