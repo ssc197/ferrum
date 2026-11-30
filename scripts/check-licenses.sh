@@ -10,8 +10,10 @@
 # A crate passes when its SPDX expression can be satisfied with the allowed licences ("A
 # OR B": one side; "A AND B": both; "A WITH exception": A; the legacy "A/B" is "A OR B").
 # Bundled assets (fonts) are listed in the allow-list's [assets] section with their licence
-# and licence file; the check fails when a file or its licence file is missing, or when a
-# font file in a listed directory is not listed.
+# expression and licence files; the check fails when a file or a licence file is missing,
+# when a licence file is not the text of a licence it names, when the expression needs a
+# licence that neither the crate list nor [asset-licenses] allows, or when a font file in a
+# listed directory is not listed.
 # A crate with no licence field (only a licence file) fails until it is listed. Prints the
 # failing crates and exits 1 if there is any; never changes a crate. Needs cargo and
 # python3; reads Cargo.lock as is (--locked). FERRUM_LICENSES_ALLOWED names another allow-list file.
@@ -39,15 +41,23 @@ import json, re, sys
 
 meta_path, allowed_path, list_all, roots = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4:]
 allowed = {}  # licence -> rank (its line in the file): "A OR B" reports the better ranked side
-assets = []   # (path, licence, licence file) from the [assets] section
+asset_allowed = []  # licences allowed for bundled assets only ([asset-licenses])
+assets = []   # (path, licence expression, [licence files]) from the [assets] section
 section = "crates"
 for line in open(allowed_path, encoding="utf-8"):
     line = line.split("#", 1)[0].strip()
-    if line == "[assets]":
-        section = "assets"
-    elif section == "assets" and line:
-        assets.append(tuple(line.split()))
-    elif line and line not in allowed:
+    if line in ("[assets]", "[asset-licenses]"):
+        section = line[1:-1]
+    elif not line:
+        continue
+    elif section == "assets":
+        toks = line.split()
+        files = [t for t in toks[1:] if "/" in t]
+        expr = " ".join(t for t in toks[1:] if "/" not in t)
+        assets.append((toks[0], expr, files) if expr and files and "/" in toks[-1] else None)
+    elif section == "asset-licenses":
+        asset_allowed.append(line)
+    elif line not in allowed:
         allowed[line] = len(allowed)
 meta = json.load(open(meta_path, encoding="utf-8"))
 pkgs = {p["id"]: p for p in meta["packages"]}
@@ -169,32 +179,56 @@ print("%d third-party %s checked against %s" % (checked, scope, allowed_path))
 for g in sorted(used):
     names = sorted(set(used[g]))
     print("  %-34s %4d  %s" % (g, len(names), ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")))
-# Bundled assets: each listed file and its licence file exist, the licence file is the
-# licence named, and no font file in a listed directory is missing from the list.
+# Bundled assets: each listed file and its licence files exist, the expression is allowed
+# (crate licences plus [asset-licenses]), every licence it names whose text is known is in
+# one of the licence files, and no font file in a listed directory is missing from the list.
 import os
 repo = os.path.dirname(os.path.abspath(allowed_path)) + "/.."
 asset_failed = []
-LICENCE_TEXT = {"OFL-1.1": "SIL OPEN FONT LICENSE Version 1.1"}
+LICENCE_TEXT = {
+    "OFL-1.1": "SIL OPEN FONT LICENSE Version 1.1",
+    "MIT": "Permission is hereby granted, free of charge, to any person obtaining a copy",
+    "Apache-2.0": "Apache License\n                           Version 2.0, January 2004",
+    "CC-BY-4.0": "Attribution 4.0 International",
+    "Unlicense": "This is free and unencumbered software released into the public domain.",
+}
+crate_allowed = dict(allowed)
+for a in asset_allowed:
+    allowed.setdefault(a, len(allowed))
 listed = set()
 for entry in assets:
-    if len(entry) != 3:
-        asset_failed.append("malformed [assets] line: %s" % " ".join(entry))
+    if entry is None:
+        asset_failed.append("malformed [assets] line (want: path, licence expression, licence file...)")
         continue
-    path, lic, lic_file = entry
+    path, expr, lic_files = entry
     listed.add(os.path.normpath(path))
     if not os.path.isfile(os.path.join(repo, path)):
         asset_failed.append("%s: listed but missing" % path)
-    lf = os.path.join(repo, lic_file)
-    if not os.path.isfile(lf):
-        asset_failed.append("%s: licence file %s missing" % (path, lic_file))
-    elif lic in LICENCE_TEXT and LICENCE_TEXT[lic] not in open(lf, encoding="utf-8", errors="replace").read():
-        asset_failed.append("%s: %s is not the %s text" % (path, lic_file, lic))
+    try:
+        tree = parse(tokens(expr))
+    except Bad as ex:
+        asset_failed.append("%s: unreadable licence expression %r (%s)" % (path, expr, ex))
+        continue
+    if satisfy(tree) is None:
+        asset_failed.append("%s: %s is not allowed (crate licences + [asset-licenses])" % (path, expr))
+    texts = []
+    for lic_file in lic_files:
+        lf = os.path.join(repo, lic_file)
+        if not os.path.isfile(lf):
+            asset_failed.append("%s: licence file %s missing" % (path, lic_file))
+        else:
+            texts.append(open(lf, encoding="utf-8", errors="replace").read())
+    for lic in sorted(set(re.findall(r"[A-Za-z0-9.+\-]+", expr)) - {"AND", "OR", "WITH"}):
+        if lic in LICENCE_TEXT and texts and not any(LICENCE_TEXT[lic] in t for t in texts):
+            asset_failed.append("%s: no licence file (%s) has the %s text" % (path, ", ".join(lic_files), lic))
+allowed.clear()
+allowed.update(crate_allowed)
 for d in sorted({os.path.dirname(p) for p in listed}):
     for f in sorted(os.listdir(os.path.join(repo, d))):
         rel = os.path.normpath(os.path.join(d, f))
         if f.lower().endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2")) and rel not in listed:
             asset_failed.append("%s: bundled but not listed under [assets]" % rel)
-print("%d bundled asset(s) checked: %s" % (len(assets), ", ".join(sorted({e[1] for e in assets if len(e) == 3})) or "none"))
+print("%d bundled asset(s) checked: %s" % (len(assets), "; ".join(sorted({e[1] for e in assets if e})) or "none"))
 if asset_failed:
     print("%d asset problem(s):" % len(asset_failed))
     for f in asset_failed:
