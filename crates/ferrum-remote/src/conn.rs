@@ -1,5 +1,7 @@
 //! The connection to one `ferrum-server`: child process, link threads, handshake, request
-//! deadlines, disconnect reporting.
+//! deadlines, disconnect reporting. [`Connection::over_stream`] makes the same connection
+//! over a stream the caller already holds (a collaboration guest's secure stream to the
+//! host): no child process, and it cannot be reconnected.
 
 use crate::Waker;
 use ferrum_remote_proto::frame::{CONTROL, DEFAULT_WINDOW};
@@ -139,7 +141,9 @@ struct Deadlines {
 }
 
 pub(crate) struct Conn {
-    spec: SpawnSpec,
+    /// `None` for a connection over a caller's stream ([`Connection::over_stream`]).
+    spec: Option<SpawnSpec>,
+    label: String,
     waker: Waker,
     link: Mutex<Option<Link>>,
     child: Mutex<Option<Child>>,
@@ -360,8 +364,41 @@ impl Connection {
     /// Start the server and the handshake. Returns at once (spawning a process is quick;
     /// the handshake completes in the background: [`ConnEvent::Connected`]).
     pub fn spawn(spec: SpawnSpec, waker: Waker) -> anyhow::Result<Connection> {
+        let label = spec.program.display().to_string();
+        let c = Self::new(Some(spec), label, waker);
+        c.start()?;
+        Ok(c)
+    }
+
+    /// A connection over a stream the caller already has (a collaboration guest's secure
+    /// stream). The handshake runs as for a spawned server (`Hello`,
+    /// then [`ConnEvent::Connected`] on `Welcome`); the peer's preamble must come first.
+    /// There is no child process: [`Connection::reconnect`] returns an error, `kill` and
+    /// `shutdown` only close the link. The stream ends when the link's writer thread ends
+    /// (the connection dropped or the link closed): a `writer` that shuts its socket down
+    /// on drop ends both directions. `label` names the peer in logs and errors.
+    pub fn over_stream<R, W>(reader: R, writer: W, waker: Waker, label: &str) -> anyhow::Result<Connection>
+    where
+        R: std::io::Read + Send + 'static,
+        W: std::io::Write + Send + 'static,
+    {
+        let c = Self::new(None, label.to_string(), waker);
+        *lock(&c.inner.spawned_at) = Instant::now();
+        let generation = c.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        c.start_link(reader, writer, generation, LinkOptions::default())?;
+        Ok(c)
+    }
+
+    /// What the connection is to: the server program, or the `label` of
+    /// [`Connection::over_stream`].
+    pub fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    fn new(spec: Option<SpawnSpec>, label: String, waker: Waker) -> Connection {
         let inner = Arc::new(Conn {
             spec,
+            label,
             waker,
             link: Mutex::new(None),
             child: Mutex::new(None),
@@ -382,19 +419,20 @@ impl Connection {
             spawned_at: Mutex::new(Instant::now()),
             ready_after: Mutex::new(None),
         });
-        let c = Connection { inner };
-        c.start()?;
-        Ok(c)
+        Connection { inner }
     }
 
     fn start(&self) -> anyhow::Result<()> {
         let c = &self.inner;
+        let Some(spec) = c.spec.as_ref() else {
+            anyhow::bail!("the connection to {} cannot be reconnected (it has no server process); connect again", c.label);
+        };
         let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *lock(&c.spawned_at) = Instant::now();
         *lock(&c.ready_after) = None;
-        let mut cmd = c.spec.command();
+        let mut cmd = spec.command();
         let (mut child, _tree) = ferrum_platform::process::spawn_contained(&mut cmd)
-            .map_err(|e| anyhow::anyhow!("cannot start {}: {e}", c.spec.program.display()))?;
+            .map_err(|e| anyhow::anyhow!("cannot start {}: {e}", spec.program.display()))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
         if let Some(err) = child.stderr.take() {
@@ -418,12 +456,23 @@ impl Connection {
         // Keep the Job Object (Windows) as long as the child: closing it kills wsl.exe's
         // tree, so the server sees EOF even if this process dies.
         *lock(&c.tree) = Some(_tree);
+        *lock(&c.child) = Some(child);
+        // A `wsl.exe` warning or a login banner may precede the server's preamble.
+        self.start_link(stdout, stdin, generation, LinkOptions { preamble_scan: 64 * 1024, ..Default::default() })
+    }
+
+    /// Start the link threads on `reader` / `writer`, send `Hello`, make sure the deadline
+    /// thread runs.
+    fn start_link<R, W>(&self, reader: R, writer: W, generation: u64, opts: LinkOptions) -> anyhow::Result<()>
+    where
+        R: std::io::Read + Send + 'static,
+        W: std::io::Write + Send + 'static,
+    {
+        let c = &self.inner;
         lock(&c.stderr_tail).clear();
         *lock(&c.state) = ConnState::Connecting;
         let handler = Arc::new(ConnHandler { conn: Arc::downgrade(c), generation });
-        // A `wsl.exe` warning or a login banner may precede the server's preamble.
-        let link = Link::start(stdout, stdin, handler, LinkOptions { preamble_scan: 64 * 1024, ..Default::default() })?;
-        *lock(&c.child) = Some(child);
+        let link = Link::start(reader, writer, handler, opts)?;
         *lock(&c.link) = Some(link.clone());
         link.send(
             CONTROL,
@@ -446,7 +495,12 @@ impl Connection {
 
     /// Start a fresh server process after a disconnect. Proxies made on the old process
     /// are dead (their events said so); create new ones. Nothing is replayed implicitly.
+    /// A connection made with [`Connection::over_stream`] cannot be reconnected: this returns
+    /// an error and leaves it as it is.
     pub fn reconnect(&self) -> anyhow::Result<()> {
+        if self.inner.spec.is_none() {
+            return self.start();
+        }
         self.kill();
         lock(&self.inner.sinks).clear();
         self.start()
@@ -494,6 +548,14 @@ impl Connection {
             return (chan, None);
         }
         lock(&self.inner.sinks).insert(chan, sink);
+        // `disconnected` (the link's reader thread) sets the state before it drains the
+        // sinks: a sink inserted after that drain is found here and told once.
+        if let ConnState::Disconnected(r) = self.state() {
+            if let Some(s) = lock(&self.inner.sinks).remove(&chan) {
+                s.disconnect(&r);
+            }
+            return (chan, None);
+        }
         if let (Some(l), Some(w)) = (&link, window)
             && w > DEFAULT_WINDOW
         {
@@ -805,5 +867,83 @@ impl Chan {
 impl Drop for Chan {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    struct Silent;
+    impl Handler for Silent {
+        fn message(&self, link: &Link, chan: u32, _m: Msg, size: u32) {
+            link.consumed(chan, size);
+        }
+        fn closed(&self, _reason: &str) {}
+    }
+
+    struct Count(std::sync::atomic::AtomicUsize);
+    impl Sink for Count {
+        fn deliver(&self, link: &Link, chan: u32, _m: Msg, size: u32) {
+            link.consumed(chan, size);
+        }
+        fn disconnect(&self, _reason: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Whether channels can be opened from any thread (the
+    /// collaboration gateway's relay workers): `Connection` and `Chan` are `Send + Sync`,
+    /// ids come from an atomic counter, the sink map and the link are behind mutexes.
+    #[test]
+    fn channels_open_from_many_threads() {
+        assert_send_sync::<Connection>();
+        assert_send_sync::<Chan>();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let _server = Link::start(s.try_clone().unwrap(), s, Arc::new(Silent), LinkOptions::default()).unwrap();
+        let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+        let chans: Vec<Vec<Chan>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8)
+                .map(|_| {
+                    let conn = conn.clone();
+                    sc.spawn(move || (0..50).map(|_| Chan::open(&conn, Msg::Close(msg::Close {}), Arc::new(|| {}), None)).collect::<Vec<_>>())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ids: Vec<u32> = chans.iter().flatten().map(|c| c.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 400);
+        assert_eq!(lock(&conn.inner.sinks).len(), 400);
+    }
+
+    /// A channel registered while the connection is going down is told so exactly once,
+    /// whichever of the two threads gets there first.
+    #[test]
+    fn register_racing_a_disconnect_reports_it_once() {
+        for _ in 0..200 {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, _) = l.accept().unwrap();
+            let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+            let sinks: Vec<Arc<Count>> = (0..20).map(|_| Arc::new(Count(Default::default()))).collect();
+            std::thread::scope(|sc| {
+                let conn2 = conn.clone();
+                sc.spawn(move || conn2.inner.disconnected("gone"));
+                for k in &sinks {
+                    conn.register(k.clone(), None);
+                }
+            });
+            drop(s);
+            for k in &sinks {
+                assert_eq!(k.0.load(Ordering::SeqCst), 1, "a sink must hear of the disconnect exactly once");
+            }
+        }
     }
 }
