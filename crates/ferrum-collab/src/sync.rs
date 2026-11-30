@@ -1069,6 +1069,11 @@ impl GuestDoc {
         self.generation
     }
 
+    /// The `DocOpen` request id (what `DocOpened` / `DocOpenFailed` answer).
+    pub fn open_id(&self) -> u64 {
+        self.open_id
+    }
+
     pub fn phase(&self) -> GuestPhase {
         self.phase
     }

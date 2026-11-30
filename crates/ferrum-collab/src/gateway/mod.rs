@@ -72,6 +72,8 @@ pub enum CollabChannel {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // one per message, short-lived
 pub enum GatewayEvent {
+    /// The guest opened a collaboration channel (the app may send on it from now on).
+    Opened(CollabChannel),
     /// A message of the guest on a collaboration channel.
     Message(CollabChannel, Msg),
     /// The link ended (the guest left, closed or the connection broke). Reported once.
@@ -324,6 +326,7 @@ impl Handler for GwHandler {
                     link.set_recv_window(chan, 8 << 20);
                 }
                 link.send(chan, &msg::Opened { pid: 0, info: String::new() }.into());
+                sh.push(GatewayEvent::Opened(c));
             }
             Msg::OpenTree(_) | Msg::OpenWatcher(_) | Msg::OpenFinder(_) | Msg::OpenSearch(_) => {
                 let (tx, rx) = unbounded();

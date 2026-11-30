@@ -319,12 +319,14 @@ fn collaboration_channels_reach_the_app_and_the_end_is_reported() {
     e.client.send(23, m::DocOpen { id: 1, path: rp("/proj/notes.txt") });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut got = Vec::new();
-    while got.len() < 2 && Instant::now() < deadline {
+    while got.len() < 4 && Instant::now() < deadline {
         got.extend(e.gw.poll());
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(matches!(&got[0], GatewayEvent::Message(CollabChannel::Session, Msg::Leave(_))), "{got:?}");
-    assert!(matches!(&got[1], GatewayEvent::Message(CollabChannel::Docs, Msg::DocOpen(o)) if o.id == 1), "{got:?}");
+    assert!(matches!(&got[0], GatewayEvent::Opened(CollabChannel::Session)), "{got:?}");
+    assert!(matches!(&got[1], GatewayEvent::Opened(CollabChannel::Docs)), "{got:?}");
+    assert!(matches!(&got[2], GatewayEvent::Message(CollabChannel::Session, Msg::Leave(_))), "{got:?}");
+    assert!(matches!(&got[3], GatewayEvent::Message(CollabChannel::Docs, Msg::DocOpen(o)) if o.id == 1), "{got:?}");
     assert!(e.woke.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     // The app answers on its channels.
     assert!(e.gw.send(CollabChannel::Session, &Msg::SessionEnded(m::SessionEnded { reason: 1 })));
