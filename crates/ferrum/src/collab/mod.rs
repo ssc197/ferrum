@@ -111,6 +111,15 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     changed
 }
 
+/// The window closes, quits, opens another folder or switches host: a session it hosts
+/// ends (guests are told `SessionEnded { 3 }`: "the host closed its window"). A guest
+/// window's own session ends by `guest::leave` before it switches.
+pub fn window_closing(wb: &mut Workbench) {
+    if wb.collab.host.is_some() {
+        session::end(wb, 3);
+    }
+}
+
 /// The end of a UI turn: shared documents send what this turn changed.
 pub fn end_of_turn(wb: &mut Workbench) {
     if wb.collab.host.is_some() {
@@ -130,7 +139,7 @@ pub fn update_status(wb: &mut Workbench) {
     } else if let Some(g) = &wb.collab.guest {
         match g.phase {
             guest::Phase::Connected => {
-                let t = if g.read_only { "Joined (Read-Only)" } else { "Joined" };
+                let t = format!("Joined {}'s session{}", g.host_name, if g.read_only { " (Read-Only)" } else { "" });
                 (t.to_string(), format!("Joined {}'s collaboration session", g.host_name), Some(th.tag_info_bg), Some(th.status_remote_fg), Some(th.state_info))
             }
             guest::Phase::Disconnected => ("Disconnected".into(), "Disconnected from the collaboration session".into(), Some(th.status_warning_bg), Some(th.status_warning_fg), Some(th.state_warning)),

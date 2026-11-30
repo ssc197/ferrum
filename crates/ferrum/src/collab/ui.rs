@@ -485,18 +485,23 @@ impl crate::workbench::views::SidebarView for SessionView {
         let th = wb.theme.clone();
         let pad = m.px(14.0);
         let mut y = rect.y + m.px(6.0);
-        // The connection pill (guests): "Connected", "Disconnected".
+        // Guests (the secondary side bar has no title row): "Session" and, at the right,
+        // the connection pill ("Connected", "Disconnected").
         if let Some(g) = &wb.collab.guest {
             let (text, bg, fg) = match g.phase {
                 GuestPhase::Connected => ("Connected", th.tag_success_bg, th.state_success),
                 GuestPhase::Disconnected => ("Disconnected", th.tag_warning_bg, th.state_warning),
                 _ => ("Reconnecting…", th.tag_warning_bg, th.state_warning),
             };
+            let row = m.px(24.0);
+            let t = cx.text().shape("Session", UI_SEMIBOLD, m.ui, th.text_strong);
+            scene.draw_text_line(&t, Point::new(rect.x + pad, y), row);
             let l = cx.text().shape(text, UI_MEDIUM, m.px(11.0), fg);
-            let pr = Rect::new(rect.x + pad, y, l.width() + m.px(16.0), m.px(20.0));
+            let pw = l.width() + m.px(16.0);
+            let pr = Rect::new(rect.right() - pad - pw, y + (row - m.px(20.0)) * 0.5, pw, m.px(20.0));
             scene.fill_rounded(pr, m.px(10.0), bg);
             scene.draw_text_line(&l, Point::new(pr.x + m.px(8.0), pr.y), pr.h);
-            y += m.px(20.0) + m.px(12.0);
+            y += row + m.px(12.0);
         }
         self.row_rects.clear();
         for r in rows(wb) {

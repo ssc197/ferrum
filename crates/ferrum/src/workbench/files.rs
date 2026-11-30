@@ -236,6 +236,7 @@ impl Workbench {
                 return;
             }
             self.save_session();
+            crate::collab::window_closing(self);
             self.force_close_all(cx);
         }
         // Servers of the previous folder (or of loose files) never outlive a folder switch:
@@ -293,6 +294,8 @@ impl Workbench {
         if self.workspace.is_some() {
             self.save_session();
         }
+        // The session of this window ends with its folder.
+        crate::collab::window_closing(self);
         self.force_close_all(cx);
         crate::lsp::stop_all(self, "host switched");
         crate::agent::stop_all(self, "host switched");
@@ -2647,6 +2650,8 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
     /// going on its own detached reaper thread. Returns how long it waited.
     pub fn shutdown_services(&mut self) -> Duration {
         let t0 = Instant::now();
+        // A collaboration session ends with the window (guests are told).
+        crate::collab::window_closing(self);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
         let terms = crate::terminal::take_terminals(self);

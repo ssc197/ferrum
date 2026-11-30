@@ -467,11 +467,12 @@ impl Workbench {
 
     /// The command centre's text: `<folder> — Search files, commands, symbols`.
     fn command_center_text(&self) -> String {
-        let folder = self
-            .workspace
-            .as_ref()
-            .and_then(|w| w.root.file_name())
-            .map(|n| if self.host.is_remote() { format!("{n} [{}]", self.host.label()) } else { n });
+        let folder = self.workspace.as_ref().and_then(|w| w.root.file_name()).map(|n| match self.host.remote() {
+            // A collaboration guest: `proj — Alex's session`.
+            Some(r) if r.is_collab() && !r.distro.is_empty() => format!("{n} — {}'s session", r.distro),
+            Some(_) => format!("{n} [{}]", self.host.label()),
+            None => n,
+        });
         match folder {
             Some(f) => format!("{f} — Search files, commands, symbols"),
             None => "Search files, commands, symbols".into(),

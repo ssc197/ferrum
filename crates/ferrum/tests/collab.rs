@@ -288,7 +288,7 @@ fn join_browse_and_watch() {
     assert_eq!(mid["collab"]["hostName"], "Sam");
     assert_eq!(mid["remote"]["title"], "proj [Collaboration: Sam] - Ferrum");
     assert_eq!(mid["statusById"]["status.remote"], "Collaboration: Sam");
-    assert_eq!(mid["statusById"]["status.collab"], "Joined (Read-Only)");
+    assert_eq!(mid["statusById"]["status.collab"], "Joined Sam's session (Read-Only)");
     let search = mid["sidebarViews"][1]["state"].to_string();
     assert!(search.contains("notes.txt") && search.contains("main.rs"), "{search}");
     assert!(!search.contains(".env") && !search.contains("needle-secret"), "{search}");

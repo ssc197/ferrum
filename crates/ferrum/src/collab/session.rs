@@ -412,7 +412,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 // Every guest is read-only, so the card offers what a read-only session
                 // offers: Accept Read-Only and Reject.
                 let actions = vec![
-                    ToastAction::new("Accept Read-Only", "ferrum.collab.accept", json!({"ticket": p.ticket, "readOnly": true})),
+                    ToastAction::new("Accept read-only", "ferrum.collab.accept", json!({"ticket": p.ticket, "readOnly": true})),
                     ToastAction::new("Reject", "ferrum.collab.reject", json!({"ticket": p.ticket})),
                 ];
                 let key = format!("{TOAST_JOIN}.{}", p.ticket);

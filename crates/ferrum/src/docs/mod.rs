@@ -1795,7 +1795,12 @@ impl DocStore {
         let mut out = std::mem::take(&mut self.deferred);
         self.poll_remote(&mut out);
         if let Some(c) = self.collab.as_mut() {
+            let from = out.len();
             c.poll(&mut self.docs, self.tab_width, &mut out);
+            let loaded: Vec<DocId> = out[from..].iter().filter_map(|e| if let StoreEvent::Loaded(d) = e { Some(*d) } else { None }).collect();
+            for id in loaded {
+                self.detect_language(id);
+            }
         }
         for (id, why) in std::mem::take(&mut self.revert_failed) {
             out.push(StoreEvent::RevertFailed(id, why));
