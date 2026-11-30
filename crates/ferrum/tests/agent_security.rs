@@ -893,3 +893,50 @@ fn stays_alive(pids: &[u32], ms: u64) -> Vec<bool> {
 fn yn(alive: bool) -> &'static str {
     if alive { "alive" } else { "gone" }
 }
+
+/// Ten messages on an unchanged folder
+/// still, each turn lists exactly what the agent changed, never the file the user edited
+/// right before sending, and a new nested folder the agent made is seen the turn after too.
+#[test]
+fn ten_messages_walk_the_folder_once_and_review_stays_exact() {
+    let turns: Vec<Value> = (0..10)
+        .map(|i| {
+            json!([
+                {"write_disk": {"path": format!("$ROOT/src/agent{i}.rs"), "content": "x\n", "announce": false}},
+                {"write_disk": {"path": format!("$ROOT/gen{i}/deep/f.rs"), "content": "x\n", "announce": false, "parents": true}},
+                {"write_disk": {"path": format!("$ROOT/gen{}/deep/f.rs", i.max(1) - 1), "content": format!("{i}\n"), "announce": false}},
+                {"text": "done"}
+            ])
+        })
+        .collect();
+    let e = env(true, "claude", Value::Array(turns));
+    for i in 0..400 {
+        std::fs::create_dir_all(e.ws.join(format!("lib/m{}", i / 20))).unwrap();
+        std::fs::write(e.ws.join(format!("lib/m{}/f{i}.rs", i / 20)), "x\n").unwrap();
+    }
+    std::fs::create_dir_all(e.ws.join("src")).unwrap();
+    std::fs::write(e.ws.join("user.rs"), "0\n").unwrap();
+    let mut s = OPEN.to_string();
+    for i in 0..10 {
+        s.push_str(&format!("write-file {} user edit {i}\n{SUBMIT}{}wait-for 15000 /agent/conns/0/turns/{i}/scanned == true\n", e.ws.join("user.rs").display(), turn_done(i)));
+    }
+    s.push_str(&dump(&e, "end.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let end = state(&e, "end.json");
+    for i in 0..10 {
+        let un = end["agent"]["conns"][0]["turns"][i]["unannounced"].as_array().cloned().unwrap_or_default();
+        let paths: Vec<String> = un.iter().map(|u| u["path"].as_str().unwrap_or("").to_string()).collect();
+        assert!(paths.iter().any(|p| p.ends_with(&format!("src/agent{i}.rs"))), "turn {i}: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with(&format!("gen{i}/deep/f.rs"))), "turn {i}: {paths:?}");
+        if i > 0 {
+            assert!(paths.iter().any(|p| p.ends_with(&format!("gen{}/deep/f.rs", i - 1))), "turn {i}: a change in the folder made the turn before: {paths:?}");
+        }
+        assert!(!paths.iter().any(|p| p.ends_with("user.rs")), "turn {i}: the user's edit before the message is not the turn's: {paths:?}");
+    }
+    if !remote() {
+        let snaps = &end["agent"]["snapshots"];
+        assert_eq!(snaps["walks"], 1, "one walk of the folder for ten messages: {snaps}");
+        assert!(snaps["updates"].as_u64().unwrap_or(0) >= 19, "{snaps}");
+    }
+}

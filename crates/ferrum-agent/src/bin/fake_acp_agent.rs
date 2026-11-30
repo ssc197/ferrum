@@ -396,6 +396,11 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         if let Some(d) = w.get("delay_ms").and_then(Value::as_u64) {
             std::thread::sleep(Duration::from_millis(d));
         }
+        if w.get("parents").and_then(Value::as_bool) == Some(true)
+            && let Some(d) = std::path::Path::new(&path).parent()
+        {
+            let _ = std::fs::create_dir_all(d);
+        }
         let _ = std::fs::write(&path, &content);
         if announce {
             a.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}));

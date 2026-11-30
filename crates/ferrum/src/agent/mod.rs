@@ -2562,6 +2562,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "lastCheckUs": a.gates.values().map(|g| g.last_scan_wall_us.load(std::sync::atomic::Ordering::Relaxed)).max().unwrap_or(0),
             "rechecks": a.scans.rechecks,
         }),
+        "snapshots": guard::snapshot_stats(wb),
         "turnsStarted": a.turns_started,
         "send": send::dump(wb),
         "customize": customize::dump(wb),

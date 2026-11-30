@@ -196,13 +196,9 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
 /// Does the snapshot `snap` of this machine's folder list a nested instruction file or
 /// `.claude/` folder the cached search did not find? Then the search is forgotten (the next
 /// check walks again) and true is returned.
-fn snapshot_misses(wb: &Workbench, snap: Option<&super::remote::Snap>) -> bool {
-    let (Some(m), Some(root)) = (snap.and_then(|s| s.local.as_ref()), super::root(wb)) else { return false };
-    let missed = wb.agent.walks.misses(&root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd')));
-    if missed {
-        wb.agent.walks.forget(&root);
-    }
-    missed
+fn snapshot_misses(snap: Option<&super::remote::Snap>) -> bool {
+    // (checked, and the search forgotten, by the snapshot's thread: [`local_snapshot`])
+    snap.is_some_and(|s| s.local.is_some() && s.missed)
 }
 
 /// May agent `id` start a process in this folder now? Each call that passes uses one fresh
@@ -731,6 +727,13 @@ pub struct TurnScans {
     rechecked: bool,
     /// Checks run again because a snapshot listed a new nested instruction file (tests).
     pub rechecks: u64,
+    /// This machine's folder: its snapshots, each updated from the previous one with the
+    /// changes the file system reported (one walk of the folder, not one per message).
+    tracker: Option<Arc<std::sync::Mutex<manifest::Tracker>>>,
+    /// A walk started by typing in the chat runs (at most one).
+    warming: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The remote host's snapshot started by typing (its slot is forgotten with the next one).
+    pub(super) warmed_remote: bool,
 }
 
 impl TurnScans {
@@ -839,6 +842,83 @@ fn poll_session_gate(wb: &mut Workbench) {
     wb.agent.chat_dirty = true;
 }
 
+/// The snapshot tracker of this machine's folder `root` (made on first use; another folder
+/// gets a new one).
+fn tracker(wb: &mut Workbench, root: &Path) -> Arc<std::sync::Mutex<manifest::Tracker>> {
+    if let Some(t) = &wb.agent.scans.tracker
+        && t.try_lock().map_or(true, |t| t.root() == root)
+    {
+        // (a snapshot in progress holds it: it is this folder's, the folder's state is
+        // reset with every folder switch)
+        return t.clone();
+    }
+    let t = Arc::new(std::sync::Mutex::new(manifest::Tracker::new(root, manifest::MAX_ENTRIES)));
+    wb.agent.scans.tracker = Some(t.clone());
+    t
+}
+
+/// This machine's folder, now (see [`manifest::Tracker`]); with `before`, the differences
+/// from it. The nested-instruction-file check of the configuration gate looks at what the
+/// snapshot recorded anew (everything after a walk). BLOCKING.
+fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project_config::WalkCache, before: Option<super::remote::Snap>) -> SnapResult {
+    let mut t = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = t.snapshot();
+    let m = taken.manifest;
+    let root = t.root().to_path_buf();
+    let missed = match &taken.fresh {
+        Some(fresh) => walks.misses(&root, fresh.iter().filter_map(|p| m.entries.get(p).map(|s| (p.as_path(), s.kind == 'd')))),
+        None => walks.misses(&root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd'))),
+    };
+    if missed {
+        walks.forget(&root);
+    }
+    let d = before.and_then(|b| b.local).map(|b| (t.diff(&b, &m), b.truncated || m.truncated));
+    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed }, d))
+}
+
+/// The user types in the chat: when the next message's snapshot would walk the whole
+/// folder (none taken yet, or the file system's change reports were lost), the walk starts
+/// now, off the UI thread, so the message does not wait for it. Started by typing only
+/// (never by a timer); at most one at a time; nothing when no walk is due.
+pub fn warm(wb: &mut Workbench) {
+    if wb.agent.scans.pending.is_some() || wb.agent.scans.job.is_some() || wb.agent.scans.warming.as_ref().is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire)) {
+        return;
+    }
+    let Some(root) = super::root(wb) else { return };
+    if super::hostfs::folder_is_remote(wb) {
+        // the server keeps its own tracker: its first walk starts now
+        if wb.agent.scans.warmed_remote {
+            return;
+        }
+        let Some(r) = super::hostfs::remote(wb).cloned() else { return };
+        wb.agent.scans.warmed_remote = true;
+        let _ = std::thread::Builder::new().name("ferrum-agent-scan".into()).spawn(move || r.warm());
+        return;
+    }
+    let t = tracker(wb, &root);
+    let due = t.try_lock().is_ok_and(|t| t.walk_due());
+    if !due {
+        return;
+    }
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    wb.agent.scans.warming = Some(flag.clone());
+    let _ = std::thread::Builder::new().name("ferrum-agent-scan".into()).spawn(move || {
+        let _ = t.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Folder snapshots of this machine's folder (tests, diagnostics): walks of the whole
+/// folder, updates from reported changes, the last one's wall time and paths read, whether
+/// the file system reports changes. `None` while a snapshot runs.
+pub fn snapshot_stats(wb: &Workbench) -> Value {
+    match wb.agent.scans.tracker.as_ref().map(|t| t.try_lock()) {
+        Some(Ok(t)) => json!({"walks": t.walks, "updates": t.updates, "lastUs": t.last_us, "lastPaths": t.last_paths, "watched": t.watched()}),
+        Some(Err(_)) => Value::Null,
+        None => json!({"walks": 0, "updates": 0}),
+    }
+}
+
 fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     let Some(root) = super::root(wb) else { return };
     let before = match &job {
@@ -847,18 +927,17 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     };
     // the folder is walked where it is: on this machine, or by the server of the remote host
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
+    let local = remote.is_none().then(|| tracker(wb, &root));
+    let walks = wb.agent.walks.clone();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     if std::thread::Builder::new()
         .name("ferrum-agent-scan".into())
         .spawn(move || {
-            let r: SnapResult = match remote {
-                Some(r) => r.snapshot(before.as_ref()),
-                None => {
-                    let m = Arc::new(manifest::snapshot(&root, manifest::MAX_ENTRIES));
-                    let d = before.and_then(|b| b.local).map(|b| (manifest::diff(&root, &b, &m), b.truncated || m.truncated));
-                    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None }, d))
-                }
+            let r: SnapResult = match (remote, local) {
+                (Some(r), _) => r.snapshot(before.as_ref()),
+                (None, Some(t)) => local_snapshot(&t, &walks, before),
+                (None, None) => Err("no folder".into()),
             };
             let _ = tx.send(r);
             waker();
@@ -999,7 +1078,7 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         // runs again after every snapshot there (it reads the known files only, one round
         // trip, unless the server's snapshot made it search again).
         let remote = snap.as_ref().is_some_and(|s| s.local.is_none()) && super::hostfs::folder_is_remote(wb);
-        if (snapshot_misses(wb, snap.as_ref()) || remote)
+        if (snapshot_misses(snap.as_ref()) || remote)
             && !wb.agent.scans.rechecked
             && let Some(id) = wb.agent.scans.pending.as_ref().map(|p| p.0.clone())
             && prompt_check(wb, &id)

@@ -190,6 +190,9 @@ pub struct RemoteAgents {
     /// Paths asked for and not fetched yet (no duplicate jobs).
     wanted: Mutex<std::collections::HashSet<PathBuf>>,
     policy: Mutex<Option<PolicyConfig>>,
+    /// The slot of the snapshot taken when the user started typing (only to start the
+    /// server's first walk early): forgotten with the next snapshot.
+    warm_slot: Mutex<Option<u32>>,
 }
 
 impl RemoteAgents {
@@ -208,6 +211,7 @@ impl RemoteAgents {
             jobs: tx,
             wanted: Mutex::new(Default::default()),
             policy: Mutex::new(None),
+            warm_slot: Mutex::new(None),
         });
         // The fetch thread: blocks on its queue (no wakeup when idle), ends when the last
         // handle to this host is dropped.
@@ -376,7 +380,8 @@ impl RemoteAgents {
     pub fn snapshot(&self, before: Option<&Snap>) -> SnapResult {
         let slot = self.host.new_slot();
         let cmp = before.and_then(|b| b.slot);
-        let d = self.host.snapshot(slot, cmp, &cmp.into_iter().collect::<Vec<_>>())?;
+        let forget: Vec<u32> = cmp.into_iter().chain(lock(&self.warm_slot).take()).collect();
+        let d = self.host.snapshot(slot, cmp, &forget)?;
         let diff = d.compared.then(|| {
             let v: Vec<Diff> = d
                 .diff
@@ -394,7 +399,17 @@ impl RemoteAgents {
                 .collect();
             (v, d.truncated || d.diff_cut)
         });
-        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated }, diff))
+        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated, missed: false }, diff))
+    }
+
+    /// A snapshot the user's typing started, so the server's first walk of the folder does
+    /// not delay the first message (the server's tracker keeps it). BLOCKING.
+    pub fn warm(&self) {
+        let slot = self.host.new_slot();
+        let forget: Vec<u32> = lock(&self.warm_slot).take().into_iter().collect();
+        if self.host.snapshot(slot, None, &forget).is_ok() {
+            *lock(&self.warm_slot) = Some(slot);
+        }
     }
 
     fn program_of(&self, path: &Path) -> Option<ProgramRef> {
@@ -418,6 +433,9 @@ pub struct Snap {
     pub local: Option<Arc<ferrum_agent::manifest::Manifest>>,
     pub slot: Option<u32>,
     pub truncated: bool,
+    /// This machine's snapshot listed a nested instruction file or `.claude/` folder the
+    /// configuration check's cached search had not found (its search was forgotten).
+    pub missed: bool,
 }
 
 /// The reasons the server's snapshot gives are the literals of `ferrum_agent::manifest`

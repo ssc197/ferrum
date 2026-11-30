@@ -1364,6 +1364,8 @@ impl SidebarView for ChatView {
                 self.input.set_focused(true);
                 let before = self.input.text()[..self.input.cursor()].to_string();
                 self.input.event(ev, cx);
+                // the folder snapshot the next message needs walks now if it must walk
+                super::guard::warm(wb);
                 if t == "/" && before.is_empty() && wb.agent.custom.inv.is_none() {
                     // the command and skill files join the agent's own list
                     super::customize::rescan(wb);

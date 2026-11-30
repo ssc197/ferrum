@@ -174,6 +174,9 @@ pub struct HostShared {
     /// message reads the known files only. A snapshot that lists a nested instruction file
     /// the search did not find makes the next check search again first.
     walks: Arc<project_config::WalkCache>,
+    /// The folder's snapshots: one walk, then each snapshot updated with the changes the file
+    /// system reported (`manifest::Tracker`).
+    tracker: Mutex<manifest::Tracker>,
 }
 
 pub struct AgentHost {
@@ -189,6 +192,7 @@ impl AgentHost {
             return Err((code::NOT_FOUND, format!("{} is not a folder", root.display())));
         }
         let root = std::fs::canonicalize(&root).map_err(|e| (code::NOT_FOUND, format!("{}: {e}", root.display())))?;
+        let tracker = manifest::Tracker::new(&root, manifest::MAX_ENTRIES);
         let sh = Arc::new(HostShared {
             root,
             trusted: o.trusted,
@@ -198,6 +202,7 @@ impl AgentHost {
             done: AtomicU64::new(0),
             cancels: Mutex::new(HashMap::new()),
             walks: project_config::WalkCache::new(),
+            tracker: Mutex::new(tracker),
         });
         lock(&cx.host.agent_hosts).insert(cx.chan, sh.clone());
         Ok(AgentHost { sh })
@@ -234,14 +239,22 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             msg::AgentScanDone { id: q.id, json: c.to_json() }.into()
         }
         Msg::AgentSnapshot(q) => {
-            let m = Arc::new(manifest::snapshot(&sh.root, manifest::MAX_ENTRIES));
-            if sh.walks.misses(&sh.root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd'))) {
+            let mut tracker = lock(&sh.tracker);
+            let taken = tracker.snapshot();
+            let m = taken.manifest;
+            // a nested instruction file the configuration check's search did not find: it
+            // searches again (only what the snapshot recorded anew can be new)
+            let missed = match &taken.fresh {
+                Some(fresh) => sh.walks.misses(&sh.root, fresh.iter().filter_map(|p| m.entries.get(p).map(|s| (p.as_path(), s.kind == 'd')))),
+                None => sh.walks.misses(&sh.root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd'))),
+            };
+            if missed {
                 sh.walks.forget(&sh.root);
             }
             let before = q.compare.and_then(|s| lock(&sh.slots).get(&s).cloned());
             let (mut diff, mut cut) = (Vec::new(), false);
             if let Some(b) = &before {
-                let d = manifest::diff(&sh.root, b, &m);
+                let d = tracker.diff(b, &m);
                 cut = d.len() > MAX_DIFF;
                 diff = d
                     .into_iter()

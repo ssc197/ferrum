@@ -27,6 +27,7 @@ pub mod program;
 pub mod quote;
 pub mod shell;
 pub mod timezone;
+pub mod treewatch;
 pub mod walltimer;
 pub mod vfs;
 pub mod winpath;

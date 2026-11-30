@@ -540,3 +540,51 @@ fn an_idle_agent_costs_no_wakeup_and_a_line_round_trip_is_measured() {
     drop(h);
     t.e.finish();
 }
+
+/// The snapshot before every message on the remote host (a user
+/// "sending a message is slow"): the server walks a large, unchanged folder once; every
+/// later snapshot (round trip included) costs a bounded time; what a turn changed is exactly
+/// what the agent changed, also when the user edited a file right before the message.
+#[test]
+fn snapshots_of_a_large_unchanged_folder_walk_it_once_and_attribute_right() {
+    let t = setup();
+    for i in (0..100_000).step_by(20) {
+        let d = t.ws.join(format!("node_modules/p{}/q{}", i / 400, (i / 20) % 20));
+        std::fs::create_dir_all(&d).unwrap();
+        for j in 0..20 {
+            std::fs::write(d.join(format!("f{j}.txt")), "x").unwrap();
+        }
+    }
+    std::fs::write(t.ws.join("user.rs"), "1").unwrap();
+    std::fs::write(t.ws.join("agent.rs"), "1").unwrap();
+    let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
+    let t0 = Instant::now();
+    let first = h.snapshot(1, None, &[]).unwrap();
+    let walk = t0.elapsed();
+    assert!(first.entries > 100_000, "{}", first.entries);
+    let rel = |d: &AgentDiffW| d.path.to_native().strip_prefix(&t.ws).unwrap().to_string_lossy().into_owned();
+    let mut times = Vec::new();
+    let mut prev = 1u32;
+    for round in 0..10u32 {
+        // the user edits right before sending: no wait for any watcher
+        std::fs::write(t.ws.join("user.rs"), format!("user {round}")).unwrap();
+        let before = 2 + 2 * round;
+        let t1 = Instant::now();
+        h.snapshot(before, None, &[prev]).unwrap();
+        times.push(t1.elapsed());
+        // the agent's turn
+        std::fs::write(t.ws.join("agent.rs"), format!("agent {round}")).unwrap();
+        std::fs::create_dir_all(t.ws.join(format!("new{round}/deep"))).unwrap();
+        std::fs::write(t.ws.join(format!("new{round}/deep/f.rs")), "x").unwrap();
+        let after = h.snapshot(before + 1, Some(before), &[before]).unwrap();
+        let got: std::collections::BTreeSet<(String, u8)> = after.diff.iter().map(|d| (rel(d), d.change)).collect();
+        let want: std::collections::BTreeSet<(String, u8)> = [("agent.rs".to_string(), 1), (format!("new{round}"), 0), (format!("new{round}/deep"), 0), (format!("new{round}/deep/f.rs"), 0)].into_iter().collect();
+        assert_eq!(got, want, "round {round}: the user's edit is not the agent's");
+        prev = before + 1;
+    }
+    println!("first snapshot (walk) {walk:?}; before-snapshots of later messages: {times:?}");
+    for d in &times {
+        // target well under 50 ms per message (measured: a few ms); room for a loaded machine
+        assert!(d.as_millis() < 50, "{times:?} (walk {walk:?})");
+    }
+}
