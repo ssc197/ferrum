@@ -220,7 +220,11 @@ pub fn register(r: &mut CommandRegistry) {
     };
     // Quick input.
     r.register(c("workbench.action.showCommands", "Show All Commands", "", |wb, _, _| quick_input::open_commands(wb)));
-    r.register(c("workbench.action.quickOpen", "Go to File...", "", |wb, _, _| quick_input::open_files(wb, "")));
+    // An optional string argument prefills the input (VS Code's `quickOpen` query).
+    r.register(c("workbench.action.quickOpen", "Go to File...", "", |wb, _, args| quick_input::open_files(wb, args.as_str().unwrap_or(""))));
+    r.register(c("breadcrumbs.focusAndSelect", "Focus and Select Breadcrumbs", "", |wb, cx, _| {
+        wb.run_command(cx, "workbench.action.gotoSymbol", &Value::Null);
+    }));
     r.register(c("workbench.action.gotoLine", "Go to Line/Column...", "", |wb, _, _| quick_input::open_goto_line(wb)));
     r.register(c("workbench.action.selectTheme", "Color Theme", "Preferences", |wb, _, _| quick_input::open_themes(wb)));
     r.register(c("workbench.action.editor.changeLanguageMode", "Change Language Mode", "", |wb, _, _| {

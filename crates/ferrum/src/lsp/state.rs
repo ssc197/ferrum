@@ -311,6 +311,8 @@ pub struct LspState {
     /// diagnostics changed, not on every wake / frame.
     pub counts_cache: std::cell::Cell<Option<(u64, Counts)>>,
     pub doc_symbols_restore: Option<(DocId, ferrum_text::SelectionSet, f32)>,
+    /// The last `documentSymbol` answer per document, for the breadcrumbs.
+    pub outlines: HashMap<DocId, Vec<crate::workbench::breadcrumbs::OutlineSymbol>>,
     pub ws_symbols_query: Option<String>,
     pub skipped: HashMap<DocId, (String, HostPath)>,
     /// Documents without a server because their location is not trusted (see

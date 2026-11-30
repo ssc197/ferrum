@@ -155,6 +155,10 @@ pub fn default_settings() -> Value {
         "workbench.colorTheme": "Ferrum Forge",
         // Row and bar heights of the chrome: "compact" | "comfortable" | "spacious".
         "ferrum.density": "comfortable",
+        // The title bar's search box (VS Code's command center) and the editor's
+        // breadcrumb row.
+        "window.commandCenter": true,
+        "breadcrumbs.enabled": true,
         "workbench.iconTheme": null,
         "workbench.sideBar.location": "left",
         "explorer.confirmDelete": true,

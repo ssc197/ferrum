@@ -6,8 +6,9 @@ pub mod folding;
 pub use files::restored_close_detail;
 pub mod history;
 mod input;
-mod paint;
+pub mod paint;
 pub mod views;
+pub mod breadcrumbs;
 
 pub use edit::{EditError, UndoGroup};
 pub use files::{OpenOptions, SaveKind};
@@ -648,6 +649,8 @@ pub struct Workbench {
     /// it is shown, its text, whether the window title text is drawn instead, and the
     /// Chat button's label width (the button's rect depends on it).
     pub title_paint: TitlePaint,
+    /// Breadcrumb segments as last painted: (group, rect, segment).
+    pub breadcrumbs: Vec<(usize, Rect, breadcrumbs::Segment)>,
     /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
     pub redraws: u64,
     pub wakes: u64,
@@ -805,6 +808,7 @@ impl Workbench {
             file_drag: None,
             window_theme_dark: None,
             title_paint: TitlePaint::default(),
+            breadcrumbs: Vec::new(),
             redraws: 0,
             wakes: 0,
             syntax_seen: Default::default(),
@@ -2035,6 +2039,8 @@ impl Workbench {
                 StatusItem::new("status.scm.branch", b)
                     .left(100)
                     .icon(crate::icons::Icon::Branch)
+                    // A 6 px Moss dot instead of the branch icon.
+                    .dot(self.theme.state_success)
                     .tooltip("Git branch"),
             ),
             None => self.status.remove("status.scm.branch"),
@@ -2065,7 +2071,7 @@ impl Workbench {
             };
             let indent = match b.indent {
                 ferrum_text::IndentStyle::Tabs => format!("Tab Size: {}", b.tab_width),
-                ferrum_text::IndentStyle::Spaces(n) => format!("Spaces: {n}"),
+                ferrum_text::IndentStyle::Spaces(n) => format!("Spaces {n}"),
             };
             let enc = match b.encoding() {
                 ferrum_text::Encoding::Utf8 => "UTF-8",

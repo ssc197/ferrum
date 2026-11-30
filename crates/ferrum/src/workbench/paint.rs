@@ -133,11 +133,14 @@ impl Workbench {
             x += gw + gap;
         }
         let strip_h = m.tab_strip_h;
+        // The breadcrumb row sits between the strip and the body when shown.
+        let crumbs: Vec<bool> = (0..self.groups.len()).map(|i| super::breadcrumbs::shown(self, i)).collect();
         for (i, g) in self.groups.iter_mut().enumerate() {
             let r = l.groups.get(i).copied().unwrap_or(Rect::ZERO);
+            let top = strip_h + if crumbs[i] { m.breadcrumb_h } else { 0.0 };
             g.rect = r;
             g.strip = Rect::new(r.x, r.y, r.w, strip_h.min(r.h));
-            g.body = Rect::new(r.x, r.y + strip_h, r.w, (r.h - strip_h).max(0.0));
+            g.body = Rect::new(r.x, r.y + top, r.w, (r.h - top).max(0.0));
         }
         self.layout = l;
     }
@@ -182,6 +185,7 @@ impl Workbench {
         self.update_builtin_status();
         self.compute_layout();
         self.hits.clear();
+        self.breadcrumbs.clear();
         let th = self.theme.clone();
         let m = self.m;
         // The frame: the title bar, the activity column, the status
@@ -243,6 +247,11 @@ impl Workbench {
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
+            if super::breadcrumbs::shown(self, gi) {
+                let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
+                let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
+                super::breadcrumbs::paint(self, gi, scene, cx, row);
+            }
             let body = self.groups[gi].body;
             let editor_focused = focused_group
                 && self.focus == Focus::Editor
@@ -306,7 +315,9 @@ impl Workbench {
 
         // ---- status bar
         // On the frame: no fill, no top border.
-        self.status.paint(scene, cx, l.status, &th, &m, Color::TRANSPARENT);
+        // The left group starts at the side bar's left edge + 2 (EDGE + 2 without a side bar).
+        let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
+        self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
 
         // ---- sash highlight
         let sash_hit = match self.drag {

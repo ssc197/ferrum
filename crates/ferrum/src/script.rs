@@ -1257,6 +1257,7 @@ impl Workbench {
                     "folds": v.folds.collapsed.iter().map(|f| json!([f.0 + 1, f.1 + 1])).collect::<Vec<_>>(),
                     "lastCost": v.dm.last_cost,
                     "lineH": v.geo.line_h,
+                    "adv": v.geo.adv,
                     "text": [v.geo.text.x, v.geo.text.y, v.geo.text.w, v.geo.text.h],
                     "foldLane": [v.geo.fold_lane.x, v.geo.fold_lane.y, v.geo.fold_lane.w, v.geo.fold_lane.h],
                     "minimap": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
@@ -1317,7 +1318,7 @@ impl Workbench {
         });
         let sidebar_views: Vec<Value> = (0..self.sidebar.views.len())
             .map(|i| {
-                crate::workbench::views::with_sidebar(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() }))
+                crate::workbench::views::with_sidebar(self, i, |v, _| json!({ "id": v.id(), "title": v.title(), "state": v.dump_state() }))
                     .unwrap_or(Value::Null)
             })
             .collect();
@@ -1354,6 +1355,17 @@ impl Workbench {
             "tabs": tabs,
             "activeGroup": self.active_group,
             "groups": self.groups.len(),
+            // The editor groups with their tab rects (`/groups` is the count).
+            "editorGroups": self.groups.iter().enumerate().map(|(i, g)| json!({
+                "rect": rect_json(g.rect),
+                "strip": rect_json(g.strip),
+                "body": rect_json(g.body),
+                "split": rect_json(g.split_button()),
+                "active": i == self.active_group,
+                "tabs": g.tab_dump(&self.docs),
+            })).collect::<Vec<_>>(),
+            "breadcrumbs": crate::workbench::breadcrumbs::dump(self),
+            "breadcrumbSegments": self.breadcrumbs.iter().filter(|(g, _, _)| *g == self.active_group).map(|(_, r, s)| json!({ "label": s.label, "rect": rect_json(*r) })).collect::<Vec<_>>(),
             "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux" },
             "quickInput": quick,
             "modal": self.modal.as_ref().map(|m| json!({

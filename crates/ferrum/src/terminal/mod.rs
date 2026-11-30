@@ -953,6 +953,9 @@ impl PanelView for TerminalView {
         json!({
             "active": self.active,
             "paints": self.paints,
+            // The tab list's rows and their kill buttons as last painted (`click-at`).
+            "listRows": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Tab(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
+            "killButtons": self.geo.hits.iter().filter(|(_, h)| matches!(h, UiHit::Kill(_))).map(|(r, _)| json!([r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
             "find": json!({
                 "open": self.find.open,
                 "query": self.find.input.text(),

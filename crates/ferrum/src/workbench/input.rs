@@ -952,6 +952,9 @@ impl Workbench {
                     cx.request_redraw();
                     return;
                 }
+                if *button == MouseButton::Left && super::breadcrumbs::press(self, pos, cx) {
+                    return;
+                }
                 for gi in 0..self.groups.len() {
                     // The agent's group: its "Following paused — Resume" bar, else any press
                     // there pauses following.
