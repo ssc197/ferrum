@@ -199,8 +199,8 @@ impl Workbench {
         let l = self.layout.clone();
         let radius = m.px(PANEL_RADIUS);
 
-        self.paint_title_bar(scene, cx);
-        self.paint_activity_bar(scene);
+        self.paint_title_bar(scene, cx, &th);
+        self.paint_activity_bar(scene, &th);
 
         // ---- side bar
         if l.sidebar.w > 0.0 {
@@ -250,7 +250,7 @@ impl Workbench {
             if super::breadcrumbs::shown(self, gi) {
                 let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
                 let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
-                super::breadcrumbs::paint(self, gi, scene, cx, row);
+                super::breadcrumbs::paint(self, gi, scene, cx, row, &th);
             }
             let body = self.groups[gi].body;
             let editor_focused = focused_group
@@ -478,8 +478,7 @@ impl Workbench {
 
     /// The title bar: the mark, the menu titles, the command centre (or
     /// the window title), the Chat button and the layout controls. It is the frame: no fill.
-    fn paint_title_bar(&mut self, scene: &mut Scene, cx: &mut Cx) {
-        let th = self.theme.clone();
+    fn paint_title_bar(&mut self, scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme) {
         let m = self.m;
         let t = self.layout.titlebar;
         if t.h <= 0.0 {
@@ -491,7 +490,7 @@ impl Workbench {
         let logo = Rect::new(t.x + m.px(14.0), t.y + ((t.h - ms) * 0.5).round(), ms, ms);
         let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
         scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
-        let hover_bg = toolbar_hover(&th);
+        let hover_bg = toolbar_hover(th);
         let menus = self.menu_title_rects(cx);
         let mut menus_end = logo.right();
         for (i, (r, lbl)) in menus.iter().enumerate() {
@@ -594,8 +593,7 @@ impl Workbench {
     }
 
     /// The activity bar: a column on the frame with rounded buttons.
-    fn paint_activity_bar(&mut self, scene: &mut Scene) {
-        let th = self.theme.clone();
+    fn paint_activity_bar(&mut self, scene: &mut Scene, th: &crate::theme::UiTheme) {
         let m = self.m;
         let icon_s = m.px(18.0);
         let hover_fill = th.list_hover_bg;
@@ -626,7 +624,7 @@ impl Workbench {
             let r = self.activity_button(i);
             draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)));
             if badge.is_some() {
-                crate::view_kit::paint_activity_badge(scene, &th, &m, r);
+                crate::view_kit::paint_activity_badge(scene, th, &m, r);
             }
             self.hits.push(r, Hit::Activity(i));
         }

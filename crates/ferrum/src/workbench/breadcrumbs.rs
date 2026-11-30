@@ -120,8 +120,7 @@ pub fn shown(wb: &Workbench, gi: usize) -> bool {
 }
 
 /// Paint the row of group `gi` into `row`; records the segments' hit rects.
-pub fn paint(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: &mut Cx, row: Rect) {
-    let th = wb.theme.clone();
+pub fn paint(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: &mut Cx, row: Rect, th: &crate::theme::UiTheme) {
     let m = wb.m;
     let segs = segments(wb, gi);
     let fg = th.get("breadcrumb.foreground", th.text_subtle);
