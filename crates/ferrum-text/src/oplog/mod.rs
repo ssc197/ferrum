@@ -21,8 +21,10 @@
 //! run and `text` is the removed text in document order (required for inversion).
 //!
 //! Each op is expressed in the coordinates of the version named by its parents, which
-//! is what an event-graph merge (eg-walker) needs; this module does not merge, but the
-//! log carries everything a merge needs ([`replay`], [`version_at`], [`OpGraph`]).
+//! is what an event-graph merge (eg-walker) needs. The log itself stays linear and
+//! single-replica; while a document is shared, [`merge`] keeps the event graph of every
+//! replica's ops and transforms received ones,
+//! [`Buffer::apply_remote`](crate::Buffer::apply_remote)).
 //!
 //! # Attribution
 //!
@@ -36,6 +38,7 @@ pub(crate) mod attr;
 mod encode;
 pub(crate) mod journal;
 pub(crate) mod log;
+pub(crate) mod merge;
 mod replay;
 pub(crate) mod revert;
 
@@ -51,6 +54,7 @@ pub use journal::{
     Salvage, SnapshotRecord, Successor, read_journal, recover, recover_with, salvage, text_hash,
 };
 pub use log::{CommittedOps, LogError, OpLogStats};
+pub use merge::{CollabStats, GRAPH_MAX_RUNS, GRAPH_MAX_TEXT, MergeError};
 pub use replay::{OpGraph, ReplayError, replay, replay_from, version_at};
 pub use revert::{RevertConflict, RevertError};
 

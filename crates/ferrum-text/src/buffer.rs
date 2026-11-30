@@ -14,6 +14,7 @@ use crate::chars::{self, normalize_newlines, utf16_len};
 use crate::history::{EditKind, History, NO_NODE, UndoNodeId};
 use crate::oplog::attr::{self, AttrMap, Seg};
 use crate::oplog::log::{NONE, OpLog, Origin, OriginKind, RunKind};
+use crate::oplog::merge::{CollabStats, MergeError, Merger, Piece};
 use crate::oplog::revert;
 use crate::oplog::{
     AttrSource, Attribution, Author, CommittedOps, DocKey, DocumentId, EditContext, Frontier, GroupId, LineAttribution, LogError, Op, OpId,
@@ -469,6 +470,9 @@ pub struct Buffer {
     /// times per keystroke (status bar, caret, rulers): one scan, the others reuse or
     /// continue it.
     col_memo: std::sync::Mutex<Option<ColMemo>>,
+    /// The merge state while the document is shared; `None` costs
+    /// nothing.
+    merger: Option<Box<Merger>>,
 }
 
 impl Default for Buffer {
@@ -503,6 +507,7 @@ impl Buffer {
             seg_buf: Vec::new(),
             document_id: DocumentId::random(),
             col_memo: std::sync::Mutex::new(None),
+            merger: None,
         }
     }
 
@@ -1357,6 +1362,9 @@ impl Buffer {
     /// Undo the last transaction: move to the parent node of the undo tree, appending the
     /// inverse ops (authored by the current context) to the log.
     pub fn undo(&mut self) -> Option<UndoResult> {
+        if self.merger.is_some() {
+            return self.shared_undo();
+        }
         self.history.break_group();
         self.history.depth = 0;
         self.history.explicit_open = false;
@@ -1368,9 +1376,11 @@ impl Buffer {
         let runs = self.history.node(cur).runs.clone();
         let lg = self.inverse_ctx();
         let mut edits = Vec::new();
+        let first = self.log.len() as u32;
         for r in runs.rev() {
             edits.extend(self.invert_run(r, OriginKind::Undo, &lg));
         }
+        self.history.node_mut(cur).undone = first..self.log.len() as u32;
         let parent = self.history.node(cur).parent;
         self.state_id = self.history.node(parent).state;
         let selections = self.history.node(cur).before.get();
@@ -1384,12 +1394,16 @@ impl Buffer {
     pub fn redo(&mut self) -> Option<UndoResult> {
         self.history.break_group();
         let c = self.history.redo_target(self.history.current)?;
-        Some(self.redo_into(c))
+        self.redo_into(c)
     }
 
-    fn redo_into(&mut self, c: u64) -> UndoResult {
+    fn redo_into(&mut self, c: u64) -> Option<UndoResult> {
+        if self.merger.is_some() {
+            return self.shared_redo_into(c);
+        }
         self.history.break_group();
         self.log.seal();
+        self.history.node_mut(c).undone = 0..0;
         let runs = self.history.node(c).runs.clone();
         let lg = self.inverse_ctx();
         let mut edits = Vec::new();
@@ -1401,7 +1415,7 @@ impl Buffer {
         self.history.moved_down(c);
         self.log.try_commit();
         self.compact_if_due();
-        UndoResult { edits, selections }
+        Some(UndoResult { edits, selections })
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1478,7 +1492,7 @@ impl Buffer {
     /// Redo into the `i`-th branch of [`Buffer::undo_branches`] (making it the redo choice).
     pub fn switch_branch(&mut self, i: usize) -> Option<UndoResult> {
         let c = *self.history.children(self.history.current).get(i)?;
-        Some(self.redo_into(c))
+        self.redo_into(c)
     }
 
     /// Move to any node of the undo tree: undo up to the common ancestor, then redo down.
@@ -1501,7 +1515,7 @@ impl Buffer {
             x = self.history.node(x).parent;
         }
         for c in path.into_iter().rev() {
-            let r = self.redo_into(c);
+            let r = self.redo_into(c)?;
             edits.extend(r.edits);
             selections = r.selections;
         }
@@ -1629,7 +1643,8 @@ impl Buffer {
         let n = self.log.len();
         let mut keep = vec![false; n];
         for id in self.history.ids() {
-            for r in self.history.node(id).runs.clone() {
+            let n = self.history.node(id);
+            for r in n.runs.clone().chain(n.undone.clone()) {
                 keep[r as usize] = true;
             }
         }
@@ -1985,36 +2000,17 @@ impl Buffer {
             .collect()
     }
 
-    fn revert_set(&mut self, in_set: &[bool]) -> Result<Vec<TextEdit>, RevertError> {
-        let plan = revert::plan(&self.log, in_set, self.rope.len_chars() as u64)?;
-        let pieces = match plan {
-            Ok(p) => p,
-            Err(conflicts) => return Err(RevertError::Conflicts(self.revert_conflicts(conflicts))),
-        };
-        // Materialize the pieces: (byte range, text, del origin, ins origin, attribution).
-        struct P {
-            range: Range<usize>,
-            text: Option<crate::oplog::log::Shared>,
-            off: Range<usize>,
-            del: Origin,
-            ins: Origin,
-            segs: Vec<Seg>,
-        }
-        let mut ps: Vec<P> = Vec::with_capacity(pieces.len());
+    /// The revert pieces of a plan as the material of changes (byte range, text, origins,
+    /// attribution): inverse ops of origin `kind`.
+    fn revert_material(&self, pieces: &[revert::Piece], kind: OriginKind) -> Result<Vec<RevertMat>, RevertError> {
+        let mut ps: Vec<RevertMat> = Vec::with_capacity(pieces.len());
         let mut all_segs = Vec::new();
-        for p in &pieces {
+        for p in pieces {
             match *p {
                 revert::Piece::Delete { at, chars, run, unit } => {
                     let a = self.rope.char_to_byte(at as usize);
                     let b = self.rope.char_to_byte((at + chars) as usize);
-                    ps.push(P {
-                        range: a..b,
-                        text: None,
-                        off: 0..0,
-                        del: Origin::of(OriginKind::Revert, run, unit),
-                        ins: Origin::EDIT,
-                        segs: Vec::new(),
-                    });
+                    ps.push(RevertMat { range: a..b, text: None, off: 0..0, del: Origin::of(kind, run, unit), ins: Origin::EDIT, segs: Vec::new() });
                 }
                 revert::Piece::Insert { at, chars, run, off } => {
                     let a = self.rope.char_to_byte(at as usize);
@@ -2026,32 +2022,31 @@ impl Buffer {
                     let segs = slice_segs(&all_segs, off, chars);
                     let r = &self.log.runs[run as usize];
                     let unit = if r.kind == RunKind::DelB { r.len as u64 - off - chars } else { off } as u32;
-                    ps.push(P {
-                        range: a..a,
-                        text: Some(text),
-                        off: b0..b1,
-                        del: Origin::EDIT,
-                        ins: Origin::of(OriginKind::Revert, run, unit),
-                        segs,
-                    });
+                    ps.push(RevertMat { range: a..a, text: Some(text), off: b0..b1, del: Origin::EDIT, ins: Origin::of(kind, run, unit), segs });
                 }
             }
         }
+        Ok(ps)
+    }
+
+    fn revert_set(&mut self, in_set: &[bool]) -> Result<Vec<TextEdit>, RevertError> {
+        let plan = revert::plan(&self.log, in_set, self.rope.len_chars() as u64)?;
+        let pieces = match plan {
+            Ok(p) => p,
+            Err(conflicts) => return Err(RevertError::Conflicts(self.revert_conflicts(conflicts))),
+        };
+        self.apply_revert_transaction(&pieces)
+    }
+
+    /// Apply revert pieces as a new undoable transaction authored by the current context.
+    fn apply_revert_transaction(&mut self, pieces: &[revert::Piece]) -> Result<Vec<TextEdit>, RevertError> {
+        let ps = self.revert_material(pieces, OriginKind::Revert)?;
         // Every piece is applied, even a delete + re-insert of the same text: the revert's
         // ops must be in the log so that later reverts see them.
         if ps.is_empty() {
             return Ok(Vec::new());
         }
-        let changes: Vec<Change<'_>> = ps
-            .iter()
-            .map(|p| Change {
-                range: p.range.clone(),
-                text: p.text.as_ref().map_or("", |t| &t.as_str()[p.off.clone()]),
-                del: p.del,
-                ins: p.ins,
-                attr: if p.text.is_some() { Some(&p.segs) } else { None },
-            })
-            .collect();
+        let changes = RevertMat::changes(&ps);
         self.history.break_group();
         self.history.depth = 0;
         self.history.explicit_open = false;
@@ -2070,6 +2065,326 @@ impl Buffer {
         self.log.try_commit();
         self.enforce_undo_budget();
         Ok(out)
+    }
+
+    /// [`Buffer::revert_transaction`] in the **lenient** mode an undo of a shared buffer
+    /// uses: never a conflict. A char of the transaction that a
+    /// later edit deleted is skipped; text a later edit typed inside the transaction's text
+    /// stays (the transaction's chars on both sides go); text deleted by the transaction
+    /// comes back before text a later edit typed at that place. With no later edits the
+    /// result equals the strict revert. A new undoable transaction, like the strict one.
+    pub fn revert_transaction_lenient(&mut self, node: UndoNodeId) -> Result<Vec<TextEdit>, RevertError> {
+        let runs = self.history.get(node.0).ok_or(RevertError::NotFound)?.runs.clone();
+        if runs.is_empty() {
+            return Err(RevertError::NotFound);
+        }
+        self.log.seal();
+        let in_set = revert::closure(&self.log, &|i| runs.contains(&i));
+        let pieces = revert::plan_lenient(&self.log, &in_set, self.rope.len_chars() as u64)?;
+        self.apply_revert_transaction(&pieces)
+    }
+
+    /// The lenient revert of `in_set` applied as inverse ops of origin `kind` (undo / redo
+    /// of a shared buffer: no undo node). Returns the edits and the log runs it made.
+    fn lenient_inverse(&mut self, in_set: &[bool], kind: OriginKind) -> Result<(Vec<TextEdit>, Range<u32>), RevertError> {
+        let pieces = revert::plan_lenient(&self.log, in_set, self.rope.len_chars() as u64)?;
+        let ps = self.revert_material(&pieces, kind)?;
+        let first = self.log.len() as u32;
+        if ps.is_empty() {
+            return Ok((Vec::new(), first..first));
+        }
+        let changes = RevertMat::changes(&ps);
+        let lg = self.inverse_ctx();
+        let out = self.apply_changes_ordered(&changes, &lg, true);
+        Ok((out, first..self.log.len() as u32))
+    }
+
+    /// Undo in a shared buffer: the transaction's own chars only,
+    /// by the lenient selective revert of it (with its undo / redo history) up to the end
+    /// of the log, so later edits of other participants stay. `None` when its history is no
+    /// longer in memory (compaction, undo budget). The state id is always fresh, and the
+    /// selections are not restored (`selections: None`: they may sit in text that moved).
+    fn shared_undo(&mut self) -> Option<UndoResult> {
+        self.history.break_group();
+        self.history.depth = 0;
+        self.history.explicit_open = false;
+        let cur = self.history.current;
+        if cur == self.history.root {
+            return None;
+        }
+        self.log.seal();
+        let runs = self.history.node(cur).runs.clone();
+        let in_set = revert::closure(&self.log, &|i| runs.contains(&i));
+        let (edits, made) = match self.lenient_inverse(&in_set, OriginKind::Undo) {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("undo in a shared document: {e}");
+                return None;
+            }
+        };
+        self.history.node_mut(cur).undone = made;
+        let parent = self.history.node(cur).parent;
+        let s = self.fresh_state();
+        self.history.node_mut(parent).state = s;
+        self.history.moved_up();
+        self.log.try_commit();
+        self.compact_if_due();
+        Some(UndoResult { edits, selections: None })
+    }
+
+    /// Redo in a shared buffer: the lenient revert of the ops of the transaction's last undo.
+    fn shared_redo_into(&mut self, c: u64) -> Option<UndoResult> {
+        self.history.break_group();
+        self.log.seal();
+        let undone = self.history.node(c).undone.clone();
+        if undone.is_empty() {
+            log::warn!("redo in a shared document: the undo of this step is not in memory");
+            return None;
+        }
+        let in_set = revert::closure(&self.log, &|i| undone.contains(&i));
+        let (edits, _) = match self.lenient_inverse(&in_set, OriginKind::Redo) {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("redo in a shared document: {e}");
+                return None;
+            }
+        };
+        self.history.node_mut(c).undone = 0..0;
+        let s = self.fresh_state();
+        self.history.node_mut(c).state = s;
+        self.history.moved_down(c);
+        self.log.try_commit();
+        self.compact_if_due();
+        Some(UndoResult { edits, selections: None })
+    }
+
+    /// A new state id for the current text (not any saved or undo state).
+    fn fresh_state(&mut self) -> u64 {
+        let s = self.next_state_id;
+        self.next_state_id += 1;
+        self.state_id = s;
+        s
+    }
+
+    // ---------------------------------------------------------------- collaboration
+
+    /// Start sharing: the merger is created with floor = the
+    /// current text, an empty graph and an empty frontier. Seals and commits the open run
+    /// first. `Busy` while an atomic hold is open (its pending ops are in the text but would
+    /// be neither in the floor nor in the graph). A no-op when already shared.
+    pub fn collab_begin(&mut self) -> Result<(), MergeError> {
+        if self.merger.is_some() {
+            return Ok(());
+        }
+        if !self.log.holds.is_empty() {
+            return Err(MergeError::Busy);
+        }
+        self.log.flush();
+        self.history.break_group();
+        self.log.collab = Some(Vec::new());
+        self.merger = Some(Box::new(Merger::new(self.rope.len_chars() as u64)));
+        Ok(())
+    }
+
+    /// A guest's start: `floor` and `floor_chars` (the document length at
+    /// the floor) and `tail`, the wire ops after the floor in the host's storage order. The
+    /// text must already be the snapshot text (floor + tail). The walker is built and
+    /// checked against the text; on any error the buffer is not shared.
+    pub fn collab_begin_from(&mut self, floor: Option<OpId>, floor_chars: u64, tail: &[Op]) -> Result<(), MergeError> {
+        if self.merger.is_some() {
+            return Err(MergeError::Invalid("the document is already shared"));
+        }
+        if !self.log.holds.is_empty() {
+            return Err(MergeError::Busy);
+        }
+        let m = Merger::from_tail(floor, floor_chars, tail, self.replica(), self.rope.len_chars() as u64)?;
+        self.log.flush();
+        self.history.break_group();
+        self.log.collab = Some(Vec::new());
+        self.merger = Some(Box::new(m));
+        Ok(())
+    }
+
+    /// Stop sharing: the merge state is dropped (the log, history and text stay).
+    pub fn collab_end(&mut self) {
+        self.merger = None;
+        self.log.collab = None;
+        self.log.collab_echo = false;
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.merger.is_some()
+    }
+
+    /// The graph frontier (wire op ids; what travels). Not [`Buffer::frontier`], the log's.
+    pub fn collab_frontier(&self) -> Frontier {
+        match (&self.merger, self.log.collab.as_ref().and_then(|c| c.last())) {
+            (None, _) => Frontier::empty(),
+            // Committed local runs the merger has not taken yet: the last one is the head.
+            (Some(_), Some(op)) => Frontier::one(op.last_id()),
+            (Some(m), None) => m.frontier(),
+        }
+    }
+
+    /// Hand the local runs committed since the last call to the merger (in order; their
+    /// parents are the graph frontier).
+    fn collab_drain(&mut self) {
+        let Some(m) = self.merger.as_mut() else { return };
+        let Some(ops) = self.log.collab.as_mut().map(std::mem::take) else { return };
+        for op in ops {
+            m.local(op);
+        }
+    }
+
+    /// Seal the open run, commit, and return the local wire ops produced since the last
+    /// call, in order (what a guest sends). Empty while an atomic hold is open.
+    pub fn collab_take_local(&mut self) -> Vec<Op> {
+        if self.merger.is_none() || !self.log.holds.is_empty() {
+            return Vec::new();
+        }
+        self.log.flush();
+        self.collab_drain();
+        self.merger.as_mut().map(|m| m.take_local()).unwrap_or_default()
+    }
+
+    /// Storage index one past the last graph run (after sealing and committing).
+    pub fn collab_index(&mut self) -> u64 {
+        if self.merger.is_none() {
+            return 0;
+        }
+        if self.log.holds.is_empty() {
+            self.log.flush();
+        }
+        self.collab_drain();
+        self.merger.as_ref().map_or(0, |m| m.index())
+    }
+
+    /// The graph runs with storage index in `from..collab_index()`, in storage order (what
+    /// the host relays; it skips the runs of the receiving guest's replica). Call after
+    /// [`Buffer::collab_index`], which hands the merger the local runs committed since.
+    pub fn collab_ops_since(&self, from: u64) -> Result<Vec<Op>, MergeError> {
+        self.merger.as_ref().ok_or(MergeError::Invalid("the document is not shared"))?.ops_since(from)
+    }
+
+    /// The floor, the document length at the floor, and every graph run after it (a
+    /// snapshot's tail). Call after [`Buffer::collab_index`], at the instant the text is
+    /// taken.
+    pub fn collab_tail(&self) -> (Option<OpId>, u64, Vec<Op>) {
+        self.merger.as_ref().map_or((None, self.rope.len_chars() as u64, Vec::new()), |m| m.tail())
+    }
+
+    /// The host's floor choice: the last unit of the latest critical run stored
+    /// before `stable` (the minimum storage index every participant acknowledged).
+    pub fn collab_floor_candidate(&mut self, stable: u64) -> Option<OpId> {
+        self.collab_index();
+        self.merger.as_ref()?.critical_before(stable)
+    }
+
+    /// Integrate wire ops of other replicas (causally ordered). Returns the text edits
+    /// in application order, exactly like an edit made by a tool (sequential coordinates).
+    /// Each op is recorded in the log as an echo run authored by `Author::Remote(replica)`
+    /// in a local group mapped from its own. All-or-nothing up to the failing op: the ops
+    /// before it stay applied and the caller resynchronises the document.
+    pub fn apply_remote(&mut self, ops: &[Op]) -> Result<Vec<TextEdit>, MergeError> {
+        if self.merger.is_none() {
+            return Err(MergeError::Invalid("the document is not shared"));
+        }
+        if !self.log.holds.is_empty() || self.history.depth > 0 {
+            return Err(MergeError::Busy);
+        }
+        // No remote integration inside a local run: seal, commit, end the merge group.
+        self.log.flush();
+        self.history.break_group();
+        self.collab_drain();
+        let own = self.replica();
+        let now = now_ms();
+        let mut out = Vec::new();
+        let mut changed = false;
+        let mut res = Ok(());
+        let first_echo = self.log.len();
+        self.log.collab_echo = true;
+        for op in ops {
+            let doc_chars = self.rope.len_chars() as u64;
+            let m = self.merger.as_mut().expect("shared");
+            match m.integrate(op, own, doc_chars) {
+                Ok(None) => {}
+                Ok(Some(pieces)) => {
+                    let group = m.map_group(op.id.replica, op.group);
+                    let ctx = EditContext { author: Author::Remote(op.id.replica), group: Some(group) };
+                    let lg = Logged { ctx, group, node: NO_NODE };
+                    out.extend(self.apply_echo(op, &pieces, &lg, now));
+                    changed = true;
+                }
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        // Echo runs commit now (never as local ops). They belong to no undo node: their
+        // text goes as soon as no consumer (journal) needs it, like an evicted node's.
+        self.log.seal();
+        self.log.try_commit();
+        self.log.collab_echo = false;
+        for i in first_echo..self.log.len() {
+            self.log.evict_text(i as u32);
+        }
+        if changed {
+            let s = self.fresh_state();
+            let cur = self.history.current;
+            self.history.node_mut(cur).state = s;
+            self.enforce_undo_budget();
+        }
+        res.map(|_| out)
+    }
+
+    /// Apply the pieces of one wire op to the rope as echo runs.
+    fn apply_echo(&mut self, op: &Op, pieces: &[Piece], lg: &Logged, now: u64) -> Vec<TextEdit> {
+        let mut out = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            let (cs, del, text) = match *p {
+                Piece::Insert { pos } => (pos, 0, op.text()),
+                Piece::Delete { pos, len } => (pos, len, ""),
+            };
+            let start = self.rope.char_to_byte(cs as usize);
+            let start_point = self.offset_to_point(start);
+            let start_lsp = self.offset_to_lsp(start);
+            let old = self.prim(cs, del, text, None, Some((lg, Origin::EDIT, Origin::EDIT, now)));
+            let new_end = start + text.len();
+            out.push(TextEdit {
+                start_byte: start,
+                old_end_byte: start + old.bytes,
+                new_end_byte: new_end,
+                start_point,
+                old_end_point: old.extend_point(start_point),
+                new_end_point: self.offset_to_point(new_end),
+                start_lsp,
+                old_end_lsp: old.extend_lsp(start_lsp),
+                new_text: text.to_string(),
+            });
+        }
+        self.bumped(&out);
+        out
+    }
+
+    /// Drop graph ops at or before `floor` (a wire op id every participant has: the last
+    /// unit of a stable critical run). Refused (`Invalid`) when `floor` is not a
+    /// version that every op stored before it leads to and every op stored after it
+    /// descends from.
+    pub fn collab_set_floor(&mut self, floor: OpId) -> Result<(), MergeError> {
+        if self.merger.is_none() {
+            return Err(MergeError::Invalid("the document is not shared"));
+        }
+        if self.log.holds.is_empty() {
+            self.log.flush();
+        }
+        self.collab_drain();
+        self.merger.as_mut().expect("shared").set_floor(floor)
+    }
+
+    /// Graph runs, units, walker records, floor (zeros when not shared).
+    pub fn collab_stats(&self) -> CollabStats {
+        self.merger.as_ref().map(|m| m.stats()).unwrap_or_default()
     }
 
     /// Consistency check of every structure (tests): undo tree links and budget totals,
@@ -2091,6 +2406,11 @@ impl Buffer {
         }
         if self.history.node(self.history.current).state != self.state_id {
             return Err("current node state differs from the buffer state".into());
+        }
+        if let Some(m) = &self.merger {
+            // Local runs committed but not handed to the merger yet are in the text only.
+            let pending: i64 = self.log.collab.iter().flatten().map(|op| if op.is_insert() { op.len as i64 } else { -(op.len as i64) }).sum();
+            m.check((self.rope.len_chars() as i64 - pending) as u64)?;
         }
         Ok(())
     }
@@ -2239,6 +2559,7 @@ impl Buffer {
             }
             if all_pending {
                 self.log.truncate(cp_runs);
+                self.history.forget_undone_from(cp_runs as u32);
             } else {
                 compensated = true;
                 // The undo nodes of these ops are removed below: their text goes (once the
@@ -2332,6 +2653,30 @@ struct Change<'a> {
 impl<'a> Change<'a> {
     fn edit(range: Range<usize>, text: &'a str) -> Change<'a> {
         Change { range, text, del: Origin::EDIT, ins: Origin::EDIT, attr: None }
+    }
+}
+
+/// The material of one revert change ([`Buffer::revert_material`]).
+struct RevertMat {
+    range: Range<usize>,
+    text: Option<crate::oplog::log::Shared>,
+    off: Range<usize>,
+    del: Origin,
+    ins: Origin,
+    segs: Vec<Seg>,
+}
+
+impl RevertMat {
+    fn changes(ps: &[RevertMat]) -> Vec<Change<'_>> {
+        ps.iter()
+            .map(|p| Change {
+                range: p.range.clone(),
+                text: p.text.as_ref().map_or("", |t| &t.as_str()[p.off.clone()]),
+                del: p.del,
+                ins: p.ins,
+                attr: if p.text.is_some() { Some(&p.segs) } else { None },
+            })
+            .collect()
     }
 }
 

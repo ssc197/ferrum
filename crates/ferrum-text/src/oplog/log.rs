@@ -441,6 +441,12 @@ pub(crate) struct OpLog {
     /// them instead of releasing it, so a live op never loses its text.
     text_refs: HashMap<u32, Vec<u32>>,
     pub doc: DocKey,
+    /// Collaboration: while the buffer is shared, every run that
+    /// commits is copied out here as an op for the merger (its parents are assigned when
+    /// the merger takes it). `None`: not shared, nothing is copied.
+    pub collab: Option<Vec<Op>>,
+    /// Set while echo runs (received ops) commit: they are not local ops.
+    pub collab_echo: bool,
 }
 
 impl OpLog {
@@ -477,6 +483,8 @@ impl OpLog {
             group_runs: HashMap::new(),
             text_refs: HashMap::new(),
             doc,
+            collab: None,
+            collab_echo: false,
         }
     }
 
@@ -857,8 +865,14 @@ impl OpLog {
     fn set_text(&mut self, i: u32, origin: Origin, text: &str, slice: Option<RopeSlice<'_>>) {
         let loc = match origin.kind {
             // Share the inverted run's text, unless it is gone (an insert inverted after
-            // its text was evicted): then this op keeps its own copy.
-            OriginKind::Undo | OriginKind::Redo | OriginKind::Rollback if origin.run != NONE && self.has_text(origin.run) => {
+            // its text was evicted): then this op keeps its own copy. Only an op of the
+            // whole run shares it (an undo of a shared buffer inverts pieces of runs).
+            OriginKind::Undo | OriginKind::Redo | OriginKind::Rollback
+                if origin.run != NONE
+                    && origin.unit == 0
+                    && self.runs[origin.run as usize].len == self.runs[i as usize].len
+                    && self.has_text(origin.run) =>
+            {
                 TextLoc::Same(origin.run)
             }
             _ => match slice {
@@ -1257,7 +1271,23 @@ impl OpLog {
         if self.committed >= end {
             return;
         }
+        let from = self.committed;
         self.committed = end;
+        if self.collab.is_some() && !self.collab_echo {
+            let ops: Vec<Op> = (from..end)
+                .filter_map(|i| match self.materialize(i as u32) {
+                    Ok(op) => Some(op),
+                    Err(e) => {
+                        debug_assert!(false, "committed op {i} has no text: {e}");
+                        log::error!("op log: committed op {i} has no text ({e}); not shared");
+                        None
+                    }
+                })
+                .collect();
+            if let Some(c) = self.collab.as_mut() {
+                c.extend(ops);
+            }
+        }
         if !self.consumer() {
             self.evict_deferred();
         }

@@ -49,6 +49,9 @@ pub(crate) struct Node {
     pub prev_parent_mru: u64,
     /// Log runs of the transaction (empty for the root).
     pub runs: Range<u32>,
+    /// Log runs of the inverse ops of the last undo of this transaction
+    /// A redo in a shared buffer reverts them
+    pub undone: Range<u32>,
     pub before: Sels,
     pub after: Sels,
     pub kind: EditKind,
@@ -160,6 +163,7 @@ impl History {
             mru: NO_NODE,
             prev_parent_mru: NO_NODE,
             runs: 0..0,
+            undone: 0..0,
             before: Sels::None,
             after: Sels::None,
             kind: EditKind::Other,
@@ -338,6 +342,7 @@ impl History {
             mru: NO_NODE,
             prev_parent_mru: prev_mru,
             runs: runs_start..runs_start,
+            undone: 0..0,
             before: Sels::from(before),
             after: Sels::None,
             kind,
@@ -610,6 +615,21 @@ impl History {
             let start = lower[n.runs.start as usize];
             debug_assert_eq!(lower[n.runs.end as usize] - start, len, "a live node lost runs");
             n.runs = start..start + len;
+            if !n.undone.is_empty() {
+                let len = n.undone.end - n.undone.start;
+                let start = lower[n.undone.start as usize];
+                debug_assert_eq!(lower[n.undone.end as usize] - start, len, "a node lost the runs of its undo");
+                n.undone = start..start + len;
+            }
+        }
+    }
+
+    /// Forget undo runs at or after log index `from` (dropped by a restore).
+    pub fn forget_undone_from(&mut self, from: u32) {
+        for n in self.nodes.iter_mut().flatten() {
+            if n.undone.end > from {
+                n.undone = 0..0;
+            }
         }
     }
 
