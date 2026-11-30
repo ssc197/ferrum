@@ -112,7 +112,7 @@ if ($Package) {
         wsl.exe -e sh -c 'cd "$1" && sh scripts/build-server.sh' sh "$linuxRoot"
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $server)) { throw "no Linux server binary at $server (set FERRUM_EMBED_SERVER)" }
     }
-    $env:FERRUM_EMBED_SERVER = (Resolve-Path $server).Path
+    $env:FERRUM_EMBED_SERVER = (Resolve-Path $server).ProviderPath
     Step "cargo build --release -p ferrum --features embed-server (server: $env:FERRUM_EMBED_SERVER)"
     cargo build --release -p ferrum --features embed-server
 } else {
