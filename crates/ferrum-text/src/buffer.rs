@@ -1575,8 +1575,7 @@ impl Buffer {
         self.log.try_commit();
         let ids: Vec<u64> = self.history.ids().collect();
         for id in ids {
-            let n = self.history.node(id);
-            for r in n.runs.clone().chain(n.undone.clone().unwrap_or(0..0)) {
+            for r in self.history.held_runs(id) {
                 // Pending runs keep their text until committed (`OpLog::needs_text`).
                 self.log.evict_text(r);
             }
@@ -1618,8 +1617,8 @@ impl Buffer {
             return; // pending ops must keep their text; enforced after the commit
         }
         while self.history.bytes + self.log.retained_bytes() > self.history.budget {
-            let Some((state, runs, undone)) = self.history.evict_one() else { break };
-            for r in runs.chain(undone) {
+            let Some((state, runs)) = self.history.evict_one() else { break };
+            for r in runs {
                 if (r as usize) < self.log.len() {
                     self.log.evict_text(r);
                 }
@@ -1644,8 +1643,7 @@ impl Buffer {
         let n = self.log.len();
         let mut keep = vec![false; n];
         for id in self.history.ids() {
-            let n = self.history.node(id);
-            for r in n.runs.clone().chain(n.undone.clone().unwrap_or(0..0)) {
+            for r in self.history.held_runs(id) {
                 keep[r as usize] = true;
             }
         }
@@ -2115,7 +2113,7 @@ impl Buffer {
         }
         self.log.seal();
         let runs = self.history.node(cur).runs.clone();
-        let in_set = self.history_set(runs);
+        let in_set = self.history_set(runs.start);
         let (edits, made) = match self.lenient_inverse(&in_set, OriginKind::Undo) {
             Ok(x) => x,
             Err(e) => {
@@ -2123,18 +2121,8 @@ impl Buffer {
                 return None;
             }
         };
-        // The node keeps its undo's text (a redo restores it from there).
-        let mut bytes = 0usize;
-        for r in made.clone() {
-            let own = self.log.runs[r as usize].own_bytes as usize;
-            if own > 0 {
-                self.log.adopt_text(r);
-                bytes += own;
-            }
-        }
+        self.adopt_inverse(cur, made.clone());
         self.history.node_mut(cur).undone = Some(made);
-        self.history.node_mut(cur).text += bytes;
-        self.history.recost(cur);
         let parent = self.history.node(cur).parent;
         let s = self.fresh_state();
         self.history.node_mut(parent).state = s;
@@ -2157,9 +2145,12 @@ impl Buffer {
             Vec::new()
         } else {
             // (Released below, once the redo no longer needs it.)
-            let in_set = self.history_set(undone.clone());
+            let in_set = self.history_set(undone.start);
             match self.lenient_inverse(&in_set, OriginKind::Redo) {
-                Ok((e, _)) => e,
+                Ok((e, made)) => {
+                    self.adopt_inverse(c, made);
+                    e
+                }
                 Err(e) => {
                     log::warn!("redo in a shared document: {e}");
                     return None;
@@ -2167,13 +2158,6 @@ impl Buffer {
             }
         };
         self.history.node_mut(c).undone = None;
-        let bytes: usize = undone.clone().map(|r| self.log.runs[r as usize].own_bytes as usize).sum();
-        let n = self.history.node_mut(c);
-        n.text = n.text.saturating_sub(bytes);
-        self.history.recost(c);
-        for r in undone {
-            self.log.evict_text(r);
-        }
         let s = self.fresh_state();
         self.history.node_mut(c).state = s;
         self.history.moved_down(c);
@@ -2182,26 +2166,34 @@ impl Buffer {
         Some(UndoResult { edits, selections: None })
     }
 
-    /// The revert set of one undo / redo step of a shared buffer: the step's runs and the
-    /// runs, from the step's first run on, of every transaction off the current path of
-    /// the undo tree (undone, so of no net effect), closed under undo / redo / revert /
-    /// rollback links. With them in the set, the local history after the step cancels
-    /// out in the lenient replay instead of looking like someone else's edits (an undo of
-    /// a later backspace gives back the step's own chars, which the step's undo removes).
-    fn history_set(&self, runs: Range<u32>) -> Vec<bool> {
-        let mut base = vec![false; self.log.len()];
-        for r in runs.clone() {
-            base[r as usize] = true;
-        }
-        for id in self.history.ids() {
-            let n = self.history.node(id);
-            if !n.on_path {
-                for r in n.runs.clone().filter(|&r| r >= runs.start) {
-                    base[r as usize] = true;
-                }
+    /// The revert set of one undo / redo step of a shared buffer: every local run from
+    /// the step's first run on. The step is the latest thing the user did that is still
+    /// in effect (an undo: the current transaction; a redo: the undo it reverts), so every
+    /// other local run after it has no net effect (transactions undone since, undo / redo
+    /// pairs, compensated rollbacks); with them in the set they cancel out in the lenient
+    /// replay instead of looking like someone else's edits. Echo runs (received ops,
+    /// authored by `Author::Remote`, which is reserved for them) are never in it: other
+    /// participants' edits stay.
+    fn history_set(&self, start: u32) -> Vec<bool> {
+        (0..self.log.len()).map(|i| i >= start as usize && !matches!(self.log.author(&self.log.runs[i]), Author::Remote(_))).collect()
+    }
+
+    /// Node `node` keeps the text of the inverse ops `runs` that copied it (pieces of its
+    /// runs): a later undo or redo of a shared buffer may restore from them.
+    fn adopt_inverse(&mut self, node: u64, runs: Range<u32>) {
+        let mut bytes = 0usize;
+        for r in runs {
+            let own = self.log.runs[r as usize].own_bytes as usize;
+            if own > 0 {
+                self.log.adopt_text(r);
+                self.history.node_mut(node).extra.push(r);
+                bytes += own;
             }
         }
-        revert::closure(&self.log, &|i| base[i as usize])
+        if bytes > 0 {
+            self.history.node_mut(node).text += bytes;
+            self.history.recost(node);
+        }
     }
 
     /// A new state id for the current text (not any saved or undo state).
@@ -2442,8 +2434,7 @@ impl Buffer {
         self.log.check_text()?;
         let mut in_node = vec![false; self.log.len()];
         for id in self.history.ids() {
-            let n = self.history.node(id);
-            for r in n.runs.clone().chain(n.undone.clone().unwrap_or(0..0)) {
+            for r in self.history.held_runs(id) {
                 in_node[r as usize] = true;
             }
         }
@@ -2608,8 +2599,9 @@ impl Buffer {
                 });
             }
             if all_pending {
+                let own: Vec<usize> = self.log.runs[cp_runs..].iter().map(|r| r.own_bytes as usize).collect();
+                self.history.forget_runs_from(cp_runs as u32, &|r| own.get(r as usize - cp_runs).copied().unwrap_or(0));
                 self.log.truncate(cp_runs);
-                self.history.forget_undone_from(cp_runs as u32);
             } else {
                 compensated = true;
                 // The undo nodes of these ops are removed below: their text goes (once the

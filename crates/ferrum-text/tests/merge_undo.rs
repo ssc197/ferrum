@@ -4,8 +4,9 @@
 //! * With no foreign ops, a shared buffer's undo / redo / branch switches give exactly the
 //!   texts of an unshared buffer's plain inverse (property test), and the lenient revert
 //!   of a transaction equals the strict one.
-//! * Undo never removes foreign text: every char other participants typed is still there
-//!   after an undo (an undo may give back foreign chars the user itself had deleted).
+//! * Undo never removes foreign text: every char other participants typed (by its op id)
+//!   is still there after an undo (an undo may give back foreign chars the user itself had
+//!   deleted).
 //! * Undo then redo with foreign ops interleaved converges and restores the local chars
 //!   that still have a place.
 //! * Echo runs are never undone; a remote batch and a shared undo give fresh state ids;
@@ -191,9 +192,19 @@ fn type_at(b: &mut Buffer, at: usize, s: &str) {
     }
 }
 
-fn is_subsequence(a: &str, b: &str) -> bool {
-    let mut it = b.chars();
-    a.chars().all(|c| it.any(|d| d == c))
+/// The ids of the unit ops that inserted the chars `b` attributes to `author`, sorted.
+fn ids_of(b: &Buffer, author: Author) -> Vec<ferrum_text::oplog::OpId> {
+    let mut out = Vec::new();
+    for (r, a) in b.attribution_runs(0..b.len_bytes()) {
+        if let ferrum_text::oplog::AttrSource::Op { id, author: au, .. } = a
+            && au == author
+        {
+            let n = b.slice(r).chars().count() as u64;
+            out.extend((0..n).map(|k| ferrum_text::oplog::OpId { replica: id.replica, seq: id.seq + k }));
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// The text `b` attributes to `author`, in document order.
@@ -227,14 +238,16 @@ fn undo_never_touches_foreign_text() {
         // The guest's edits not synced yet are concurrent with the host's undo.
         random_edit(&mut p.g, &mut rng);
         while p.h.can_undo() {
-            let before = text_of(&p.h, guest);
+            let before = ids_of(&p.h, guest);
             p.h.undo().unwrap();
-            let after = text_of(&p.h, guest);
+            let after = ids_of(&p.h, guest);
             if trace {
-                eprintln!("seed {seed}: undo -> host {:?} foreign {after:?}", p.h.text());
+                eprintln!("seed {seed}: undo -> host {:?} foreign {:?}", p.h.text(), text_of(&p.h, guest));
             }
-            // An undo may give back foreign chars the host itself deleted, never remove one.
-            assert!(is_subsequence(&before, &after), "seed {seed}: the host's undo removed guest text: {before:?} -> {after:?}");
+            // An undo may give back foreign chars the host itself deleted (and put chars the
+            // host deleted and restored back where they were), never remove one.
+            let missing: Vec<_> = before.iter().filter(|id| after.binary_search(id).is_err()).collect();
+            assert!(missing.is_empty(), "seed {seed}: the host's undo removed guest chars {missing:?}");
             p.h.debug_check().unwrap();
         }
         p.sync();
