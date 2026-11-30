@@ -156,8 +156,89 @@ pub struct UiTheme {
     pub minimap_added: Color,
     pub minimap_modified: Color,
     pub minimap_deleted: Color,
+    // ---- Ferrum's own keys; each falls back to a VS Code key ----------
+    /// `ferrum.frame.background`: the area behind the floating panels.
+    pub frame_bg: Color,
+    /// `ferrum.panel.border`: 1 px panel outline.
+    pub panel_outline: Color,
+    /// `ferrum.panel.divider`: dividers inside panels.
+    pub panel_divider: Color,
+    /// `ferrum.surface.raised`: popups, composer, command centre.
+    pub surface_raised: Color,
+    /// `ferrum.surface.card`: cards inside a panel.
+    pub surface_card: Color,
+    /// `ferrum.surface.chip`: chips, the user's message bubble.
+    pub surface_chip: Color,
+    /// `ferrum.surface.active`: active nav rows, toggled title-bar buttons.
+    pub surface_active: Color,
+    /// `ferrum.popup.border`.
+    pub popup_border: Color,
+    /// `ferrum.attention.border`: a card that waits for the user.
+    pub attention_border: Color,
+    /// `ferrum.text.strong`: titles.
+    pub text_strong: Color,
+    /// `ferrum.text.subtle`: third-level text.
+    pub text_subtle: Color,
+    /// `ferrum.icon.subtle`: idle icons, close crosses, chevrons.
+    pub icon_subtle: Color,
+    /// `ferrum.accent.mark`: marks without text (Send, badge dot).
+    pub accent_mark: Color,
+    pub switch_on_bg: Color,
+    pub switch_on_knob: Color,
+    pub switch_off_bg: Color,
+    pub switch_off_knob: Color,
+    pub switch_off_border: Color,
+    /// `ferrum.state.success` / `.warning` / `.danger` / `.info`: status text and dots.
+    pub state_success: Color,
+    pub state_warning: Color,
+    pub state_danger: Color,
+    pub state_info: Color,
+    /// `ferrum.tag.*Background`: pill and tag backgrounds.
+    pub tag_success_bg: Color,
+    pub tag_info_bg: Color,
+    pub tag_warning_bg: Color,
+    pub tag_accent_bg: Color,
+    /// `ferrum.agent.editingBackground` / `.editingBorder`: lines an agent is editing.
+    pub agent_editing_bg: Color,
+    pub agent_editing_border: Color,
+    /// `ferrum.agent.readMark` / `.writeMark`: agent gutter and explorer marks.
+    pub agent_read_mark: Color,
+    pub agent_write_mark: Color,
+    /// `ferrum.collab.participant1..8`.
+    pub participants: [Color; 8],
+    pub follow_bg: Color,
+    pub follow_fg: Color,
+    /// `statusBarItem.warningBackground` / `.warningForeground` (Restricted Mode).
+    pub status_warning_bg: Color,
+    pub status_warning_fg: Color,
     /// The source theme (token colors and any key not resolved above).
     pub source: Theme,
+}
+
+/// The `ferrum.fileMark.<group>` suffixes.
+pub const FILE_MARK_GROUPS: [&str; 11] =
+    ["rust", "config", "script", "typed", "dynamic", "systems", "web", "docs", "data", "media", "other"];
+
+const PARTICIPANT_ANSI: [usize; 8] = [4, 5, 2, 3, 6, 1, 12, 13];
+
+/// `fg` alpha-composited over the opaque `bg`.
+pub fn over(fg: Color, bg: Color) -> Color {
+    let a = fg.a;
+    Color { r: fg.r * a + bg.r * (1.0 - a), g: fg.g * a + bg.g * (1.0 - a), b: fg.b * a + bg.b * (1.0 - a), a: 1.0 }
+}
+
+/// WCAG 2.1 contrast ratio of two opaque colours (1.0 – 21.0).
+pub fn contrast(a: Color, b: Color) -> f32 {
+    fn lum(c: Color) -> f32 {
+        let [r, g, b, _] = c.to_u8();
+        let ch = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    }
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 impl UiTheme {
@@ -167,16 +248,71 @@ impl UiTheme {
         let c = |k: &str, dk: u32, lt: u32| col(&t, k, d(dk, lt));
         let fg = c("foreground", 0xccccccff, 0x3b3b3bff);
         let accent = c("focusBorder", 0x0078d4ff, 0x005fb8ff);
+        // A `ferrum.*` key, else the resolved VS Code colour it falls back to.
+        let fk = |k: &str, fallback: Color| col(&t, k, fallback.to_u8_hex());
+        let editor_bg = c("editor.background", 0x1f1f1fff, 0xffffffff);
+        let desc_fg = c("descriptionForeground", 0x9d9d9dff, 0x717171ff);
+        let error_fg = c("errorForeground", 0xf85149ff, 0xe51400ff);
+        let warning_fg = c("editorWarning.foreground", 0xcca700ff, 0xbf8803ff);
+        let info_fg = c("editorInfo.foreground", 0x3794ffff, 0x1a85ffff);
+        let widget_bg = c("editorWidget.background", 0x202020ff, 0xf8f8f8ff);
+        let widget_border = c("editorWidget.border", 0x313131ff, 0xe5e5e5ff);
+        let secondary_bg = c("button.secondaryBackground", 0x313131ff, 0xe5e5e5ff);
+        let list_inactive_bg = c("list.inactiveSelectionBackground", 0x37373dff, 0xe4e6f1ff);
+        let state_success = fk("ferrum.state.success", c("testing.iconPassed", 0x73c991ff, 0x388a34ff));
+        let state_warning = fk("ferrum.state.warning", warning_fg);
+        let state_danger = fk("ferrum.state.danger", error_fg);
+        let state_info = fk("ferrum.state.info", info_fg);
+        let tint = |k: &str, s: Color| fk(k, over(s.with_alpha(0.15), editor_bg));
+        let surface_active = fk("ferrum.surface.active", list_inactive_bg);
+        let participants = std::array::from_fn(|i| {
+            fk(&format!("ferrum.collab.participant{}", i + 1), Color::from_u8(t.ansi(PARTICIPANT_ANSI[i])))
+        });
         UiTheme {
+            frame_bg: fk("ferrum.frame.background", c("titleBar.activeBackground", 0x181818ff, 0xf8f8f8ff)),
+            panel_outline: fk("ferrum.panel.border", c("sideBar.border", 0x2b2b2bff, 0xe5e5e5ff)),
+            panel_divider: fk("ferrum.panel.divider", c("tab.border", 0x2b2b2bff, 0xe5e5e5ff)),
+            surface_raised: fk("ferrum.surface.raised", c("quickInput.background", 0x222222ff, 0xf8f8f8ff)),
+            surface_card: fk("ferrum.surface.card", widget_bg),
+            surface_chip: fk("ferrum.surface.chip", secondary_bg),
+            surface_active,
+            popup_border: fk("ferrum.popup.border", widget_border),
+            attention_border: fk("ferrum.attention.border", widget_border),
+            text_strong: fk("ferrum.text.strong", c("tab.activeForeground", 0xffffffff, 0x3b3b3bff)),
+            text_subtle: fk("ferrum.text.subtle", desc_fg),
+            icon_subtle: fk("ferrum.icon.subtle", c("activityBar.inactiveForeground", 0x868686ff, 0x616161ff)),
+            accent_mark: fk("ferrum.accent.mark", c("editorCursor.foreground", 0xaeafadff, 0x000000ff)),
+            switch_on_bg: fk("ferrum.switch.onBackground", fg),
+            switch_on_knob: fk("ferrum.switch.onKnob", editor_bg),
+            switch_off_bg: fk("ferrum.switch.offBackground", secondary_bg),
+            switch_off_knob: fk("ferrum.switch.offKnob", desc_fg),
+            switch_off_border: fk("ferrum.switch.offBorder", c("input.border", 0x3c3c3cff, 0xcececeff)),
+            state_success,
+            state_warning,
+            state_danger,
+            state_info,
+            tag_success_bg: tint("ferrum.tag.successBackground", state_success),
+            tag_info_bg: tint("ferrum.tag.infoBackground", state_info),
+            tag_warning_bg: tint("ferrum.tag.warningBackground", state_warning),
+            tag_accent_bg: tint("ferrum.tag.accentBackground", accent),
+            agent_editing_bg: fk("ferrum.agent.editingBackground", c("editor.rangeHighlightBackground", 0xffffff0b, 0xfdff0033)),
+            agent_editing_border: fk("ferrum.agent.editingBorder", accent),
+            agent_read_mark: fk("ferrum.agent.readMark", info_fg),
+            agent_write_mark: fk("ferrum.agent.writeMark", warning_fg),
+            participants,
+            follow_bg: fk("ferrum.collab.followBackground", surface_active),
+            follow_fg: fk("ferrum.collab.followForeground", fg),
+            status_warning_bg: c("statusBarItem.warningBackground", 0x7a6400ff, 0x725102ff),
+            status_warning_fg: c("statusBarItem.warningForeground", 0xffffffff, 0xffffffff),
             name: t.name.clone(),
             dark,
             fg,
-            desc_fg: c("descriptionForeground", 0x9d9d9dff, 0x717171ff),
-            error_fg: c("errorForeground", 0xf85149ff, 0xe51400ff),
+            desc_fg,
+            error_fg,
             focus_border: accent,
             shadow: c("widget.shadow", 0x00000066, 0x00000029),
             icon_fg: c("icon.foreground", 0xccccccff, 0x3b3b3bff),
-            editor_bg: c("editor.background", 0x1f1f1fff, 0xffffffff),
+            editor_bg,
             editor_fg: c("editor.foreground", 0xccccccff, 0x3b3b3bff),
             line_highlight: c("editor.lineHighlightBackground", 0xffffff0a, 0x0000000a),
             line_highlight_border: c("editor.lineHighlightBorder", 0x282828ff, 0xeeeeeeff),
@@ -196,9 +332,9 @@ impl UiTheme {
             whitespace: c("editorWhitespace.foreground", 0xe3e4e229, 0x33333333),
             ruler: c("editorRuler.foreground", 0x5a5a5aff, 0xd3d3d3ff),
             gutter_bg: c("editorGutter.background", 0x1f1f1fff, 0xffffffff),
-            widget_bg: c("editorWidget.background", 0x202020ff, 0xf8f8f8ff),
+            widget_bg,
             widget_fg: c("editorWidget.foreground", 0xccccccff, 0x3b3b3bff),
-            widget_border: c("editorWidget.border", 0x313131ff, 0xe5e5e5ff),
+            widget_border,
             hover_bg: c("editorHoverWidget.background", 0x202020ff, 0xf8f8f8ff),
             hover_fg: c("editorHoverWidget.foreground", 0xccccccff, 0x3b3b3bff),
             hover_border: c("editorHoverWidget.border", 0x454545ff, 0xc8c8c8ff),
@@ -228,7 +364,7 @@ impl UiTheme {
             badge_fg: c("badge.foreground", 0xf8f8f8ff, 0x3b3b3bff),
             list_active_bg: c("list.activeSelectionBackground", 0x04395eff, 0xe8e8e8ff),
             list_active_fg: c("list.activeSelectionForeground", 0xffffffff, 0x000000ff),
-            list_inactive_bg: c("list.inactiveSelectionBackground", 0x37373dff, 0xe4e6f1ff),
+            list_inactive_bg,
             list_hover_bg: c("list.hoverBackground", 0x2a2d2eff, 0xf2f2f2ff),
             list_focus_outline: c("list.focusOutline", accent.to_u8_hex(), accent.to_u8_hex()),
             list_highlight_fg: c("list.highlightForeground", 0x2aaaffff, 0x0066bfff),
@@ -265,7 +401,7 @@ impl UiTheme {
             button_bg: c("button.background", 0x0078d4ff, 0x005fb8ff),
             button_fg: c("button.foreground", 0xffffffff, 0xffffffff),
             button_hover_bg: c("button.hoverBackground", 0x026ec1ff, 0x0258a8ff),
-            button_secondary_bg: c("button.secondaryBackground", 0x313131ff, 0xe5e5e5ff),
+            button_secondary_bg: secondary_bg,
             button_secondary_fg: c("button.secondaryForeground", 0xccccccff, 0x3b3b3bff),
             keybinding_bg: c("keybindingLabel.background", 0x8080802b, 0xdddddd66),
             keybinding_border: c("keybindingLabel.border", 0x33333399, 0xcccccc66),
@@ -312,6 +448,18 @@ impl UiTheme {
         self.source.color(key).map(Color::from_u8).unwrap_or(default)
     }
 
+    /// `ferrum.fileMark.<group>`, else `icon.foreground`.
+    pub fn file_mark(&self, group: &str) -> Color {
+        self.get(&format!("ferrum.fileMark.{group}"), self.icon_fg)
+    }
+
+    /// Whether `name` (as written in settings) is the theme already shown: built-in names
+    /// compare by what they stand for (`"Ferrum"` is "Ferrum Forge").
+    pub fn is_named(&self, name: &str) -> bool {
+        let canon = Theme::canonical_builtin_name(name).unwrap_or(name);
+        self.name.eq_ignore_ascii_case(canon)
+    }
+
     /// Text style for a highlight scope.
     pub fn token(&self, scope: ScopeId) -> TextStyle {
         let s = self.source.style(scope);
@@ -351,23 +499,14 @@ pub fn user_theme_dir() -> PathBuf {
 
 /// Built-in themes plus every `*.json` in the user theme directory.
 pub fn list_themes() -> Vec<ThemeEntry> {
-    let mut v = vec![
-        ThemeEntry {
-            name: "Ferrum".into(),
+    let mut v: Vec<ThemeEntry> = Theme::BUILTIN_NAMES
+        .iter()
+        .map(|n| ThemeEntry {
+            name: (*n).into(),
             path: None,
-            dark: true,
-        },
-        ThemeEntry {
-            name: "Ferrum Dark".into(),
-            path: None,
-            dark: true,
-        },
-        ThemeEntry {
-            name: "Ferrum Light".into(),
-            path: None,
-            dark: false,
-        },
-    ];
+            dark: *n != "Ferrum Light",
+        })
+        .collect();
     if let Ok(rd) = std::fs::read_dir(user_theme_dir()) {
         let mut files: Vec<PathBuf> = rd
             .flatten()
@@ -389,8 +528,6 @@ pub fn list_themes() -> Vec<ThemeEntry> {
     v
 }
 
-/// Load a theme by its display name. VS Code's default theme names map to the
-/// built-in Ferrum themes. Unknown names fall back to the default "Ferrum" theme.
 /// Load a theme file from the user theme directory through `safe_read` (regular files
 /// within the size cap; includes resolved relative to the theme's directory and read the
 /// same way).
@@ -403,6 +540,10 @@ pub fn theme_from_file(path: &std::path::Path) -> Result<Theme, String> {
     Theme::from_json_str_with_loader(&src, &mut loader).map_err(|e| e.to_string())
 }
 
+/// Load a theme by its display name. Built-in names first (`"Ferrum"` is Ferrum Forge, the
+/// old look is "Ferrum Oxide"), then the user theme directory. VS Code's default theme
+/// names and any unknown name fall back to the default, Ferrum Forge (Ferrum Light for a
+/// name containing "light").
 pub fn load_theme(name: &str) -> Theme {
     if let Some(t) = Theme::builtin(name) {
         return t;
@@ -418,10 +559,181 @@ pub fn load_theme(name: &str) -> Theme {
         }
     }
     // VS Code's default dark theme names (and any unknown dark name) map to the default
-    // "Ferrum" theme; light names to Ferrum Light. "Ferrum Dark" stays available by name.
+    // theme, Ferrum Forge; light names to Ferrum Light. "Ferrum Dark" and "Ferrum Oxide"
+    // stay available by name.
     if name.to_ascii_lowercase().contains("light") {
         Theme::ferrum_light()
     } else {
         Theme::ferrum()
+    }
+}
+
+/// `(foreground key, background key, minimum ratio)`: the pairs as theme
+/// keys. Text needs 4.5, icons / marks / focus rings 3.0. A translucent background is
+/// composited over `editor.background`, a translucent foreground over its background.
+pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
+    // text
+    ("foreground", "editor.background", 4.5),
+    ("foreground", "sideBar.background", 4.5),
+    ("foreground", "ferrum.surface.raised", 4.5),
+    ("foreground", "ferrum.frame.background", 4.5),
+    ("editor.foreground", "editor.background", 4.5),
+    ("ferrum.text.strong", "list.activeSelectionBackground", 4.5),
+    ("ferrum.text.strong", "button.secondaryBackground", 4.5),
+    ("descriptionForeground", "editor.background", 4.5),
+    ("descriptionForeground", "sideBar.background", 4.5),
+    ("descriptionForeground", "ferrum.surface.raised", 4.5),
+    ("ferrum.text.subtle", "editor.background", 4.5),
+    ("ferrum.text.subtle", "sideBar.background", 4.5),
+    ("ferrum.text.subtle", "ferrum.surface.raised", 4.5),
+    ("ferrum.text.subtle", "ferrum.frame.background", 4.5),
+    ("ferrum.text.subtle", "list.activeSelectionBackground", 4.5),
+    ("editorLineNumber.foreground", "editor.background", 4.5),
+    ("editorLineNumber.foreground", "editor.lineHighlightBackground", 4.5),
+    ("editorLineNumber.activeForeground", "editor.background", 4.5),
+    ("tab.activeForeground", "tab.activeBackground", 4.5),
+    ("tab.inactiveForeground", "editorGroupHeader.tabsBackground", 4.5),
+    ("sideBar.foreground", "sideBar.background", 4.5),
+    ("sideBarTitle.foreground", "sideBar.background", 4.5),
+    ("statusBar.foreground", "statusBar.background", 4.5),
+    ("titleBar.activeForeground", "titleBar.activeBackground", 4.5),
+    ("input.foreground", "input.background", 4.5),
+    ("input.placeholderForeground", "input.background", 4.5),
+    ("quickInput.foreground", "quickInput.background", 4.5),
+    ("quickInputList.focusForeground", "quickInputList.focusBackground", 4.5),
+    ("menu.foreground", "menu.background", 4.5),
+    ("menu.selectionForeground", "menu.selectionBackground", 4.5),
+    ("button.foreground", "button.background", 4.5),
+    ("button.foreground", "button.hoverBackground", 4.5),
+    ("button.secondaryForeground", "button.secondaryBackground", 4.5),
+    ("list.activeSelectionForeground", "list.activeSelectionBackground", 4.5),
+    ("notifications.foreground", "notifications.background", 4.5),
+    ("editorWidget.foreground", "editorWidget.background", 4.5),
+    ("panelTitle.activeForeground", "panel.background", 4.5),
+    ("terminal.foreground", "terminal.background", 4.5),
+    ("textLink.foreground", "editor.background", 4.5),
+    ("errorForeground", "editor.background", 4.5),
+    ("ferrum.state.success", "editor.background", 4.5),
+    ("ferrum.state.warning", "editor.background", 4.5),
+    ("ferrum.state.danger", "editor.background", 4.5),
+    ("ferrum.state.info", "editor.background", 4.5),
+    ("ferrum.state.success", "ferrum.tag.successBackground", 4.5),
+    ("ferrum.state.info", "ferrum.tag.infoBackground", 4.5),
+    ("ferrum.state.warning", "ferrum.tag.warningBackground", 4.5),
+    ("ferrum.collab.followForeground", "ferrum.collab.followBackground", 4.5),
+    // icons, marks, focus rings
+    ("editorCursor.foreground", "editor.background", 3.0),
+    ("ferrum.accent.mark", "editor.background", 3.0),
+    ("ferrum.icon.subtle", "editor.background", 3.0),
+    ("ferrum.icon.subtle", "sideBar.background", 3.0),
+    ("activityBar.inactiveForeground", "activityBar.background", 3.0),
+    ("focusBorder", "editor.background", 3.0),
+    ("focusBorder", "sideBar.background", 3.0),
+    ("ferrum.switch.onKnob", "ferrum.switch.onBackground", 3.0),
+    ("ferrum.switch.offKnob", "ferrum.switch.offBackground", 3.0),
+    ("ferrum.agent.readMark", "editor.background", 3.0),
+    ("ferrum.agent.writeMark", "editor.background", 3.0),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A colour key of a built-in theme, alpha-composited over `under` when translucent.
+    fn key(t: &Theme, k: &str, under: Color) -> Color {
+        let c = t.color(k).map(Color::from_u8).unwrap_or_else(|| panic!("{}: no colour for {k}", t.name));
+        if c.a < 1.0 { over(c, under) } else { c }
+    }
+
+    #[test]
+    fn contrast_helper_matches_the_design_table() {
+        let r = contrast(Color::rgb(0xF3EDE4), Color::rgb(0x0F0D0B));
+        assert!((r - 16.67).abs() < 0.01, "{r}");
+        let r = contrast(Color::rgb(0x938A7F), Color::rgb(0x141210));
+        assert!((r - 5.50).abs() < 0.01, "{r}");
+        let r = contrast(Color::rgb(0xFFF6F0), Color::rgb(0xB7410E));
+        assert!((r - 5.22).abs() < 0.01, "{r}");
+        assert!((contrast(Color::rgb(0), Color::rgb(0xffffff)) - 21.0).abs() < 0.01);
+    }
+
+    /// selection, and every person colour on the editor, for each built-in theme.
+    #[test]
+    fn theme_contrast() {
+        let mut failures = Vec::new();
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            let ed = key(&t, "editor.background", Color::rgb(0));
+            for (fg, bg, min) in CONTRAST_PAIRS {
+                let b = key(&t, bg, ed);
+                let f = key(&t, fg, b);
+                let r = contrast(f, b);
+                if r < *min {
+                    failures.push(format!("{name}: {fg} on {bg} = {r:.2} < {min}"));
+                }
+            }
+            let sel = key(&t, "editor.selectionBackground", ed);
+            for rule in t.token_rules() {
+                let Some(fg) = rule.foreground else { continue };
+                let f = Color::from_u8(fg);
+                for (what, b) in [("editor", ed), ("selection", sel)] {
+                    let r = contrast(over(f, b), b);
+                    if r < 4.5 {
+                        failures.push(format!("{name}: token {:?} on {what} = {r:.2} < 4.5", rule.scopes));
+                    }
+                }
+            }
+            for i in 1..=8 {
+                let k = format!("ferrum.collab.participant{i}");
+                let r = contrast(key(&t, &k, ed), ed);
+                if r < 3.0 {
+                    failures.push(format!("{name}: {k} on editor = {r:.2} < 3.0"));
+                }
+            }
+            for g in FILE_MARK_GROUPS {
+                let k = format!("ferrum.fileMark.{g}");
+                let side = key(&t, "sideBar.background", ed);
+                let r = contrast(key(&t, &k, side), side);
+                if r < 3.0 {
+                    failures.push(format!("{name}: {k} on side bar = {r:.2} < 3.0"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} contrast failures:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn ferrum_keys_fall_back_for_themes_without_them() {
+        let src = r##"{ "name": "Plain", "type": "dark", "colors": {
+            "editor.background": "#101010", "titleBar.activeBackground": "#202020",
+            "descriptionForeground": "#909090", "editorCursor.foreground": "#ff0000",
+            "editorWarning.foreground": "#ddbb00", "terminal.ansiBlue": "#0000ff" } }"##;
+        let th = UiTheme::new(Theme::from_json_str(src).expect("theme"));
+        assert_eq!(th.frame_bg, Color::rgb(0x202020));
+        assert_eq!(th.text_subtle, Color::rgb(0x909090));
+        assert_eq!(th.accent_mark, Color::rgb(0xff0000));
+        assert_eq!(th.state_warning, Color::rgb(0xddbb00));
+        assert_eq!(th.agent_write_mark, Color::rgb(0xddbb00));
+        assert_eq!(th.participants[0], Color::rgb(0x0000ff), "the participant order starts with ANSI blue");
+        assert_eq!(th.file_mark("rust"), th.icon_fg);
+        // 15 % of the state colour over the editor.
+        let expect = over(Color::rgb(0xddbb00).with_alpha(0.15), Color::rgb(0x101010));
+        assert_eq!(th.tag_warning_bg.to_u8(), expect.to_u8());
+        // And a built-in theme's own values win.
+        let f = UiTheme::new(Theme::ferrum_forge());
+        assert_eq!(f.frame_bg, Color::rgb(0x0F0D0B));
+        assert_eq!(f.file_mark("rust"), Color::rgb(0xD08A5A));
+        assert_eq!(f.participants[2], Color::rgb(0x7DB3D9));
+    }
+
+    #[test]
+    fn theme_names() {
+        let names: Vec<String> = list_themes().into_iter().filter(|e| e.path.is_none()).map(|e| e.name).collect();
+        assert_eq!(names, ["Ferrum Forge", "Ferrum Light", "Ferrum Oxide", "Ferrum Dark"]);
+        assert_eq!(load_theme("Ferrum").name, "Ferrum Forge");
+        assert_eq!(load_theme("Default Dark Modern").name, "Ferrum Forge");
+        assert_eq!(load_theme("Default Light Modern").name, "Ferrum Light");
+        assert_eq!(load_theme("Ferrum Oxide").name, "Ferrum Oxide");
+        let f = UiTheme::new(load_theme("Ferrum"));
+        assert!(f.is_named("Ferrum") && f.is_named("ferrum forge") && !f.is_named("Ferrum Oxide"));
     }
 }

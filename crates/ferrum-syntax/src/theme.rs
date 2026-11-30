@@ -1,5 +1,5 @@
 //! VS Code color theme loading (JSONC, `include`), TextMate selector resolution, and the
-//! two built-in themes.
+//! built-in themes (Ferrum Forge, Ferrum Light, Ferrum Oxide, Ferrum Dark).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -73,6 +73,62 @@ impl fmt::Display for ThemeError {
 }
 
 impl std::error::Error for ThemeError {}
+
+/// Ferrum's own theme keys (second table). Every built-in theme defines
+/// each of them; other themes get the fallbacks `UiTheme` applies.
+pub const FERRUM_KEYS: &[&str] = &[
+    "ferrum.frame.background",
+    "ferrum.panel.border",
+    "ferrum.panel.divider",
+    "ferrum.surface.raised",
+    "ferrum.surface.card",
+    "ferrum.surface.chip",
+    "ferrum.surface.active",
+    "ferrum.popup.border",
+    "ferrum.attention.border",
+    "ferrum.text.strong",
+    "ferrum.text.subtle",
+    "ferrum.icon.subtle",
+    "ferrum.accent.mark",
+    "ferrum.switch.onBackground",
+    "ferrum.switch.onKnob",
+    "ferrum.switch.offBackground",
+    "ferrum.switch.offKnob",
+    "ferrum.switch.offBorder",
+    "ferrum.state.success",
+    "ferrum.state.warning",
+    "ferrum.state.danger",
+    "ferrum.state.info",
+    "ferrum.tag.successBackground",
+    "ferrum.tag.infoBackground",
+    "ferrum.tag.warningBackground",
+    "ferrum.tag.accentBackground",
+    "ferrum.agent.editingBackground",
+    "ferrum.agent.editingBorder",
+    "ferrum.agent.readMark",
+    "ferrum.agent.writeMark",
+    "ferrum.fileMark.rust",
+    "ferrum.fileMark.config",
+    "ferrum.fileMark.script",
+    "ferrum.fileMark.typed",
+    "ferrum.fileMark.dynamic",
+    "ferrum.fileMark.systems",
+    "ferrum.fileMark.web",
+    "ferrum.fileMark.docs",
+    "ferrum.fileMark.data",
+    "ferrum.fileMark.media",
+    "ferrum.fileMark.other",
+    "ferrum.collab.participant1",
+    "ferrum.collab.participant2",
+    "ferrum.collab.participant3",
+    "ferrum.collab.participant4",
+    "ferrum.collab.participant5",
+    "ferrum.collab.participant6",
+    "ferrum.collab.participant7",
+    "ferrum.collab.participant8",
+    "ferrum.collab.followBackground",
+    "ferrum.collab.followForeground",
+];
 
 /// A loaded color theme.
 #[derive(Clone, Debug)]
@@ -295,20 +351,50 @@ impl Theme {
             .expect("built-in Ferrum Light theme is valid")
     }
 
-    /// The built-in "Ferrum" theme: Ferrum Dark with its blue accents in Ferrum's rust
-    /// (#B7410E; a lighter #D9602A where the accent is text on a dark background).
-    pub fn ferrum() -> Theme {
-        Self::from_json_str(include_str!("themes/ferrum.json")).expect("built-in Ferrum theme is valid")
+    /// The built-in default theme, \"Ferrum Forge\": warm darks, Rust
+    /// for the brand and marks, Spark for text accents.
+    pub fn ferrum_forge() -> Theme {
+        Self::from_json_str(include_str!("themes/ferrum-forge.json"))
+            .expect("built-in Ferrum Forge theme is valid")
     }
 
-    /// Built-in theme by name (`Ferrum`, `Ferrum Dark`, `Ferrum Light`, case-insensitive).
+    /// The built-in "Ferrum Oxide" theme (the default before Forge, then called "Ferrum"):
+    /// Ferrum Dark with its blue accents in Ferrum's rust (#B7410E; a lighter #D9602A where
+    /// the accent is text on a dark background).
+    pub fn ferrum_oxide() -> Theme {
+        Self::from_json_str(include_str!("themes/ferrum-oxide.json"))
+            .expect("built-in Ferrum Oxide theme is valid")
+    }
+
+    /// The default theme. "Ferrum" is Forge.
+    pub fn ferrum() -> Theme {
+        Self::ferrum_forge()
+    }
+
+    /// The built-in themes in the order the theme picker lists them.
+    pub const BUILTIN_NAMES: [&'static str; 4] =
+        ["Ferrum Forge", "Ferrum Light", "Ferrum Oxide", "Ferrum Dark"];
+
+    /// The display name of the built-in theme `name` stands for (case-insensitive;
+    /// `"Ferrum"` → `"Ferrum Forge"`), or `None` when it is not a built-in name.
+    pub fn canonical_builtin_name(name: &str) -> Option<&'static str> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "ferrum" | "ferrum forge" => "Ferrum Forge",
+            "ferrum oxide" => "Ferrum Oxide",
+            "ferrum dark" => "Ferrum Dark",
+            "ferrum light" => "Ferrum Light",
+            _ => return None,
+        })
+    }
+
+    /// Built-in theme by name (see [`canonical_builtin_name`](Self::canonical_builtin_name)).
     pub fn builtin(name: &str) -> Option<Theme> {
-        match name.to_ascii_lowercase().as_str() {
-            "ferrum" => Some(Self::ferrum()),
-            "ferrum dark" => Some(Self::ferrum_dark()),
-            "ferrum light" => Some(Self::ferrum_light()),
-            _ => None,
-        }
+        Some(match Self::canonical_builtin_name(name)? {
+            "Ferrum Forge" => Self::ferrum_forge(),
+            "Ferrum Oxide" => Self::ferrum_oxide(),
+            "Ferrum Dark" => Self::ferrum_dark(),
+            _ => Self::ferrum_light(),
+        })
     }
 
     fn build(raw: Raw) -> Result<Theme, ThemeError> {
@@ -593,14 +679,15 @@ fn fallback(key: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod ferrum_theme_tests {
-    use super::Theme;
+    use super::{FERRUM_KEYS, Theme, ThemeKind};
 
-    /// "Ferrum" is Ferrum Dark with the blue accents in rust: same keys, same token colours.
+    /// "Ferrum Oxide" (the old "Ferrum") is Ferrum Dark with the blue accents in rust: same
+    /// keys, same token colours.
     #[test]
     fn ferrum_theme_is_ferrum_dark_with_rust_accents() {
-        let f = Theme::builtin("Ferrum").expect("built in");
+        let f = Theme::builtin("Ferrum Oxide").expect("built in");
         let d = Theme::ferrum_dark();
-        assert_eq!(f.name, "Ferrum");
+        assert_eq!(f.name, "Ferrum Oxide");
         assert_eq!(f.colors.len(), d.colors.len(), "same colour keys as Ferrum Dark");
         assert_eq!(f.color("button.background"), Some([0xb7, 0x41, 0x0e, 0xff]));
         assert_eq!(f.color("activityBar.activeBorder"), Some([0xb7, 0x41, 0x0e, 0xff]));
@@ -608,5 +695,69 @@ mod ferrum_theme_tests {
         assert_eq!(f.color("editor.background"), d.color("editor.background"), "backgrounds unchanged");
         assert_eq!(f.color("terminal.ansiBlue"), d.color("terminal.ansiBlue"), "ANSI blue stays blue");
         assert_eq!(f.rules.len(), d.rules.len(), "syntax colours unchanged");
+    }
+
+    /// "Ferrum" (the old default's name, still in many settings files) now means Forge.
+    #[test]
+    fn ferrum_is_forge() {
+        for name in ["Ferrum", "ferrum", "Ferrum Forge", "FERRUM FORGE"] {
+            let t = Theme::builtin(name).expect("built in");
+            assert_eq!(t.name, "Ferrum Forge", "{name}");
+            assert_eq!(t.kind, ThemeKind::Dark);
+        }
+        assert_eq!(Theme::builtin("ferrum oxide").expect("built in").name, "Ferrum Oxide");
+        assert_eq!(Theme::canonical_builtin_name("Ferrum"), Some("Ferrum Forge"));
+        assert_eq!(Theme::canonical_builtin_name("ferrum light"), Some("Ferrum Light"));
+        assert_eq!(Theme::canonical_builtin_name("Monokai"), None);
+        assert_eq!(Theme::BUILTIN_NAMES, ["Ferrum Forge", "Ferrum Light", "Ferrum Oxide", "Ferrum Dark"]);
+    }
+
+    #[test]
+    fn forge_values() {
+        let t = Theme::ferrum_forge();
+        let c = |k: &str| t.color(k).unwrap_or_else(|| panic!("{k}"));
+        assert_eq!(c("ferrum.frame.background"), [0x0f, 0x0d, 0x0b, 0xff]);
+        assert_eq!(c("editor.background"), [0x14, 0x12, 0x10, 0xff]);
+        assert_eq!(c("sideBar.background"), [0x17, 0x14, 0x11, 0xff]);
+        assert_eq!(c("editorCursor.foreground"), [0xc8, 0x55, 0x1f, 0xff]);
+        assert_eq!(c("button.background"), [0xb7, 0x41, 0x0e, 0xff]);
+        assert_eq!(c("focusBorder"), [0xe0, 0x7b, 0x4c, 0xff]);
+        assert_eq!(c("editorLineNumber.foreground"), [0x93, 0x8a, 0x7f, 0xff]);
+        assert_eq!(c("tab.activeBorder"), [0xc8, 0x55, 0x1f, 0xff]);
+        assert_eq!(c("ferrum.collab.participant1"), [0xe0, 0x7b, 0x4c, 0xff]);
+        let style = |scopes: &[&str]| {
+            t.style_for_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let kw = style(&["source.rust", "keyword.control"]);
+        assert_eq!(kw.fg, [0xe0, 0x7b, 0x4c, 0xff]);
+        let cm = style(&["source.rust", "comment.line"]);
+        assert_eq!(cm.fg, [0x93, 0x8a, 0x7f, 0xff]);
+        assert!(cm.italic);
+        assert_eq!(style(&["source.rust", "string.quoted.double"]).fg, [0xa9, 0xc0, 0x8c, 0xff]);
+        assert_eq!(style(&["source.rust", "entity.name.function"]).fg, [0xe9, 0xc7, 0x8f, 0xff]);
+        assert!(!style(&["source.rust", "variable.parameter"]).italic, "no italic parameters");
+        assert!(!style(&["source.rust", "variable.language"]).italic, "no italic self");
+        let l = Theme::ferrum_light();
+        assert_eq!(l.kind, ThemeKind::Light);
+        assert_eq!(l.color("editor.background"), Some([0xf8, 0xf4, 0xee, 0xff]));
+        assert_eq!(l.color("ferrum.frame.background"), Some([0xe4, 0xdc, 0xd0, 0xff]));
+        let ls = l.style_for_scopes(&["source.rust".into(), "keyword".into()]);
+        assert_eq!(ls.fg, [0x9a, 0x36, 0x0b, 0xff]);
+    }
+
+    #[test]
+    fn every_builtin_theme_defines_every_ferrum_key() {
+        for name in Theme::BUILTIN_NAMES {
+            let t = Theme::builtin(name).expect("built in");
+            for k in FERRUM_KEYS {
+                assert!(t.colors().contains_key(*k), "{name} lacks {k}");
+            }
+            let extra: Vec<&String> = t
+                .colors()
+                .keys()
+                .filter(|k| k.starts_with("ferrum.") && !FERRUM_KEYS.contains(&k.as_str()))
+                .collect();
+            assert!(extra.is_empty(), "{name} defines unknown ferrum keys {extra:?}");
+        }
     }
 }

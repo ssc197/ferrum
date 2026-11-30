@@ -909,7 +909,7 @@ impl Workbench {
         let theme = s.color_theme();
         let excludes = s.files_exclude();
         let trash = s.get_bool("files.enableTrash");
-        if theme != self.theme.name {
+        if !self.theme.is_named(&theme) {
             self.set_theme(&theme, false);
         }
         if let Some(ws) = self.workspace.as_mut() {

@@ -573,10 +573,15 @@ fn real_world_vscode_theme_snippet() {
 #[test]
 fn builtin_themes() {
     for (th, kind) in [
+        (Theme::ferrum_forge(), ThemeKind::Dark),
+        (Theme::ferrum_oxide(), ThemeKind::Dark),
         (Theme::ferrum_dark(), ThemeKind::Dark),
         (Theme::ferrum_light(), ThemeKind::Light),
     ] {
         assert_eq!(th.kind, kind);
+        // Forge and its light recolour draw parameters and properties in the default code
+        // colour on purpose; the other themes colour them.
+        let forge_family = th.name == "Ferrum Forge" || th.name == "Ferrum Light";
         for key in [
             "editor.background",
             "editor.foreground",
@@ -637,6 +642,10 @@ fn builtin_themes() {
             "tag",
         ] {
             let s = th.style(ScopeId::intern(n));
+            if forge_family && (n == "variable.parameter" || n == "property") {
+                assert_eq!(s.fg, th.default_style().fg, "{} {n}", th.name);
+                continue;
+            }
             assert_ne!(s.fg, th.default_style().fg, "{} {n} unstyled", th.name);
         }
         assert!(th.style(ScopeId::intern("comment")).italic);

@@ -14,7 +14,7 @@ pub use grammar::Grammar;
 pub use language::{AutoClosePair, IndentConfig, Language, LanguageRegistry, LspCommand};
 pub use scope::{ScopeId, textmate_scopes};
 pub use state::{Edit, HighlightSpan, ParseStatus, SyntaxState};
-pub use theme::{Theme, ThemeError, ThemeKind, TokenRule, TokenStyle};
+pub use theme::{FERRUM_KEYS, Theme, ThemeError, ThemeKind, TokenRule, TokenStyle};
 
 /// Wake callback used by background services.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
