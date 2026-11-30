@@ -1,8 +1,10 @@
 //! Terminal grid rendering: per-row caches (merged background rects, shaped text runs,
-//! box-drawing primitives) rebuilt only when `RenderBuf::line_gen` says a row changed.
+//! box-drawing primitives, Powerline separators, symbols from the fallback font) rebuilt
+//! only when `RenderBuf::line_gen` says a row changed.
 
 use super::boxdraw::{self, Prim};
-use ferrum_gfx::{Color, FontId, Point, Rect, Scene, ShapedLine, TextStyle, TextSystem};
+use super::powerline;
+use ferrum_gfx::{Color, FontId, Point, Rect, Scene, ShapedLine, TextStyle, TextSystem, is_pua};
 use ferrum_term::{CellFlags, Palette, RenderBuf, TermColor};
 use std::sync::Arc;
 
@@ -31,6 +33,23 @@ pub struct RowCache {
     pub texts: Vec<(f32, Arc<ShapedLine>)>,
     /// Box / block primitives: (cell x, cell width, prim, color).
     pub prims: Vec<(f32, Prim, Color)>,
+    /// Powerline separators drawn as images: (cell x, cell width, character, colour).
+    pub seps: Vec<(f32, f32, char, [u8; 4])>,
+    /// How each Private Use Area cell of the row is drawn (dump-state `glyphs`).
+    pub glyphs: Vec<(usize, char, Glyph)>,
+    /// A symbol no font has (its cell is left empty).
+    pub missing: bool,
+}
+
+/// How a Private Use Area cell is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Glyph {
+    /// A Powerline separator drawn as geometry ([`powerline`]).
+    Powerline,
+    /// Typeset with this family (the terminal's font or the symbol fallback).
+    Font(String),
+    /// No font has it: left empty.
+    Empty,
 }
 
 pub fn col(c: [u8; 4]) -> Color {
@@ -83,6 +102,9 @@ pub fn build_row(rc: &mut RowCache, buf: &RenderBuf, row: usize, st: &GridStyle,
     rc.bgs.clear();
     rc.texts.clear();
     rc.prims.clear();
+    rc.seps.clear();
+    rc.glyphs.clear();
+    rc.missing = false;
     rc.lgen = buf.line_gen[row];
     rc.epoch = st.epoch;
     rc.valid = true;
@@ -138,6 +160,49 @@ pub fn build_row(rc: &mut RowCache, buf: &RenderBuf, row: usize, st: &GridStyle,
         if cell.flags.contains(CellFlags::HIDDEN) && blank {
             continue;
         }
+        if powerline::is_drawn(ch) {
+            flush(run.take(), rc, st, text);
+            let x0 = edge(c, st.cw);
+            rc.seps.push((x0, edge(c + 1, st.cw) - x0, ch, fg));
+            rc.glyphs.push((c, ch, Glyph::Powerline));
+            continue;
+        }
+        if is_pua(ch) {
+            flush(run.take(), rc, st, text);
+            let Some(font) = text.font_for_pua(ch, st.font) else {
+                rc.glyphs.push((c, ch, Glyph::Empty));
+                rc.missing = true;
+                continue;
+            };
+            let mut t = String::from(ch);
+            if let Some(z) = &cell.zerowidth {
+                t.extend(z.iter());
+            }
+            let ts = TextStyle {
+                color: col(fg),
+                bold: cell.flags.contains(CellFlags::BOLD),
+                italic: cell.flags.contains(CellFlags::ITALIC),
+                underline,
+                strikethrough: strike,
+            };
+            let runs = [(0..t.len(), ts)];
+            let mut line = text.shape_line(&t, font, st.size, &runs);
+            let mut x = c as f32 * st.cw;
+            if font != st.font {
+                // A symbol from another font: scaled to fit its cell (two for a wide one)
+                // and centred in it.
+                let cells = if cell.flags.contains(CellFlags::WIDE) { 2 } else { 1 };
+                let avail = edge(c + cells, st.cw) - edge(c, st.cw);
+                if line.width() > avail + 0.01 {
+                    let size = (st.size * avail / line.width() * 64.0).floor() / 64.0;
+                    line = text.shape_line(&t, font, size, &runs);
+                }
+                x = edge(c, st.cw) + ((avail - line.width()) / 2.0).max(0.0);
+            }
+            rc.texts.push((x, line));
+            rc.glyphs.push((c, ch, Glyph::Font(text.resolved_family(font).unwrap_or_default().to_string())));
+            continue;
+        }
         if boxdraw::is_primitive_char(ch) {
             flush(run.take(), rc, st, text);
             let x0 = edge(c, st.cw);
@@ -183,8 +248,18 @@ pub fn build_row(rc: &mut RowCache, buf: &RenderBuf, row: usize, st: &GridStyle,
     flush(run.take(), rc, st, text);
 }
 
-/// Paint one cached row at (`ox`, `y`).
-pub fn paint_row(scene: &mut Scene, rc: &RowCache, ox: f32, y: f32, st: &GridStyle, sel: Option<(usize, usize, Color)>, extra: Option<(usize, usize, Color)>) {
+/// Paint one cached row at (`ox`, `y`); `seps` holds the separator images.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_row(
+    scene: &mut Scene,
+    rc: &RowCache,
+    ox: f32,
+    y: f32,
+    st: &GridStyle,
+    sel: Option<(usize, usize, Color)>,
+    extra: Option<(usize, usize, Color)>,
+    seps: &mut powerline::Cache,
+) {
     for (x0, x1, c) in &rc.bgs {
         scene.fill_rect(Rect::new(ox + x0, y, x1 - x0, st.ch), *c);
     }
@@ -195,6 +270,17 @@ pub fn paint_row(scene: &mut Scene, rc: &RowCache, ox: f32, y: f32, st: &GridSty
     }
     for (x, line) in &rc.texts {
         scene.draw_text_line(line, Point::new(ox + x, y), st.ch);
+    }
+    // Separators on whole physical pixels, so the image is copied 1:1 and neighbouring
+    // cells meet without a seam. The outline stroke is 1 px at 1x.
+    let s = scene.scale_factor().max(0.01);
+    for (x0, w, ch, c) in &rc.seps {
+        let (px0, py0) = (((ox + x0) * s).round(), (y * s).round());
+        let (px1, py1) = (((ox + x0 + w) * s).round(), ((y + st.ch) * s).round());
+        let (wp, hp) = ((px1 - px0).max(0.0) as u32, (py1 - py0).max(0.0) as u32);
+        if let Some(img) = seps.get(*ch, wp, hp, s.round().max(1.0), *c) {
+            scene.image(Rect::new(px0 / s, py0 / s, wp as f32 / s, hp as f32 / s), &img);
+        }
     }
     for (x0, p, c) in &rc.prims {
         match *p {

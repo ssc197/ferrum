@@ -546,3 +546,86 @@ fn unfocused_window_flood_is_throttled() {
     assert!(f.wakes >= 5, "unfocused window: {} wakes", f.wakes);
     assert!(f.elapsed_ms >= 900, "unfocused window: {} wakes in only {} ms (throttle is 4 Hz)", f.wakes, f.elapsed_ms);
 }
+
+/// A Powerline prompt, one row:
+/// col 0 ' ', 1 U+F111 (Font Awesome circle), 2 ' ', 3-4 "ws", 5 ' ' on Ember;
+/// 6 U+E0B0 (Ember on blue); 7 ' ', 8 U+E0A0 (branch, JetBrains Mono has it), 9 ' ',
+/// 10-13 "main", 14 ' ' on blue; 15 U+E0B4 (blue half circle); 16 ' ', 17 U+F07B (folder),
+/// 18 ' ', 19 U+E0B1 (outline arrow).
+const POWERLINE_PROMPT: &str = r#"printf '\033[48;2;200;85;31m\033[38;2;255;255;255m \357\204\221 ws \033[38;2;200;85;31m\033[48;2;40;80;160m\356\202\260\033[38;2;255;255;255m \356\202\240 main \033[0m\033[38;2;40;80;160m\356\202\264\033[0m \357\201\273 \356\202\261\n'; echo PL-DONE
+"#;
+
+/// Prints the prompt, takes a screenshot (into `FERRUM_SHOTS` when set), runs `extra_script`.
+fn powerline_run(e: &Env, extra_script: &str, envs: &[(&str, &str)], shot: &str) -> Out {
+    std::fs::write(e.root.join("prompt.sh"), POWERLINE_PROMPT).unwrap();
+    let shot = match std::env::var_os("FERRUM_SHOTS") {
+        Some(d) => Path::new(&d).join(shot),
+        None => e.root.join(shot),
+    };
+    run_env(
+        e,
+        &format!(
+            "{PRELUDE}type clear; bash {}\\n\nwait-term 10000 PL-DONE\nsettle\nshot {}\n{extra_script}",
+            e.root.join("prompt.sh").display(),
+            shot.display()
+        ),
+        &["--size", "1000x600"],
+        envs,
+    )
+}
+
+/// dump-state's report of the glyph in row 0, column `col`.
+fn glyph(o: &Out, col: u64) -> &Value {
+    let g = &o.state["panelViews"][1]["state"]["glyphs"];
+    g.as_array()
+        .and_then(|a| a.iter().find(|c| c["row"] == 0 && c["col"] == col))
+        .unwrap_or_else(|| panic!("no glyph report for column {col}: {g}"))
+}
+
+#[test]
+fn powerline_prompt_draws_separators_and_bundled_symbols_without_boxes() {
+    let e = env();
+    let o = powerline_run(
+        &e,
+        // Separator centres take the foreground; the circle icon is solid white at its
+        // centre (a missing-glyph box is hollow); the cell right of the arrow is blue.
+        "assert-term-pixel 0 1 255 255 255\nassert-term-pixel 0 5 200 85 31\nassert-term-pixel 0 6 200 85 31\nassert-term-pixel 0 7 40 80 160\nassert-term-pixel 0 15 40 80 160",
+        &[],
+        "d9-powerline-prompt.png",
+    );
+    ok(&o);
+    for col in [6, 15, 19] {
+        assert_eq!(glyph(&o, col)["drawn"], "powerline", "{}", glyph(&o, col));
+    }
+    for col in [1, 17] {
+        assert_eq!(glyph(&o, col)["font"], "Symbols Nerd Font Mono", "{}", glyph(&o, col));
+    }
+    assert_eq!(glyph(&o, 8)["font"], "JetBrains Mono", "the configured font has U+E0A0");
+    let n = o.state["notifications"].as_array().unwrap();
+    assert!(n.is_empty(), "no missing-symbol hint: {n:?}");
+}
+
+#[test]
+fn without_a_symbol_font_the_cell_is_empty_and_the_hint_shows_once() {
+    let e = env();
+    // The prompt runs twice: the hint is shown once per window.
+    let o = powerline_run(
+        &e,
+        &format!(
+            "wait-for 10000 /notifications/0 contains \"Install a Nerd Font\"\nassert-term-pixel 0 1 200 85 31\nassert-term-pixel 0 17 20 18 16\ntype clear; bash {}\\n\nwait-term 10000 PL-DONE\nsettle",
+            e.root.join("prompt.sh").display()
+        ),
+        &[("FERRUM_NO_SYMBOL_FALLBACK", "1")],
+        "d9-no-symbol-font.png",
+    );
+    ok(&o);
+    assert_eq!(glyph(&o, 6)["drawn"], "powerline", "separators never need a font");
+    assert_eq!(glyph(&o, 1)["empty"], true, "{}", glyph(&o, 1));
+    assert_eq!(glyph(&o, 8)["font"], "JetBrains Mono");
+    let n = o.state["notifications"].as_array().unwrap();
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(
+        n[0],
+        "Your prompt uses symbols this font does not have. Install a Nerd Font or set terminal.integrated.fontFamily."
+    );
+}

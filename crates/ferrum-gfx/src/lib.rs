@@ -31,7 +31,7 @@ pub use renderer::{GpuInfo, RenderStats};
 pub use scene::{Image, RectStyle, Scene};
 pub use software::{PixelRect, SoftwareRenderer, SoftwareStats};
 pub use text::{
-    FontId, FontSpec, MonoMetrics, ShapedLine, TextConfig, TextStats, TextStyle, TextSystem,
+    FontId, FontSpec, MonoMetrics, ShapedLine, TextConfig, TextStats, TextStyle, TextSystem, is_pua,
 };
 
 /// Default text contrast boost shared by both renderers.

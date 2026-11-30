@@ -29,6 +29,28 @@ impl FontId {
     pub const UI_SEMIBOLD: FontId = FontId(3);
 }
 
+/// Whether `ch` is in a Unicode Private Use Area (U+E000–F8FF, planes 15 and 16): the code
+/// points icon fonts such as the Nerd Fonts use, which a text font rarely has.
+pub fn is_pua(ch: char) -> bool {
+    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+/// The installed families to try for a symbol, in order: "Symbols Nerd Font Mono",
+/// "Symbols Nerd Font", then any other family whose name contains "Nerd Font", by name
+fn nerd_font_order<'a>(installed: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut rest: Vec<&str> = installed.filter(|f| f.contains("Nerd Font")).collect();
+    rest.sort_unstable();
+    rest.dedup();
+    let mut out = Vec::with_capacity(rest.len());
+    for first in [crate::fonts::SYMBOLS_FAMILY, "Symbols Nerd Font"] {
+        if let Some(i) = rest.iter().position(|f| *f == first) {
+            out.push(rest.remove(i).to_string());
+        }
+    }
+    out.extend(rest.into_iter().map(str::to_string));
+    out
+}
+
 /// Description of a font to register.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
@@ -382,6 +404,11 @@ pub struct TextSystem {
     cache: HashMap<u64, CacheEntry>,
     frame: u64,
     stats: TextStats,
+    /// [`TextSystem::font_for_pua`] answers by (character, preferred font).
+    pua: HashMap<(char, FontId), Option<FontId>>,
+    /// Whether symbols may come from fonts other than the preferred one (off with
+    /// `FERRUM_NO_SYMBOL_FALLBACK`, a test switch).
+    symbol_fallback: bool,
 }
 
 /// Counters for diagnostics.
@@ -397,7 +424,9 @@ impl TextSystem {
     /// Create with the system fonts and the bundled ones (metadata scan only; face data is
     /// loaded on demand).
     pub fn new(config: TextConfig) -> Self {
-        Self::with_font_system(load_font_system(), config)
+        let mut t = Self::with_font_system(load_font_system(), config);
+        t.symbol_fallback = std::env::var_os("FERRUM_NO_SYMBOL_FALLBACK").is_none();
+        t
     }
 
     pub(crate) fn with_font_system(mut fs: FontSystem, config: TextConfig) -> Self {
@@ -450,6 +479,8 @@ impl TextSystem {
             cache: HashMap::new(),
             frame: 0,
             stats: TextStats::default(),
+            pua: HashMap::new(),
+            symbol_fallback: true,
         };
         for i in 0..ts.fonts.len() {
             ts.fonts[i].monospace = ts.detect_monospace(FontId(i as u16));
@@ -503,6 +534,89 @@ impl TextSystem {
         let m = self.detect_monospace(id);
         self.fonts[id.0 as usize].monospace = m;
         self.cache.clear();
+        self.pua.clear();
+    }
+
+    /// Whether the installed (or bundled) family `family` has a glyph for `ch` (its
+    /// regular face; case-insensitive name).
+    pub fn has_glyph(&mut self, family: &str, ch: char) -> bool {
+        let Some(name) = family_installed(&self.fs, family) else {
+            return false;
+        };
+        let q = fontdb::Query { families: &[Family::Name(&name)], ..Default::default() };
+        self.fs.db().query(&q).is_some_and(|id| self.face_has_glyph(id, ch))
+    }
+
+    /// The font to draw the Private Use Area character `ch` with when the text asks for
+    /// `preferred`: `preferred` itself when it has the glyph; then the
+    /// installed "Symbols Nerd Font Mono" and "Symbols Nerd Font"; then any installed family
+    /// whose name contains "Nerd Font"; then the bundled Symbols Nerd Font Mono. None when
+    /// no font has it. Cached per (character, preferred), so the font database is searched
+    /// once per symbol.
+    pub fn font_for_pua(&mut self, ch: char, preferred: FontId) -> Option<FontId> {
+        let preferred = if (preferred.0 as usize) < self.fonts.len() { preferred } else { FontId::MONO };
+        if let Some(r) = self.pua.get(&(ch, preferred)) {
+            return *r;
+        }
+        let r = self.find_font_for_pua(ch, preferred);
+        self.pua.insert((ch, preferred), r);
+        r
+    }
+
+    /// Turn the symbol fallback of [`TextSystem::font_for_pua`] on or off (tests; the app
+    /// reads `FERRUM_NO_SYMBOL_FALLBACK`). Off, only the preferred font is used.
+    pub fn set_symbol_fallback(&mut self, on: bool) {
+        if self.symbol_fallback != on {
+            self.symbol_fallback = on;
+            self.pua.clear();
+            self.cache.clear();
+        }
+    }
+
+    fn find_font_for_pua(&mut self, ch: char, preferred: FontId) -> Option<FontId> {
+        if let Some((id, _, _)) = self.query_face(preferred, false, false)
+            && self.face_has_glyph(id, ch)
+        {
+            return Some(preferred);
+        }
+        if !self.symbol_fallback {
+            return None;
+        }
+        // Installed faces (not the bundled ones) by family, regular faces first.
+        let mut installed: Vec<(String, fontdb::ID, bool)> = self
+            .fs
+            .db()
+            .faces()
+            .filter(|f| !crate::fonts::is_bundled(&f.source))
+            .flat_map(|f| {
+                let regular = f.weight == Weight::NORMAL && f.style == Style::Normal;
+                f.families.iter().map(move |(n, _)| (n.clone(), f.id, regular))
+            })
+            .filter(|(n, _, _)| n.contains("Nerd Font"))
+            .collect();
+        installed.sort_by_key(|(_, _, regular)| !*regular);
+        for fam in nerd_font_order(installed.iter().map(|(n, _, _)| n.as_str())) {
+            let ids: Vec<fontdb::ID> = installed.iter().filter(|(n, _, _)| *n == fam).map(|(_, id, _)| *id).collect();
+            if ids.into_iter().any(|id| self.face_has_glyph(id, ch)) {
+                return Some(self.font(&FontSpec::new(fam)));
+            }
+        }
+        let bundled = self
+            .fs
+            .db()
+            .faces()
+            .find(|f| crate::fonts::is_bundled(&f.source) && f.families.iter().any(|(n, _)| n == crate::fonts::SYMBOLS_FAMILY))
+            .map(|f| f.id)?;
+        if self.face_has_glyph(bundled, ch) {
+            return Some(self.font(&FontSpec::new(crate::fonts::SYMBOLS_FAMILY)));
+        }
+        None
+    }
+
+    fn face_has_glyph(&mut self, id: fontdb::ID, ch: char) -> bool {
+        self.fs
+            .get_font(id, Weight::NORMAL)
+            .is_some_and(|f| f.as_swash().charmap().map(ch) != 0)
     }
 
     /// Name of the installed family actually used for `id` (None = generic fallback).
@@ -949,6 +1063,17 @@ impl TextSystem {
         let base_italic = e.spec.italic;
         let ligatures = e.spec.ligatures;
         let flags = self.hinting_flags();
+        // Private Use Area characters the font lacks come from the symbol fallback chain
+        // (font_for_pua), not from whichever face the shaper's own fallback meets first.
+        let mut symbols: Vec<(Range<usize>, u16, String)> = Vec::new();
+        if text.chars().any(is_pua) {
+            for (i, ch) in text.char_indices().filter(|(_, c)| is_pua(*c)) {
+                let Some(f) = self.font_for_pua(ch, font).filter(|f| *f != font) else { continue };
+                let Some(name) = self.fonts[f.0 as usize].family.clone() else { continue };
+                let si = runs.iter().rev().find(|(r, _)| r.contains(&i)).map_or(0, |(_, s)| *s);
+                symbols.push((i..i + ch.len_utf8(), si, name));
+            }
+        }
         let mut features = FontFeatures::new();
         if !ligatures {
             features
@@ -969,10 +1094,9 @@ impl TextSystem {
             .font_features(features.clone())
             .metadata(0);
         let mut attrs = AttrsList::new(&base);
-        for (r, si) in runs {
-            let s = &styles[*si as usize];
-            let a = base
-                .clone()
+        let styled = |si: u16| {
+            let s = &styles[si as usize];
+            base.clone()
                 .weight(if s.bold {
                     Weight(base_weight.0.max(700))
                 } else {
@@ -983,8 +1107,13 @@ impl TextSystem {
                 } else {
                     Style::Normal
                 })
-                .metadata(*si as usize);
-            attrs.add_span(r.clone(), &a);
+                .metadata(si as usize)
+        };
+        for (r, si) in runs {
+            attrs.add_span(r.clone(), &styled(*si));
+        }
+        for (r, si, name) in &symbols {
+            attrs.add_span(r.clone(), &styled(*si).family(Family::Name(name)));
         }
         let shape = ShapeLine::new(&mut self.fs, text, &attrs, Shaping::Advanced, 4);
         let lines = shape.layout(size, None, Wrap::None, None, None, Hinting::Disabled);
@@ -1070,7 +1199,7 @@ fn resolve_family(fs: &FontSystem, list: &str, want_mono: bool) -> Option<String
         let mut faces: Vec<_> = fs
             .db()
             .faces()
-            .filter(|f| f.monospaced && !f.post_script_name.contains("Emoji"))
+            .filter(|f| f.monospaced && !f.post_script_name.contains("Emoji") && !f.families.iter().any(|(n, _)| n.starts_with("Symbols Nerd Font")))
             .collect();
         faces.sort_by_key(|f| f.id);
         return faces
@@ -1260,6 +1389,75 @@ mod tests {
             assert_eq!(face.weight.0 >= 700, bold, "{bold} {italic}: weight {}", face.weight.0);
             assert!(!flags.contains(CacheKeyFlags::FAKE_ITALIC), "{bold} {italic}: real italic face");
         }
+    }
+
+    #[test]
+    fn private_use_areas() {
+        for c in ['\u{E000}', '\u{E0B0}', '\u{F8FF}', '\u{F0000}', '\u{FFFFD}', '\u{100000}', '\u{10FFFD}'] {
+            assert!(is_pua(c), "{c:?}");
+        }
+        for c in ['a', '\u{D7FF}', '\u{F900}', '\u{EFFFF}', '\u{FFFFE}', '\u{10FFFE}', '\u{2500}'] {
+            assert!(!is_pua(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn has_glyph_reads_the_character_map() {
+        let mut t = bundled_only();
+        assert!(t.has_glyph("JetBrains Mono", 'a'));
+        assert!(t.has_glyph("jetbrains mono", '\u{E0A0}'), "JetBrains Mono has the Powerline branch");
+        assert!(!t.has_glyph("JetBrains Mono", '\u{F07B}'));
+        assert!(t.has_glyph(crate::fonts::SYMBOLS_FAMILY, '\u{F07B}'));
+        assert!(t.has_glyph("Inter", '\u{E0B4}'), "the alias of the variable Inter is used");
+        assert!(!t.has_glyph("No Such Family", 'a'));
+    }
+
+    #[test]
+    fn font_for_pua_prefers_the_configured_font_then_the_bundled_symbols() {
+        let mut t = bundled_only();
+        // The configured font has the glyph: it is used.
+        assert_eq!(t.font_for_pua('\u{E0A0}', FontId::MONO), Some(FontId::MONO));
+        // Nothing installed has it: the bundled symbols font.
+        let f = t.font_for_pua('\u{F07B}', FontId::MONO).expect("the bundled symbols font");
+        assert_ne!(f, FontId::MONO);
+        assert_eq!(t.resolved_family(f), Some(crate::fonts::SYMBOLS_FAMILY));
+        assert_eq!(t.font_for_pua('\u{F07B}', FontId::MONO), Some(f), "cached");
+        // A code point no font has.
+        assert_eq!(t.font_for_pua('\u{10FFFD}', FontId::MONO), None);
+        // The fallback switched off (the test switch): only the configured font counts.
+        t.set_symbol_fallback(false);
+        assert_eq!(t.font_for_pua('\u{F07B}', FontId::MONO), None);
+        assert_eq!(t.font_for_pua('\u{E0A0}', FontId::MONO), Some(FontId::MONO));
+        t.set_symbol_fallback(true);
+        assert_eq!(t.font_for_pua('\u{F07B}', FontId::MONO), Some(f));
+    }
+
+    #[test]
+    fn installed_nerd_fonts_are_tried_symbols_first_then_by_name() {
+        let installed = ["Hack Nerd Font Mono", "DejaVu Sans", "Symbols Nerd Font", "FiraCode Nerd Font", "Symbols Nerd Font Mono", "Hack Nerd Font Mono"];
+        assert_eq!(
+            nerd_font_order(installed.iter().copied()),
+            ["Symbols Nerd Font Mono", "Symbols Nerd Font", "FiraCode Nerd Font", "Hack Nerd Font Mono"]
+        );
+        assert!(nerd_font_order(["DejaVu Sans"].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn shaping_takes_private_use_characters_from_the_symbol_chain() {
+        let mut t = bundled_only();
+        let face = |t: &TextSystem, family: &str| t.fs.db().faces().find(|f| f.families[0].0 == family).map(|f| f.id).expect("face");
+        let symbols = face(&t, crate::fonts::SYMBOLS_FAMILY);
+        // U+E0B4 is in Inter and in the symbols font but not in JetBrains Mono: the chain
+        // picks the symbols font, not whatever face the shaper's own fallback meets first.
+        let line = t.shape_line("a\u{E0B4}\u{F07B}\u{E0A0}b", FontId::MONO, 14.0, &[(0..11, TextStyle::default().bold())]);
+        let ids: Vec<_> = line.glyphs.iter().map(|g| g.font_id).collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert_eq!(ids[1], symbols);
+        assert_eq!(ids[2], symbols);
+        assert_ne!(ids[3], symbols, "JetBrains Mono has U+E0A0");
+        assert!(line.glyphs.iter().all(|g| g.glyph_id != 0), "no missing glyphs");
+        assert_ne!(ids[0], symbols);
+        assert!(line.style_at(4).bold, "the style survives the family switch");
     }
 
     #[test]

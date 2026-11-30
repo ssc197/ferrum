@@ -2,8 +2,12 @@
 //! emulator grid, with multiple terminals, selection, links, find and settings.
 //!
 //! Module map: `grid.rs` (row caches + painting), `boxdraw.rs` (box/block glyph
-//! primitives), `input.rs` (keys, mouse, wheel), `cmds.rs` (commands, default
-//! bindings, scripted-mode helpers).
+//! primitives), `powerline.rs` (Powerline separators drawn as images), `input.rs` (keys,
+//! mouse, wheel), `cmds.rs` (commands, default bindings, scripted-mode helpers).
+//!
+//! Symbols (Private Use Area characters) come from the font fallback chain of
+//! `TextSystem::font_for_pua`; a symbol no font has leaves its cell empty
+//! and shows a one-time hint per window.
 //!
 //! Rules kept: no pty is spawned until the panel is first shown; the model snapshot is
 //! taken once per painted frame; the cursor only blinks while the view and window are
@@ -20,6 +24,7 @@ mod boxdraw;
 mod cmds;
 mod grid;
 mod input;
+mod powerline;
 
 pub use input::open_uri as open_external;
 pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, screen_text, shutdown_all, skip_shell_filter, take_terminals};
@@ -40,6 +45,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const ID: &str = "terminal";
+
+/// The hint shown the first time a symbol has no font.
+pub const SYMBOL_HINT: &str = "Your prompt uses symbols this font does not have. Install a Nerd Font or set terminal.integrated.fontFamily.";
+pub(crate) const SYMBOL_HINT_TOAST: &str = "terminal.symbolHint";
+/// `dont_show` key of the hint ("Don't show again").
+pub(crate) const DONT_SHOW_SYMBOL_HINT: &str = "terminal.symbolHint";
 
 const TIMER_BLINK: u64 = TIMER_USER_BASE + 0x7E10;
 const TIMER_RESIZE: u64 = TIMER_USER_BASE + 0x7E11;
@@ -272,6 +283,10 @@ pub struct TerminalView {
     blink_due: Instant,
     last_activity: Instant,
     osc52_notified: bool,
+    /// The missing-symbol hint was considered in this window (shown at most once).
+    symbol_hint: bool,
+    /// Powerline separator images.
+    seps: powerline::Cache,
     pub(crate) link_shown: bool,
     pub(crate) find: FindBar,
     /// Total snapshots taken for painting (diagnostics).
@@ -319,6 +334,8 @@ impl TerminalView {
             blink_due: Instant::now(),
             last_activity: Instant::now(),
             osc52_notified: false,
+            symbol_hint: false,
+            seps: powerline::Cache::default(),
             link_shown: false,
             find: FindBar { input: TextInput::new().with_placeholder("Find"), open: false },
             paints: 0,
@@ -962,6 +979,17 @@ impl PanelView for TerminalView {
                 "match": self.tabs.get(self.active).is_some_and(|t| t.find_match.is_some()),
             }),
             "screen": self.tabs.get(self.active).map(|t| (0..t.buf.rows).map(|r| t.buf.row_text(r)).collect::<Vec<_>>()),
+            // How each Private Use Area cell of the active terminal was last drawn.
+            "glyphs": self.tabs.get(self.active).map(|t| t.rows.iter().enumerate().filter(|(_, rc)| rc.valid).flat_map(|(r, rc)| rc.glyphs.iter().map(move |(c, ch, g)| {
+                let mut o = json!({ "row": r, "col": c, "ch": format!("U+{:04X}", *ch as u32) });
+                match g {
+                    grid::Glyph::Powerline => o["drawn"] = json!("powerline"),
+                    grid::Glyph::Font(f) => o["font"] = json!(f),
+                    grid::Glyph::Empty => o["empty"] = json!(true),
+                }
+                o
+            })).collect::<Vec<_>>()),
+            "symbolHint": self.symbol_hint,
             "tabs": self.tabs.iter().map(|t| json!({
                 "remote": t.term.is_remote(),
                 "lost": t.lost,
@@ -1076,7 +1104,7 @@ impl PanelView for TerminalView {
         let find_open = self.find.open;
         let active = self.active;
         {
-            let Self { tabs, style, scrollbar, .. } = &mut *self;
+            let Self { tabs, style, scrollbar, seps, .. } = &mut *self;
             let tab = &mut tabs[active];
             // Resize (debounced while dragging a sash).
             let want = (cols, rows);
@@ -1120,7 +1148,7 @@ impl PanelView for TerminalView {
                     let b = if ri == end_line { mt.end.col } else { tab.buf.cols.saturating_sub(1) };
                     Some((a, b.min(tab.buf.cols.saturating_sub(1)), match_color))
                 });
-                grid::paint_row(scene, rc, origin.x, y, style, sel, if find_open { fm } else { None });
+                grid::paint_row(scene, rc, origin.x, y, style, sel, if find_open { fm } else { None }, seps);
             }
 
             // Cursor.
@@ -1149,13 +1177,22 @@ impl PanelView for TerminalView {
                 match shape {
                     CursorShape::Block => {
                         scene.fill_rect(cell_r, cursor_color);
-                        if cell.ch != ' ' {
+                        // The character on the cursor: a separator is covered by the block,
+                        // a symbol uses the font its cell uses (none: nothing).
+                        let font = if ferrum_gfx::is_pua(cell.ch) {
+                            (!powerline::is_drawn(cell.ch)).then(|| cx.text().font_for_pua(cell.ch, style.font)).flatten()
+                        } else {
+                            Some(style.font)
+                        };
+                        if cell.ch != ' '
+                            && let Some(font) = font
+                        {
                             let mut s = String::new();
                             s.push(cell.ch);
                             if let Some(z) = &cell.zerowidth {
                                 s.extend(z.iter());
                             }
-                            let l = cx.text().shape(&s, style.font, style.size, cursor_fg);
+                            let l = cx.text().shape(&s, font, style.size, cursor_fg);
                             scene.draw_text_line(&l, Point::new(x0, y), ch);
                         }
                     }
@@ -1176,6 +1213,23 @@ impl PanelView for TerminalView {
             let metrics = ScrollMetrics { viewport, content: total.max(viewport), offset: off };
             let track = Rect::new(rect.right() - list_w - sb_w, rect.y, sb_w, (rows_n as f32 * ch + pad_t).min(rect.h));
             scrollbar.paint(scene, track, metrics, &crate::editor::paint_style(&wb.theme));
+        }
+
+        // A symbol no font has: say so once per window.
+        if !self.symbol_hint && self.tabs[active].rows.iter().any(|r| r.valid && r.missing) {
+            self.symbol_hint = true;
+            if !wb.store.state.dont_show.iter().any(|k| k == DONT_SHOW_SYMBOL_HINT) {
+                wb.toasts.push_keyed(
+                    SYMBOL_HINT_TOAST,
+                    Level::Info,
+                    SYMBOL_HINT,
+                    vec![
+                        crate::notify::ToastAction::new("Open settings", "workbench.action.openSettings", json!({ "query": "terminal.integrated.fontFamily" })),
+                        crate::notify::ToastAction::new("Don't show again", "ferrum.terminal.dontShowSymbolHint", Value::Null),
+                    ],
+                    false,
+                );
+            }
         }
 
         // Exit banner.

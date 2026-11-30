@@ -46,6 +46,17 @@ pub fn register_commands(r: &mut CommandRegistry) {
         })
         .category("View"),
     );
+    // "Don't show again" of the missing-symbol hint.
+    r.register(
+        Command::new("ferrum.terminal.dontShowSymbolHint", "Don't Show the Missing Symbol Hint Again", |wb, _cx, _| {
+            wb.toasts.dismiss_key(super::SYMBOL_HINT_TOAST);
+            if !wb.store.state.dont_show.iter().any(|k| k == super::DONT_SHOW_SYMBOL_HINT) {
+                wb.store.state.dont_show.push(super::DONT_SHOW_SYMBOL_HINT.into());
+                wb.store.save_in_background();
+            }
+        })
+        .hidden(),
+    );
     r.register(cmd("workbench.action.terminal.new", "Create New Terminal", |wb, cx, _| {
         show(wb, cx);
         with_view(wb, |v, _| v.request_new());
