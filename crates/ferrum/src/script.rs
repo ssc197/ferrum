@@ -21,11 +21,16 @@
 
 use crate::workbench::{Focus, Hit, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
-use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Scene, Size, TextConfig};
+use ferrum_gfx::{Cx, Event, Headless, Key, Keystroke, Modifiers, MouseButton, Point, Rect, Scene, Size, TextConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// A rect as dump-state writes it: `[x, y, w, h]`.
+pub fn rect_json(r: Rect) -> Value {
+    json!([r.x, r.y, r.w, r.h])
+}
 
 pub struct ScriptOptions {
     pub screenshot: Option<PathBuf>,
@@ -196,6 +201,18 @@ impl Runner {
         img.save_png(path)?;
         println!("wrote {path} ({}x{})", img.width, img.height);
         Ok(())
+    }
+
+    /// The `[x, y, w, h]` rect at a JSON pointer of the current dump-state.
+    fn rect_at(&mut self, ptr: &str) -> Result<Rect> {
+        let ptr = ptr.trim();
+        let state = self.dump();
+        let v = state.pointer(ptr).with_context(|| format!("click-at: nothing at {ptr}"))?;
+        let a: Vec<f32> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
+        if a.len() != 4 {
+            bail!("click-at: {ptr} is not an [x, y, w, h] rect: {v}");
+        }
+        Ok(Rect::new(a[0], a[1], a[2], a[3]))
     }
 
     fn click(&mut self, x: f32, y: f32, button: MouseButton, count: u32, mods: Modifiers) {
@@ -516,6 +533,38 @@ impl Runner {
                 });
                 let r = target.with_context(|| format!("no toast button {label:?}"))?;
                 self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Left, 1, Modifiers::NONE);
+            }
+            "click-at" => {
+                // click-at <json-pointer>: a click at the centre of the [x, y, w, h] rect at
+                // that pointer in the current dump-state.
+                let r = self.rect_at(rest)?;
+                self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Left, 1, Modifiers::NONE);
+            }
+            "move-to" => {
+                // move-to <json-pointer>: the pointer to the centre of that rect.
+                let r = self.rect_at(rest)?;
+                self.event(Event::MouseMove { pos: Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5), mods: Modifiers::NONE });
+            }
+            "assert-pixel" => {
+                // assert-pixel <x> <y> <#rrggbb>: the rendered colour at a logical point.
+                let mut it = rest.split_whitespace();
+                let (x, y, hex) = (it.next(), it.next(), it.next());
+                let (Some(x), Some(y), Some(hex)) = (x.and_then(|v| v.parse::<f32>().ok()), y.and_then(|v| v.parse::<f32>().ok()), hex) else {
+                    bail!("assert-pixel <x> <y> <#rrggbb>: {line}");
+                };
+                let want = u32::from_str_radix(hex.trim_start_matches('#'), 16).context("assert-pixel colour")?;
+                let want = [(want >> 16) as u8, (want >> 8) as u8, want as u8];
+                if !self.render {
+                    bail!("assert-pixel needs --screenshot (rendering)");
+                }
+                let (size, scale) = (self.size, self.scale);
+                let wb = &mut self.wb;
+                let img = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
+                let px = img.pixel((x * scale) as u32, (y * scale) as u32);
+                let diff = (0..3).map(|i| (px[i] as i32 - want[i] as i32).abs()).max().unwrap_or(0);
+                if diff > 3 {
+                    bail!("assert-pixel: ({x}, {y}) is #{:02X}{:02X}{:02X}, expected {hex}", px[0], px[1], px[2]);
+                }
             }
             "hover-status" => {
                 // hover-status <status item id>: move the mouse onto that status bar item.
@@ -1208,6 +1257,7 @@ impl Workbench {
                     "folds": v.folds.collapsed.iter().map(|f| json!([f.0 + 1, f.1 + 1])).collect::<Vec<_>>(),
                     "lastCost": v.dm.last_cost,
                     "lineH": v.geo.line_h,
+                    "adv": v.geo.adv,
                     "text": [v.geo.text.x, v.geo.text.y, v.geo.text.w, v.geo.text.h],
                     "foldLane": [v.geo.fold_lane.x, v.geo.fold_lane.y, v.geo.fold_lane.w, v.geo.fold_lane.h],
                     "minimap": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
@@ -1268,7 +1318,7 @@ impl Workbench {
         });
         let sidebar_views: Vec<Value> = (0..self.sidebar.views.len())
             .map(|i| {
-                crate::workbench::views::with_sidebar(self, i, |v, _| json!({ "id": v.id(), "state": v.dump_state() }))
+                crate::workbench::views::with_sidebar(self, i, |v, _| json!({ "id": v.id(), "title": v.title(), "state": v.dump_state() }))
                     .unwrap_or(Value::Null)
             })
             .collect();
@@ -1305,6 +1355,17 @@ impl Workbench {
             "tabs": tabs,
             "activeGroup": self.active_group,
             "groups": self.groups.len(),
+            // The editor groups with their tab rects (`/groups` is the count).
+            "editorGroups": self.groups.iter().enumerate().map(|(i, g)| json!({
+                "rect": rect_json(g.rect),
+                "strip": rect_json(g.strip),
+                "body": rect_json(g.body),
+                "split": rect_json(g.split_button()),
+                "active": i == self.active_group,
+                "tabs": g.tab_dump(&self.docs),
+            })).collect::<Vec<_>>(),
+            "breadcrumbs": crate::workbench::breadcrumbs::dump(self),
+            "breadcrumbSegments": self.breadcrumbs.iter().filter(|(g, _, _)| *g == self.active_group).map(|(_, r, s)| json!({ "label": s.label, "rect": rect_json(*r) })).collect::<Vec<_>>(),
             "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux" },
             "quickInput": quick,
             "modal": self.modal.as_ref().map(|m| json!({
@@ -1342,9 +1403,34 @@ impl Workbench {
             "panelActive": self.panel.active_id(),
             "theme": self.theme.name,
             "layout": {
+                "title": rect_json(self.layout.titlebar),
+                "activity": rect_json(self.layout.activity),
+                "sidebar": rect_json(self.layout.sidebar),
+                "editor": rect_json(self.layout.editor_area),
+                "groups": self.layout.groups.iter().map(|r| rect_json(*r)).collect::<Vec<_>>(),
+                "panel": rect_json(self.layout.panel),
+                "aux": rect_json(self.layout.aux),
+                "status": rect_json(self.layout.status),
+                "sashes": {
+                    "sidebar": rect_json(self.layout.sidebar_sash),
+                    "aux": rect_json(self.layout.aux_sash),
+                    "panel": rect_json(self.layout.panel_sash),
+                    "groups": self.layout.group_sashes.iter().map(|r| rect_json(*r)).collect::<Vec<_>>(),
+                },
+                "gap": self.gap(),
                 "density": self.m.density.name(),
                 "rowH": self.m.row_h,
                 "tabH": self.m.tab_h,
+                "tabStripH": self.m.tab_strip_h,
+                "panelHeaderH": self.m.panel_header_h,
+            },
+            "activityBar": {
+                "buttons": (0..self.activity_count()).map(|i| json!({
+                    "rect": rect_json(self.activity_button(i)),
+                    "active": self.sidebar.visible && self.sidebar.active == i && i < self.sidebar.views.len(),
+                    "hover": self.hover == Some(Hit::Activity(i)),
+                })).collect::<Vec<_>>(),
+                "manage": rect_json(self.activity_manage_button()),
             },
             "zoom": self.zoom_level,
             "editorFontSize": self.m.editor_font,
@@ -1382,6 +1468,13 @@ impl Workbench {
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
         out["titleBar"] = json!({
+            "commandCenter": {
+                "visible": self.title_paint.command_center.is_some(),
+                "rect": self.title_paint.command_center.map(rect_json),
+                "text": self.title_paint.command_center.map(|_| self.title_paint.command_center_text.clone()),
+                "hover": self.hover == Some(Hit::CommandCenter),
+            },
+            "titleText": self.title_paint.title_text,
             "controls": self.title_controls().iter().map(|(r, h)| json!({
                 "id": match h { Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],

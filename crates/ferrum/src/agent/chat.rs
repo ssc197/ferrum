@@ -722,7 +722,7 @@ impl SidebarView for ChatView {
         }
 
         // ---- title row
-        let title = Rect::new(rect.x, rect.y - m.px(35.0), rect.w, m.px(35.0));
+        let title = Rect::new(rect.x, rect.y - m.panel_header_h, rect.w, m.panel_header_h);
         let (_, review_tab) = super::review::paint_container_tabs(wb, scene, cx, title, false);
         self.push(review_tab, Act::ReviewTab);
         let b = m.px(22.0);

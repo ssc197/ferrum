@@ -151,28 +151,33 @@ pub fn paint_editor(
     };
     let change_lane = m.px(6.0);
     let fold_w = m.px(16.0);
-    let gutter_w = (lane + numbers_w + change_lane + fold_w).round();
-    let vbar_w = m.px(14.0);
+    // The line-number column is at least 56 px; wider files grow it.
+    let gutter_w = (lane + numbers_w + change_lane + fold_w).round().max(m.px(56.0));
+    // The scroll bar: 10 px wide, 2 px from the panel's right edge.
+    let vbar_w = m.px(10.0);
+    let vbar_margin = m.px(2.0);
+    // 4 px above the first line.
+    let top_pad = m.px(4.0);
     let mode = wrap_mode(inp.settings, doc);
     let viewport_wrap = matches!(mode, WordWrap::On | WordWrap::Bounded);
-    let mm_w = super::minimap::width(inp.settings, doc, rect.w - gutter_w - vbar_w, adv, m);
-    let need_h = !viewport_wrap && view.max_width_seen > (rect.w - gutter_w - vbar_w - mm_w);
+    let mm_w = super::minimap::width(inp.settings, doc, rect.w - gutter_w - vbar_w - vbar_margin, adv, m);
+    let need_h = !viewport_wrap && view.max_width_seen > (rect.w - gutter_w - vbar_w - vbar_margin - mm_w);
     let hbar_h = if need_h { m.px(12.0) } else { 0.0 };
     let mm_left = inp.settings.minimap.left;
     let text = Rect::new(
         rect.x + gutter_w + if mm_left { mm_w } else { 0.0 },
-        rect.y,
-        (rect.w - gutter_w - vbar_w - mm_w).max(0.0),
-        (rect.h - hbar_h).max(0.0),
+        rect.y + top_pad,
+        (rect.w - gutter_w - vbar_w - vbar_margin - mm_w).max(0.0),
+        (rect.h - hbar_h - top_pad).max(0.0),
     );
     view.geo.rect = rect;
     view.geo.text = text;
     view.geo.gutter_w = gutter_w;
-    view.geo.vbar = Rect::new(rect.right() - vbar_w, rect.y, vbar_w, rect.h - hbar_h);
+    view.geo.vbar = Rect::new(rect.right() - vbar_margin - vbar_w, rect.y, vbar_w, rect.h - hbar_h);
     view.geo.hbar = Rect::new(text.x, rect.bottom() - hbar_h, text.w, hbar_h);
     view.geo.line_h = lh;
     view.geo.adv = adv;
-    view.geo.fold_lane = Rect::new(rect.x + lane + numbers_w + change_lane, rect.y, fold_w, text.h);
+    view.geo.fold_lane = Rect::new(rect.x + gutter_w - fold_w, text.y, fold_w, text.h);
     view.geo.minimap = if mm_w > 0.0 {
         Rect::new(if mm_left { rect.x + gutter_w } else { text.right() }, rect.y, mm_w, rect.h - hbar_h)
     } else {
@@ -536,12 +541,12 @@ pub fn paint_editor(
     scene.pop_clip();
 
     // ---- gutter
-    let gutter = Rect::new(rect.x, rect.y, gutter_w, text.h);
+    let gutter = Rect::new(rect.x, rect.y, gutter_w, text.h + top_pad);
     scene.fill_rect(gutter, th.gutter_bg);
     scene.push_clip(gutter);
     let caret_row = buf.row_of(primary.head);
     if inp.settings.line_numbers != LineNumbers::Off {
-        let num_right = rect.x + lane + numbers_w;
+        let num_right = rect.x + gutter_w - fold_w - change_lane;
         // Line numbers only on a line's first visual row (VS Code).
         for l in lines.iter().filter(|l| l.sub == 0) {
             let r = l.row;
@@ -568,7 +573,7 @@ pub fn paint_editor(
             let y = y_of(l.vrow);
             let lane_rect = match d.lane {
                 GutterLane::Glyph => Rect::new(rect.x + 2.0, y, lane - 2.0, lh),
-                GutterLane::Change => Rect::new(rect.x + lane + numbers_w + m.px(4.0), y, m.px(3.0), lh),
+                GutterLane::Change => Rect::new(rect.x + gutter_w - fold_w - change_lane + m.px(4.0), y, m.px(3.0), lh),
             };
             match d.mark {
                 GutterMark::Bar(c) => scene.fill_rect(lane_rect, c),
@@ -722,15 +727,17 @@ pub fn paint_editor(
                 cx.set_ime_cursor_area(Rect::new(x, y, 2.0, lh));
             }
             if inp.caret_on {
-                let w = if block { adv } else { 2.0 };
-                scene.fill_rect(Rect::new(x.round(), y, w, lh), th.cursor);
+                // A 2 px line, 18 px high, centred on the line.
+                let (w, h) = if block { (adv, lh) } else { (2.0, m.px(18.0).min(lh)) };
+                scene.fill_rect(Rect::new(x.round(), (y + (lh - h) * 0.5).round(), w, h), th.cursor);
             }
         }
     }
     scene.pop_clip();
 
-    // Shadow under the tab strip when scrolled.
-    if scroll_y > 0.5 {
+    // Shadow under the tab strip when scrolled (themes with a `scrollbar.shadow`; Forge
+    // has none: no shadow in the base layer).
+    if scroll_y > 0.5 && th.scrollbar_shadow.a > 0.0 {
         scene.push_clip(rect);
         scene.shadow(
             Rect::new(rect.x - 10.0, rect.y - 6.0, rect.w + 20.0, 6.0),
@@ -739,7 +746,7 @@ pub fn paint_editor(
         );
         scene.pop_clip();
     }
-    if scroll_x > 0.5 {
+    if scroll_x > 0.5 && th.scrollbar_shadow.a > 0.0 {
         scene.push_clip(text);
         scene.shadow(
             Rect::new(text.x - 6.0, text.y - 10.0, 6.0, text.h + 20.0),
@@ -767,7 +774,9 @@ pub fn paint_editor(
     let style = scrollbar_style(th);
     let vm = view.vmetrics(doc, m);
     let vbar = view.geo.vbar;
-    scene.fill_rect(Rect::new(vbar.x, vbar.y, 1.0, vbar.h), th.overview_border.with_alpha(th.overview_border.a * 0.5));
+    if th.overview_border.a > 0.0 {
+        scene.fill_rect(Rect::new(vbar.x, vbar.y, 1.0, vbar.h), th.overview_border.with_alpha(th.overview_border.a * 0.5));
+    }
     let mut marks: Vec<OverviewMark> = Vec::new();
     for e in inp.exts {
         e.overview(doc, &mut marks);

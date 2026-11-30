@@ -253,8 +253,16 @@ pub fn width(settings: &EditorSettings, doc: &Document, avail: f32, adv: f32, m:
     }
     let cw = s.scale.max(1) as f32;
     let cols = (s.max_column as f32 * cw).min((((avail - 2.0) * cw) / (adv + cw)).floor().max(0.0));
-    (cols + GUTTER_W).round()
+    // Quieter: at most 72 px including a 10 px margin each side.
+    (cols + GUTTER_W + 2.0 * m.px(MARGIN)).round().min(m.px(MAX_W))
 }
+
+/// The inner margin each side of the minimap's bands, and its maximum width.
+const MARGIN: f32 = 10.0;
+const MAX_W: f32 = 72.0;
+/// Band opacity, and while the pointer is over the minimap.
+const OPACITY: f32 = 0.55;
+const OPACITY_HOVER: f32 = 0.85;
 
 /// A small, fast hasher for the band keys (FxHash's mixing).
 #[derive(Default)]
@@ -412,7 +420,9 @@ pub fn paint(view: &mut EditorView, doc: &Document, scene: &mut Scene, inp: &Pai
     let sf = scene.scale_factor().max(0.5);
     let cw_px = (s.scale.max(1) as f32 * sf).round().max(1.0) as usize;
     let gutter_px = (GUTTER_W * sf).round() as usize;
-    let w_px = (r.w * sf).round().max(1.0) as usize;
+    // The bands sit inside a 10 px margin each side.
+    let band_x = r.x + m.px(MARGIN);
+    let w_px = ((r.w - 2.0 * m.px(MARGIN)) * sf).round().max(1.0) as usize;
     let h_px = (r.h * sf).round().max(1.0) as usize;
     let row_px = lay.row_h * sf;
     let max_cols = (((w_px.saturating_sub(gutter_px)) / cw_px) as u32).min(s.max_column);
@@ -612,7 +622,8 @@ pub fn paint(view: &mut EditorView, doc: &Document, scene: &mut Scene, inp: &Pai
         };
         // On whole physical pixels (the renderer copies it 1:1).
         let y_phys = ((r.y * sf) as f64 + py0 - off_px).round();
-        scene.image(Rect::new(r.x, (y_phys / sf as f64) as f32, w_px as f32 / sf, BAND as f32 / sf), &img);
+        let opacity = if view.minimap.hover { OPACITY_HOVER } else { OPACITY };
+        scene.image_with_opacity(Rect::new(band_x, (y_phys / sf as f64) as f32, w_px as f32 / sf, BAND as f32 / sf), &img, opacity);
     }
     scene.pop_clip();
     view.minimap.bands.retain(|k, _| (k0..=k1).contains(k));

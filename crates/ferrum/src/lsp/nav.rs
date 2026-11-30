@@ -302,6 +302,7 @@ fn flatten(v: &Value, container: &str, out: &mut Vec<Sym>) {
 }
 
 fn show_document_symbols(wb: &mut Workbench, doc: DocId, result: &Value) {
+    crate::workbench::breadcrumbs::remember_outline(wb, doc, result);
     if wb.active_doc_id() != Some(doc) {
         return;
     }

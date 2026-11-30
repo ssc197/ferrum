@@ -764,6 +764,39 @@ fn document_and_workspace_symbols() {
     assert_eq!(code, 0, "{err}\n{}", serde_json::to_string_pretty(&st).unwrap_or_default());
 }
 
+/// Once the server has answered documentSymbol (Go to Symbol), the
+/// breadcrumbs follow the caret between functions; they never request symbols themselves.
+#[test]
+fn breadcrumbs_follow_the_caret_between_functions() {
+    let e0 = env(json!({}));
+    let f = e0.ws.join("two.rs");
+    let r = |a: u32, b: u32, c: u32| json!({"start": {"line": a, "character": 0}, "end": {"line": b, "character": c}});
+    let mut fake = json!({ "responses": {
+        "textDocument/documentSymbol": { "result": [
+            { "name": "alpha", "kind": 12, "range": r(0, 2, 1), "selectionRange": r(0, 0, 8),
+              "children": [ { "name": "inner", "kind": 13, "range": r(1, 1, 14), "selectionRange": r(1, 1, 9) } ] },
+            { "name": "beta", "kind": 12, "range": r(4, 6, 1), "selectionRange": r(4, 4, 7) }
+        ] }
+    } });
+    fake["doc_dir"] = json!(p(&e0.docs));
+    fake["log"] = json!(p(&e0.log));
+    std::fs::write(&e0.fake_cfg, fake.to_string()).unwrap();
+    let e = e0;
+    std::fs::write(&f, "fn alpha() {\n    let inner = 1;\n}\n\nfn beta() {\n    let y = 2;\n}\n").unwrap();
+    let script = format!(
+        "settle\n{READY}\nassert-state /breadcrumbs [\"two.rs\"]\n\
+         key ctrl+shift+o\nwait-for 3000 /quickInput/items == [\"alpha\", \"inner\", \"beta\"]\nkey escape\n\
+         assert-state /active/cursors/0/line 1\nassert-state /breadcrumbs [\"two.rs\", \"alpha\"]\n\
+         key down\nassert-state /breadcrumbs [\"two.rs\", \"alpha\", \"inner\"]\n\
+         key ctrl+g\ntype 6\nkey enter\nassert-state /breadcrumbs [\"two.rs\", \"beta\"]\n\
+         key ctrl+g\ntype 4\nkey enter\nassert-state /breadcrumbs [\"two.rs\"]"
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["breadcrumbs"]);
+    // Only the one Go to Symbol asked for symbols.
+    assert_eq!(methods(&received(&e), "textDocument/documentSymbol").len(), 1);
+}
+
 // ---------------------------------------------------------------------------- edits
 
 /// A rename reply is applied during a background wake; the edit arms autosave without any
@@ -1042,8 +1075,14 @@ fn ctrl_hover_link_and_ctrl_click_definition() {
     std::fs::write(&e0.fake_cfg, fake.to_string()).unwrap();
     let e = e0;
     std::fs::write(&f, "fn main() {\n    help();\n}\nfn help() {}\n").unwrap();
-    // Headless layout: text starts at x=377, line 1 is centred at y=74, 19 px lines.
-    let (x, y) = (377.0 + 6.5 * 8.43, 74.0 + 19.0);
+    // The text area, line height and advance come from dump-state: the middle of "help" on
+    // line 2 (column 6.5).
+    let (code, err, st) = run(&e, &format!("settle\n{READY}"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let d = &st["active"]["display"];
+    let (tx, ty) = (d["text"][0].as_f64().unwrap(), d["text"][1].as_f64().unwrap());
+    let (lh, adv) = (d["lineH"].as_f64().unwrap(), d["adv"].as_f64().unwrap());
+    let (x, y) = (tx + 6.5 * adv, ty + 1.5 * lh);
     let script = format!(
         "settle\n{READY}\nctrlmove {x} {y}\nassert-state /lsp/link \"help\"\nmove {x} {y}\nassert-state /lsp/link null\n\
          ctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 4\nassert-state /active/cursors/0/col 4\nkey ctrl+alt+-\nassert-state /active/cursors/0/line 2"

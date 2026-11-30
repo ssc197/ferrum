@@ -206,6 +206,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+f12", "editor.action.goToImplementation", "editorTextFocus"),
     ("shift+f12", "editor.action.goToReferences", "editorTextFocus"),
     ("ctrl+shift+o", "workbench.action.gotoSymbol", ""),
+    ("ctrl+shift+.", "breadcrumbs.focusAndSelect", "editorIsOpen"),
     ("ctrl+t", "workbench.action.showAllSymbols", ""),
     // Linux defaults of VS Code (alt+left / alt+right are word / history keys elsewhere and
     // belong to the shell in the terminal).

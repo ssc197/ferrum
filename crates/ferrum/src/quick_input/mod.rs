@@ -326,6 +326,12 @@ impl QuickInput {
                 let s = m.px(14.0);
                 icons::draw(scene, ic, Rect::new(x, rr.y + (row_h - s) * 0.5, s, s), th.icon_fg);
                 x += s + m.px(6.0);
+            } else if matches!(self.mode, QuickMode::Files) {
+                // A file row: its file-type mark, centred in a 14 px box.
+                let (s, s6) = (m.px(14.0), m.px(6.0));
+                let g = crate::filemark::group(&item.label, None);
+                scene.fill_rounded(Rect::new((x + (s - s6) * 0.5).round(), (rr.y + (row_h - s6) * 0.5).round(), s6, s6), m.px(2.0), th.file_marks[g.index()]);
+                x += s + m.px(8.0);
             }
             let label = shape_highlighted(cx, &item.label, &item.highlights, m.ui, fg, th.list_highlight_fg, true);
             scene.draw_text_line(&label, Point::new(x, rr.y), row_h);

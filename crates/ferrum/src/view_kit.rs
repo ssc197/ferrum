@@ -130,15 +130,85 @@ pub fn paint_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, ri
     w
 }
 
-/// Activity-bar badge (count on the icon's lower right corner).
-pub fn paint_activity_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, cell: Rect, n: u32) {
-    let s = if n > 99 { "99+".to_string() } else { n.to_string() };
-    let l = cx.text().shape(&s, FontId::UI, m.ui_small - 1.0, th.badge_fg);
-    let h = m.px(16.0);
-    let w = (l.width() + m.px(8.0)).max(h);
-    let r = Rect::new(cell.right() - w - m.px(6.0), cell.bottom() - h - m.px(6.0), w, h);
-    scene.fill_rounded(r, h * 0.5, th.badge_bg);
-    scene.draw_text_line(&l, Point::new(r.x + (w - l.width()) * 0.5, r.y), r.h);
+/// Activity-bar badge: a 7 px dot in `activityBarBadge.background`
+/// at the button's top right, 6 px in from the top and right. No number: the count is in
+/// the tooltip and in the view.
+pub fn paint_activity_badge(scene: &mut Scene, th: &UiTheme, m: &Metrics, button: Rect) {
+    let d = m.px(7.0);
+    let r = Rect::new(button.right() - m.px(6.0) - d, button.y + m.px(6.0), d, d);
+    scene.fill_rounded(r, d * 0.5, th.get("activityBarBadge.background", th.accent_mark));
+}
+
+/// The first half of a floating panel: its square, opaque,
+/// pixel-aligned fill. It is the tiles' occluder, so nothing under it is rasterised. Paint
+/// the content (clipped to `rect`) next, then `panel_finish`.
+pub fn panel(scene: &mut Scene, rect: Rect, fill: Color) {
+    if rect.w > 0.0 && rect.h > 0.0 {
+        scene.fill_rect(rect, fill);
+    }
+}
+
+/// The second half of a floating panel: four corner masks and the 1 px outline. Each
+/// corner is a `radius` square clipped around a frame-coloured ring that covers whatever
+/// lies outside the arc, plus the rounded outline; the straight edges are plain
+/// `fill_rect`s. No rounded fill touches the panel's interior tiles.
+pub fn panel_finish(scene: &mut Scene, rect: Rect, radius: f32, frame: Color, border: Color) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    if r >= 1.0 {
+        let ring = (r * 0.5).ceil();
+        let corners = [
+            Rect::new(rect.x, rect.y, r, r),
+            Rect::new(rect.right() - r, rect.y, r, r),
+            Rect::new(rect.x, rect.bottom() - r, r, r),
+            Rect::new(rect.right() - r, rect.bottom() - r, r, r),
+        ];
+        for c in corners {
+            scene.push_clip(c);
+            scene.rect(rect.inset(-ring), RectStyle { fill: Color::TRANSPARENT, border_color: frame, border_width: ring, radius: r + ring });
+            if border.a > 0.0 {
+                scene.border(rect, 1.0, r, border);
+            }
+            scene.pop_clip();
+        }
+    }
+    if border.a > 0.0 {
+        let (iw, ih) = ((rect.w - 2.0 * r).max(0.0), (rect.h - 2.0 * r).max(0.0));
+        scene.fill_rect(Rect::new(rect.x + r, rect.y, iw, 1.0), border);
+        scene.fill_rect(Rect::new(rect.x + r, rect.bottom() - 1.0, iw, 1.0), border);
+        scene.fill_rect(Rect::new(rect.x, rect.y + r, 1.0, ih), border);
+        scene.fill_rect(Rect::new(rect.right() - 1.0, rect.y + r, 1.0, ih), border);
+    }
+}
+
+/// `text` shaped to fit `max_w`: cut with a trailing `…` when it does not.
+pub fn ellipsize(cx: &mut Cx, text: &str, font: FontId, fs: f32, max_w: f32, fg: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
+    let full = cx.text().shape(text, font, fs, fg);
+    if full.width() <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let s: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
+        if cx.text().shape(&s, font, fs, fg).width() <= max_w {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let s: String = chars[..lo].iter().collect::<String>() + "\u{2026}";
+    cx.text().shape(&s, font, fs, fg)
+}
+
+/// The keyboard focus ring: 2 px `focusBorder`, 2 px outside the
+/// control, radius = the control's + 2.
+pub fn focus_ring(scene: &mut Scene, th: &UiTheme, m: &Metrics, control: Rect, radius: f32) {
+    let o = m.px(2.0);
+    scene.border(control.inset(-o * 2.0), o, radius + o * 2.0, th.focus_border);
 }
 
 /// Multi-line text area that grows with its content (commit message box).

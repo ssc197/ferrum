@@ -131,7 +131,7 @@ fn measure(kind: Kind, visible: bool) -> Value {
         ""
     };
     let s = format!(
-        "settle\ncmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/{agent} == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"hi\"}}\n{}wait-for 10000 /agent/conns/0/turns/0/scanned == true\nsettle\ncmd workbench.action.focusActiveEditorGroup\nbench-type-busy 150 8\n{}{hide}cmd workbench.action.focusActiveEditorGroup\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 15000 /agent/conns/0/turns/1/running == true\nbench-type-busy 150 8\n{}{}{catch_up}{}wait-for 10000 /agent/conns/0/turns/1/scanned == true\nsettle\nwait 300\n{}wait 3000\n{}",
+        "settle\ncmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/{agent} == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"hi\"}}\n{}wait-for 10000 /agent/conns/0/turns/0/scanned == true\nsettle\n{hide}cmd workbench.action.focusActiveEditorGroup\nbench-type-busy 150 8\n{}cmd workbench.action.focusActiveEditorGroup\ncmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 15000 /agent/conns/0/turns/1/running == true\nbench-type-busy 150 8\n{}{}{catch_up}{}wait-for 10000 /agent/conns/0/turns/1/scanned == true\nsettle\nwait 300\n{}wait 3000\n{}",
         turn_done(0),
         dump(&e, "quiet.json"),
         dump(&e, "flood.json"),
@@ -194,7 +194,8 @@ fn check(r: &Value) {
     assert_eq!(fl["chat_layout_bytes"], 0, "{what}: {fl}");
     // what a key repaints: the editor line, the status bar; never the chat region
     let tq = f(q, "tiles_p95");
-    // (hidden: the editor is wider than in the quiet bench, a line spans more tiles)
+    // (hidden: the quiet bench runs with the chat hidden too, so both benches type into an
+    // editor of the same width)
     assert!(
         f(fl, "tiles_p95") <= tq * 1.3 + 4.0,
         "{what}: tiles repainted per key (p95) during the flood {} vs quiet {tq}: {fl}",

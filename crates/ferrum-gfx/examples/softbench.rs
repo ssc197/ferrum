@@ -173,7 +173,182 @@ fn median(mut v: Vec<Duration>) -> Duration {
     v[v.len() / 2]
 }
 
+/// `--forge`: the chrome (frame, side bar and editor panels, 30
+/// explorer rows with file marks, 5 tabs, ~40 code lines, status text), drawn either flat
+/// (today's touching regions with 1 px borders) or as Forge's floating panels (a square
+/// opaque fill, content, then corner masks clipped to four 12 x 12 squares).
+struct Forge {
+    floating: bool,
+    caret_on: bool,
+    typed: String,
+    hover_row: usize,
+}
+
+impl Forge {
+    fn panel_finish(scene: &mut Scene, rect: Rect, r: f32, frame: Color, border: Color) {
+        let ring = (r * 0.5).ceil();
+        for c in [
+            Rect::new(rect.x, rect.y, r, r),
+            Rect::new(rect.right() - r, rect.y, r, r),
+            Rect::new(rect.x, rect.bottom() - r, r, r),
+            Rect::new(rect.right() - r, rect.bottom() - r, r, r),
+        ] {
+            scene.push_clip(c);
+            scene.rect(rect.inset(-ring), RectStyle { fill: Color::TRANSPARENT, border_color: frame, border_width: ring, radius: r + ring });
+            scene.border(rect, 1.0, r, border);
+            scene.pop_clip();
+        }
+        let (iw, ih) = (rect.w - 2.0 * r, rect.h - 2.0 * r);
+        scene.fill_rect(Rect::new(rect.x + r, rect.y, iw, 1.0), border);
+        scene.fill_rect(Rect::new(rect.x + r, rect.bottom() - 1.0, iw, 1.0), border);
+        scene.fill_rect(Rect::new(rect.x, rect.y + r, 1.0, ih), border);
+        scene.fill_rect(Rect::new(rect.right() - 1.0, rect.y + r, 1.0, ih), border);
+    }
+
+    fn paint(&self, scene: &mut Scene, cx: &mut Cx, lines: &[String]) {
+        let size = scene.size();
+        let frame = Color::rgb(0x0f0d0b);
+        let border = Color::rgb(0x231f1a);
+        let (side_bg, ed_bg) = (Color::rgb(0x171411), Color::rgb(0x141210));
+        scene.clear_color = frame;
+        let (title_h, status_h, gap) = if self.floating { (38.0, 30.0, 8.0) } else { (30.0, 22.0, 0.0) };
+        let act_w = if self.floating { 44.0 } else { 48.0 };
+        let main = Rect::new(0.0, title_h, size.w, size.h - title_h - status_h);
+        let side = Rect::new(gap + act_w + gap, main.y, 248.0, main.h);
+        let ex = side.right() + gap;
+        let editor = Rect::new(ex, main.y, size.w - ex - gap, main.h);
+        if !self.floating {
+            scene.fill_rect(Rect::new(0.0, 0.0, size.w, title_h), frame);
+            scene.fill_rect(Rect::new(0.0, main.y, act_w, main.h), frame);
+        }
+        let menus = cx.text().shape("File  Edit  Selection  View  Go  Terminal  Help", FontId::UI, 13.0, Color::rgb(0x9a9186));
+        scene.draw_text_line(&menus, Point::new(50.0, 0.0), title_h);
+        // side bar panel
+        scene.fill_rect(side, side_bg);
+        scene.push_clip(side);
+        for i in 0..30 {
+            let y = side.y + 40.0 + i as f32 * 26.0;
+            let row = Rect::new(side.x + 8.0, y, side.w - 16.0, 26.0);
+            if i == self.hover_row {
+                scene.fill_rounded(row, 6.0, Color::rgb(0x1d1915));
+            }
+            scene.fill_rounded(Rect::new(row.x + 8.0 + 3.0, y + 10.0, 6.0, 6.0), 2.0, Color::rgb(0xd08a5a));
+            let l = cx.text().shape(&format!("module_{i}/file_{i}.rs"), FontId::UI, 13.0, Color::rgb(0xb8afa4));
+            scene.draw_text_line(&l, Point::new(row.x + 26.0, y), 26.0);
+        }
+        scene.pop_clip();
+        if self.floating {
+            Self::panel_finish(scene, side, 12.0, frame, border);
+        } else {
+            scene.fill_rect(Rect::new(side.right() - 1.0, side.y, 1.0, side.h), border);
+        }
+        // editor panel: tabs, ~40 code lines, caret
+        scene.fill_rect(editor, ed_bg);
+        scene.push_clip(editor);
+        for i in 0..5 {
+            let r = Rect::new(editor.x + 8.0 + i as f32 * 122.0, editor.y + 8.0, 120.0, 32.0);
+            if i == 0 {
+                scene.fill_rounded(r, 8.0, Color::rgb(0x1d1915));
+                scene.fill_rounded(Rect::new(r.x + 12.0, r.bottom() - 2.0, r.w - 24.0, 2.0), 1.0, Color::rgb(0xc8551f));
+            }
+            let l = cx.text().shape(&format!("tab_{i}.rs"), FontId::UI, 13.0, Color::rgb(0x938a7f));
+            scene.draw_text_line(&l, Point::new(r.x + 12.0, r.y), r.h);
+        }
+        scene.fill_rect(Rect::new(editor.x, editor.y + 40.0, editor.w, 1.0), Color::rgb(0x221e19));
+        let lh = 22.0;
+        let top = editor.y + 40.0 + 28.0 + 4.0;
+        for vi in 0..40 {
+            let y = top + vi as f32 * lh;
+            if y > editor.bottom() {
+                break;
+            }
+            if vi == 7 {
+                scene.fill_rect(Rect::new(editor.x + 56.0, y, editor.w - 56.0, lh), Color::rgb(0x1c1814));
+            }
+            let num = cx.text().shape(&format!("{:>4}", vi + 1), FontId::MONO, 13.5, Color::rgb(0x938a7f));
+            scene.draw_text_line(&num, Point::new(editor.x + 4.0, y), lh);
+            let mut s = lines[vi % lines.len()].clone();
+            if vi == 7 {
+                s.push_str(&self.typed);
+            }
+            let line = cx.text().shape_line(&s, FontId::MONO, 13.5, &runs(&s));
+            scene.draw_text_line(&line, Point::new(editor.x + 74.0, y), lh);
+            if vi == 7 && self.caret_on {
+                scene.fill_rect(Rect::new(editor.x + 74.0 + line.width(), y + 2.0, 2.0, 18.0), Color::rgb(0xc8551f));
+            }
+        }
+        scene.pop_clip();
+        if self.floating {
+            Self::panel_finish(scene, editor, 12.0, frame, border);
+        }
+        let st = cx.text().shape("main  ↓0 ↑1   0 problems        Ln 21, Col 49   Spaces 4   UTF-8   LF   Rust", FontId::UI, 12.0, Color::rgb(0x938a7f));
+        scene.draw_text_line(&st, Point::new(62.0, size.h - status_h), status_h);
+    }
+}
+
+fn forge_main() {
+    let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1440.0, 900.0), 1.0);
+    let lines: Vec<String> = CODE.lines().map(String::from).collect();
+    for (logical, scale) in [(Size::new(1440.0, 900.0), 1.0f32), (Size::new(1440.0, 900.0), 2.0)] {
+        let (w, h) = ((logical.w * scale) as u32, (logical.h * scale) as u32);
+        let mut fb = vec![0u32; (w * h) as usize];
+        let mut scene = Scene::new(logical, scale);
+        println!("== {w}x{h} @{scale}x, 1 raster thread");
+        for floating in [false, true] {
+            let mut ed = Forge { floating, caret_on: true, typed: String::new(), hover_row: 99 };
+            let mut r = SoftwareRenderer::new();
+            r.set_threads(1);
+            let mut frame = |r: &mut SoftwareRenderer, ed: &Forge, cx: &mut Cx, age: u8| {
+                scene.clear(logical, scale);
+                let t0 = Instant::now();
+                ed.paint(&mut scene, cx, &lines);
+                r.render(&scene, cx.text(), &mut fb, w, h, age);
+                (t0.elapsed(), r.stats().clone())
+            };
+            frame(&mut r, &ed, &mut cx, 0);
+            let full = median((0..20).map(|_| frame(&mut r, &ed, &mut cx, 0).0).collect());
+            let mut typed = Vec::new();
+            let mut tiles = Vec::new();
+            for i in 0..30 {
+                ed.typed.push((b'a' + (i % 26) as u8) as char);
+                let (t, st) = frame(&mut r, &ed, &mut cx, 1);
+                typed.push(t);
+                tiles.push(st.tiles_repainted);
+            }
+            tiles.sort();
+            let typed_tiles = tiles[tiles.len() / 2];
+            let mut blink = Vec::new();
+            let mut btiles = 0;
+            for _ in 0..30 {
+                ed.caret_on = !ed.caret_on;
+                let (t, st) = frame(&mut r, &ed, &mut cx, 1);
+                blink.push(t);
+                btiles = st.tiles_repainted;
+            }
+            let mut hover = Vec::new();
+            for i in 0..30 {
+                ed.hover_row = i % 30;
+                hover.push(frame(&mut r, &ed, &mut cx, 1).0);
+            }
+            println!(
+                "  {:>8}: full {:?}; typed char {:?} ({} tiles); caret blink {:?} ({} tiles); explorer hover {:?}",
+                if floating { "forge" } else { "flat" },
+                full,
+                median(typed),
+                typed_tiles,
+                median(blink),
+                btiles,
+                median(hover)
+            );
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--forge") {
+        forge_main();
+        return;
+    }
     let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1280.0, 800.0), 1.0);
     let lines: Vec<String> = CODE.lines().map(String::from).collect();
     let mut ed = Editor {

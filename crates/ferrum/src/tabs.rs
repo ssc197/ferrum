@@ -200,6 +200,12 @@ impl EditorGroup {
         self.tab_rects.len().saturating_sub(1)
     }
 
+    /// The tab strip: on the panel's own fill, a 1 px
+    /// `editorGroupHeader.tabsBorder` along the bottom; tabs sit on that line, the first
+    /// 8 px in, 2 px apart, `tab_h` high with rounded top corners; the active tab has a
+    /// 2 px underline (`tab.activeBorder` in the focused group, `tab.unfocusedActiveBorder`
+    /// elsewhere).
+    #[allow(clippy::too_many_arguments)]
     pub fn paint_strip(
         &mut self,
         scene: &mut Scene,
@@ -212,19 +218,19 @@ impl EditorGroup {
         let strip = self.strip;
         self.tab_rects.clear();
         self.close_rects.clear();
-        scene.fill_rect(strip, th.tabs_bg);
-        let split_w = m.px(30.0);
-        self.split_rect = Rect::new(strip.right() - split_w, strip.y, split_w, strip.h);
-        let tabs_area = Rect::new(strip.x, strip.y, strip.w - split_w, strip.h);
-        // Titles (disambiguate equal names with the parent directory).
-        let titles: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|t| tab_title(docs, t.view.doc))
-            .collect();
+        let bottom_line = th.get("editorGroupHeader.tabsBorder", th.panel_divider);
+        let split = m.px(28.0);
+        let margin = m.px(6.0);
+        self.split_rect = Rect::new(strip.right() - margin - split, strip.y + ((strip.h - split) * 0.5).round(), split, split);
+        let tabs_area = Rect::new(strip.x, strip.y, (self.split_rect.x - margin - strip.x).max(0.0), strip.h);
+        let titles: Vec<String> = self.tabs.iter().map(|t| tab_title(docs, t.view.doc)).collect();
         let pad = m.px(12.0);
-        let close_w = m.px(28.0);
-        let mut x = strip.x - self.tab_scroll;
+        let close_s = m.px(16.0);
+        let close_gap = m.px(10.0);
+        let tab_h = m.tab_h.min(strip.h);
+        let tab_y = strip.bottom() - tab_h;
+        let first_x = strip.x + m.px(8.0);
+        let mut x = first_x - self.tab_scroll;
         let mut shaped = Vec::with_capacity(self.tabs.len());
         for (i, t) in self.tabs.iter().enumerate() {
             let active = i == self.active;
@@ -243,79 +249,92 @@ impl EditorGroup {
                     .and_then(|d| d.path())
                     .and_then(|p| p.parent())
                     .and_then(|p| p.file_name())
-                    .map(|n| {
-                        cx.text().shape(
-                            &n.to_string_lossy(),
-                            FontId::UI,
-                            m.ui_small + 1.0,
-                            th.tab_inactive_fg.fade(0.9),
-                        )
-                    })
+                    .map(|n| cx.text().shape(&n.to_string_lossy(), FontId::UI, m.px(12.0), th.text_subtle))
             } else {
                 None
             };
-            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + close_w + m.px(4.0);
-            let w = w.max(m.px(80.0)).round();
-            self.tab_rects.push(Rect::new(x, strip.y, w, strip.h));
+            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + close_gap + close_s + pad;
+            let w = w.max(m.px(72.0)).round();
+            self.tab_rects.push(Rect::new(x.round(), tab_y, w, tab_h));
             shaped.push((label, desc));
-            x += w;
+            x += w + m.px(2.0);
         }
-        self.content_w = x + self.tab_scroll - strip.x;
+        self.content_w = (x - m.px(2.0) + self.tab_scroll - strip.x).max(0.0);
+        scene.fill_rect(Rect::new(strip.x, strip.bottom() - 1.0, strip.w, 1.0), bottom_line);
         scene.push_clip(tabs_area);
+        let radius = m.px(8.0);
         for (i, t) in self.tabs.iter().enumerate() {
             let r = self.tab_rects[i];
             let active = i == self.active;
             let hovered = matches!(self.hover, Some(TabHit::Tab(h)) | Some(TabHit::Close(h)) if h == i);
             let bg = if active {
-                th.tab_active_bg
+                Some(th.tab_active_bg)
             } else if hovered {
-                th.tab_hover_bg
+                Some(th.tab_hover_bg)
             } else {
-                th.tab_inactive_bg
+                None
             };
-            scene.fill_rect(r, bg);
-            if active && focused_group {
-                scene.fill_rect(Rect::new(r.x, r.y, r.w, 1.0), th.tab_active_border_top);
+            if let Some(bg) = bg.filter(|c| c.a > 0.0) {
+                // Top corners rounded: a rounded fill 8 px taller, clipped to the tab.
+                scene.push_clip(r);
+                scene.fill_rounded(Rect::new(r.x, r.y, r.w, r.h + radius), radius, bg);
+                scene.pop_clip();
             }
-            scene.fill_rect(Rect::new(r.right() - 1.0, r.y, 1.0, r.h), th.tab_border);
-            if !active {
-                scene.fill_rect(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), th.tab_border);
+            if active {
+                let c = if focused_group { th.get("tab.activeBorder", th.cursor) } else { th.get("tab.unfocusedActiveBorder", th.icon_subtle) };
+                let u = m.px(2.0);
+                scene.fill_rounded(Rect::new(r.x + pad, strip.bottom() - u, (r.w - 2.0 * pad).max(0.0), u), u * 0.5, c);
             }
             let (label, desc) = &shaped[i];
             scene.draw_text_line(label, Point::new(r.x + pad, r.y), r.h);
+            let mut lx = r.x + pad + label.width();
             if let Some(d) = desc {
-                scene.draw_text_line(d, Point::new(r.x + pad + label.width() + m.px(6.0), r.y), r.h);
+                scene.draw_text_line(d, Point::new(lx + m.px(6.0), r.y), r.h);
+                lx += m.px(6.0) + d.width();
             }
-            let cr = Rect::new(r.right() - close_w, r.y + (r.h - m.px(20.0)) * 0.5, m.px(20.0), m.px(20.0));
+            let cr = Rect::new((lx + close_gap).round(), (r.y + (r.h - close_s) * 0.5).round(), close_s, close_s);
             self.close_rects.push(cr);
             let dirty = docs.get(t.view.doc).is_some_and(|d| d.is_dirty());
             let close_hover = self.hover == Some(TabHit::Close(i));
             if close_hover {
-                scene.fill_rounded(cr, 3.0, th.status_hover_bg);
+                scene.fill_rounded(cr, m.px(4.0), ferrum_gfx::Color::rgba(0xffffff14));
             }
-            let ic = if active { th.tab_active_fg } else { th.tab_inactive_fg };
-            if dirty && !close_hover {
-                icons::draw(scene, Icon::Dot, cr.inset(m.px(3.0)), ic);
+            if dirty && !close_hover && !hovered {
+                // A 6 px dot instead of the cross until hovered.
+                let d = m.px(6.0);
+                scene.fill_rounded(Rect::new(cr.x + (cr.w - d) * 0.5, cr.y + (cr.h - d) * 0.5, d, d), d * 0.5, th.line_number_active);
             } else if active || hovered {
-                icons::draw(scene, Icon::Close, cr.inset(m.px(4.0)), ic);
+                let c = if close_hover { th.fg } else { th.icon_subtle };
+                icons::draw(scene, Icon::Close, cr.inset(m.px(4.0)), c);
             }
-        }
-        // Fill the remaining strip bottom border.
-        let end = self.tab_rects.last().map(|r| r.right()).unwrap_or(strip.x);
-        if end < tabs_area.right() {
-            scene.fill_rect(Rect::new(end, strip.bottom() - 1.0, tabs_area.right() - end, 1.0), th.tab_border);
         }
         scene.pop_clip();
-        scene.fill_rect(Rect::new(self.split_rect.x, strip.bottom() - 1.0, split_w, 1.0), th.tab_border);
         if self.hover == Some(TabHit::Split) {
-            scene.fill_rounded(self.split_rect.inset(m.px(4.0)), 3.0, th.status_hover_bg);
+            scene.fill_rounded(self.split_rect, m.px(6.0), crate::workbench::paint::toolbar_hover(th));
         }
-        icons::draw(scene, Icon::SplitRight, self.split_rect.inset(m.px(8.0)), th.icon_fg);
-        // Overflow hint: a thin shadow when scrolled.
+        icons::draw(scene, Icon::SplitRight, self.split_rect.inset(m.px(7.0)), th.icon_subtle);
+        // Overflow hint: a 1 px divider at the left edge while scrolled (no shadow in the
+        // base layer).
         if self.tab_scroll > 0.5 {
-            scene.push_clip(tabs_area);
-            scene.shadow(Rect::new(strip.x - 6.0, strip.y, 6.0, strip.h), 5.0, th.scrollbar_shadow);
-            scene.pop_clip();
+            scene.fill_rect(Rect::new(strip.x, tab_y, 1.0, tab_h), th.panel_divider);
         }
+    }
+
+    /// The tabs as last painted, for dump-state: rect, title, active.
+    pub fn tab_dump(&self, docs: &DocStore) -> Vec<serde_json::Value> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                serde_json::json!({
+                    "rect": self.tab_rects.get(i).map(|r| [r.x, r.y, r.w, r.h]),
+                    "close": self.close_rects.get(i).map(|r| [r.x, r.y, r.w, r.h]),
+                    "title": tab_title(docs, t.view.doc),
+                    "active": i == self.active,
+                    "preview": t.preview,
+                    "kind": "editor",
+                })
+            })
+            .collect()
     }
 }

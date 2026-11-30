@@ -1,6 +1,6 @@
 //! Layout and painting of the workbench chrome.
 
-use super::{Focus, Hit, WbDrag, Workbench};
+use super::{Focus, Hit, UI_SEMIBOLD, WbDrag, Workbench};
 use crate::editor::{PaintInput, paint_editor};
 use crate::icons::{self, Icon};
 use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
@@ -25,17 +25,23 @@ pub struct Layout {
     pub group_sashes: Vec<Rect>,
 }
 
-/// The count on the title bar's Chat button (VS Code's action badge: a small pill at the
-/// icon's lower right, `activityBarBadge.*` colours).
-fn paint_title_badge(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &super::Metrics, button: Rect, n: usize) {
-    let s = if n > 9 { "9+".to_string() } else { n.to_string() };
-    let l = cx.text().shape(&s, FontId::UI, m.px(9.0), th.badge_fg);
-    let h = m.px(13.0);
-    let w = (l.width() + m.px(6.0)).max(h);
-    let r = Rect::new(button.right() - w + m.px(3.0), button.bottom() - h + m.px(2.0), w, h);
-    scene.fill_rounded(r, h * 0.5, th.badge_bg);
-    scene.draw_text_line(&l, Point::new(r.x + (w - l.width()) * 0.5, r.y), r.h);
+/// `toolbar.hoverBackground`: hover of title-bar and toolbar buttons (VS Code's defaults
+/// dark #5a5d5e50, light #b8b8b850 when a theme lacks it).
+pub fn toolbar_hover(th: &crate::theme::UiTheme) -> Color {
+    th.get("toolbar.hoverBackground", Color::rgba(if th.dark { 0x5a5d5e50 } else { 0xb8b8b850 }))
 }
+
+/// The gap between floating panels and the window edge.
+pub const GAP: f32 = 8.0;
+/// The gap in a window narrower than 600 px.
+pub const GAP_NARROW: f32 = 4.0;
+/// Floating panels' corner radius.
+pub const PANEL_RADIUS: f32 = 12.0;
+/// The activity column's width.
+pub const ACTIVITY_W: f32 = 44.0;
+/// Minimum widths of the side bar and the secondary side bar.
+pub const SIDEBAR_MIN: f32 = 170.0;
+pub const AUX_MIN: f32 = 320.0;
 
 /// Welcome page shortcuts: (label, command).
 pub const WELCOME: &[(&str, &str)] = &[
@@ -49,75 +55,125 @@ pub const WELCOME: &[(&str, &str)] = &[
 
 
 impl Workbench {
+    /// The gap between floating panels and at the window's edges:
+    /// 8 px, 4 px in a window narrower than 600.
+    pub fn gap(&self) -> f32 {
+        if self.size.w < 600.0 { self.m.px(GAP_NARROW) } else { self.m.px(GAP) }
+    }
+
     pub fn compute_layout(&mut self) {
         let m = self.m;
+        let gap = self.gap();
         let full = Rect::new(0.0, 0.0, self.size.w, self.size.h);
-        let (title, rest) = full.split_top(m.px(30.0));
-        let (main, status) = rest.split_bottom(m.px(22.0));
-        let (activity, rest) = main.split_left(m.px(48.0));
-        let sash = m.px(4.0);
+        let (title, rest) = full.split_top(m.title_h.min(full.h));
+        let (main, status) = rest.split_bottom(m.status_h.min(rest.h));
+        // Left to right: EDGE, the activity column, GAP, side bar, GAP, editor area, GAP,
+        // secondary side bar, EDGE. A hidden region gives up its width and one GAP.
+        let activity = Rect::new(main.x + gap, main.y, m.px(ACTIVITY_W), main.h);
         let mut l = Layout {
             titlebar: title,
             activity,
             status,
             ..Default::default()
         };
+        let left = activity.right() + gap;
+        let rest = Rect::new(left, main.y, (main.right() - gap - left).max(0.0), main.h);
+        let head = m.panel_header_h;
         let rest = if self.sidebar.visible && !self.sidebar.views.is_empty() {
-            let w = self.sidebar.size.clamp(120.0, (rest.w - 200.0).max(120.0));
-            let (sb, r) = rest.split_left(w);
+            let w = self.sidebar.size.clamp(SIDEBAR_MIN, (rest.w - 200.0 - gap).max(SIDEBAR_MIN)).round();
+            let sb = Rect::new(rest.x, rest.y, w, rest.h);
             l.sidebar = sb;
-            l.sidebar_content = Rect::new(sb.x, sb.y + m.px(35.0), sb.w, (sb.h - m.px(35.0)).max(0.0));
-            l.sidebar_sash = Rect::new(sb.right() - sash * 0.5, sb.y, sash, sb.h);
-            r
+            l.sidebar_content = Rect::new(sb.x, sb.y + head, sb.w, (sb.h - head).max(0.0));
+            l.sidebar_sash = Rect::new(sb.right(), sb.y, gap, sb.h);
+            Rect::new(sb.right() + gap, rest.y, (rest.w - w - gap).max(0.0), rest.h)
         } else {
             rest
         };
         let rest = if self.aux.visible && !self.aux.views.is_empty() {
-            let w = self.aux.size.clamp(220.0, (rest.w - 200.0).max(220.0)).min(rest.w * 0.75).round();
-            let (r, ab) = rest.split_right(w);
+            let w = self.aux.size.clamp(AUX_MIN, (rest.w - 200.0 - gap).max(AUX_MIN)).min(rest.w * 0.75).round();
+            let ab = Rect::new(rest.right() - w, rest.y, w, rest.h);
             l.aux = ab;
-            l.aux_content = Rect::new(ab.x, ab.y + m.px(35.0), ab.w, (ab.h - m.px(35.0)).max(0.0));
-            l.aux_sash = Rect::new(ab.x - sash * 0.5, ab.y, sash, ab.h);
-            r
+            l.aux_content = Rect::new(ab.x, ab.y + head, ab.w, (ab.h - head).max(0.0));
+            l.aux_sash = Rect::new(ab.x - gap, ab.y, gap, ab.h);
+            Rect::new(rest.x, rest.y, (rest.w - w - gap).max(0.0), rest.h)
         } else {
             rest
         };
         let editor_area = if self.panel.visible {
             let h = if self.panel_maximized {
-                rest.h - m.px(35.0)
+                rest.h - m.tab_strip_h - gap
             } else {
-                self.panel.size.clamp(80.0, (rest.h - 100.0).max(80.0))
+                self.panel.size.clamp(80.0, (rest.h - 100.0 - gap).max(80.0))
             };
-            let (ea, p) = rest.split_bottom(h);
+            let h = h.round().max(0.0);
+            let p = Rect::new(rest.x, rest.bottom() - h, rest.w, h);
             l.panel = p;
-            l.panel_content = Rect::new(p.x, p.y + m.px(35.0), p.w, (p.h - m.px(35.0)).max(0.0));
-            l.panel_sash = Rect::new(p.x, p.y - sash * 0.5, p.w, sash);
-            ea
+            l.panel_content = Rect::new(p.x, p.y + head, p.w, (p.h - head).max(0.0));
+            l.panel_sash = Rect::new(p.x, p.y - gap, p.w, gap);
+            Rect::new(rest.x, rest.y, rest.w, (rest.h - h - gap).max(0.0))
         } else {
             rest
         };
         l.editor_area = editor_area;
+        // Editor groups are separate panels, GAP apart.
+        let n = self.group_weights.len().max(1);
+        let avail = (editor_area.w - gap * (n as f32 - 1.0)).max(0.0);
         let total: f32 = self.group_weights.iter().sum::<f32>().max(0.001);
         let mut x = editor_area.x;
         for (i, w) in self.group_weights.iter().enumerate() {
             let gw = if i + 1 == self.group_weights.len() {
-                editor_area.right() - x
+                (editor_area.right() - x).max(0.0)
             } else {
-                (editor_area.w * w / total).round()
+                (avail * w / total).round()
             };
-            l.groups.push(Rect::new(x, editor_area.y, gw, editor_area.h));
             if i > 0 {
-                l.group_sashes.push(Rect::new(x - sash * 0.5, editor_area.y, sash, editor_area.h));
+                l.group_sashes.push(Rect::new(x - gap, editor_area.y, gap, editor_area.h));
             }
-            x += gw;
+            l.groups.push(Rect::new(x, editor_area.y, gw, editor_area.h));
+            x += gw + gap;
         }
+        let strip_h = m.tab_strip_h;
+        // The breadcrumb row sits between the strip and the body when shown.
+        let crumbs: Vec<bool> = (0..self.groups.len()).map(|i| super::breadcrumbs::shown(self, i)).collect();
         for (i, g) in self.groups.iter_mut().enumerate() {
             let r = l.groups.get(i).copied().unwrap_or(Rect::ZERO);
+            let top = strip_h + if crumbs[i] { m.breadcrumb_h } else { 0.0 };
             g.rect = r;
-            g.strip = Rect::new(r.x, r.y, r.w, m.px(35.0));
-            g.body = Rect::new(r.x, r.y + m.px(35.0), r.w, (r.h - m.px(35.0)).max(0.0));
+            g.strip = Rect::new(r.x, r.y, r.w, strip_h.min(r.h));
+            g.body = Rect::new(r.x, r.y + top, r.w, (r.h - top).max(0.0));
         }
         self.layout = l;
+    }
+
+    /// The activity bar's view buttons: `activity_btn` squares centred
+    /// in the column, the first 6 px below the title bar, `activity_gap` apart.
+    pub fn activity_button(&self, i: usize) -> Rect {
+        let m = self.m;
+        let a = self.layout.activity;
+        let b = m.activity_btn;
+        Rect::new((a.x + (a.w - b) * 0.5).round(), a.y + m.px(6.0) + i as f32 * (b + m.activity_gap), b, b)
+    }
+
+    /// The Manage (gear) button at the bottom of the activity column, 6 px above the status bar.
+    pub fn activity_manage_button(&self) -> Rect {
+        let m = self.m;
+        let a = self.layout.activity;
+        let b = m.activity_btn;
+        Rect::new((a.x + (a.w - b) * 0.5).round(), a.bottom() - m.px(6.0) - b, b, b)
+    }
+
+    /// The number of activity-bar view buttons (real views and placeholders).
+    pub fn activity_count(&self) -> usize {
+        let placeholders = ["workbench.view.search", "workbench.view.scm"].iter().filter(|id| self.sidebar.index_of(id).is_none()).count();
+        self.sidebar.views.len() + placeholders
+    }
+
+    /// The side bar title row's "Views and More Actions..." button: 22 x 22, 10 px from the right.
+    pub fn sidebar_more_button(&self) -> Rect {
+        let m = self.m;
+        let s = self.layout.sidebar;
+        let b = m.px(22.0);
+        Rect::new(s.right() - m.px(10.0) - b, s.y + ((m.panel_header_h - b) * 0.5).round(), b, b)
     }
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx) {
@@ -129,144 +185,42 @@ impl Workbench {
         self.update_builtin_status();
         self.compute_layout();
         self.hits.clear();
+        self.breadcrumbs.clear();
         let th = self.theme.clone();
         let m = self.m;
-        scene.clear_color = th.editor_bg;
+        // The frame: the title bar, the activity column, the status
+        // bar and the gaps are the clear colour; the regions float on it as panels.
+        scene.clear_color = th.frame_bg;
         // The window decoration follows the colour theme (not the desktop's, which may differ).
         if self.window_theme_dark != Some(th.dark) {
             self.window_theme_dark = Some(th.dark);
             cx.set_window_theme(th.dark);
         }
         let l = self.layout.clone();
+        let radius = m.px(PANEL_RADIUS);
 
-        // ---- title bar with menus
-        scene.fill_rect(l.titlebar, th.title_bg);
-        scene.fill_rect(Rect::new(l.titlebar.x, l.titlebar.bottom() - 1.0, l.titlebar.w, 1.0), th.title_border);
-        // The mark as an exact-size image: sharp at every zoom and
-        // scale, the pixel-grid drawing when it is exactly 16 physical pixels. The 16 px box
-        // keeps today's title-bar layout.
-        let logo = Rect::new(l.titlebar.x + m.px(14.0), l.titlebar.y + ((l.titlebar.h - m.px(16.0)) * 0.5).round(), m.px(16.0), m.px(16.0));
-        let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
-        scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
-        let mut x = logo.right() + m.px(10.0);
-        for (i, t) in self.menu_titles.clone().iter().enumerate() {
-            let lbl = cx.text().shape(t, FontId::UI, m.ui, th.title_fg);
-            let r = Rect::new(x, l.titlebar.y + m.px(4.0), lbl.width() + m.px(16.0), l.titlebar.h - m.px(8.0));
-            let open = self.menu_open.as_ref().is_some_and(|(mi, _)| *mi == i);
-            if open || self.hover == Some(Hit::MenuTitle(i)) {
-                scene.fill_rounded(r, 4.0, th.status_hover_bg);
-            }
-            scene.draw_text_line(&lbl, Point::new(r.x + m.px(8.0), r.y), r.h);
-            self.hits.push(r, Hit::MenuTitle(i));
-            x = r.right() + m.px(2.0);
-        }
-        // ---- title bar controls (right): Chat, then the layout controls
-        let controls = self.title_controls();
-        let controls_x = controls.first().map_or(l.titlebar.right(), |(r, _)| r.x - m.px(8.0));
-        // VS Code's `toolbar.hoverBackground` defaults (dark #5a5d5e50, light #b8b8b850)
-        let hover_bg = th.get("toolbar.hoverBackground", Color::rgba(if th.dark { 0x5a5d5e50 } else { 0xb8b8b850 }));
-        for (r, hit) in &controls {
-            if self.hover == Some(*hit) {
-                scene.fill_rounded(*r, m.px(5.0), hover_bg);
-            }
-            let icon = match hit {
-                Hit::TitleChat => Icon::Chat,
-                Hit::TitleLayout(0) => Icon::LayoutSidebarLeft(self.sidebar.visible),
-                Hit::TitleLayout(1) => Icon::LayoutPanel(self.panel.visible),
-                _ => Icon::LayoutSidebarRight(self.aux.visible),
-            };
-            let isz = m.px(16.0);
-            let ir = Rect::new(r.x + (r.w - isz) * 0.5, r.y + (r.h - isz) * 0.5, isz, isz);
-            icons::draw(scene, icon, ir, th.title_fg);
-            if *hit == Hit::TitleChat {
-                let n = crate::agent::attention_count(self);
-                if n > 0 {
-                    paint_title_badge(scene, cx, &th, &m, *r, n);
-                }
-            }
-            self.hits.push(*r, *hit);
-        }
-        let title = self.window_title();
-        let tl = cx.text().shape(&title, FontId::UI, m.ui, th.title_fg.fade(0.85));
-        let tx = (l.titlebar.x + (l.titlebar.w - tl.width()) * 0.5).max(x + m.px(20.0));
-        scene.push_clip(Rect::new(l.titlebar.x, l.titlebar.y, (controls_x - l.titlebar.x).max(0.0), l.titlebar.h));
-        scene.draw_text_line(&tl, Point::new(tx, l.titlebar.y), l.titlebar.h);
-        scene.pop_clip();
-
-        // ---- activity bar
-        scene.fill_rect(l.activity, th.activity_bg);
-        if th.activity_border.a > 0.0 {
-            scene.fill_rect(Rect::new(l.activity.right() - 1.0, l.activity.y, 1.0, l.activity.h), th.activity_border);
-        }
-        let cell = m.px(48.0);
-        let icon_s = m.px(24.0);
-        let mut icon_list: Vec<(Icon, bool)> = Vec::new();
-        for (i, v) in self.sidebar.views.iter().enumerate() {
-            let icon = v.as_ref().map(|v| v.icon()).unwrap_or(Icon::Files);
-            icon_list.push((icon, self.sidebar.visible && self.sidebar.active == i));
-        }
-        let placeholders = [
-            (Icon::Search, "workbench.view.search"),
-            (Icon::SourceControl, "workbench.view.scm"),
-        ];
-        let n_real = icon_list.len();
-        for (i, (icon, active)) in icon_list.iter().enumerate() {
-            let r = Rect::new(l.activity.x, l.activity.y + i as f32 * cell, cell, cell);
-            let hov = self.hover == Some(Hit::Activity(i));
-            let c = if *active || hov { th.activity_fg } else { th.activity_inactive_fg };
-            if *active {
-                scene.fill_rect(Rect::new(r.x, r.y, 2.0, r.h), th.activity_active_border);
-            }
-            icons::draw(scene, *icon, Rect::new(r.x + (cell - icon_s) * 0.5, r.y + (cell - icon_s) * 0.5, icon_s, icon_s), c);
-            self.hits.push(r, Hit::Activity(i));
-            if let Some(Some(v)) = self.sidebar.views.get(i)
-                && let Some(n) = v.badge()
-            {
-                crate::view_kit::paint_activity_badge(scene, cx, &th, &m, r, n);
-            }
-        }
-        for (k, (icon, id)) in placeholders.iter().enumerate() {
-            if self.sidebar.index_of(id).is_some() {
-                continue;
-            }
-            let i = n_real + k;
-            let r = Rect::new(l.activity.x, l.activity.y + i as f32 * cell, cell, cell);
-            let hov = self.hover == Some(Hit::Activity(i));
-            let c = if hov { th.activity_fg } else { th.activity_inactive_fg };
-            icons::draw(scene, *icon, Rect::new(r.x + (cell - icon_s) * 0.5, r.y + (cell - icon_s) * 0.5, icon_s, icon_s), c);
-            self.hits.push(r, Hit::Activity(i));
-        }
-        let gear = Rect::new(l.activity.x, l.activity.bottom() - cell, cell, cell);
-        let gc = if self.hover == Some(Hit::ActivityManage) { th.activity_fg } else { th.activity_inactive_fg };
-        icons::draw(scene, Icon::Gear, Rect::new(gear.x + (cell - icon_s) * 0.5, gear.y + (cell - icon_s) * 0.5, icon_s, icon_s), gc);
-        self.hits.push(gear, Hit::ActivityManage);
+        self.paint_title_bar(scene, cx, &th);
+        self.paint_activity_bar(scene, &th);
 
         // ---- side bar
         if l.sidebar.w > 0.0 {
-            scene.fill_rect(l.sidebar, th.sidebar_bg);
-            let title_r = Rect::new(l.sidebar.x, l.sidebar.y, l.sidebar.w, m.px(35.0));
-            let title = self
-                .sidebar
-                .views
-                .get(self.sidebar.active)
-                .and_then(|v| v.as_ref())
-                .map(|v| v.title().to_uppercase())
-                .unwrap_or_default();
-            let tl = cx.text().shape(&title, FontId::UI, m.ui_small, th.sidebar_title_fg);
-            scene.draw_text_line(&tl, Point::new(title_r.x + m.px(20.0), title_r.y), title_r.h);
-            icons::draw(
-                scene,
-                Icon::Ellipsis,
-                Rect::new(title_r.right() - m.px(30.0), title_r.y + (title_r.h - m.px(20.0)) * 0.5, m.px(20.0), m.px(20.0)),
-                th.icon_fg,
-            );
+            crate::view_kit::panel(scene, l.sidebar, th.sidebar_bg);
+            let title_r = Rect::new(l.sidebar.x, l.sidebar.y, l.sidebar.w, m.panel_header_h);
+            // Sentence case: "Explorer", not "EXPLORER".
+            let title = self.sidebar.views.get(self.sidebar.active).and_then(|v| v.as_ref()).map(|v| v.title()).unwrap_or_default();
+            let more = self.sidebar_more_button();
+            scene.push_clip(Rect::new(title_r.x, title_r.y, (more.x - title_r.x).max(0.0), title_r.h));
+            let tl = cx.text().shape(&title, UI_SEMIBOLD, m.px(12.0), th.sidebar_title_fg);
+            scene.draw_text_line(&tl, Point::new(title_r.x + m.px(14.0), title_r.y), title_r.h);
+            scene.pop_clip();
+            icons::draw(scene, Icon::Ellipsis, more.inset(m.px(3.0)), th.icon_subtle);
             let focused = self.focus == Focus::Sidebar && self.quick.is_none();
             let content = l.sidebar_content;
             let ai = self.sidebar.active;
             scene.push_clip(l.sidebar);
             super::views::with_sidebar(self, ai, |v, wb| v.paint(wb, scene, cx, content, focused));
             scene.pop_clip();
-            scene.fill_rect(Rect::new(l.sidebar.right() - 1.0, l.sidebar.y, 1.0, l.sidebar.h), th.sidebar_border);
+            crate::view_kit::panel_finish(scene, l.sidebar, radius, th.frame_bg, th.panel_outline);
         }
 
         // ---- editor groups
@@ -283,6 +237,7 @@ impl Workbench {
         for gi in 0..self.groups.len() {
             let focused_group = gi == self.active_group;
             let g_rect = self.groups[gi].rect;
+            crate::view_kit::panel(scene, g_rect, th.editor_bg);
             if self.groups[gi].tabs.is_empty() {
                 self.paint_welcome(scene, cx, g_rect);
                 continue;
@@ -292,6 +247,11 @@ impl Workbench {
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
+            if super::breadcrumbs::shown(self, gi) {
+                let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
+                let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
+                super::breadcrumbs::paint(self, gi, scene, cx, row, &th);
+            }
             let body = self.groups[gi].body;
             let editor_focused = focused_group
                 && self.focus == Focus::Editor
@@ -322,9 +282,10 @@ impl Workbench {
                     view.find.paint(scene, cx, area, &th, &m);
                 }
             }
-            if gi > 0 {
-                scene.fill_rect(Rect::new(g_rect.x, g_rect.y, 1.0, g_rect.h), th.group_border);
-            }
+        }
+        // Editor groups are separate panels (no `editorGroup.border` line between them).
+        for g in &self.groups {
+            crate::view_kit::panel_finish(scene, g.rect, radius, th.frame_bg, th.panel_outline);
         }
         self.extensions = exts;
         let ce1 = cpu();
@@ -338,8 +299,7 @@ impl Workbench {
         // ---- secondary side bar (Chat)
         let ca0 = cpu();
         if l.aux.w > 0.0 {
-            scene.fill_rect(l.aux, th.sidebar_bg);
-            scene.fill_rect(Rect::new(l.aux.x, l.aux.y, 1.0, l.aux.h), th.sidebar_border);
+            crate::view_kit::panel(scene, l.aux, th.sidebar_bg);
             let focused = self.focus == Focus::Aux && self.quick.is_none();
             let ai = self.aux.active;
             let (outer, content) = (l.aux, l.aux_content);
@@ -349,12 +309,15 @@ impl Workbench {
                 v.paint(wb, scene, cx, content, focused)
             });
             scene.pop_clip();
+            crate::view_kit::panel_finish(scene, l.aux, radius, th.frame_bg, th.panel_outline);
         }
         let ca1 = cpu();
 
         // ---- status bar
-        let bg = if self.workspace.is_some() { th.status_bg } else { th.status_nofolder_bg };
-        self.status.paint(scene, cx, l.status, &th, &m, bg);
+        // On the frame: no fill, no top border.
+        // The left group starts at the side bar's left edge + 2 (EDGE + 2 without a side bar).
+        let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
+        self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
 
         // ---- sash highlight
         let sash_hit = match self.drag {
@@ -369,8 +332,15 @@ impl Workbench {
                 Hit::GroupSash(i) => l.group_sashes.get(i).copied().unwrap_or(Rect::ZERO),
                 _ => Rect::ZERO,
             };
+            // A 2 px bar centred in the gap, 24 px shorter than the gap, radius 1.
+            let t = m.px(2.0);
+            let bar = if h == Hit::PanelSash {
+                Rect::new(r.x + m.px(12.0), (r.y + (r.h - t) * 0.5).round(), (r.w - m.px(24.0)).max(0.0), t)
+            } else {
+                Rect::new((r.x + (r.w - t) * 0.5).round(), r.y + m.px(12.0), t, (r.h - m.px(24.0)).max(0.0))
+            };
             scene.push_layer();
-            scene.fill_rect(r, th.sash_hover);
+            scene.fill_rounded(bar, t * 0.5, th.sash_hover);
             scene.pop_layer();
         }
         if l.sidebar.w > 0.0 {
@@ -426,10 +396,10 @@ impl Workbench {
         crate::agent::perf::PAINT_CPU.set(crate::agent::perf::PaintCpu { total_ns: d(c0, cpu()), editor_ns: d(ce0, ce1), aux_ns: d(ca0, ca1) });
     }
 
-    /// The title bar's controls at its right end, left to right: the Chat button, a gap,
-    /// then (`workbench.layoutControl.enabled`, default true) Toggle Primary Side Bar,
-    /// Toggle Panel, Toggle Secondary Side Bar — VS Code's layout controls of type "icons":
-    /// 22 px buttons (16 px codicons, 3 px padding), 4 px apart, 8 px from the edge.
+    /// The title bar's controls at its right end, left to right: the
+    /// Chat button (26 px high: a 14 px icon and "Chat", icon only below 900 px), 12 px, then
+    /// (`workbench.layoutControl.enabled`, default true) Toggle Primary Side Bar, Toggle
+    /// Panel, Toggle Secondary Side Bar: 22 px buttons 10 px apart, 12 px from the edge.
     pub fn title_controls(&self) -> Vec<(Rect, Hit)> {
         let m = self.m;
         let t = self.layout.titlebar;
@@ -437,21 +407,230 @@ impl Workbench {
             return Vec::new();
         }
         let b = m.px(22.0);
-        let gap = m.px(4.0);
         let y = (t.y + (t.h - b) * 0.5).round();
-        let mut right = t.right() - m.px(8.0);
+        let mut right = t.right() - m.px(12.0);
         let mut out = Vec::new();
         let layout = self.settings.value("workbench.layoutControl.enabled").as_bool().unwrap_or(true);
         if layout {
             for i in (0..3u8).rev() {
                 out.push((Rect::new((right - b).round(), y, b, b), Hit::TitleLayout(i)));
-                right -= b + gap;
+                right -= b + m.px(10.0);
             }
-            right -= m.px(6.0);
+            right += m.px(10.0) - m.px(12.0);
         }
-        out.push((Rect::new((right - b).round(), y, b, b), Hit::TitleChat));
+        let ch = m.px(26.0);
+        let cw = match self.chat_label_w() {
+            Some(lw) => m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0),
+            None => ch,
+        };
+        out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
         out.reverse();
         out
+    }
+
+    /// The width of the Chat button's label, or `None` when the button is icon only (a window
+    /// narrower than 900 px).
+    fn chat_label_w(&self) -> Option<f32> {
+        if self.size.w < 900.0 {
+            return None;
+        }
+        Some(self.title_paint.chat_label_w.unwrap_or(self.m.px(28.0)))
+    }
+
+    /// The menu titles' rects (label + 7 px each side, 26 high, the first label 18 px after
+    /// the mark) and labels.
+    fn menu_title_rects(&self, cx: &mut Cx) -> Vec<(Rect, std::sync::Arc<ferrum_gfx::ShapedLine>)> {
+        let m = self.m;
+        let t = self.layout.titlebar;
+        let th = &self.theme;
+        let mut x = t.x + m.px(50.0) - m.px(7.0);
+        let h = m.px(26.0);
+        let y = (t.y + (t.h - h) * 0.5).round();
+        let mut out = Vec::new();
+        for (i, title) in self.menu_titles.iter().enumerate() {
+            let open = self.menu_open.as_ref().is_some_and(|(mi, _)| *mi == i);
+            let hot = open || self.hover == Some(Hit::MenuTitle(i));
+            let lbl = cx.text().shape(title, FontId::UI, m.ui, if hot { th.fg } else { th.title_fg });
+            let r = Rect::new(x.round(), y, (lbl.width() + m.px(14.0)).round(), h);
+            x = r.right();
+            out.push((r, lbl));
+        }
+        out
+    }
+
+    /// The command centre's text: `<folder> — Search files, commands, symbols`.
+    fn command_center_text(&self) -> String {
+        let folder = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.root.file_name())
+            .map(|n| if self.host.is_remote() { format!("{n} [{}]", self.host.label()) } else { n });
+        match folder {
+            Some(f) => format!("{f} — Search files, commands, symbols"),
+            None => "Search files, commands, symbols".into(),
+        }
+    }
+
+    /// A key label written with spaces (`Ctrl+P` → `Ctrl P`), as the command centre shows it.
+    pub fn spaced_key(&self, command: &str) -> Option<String> {
+        self.keymap.label_for(command).map(|k| k.replace('+', " "))
+    }
+
+    /// The title bar: the mark, the menu titles, the command centre (or
+    /// the window title), the Chat button and the layout controls. It is the frame: no fill.
+    fn paint_title_bar(&mut self, scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme) {
+        let m = self.m;
+        let t = self.layout.titlebar;
+        if t.h <= 0.0 {
+            return;
+        }
+        // The mark: 18 x 18 at x 14, an exact-size image (sharp at every
+        // zoom and scale; the pixel-grid drawing when it is exactly 16 physical pixels).
+        let ms = m.px(18.0);
+        let logo = Rect::new(t.x + m.px(14.0), t.y + ((t.h - ms) * 0.5).round(), ms, ms);
+        let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
+        scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
+        let hover_bg = toolbar_hover(th);
+        let menus = self.menu_title_rects(cx);
+        let mut menus_end = logo.right();
+        for (i, (r, lbl)) in menus.iter().enumerate() {
+            let open = self.menu_open.as_ref().is_some_and(|(mi, _)| *mi == i);
+            if open || self.hover == Some(Hit::MenuTitle(i)) {
+                scene.fill_rounded(*r, m.px(6.0), hover_bg);
+            }
+            scene.draw_text_line(lbl, Point::new(r.x + m.px(7.0), r.y), r.h);
+            self.hits.push(*r, Hit::MenuTitle(i));
+            menus_end = r.right();
+        }
+        // ---- right controls: Chat, then the layout controls
+        let label = cx.text().shape("Chat", FontId::UI, m.px(12.0), th.fg);
+        self.title_paint.chat_label_w = Some(label.width().ceil());
+        let controls = self.title_controls();
+        let controls_x = controls.first().map_or(t.right(), |(r, _)| r.x);
+        let subtle = th.text_subtle;
+        for (r, hit) in &controls {
+            let hovered = self.hover == Some(*hit);
+            if *hit == Hit::TitleChat {
+                let shown = self.aux.visible;
+                if shown {
+                    scene.fill_rounded(*r, m.px(8.0), th.surface_active);
+                } else if hovered {
+                    scene.fill_rounded(*r, m.px(8.0), hover_bg);
+                }
+                let fg = if shown || hovered { th.fg } else { th.desc_fg };
+                let isz = m.px(14.0);
+                let with_label = r.w > m.px(26.0);
+                let ix = if with_label { r.x + m.px(10.0) } else { r.x + (r.w - isz) * 0.5 };
+                icons::draw(scene, Icon::Chat, Rect::new(ix, r.y + ((r.h - isz) * 0.5).round(), isz, isz), fg);
+                if with_label {
+                    let l = cx.text().shape("Chat", FontId::UI, m.px(12.0), fg);
+                    scene.draw_text_line(&l, Point::new(ix + isz + m.px(6.0), r.y), r.h);
+                }
+                // The attention badge: a 7 px warning dot at the top right (the count is in
+                // the tooltip and the status bar).
+                if crate::agent::attention_count(self) > 0 {
+                    let d = m.px(7.0);
+                    scene.fill_rounded(Rect::new(r.right() - d - m.px(2.0), r.y + m.px(2.0), d, d), d * 0.5, th.state_warning);
+                }
+            } else {
+                if hovered {
+                    scene.fill_rounded(*r, m.px(6.0), hover_bg);
+                }
+                let icon = match hit {
+                    Hit::TitleLayout(0) => Icon::LayoutSidebarLeft(self.sidebar.visible),
+                    Hit::TitleLayout(1) => Icon::LayoutPanel(self.panel.visible),
+                    _ => Icon::LayoutSidebarRight(self.aux.visible),
+                };
+                let isz = m.px(15.0);
+                let ir = Rect::new((r.x + (r.w - isz) * 0.5).round(), (r.y + (r.h - isz) * 0.5).round(), isz, isz);
+                icons::draw(scene, icon, ir, if hovered { th.fg } else { subtle });
+            }
+            self.hits.push(*r, *hit);
+        }
+        // ---- the command centre, or the window title where it does not fit
+        let gap = m.px(12.0);
+        let (free_l, free_r) = (menus_end + gap, controls_x - gap);
+        let free = free_r - free_l;
+        let enabled = self.settings.value("window.commandCenter").as_bool().unwrap_or(true);
+        self.title_paint.command_center = None;
+        self.title_paint.title_text = false;
+        if enabled && free >= m.px(220.0) {
+            let w = free.min(m.px(420.0)).round();
+            let h = m.px(26.0);
+            let x = ((t.x + (t.w - w) * 0.5).max(free_l).min(free_r - w)).round();
+            let r = Rect::new(x, (t.y + (t.h - h) * 0.5).round(), w, h);
+            let hovered = self.hover == Some(Hit::CommandCenter);
+            scene.rect(
+                r,
+                ferrum_gfx::RectStyle { fill: if hovered { th.surface_active } else { th.surface_raised }, border_color: th.input_border, border_width: 1.0, radius: m.px(8.0) },
+            );
+            let pad = m.px(10.0);
+            let isz = m.px(13.0);
+            icons::draw(scene, Icon::Search, Rect::new(r.x + pad, (r.y + (r.h - isz) * 0.5).round(), isz, isz), subtle);
+            let mut text_r = r.right() - pad;
+            if let Some(k) = self.spaced_key("workbench.action.quickOpen") {
+                let kl = cx.text().shape(&k, FontId::UI, m.px(12.0), subtle);
+                text_r -= kl.width();
+                scene.draw_text_line(&kl, Point::new(text_r, r.y), r.h);
+                text_r -= m.px(12.0);
+            }
+            let text = self.command_center_text();
+            let tx = r.x + pad + isz + m.px(8.0);
+            let tl = crate::view_kit::ellipsize(cx, &text, FontId::UI, m.px(12.0), (text_r - tx).max(0.0), subtle);
+            scene.draw_text_line(&tl, Point::new(tx, r.y), r.h);
+            self.hits.push(r, Hit::CommandCenter);
+            self.title_paint.command_center = Some(r);
+            self.title_paint.command_center_text = text;
+        } else if free > 0.0 {
+            let title = self.window_title();
+            let tl = cx.text().shape(&title, FontId::UI, m.ui, subtle);
+            let tx = (t.x + (t.w - tl.width()) * 0.5).max(free_l);
+            scene.push_clip(Rect::new(free_l, t.y, free, t.h));
+            scene.draw_text_line(&tl, Point::new(tx, t.y), t.h);
+            scene.pop_clip();
+            self.title_paint.title_text = true;
+        }
+    }
+
+    /// The activity bar: a column on the frame with rounded buttons.
+    fn paint_activity_bar(&mut self, scene: &mut Scene, th: &crate::theme::UiTheme) {
+        let m = self.m;
+        let icon_s = m.px(18.0);
+        let hover_fill = th.list_hover_bg;
+        let active_fill = th.get("activityBar.activeBackground", th.surface_active);
+        let radius = m.px(10.0);
+        let mut buttons: Vec<(Icon, bool, Option<u32>)> = Vec::new();
+        for (i, v) in self.sidebar.views.iter().enumerate() {
+            let icon = v.as_ref().map(|v| v.icon()).unwrap_or(Icon::Files);
+            let badge = v.as_ref().and_then(|v| v.badge());
+            buttons.push((icon, self.sidebar.visible && self.sidebar.active == i, badge));
+        }
+        // Placeholders for views that are not registered (Search, Source Control).
+        for (icon, id) in [(Icon::Search, "workbench.view.search"), (Icon::SourceControl, "workbench.view.scm")] {
+            if self.sidebar.index_of(id).is_none() {
+                buttons.push((icon, false, None));
+            }
+        }
+        let draw = |scene: &mut Scene, r: Rect, icon: Icon, active: bool, hov: bool| {
+            if active {
+                scene.fill_rounded(r, radius, active_fill);
+            } else if hov {
+                scene.fill_rounded(r, radius, hover_fill);
+            }
+            let c = if active || hov { th.activity_fg } else { th.activity_inactive_fg };
+            icons::draw(scene, icon, Rect::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), c);
+        };
+        for (i, (icon, active, badge)) in buttons.into_iter().enumerate() {
+            let r = self.activity_button(i);
+            draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)));
+            if badge.is_some() {
+                crate::view_kit::paint_activity_badge(scene, th, &m, r);
+            }
+            self.hits.push(r, Hit::Activity(i));
+        }
+        let gear = self.activity_manage_button();
+        draw(scene, gear, Icon::Gear, false, self.hover == Some(Hit::ActivityManage));
+        self.hits.push(gear, Hit::ActivityManage);
     }
 
     fn window_title(&self) -> String {
@@ -529,9 +708,8 @@ impl Workbench {
         let th = self.theme.clone();
         let m = self.m;
         let p = l.panel;
-        scene.fill_rect(p, th.panel_bg);
-        scene.fill_rect(Rect::new(p.x, p.y, p.w, 1.0), th.panel_border);
-        let header = Rect::new(p.x, p.y, p.w, m.px(35.0));
+        crate::view_kit::panel(scene, p, th.panel_bg);
+        let header = Rect::new(p.x, p.y, p.w, m.panel_header_h);
         let mut x = header.x + m.px(12.0);
         for i in 0..self.panel.views.len() {
             let title = self.panel.views[i].as_ref().map(|v| v.title().to_uppercase()).unwrap_or_default();
@@ -569,6 +747,7 @@ impl Workbench {
         scene.push_clip(content);
         super::views::with_panel(self, ai, |v, wb| v.paint(wb, scene, cx, content, focused));
         scene.pop_clip();
+        crate::view_kit::panel_finish(scene, p, m.px(PANEL_RADIUS), th.frame_bg, th.panel_outline);
     }
 
     fn paint_overlays(&mut self, scene: &mut Scene, cx: &mut Cx) {

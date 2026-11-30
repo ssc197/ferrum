@@ -6,8 +6,9 @@ pub mod folding;
 pub use files::restored_close_detail;
 pub mod history;
 mod input;
-mod paint;
+pub mod paint;
 pub mod views;
+pub mod breadcrumbs;
 
 pub use edit::{EditError, UndoGroup};
 pub use files::{OpenOptions, SaveKind};
@@ -27,7 +28,7 @@ use crate::statusbar::{StatusBar, StatusItem};
 use crate::tabs::EditorGroup;
 use crate::theme::UiTheme;
 use ferrum_gfx::ui::HitMap;
-use ferrum_gfx::{Cx, FontId, FontSpec, Keystroke, Point, Size};
+use ferrum_gfx::{Cx, FontId, FontSpec, Keystroke, Point, Rect, Size};
 use ferrum_text::commands::EditConfig;
 use ferrum_text::{Buffer, SelectionSet};
 use ferrum_workspace::tree::FileTreeConfig;
@@ -239,6 +240,15 @@ mod metrics_tests {
     }
 }
 
+/// What the title bar drew last frame (dump-state `/titleBar`, hit tests between frames).
+#[derive(Clone, Debug, Default)]
+pub struct TitlePaint {
+    pub command_center: Option<Rect>,
+    pub command_center_text: String,
+    pub title_text: bool,
+    pub chat_label_w: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineNumbers {
     On,
@@ -399,6 +409,8 @@ impl Workspace {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     MenuTitle(usize),
+    /// The title bar's command centre (runs `workbench.action.quickOpen`).
+    CommandCenter,
     /// The title bar's Chat button (toggles the chat).
     TitleChat,
     /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
@@ -633,6 +645,12 @@ pub struct Workbench {
     pub file_drag: Option<Vec<std::path::PathBuf>>,
     /// Last decoration colour scheme sent to the window.
     pub window_theme_dark: Option<bool>,
+    /// The title bar as last painted: the command centre's rect when
+    /// it is shown, its text, whether the window title text is drawn instead, and the
+    /// Chat button's label width (the button's rect depends on it).
+    pub title_paint: TitlePaint,
+    /// Breadcrumb segments as last painted: (group, rect, segment).
+    pub breadcrumbs: Vec<(usize, Rect, breadcrumbs::Segment)>,
     /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
     pub redraws: u64,
     pub wakes: u64,
@@ -723,8 +741,8 @@ impl Workbench {
             groups: vec![EditorGroup::new()],
             active_group: 0,
             group_weights: vec![1.0],
-            sidebar: ViewHost::new(260.0, true),
-            aux: ViewHost::new(340.0, false),
+            sidebar: ViewHost::new(248.0, true),
+            aux: ViewHost::new(440.0, false),
             panel: ViewHost::new(240.0, false),
             panel_maximized: false,
             status: StatusBar::default(),
@@ -789,6 +807,8 @@ impl Workbench {
             pointer: None,
             file_drag: None,
             window_theme_dark: None,
+            title_paint: TitlePaint::default(),
+            breadcrumbs: Vec::new(),
             redraws: 0,
             wakes: 0,
             syntax_seen: Default::default(),
@@ -2019,6 +2039,8 @@ impl Workbench {
                 StatusItem::new("status.scm.branch", b)
                     .left(100)
                     .icon(crate::icons::Icon::Branch)
+                    // A 6 px Moss dot instead of the branch icon.
+                    .dot(self.theme.state_success)
                     .tooltip("Git branch"),
             ),
             None => self.status.remove("status.scm.branch"),
@@ -2049,7 +2071,7 @@ impl Workbench {
             };
             let indent = match b.indent {
                 ferrum_text::IndentStyle::Tabs => format!("Tab Size: {}", b.tab_width),
-                ferrum_text::IndentStyle::Spaces(n) => format!("Spaces: {n}"),
+                ferrum_text::IndentStyle::Spaces(n) => format!("Spaces {n}"),
             };
             let enc = match b.encoding() {
                 ferrum_text::Encoding::Utf8 => "UTF-8",

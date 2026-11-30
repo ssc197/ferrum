@@ -220,6 +220,8 @@ pub struct UiTheme {
     pub button_secondary_hover_bg: Color,
     /// The dialog scrim: `widget.shadow` at 30 % (one opaque-free `fill_rect`).
     pub scrim: Color,
+    /// `ferrum.fileMark.<group>` in `FILE_MARK_GROUPS` order (resolved once).
+    pub file_marks: [Color; 11],
     /// The source theme (token colors and any key not resolved above).
     pub source: Theme,
 }
@@ -277,7 +279,7 @@ impl UiTheme {
         let participants = std::array::from_fn(|i| {
             fk(&format!("ferrum.collab.participant{}", i + 1), Color::from_u8(t.ansi(PARTICIPANT_ANSI[i])))
         });
-        UiTheme {
+        let mut th = UiTheme {
             frame_bg: fk("ferrum.frame.background", c("titleBar.activeBackground", 0x181818ff, 0xf8f8f8ff)),
             panel_outline: fk("ferrum.panel.border", c("sideBar.border", 0x2b2b2bff, 0xe5e5e5ff)),
             panel_divider: fk("ferrum.panel.divider", c("tab.border", 0x2b2b2bff, 0xe5e5e5ff)),
@@ -453,8 +455,13 @@ impl UiTheme {
             minimap_added: c("minimapGutter.addedBackground", 0x2ea043ff, 0x2ea043ff),
             minimap_modified: c("minimapGutter.modifiedBackground", 0x0078d4ff, 0x005fb8ff),
             minimap_deleted: c("minimapGutter.deletedBackground", 0xf85149ff, 0xf85149ff),
+            file_marks: [Color::TRANSPARENT; 11],
             source: t,
+        };
+        for (i, g) in FILE_MARK_GROUPS.iter().enumerate() {
+            th.file_marks[i] = th.file_mark(g);
         }
+        th
     }
 
     /// Any workbench color key (for extensions); `default` when missing.

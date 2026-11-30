@@ -154,10 +154,14 @@ fn untitled_tab_and_activity_status_bar_tooltips() {
 fn tab_close_split_and_explorer_buttons_and_rows() {
     let e = env();
     let file = e.ws.join("src/main.rs");
-    // Explorer rows: src (0), the long file (1), notes.txt (2).
+    // The long file's explorer row (src is expanded around the open file): from dump-state.
+    let r = run(&e, "settle\ndump rows", std::slice::from_ref(&file), None, "1280x800");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let rows = r.states["rows"]["sidebarViews"][0]["state"]["rows"].as_array().unwrap().clone();
+    let i = rows.iter().position(|row| row["name"] == LONG).expect("long row");
     let r = run(
         &e,
-        "settle\nmove 120 142\nwait 700\ndump row\nmove 560 47\nwait 50\nmove 1255 47\nwait 700\ndump split\nmove 1100 500\nwait 50\ndump end",
+        &format!("settle\nmove-to /sidebarViews/0/state/rows/{i}/rect\nwait 700\ndump row\nmove 560 47\nwait 50\nmove-to /editorGroups/0/split\nwait 700\ndump split\nmove 1100 500\nwait 50\ndump end"),
         &[file],
         None,
         "1280x800",
@@ -172,30 +176,35 @@ fn tab_close_split_and_explorer_buttons_and_rows() {
 fn explorer_long_name_is_ellipsized_and_icons_and_twisties_render_at_every_width() {
     let e = env();
     let shots = std::env::var_os("FERRUM_TEST_SHOTS").map(PathBuf::from);
-    for (w, sash_to) in [(200, 248.0), (260, 0.0), (400, 448.0)] {
+    // Side bar widths: 200, the default 248, 400. The sash is the 8 px gap right of the side
+    // bar (x 60..308 by default): a drag from its middle sets the width.
+    for (w, sash_to) in [(200, 60.0 + 200.0 + 4.0), (248, 0.0), (400, 60.0 + 400.0 + 4.0)] {
         // The side bar width is remembered per folder: every width starts from a clean state.
         let _ = std::fs::remove_file(e.cfg.join("ui-state.json"));
         let out = shots.clone().unwrap_or_else(|| e.root.join("shots")).join(format!("explorer-{w}.png"));
-        let drag = if sash_to > 0.0 { format!("drag 306 400 {} 400\n", sash_to + 0.0) } else { String::new() };
-        let script = format!("advance 500\nsettle\n{drag}move 120 120\nwait 700\nshot {}\ndump s", out.display());
+        let drag = if sash_to > 0.0 { format!("drag 312 400 {sash_to} 400\n") } else { String::new() };
+        let script = format!("advance 500\nsettle\n{drag}move-to /sidebarViews/0/state/rows/1/rect\nwait 700\nshot {}\ndump s", out.display());
         let r = run(&e, &script, &[], Some(&out), "900x500");
         assert_eq!(r.code, 0, "width {w}: {}", tail(&r.err));
         assert!(out.is_file(), "no screenshot at width {w}");
         let img = std::fs::read(&out).unwrap();
         assert!(img.len() > 1000);
-        // Every row has its icon inside the side bar, directories their twistie at VS Code's
-        // indent (8 px base), and the long name ends with an ellipsis inside the side bar.
-        let side_right = 48.0 + w as f64;
+        // Every row has its mark / twistie inside the side bar, at's indent
+        // (the row is inset 8 px, its content 8 px more), and the long name ends with an
+        // ellipsis inside the side bar.
+        let side = r.states["s"]["layout"]["sidebar"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(side[2], w as f64, "{side:?}");
+        let (side_left, side_right) = (side[0], side[0] + side[2]);
         let rows = r.states["s"]["sidebarViews"][0]["state"]["rows"].as_array().expect("explorer rows");
         assert!(rows.len() >= 3, "width {w}: {rows:?}");
         for row in rows {
             let ic: Vec<f64> = row["icon"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-            assert!(ic[0] >= 56.0 && ic[0] + ic[2] <= side_right, "width {w}: icon {ic:?}");
+            assert!(ic[0] >= side_left + 16.0 && ic[0] + ic[2] <= side_right, "width {w}: icon {ic:?}");
             let lb: Vec<f64> = row["label"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
             assert!(lb[0] + lb[2] <= side_right - 8.0, "width {w}: label {lb:?} runs past the side bar");
             if let Some(t) = row["twistie"].as_array() {
-                assert_eq!(t[0].as_f64().unwrap(), 56.0, "width {w}: twistie x");
-                assert_eq!(t[2].as_f64().unwrap(), 16.0);
+                assert_eq!(t[0].as_f64().unwrap(), side_left + 16.0, "width {w}: twistie x");
+                assert_eq!(t[2].as_f64().unwrap(), 12.0);
             }
         }
         let long = rows.iter().find(|r| r["name"] == LONG).expect("long row");
