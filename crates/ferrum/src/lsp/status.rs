@@ -3,7 +3,6 @@
 #[allow(unused_imports)]
 use ferrum_lsp::Requests as _;
 use super::state::SrvStatus;
-use crate::icons::Icon;
 use crate::statusbar::StatusItem;
 use crate::workbench::Workbench;
 
@@ -120,20 +119,29 @@ pub fn update(wb: &mut Workbench) {
         (text, tip)
     });
     drop(s);
-    wb.status.set(
-        StatusItem::new("lsp.problems.errors", e.to_string())
-            .left(90)
-            .icon(Icon::Error)
-            .command("workbench.actions.view.problems")
-            .tooltip("Errors"),
-    );
-    wb.status.set(
-        StatusItem::new("lsp.problems.warnings", w.to_string())
-            .left(89)
-            .icon(Icon::Warning)
-            .command("workbench.actions.view.problems")
-            .tooltip("Warnings"),
-    );
+    // "0 problems" when clean, else "2 errors, 1 warning" with a Clay /
+    // Brass dot before each count (same ids and command).
+    let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    let errors = match (e, w) {
+        (0, 0) => Some(StatusItem::new("lsp.problems.errors", "0 problems")),
+        (0, _) => None,
+        (e, w) => Some(StatusItem::new("lsp.problems.errors", format!("{}{}", plural(e, "error"), if w > 0 { "," } else { "" })).dot(wb.theme.state_danger)),
+    };
+    match errors {
+        Some(it) => wb.status.set(it.left(90).command("workbench.actions.view.problems").tooltip("Errors")),
+        None => wb.status.remove("lsp.problems.errors"),
+    }
+    if w > 0 {
+        wb.status.set(
+            StatusItem::new("lsp.problems.warnings", plural(w, "warning"))
+                .left(89)
+                .dot(wb.theme.state_warning)
+                .command("workbench.actions.view.problems")
+                .tooltip("Warnings"),
+        );
+    } else {
+        wb.status.remove("lsp.problems.warnings");
+    }
     match status_item {
         Some((text, tip)) => {
             let tip = with_workspace_keys(&super::rc(wb).borrow().settings_json, &tip);
