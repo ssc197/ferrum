@@ -240,6 +240,9 @@ pub struct AgentService {
     /// Per connection: the project-configuration gate its bridge checks before every
     /// process it starts itself.
     pub gates: BTreeMap<String, std::sync::Arc<ferrum_agent::project_config::SpawnGate>>,
+    /// The search for nested instruction files of this machine's folder, done once and
+    /// reused by every project-configuration check (`project_config::WalkCache`).
+    pub walks: std::sync::Arc<ferrum_agent::project_config::WalkCache>,
     /// `agent.test.refuseStarts` before the gate exists: given to the next gate created.
     pub test_refuse_starts: u32,
     pub next_conn_seq: u64,
@@ -398,6 +401,7 @@ impl Default for AgentService {
             project: Default::default(),
             scans: Default::default(),
             gates: BTreeMap::new(),
+            walks: ferrum_agent::project_config::WalkCache::new(),
             test_refuse_starts: 0,
             next_conn_seq: 1,
             wake_events_max: 0,
@@ -2551,6 +2555,12 @@ pub fn dump(wb: &Workbench) -> Value {
             "scans": a.project.scans,
             "spawnChecks": a.gates.values().map(|g| g.checks.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
             "spawnRefused": a.gates.values().map(|g| g.refused.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>(),
+            // the search for nested instruction files: walks made, the last one's wall time,
+            // and the last check's wall time (the cost a message waits for)
+            "walks": a.walks.walks.load(std::sync::atomic::Ordering::Relaxed),
+            "lastWalkUs": a.walks.last_walk_us.load(std::sync::atomic::Ordering::Relaxed),
+            "lastCheckUs": a.gates.values().map(|g| g.last_scan_wall_us.load(std::sync::atomic::Ordering::Relaxed)).max().unwrap_or(0),
+            "rechecks": a.scans.rechecks,
         }),
         "turnsStarted": a.turns_started,
         "send": send::dump(wb),

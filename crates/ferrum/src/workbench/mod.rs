@@ -1295,6 +1295,7 @@ impl Workbench {
                 // Agent turns: note which changes may be the agent's (before the reloads).
                 crate::agent::attribution::fs_events(self, &events);
                 crate::agent::customize::fs_events(self, &events);
+                crate::agent::guard::fs_events(self, &events);
                 if let Some(ws) = self.workspace.as_mut() {
                     ws.tree.apply_local_events(&events);
                     ws.finder.apply_local_events(&events);

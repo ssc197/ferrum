@@ -154,16 +154,55 @@ pub fn spawn_gate(wb: &Workbench, id: &str) -> Option<Arc<SpawnGate>> {
     // accepted key along: the server checks and spawns in one step)
     Some(Arc::new(match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
         Some(r) => SpawnGate::with_scanner(root, profile, r.scanner()),
-        None => SpawnGate::new(root, profile),
+        None => SpawnGate::new(root, profile).with_walks(wb.agent.walks.clone()),
     }))
 }
 
-/// How this window's folder is scanned for agent configuration: here, or by the remote host.
+/// How this window's folder is scanned for agent configuration: here (the search for nested
+/// instruction files reused from `wb.agent.walks`), or by the remote host (which reuses its
+/// own).
 fn scanner(wb: &Workbench) -> Arc<project_config::ScanFn> {
     match super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)) {
         Some(r) => r.scanner(),
-        None => Arc::new(|root: &Path, profile: &LaunchProfile| project_config::scan_with(root, profile, project_config::MAX_WALK, project_config::MAX_TIME)),
+        None => {
+            let walks = wb.agent.walks.clone();
+            Arc::new(move |root: &Path, profile: &LaunchProfile| walks.scan(root, profile))
+        }
     }
+}
+
+/// Watcher events of this machine's folder: an instruction file, a `.claude/` folder or a
+/// dependency folder created, removed or renamed where Ferrum watches makes the next
+/// configuration check search the folder again before it answers. (The watcher covers the
+/// folders open in the explorer only; the snapshot before each message covers the rest,
+/// see `poll_scans`.)
+pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
+    if super::hostfs::folder_is_remote(wb) {
+        return;
+    }
+    let Some(root) = super::root(wb) else { return };
+    let relevant = events.iter().any(|e| {
+        e.kind != ferrum_workspace::FsEventKind::Modified
+            && e.path.strip_prefix(&root).is_ok_and(|r| {
+                r.components().any(|c| c.as_os_str() == ".claude")
+                    || r.file_name().and_then(|n| n.to_str()).is_some_and(|n| project_config::INSTRUCTION_FILES.contains(&n) || n == "node_modules" || n == "target")
+            })
+    });
+    if relevant {
+        wb.agent.walks.forget(&root);
+    }
+}
+
+/// Does the snapshot `snap` of this machine's folder list a nested instruction file or
+/// `.claude/` folder the cached search did not find? Then the search is forgotten (the next
+/// check walks again) and true is returned.
+fn snapshot_misses(wb: &Workbench, snap: Option<&super::remote::Snap>) -> bool {
+    let (Some(m), Some(root)) = (snap.and_then(|s| s.local.as_ref()), super::root(wb)) else { return false };
+    let missed = wb.agent.walks.misses(&root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd')));
+    if missed {
+        wb.agent.walks.forget(&root);
+    }
+    missed
 }
 
 /// May agent `id` start a process in this folder now? Each call that passes uses one fresh
@@ -685,6 +724,13 @@ pub struct TurnScans {
     session_gate: Option<SessionGate>,
     /// Raw differences per turn (filtered against attribution when read).
     pub results: BTreeMap<(String, TurnId), (Vec<Diff>, bool)>,
+    /// The before-snapshot of the pending prompt, held while the configuration check runs
+    /// again because the snapshot listed a nested instruction file the check had not seen.
+    held: Option<super::remote::Snap>,
+    /// The pending prompt's check already ran again (once per prompt).
+    rechecked: bool,
+    /// Checks run again because a snapshot listed a new nested instruction file (tests).
+    pub rechecks: u64,
 }
 
 impl TurnScans {
@@ -703,6 +749,7 @@ impl TurnScans {
         if self.pending.as_ref().is_some_and(|p| p.0 == agent) {
             self.pending = None;
             self.gate = None;
+            self.held = None;
         }
     }
 }
@@ -832,24 +879,9 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
         return Err(super::send::BUSY.into());
     }
     wb.agent.scans.pending = Some((id.to_string(), session.to_string(), text, blocks));
-    // Claude Code (bridge or adapter): a prompt can start a `claude` process (a resume)
-    let claude = sessions_start_processes(wb, id) || wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
-    if claude && let Some(g) = wb.agent.gates.get(id).cloned() {
-        let (tx, rx) = unbounded();
-        let waker = wb.waker.clone();
-        if std::thread::Builder::new()
-            .name("ferrum-agent-projcfg".into())
-            .spawn(move || {
-                // `peek`: whether this prompt starts a process is the bridge's call, which
-                // checks again right before the spawn (a once-only decision is kept for it)
-                let _ = tx.send(g.peek());
-                waker();
-            })
-            .is_ok()
-        {
-            wb.agent.scans.gate = Some(rx);
-        }
-    }
+    wb.agent.scans.rechecked = false;
+    wb.agent.scans.held = None;
+    prompt_check(wb, id);
     if wb.agent.scans.job.is_none() {
         // an after-snapshot still due serves as this prompt's before-snapshot too
         match wb.agent.scans.due.first().cloned() {
@@ -862,6 +894,29 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
     }
     wb.agent.chat_dirty = true;
     Ok(())
+}
+
+/// The configuration check before a prompt of `id` (background thread; `poll_scans` reads
+/// the result). Returns whether one runs.
+fn prompt_check(wb: &mut Workbench, id: &str) -> bool {
+    // Claude Code (bridge or adapter): a prompt can start a `claude` process (a resume)
+    let claude = sessions_start_processes(wb, id) || wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
+    let Some(g) = wb.agent.gates.get(id).cloned().filter(|_| claude) else { return false };
+    let (tx, rx) = unbounded();
+    let waker = wb.waker.clone();
+    let ok = std::thread::Builder::new()
+        .name("ferrum-agent-projcfg".into())
+        .spawn(move || {
+            // `peek`: whether this prompt starts a process is the bridge's call, which
+            // checks again right before the spawn (a once-only decision is kept for it)
+            let _ = tx.send(g.peek());
+            waker();
+        })
+        .is_ok();
+    if ok {
+        wb.agent.scans.gate = Some(rx);
+    }
+    ok
 }
 
 /// A chat turn ended: its after-snapshot is due after the grace period.
@@ -887,6 +942,7 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
             Err(_) => {
                 // the check did not finish (its thread died): never "no answer = allowed"
                 wb.agent.scans.gate = None;
+                wb.agent.scans.held = None;
                 if let Some((id, _, _, _)) = wb.agent.scans.pending.take() {
                     super::push_extra(wb, &id, super::Extra::Error("Ferrum could not check this folder's agent configuration before sending.".into()));
                     super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
@@ -898,9 +954,19 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         && let Some((id, _, text, blocks)) = wb.agent.scans.pending.take()
     {
         // never a prompt that may start a process for a configuration the user did not accept
+        wb.agent.scans.held = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
         super::push_extra(wb, &id, super::Extra::Notice("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again. Your message is sent once you choose Start Agent.".into()));
         regate(wb, &id, Some((text, blocks)));
+    }
+    // the check ran again (see below) and passed: the prompt goes with the snapshot it held
+    if wb.agent.scans.gate.is_none()
+        && let Some(snap) = wb.agent.scans.held.take()
+        && let Some((id, session, text, blocks)) = wb.agent.scans.pending.take()
+        && let Err(e) = super::prompt_now(wb, &id, &session, &text, blocks, Some(snap))
+    {
+        super::push_extra(wb, &id, super::Extra::Error(e));
+        super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
     }
     if wb.agent.scans.gate.is_none()
         && let Some((_, rx)) = &wb.agent.scans.job
@@ -924,6 +990,26 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
                 wb.agent.scans.results.remove(&k);
             }
             wb.agent.review.invalidate();
+        }
+        // The snapshot (it walks the folder anyway) lists a nested instruction file or
+        // `.claude/` folder the configuration check's cached search had not found: the
+        // check runs again (it searches the folder first) before the prompt goes, once.
+        // On a remote host the server compares its snapshot with its own search (and
+        // forgets it on a miss) while the first check may already have answered: the check
+        // runs again after every snapshot there (it reads the known files only, one round
+        // trip, unless the server's snapshot made it search again).
+        let remote = snap.as_ref().is_some_and(|s| s.local.is_none()) && super::hostfs::folder_is_remote(wb);
+        if (snapshot_misses(wb, snap.as_ref()) || remote)
+            && !wb.agent.scans.rechecked
+            && let Some(id) = wb.agent.scans.pending.as_ref().map(|p| p.0.clone())
+            && prompt_check(wb, &id)
+        {
+            wb.agent.scans.rechecked = true;
+            wb.agent.scans.rechecks += 1;
+            wb.agent.scans.held = snap;
+            wb.agent.chat_dirty = true;
+            let now = ferrum_agent::util::now_ms();
+            return wb.agent.scans.due.iter().map(|d| d.2.saturating_sub(now)).min();
         }
         let sent = match (wb.agent.scans.pending.take(), snap) {
             (Some((id, session, text, blocks)), Some(m)) => super::prompt_now(wb, &id, &session, &text, blocks, Some(m)).map_err(|e| (id, e)),

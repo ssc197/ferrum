@@ -18,6 +18,12 @@
 //! and the launch profile of the agent (what Ferrum's launch limits switch off). A file too big to
 //! read, an unreadable entry, a special file or a link leading outside the folder makes the
 //! scan FAIL CLOSED: `key` is None, the dialog says why and the decision is not remembered.
+//!
+//! A scan is two parts: [`walk`] (the search for nested instruction files and `.claude/`
+//! folders, the only part that looks at every entry of the folder) and [`scan_known`]
+//! (reads and hashes everything listed above, given the walk's [`Inventory`]). The checks
+//! before every message and start reuse one walk per folder ([`WalkCache`]): their cost
+//! does not grow with the folder, and the key is the one a full scan computes.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -671,14 +677,138 @@ pub fn scan_bounded(root: &Path, max_walk: usize, max_time: Duration) -> Project
     scan_with(root, &LaunchProfile::default(), max_walk, max_time)
 }
 
-/// Scan `root` (see the module docs). Blocking and bounded: call it from a background
-/// thread (or the connection's writer thread), never the UI thread.
+/// Scan `root` (see the module docs): [`walk`] the folder, then [`scan_known`] what it
+/// found. Blocking and bounded: call it from a background thread (or the connection's
+/// writer thread), never the UI thread. A check before every message uses a
+/// [`WalkCache`] instead (the walk is the only part whose cost grows with the folder).
 pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time: Duration) -> ProjectConfig {
+    scan_known(root, profile, &walk(root, max_walk, max_time))
+}
+
+/// One thing the search for nested instruction files found, in the order it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A nested instruction file (relative, `/`-separated path).
+    Instructions(String),
+    /// A nested `.claude/` folder: every entry of it is read by each scan.
+    ClaudeDir(String),
+    /// A folder the search does not enter (stated in the dialog, part of the key).
+    Skipped(String),
+}
+
+/// What the search for nested instruction files found ([`walk`]): the only part of a scan
+/// that looks at every entry of the folder. [`scan_known`] reads and hashes what it lists
+/// (the control files and folders, the parents, imports and scripts are read every time).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub found: Vec<Found>,
+    /// Entries looked at.
+    pub walked: usize,
+    /// The search stopped early (by the entry count or the time budget): stated in the dialog.
+    pub walk_stopped: Option<String>,
+    /// Stopped by the TIME budget: how far it got depends on the machine's state (a cold
+    /// cache, an antivirus scan), so a key over it would differ from scan to scan; a scan
+    /// over such an inventory fails closed. [`WalkCache`] turns it into a count bound.
+    pub timed_out: bool,
+}
+
+impl Inventory {
+    fn listed(&self) -> HashSet<&str> {
+        self.found
+            .iter()
+            .map(|f| match f {
+                Found::Instructions(r) | Found::ClaudeDir(r) | Found::Skipped(r) => r.as_str(),
+            })
+            .collect()
+    }
+}
+
+/// Would [`walk`] list `rel` (a `/`-separated path relative to the folder; `is_dir`: a
+/// folder, not a link) as a nested instruction file, a nested `.claude/` folder or a
+/// dependency folder it does not enter? The same rules as the walk: not at the top (the
+/// fixed files and control folders are read by every scan), never inside `.git`,
+/// `node_modules`, `target`, a `.claude/` folder (read whole) or deeper than the depth
+/// bound.
+pub fn walk_would_find(rel: &str, is_dir: bool) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some((name, dirs)) = parts.split_last() else { return false };
+    if dirs.is_empty() {
+        return false;
+    }
+    for (i, c) in dirs.iter().enumerate() {
+        if (i == 0 && CONTROL_DIRS.contains(c)) || matches!(*c, ".claude" | ".git" | "node_modules" | "target") || i >= MAX_DEPTH {
+            return false;
+        }
+    }
+    if is_dir { matches!(*name, ".claude" | "node_modules" | "target") } else { INSTRUCTION_FILES.contains(name) }
+}
+
+/// Search `root` for nested instruction files and `.claude/` folders (bounded walk, links
+/// not followed). Reads no file.
+pub fn walk(root: &Path, max_walk: usize, max_time: Duration) -> Inventory {
+    let deadline = Instant::now() + max_time;
+    let mut inv = Inventory::default();
+    let mut skipped = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            inv.walked += 1;
+            // (Stopped by the time budget: how far the walk got depends on the machine's
+            // state, see `Inventory::timed_out`. Stopped by the entry count: the same
+            // entries every time.)
+            let timed_out = inv.walked <= max_walk && Instant::now() > deadline;
+            if inv.walked > max_walk || timed_out {
+                inv.timed_out = timed_out;
+                inv.walk_stopped = Some(format!(
+                    "Ferrum stopped after looking at {} entries ({} s): instruction files (AGENTS.md, CLAUDE.md) further down this folder were not checked.",
+                    inv.walked - 1,
+                    max_time.as_secs().max(1)
+                ));
+                break 'walk;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            if ft.is_dir() {
+                if dir == root && CONTROL_DIRS.contains(&n.as_ref()) {
+                    continue;
+                }
+                if n == ".claude" {
+                    // a nested `.claude/` (skills, commands, agents of a sub-folder): all of it
+                    inv.found.push(Found::ClaudeDir(rel_of(root, &e.path())));
+                    continue;
+                }
+                if n == ".git" {
+                    continue;
+                }
+                if n == "node_modules" || n == "target" || depth >= MAX_DEPTH {
+                    // (the scan keeps at most 1000; more are never needed)
+                    if skipped < 1000 {
+                        skipped += 1;
+                        inv.found.push(Found::Skipped(rel_of(root, &e.path())));
+                    }
+                    continue;
+                }
+                stack.push((e.path(), depth + 1));
+            } else if INSTRUCTION_FILES.contains(&n.as_ref()) && dir != root {
+                inv.found.push(Found::Instructions(rel_of(root, &e.path())));
+            }
+        }
+    }
+    inv
+}
+
+/// The scan of `root` with the nested search's result `inv` (see [`scan_with`]): reads and
+/// hashes the fixed files, every entry of the control folders, what `inv` lists, the
+/// instruction files of the parent folders, the imports, the scripts the settings name and
+/// the instruction document. Its cost does not grow with the folder.
+pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> ProjectConfig {
     let croot = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut s = Scan {
         root,
         croot,
-        deadline: Instant::now() + max_time,
+        deadline: Instant::now() + MAX_TIME,
         entries: BTreeMap::new(),
         cfg: ProjectConfig::default(),
         bytes: 0,
@@ -694,56 +824,25 @@ pub fn scan_with(root: &Path, profile: &LaunchProfile, max_walk: usize, max_time
     for d in CONTROL_DIRS {
         s.walk_control(&root.join(d), 0, &mut files);
     }
-    // nested instruction files (bounded walk, links not followed)
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    // (Stopped by the time budget: how far the walk got depends on the machine's state — a
-    // cold cache, an antivirus scan — so its key would differ from scan to scan; such a scan
-    // fails closed. Stopped by the entry count: the same entries every time.)
-    let mut timed_out = false;
-    'walk: while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            s.cfg.walked += 1;
-            timed_out = s.cfg.walked <= max_walk && Instant::now() > s.deadline;
-            if s.cfg.walked > max_walk || timed_out {
-                s.cfg.walk_stopped = Some(format!(
-                    "Ferrum stopped after looking at {} entries ({} s): instruction files (AGENTS.md, CLAUDE.md) further down this folder were not checked.",
-                    s.cfg.walked - 1,
-                    max_time.as_secs().max(1)
-                ));
-                break 'walk;
+    // what the nested search found, in its order
+    for f in &inv.found {
+        match f {
+            Found::ClaudeDir(rel) => s.walk_control(&root.join(rel), 0, &mut files),
+            Found::Instructions(rel) => {
+                if let Some(t) = s.read(&root.join(rel), rel, false) {
+                    files.push((rel.clone(), t));
+                }
             }
-            let Ok(ft) = e.file_type() else { continue };
-            let name = e.file_name();
-            let n = name.to_string_lossy();
-            if ft.is_dir() {
-                if dir == root && CONTROL_DIRS.contains(&n.as_ref()) {
-                    continue;
-                }
-                if n == ".claude" {
-                    // a nested `.claude/` (skills, commands, agents of a sub-folder): all of it
-                    s.walk_control(&e.path(), 0, &mut files);
-                    continue;
-                }
-                if n == ".git" {
-                    continue;
-                }
-                if n == "node_modules" || n == "target" || depth >= MAX_DEPTH {
-                    let r = rel_of(root, &e.path());
-                    if s.cfg.skipped.len() < 1000 {
-                        s.cfg.skipped.push(r);
-                    }
-                    continue;
-                }
-                stack.push((e.path(), depth + 1));
-            } else if INSTRUCTION_FILES.contains(&n.as_ref()) && dir != root {
-                let rel = rel_of(root, &e.path());
-                if let Some(t) = s.read(&e.path(), &rel, false) {
-                    files.push((rel, t));
+            Found::Skipped(rel) => {
+                if s.cfg.skipped.len() < 1000 {
+                    s.cfg.skipped.push(rel.clone());
                 }
             }
         }
     }
+    s.cfg.walked = inv.walked;
+    s.cfg.walk_stopped = inv.walk_stopped.clone();
+    let timed_out = inv.timed_out;
     // instruction files in every parent folder up to `/` (Claude Code reads CLAUDE.md up to
     // the root of the file system, also above a Git root)
     let mut parents: Vec<(String, String)> = Vec::new();
@@ -1001,6 +1100,9 @@ pub struct SpawnGate {
     /// How the folder is scanned: `None` = this machine ([`scan_with`]); a remote host's
     /// scanner runs the same scan there.
     scanner: Option<std::sync::Arc<ScanFn>>,
+    /// This machine's folder: the search for nested instruction files is reused from here
+    /// ([`WalkCache`]; `None`: every check walks the folder).
+    walks: Option<std::sync::Arc<WalkCache>>,
     /// The SHA-256 (hex) of the instruction document the spawn about to happen passes
     /// (`--append-system-prompt-file`), set by the bridge in the same step that wrote it
     /// ([`Self::set_document`]): the spawn's scan builds the document again from the files
@@ -1030,6 +1132,222 @@ pub fn decide(scan: &ProjectConfig, accepted: Option<[u8; 32]>, once: bool) -> (
     }
 }
 
+/// A walker (root, entry bound, time budget) -> [`Inventory`]: [`walk`]; tests inject a slow
+/// one.
+pub type WalkFn = dyn Fn(&Path, usize, Duration) -> Inventory + Send + Sync;
+
+/// Time a cached walk may take before it stops (it runs once per folder, off the UI thread;
+/// a stop is turned into a count bound, see [`WalkCache`]).
+pub const WALK_TIME: Duration = Duration::from_secs(10);
+/// A cached walk older than this is repeated in the background by the next check that uses
+/// it (that check does not wait for it). Nothing runs while no check does.
+pub const REWALK_AFTER: Duration = Duration::from_secs(60);
+
+/// The search for nested instruction files of each folder, done once and reused by every
+/// check before a message or a start (on Windows a full walk
+/// before every message made each send wait seconds, and a walk cut by its time budget made
+/// every message ask again). A check with a cached [`Inventory`] reads and hashes exactly
+/// the files a full scan would ([`scan_known`]): every change of the content of the control
+/// files and folders, of a known nested instruction file or `.claude/` folder, of a parent's
+/// instruction file, of an imported file or of the instruction document is seen by the
+/// very next check. A NEW nested instruction file or `.claude/` folder is seen by the next
+/// walk:
+///
+/// * [`WalkCache::forget`] (the app: a watched folder reported one; a snapshot of the folder
+///   lists one the inventory does not, [`WalkCache::misses`], before the message it was
+///   taken for is sent) makes the next check walk again before it answers;
+/// * [`WalkCache::mark_stale`], or an inventory older than [`REWALK_AFTER`], makes the next
+///   check walk again in the background (that check uses the inventory it has).
+///
+/// A walk stopped by its time budget ([`WALK_TIME`]) is turned into a walk stopped by the
+/// entry count it reached: later walks of the folder stop at the same count, so the key is
+/// the same every time (it was not: the dialog came back for every message) and the
+/// dialog states what was not checked.
+pub struct WalkCache {
+    slots: std::sync::Mutex<std::collections::HashMap<PathBuf, Slot>>,
+    walker: std::sync::Arc<WalkFn>,
+    rewalk_after: Duration,
+    /// Walks made (tests, diagnostics).
+    pub walks: std::sync::atomic::AtomicU64,
+    /// Wall time of the last walk, microseconds (diagnostics).
+    pub last_walk_us: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct Slot {
+    inv: Option<(std::sync::Arc<Inventory>, Instant)>,
+    /// Bumped by `forget`: a walk that started before does not store its result.
+    epoch: u64,
+    stale: bool,
+    running: bool,
+    /// The entry count a timed-out walk reached: later walks stop there.
+    limit: Option<usize>,
+}
+
+impl std::fmt::Debug for WalkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalkCache").field("walks", &self.walks).finish()
+    }
+}
+
+impl WalkCache {
+    pub fn new() -> std::sync::Arc<WalkCache> {
+        Self::with_walker(std::sync::Arc::new(walk), REWALK_AFTER)
+    }
+
+    pub fn with_walker(walker: std::sync::Arc<WalkFn>, rewalk_after: Duration) -> std::sync::Arc<WalkCache> {
+        std::sync::Arc::new(WalkCache {
+            slots: Default::default(),
+            walker,
+            rewalk_after,
+            walks: std::sync::atomic::AtomicU64::new(0),
+            last_walk_us: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, Slot>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One walk; a stop by time becomes a stop at the count reached (also for later walks).
+    fn run(&self, root: &Path, limit: Option<usize>) -> (Inventory, Option<usize>) {
+        let t = Instant::now();
+        let mut inv = (self.walker)(root, limit.unwrap_or(MAX_WALK), WALK_TIME);
+        self.walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.last_walk_us.store(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut limit = limit;
+        if inv.timed_out {
+            inv.timed_out = false;
+            limit = Some(inv.walked.saturating_sub(1));
+        }
+        (inv, limit)
+    }
+
+    /// The inventory of `root`: the cached one (and a background walk when it is stale or
+    /// old), else a walk now (blocking: never on the UI thread).
+    pub fn inventory(self: &std::sync::Arc<Self>, root: &Path) -> std::sync::Arc<Inventory> {
+        let mut last = None;
+        for _ in 0..3 {
+            let (epoch, limit) = {
+                let mut slots = self.lock();
+                let slot = slots.entry(root.to_path_buf()).or_default();
+                if let Some((inv, at)) = &slot.inv {
+                    let inv = inv.clone();
+                    if (slot.stale || at.elapsed() >= self.rewalk_after) && !slot.running {
+                        slot.stale = false;
+                        slot.running = true;
+                        let (epoch, limit) = (slot.epoch, slot.limit);
+                        drop(slots);
+                        self.refresh(root, epoch, limit);
+                    }
+                    return inv;
+                }
+                (slot.epoch, slot.limit)
+            };
+            let (inv, limit) = self.run(root, limit);
+            let inv = std::sync::Arc::new(inv);
+            let mut slots = self.lock();
+            let slot = slots.entry(root.to_path_buf()).or_default();
+            if slot.epoch == epoch {
+                slot.inv = Some((inv.clone(), Instant::now()));
+                slot.limit = limit;
+                return inv;
+            }
+            // forgotten while it walked (a change was reported meanwhile): walk again
+            last = Some(inv);
+        }
+        last.unwrap_or_default()
+    }
+
+    /// Walk `root` again on a background thread; the result replaces the cached inventory
+    /// unless it was forgotten meanwhile.
+    fn refresh(self: &std::sync::Arc<Self>, root: &Path, epoch: u64, limit: Option<usize>) {
+        let me = self.clone();
+        let r = root.to_path_buf();
+        let spawned = std::thread::Builder::new().name("ferrum-agent-projwalk".into()).spawn(move || {
+            let (inv, limit) = me.run(&r, limit);
+            let mut slots = me.lock();
+            let slot = slots.entry(r).or_default();
+            slot.running = false;
+            if slot.epoch == epoch {
+                slot.inv = Some((std::sync::Arc::new(inv), Instant::now()));
+                slot.limit = limit;
+            }
+        });
+        if spawned.is_err() {
+            let mut slots = self.lock();
+            let slot = slots.entry(root.to_path_buf()).or_default();
+            slot.running = false;
+            slot.stale = true;
+        }
+    }
+
+    /// The scan of `root` with the cached inventory ([`scan_known`]).
+    /// A listed folder that is gone (a dependency folder deleted, a nested `.claude/`
+    /// removed or renamed) makes it walk again first: the list of folders not searched is
+    /// part of the key, so a stale list would ask about a change that did not happen.
+    pub fn scan(self: &std::sync::Arc<Self>, root: &Path, profile: &LaunchProfile) -> ProjectConfig {
+        let mut inv = self.inventory(root);
+        let gone = inv.found.iter().any(|f| match f {
+            Found::Skipped(r) | Found::ClaudeDir(r) => !std::fs::symlink_metadata(root.join(r)).is_ok_and(|m| m.is_dir()),
+            Found::Instructions(_) => false,
+        });
+        if gone {
+            self.forget(root);
+            inv = self.inventory(root);
+        }
+        scan_known(root, profile, &inv)
+    }
+
+    /// A nested instruction file or `.claude/` folder may have appeared: the next check
+    /// walks again before it answers.
+    pub fn forget(&self, root: &Path) {
+        let mut slots = self.lock();
+        let slot = slots.entry(root.to_path_buf()).or_default();
+        slot.inv = None;
+        slot.epoch += 1;
+        slot.stale = false;
+    }
+
+    /// Something may have changed: the next check walks again in the background.
+    pub fn mark_stale(&self, root: &Path) {
+        if let Some(slot) = self.lock().get_mut(root) {
+            slot.stale = true;
+        }
+    }
+
+    /// Whether `entries` (absolute paths under `root` with "is a folder", e.g. a snapshot of
+    /// it) holds a nested instruction file or `.claude/` folder the cached inventory does
+    /// not list (the walk would find it now). False without a cached inventory (the next
+    /// check walks anyway) and when the cached walk stopped early (what it did not reach is
+    /// stated as not checked).
+    pub fn misses<'a>(&self, root: &Path, entries: impl IntoIterator<Item = (&'a Path, bool)>) -> bool {
+        let slots = self.lock();
+        let Some((inv, _)) = slots.get(root).and_then(|s| s.inv.as_ref()) else { return false };
+        if inv.walk_stopped.is_some() {
+            return false;
+        }
+        let listed = inv.listed();
+        // (the walk lists at most 1000 folders it does not enter)
+        let skipped_listed = inv.found.iter().filter(|f| matches!(f, Found::Skipped(_))).count() < 1000;
+        entries.into_iter().any(|(p, is_dir)| {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+            let named = if is_dir { name == ".claude" || (skipped_listed && matches!(name, "node_modules" | "target")) } else { INSTRUCTION_FILES.contains(&name) };
+            if !named {
+                return false;
+            }
+            let Ok(r) = p.strip_prefix(root) else { return false };
+            let rel = r.to_string_lossy().replace('\\', "/");
+            walk_would_find(&rel, is_dir) && !listed.contains(rel.as_str())
+        })
+    }
+
+    /// Whether `root` has a cached inventory (tests, diagnostics).
+    pub fn has(&self, root: &Path) -> bool {
+        self.lock().get(root).is_some_and(|s| s.inv.is_some())
+    }
+}
+
 impl std::fmt::Debug for SpawnGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpawnGate").field("root", &self.root).field("profile", &self.profile).field("remote_scanner", &self.scanner.is_some()).finish()
@@ -1051,8 +1369,15 @@ impl SpawnGate {
             last_scan_cpu_us: std::sync::atomic::AtomicU64::new(0),
             last_scan_wall_us: std::sync::atomic::AtomicU64::new(0),
             scanner: None,
+            walks: None,
             document: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Checks reuse the search for nested instruction files of `walks` (see [`WalkCache`]).
+    pub fn with_walks(mut self, walks: std::sync::Arc<WalkCache>) -> SpawnGate {
+        self.walks = Some(walks);
+        self
     }
 
     /// A gate whose scans run through `scanner` (the folder is on another host).
@@ -1165,7 +1490,8 @@ impl SpawnGate {
     }
 
     /// May a process start now? Called right before EVERY spawn. Blocking and bounded (one
-    /// scan: [`MAX_WALK`] entries / [`MAX_TIME`]): never on the UI thread.
+    /// scan: [`MAX_WALK`] entries / [`MAX_TIME`]; with a [`WalkCache`] the known files
+    /// only, the folder is walked when the cache has no walk of it): never on the UI thread.
     pub fn check(&self) -> Result<(), String> {
         self.verdict(true)
     }
@@ -1182,9 +1508,10 @@ impl SpawnGate {
         let (cpu0, wall0) = (ferrum_platform::process::thread_cpu_ns(), Instant::now());
         // a spawn's scan also verifies the instruction document it passes
         let profile = if consume { self.spawn_profile() } else { self.profile() };
-        let c = match &self.scanner {
-            Some(f) => f(&self.root, &profile),
-            None => scan_with(&self.root, &profile, MAX_WALK, MAX_TIME),
+        let c = match (&self.scanner, &self.walks) {
+            (Some(f), _) => f(&self.root, &profile),
+            (None, Some(w)) => w.scan(&self.root, &profile),
+            (None, None) => scan_with(&self.root, &profile, MAX_WALK, MAX_TIME),
         };
         let cpu = ferrum_platform::process::thread_cpu_ns().zip(cpu0).map(|(a, b)| a.saturating_sub(b) / 1000).unwrap_or(0);
         self.last_scan_cpu_us.store(cpu, std::sync::atomic::Ordering::Relaxed);

@@ -169,6 +169,11 @@ pub struct HostShared {
     /// The stop flags of the routine runs in progress, by request id: set by the client's
     /// `Cancel` of that request and by the channel's close (a run never outlives its window).
     cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// The search for nested instruction files of the folder, done once and reused by every
+    /// configuration check of this channel (`project_config::WalkCache`): a check before a
+    /// message reads the known files only. A snapshot that lists a nested instruction file
+    /// the search did not find makes the next check search again first.
+    walks: Arc<project_config::WalkCache>,
 }
 
 pub struct AgentHost {
@@ -192,6 +197,7 @@ impl AgentHost {
             running: AtomicUsize::new(0),
             done: AtomicU64::new(0),
             cancels: Mutex::new(HashMap::new()),
+            walks: project_config::WalkCache::new(),
         });
         lock(&cx.host.agent_hosts).insert(cx.chan, sh.clone());
         Ok(AgentHost { sh })
@@ -224,11 +230,14 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             }
         }
         Msg::AgentScan(q) => {
-            let c = project_config::scan_with(&sh.root, &LaunchProfile { tag: q.tag }, project_config::MAX_WALK, project_config::MAX_TIME);
+            let c = sh.walks.scan(&sh.root, &LaunchProfile { tag: q.tag });
             msg::AgentScanDone { id: q.id, json: c.to_json() }.into()
         }
         Msg::AgentSnapshot(q) => {
             let m = Arc::new(manifest::snapshot(&sh.root, manifest::MAX_ENTRIES));
+            if sh.walks.misses(&sh.root, m.entries.iter().map(|(p, s)| (p.as_path(), s.kind == 'd'))) {
+                sh.walks.forget(&sh.root);
+            }
             let before = q.compare.and_then(|s| lock(&sh.slots).get(&s).cloned());
             let (mut diff, mut cut) = (Vec::new(), false);
             if let Some(b) = &before {
@@ -634,7 +643,7 @@ impl AgentChild {
         };
         let mut once_used = lock(&sh.once_used);
         let once = g.once && g.decision != 0 && !once_used.contains(&g.decision);
-        let scan = project_config::scan_with(&root, &LaunchProfile { tag: g.tag.clone() }, project_config::MAX_WALK, project_config::MAX_TIME);
+        let scan = sh.walks.scan(&root, &LaunchProfile { tag: g.tag.clone() });
         let (ok, used_once) = project_config::decide(&scan, accepted, once);
         if !ok {
             return Err(refuse(cx, true, project_config::SpawnGate::refusal()));
