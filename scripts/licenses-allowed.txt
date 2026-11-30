@@ -1,0 +1,24 @@
+# Licences a third-party crate of this workspace may be used under (SPDX identifiers, one
+# per line). Read by scripts/check-licenses.sh. A crate passes when its licence
+# expression can be satisfied with these: for "A OR B" one side must be listed, for
+# "A AND B" both; "A WITH <exception>" counts as A (an exception only adds permissions).
+#
+# Permissive, as the project's MIT licence allows (the project's list):
+MIT
+Apache-2.0
+BSD-2-Clause
+# BSD-3-Clause: accepted for `subtle` and `curve25519-dalek` (collaboration's cipher,
+# the tree already shipped `tiny-skia` and
+# `encoding_rs` under it.
+BSD-3-Clause
+ISC
+Zlib
+Unicode-3.0
+Unicode-DFS-2016
+# Already in the tree before the check existed, as the only licence of a crate:
+#   BSL-1.0  clipboard-win, error-code (Windows clipboard)
+#   CC0-1.0  notify (file watching)
+#   MPL-2.0  nucleo-matcher (fuzzy matching), option-ext (through dirs)
+BSL-1.0
+CC0-1.0
+MPL-2.0
