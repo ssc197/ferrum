@@ -236,10 +236,9 @@ impl Jail {
     /// `p` relative to `base`, component-wise with the case rule, as `/`-joined UTF-8;
     /// `None` when `p` is not under `base` or has a component that is not a plain name.
     fn relative(&self, base: &Path, p: &Path) -> Option<String> {
-        let mut bc = base.components();
+        let bc = base.components();
         let mut pc = p.components();
-        loop {
-            let Some(b) = bc.next() else { break };
+        for b in bc {
             let x = pc.next()?;
             let same = if self.rules.windows {
                 b.as_os_str().to_string_lossy().to_lowercase() == x.as_os_str().to_string_lossy().to_lowercase()

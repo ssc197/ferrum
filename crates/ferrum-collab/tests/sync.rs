@@ -307,7 +307,7 @@ fn dirty_state_follows_the_host() {
     assert!(!w.host.buf.is_dirty());
     assert_eq!(dirty(&mut w), vec![false, false]);
     w.guest_edit(1, type_text("a"));
-    assert_eq!(dirty(&mut w)[0], true, "its own unconfirmed edit");
+    assert!(dirty(&mut w)[0], "its own unconfirmed edit");
     w.settle().unwrap();
     assert!(w.host.buf.is_dirty());
     assert_eq!(dirty(&mut w), vec![true, true]);
@@ -318,7 +318,7 @@ fn dirty_state_follows_the_host() {
     w.host_edit(type_text("z"));
     w.host_edit(Box::new(|b: &mut Buffer, _| (b.undo().map(|u| u.edits).unwrap_or_default(), None)));
     w.settle().unwrap();
-    assert_eq!(w.host.buf.is_dirty(), true);
+    assert!(w.host.buf.is_dirty());
     assert_eq!(dirty(&mut w), vec![true, true]);
     w.host_save();
     w.settle().unwrap();

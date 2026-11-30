@@ -816,7 +816,11 @@ record! {
     /// Guest: please resynchronise (a merge error, a convergence mismatch, a gap).
     pub struct DocResync { doc: u32, generation: u32 }
 }
-record! { pub struct DocClose { doc: u32 } }
+record! {
+    /// Guest: it closed the document it opened with request `request` (so a close that
+    /// crosses a reopen cannot close the new subscription).
+    pub struct DocClose { doc: u32, request: u64 }
+}
 record! {
     /// Guest, after a reconnect: its state (`replica`, the host index it integrated up to)
     /// and every local op the host has not confirmed. The host continues from there or

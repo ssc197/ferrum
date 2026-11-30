@@ -289,6 +289,7 @@ impl Snapshot {
 
 /// What the host sends.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // like `Msg` itself: one value per message in flight
 pub enum HostOut {
     Msg(GuestId, Msg),
     /// Stream on a worker; nothing else of this document goes to that guest before its end.
@@ -359,6 +360,8 @@ pub struct SubInfo {
 type StateKey = (bool, u64, u64, bool);
 
 struct Sub {
+    /// The `DocOpen` request id this subscription answers.
+    request: u64,
     generation: u32,
     phase: SubPhase,
     connected: bool,
@@ -382,6 +385,8 @@ pub struct HostDoc {
     limits: Limits,
     subs: BTreeMap<GuestId, Sub>,
     readonly: HashMap<GuestId, bool>,
+    /// The highest generation used per guest (outlives subscriptions).
+    gens: HashMap<GuestId, u32>,
     /// Every replica id seen in this document (the host's included); never reused.
     replicas: HashSet<u64>,
     out: Vec<HostOut>,
@@ -391,7 +396,7 @@ pub struct HostDoc {
 
 impl HostDoc {
     pub fn new(doc: u32, limits: Limits) -> HostDoc {
-        HostDoc { doc, limits, subs: BTreeMap::new(), readonly: HashMap::new(), replicas: HashSet::new(), out: Vec::new(), events: Vec::new(), stats: HostStats::default() }
+        HostDoc { doc, limits, subs: BTreeMap::new(), readonly: HashMap::new(), gens: HashMap::new(), replicas: HashSet::new(), out: Vec::new(), events: Vec::new(), stats: HostStats::default() }
     }
 
     pub fn doc(&self) -> u32 {
@@ -431,8 +436,12 @@ impl HostDoc {
     /// guest's subscription (a new generation).
     pub fn open(&mut self, guest: GuestId, id: u64, canonical: RemotePath, readonly: bool) {
         self.readonly.insert(guest, readonly);
-        let generation = self.subs.get(&guest).map_or(1, |s| s.generation.wrapping_add(1).max(1));
+        if self.subs.get(&guest).is_some_and(|s| s.connected && s.request == id && id != 0) {
+            return; // the same request again
+        }
+        let generation = self.bump(guest, 0);
         self.subs.insert(guest, Sub {
+            request: id,
             generation,
             phase: SubPhase::NeedSnapshot,
             connected: true,
@@ -491,6 +500,16 @@ impl HostDoc {
         }
     }
 
+    /// A new generation for this guest's subscription to this document, above `at_least`
+    /// and above every one used before, also by an earlier subscription (a guest that
+    /// closes and reopens the document must never see an old subscription's message as
+    /// one of the new one).
+    fn bump(&mut self, guest: GuestId, at_least: u32) -> u32 {
+        let e = self.gens.entry(guest).or_insert(0);
+        *e = (*e).max(at_least).saturating_add(1);
+        *e
+    }
+
     fn protocol_error(&mut self, guest: GuestId, why: &'static str) {
         self.stats.protocol_errors += 1;
         self.events.push(HostEvent::ProtocolError { guest, why });
@@ -499,8 +518,10 @@ impl HostDoc {
 
     /// Replace the guest's state with a fresh snapshot at the next flush.
     pub fn resync(&mut self, guest: GuestId, reason: ResyncReason) {
-        let Some(s) = self.subs.get_mut(&guest) else { return };
-        s.generation = s.generation.wrapping_add(1).max(1);
+        let Some(g0) = self.subs.get(&guest).map(|s| s.generation) else { return };
+        let generation = self.bump(guest, g0);
+        let s = self.subs.get_mut(&guest).expect("present");
+        s.generation = generation;
         s.phase = SubPhase::NeedSnapshot;
         s.reason = reason;
         s.replica = None;
@@ -552,7 +573,9 @@ impl HostDoc {
                 if o.generation != s.generation {
                     self.stats.stale_messages += 1;
                 } else if s.phase != SubPhase::Live {
+                    // Its ops would be dropped silently: start it over instead.
                     self.protocol_error(guest, "ops before DocReady");
+                    self.resync(guest, ResyncReason::Requested);
                 } else {
                     self.integrate(buf, guest, o.ops, o.ack);
                 }
@@ -571,7 +594,13 @@ impl HostDoc {
                     self.stats.stale_messages += 1;
                 }
             }
-            Msg::DocClose(c) if c.doc == doc => self.close(buf, guest),
+            Msg::DocClose(c) if c.doc == doc => {
+                if s.request == c.request || s.request == 0 {
+                    self.close(buf, guest);
+                } else {
+                    self.stats.stale_messages += 1;
+                }
+            }
             Msg::DocResume(r) if r.doc == doc => {
                 // A resume on a live connection: start over.
                 let g = r.generation;
@@ -653,9 +682,10 @@ impl HostDoc {
             // not seen.
             let ro = self.is_readonly(guest);
             self.open(guest, 0, RemotePath::default(), ro);
+            let generation = self.bump(guest, r.generation);
             let s = self.subs.get_mut(&guest).expect("just inserted");
             s.open_id = None;
-            s.generation = r.generation.wrapping_add(1).max(1);
+            s.generation = generation;
             s.reason = ResyncReason::Rejoin;
             self.stats.resyncs += 1;
             self.events.push(HostEvent::Resync { guest, reason: ResyncReason::Rejoin });
@@ -950,6 +980,10 @@ pub enum GuestPhase {
     Closed,
 }
 
+/// Most bytes of snapshot messages kept ahead of their announcement (the host's own
+/// document limit).
+pub const MAX_EARLY_BYTES: usize = 1 << 30;
+
 /// Most local runs sent and not confirmed before the guest gives up and resyncs.
 pub const MAX_UNCONFIRMED: usize = GRAPH_MAX_RUNS;
 
@@ -980,6 +1014,9 @@ pub struct GuestDoc {
     eol: EolW,
     encoding: EncodingW,
     pending: VecDeque<Msg>,
+    /// Snapshot messages that came before the message announcing their generation.
+    early: Vec<Msg>,
+    early_bytes: usize,
     limits: Limits,
     out: Vec<Msg>,
     events: Vec<GuestEvent>,
@@ -1014,6 +1051,8 @@ impl GuestDoc {
             eol: EolW::Lf,
             encoding: EncodingW::Utf8,
             pending: VecDeque::new(),
+            early: Vec::new(),
+            early_bytes: 0,
             limits,
             out: Vec::new(),
             events: Vec::new(),
@@ -1092,7 +1131,7 @@ impl GuestDoc {
     pub fn close(&mut self) -> Option<Msg> {
         self.phase = GuestPhase::Closed;
         self.buf = None;
-        self.doc.map(|doc| Msg::DocClose(msg::DocClose { doc }))
+        self.doc.map(|doc| Msg::DocClose(msg::DocClose { doc, request: self.open_id }))
     }
 
     fn take_local(&mut self) {
@@ -1129,6 +1168,11 @@ impl GuestDoc {
                     self.size = o.size;
                     self.text.clear();
                     self.phase = GuestPhase::Loading;
+                    self.replay_early();
+                } else if o.id == self.open_id && self.doc == Some(o.doc) && o.generation > self.generation {
+                    // The host answered the same request again (it replaced the
+                    // subscription): what follows is a new snapshot.
+                    self.handle(Msg::DocReset(msg::DocReset { doc: o.doc, generation: o.generation, reason: ResyncReason::Requested as u8, size: o.size }));
                 }
             }
             Msg::DocOpenFailed(f) => {
@@ -1138,6 +1182,22 @@ impl GuestDoc {
                 }
             }
             m => {
+                // A snapshot's messages ahead of the message that announces it (only a
+                // network that reorders within a channel does that): kept until then.
+                let snap = matches!(m, Msg::DocSnap(_) | Msg::DocSnapEnd(_));
+                if (snap && (self.phase == GuestPhase::Opening || msg_gen(&m).is_some_and(|g| g > self.generation)))
+                    || (matches!(m, Msg::DocReset(_)) && self.phase == GuestPhase::Opening)
+                {
+                    let n = match &m {
+                        Msg::DocSnap(c) => c.data.len(),
+                        _ => 1024,
+                    };
+                    if self.early_bytes + n <= MAX_EARLY_BYTES {
+                        self.early_bytes += n;
+                        self.early.push(m);
+                    }
+                    return;
+                }
                 let Some(doc) = self.doc else { return };
                 if msg_doc(&m) != Some(doc) {
                     return;
@@ -1151,7 +1211,40 @@ impl GuestDoc {
         }
     }
 
+    /// Hand the kept snapshot messages of the generation just announced to `handle`; drop
+    /// older ones.
+    fn replay_early(&mut self) {
+        let (doc, generation) = (self.doc, self.generation);
+        let early = std::mem::take(&mut self.early);
+        self.early_bytes = 0;
+        for m in early {
+            let g = msg_gen(&m).unwrap_or(0);
+            if msg_doc(&m) == doc && g == generation {
+                self.handle(m);
+            } else if g > generation {
+                self.early_bytes += 1024;
+                self.early.push(m);
+            }
+        }
+        // A reset that overtook the open: it comes next.
+        let next = self.early.iter().position(|m| matches!(m, Msg::DocReset(r) if Some(r.doc) == doc && r.generation > self.generation));
+        if let Some(i) = next {
+            let m = self.early.remove(i);
+            self.handle(m);
+        }
+    }
+
     fn handle(&mut self, m: Msg) {
+        // While loading, nothing but the snapshot comes in its generation: anything else
+        // means the snapshot was overtaken (a reordering network); start over.
+        if self.phase == GuestPhase::Loading
+            && matches!(m, Msg::DocRelay(_) | Msg::DocCheck(_) | Msg::DocFloor(_) | Msg::DocReplicaRefused(_))
+            && msg_gen(&m) == Some(self.generation)
+        {
+            self.stats.gaps += 1;
+            self.request_resync();
+            return;
+        }
         match m {
             Msg::DocSnap(c) if c.generation == self.generation && self.phase == GuestPhase::Loading => {
                 if self.text.len() + c.data.len() > self.size as usize {
@@ -1190,6 +1283,7 @@ impl GuestDoc {
                 self.pending.clear();
                 self.phase = GuestPhase::Loading;
                 self.events.push(GuestEvent::Reset { lost, reason: ResyncReason::from_u8(r.reason) });
+                self.replay_early();
             }
             Msg::DocClosed(c) => {
                 self.phase = GuestPhase::Closed;
@@ -1409,6 +1503,21 @@ fn pack(ops: &[Op], limits: &Limits) -> Vec<Vec<Bytes>> {
         out.push(cur);
     }
     out
+}
+
+/// The generation a documents-channel message belongs to.
+fn msg_gen(m: &Msg) -> Option<u32> {
+    Some(match m {
+        Msg::DocSnap(x) => x.generation,
+        Msg::DocSnapEnd(x) => x.generation,
+        Msg::DocReplicaRefused(x) => x.generation,
+        Msg::DocRelay(x) => x.generation,
+        Msg::DocFloor(x) => x.generation,
+        Msg::DocState(x) => x.generation,
+        Msg::DocCheck(x) => x.generation,
+        Msg::DocReset(x) => x.generation,
+        _ => return None,
+    })
 }
 
 /// The document a documents-channel message is about.

@@ -244,6 +244,10 @@ impl World {
         let n = got.len();
         self.net.delivered += n as u64;
         for m in got {
+            if std::env::var("FERRUM_SIM_TRACE").is_ok_and(|v| v == g.to_string()) && !matches!(m, Msg::PresenceOf(_) | Msg::PresenceMine(_)) {
+                let s = format!("{m:?}");
+                eprintln!("t{} {} g{g}: {}", self.now, if up { "up" } else { "down" }, s.chars().take(160).collect::<String>() + &format!(" [{}]", if let Msg::DocSnapEnd(e) = &m { e.upto } else { 0 }));
+            }
             if up { self.host_receive(g, m) } else { self.guest_receive(g, m) }
         }
         if n > 0 {
@@ -297,7 +301,7 @@ impl World {
         for e in self.host.doc.take_events() {
             match e {
                 HostEvent::Edited { chars, .. } => {
-                    self.host.caret = chars.iter().fold(self.host.caret, |c, e| map_pos(c, e));
+                    self.host.caret = chars.iter().fold(self.host.caret, map_pos);
                     self.host.carets.edited(DOC, &chars);
                     self.host.publisher.set(pres(self.host.caret));
                     self.host.publisher.remote_batch(DOC, !chars.is_empty());
@@ -354,7 +358,7 @@ impl World {
         let caret = self.host.caret.min(before.len_chars() as u64);
         let (edits, set) = f(&mut self.host.buf, caret);
         let chars = char_edits(&before, &edits);
-        self.host.caret = set.unwrap_or_else(|| chars.iter().fold(caret, |c, e| map_pos(c, e))).min(self.host.buf.rope().len_chars() as u64);
+        self.host.caret = set.unwrap_or_else(|| chars.iter().fold(caret, map_pos)).min(self.host.buf.rope().len_chars() as u64);
         self.host.carets.edited(DOC, &chars);
         self.host.publisher.set(pres(self.host.caret));
         self.stats.local_edits += 1;
@@ -438,7 +442,7 @@ impl World {
                     gu.publisher.remote_batch(DOC, true);
                 }
                 GuestEvent::Edited { chars, .. } => {
-                    gu.caret = chars.iter().fold(gu.caret, |c, e| map_pos(c, e));
+                    gu.caret = chars.iter().fold(gu.caret, map_pos);
                     gu.carets.edited(DOC, &chars);
                     gu.publisher.set(pres(gu.caret));
                     gu.publisher.remote_batch(DOC, !chars.is_empty());
@@ -483,7 +487,7 @@ impl World {
         let caret = gu.caret.min(before.len_chars() as u64);
         let (edits, set) = f(b, caret);
         let chars: Vec<CharEdit> = char_edits(&before, &edits);
-        gu.caret = set.unwrap_or_else(|| chars.iter().fold(caret, |c, e| map_pos(c, e))).min(b.rope().len_chars() as u64);
+        gu.caret = set.unwrap_or_else(|| chars.iter().fold(caret, map_pos)).min(b.rope().len_chars() as u64);
         gu.carets.edited(DOC, &chars);
         gu.publisher.set(pres(gu.caret));
         self.stats.local_edits += 1;
