@@ -529,7 +529,9 @@ impl SidebarView for ScmView {
         self.hits.clear();
         let m = wb.m;
         let th = wb.theme.clone();
-        let row_h = m.px(22.0);
+        // The explorer's row geometry (density row height; highlight
+        // inset 8 px, radius 6).
+        let row_h = m.row_h;
         self.row_h = row_h;
         self.msg.style = view_kit::input_style(&th, &m);
         let pad = m.px(8.0);
@@ -667,31 +669,32 @@ impl SidebarView for ScmView {
         for vi in range {
             let y = body.y + vi as f32 * row_h - self.scroll;
             let rr = Rect::new(body.x, y, body.w - m.px(10.0), row_h);
+            let hl = Rect::new(body.x + m.px(8.0), y, (body.w - m.px(16.0)).max(0.0), row_h);
             let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) if i == vi);
             let selected = self.selected == Some(vi);
             if selected {
-                scene.fill_rect(rr, sel_bg);
+                scene.fill_rounded(hl, m.px(6.0), sel_bg);
                 if focused && !self.msg.is_focused() {
-                    scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                    scene.border(hl, 1.0, m.px(6.0), th.list_focus_outline);
                 }
             } else if hovered {
-                scene.fill_rect(rr, th.list_hover_bg);
+                scene.fill_rounded(hl, m.px(6.0), th.list_hover_bg);
             }
             self.hits.push((rr, Hit::Row(vi)));
             let btn = m.px(20.0);
             let by = y + (row_h - btn) * 0.5;
             match self.rows[vi] {
                 RowKind::Header(sec) => {
-                    scene.fill_rect(rr, th.section_header_bg);
-                    if selected {
-                        scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                    if th.section_header_bg.a > 0.0 {
+                        scene.fill_rect(rr, th.section_header_bg);
                     }
                     let isz = m.px(16.0);
                     let ic = if self.collapsed[sec.idx()] { Icon::ChevronRight } else { Icon::ChevronDown };
                     icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), y + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
-                    let title = sec.title().to_uppercase();
-                    let st = TextStyle::color(th.section_header_fg).bold();
-                    let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), st)]);
+                    // Section headers: `ui.small` semibold, sentence case.
+                    let title = sec.title().to_string();
+                    let st = TextStyle::color(th.section_header_fg);
+                    let l = cx.text().shape_line(&title, FontId::UI_SEMIBOLD, m.ui_small, &[(0..title.len(), st)]);
                     scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), y), row_h);
                     let count = self.groups[sec.idx()].len();
                     let bw = view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), y + row_h * 0.5, count);

@@ -1364,7 +1364,8 @@ impl SidebarView for SearchView {
         self.hits.clear();
         let m = wb.m;
         let th = wb.theme.clone();
-        let row_h = m.px(22.0);
+        // The explorer's row geometry.
+        let row_h = m.row_h;
         self.row_h = row_h;
         let st = view_kit::input_style(&th, &m);
         for f in [Field::Query, Field::Replace, Field::Include, Field::Exclude] {
@@ -1481,15 +1482,16 @@ impl SidebarView for SearchView {
             let Some(rw) = self.rows.get(vi).copied() else { continue };
             let yy = body.y + vi as f32 * row_h - self.scroll;
             let rr = Rect::new(body.x, yy, body.w - m.px(10.0), row_h);
+            let hl = Rect::new(body.x + m.px(8.0), yy, (body.w - m.px(16.0)).max(0.0), row_h);
             let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) if i == vi);
             let selected = sel_row == Some(vi);
             if selected {
-                scene.fill_rect(rr, if results_focused { th.list_active_bg } else { th.list_inactive_bg });
+                scene.fill_rounded(hl, m.px(6.0), if results_focused { th.list_active_bg } else { th.list_inactive_bg });
                 if results_focused {
-                    scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                    scene.border(hl, 1.0, m.px(6.0), th.list_focus_outline);
                 }
             } else if hovered {
-                scene.fill_rect(rr, th.list_hover_bg);
+                scene.fill_rounded(hl, m.px(6.0), th.list_hover_bg);
             }
             self.hits.push((rr, Hit::Row(vi)));
             let fg = if selected && results_focused { th.list_active_fg } else { th.sidebar_fg };
@@ -1539,7 +1541,12 @@ impl SidebarView for SearchView {
                         th.icon_fg,
                     );
                     let name = cx.text().shape(&f.name, FontId::UI, m.ui, fg);
-                    let lx = base_x + twistie + m.px(4.0);
+                    // The file-type mark before the name.
+                    let mx = base_x + twistie + m.px(4.0);
+                    let s6 = m.px(6.0);
+                    let g = crate::filemark::group(&f.name, None);
+                    scene.fill_rounded(Rect::new(mx.round(), (yy + (row_h - s6) * 0.5).round(), s6, s6), m.px(2.0), th.file_marks[g.index()]);
+                    let lx = mx + s6 + m.px(8.0);
                     let clip = Rect::new(lx, yy, (act_left - lx - m.px(4.0)).max(0.0), row_h);
                     let nw = name.width();
                     labels.push((clip, name, Point::new(lx, yy)));

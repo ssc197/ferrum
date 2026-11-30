@@ -14,6 +14,7 @@ pub mod dialogs;
 pub mod docs;
 pub mod editor;
 pub mod explorer;
+pub mod filemark;
 pub mod host;
 pub mod fuzzy;
 pub mod icons;
