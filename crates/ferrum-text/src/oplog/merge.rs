@@ -91,11 +91,8 @@ struct WireRun {
 pub(crate) struct EventGraph {
     ops: VecDeque<WireRun>,
     first_index: u64,
-    /// replica -> (first seq, storage index) of its runs in the graph, ascending.
-    by_replica: HashMap<u64, Vec<(u64, u64)>>,
-    /// replica -> one past the highest seq ever stored (survives dropping: duplicates of
-    /// dropped ops are recognised).
-    hw: HashMap<u64, u64>,
+    /// Per replica: its runs in the graph and its high-water seq.
+    reps: Replicas,
     /// The graph frontier (sorted; may name the floor).
     frontier: Vec<OpId>,
     floor: Option<OpId>,
@@ -116,7 +113,7 @@ impl EventGraph {
 
     /// Storage index of the run containing unit `id`.
     fn find(&self, id: OpId) -> Option<u64> {
-        let v = self.by_replica.get(&id.replica.0)?;
+        let v = &self.reps.get(id.replica.0)?.runs;
         let k = v.partition_point(|&(s, _)| s <= id.seq);
         let (_, idx) = *v.get(k.checked_sub(1)?)?;
         let op = &self.run(idx).op;
@@ -148,7 +145,7 @@ impl EventGraph {
                     }
                     out.push(idx);
                 }
-                None if self.hw.get(&p.replica.0).is_some_and(|&h| p.seq < h) => {
+                None if self.hw(p.replica.0).is_some_and(|h| p.seq < h) => {
                     return Err(MergeError::Invalid("a parent is before the floor"));
                 }
                 None => return Err(MergeError::MissingParents(p)),
@@ -170,21 +167,24 @@ impl EventGraph {
         while self.crit.last().is_some_and(|&c| (c as i128) > m) {
             self.crit.pop();
         }
-        let mut ps: Vec<OpId> = op.parents.as_slice().to_vec();
-        ps.sort_unstable();
-        ps.dedup();
-        if ps == self.frontier {
+        let ps = op.parents.as_slice();
+        if same_set(ps, &self.frontier) {
             self.crit.push(n);
         }
         self.frontier.retain(|id| !ps.contains(id));
         self.frontier.push(op.last_id());
         self.frontier.sort_unstable();
         let r = op.id.replica.0;
-        self.by_replica.entry(r).or_default().push((op.id.seq, n));
-        let h = self.hw.entry(r).or_insert(0);
-        *h = (*h).max(op.id.seq + op.len);
+        let e = self.reps.get_or_insert(r);
+        e.runs.push((op.id.seq, n));
+        e.hw = e.hw.max(op.id.seq + op.len);
         self.text_bytes += op.text().len();
         self.ops.push_back(WireRun { op, pidx, delta });
+    }
+
+    /// One past the highest seq of `replica` ever stored.
+    fn hw(&self, replica: u64) -> Option<u64> {
+        self.reps.get(replica).map(|e| e.hw)
     }
 
     fn full_for(&self, op: &Op) -> bool {
@@ -239,6 +239,66 @@ impl EventGraph {
         }
         only_b.reverse();
         (only_a, only_b)
+    }
+}
+
+/// One replica's runs in the graph: (first seq, storage index), ascending, and one past
+/// its highest seq ever stored (kept when runs are dropped: duplicates of dropped ops are
+/// recognised).
+#[derive(Debug)]
+struct RepRuns {
+    replica: u64,
+    runs: Vec<(u64, u64)>,
+    hw: u64,
+}
+
+/// The replicas of a graph: few in practice (the participants), so a list scanned
+/// linearly behind a one-entry cache; a hash index once there are many (hostile input
+/// cannot make a lookup linear in the graph).
+#[derive(Debug, Default)]
+struct Replicas {
+    list: Vec<RepRuns>,
+    index: HashMap<u64, usize>,
+    last: std::sync::atomic::AtomicUsize,
+}
+
+const FEW_REPLICAS: usize = 16;
+
+impl Replicas {
+    fn slot(&self, replica: u64) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let l = self.last.load(Relaxed);
+        if self.list.get(l).is_some_and(|e| e.replica == replica) {
+            return Some(l);
+        }
+        let i = if self.list.len() <= FEW_REPLICAS { self.list.iter().position(|e| e.replica == replica) } else { self.index.get(&replica).copied() };
+        if let Some(i) = i {
+            self.last.store(i, Relaxed);
+        }
+        i
+    }
+
+    fn get(&self, replica: u64) -> Option<&RepRuns> {
+        self.slot(replica).map(|i| &self.list[i])
+    }
+
+    fn get_or_insert(&mut self, replica: u64) -> &mut RepRuns {
+        let i = match self.slot(replica) {
+            Some(i) => i,
+            None => {
+                self.list.push(RepRuns { replica, runs: Vec::new(), hw: 0 });
+                let i = self.list.len() - 1;
+                if self.list.len() > FEW_REPLICAS {
+                    if self.index.is_empty() {
+                        self.index = self.list.iter().enumerate().map(|(k, e)| (e.replica, k)).collect();
+                    } else {
+                        self.index.insert(replica, i);
+                    }
+                }
+                i
+            }
+        };
+        &mut self.list[i]
     }
 }
 
@@ -608,6 +668,8 @@ pub(crate) struct Merger {
     /// (replica, remote group) -> (local group, last use).
     groups: HashMap<(u64, GroupId), (GroupId, u64)>,
     clock: u64,
+    /// The last mapping used (consecutive ops of one remote action).
+    last_group: Option<((u64, GroupId), GroupId)>,
     /// A local op could not be fed to the walker (a bug): every later integration fails
     /// with it, so the caller resynchronises.
     failed: Option<MergeError>,
@@ -622,6 +684,7 @@ impl Merger {
             local: Vec::new(),
             groups: HashMap::new(),
             clock: 0,
+            last_group: None,
             failed: None,
         }
     }
@@ -639,7 +702,7 @@ impl Merger {
         let mut w = Walker::at_floor(floor_chars);
         for op in tail {
             m.check_remote(op, own)?;
-            if m.graph.find(op.id).is_some() || m.graph.hw.get(&op.id.replica.0).is_some_and(|&h| op.id.seq < h) {
+            if m.graph.find(op.id).is_some() || m.graph.hw(op.id.replica.0).is_some_and(|h| op.id.seq < h) {
                 return Err(MergeError::Invalid("a tail op is repeated"));
             }
             let pidx = m.graph.parent_indices(op)?;
@@ -723,7 +786,7 @@ impl Merger {
             let k = &self.graph.run(idx).op;
             return if k.id == op.id && k.len == op.len { Ok(None) } else { Err(MergeError::Invalid("an op overlaps a known op partly")) };
         }
-        if let Some(&h) = self.graph.hw.get(&op.id.replica.0)
+        if let Some(h) = self.graph.hw(op.id.replica.0)
             && op.id.seq < h
         {
             return if op.id.seq + op.len <= h { Ok(None) } else { Err(MergeError::Invalid("an op overlaps a known op partly")) };
@@ -734,10 +797,7 @@ impl Merger {
             return Err(MergeError::Window);
         }
         let idx = self.graph.end();
-        let mut ps: Vec<OpId> = op.parents.as_slice().to_vec();
-        ps.sort_unstable();
-        ps.dedup();
-        let pieces = if self.walker.is_none() && ps == self.graph.frontier {
+        let pieces = if self.walker.is_none() && same_set(op.parents.as_slice(), &self.graph.frontier) {
             // 4. Fast path: the op is in the coordinates of the document.
             match &op.kind {
                 OpKind::Insert { pos, .. } => {
@@ -799,19 +859,33 @@ impl Merger {
 
     /// The local group a remote `(replica, group)` maps to (fresh on first sight).
     pub fn map_group(&mut self, replica: ReplicaId, group: GroupId) -> GroupId {
+        let key = (replica.0, group);
+        if let Some((k, g)) = self.last_group
+            && k == key
+        {
+            return g;
+        }
         self.clock += 1;
         let t = self.clock;
-        if let Some(e) = self.groups.get_mut(&(replica.0, group)) {
-            e.1 = t;
-            return e.0;
-        }
-        if self.groups.len() >= GROUP_LRU
-            && let Some(old) = self.groups.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k)
-        {
-            self.groups.remove(&old);
-        }
-        let g = GroupId::fresh();
-        self.groups.insert((replica.0, group), (g, t));
+        let g = match self.groups.get_mut(&key) {
+            Some(e) => {
+                e.1 = t;
+                e.0
+            }
+            None => {
+                if self.groups.len() >= GROUP_LRU {
+                    // Forget the least recently used half at once (amortised O(1)).
+                    let mut ticks: Vec<u64> = self.groups.values().map(|v| v.1).collect();
+                    let mid = ticks.len() / 2;
+                    let (_, &mut cut, _) = ticks.select_nth_unstable(mid);
+                    self.groups.retain(|_, v| v.1 > cut);
+                }
+                let g = GroupId::fresh();
+                self.groups.insert(key, (g, t));
+                g
+            }
+        };
+        self.last_group = Some((key, g));
         g
     }
 
@@ -889,12 +963,9 @@ impl Merger {
             let r = self.graph.ops.pop_front().expect("run below the floor");
             self.graph.floor_chars = (self.graph.floor_chars as i64 + r.delta) as u64;
             self.graph.text_bytes -= r.op.text().len();
-            if let Some(v) = self.graph.by_replica.get_mut(&r.op.id.replica.0) {
-                v.retain(|&(_, i)| i >= first + n as u64);
-                if v.is_empty() {
-                    self.graph.by_replica.remove(&r.op.id.replica.0);
-                }
-            }
+        }
+        for e in &mut self.graph.reps.list {
+            e.runs.retain(|&(_, i)| i >= first + n as u64);
         }
         self.graph.first_index += n as u64;
         self.graph.floor = Some(floor);
@@ -944,6 +1015,17 @@ impl Merger {
         }
         Ok(())
     }
+}
+
+/// `a` (any order, maybe repeated) and `b` (sorted, distinct) hold the same ids.
+fn same_set(a: &[OpId], b: &[OpId]) -> bool {
+    if a.windows(2).all(|w| w[0] < w[1]) {
+        return a == b;
+    }
+    let mut v = a.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v == b
 }
 
 /// The change of the document's length the pieces of `op` cause.

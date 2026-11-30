@@ -525,3 +525,55 @@ fn replicas_converge_to_the_reference() {
 fn replicas_converge_soak() {
     model(seeds("FERRUM_MERGE_SOAK_SEEDS", 1_000_000), 1_000_000);
 }
+
+/// Real buffers: two (or three) replicas type words at the same place concurrently, one
+/// op per typed char, forward (caret after each char) or backward (caret staying before
+/// what was typed); after the exchange every replica holds every word whole.
+#[test]
+fn concurrent_words_never_interleave_in_buffers() {
+    let words = ["hello", "WORLD", "12345"];
+    for dirs in 0..8u32 {
+        for n in [2usize, 3] {
+            let base = "<>\n";
+            let (mut host, _hs) = sinked(base);
+            host.collab_begin().unwrap();
+            let mut guests: Vec<Buffer> = (1..n)
+                .map(|_| {
+                    let mut b = Buffer::from_str(base);
+                    b.collab_begin_from(None, base.chars().count() as u64, &[]).unwrap();
+                    b
+                })
+                .collect();
+            let mut outs: Vec<Vec<Op>> = vec![Vec::new(); n];
+            for (r, w) in words.iter().take(n).enumerate() {
+                let backward = dirs >> r & 1 == 1;
+                let b = if r == 0 { &mut host } else { &mut guests[r - 1] };
+                let chars: Vec<char> = w.chars().collect();
+                for k in 0..chars.len() {
+                    let (at, ch) = if backward { (1, chars[chars.len() - 1 - k]) } else { (1 + k, chars[k]) };
+                    b.edit(&[(at..at, ch.to_string())]);
+                    // One UI turn per char: one op each.
+                    if r > 0 {
+                        outs[r].extend(b.collab_take_local());
+                    } else {
+                        b.collab_index();
+                    }
+                }
+            }
+            // The host integrates every guest, then relays everything to every guest.
+            for out in outs.iter().skip(1) {
+                host.apply_remote(out).unwrap();
+            }
+            for (gi, g) in guests.iter_mut().enumerate() {
+                let rep = g.replica();
+                let ops: Vec<Op> = host.collab_ops_since(0).unwrap().into_iter().filter(|o| o.id.replica != rep).collect();
+                g.apply_remote(&ops).unwrap_or_else(|e| panic!("guest {gi}: {e}"));
+                assert_eq!(g.text(), host.text(), "directions {dirs:03b}");
+            }
+            let t = host.text();
+            for w in words.iter().take(n) {
+                assert!(t.contains(w), "directions {dirs:03b}, {n} replicas: {t:?} interleaves {w:?}");
+            }
+        }
+    }
+}
