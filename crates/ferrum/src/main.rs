@@ -141,6 +141,8 @@ fn main() {
         background: bg,
         maximized: win.maximized,
         dark_decorations: Some(dark),
+        // The full mark; 64 px is what X11 and Windows scale from.
+        icon: Some((64, 64, ferrum::brand::rasterize(ferrum::brand::Mark::Full, 64))),
         ..Default::default()
     };
     let start = StartOptions {

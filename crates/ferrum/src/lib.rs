@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod app;
+pub mod brand;
 pub mod clock;
 pub mod applog;
 pub mod commands;

@@ -58,6 +58,10 @@ pub struct WindowConfig {
     /// falls back to a light frame around a dark editor). Update it later with
     /// [`Cx::set_window_theme`].
     pub dark_decorations: Option<bool>,
+    /// Window icon as `(width, height, straight-alpha RGBA)`: X11 shows it in the title bar
+    /// and task switcher (`_NET_WM_ICON`), Windows in the title bar, taskbar and Alt-Tab.
+    /// Wayland ignores it and takes the desktop file's icon through `app_id`.
+    pub icon: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Default for WindowConfig {
@@ -74,6 +78,7 @@ impl Default for WindowConfig {
             text: TextConfig::default(),
             backend: Backend::Auto,
             dark_decorations: None,
+            icon: None,
         }
     }
 }
@@ -782,6 +787,12 @@ impl<A: AppHandler> Runner<A> {
             .with_visible(true);
         if let Some(m) = c.min_size {
             attrs = attrs.with_min_inner_size(winit::dpi::LogicalSize::new(m.w as f64, m.h as f64));
+        }
+        if let Some((w, h, rgba)) = &c.icon {
+            match winit::window::Icon::from_rgba(rgba.clone(), *w, *h) {
+                Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
+                Err(e) => log::warn!("window icon: {e}"),
+            }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {

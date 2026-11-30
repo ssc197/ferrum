@@ -70,25 +70,17 @@ StartupWMClass=ferrum
 Keywords=editor;code;programming;
 EOF
 
-# Icons: the PNG frames of the Windows icon (crates/ferrum/windows/ferrum.ico), same artwork.
+# Icons: the committed files generated from crates/ferrum/src/brand.rs
+# (`cargo run -p ferrum --example gen_icons`): one PNG per hicolor size and the scalable SVG.
 ICONS="$STAGE/icons"
-python3 -I - "$REPO/crates/ferrum/windows/ferrum.ico" "$ICONS" <<'PY'
-import os, struct, sys
-ico, out = sys.argv[1], sys.argv[2]
-d = open(ico, "rb").read()
-_, _, n = struct.unpack("<HHH", d[:6])
-for i in range(n):
-    w, h, _c, _r, _p, _b, size, off = struct.unpack("<BBBBHHII", d[6 + 16 * i:22 + 16 * i])
-    w = w or 256
-    h = h or 256
-    png = d[off:off + size]
-    if png[:4] != b"\x89PNG":
-        continue
-    p = os.path.join(out, f"{w}x{h}")
-    os.makedirs(p, exist_ok=True)
-    open(os.path.join(p, "ferrum.png"), "wb").write(png)
-PY
-ls "$ICONS" | grep -q . || { echo "no PNG frames found in ferrum.ico" >&2; exit 1; }
+for n in 16 24 32 48 64 128 256 512; do
+  src="$REPO/assets/brand/png/ferrum-$n.png"
+  [ -f "$src" ] || { echo "missing $src (run: cargo run -p ferrum --example gen_icons)" >&2; exit 1; }
+  mkdir -p "$ICONS/${n}x${n}"
+  cp "$src" "$ICONS/${n}x${n}/ferrum.png"
+done
+mkdir -p "$ICONS/scalable"
+cp "$REPO/assets/brand/ferrum.svg" "$ICONS/scalable/ferrum.svg"
 
 cat > "$STAGE/README.txt" <<EOF
 Ferrum $VERSION  (Linux x86_64)
@@ -127,7 +119,7 @@ SHARE="$PREFIX/share/ferrum"
 if [ "${1:-}" = "--uninstall" ]; then
   rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
   for d in "$HERE"/icons/*; do
-    [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png"
+    [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.svg"
   done
   rm -rf "$SHARE"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" 2>/dev/null || true
@@ -141,7 +133,9 @@ install -m 755 "$HERE/ferrum" "$BIN/ferrum"
 for d in "$HERE"/icons/*; do
   [ -d "$d" ] || continue
   mkdir -p "$ICONS/$(basename "$d")/apps"
-  install -m 644 "$d/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.png"
+  for f in "$d"/ferrum.png "$d"/ferrum.svg; do
+    [ -f "$f" ] && install -m 644 "$f" "$ICONS/$(basename "$d")/apps/$(basename "$f")"
+  done
 done
 # The Exec line names the installed binary by absolute path, so the menu entry works even when
 # ~/.local/bin is not on PATH.
@@ -151,7 +145,8 @@ chmod 644 "$APPS/ferrum.desktop"
 cat > "$SHARE/uninstall.sh" <<UN
 #!/bin/sh
 rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
-for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
+for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
+rm -f "$ICONS/scalable/apps/ferrum.svg"
 rm -rf "$SHARE"
 echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum were left alone)."
 UN
@@ -188,7 +183,9 @@ ln -s ../lib/ferrum/ferrum "$D/usr/bin/ferrum"
 install -m 644 "$STAGE/ferrum.desktop" "$D/usr/share/applications/ferrum.desktop"
 for s in "$ICONS"/*; do
   mkdir -p "$D/usr/share/icons/hicolor/$(basename "$s")/apps"
-  install -m 644 "$s/ferrum.png" "$D/usr/share/icons/hicolor/$(basename "$s")/apps/ferrum.png"
+  for f in "$s"/ferrum.png "$s"/ferrum.svg; do
+    [ -f "$f" ] && install -m 644 "$f" "$D/usr/share/icons/hicolor/$(basename "$s")/apps/$(basename "$f")"
+  done
 done
 install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"

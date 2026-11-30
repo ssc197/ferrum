@@ -142,10 +142,12 @@ impl Workbench {
         // ---- title bar with menus
         scene.fill_rect(l.titlebar, th.title_bg);
         scene.fill_rect(Rect::new(l.titlebar.x, l.titlebar.bottom() - 1.0, l.titlebar.w, 1.0), th.title_border);
-        let logo = Rect::new(l.titlebar.x + m.px(14.0), l.titlebar.y + (l.titlebar.h - m.px(16.0)) * 0.5, m.px(16.0), m.px(16.0));
-        scene.fill_rounded(logo, 3.0, th.activity_active_border);
-        let fl = cx.text().shape_line("F", FontId::UI, m.ui_small, &[(0..1, TextStyle::color(Color::WHITE).bold())]);
-        scene.draw_text_line(&fl, Point::new(logo.x + (logo.w - fl.width()) * 0.5, logo.y), logo.h);
+        // The mark as an exact-size image: sharp at every zoom and
+        // scale, the pixel-grid drawing when it is exactly 16 physical pixels. The 16 px box
+        // keeps today's title-bar layout.
+        let logo = Rect::new(l.titlebar.x + m.px(14.0), l.titlebar.y + ((l.titlebar.h - m.px(16.0)) * 0.5).round(), m.px(16.0), m.px(16.0));
+        let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
+        scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
         let mut x = logo.right() + m.px(10.0);
         for (i, t) in self.menu_titles.clone().iter().enumerate() {
             let lbl = cx.text().shape(t, FontId::UI, m.ui, th.title_fg);
