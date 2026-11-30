@@ -26,3 +26,10 @@ ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 ferrum-remote = { path = "../ferrum-remote" }
 ferrum-text = { path = "../ferrum-text" }
 ferrum-platform = { path = "../ferrum-platform" }
+# The gateway's `LocalShare` services (tree listings, watcher, finder, search) and the
+# ignore-file marking of listings, as `ferrum-server` does it.
+ferrum-workspace = { path = "../ferrum-workspace" }
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

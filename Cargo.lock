@@ -875,11 +875,14 @@ dependencies = [
  "ferrum-remote",
  "ferrum-remote-proto",
  "ferrum-text",
+ "ferrum-workspace",
  "getrandom 0.3.4",
  "globset",
+ "ignore",
  "log",
  "snow",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]
