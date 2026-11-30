@@ -382,6 +382,28 @@ impl Tree {
 
 /// Compute the revert of the runs with `in_set[i]`, given the current length in chars.
 pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<Result<Vec<Piece>, Vec<ConflictAt>>, RevertError> {
+    plan_with(log, in_set, current_chars, false)
+}
+
+/// [`plan`] in the **lenient** mode of an undo in a shared buffer,
+/// 5.10), which never reports a conflict. Where the strict mode would:
+///
+/// * a later op outside the set deleted a char the set inserted: that char is already
+///   gone and is skipped;
+/// * a later op inserted strictly inside text the set inserted: the foreign chars stay,
+///   the set's chars on both sides are removed;
+/// * a later op inserted at a bare deletion point of the set: the restored text goes
+///   before the foreign chars.
+///
+/// With no later foreign ops the result is the strict one (the plain inverse).
+pub(crate) fn plan_lenient(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<Vec<Piece>, RevertError> {
+    match plan_with(log, in_set, current_chars, true)? {
+        Ok(p) => Ok(p),
+        Err(_) => unreachable!("the lenient mode reports no conflicts"),
+    }
+}
+
+fn plan_with(log: &OpLog, in_set: &[bool], current_chars: u64, lenient: bool) -> Result<Result<Vec<Piece>, Vec<ConflictAt>>, RevertError> {
     let Some(first) = in_set.iter().position(|&x| x) else { return Err(RevertError::NotFound) };
     // Replaying needs every op since `first`: a compaction that dropped one of them (the
     // log keeps a bounded window of history) puts the set out of reach.
@@ -401,6 +423,7 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
     let mut conflict_runs: Vec<u32> = Vec::new();
     let mut compact_at = 64usize;
     let mut ids: Vec<u32> = Vec::new();
+    let mut seg_buf = Vec::new();
     for (i, r) in log.runs.iter().enumerate().skip(first) {
         if tree.n.len() > compact_at {
             let mut spans = tree.to_vec();
@@ -410,7 +433,10 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
         }
         let member = in_set[i];
         let run = i as u32;
-        if member && r.kind != RunKind::Ins && !log.has_text(run) {
+        // A member delete's text is needed only to restore what it deleted. Lenient: only
+        // when that text comes back (below): an undo's own deletes remove the set's chars,
+        // which leave nothing to restore, and keep no text once committed.
+        if member && r.kind != RunKind::Ins && !lenient && !log.has_text(run) {
             return Err(RevertError::Evicted);
         }
         let n = r.len as u64;
@@ -426,24 +452,55 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
                 let left = lt != NIL && tree.n[lt as usize].s.visible && tree.n[lt as usize].s.set_ins;
                 let right = rt != NIL && tree.n[rt as usize].s.visible && tree.n[rt as usize].s.set_ins;
                 if left && right {
-                    mark(&mut tree, lt, &mut conflict_runs, run);
-                    mark(&mut tree, rt, &mut conflict_runs, run);
+                    // Lenient: the foreign chars stay between the set's (both removed).
+                    if !lenient {
+                        mark(&mut tree, lt, &mut conflict_runs, run);
+                        mark(&mut tree, rt, &mut conflict_runs, run);
+                    }
                 } else if tree.tombs(g) > 0 {
                     if right {
                         before_gap = true;
-                    } else if !left {
+                    } else if !left && !lenient {
+                        // (Lenient: the foreign chars go after the gap, so the restored
+                        // text goes before them.)
                         let k = tree.first_tomb(g);
                         mark(&mut tree, k, &mut conflict_runs, run);
                     }
                 }
             }
-            let mut sp = Span::pre(n);
-            if member {
+            let t = if member {
+                let mut sp = Span::pre(n);
                 sp.set_ins = true;
                 sp.ins_run = run;
                 sp.ins_unit = 0;
-            }
-            let t = tree.node(sp);
+                tree.node(sp)
+            } else if lenient && r.origin.kind != OriginKind::Edit {
+                // Lenient: a local op that restores text (an undo of a later delete) gives
+                // back the set's own chars where their attribution says so; they are the
+                // set's chars again. (Echo runs are attributed to their remote author.)
+                log.segs(run, &mut seg_buf);
+                let mut t = NIL;
+                let mut off = 0u64;
+                for sg in &seg_buf {
+                    let mut sp = Span::pre(sg.chars);
+                    if sg.run != super::attr::BASE && in_set.get(sg.run as usize).copied().unwrap_or(false) {
+                        sp.set_ins = true;
+                        sp.ins_run = run;
+                        sp.ins_unit = off as u32;
+                    }
+                    off += sg.chars;
+                    let x = tree.node(sp);
+                    t = tree.merge(t, x);
+                }
+                if off != n {
+                    // (Attribution always covers the run; keep the rest plain if not.)
+                    let x = tree.node(Span::pre(n - off.min(n)));
+                    t = tree.merge(t, x);
+                }
+                t
+            } else {
+                tree.node(Span::pre(n))
+            };
             tree.root = if before_gap {
                 let x = tree.merge(g, rest);
                 let x = tree.merge(t, x);
@@ -462,7 +519,8 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
             for &k in &ids {
                 let sp = tree.n[k as usize].s;
                 if !member {
-                    if sp.visible && sp.set_ins {
+                    // Lenient: a char of the set deleted by someone else is already gone.
+                    if sp.visible && sp.set_ins && !lenient {
                         mark(&mut tree, k, &mut conflict_runs, run);
                     }
                     if sp.visible {
@@ -524,6 +582,9 @@ pub(crate) fn plan(log: &OpLog, in_set: &[bool], current_chars: u64) -> Result<R
             }
             cur += s.chars;
         } else if s.is_tomb() {
+            if !log.has_text(s.del_run) {
+                return Err(RevertError::Evicted);
+            }
             match pieces.last_mut() {
                 Some(Piece::Insert { at, chars, run, off }) if *at == cur && *run == s.del_run && *off + *chars == s.del_off => {
                     *chars += s.chars;

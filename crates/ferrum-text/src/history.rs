@@ -13,7 +13,7 @@
 //! between; `Other` never merges except inside an explicit transaction.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,24 @@ impl Sels {
     }
 }
 
+/// Per node, for undo / redo in a shared buffer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Aux {
+    /// Log runs of the inverse ops of the node's last undo in a shared buffer (`None`:
+    /// redone since; empty: the undo changed nothing). A redo reverts them.
+    pub undone: Option<Range<u32>>,
+    /// Inverse ops of the node (undo / redo in a shared buffer) whose text is a copy of
+    /// pieces of its runs: the node keeps that text (counted in its `text`), because a
+    /// later undo or redo may restore from it.
+    pub extra: Vec<u32>,
+}
+
+impl Aux {
+    fn runs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.undone.clone().unwrap_or(0..0).chain(self.extra.iter().copied())
+    }
+}
+
 /// Budget bytes of one op run record of a transaction (the log keeps it alive for it).
 const RUN_BYTES: usize = std::mem::size_of::<crate::oplog::log::Run>();
 
@@ -148,6 +166,9 @@ pub(crate) struct History {
     leaves: BinaryHeap<Reverse<(u64, u64)>>,
     /// (node, old mru, old visit) while an atomic hold is open.
     pub journal: Vec<(u64, u64, u64)>,
+    /// What undo and redo in a shared buffer remember per node;
+    /// empty for a buffer that was never shared (the nodes themselves are unchanged).
+    pub aux: HashMap<u64, Aux>,
     pub journal_on: bool,
 }
 
@@ -188,6 +209,7 @@ impl History {
             leaves: BinaryHeap::new(),
             journal: Vec::new(),
             journal_on: false,
+            aux: HashMap::new(),
         };
         let b = h.node(0).cost();
         h.node_mut(0).bytes = b;
@@ -458,8 +480,49 @@ impl History {
         }
     }
 
-    /// Remove an off-path leaf. Returns (state id dropped, runs whose text to release).
-    fn remove_leaf(&mut self, id: u64) -> (u64, Range<u32>) {
+    /// Every log run whose text node `id` keeps: its own, and in a shared buffer its last
+    /// undo's and its extra ones.
+    pub fn for_each_held(&self, id: u64, mut f: impl FnMut(u32)) {
+        for r in self.node(id).runs.clone() {
+            f(r);
+        }
+        if let Some(a) = self.aux.get(&id) {
+            a.runs().for_each(f);
+        }
+    }
+
+    /// The runs of node `id`'s last undo in a shared buffer.
+    pub fn undone(&self, id: u64) -> Option<Range<u32>> {
+        self.aux.get(&id).and_then(|a| a.undone.clone())
+    }
+
+    pub fn set_undone(&mut self, id: u64, v: Option<Range<u32>>) {
+        match v {
+            Some(r) => self.aux.entry(id).or_default().undone = Some(r),
+            None => {
+                if let Some(a) = self.aux.get_mut(&id) {
+                    a.undone = None;
+                    if a.extra.is_empty() {
+                        self.aux.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn push_extra(&mut self, id: u64, run: u32) {
+        self.aux.entry(id).or_default().extra.push(run);
+    }
+
+    /// Node `id` is gone: the runs of its `Aux` whose text to release.
+    fn take_aux(&mut self, id: u64) -> Vec<u32> {
+        self.aux.remove(&id).map(|a| a.runs().collect()).unwrap_or_default()
+    }
+
+    /// Remove an off-path leaf. Returns (state id dropped, runs whose text to release:
+    /// the node's own, and the ones its `Aux` held).
+    fn remove_leaf(&mut self, id: u64) -> (u64, Range<u32>, Vec<u32>) {
+        let held = self.take_aux(id);
         let n = self.node(id).clone();
         self.detach(id);
         if n.parent != NO_NODE && self.node(n.parent).mru == id {
@@ -473,13 +536,13 @@ impl History {
             self.push_leaf(v, n.parent);
         }
         self.compact_leaves();
-        (n.state, n.runs)
+        (n.state, n.runs, held)
     }
 
     /// One eviction step while over budget: the least recently visited off-path leaf,
     /// else the oldest transaction on the path (its parent state becomes unreachable).
     /// The current transaction is always kept. Returns (state dropped, runs to release).
-    pub fn evict_one(&mut self) -> Option<(u64, Range<u32>)> {
+    pub fn evict_one(&mut self) -> Option<(u64, Range<u32>, Vec<u32>)> {
         while let Some(Reverse((v, id))) = self.leaves.pop() {
             if self.is_evictable(v, id) {
                 return Some(self.remove_leaf(id));
@@ -496,6 +559,7 @@ impl History {
         self.bytes -= rb;
         self.alive -= 1;
         self.nodes[root as usize] = None;
+        let held = self.take_aux(child);
         let runs = {
             let c = self.node_mut(child);
             c.parent = NO_NODE;
@@ -511,7 +575,7 @@ impl History {
         self.bytes = self.bytes - old + nb;
         self.root = child;
         self.compact_leaves();
-        Some((dropped, runs))
+        Some((dropped, runs, held))
     }
 
     /// Recompute the budget bytes of node `id`.
@@ -538,6 +602,8 @@ impl History {
             self.bytes -= n.bytes;
             self.alive -= 1;
             self.nodes[id as usize] = None;
+            // (A restore removes these nodes: it releases the runs since its checkpoint.)
+            self.aux.remove(&id);
             if n.parent != NO_NODE && self.get(n.parent).is_some() && self.is_leaf(n.parent) && !self.node(n.parent).on_path {
                 let v = self.node(n.parent).visit;
                 self.push_leaf(v, n.parent);
@@ -610,6 +676,42 @@ impl History {
             let start = lower[n.runs.start as usize];
             debug_assert_eq!(lower[n.runs.end as usize] - start, len, "a live node lost runs");
             n.runs = start..start + len;
+        }
+        for a in self.aux.values_mut() {
+            if let Some(u) = a.undone.clone() {
+                let len = u.end - u.start;
+                let start = lower[u.start as usize];
+                debug_assert_eq!(lower[u.end as usize] - start, len, "a node lost the runs of its undo");
+                a.undone = Some(start..start + len);
+            }
+            for r in &mut a.extra {
+                *r = lower[*r as usize];
+            }
+        }
+    }
+
+    /// Forget the runs at or after log index `from` (dropped by a restore); `bytes(r)` is
+    /// the text a dropped extra run held.
+    pub fn forget_runs_from(&mut self, from: u32, bytes: &dyn Fn(u32) -> usize) {
+        if self.aux.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self.aux.keys().copied().collect();
+        for id in ids {
+            let Some(a) = self.aux.get_mut(&id) else { continue };
+            if a.undone.as_ref().is_some_and(|u| u.end > from || u.start >= from) {
+                a.undone = None;
+            }
+            let gone: usize = a.extra.iter().filter(|&&r| r >= from).map(|&r| bytes(r)).sum();
+            a.extra.retain(|&r| r < from);
+            if a.undone.is_none() && a.extra.is_empty() {
+                self.aux.remove(&id);
+            }
+            if gone > 0 && self.get(id).is_some() {
+                let n = self.node_mut(id);
+                n.text = n.text.saturating_sub(gone);
+                self.recost(id);
+            }
         }
     }
 
