@@ -9,6 +9,7 @@
 //! re-publish, caret mapping), [`jail`] (virtual paths, exclusions; the link check behind a
 
 pub mod invite;
+pub mod jail;
 pub mod keys;
 pub mod net;
 
