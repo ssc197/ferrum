@@ -776,6 +776,37 @@ fn hit(wb: &Workbench, pos: Point) -> Option<Hover> {
     None
 }
 
+/// The tooltip of the nav item under `pos`: a chat row's full title, then
+/// "<agent> · <project or No project> · <date and time>" and "N messages"; the row's
+/// `···` button and the header plus are named.
+pub fn tooltip_at(wb: &mut Workbench, pos: Point) -> Option<(Rect, String)> {
+    let h = hit(wb, pos)?;
+    let rect_of = |wb: &Workbench, it: Item| wb.am.nav.geo.lines.iter().find(|(i, _, _)| *i == it).map(|(_, r, b)| (*r, *b));
+    match h {
+        Hover::Row(si, ri) => {
+            let r = wb.am.nav.sections.get(si)?.rows.get(ri)?.clone();
+            let (rect, _) = rect_of(wb, Item::Row(si, ri))?;
+            let root = super::scratch::root().ok();
+            let project = if is_scratch_key(&r.folder, root.as_deref()) { "No project".to_string() } else { folder_name(&r.folder) };
+            let (_, when) = crate::agent::history::when(wb, r.updated_ms);
+            let mut t = format!("{}\n{} \u{b7} {project}", r.title, agent_label(wb, &r.agent));
+            if !when.is_empty() {
+                t.push_str(&format!(" \u{b7} {when}"));
+            }
+            if let Some(n) = r.messages {
+                t.push_str(&format!("\n{n} message{}", if n == 1 { "" } else { "s" }));
+            }
+            Some((rect, t))
+        }
+        Hover::More(si, ri) => rect_of(wb, Item::Row(si, ri)).map(|(_, b)| (b, "More actions".to_string())),
+        Hover::HeaderPlus(si) => {
+            let name = wb.am.nav.sections.get(si)?.title.clone();
+            rect_of(wb, Item::Header(si)).map(|(_, b)| (b, format!("New chat in {name}")))
+        }
+        _ => None,
+    }
+}
+
 /// Pointer events over the nav (the workbench routes them here in Agent Mode). Returns:
 /// used.
 pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {

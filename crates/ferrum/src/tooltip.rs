@@ -237,6 +237,10 @@ impl Workbench {
             let r = self.status.rect_of(&it.id)?;
             return Some(Target::new(r, it.tooltip.clone(), Place::Above));
         }
+        // Agent Mode's chat list
+        if self.mode == crate::agent_mode::WindowMode::Agent && l.sidebar.contains(pos) {
+            return crate::agent_mode::nav::tooltip_at(self, pos).map(|(r, t)| Target::new(r, t, Place::Right));
+        }
         if let Some((r, h)) = self.hits.hit_rect(pos) {
             match h {
                 Hit::Activity(i) => {
@@ -280,6 +284,11 @@ impl Workbench {
                     let n = crate::agent_mode::unsaved_count(self);
                     if n > 0 {
                         t.push_str(&format!("\n{n} unsaved file{} in the editor", if n == 1 { "" } else { "s" }));
+                    }
+                    // terminals keep running hidden
+                    let terms = crate::terminal::running_count(self);
+                    if terms > 0 {
+                        t.push_str(&format!("\n{terms} terminal{} running", if terms == 1 { "" } else { "s" }));
                     }
                     return Some(Target::new(r, t, Place::Below));
                 }
