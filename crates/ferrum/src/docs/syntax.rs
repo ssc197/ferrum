@@ -250,4 +250,29 @@ fn worker(
         generation.fetch_add(1, Ordering::AcqRel);
         waker();
     }
+    // The handle is gone (document closed or parked): free the tree here and give the
+    // pages back. A tree is freed into this thread's malloc arena, which glibc does not
+    // shrink by itself: without the trim a parked document kept most of its tree's RSS.
+    for _ in 0..50 {
+        if Arc::strong_count(&shared) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(shared);
+    trim_heap();
+}
+
+/// Return free heap pages of every malloc arena to the OS (glibc; a no-op elsewhere).
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        // SAFETY: glibc's malloc_trim takes no pointers and may be called from any thread.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }
