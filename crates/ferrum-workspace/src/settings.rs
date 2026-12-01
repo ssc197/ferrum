@@ -169,7 +169,28 @@ pub fn default_settings() -> Value {
         "window.zoomLevel": 0,
         "terminal.integrated.shell.linux": null,
         "terminal.integrated.fontSize": 13.5,
-        "terminal.integrated.defaultProfile.linux": null
+        "terminal.integrated.defaultProfile.linux": null,
+        // Defaults of settings read elsewhere with these same fallbacks, listed so the
+        // Settings editor (settings_schema.rs) can show them.
+        "workbench.layoutControl.enabled": true,
+        "editor.smoothScrolling": true,
+        "editor.guides.indentation": true,
+        "editor.quickSuggestions": true,
+        "ferrum.journal.enabled": true,
+        "terminal.integrated.fontFamily": "",
+        "terminal.integrated.scrollback": 1000,
+        "terminal.integrated.cursorStyle": "block",
+        "terminal.integrated.cursorBlinking": false,
+        "terminal.integrated.copyOnSelection": false,
+        // User layer only (read by `agent::settings` and `collab::setting`, which never
+        // look at these defaults).
+        "ferrum.agent.enabled": true,
+        "ferrum.agent.follow": "off",
+        "ferrum.agent.claude.defaultMode": "ask",
+        "ferrum.agent.codex.defaultMode": "ask",
+        "ferrum.agent.claude.allowPersistentRules": false,
+        "ferrum.agent.handoff.confirm": true,
+        "ferrum.collab.userName": ""
     })
 }
 
@@ -618,6 +639,32 @@ impl Settings {
     }
 
     fn set_layer(&mut self, workspace: bool, key: &str, value: Value) -> Result<()> {
+        self.write_layer(workspace, key, Some(value))
+    }
+
+    /// Reset a user setting (the Settings editor's Reset Setting): remove `key` from
+    /// `settings.json`, in place, so comments and formatting survive. Every spelling of the
+    /// key path goes (`"a.b": 1` and `{"a": {"b": 1}}`); when that cannot be done by cutting
+    /// out a top-level member, the file is rewritten as pretty JSON after a `.bak` copy,
+    /// never when it has comments. Nothing is written when the key is not there.
+    pub fn remove_user(&mut self, key: &str) -> Result<()> {
+        self.write_layer(false, key, None)
+    }
+
+    /// Same for the workspace file; errors if there is no workspace.
+    pub fn remove_workspace(&mut self, key: &str) -> Result<()> {
+        anyhow::ensure!(self.workspace_path.is_some(), "no workspace folder");
+        self.write_layer(true, key, None)
+    }
+
+    /// The workspace layer as read, before the trust restriction (what the file says: the
+    /// Settings editor's Workspace scope shows it, marked when Restricted Mode ignores it).
+    pub fn workspace_layer_raw(&self) -> &Map<String, Value> {
+        &self.workspace
+    }
+
+    /// Set (`Some`) or remove (`None`) `key` in one layer's file.
+    fn write_layer(&mut self, workspace: bool, key: &str, value: Option<Value>) -> Result<()> {
         // Never mutate a stale in-memory copy: pick up external edits first.
         self.reload();
         let idx = usize::from(workspace);
@@ -626,21 +673,34 @@ impl Settings {
         } else {
             self.user_path.clone()
         };
+        let verb = if value.is_some() { "saving" } else { "resetting" };
         if let Some(e) = &self.layer_err[idx] {
             anyhow::bail!(
-                "not saving setting {key:?}: {} has errors and would be overwritten; fix the file first ({e})",
+                "not {verb} setting {key:?}: {} has errors and would be overwritten; fix the file first ({e})",
                 path.display()
             );
         }
         let mut new_map = if workspace { self.workspace.clone() } else { self.user.clone() };
-        new_map.insert(key.to_string(), value.clone());
+        match &value {
+            Some(v) => {
+                new_map.insert(key.to_string(), v.clone());
+            }
+            None => {
+                if !remove_path(&mut new_map, key) {
+                    return Ok(());
+                }
+            }
+        }
         let policy = if workspace { workspace_policy(&path) } else { ReadPolicy::config() };
         let existing = crate::safe_read::read_optional(&path, &policy).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
         let expected = Value::Object(new_map.clone());
         let edited = existing
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .and_then(|t| edit_jsonc_key(t, key, &value))
+            .and_then(|t| match &value {
+                Some(v) => edit_jsonc_key(t, key, v),
+                None => remove_jsonc_key(t, key),
+            })
             // Safety net: the edited text must parse to exactly the expected map.
             .filter(|t| parse_jsonc(t).ok().as_ref() == Some(&expected));
         let text = match (edited, &existing) {
@@ -648,7 +708,7 @@ impl Settings {
             (None, Some(old)) if !old.trim().is_empty() => {
                 if has_comments(old) {
                     anyhow::bail!(
-                        "not saving setting {key:?}: could not edit {} in place and a rewrite would drop its comments",
+                        "not {verb} setting {key:?}: could not edit {} in place and a rewrite would drop its comments",
                         path.display()
                     );
                 }
@@ -670,6 +730,19 @@ impl Settings {
         self.recompute_workspace();
         Ok(())
     }
+}
+
+/// Remove every spelling of the key path `key` from `map` (a flat member, and the member
+/// inside any object whose key is a dotted prefix of it). True if something was removed.
+fn remove_path(map: &mut Map<String, Value>, key: &str) -> bool {
+    let mut removed = map.remove(key).is_some();
+    let prefixes: Vec<String> = map.keys().filter(|k| key.len() > k.len() && key.starts_with(k.as_str()) && key.as_bytes()[k.len()] == b'.').cloned().collect();
+    for k in prefixes {
+        if let Some(Value::Object(inner)) = map.get_mut(&k) {
+            removed |= remove_path(inner, &key[k.len() + 1..]);
+        }
+    }
+    removed
 }
 
 // ---- minimal JSONC-preserving editing --------------------------------------------
@@ -870,6 +943,94 @@ fn edit_jsonc_key(text: &str, key: &str, value: &Value) -> Option<String> {
             out.push_str(&text[p..]);
         }
     }
+    Some(out)
+}
+
+/// Remove the top-level member `key` from `text`, touching nothing else: its line goes
+/// when it had one of its own (with a comment at the end of that line), comments elsewhere
+/// stay; when it was the last member, the comma before it goes (a trailing comma after it
+/// goes with it). Returns `None` if the text is not shaped as expected or has no such
+/// member.
+fn remove_jsonc_key(text: &str, key: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let open = skip_ws_comments(b, bom);
+    if b.get(open) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut members: Vec<Member> = Vec::new();
+    loop {
+        i = skip_ws_comments(b, i);
+        match *b.get(i)? {
+            b'}' => break,
+            b',' => i += 1,
+            b'"' => {
+                let ke = scan_string(b, i)?;
+                let k: String = serde_json::from_str(&text[i..ke]).ok()?;
+                let mut j = skip_ws_comments(b, ke);
+                if b.get(j) != Some(&b':') {
+                    return None;
+                }
+                j = skip_ws_comments(b, j + 1);
+                let ve = scan_value(b, j)?;
+                members.push(Member { key: k, key_start: i, val_start: j, val_end: ve });
+                i = ve;
+            }
+            _ => return None,
+        }
+    }
+    let idx = members.iter().rposition(|m| m.key == key)?;
+    let m = &members[idx];
+    let is_last = idx + 1 == members.len();
+    // End of the cut: the member, its comma, and the rest of its line when that is only
+    // whitespace and a line comment.
+    let mut end = m.val_end;
+    let mut j = end;
+    while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+        j += 1;
+    }
+    let had_comma = b.get(j) == Some(&b',');
+    if had_comma {
+        end = j + 1;
+    }
+    let mut k = end;
+    while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+        k += 1;
+    }
+    if b.get(k) == Some(&b'/') && b.get(k + 1) == Some(&b'/') {
+        while k < b.len() && b[k] != b'\n' && b[k] != b'\r' {
+            k += 1;
+        }
+    }
+    let line_start = text[..m.key_start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let own_line_start = text[line_start..m.key_start].chars().all(|c| c == ' ' || c == '\t');
+    let rest_is_eol = matches!(b.get(k), Some(b'\n') | Some(b'\r'));
+    let mut start = m.key_start;
+    if own_line_start && rest_is_eol {
+        start = line_start;
+        end = k;
+        if b.get(end) == Some(&b'\r') {
+            end += 1;
+        }
+        if b.get(end) == Some(&b'\n') {
+            end += 1;
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    if is_last && !had_comma && idx > 0 {
+        // The comma after the previous member goes.
+        let prev = &members[idx - 1];
+        let c = skip_ws_comments(b, prev.val_end);
+        if b.get(c) != Some(&b',') {
+            return None;
+        }
+        out.push_str(&text[..c]);
+        out.push_str(&text[c + 1..start]);
+    } else {
+        out.push_str(&text[..start]);
+    }
+    out.push_str(&text[end..]);
     Some(out)
 }
 
@@ -1258,5 +1419,124 @@ mod tests {
         let s = Settings::load(root.join("none.json"), Some(&ws));
         assert_eq!(s.tab_size(), 4);
         assert!(s.last_error.as_deref().is_some_and(|e| e.contains("outside")), "{:?}", s.last_error);
+    }
+
+    // ----: Reset Setting (`remove_user` / `remove_workspace`)
+
+    #[test]
+    fn remove_user_keeps_comments_and_formatting() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("settings.json");
+        let src = "// my settings\n{\n    // size\n    \"editor.fontSize\": 12, // inline\n    \"files.exclude\": { \"a\": true },\n    \"editor.tabSize\": 2 // last\n}\n";
+        fs::write(&user, src).unwrap();
+        let mut s = Settings::load(user.clone(), None);
+        s.remove_user("files.exclude").unwrap();
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(t, "// my settings\n{\n    // size\n    \"editor.fontSize\": 12, // inline\n    \"editor.tabSize\": 2 // last\n}\n");
+        assert!(s.user_layer().get("files.exclude").is_none());
+        // The last member: the comma before it goes, the comments stay.
+        s.remove_user("editor.tabSize").unwrap();
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(parse_jsonc(&t).unwrap(), json!({"editor.fontSize": 12}));
+        assert!(t.contains("// my settings") && t.contains("// size") && t.contains("// inline"), "{t}");
+        assert!(!t.contains("12,"), "{t}");
+        // The only member.
+        s.remove_user("editor.fontSize").unwrap();
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(parse_jsonc(&t).unwrap(), json!({}));
+        assert!(t.contains("// my settings"), "{t}");
+        assert_eq!(s.font_size(), 13.5, "back to the default");
+        assert!(!d.path().join("settings.json.bak").exists());
+    }
+
+    #[test]
+    fn remove_user_with_trailing_commas_and_absent_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("settings.json");
+        fs::write(&user, "{\n  \"a\": 1,\n  \"b\": [1, 2,],\n  \"c\": true,\n}\n").unwrap();
+        let mut s = Settings::load(user.clone(), None);
+        s.remove_user("c").unwrap();
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(parse_jsonc(&t).unwrap(), json!({"a": 1, "b": [1, 2]}));
+        s.remove_user("a").unwrap();
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(t, "{\n  \"b\": [1, 2,],\n}\n");
+        // A key that is not there: nothing is written.
+        let before = fs::read_to_string(&user).unwrap();
+        s.remove_user("not.there").unwrap();
+        assert_eq!(fs::read_to_string(&user).unwrap(), before);
+        // A missing file stays missing.
+        let other = d.path().join("none.json");
+        let mut s = Settings::load(other.clone(), None);
+        s.remove_user("editor.fontSize").unwrap();
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn remove_of_a_nested_spelling_falls_back_to_a_rewrite() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("settings.json");
+        // `editor.fontSize` spelled nested: no top-level member to cut out.
+        let src = "{\n  \"editor\": { \"fontSize\": 20, \"tabSize\": 3 },\n  \"a\": 1\n}\n";
+        fs::write(&user, src).unwrap();
+        let mut s = Settings::load(user.clone(), None);
+        assert_eq!(s.font_size(), 20.0);
+        s.remove_user("editor.fontSize").unwrap();
+        assert_eq!(s.font_size(), 13.5);
+        assert_eq!(s.tab_size(), 3);
+        let t = fs::read_to_string(&user).unwrap();
+        assert_eq!(parse_jsonc(&t).unwrap(), json!({"editor": {"tabSize": 3}, "a": 1}));
+        assert_eq!(fs::read_to_string(d.path().join("settings.json.bak")).unwrap(), src, "the old file is kept");
+        // With comments the rewrite would drop them: refused, the file is untouched.
+        let src = "{\n  // keep me\n  \"editor\": { \"fontSize\": 20 }\n}\n";
+        fs::write(&user, src).unwrap();
+        let mut s = Settings::load(user.clone(), None);
+        let e = s.remove_user("editor.fontSize").unwrap_err();
+        assert!(format!("{e:#}").contains("comments"), "{e:#}");
+        assert_eq!(fs::read_to_string(&user).unwrap(), src);
+        assert_eq!(s.font_size(), 20.0);
+    }
+
+    #[test]
+    fn remove_refuses_a_file_with_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("settings.json");
+        fs::write(&user, "{ \"a\": 1, broken").unwrap();
+        let mut s = Settings::load(user.clone(), None);
+        assert!(s.remove_user("a").is_err());
+        assert_eq!(fs::read_to_string(&user).unwrap(), "{ \"a\": 1, broken");
+    }
+
+    #[test]
+    fn remove_workspace_edits_the_folder_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = ferrum_platform::paths::canonicalize(d.path()).unwrap();
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".vscode")).unwrap();
+        fs::write(ws.join(".vscode/settings.json"), "{\n  // tabs\n  \"editor.tabSize\": 8,\n  \"editor.fontSize\": 15\n}\n").unwrap();
+        let mut s = Settings::load(root.join("user.json"), Some(&ws));
+        assert_eq!(s.tab_size(), 8);
+        s.remove_workspace("editor.tabSize").unwrap();
+        assert_eq!(s.tab_size(), 4);
+        let t = fs::read_to_string(ws.join(".vscode/settings.json")).unwrap();
+        assert_eq!(t, "{\n  // tabs\n  \"editor.fontSize\": 15\n}\n");
+        assert!(s.workspace_layer().get("editor.tabSize").is_none());
+        let mut none = Settings::load(root.join("user.json"), None);
+        assert!(none.remove_workspace("editor.tabSize").is_err(), "no workspace folder");
+    }
+
+    /// The raw workspace layer (what the file says, before the trust restriction).
+    #[test]
+    fn workspace_layer_raw_ignores_the_restriction() {
+        let d = tempfile::tempdir().unwrap();
+        let root = ferrum_platform::paths::canonicalize(d.path()).unwrap();
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".vscode")).unwrap();
+        fs::write(ws.join(".vscode/settings.json"), r#"{"editor.formatOnSave": true, "editor.tabSize": 3}"#).unwrap();
+        let mut s = Settings::load(root.join("user.json"), Some(&ws));
+        s.set_workspace_restriction(Some(|k: &str| k == "editor.formatOnSave"));
+        assert!(s.workspace_layer().get("editor.formatOnSave").is_none());
+        assert_eq!(s.workspace_layer_raw().get("editor.formatOnSave"), Some(&json!(true)));
+        assert_eq!(s.workspace_layer_raw().get("editor.tabSize"), Some(&json!(3)));
     }
 }
