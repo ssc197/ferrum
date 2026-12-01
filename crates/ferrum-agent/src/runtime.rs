@@ -314,8 +314,8 @@ pub struct SessionState {
     pub config_options: Vec<crate::protocol::ConfigOption>,
     /// The agent's title for the session (`session_info_update`).
     pub title: Option<String>,
-    /// Slash commands / skills the agent advertises: (name, description, argument hint).
-    pub commands: Vec<(String, String, String)>,
+    /// Slash commands / skills the agent advertises (untrusted text).
+    pub commands: Vec<crate::protocol::AgentCommand>,
     /// MCP servers the agent reports: (name, status, error) (bridges only; no polling).
     pub mcp_status: Vec<(String, String, String)>,
     /// Document versions the agent knows (last read or own write), for stale-write checks.

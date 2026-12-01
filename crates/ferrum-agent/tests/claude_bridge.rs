@@ -844,7 +844,7 @@ fn mcp_servers_are_passed_in_a_private_file_and_reported_live() {
     let st: Vec<(&str, &str)> = s.mcp_status.iter().map(|(n, s, _)| (n.as_str(), s.as_str())).collect();
     assert!(st.contains(&("memory", "connected")) && st.contains(&("will-fail", "failed")), "{st:?}");
     // the slash commands come with their descriptions
-    assert!(s.commands.iter().any(|(n, d, _)| n == "review" && d.contains("Review")), "{:?}", s.commands);
+    assert!(s.commands.iter().any(|c| c.name == "review" && c.description.contains("Review")), "{:?}", s.commands);
     // no servers: no --mcp-config at all (strict = none)
     cell.set(None);
     let _inline = h.session_for(Purpose::InlineEdit);
@@ -908,4 +908,62 @@ fn launch_settings_file_and_live_changes() {
         std::thread::yield_now();
     }
     assert!(!path.exists(), "the launch file is removed");
+}
+
+// ---------------------------------------------------------------------- slash commands
+
+impl H {
+    fn command(&mut self, sid: &str, name: &str) -> Result<Value, String> {
+        let req = self.rt.ext_request(ferrum_agent::slash::COMMAND_METHOD, json!({ "sessionId": sid, "command": name }));
+        match self.until("command answer", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::ExtDone { req: r, .. } if *r == req.0)) {
+            RuntimeEvent::ExtDone { result, .. } => result,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `/usage` and `/status` are Claude Code's own control requests (`get_usage`
+/// with `skip_behaviors`, `get_status`), answered as cards; nothing is sent as a prompt; the
+/// account rows of `/status` never leave the bridge.
+#[test]
+fn slash_usage_and_status_are_control_requests_answered_as_cards() {
+    let mut h = start(json!({}), |_| {});
+    let sid = h.session();
+    let usage = h.command(&sid, "usage").expect("usage answered");
+    let card = ferrum_agent::slash::Card::from_json(&usage);
+    let j = card.to_json().to_string();
+    assert!(j.contains("Max") && j.contains("12% used") && j.contains("68% used") && j.contains("2026-12-01 10:29 UTC"), "{j}");
+    assert!(h.cli_got(|l| l.pointer("/request/subtype") == Some(&json!("get_usage")) && l.pointer("/request/skip_behaviors") == Some(&json!(true))));
+    let status = h.command(&sid, "status").expect("status answered").to_string();
+    assert!(status.contains("0.0.0-fake") && status.contains("fake-model"), "{status}");
+    assert!(!status.contains("example.invalid") && !status.contains("Fake Org"), "the account stays out: {status}");
+    // nothing went to the model: no user message, no turn
+    assert!(!h.cli_log().iter().filter_map(|l| l.get("in")).any(|l| l.get("type") == Some(&json!("user"))), "no prompt was sent");
+    assert!(h.rt.turns().is_empty());
+}
+
+#[test]
+fn slash_usage_error_and_unknown_command_are_errors_not_prompts() {
+    let mut h = start(json!({"usage": "error"}), |_| {});
+    let sid = h.session();
+    let e = h.command(&sid, "usage").unwrap_err();
+    assert!(e.contains("not supported"), "{e}");
+    let e = h.command(&sid, "doctor").unwrap_err();
+    assert!(e.contains("doctor"), "{e}");
+    let e = h.command("no-such-session", "usage").unwrap_err();
+    assert!(e.contains("session"), "{e}");
+    assert!(h.rt.turns().is_empty());
+}
+
+/// The commands of Claude Code's `initialize` reach the session with their kind: the CLI's
+/// own (`builtin`) as commands, everything else as skills.
+#[test]
+fn slash_reported_commands_carry_their_kind() {
+    let mut h = start(json!({"commands": [{"name": "compact", "description": "Free up context", "argumentHint": "<instructions>", "builtin": true}, {"name": "pdf", "description": "Fill PDF forms (user)"}, {"name": "release", "description": "Ship it (project)"}]}), |_| {});
+    let sid = h.session();
+    let c = h.rt.session(&sid).unwrap().commands.clone();
+    let get = |n: &str| c.iter().find(|x| x.name == n).cloned().unwrap_or_else(|| panic!("{n} in {c:?}"));
+    assert!(!get("compact").skill && get("compact").hint == "<instructions>");
+    assert!(get("pdf").skill && !get("pdf").project);
+    assert!(get("release").skill && get("release").project);
 }
