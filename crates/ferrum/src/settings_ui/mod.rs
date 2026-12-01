@@ -194,7 +194,7 @@ impl SettingsEditor {
         }
     }
 
-    fn set_query(&mut self, q: &str) {
+    pub(crate) fn set_query(&mut self, q: &str) {
         self.search.set_text(q.to_string());
         self.search.end(false);
         self.query_changed();
@@ -910,7 +910,7 @@ pub fn dump(wb: &mut Workbench) -> Value {
 }
 
 impl SettingsEditor {
-    fn dump(&self, wb: &Workbench) -> Value {
+    pub(crate) fn dump(&self, wb: &Workbench) -> Value {
         let rect = |r: Rect| json!([r.x, r.y, r.w, r.h]);
         let l = self.listing(wb);
         let keys = l.keys();

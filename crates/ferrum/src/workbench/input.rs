@@ -383,6 +383,10 @@ impl Workbench {
             cx.request_redraw();
             return;
         }
+        // 1b. The first-run page takes every input.
+        if self.am.first_run.is_some() && crate::agent_mode::firstrun::event(self, ev, cx) {
+            return;
+        }
         // 2. Menus.
         if self.handle_menus(ev, cx) {
             cx.request_redraw();
@@ -416,6 +420,9 @@ impl Workbench {
                     // The shell owns every chord except the skip-shell commands.
                     let allow = crate::terminal::skip_shell_filter(self);
                     self.keymap.resolve_filtered(&self.chord, ks, &ctx, &allow)
+                } else if self.mode == crate::agent_mode::WindowMode::Agent {
+                    // Only commands flagged for Agent Mode answer keys.
+                    crate::agent_mode::commands::resolve(self, &self.chord, ks, &ctx)
                 } else {
                     self.keymap.resolve(&self.chord, ks, &ctx)
                 };
@@ -536,6 +543,7 @@ impl Workbench {
                 super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, rect));
                 cx.request_redraw();
             }
+            Focus::Aux if crate::agent_mode::pages::on_page(self) => crate::agent_mode::pages::key(self, ev, cx),
             Focus::Aux => {
                 let i = self.aux.active;
                 let rect = self.layout.aux_content;
@@ -747,7 +755,9 @@ impl Workbench {
             && !matches!(key, Key::Char('a' | 'c' | 'v' | 'x' | 'z' | 'y' | 'n' | 'p') if !mods.shift)
         {
             let ctx = self.context();
-            if let Resolution::Command(c, args) = self.keymap.resolve(&[], ferrum_gfx::Keystroke::new(*key, *mods), &ctx) {
+            let ks = ferrum_gfx::Keystroke::new(*key, *mods);
+            let r = if self.mode == crate::agent_mode::WindowMode::Agent { crate::agent_mode::commands::resolve(self, &[], ks, &ctx) } else { self.keymap.resolve(&[], ks, &ctx) };
+            if let Resolution::Command(c, args) = r {
                 self.run_command(cx, &c, &args);
                 return true;
             }
@@ -1002,6 +1012,18 @@ impl Workbench {
                     Some(Hit::TitleOpenInEditor) => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleNavToggle) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, "workbench.action.toggleSidebarVisibility", &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleNewChat) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, crate::agent_mode::nav::NEW_CHAT, &Value::Null);
                         cx.request_redraw();
                         return;
                     }
@@ -1290,7 +1312,7 @@ impl Workbench {
             let i = self.panel.active;
             super::views::with_panel(self, i, |v, wb| v.event(wb, ev, cx, l.panel_content));
         }
-        if l.aux.contains(pos) || (matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) && l.aux.w > 0.0) {
+        if (l.aux.contains(pos) || (matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) && l.aux.w > 0.0)) && !crate::agent_mode::pages::pointer(self, ev, cx) {
             let i = self.aux.active;
             super::views::with_aux(self, i, |v, wb| v.event(wb, ev, cx, l.aux_content));
         }

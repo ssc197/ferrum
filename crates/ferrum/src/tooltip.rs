@@ -237,6 +237,10 @@ impl Workbench {
             let r = self.status.rect_of(&it.id)?;
             return Some(Target::new(r, it.tooltip.clone(), Place::Above));
         }
+        // Agent Mode's chat list
+        if self.mode == crate::agent_mode::WindowMode::Agent && l.sidebar.contains(pos) {
+            return crate::agent_mode::nav::tooltip_at(self, pos).map(|(r, t)| Target::new(r, t, Place::Right));
+        }
         if let Some((r, h)) = self.hits.hit_rect(pos) {
             match h {
                 Hit::Activity(i) => {
@@ -270,11 +274,21 @@ impl Workbench {
                 }
                 Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
                 Hit::TitleAvatars => return Some(Target::new(r, crate::collab::ui::avatars_tooltip(self), Place::Below)),
+                Hit::TitleNavToggle => {
+                    let t = if self.am.nav.visible && self.layout.sidebar.w > 0.0 { "Hide chat list" } else { "Show chat list" };
+                    return Some(Target::new(r, self.tip_with_key(t, "workbench.action.toggleSidebarVisibility"), Place::Below));
+                }
+                Hit::TitleNewChat => return Some(Target::new(r, self.tip_with_key("New chat", crate::agent_mode::nav::NEW_CHAT), Place::Below)),
                 Hit::TitleOpenInEditor => {
                     let mut t = self.tip_with_key("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR);
                     let n = crate::agent_mode::unsaved_count(self);
                     if n > 0 {
                         t.push_str(&format!("\n{n} unsaved file{} in the editor", if n == 1 { "" } else { "s" }));
+                    }
+                    // terminals keep running hidden
+                    let terms = crate::terminal::running_count(self);
+                    if terms > 0 {
+                        t.push_str(&format!("\n{terms} terminal{} running", if terms == 1 { "" } else { "s" }));
                     }
                     return Some(Target::new(r, t, Place::Below));
                 }

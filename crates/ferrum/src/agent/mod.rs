@@ -1092,8 +1092,9 @@ pub fn flag_turn(wb: &mut Workbench, conn: &str, turn: TurnId, note: String) {
 
 /// Is the chat on screen?
 pub fn chat_visible(wb: &Workbench) -> bool {
-    // Agent Mode: not while the side pane is on screen instead of it (a narrow window)
-    wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID) && !crate::agent_mode::pane::replaces_centre(wb)
+    // Agent Mode: not on a page, nor while the side pane is on screen instead of it (a
+    // narrow window)
+    wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID) && !crate::agent_mode::pages::on_page(wb) && !crate::agent_mode::pane::replaces_centre(wb)
 }
 
 /// How many requests that arrived while the chat was hidden still wait for the user (the
@@ -1129,6 +1130,8 @@ pub fn clear_attention(wb: &mut Workbench) {
 
 /// Open the chat (and focus its input).
 pub fn open_chat(wb: &mut Workbench, cx: &mut Cx) {
+    // Agent Mode: the chat replaces a page in the centre.
+    wb.am.pages.page = crate::agent_mode::pages::AgentPage::Chat;
     if let Some(i) = wb.aux.index_of(VIEW_ID) {
         wb.aux.active = i;
     }

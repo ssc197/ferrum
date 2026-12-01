@@ -68,14 +68,51 @@ pub fn placement(wb: &Workbench) -> serde_json::Value {
     })
 }
 
-/// The title text: the window title without the product name.
-pub fn title_text(wb: &Workbench) -> String {
+/// The title text: the chat's title, or "New chat".
+pub fn title_text(wb: &mut Workbench) -> String {
+    super::nav::current_title(wb).unwrap_or_else(|| "New chat".into())
+}
+
+/// The project's name for messages: the folder (with its host), or "No project".
+pub fn project_name(wb: &Workbench) -> String {
     let folder = wb.workspace.as_ref().and_then(|w| w.root.file_name());
     match folder {
+        Some(_) if wb.trust.scratch => "No project".into(),
         Some(f) if wb.host.is_remote() => format!("{f} [{}]", wb.host.label()),
         Some(f) => f,
-        None => "Chat".into(),
+        None => "No project".into(),
     }
+}
+
+/// The OS window title in Agent Mode: `<chat title> — <project> — Ferrum`.
+pub fn os_title(wb: &mut Workbench) -> String {
+    let t = title_text(wb);
+    format!("{t} \u{2014} {} \u{2014} Ferrum", project_name(wb))
+}
+
+/// The title bar's left buttons: the nav toggle (26 × 26 at x 44) and, while the nav
+/// is hidden, New chat 8 px after it.
+pub fn left_buttons(wb: &Workbench) -> (Rect, Option<Rect>) {
+    let m = wb.m;
+    let t = wb.layout.titlebar;
+    let b = m.px(26.0);
+    let y = (t.y + (t.h - b) * 0.5).round();
+    let toggle = Rect::new(t.x + m.px(44.0), y, b, b);
+    let new_chat = (!wb.am.nav.visible || wb.layout.sidebar.w <= 0.0).then(|| Rect::new(toggle.right() + m.px(8.0), y, b, b));
+    (toggle, new_chat)
+}
+
+/// Agent Mode's title-bar controls in keyboard order (F6).
+pub fn title_controls(wb: &Workbench) -> Vec<(Rect, Hit)> {
+    let (toggle, new_chat) = left_buttons(wb);
+    let mut v = vec![(toggle, Hit::TitleNavToggle)];
+    if let Some(n) = new_chat {
+        v.push((n, Hit::TitleNewChat));
+    }
+    if let Some(o) = wb.layout_open_in_editor() {
+        v.push((o, Hit::TitleOpenInEditor));
+    }
+    v
 }
 
 impl Workbench {
@@ -134,8 +171,26 @@ impl Workbench {
             }
             self.hits.push(r, Hit::TitleOpenInEditor);
         }
+        // the nav toggle and (nav hidden) New chat
+        let (toggle, new_chat) = left_buttons(self);
+        let nav_shown = self.am.nav.visible && self.layout.sidebar.w > 0.0;
+        for (r, hit, icon) in [(Some(toggle), Hit::TitleNavToggle, Icon::LayoutSidebarLeft(nav_shown)), (new_chat, Hit::TitleNewChat, Icon::Add)] {
+            let Some(r) = r else { continue };
+            let hovered = self.hover == Some(hit);
+            if hovered {
+                scene.fill_rounded(r, m.px(6.0), toolbar_hover(th));
+            }
+            let isz = m.px(15.0);
+            icons::draw(scene, icon, Rect::new(r.x + ((r.w - isz) * 0.5).round(), r.y + ((r.h - isz) * 0.5).round(), isz, isz), if hovered { th.fg } else { th.icon_subtle });
+            self.hits.push(r, hit);
+        }
         let title = title_text(self);
-        let free_l = logo.right() + m.px(12.0);
+        let os = os_title(self);
+        if os != self.window_title {
+            self.window_title = os.clone();
+            cx.set_title(&os);
+        }
+        let free_l = new_chat.unwrap_or(toggle).right() + m.px(12.0);
         let free_r = button.map_or(t.right(), |r| r.x) - m.px(12.0);
         if free_r > free_l {
             let tl = crate::view_kit::ellipsize(cx, &title, FontId::UI, m.ui, free_r - free_l, th.title_fg);

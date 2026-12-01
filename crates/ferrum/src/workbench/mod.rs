@@ -476,6 +476,9 @@ pub enum Hit {
     TitleChat,
     /// Agent Mode's title bar: "Open in editor".
     TitleOpenInEditor,
+    /// Agent Mode's title bar: the nav toggle and New chat (shown while the nav is hidden).
+    TitleNavToggle,
+    TitleNewChat,
     /// The title bar's Share button.
     TitleShare,
     /// The title bar's avatar stack.
@@ -794,6 +797,9 @@ impl Workbench {
         // background searches of huge documents (the find widget) wake this window
         crate::editor::find::set_waker(waker.clone());
         let settings = crate::trust::load_settings(None, true);
+        // The window's mode: the flags, then the kind of start, then
+        // the user's `ferrum.startupMode`; "ask" paints the first-run page first.
+        let startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref());
         let theme_name = settings.color_theme();
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
         let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
@@ -930,7 +936,7 @@ impl Workbench {
             agent: Default::default(),
             watch_unavailable_told: false,
             folding: Default::default(),
-            mode: start.mode.unwrap_or_default(),
+            mode: startup.mode(),
             am: Default::default(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
@@ -948,14 +954,18 @@ impl Workbench {
         crate::agent_mode::register(&mut wb);
         wb.apply_settings(cx);
         wb.load_ui_state_global();
-        if wb.mode == crate::agent_mode::WindowMode::Agent {
+        if startup == crate::agent_mode::firstrun::Startup::Ask {
+            // The first-run page: nothing is opened and nothing starts until the answer.
+            wb.am.first_run = Some(crate::agent_mode::firstrun::FirstRun { deferred: true, ..Default::default() });
+        } else if wb.mode == crate::agent_mode::WindowMode::Agent {
             crate::agent_mode::start(&mut wb, cx);
         } else {
             wb.open_start_paths(cx);
         }
         // Leftover journals of an earlier session (a crash): found off the UI thread. In
-        // Agent Mode deferred to the first Open in Editor
-        if wb.mode == crate::agent_mode::WindowMode::Ide {
+        // Agent Mode deferred to the first Open in Editor (nothing is deleted by not
+        // scanning); on the first-run page deferred to the answer.
+        if wb.mode == crate::agent_mode::WindowMode::Ide && wb.am.first_run.is_none() {
             crate::agent_mode::start_journal_scan(&mut wb);
         }
         wb.update_builtin_status();
@@ -1285,6 +1295,11 @@ impl Workbench {
             // (Handled: refused with its message.)
             return true;
         }
+        if from == crate::commands::Provenance::User && crate::agent_mode::commands::gate(self, cx, id, args) {
+            // Agent Mode: refused with a notice, or shown as a page.
+            cx.request_redraw();
+            return true;
+        }
         let Some(c) = self.commands.get(id) else {
             log::warn!("command not found: {id}");
             self.notify(Level::Warning, &format!("command '{id}' not found"));
@@ -1380,12 +1395,14 @@ impl Workbench {
             {
                 v.context_keys(pf, &mut k);
             }
-            let af = self.focus == Focus::Aux && self.aux.visible;
+            // (Agent Mode: a page in the centre has the keyboard, not the chat behind it.)
+            let af = self.focus == Focus::Aux && self.aux.visible && !crate::agent_mode::pages::on_page(self);
             if let Some(Some(v)) = self.aux.views.get(self.aux.active)
                 && self.aux.visible
             {
                 v.context_keys(af, &mut k);
             }
+            crate::agent_mode::pages::context_keys(self, &mut k);
         }
         k.set("auxiliaryBarVisible", self.aux.visible);
         k.set("auxiliaryBarFocus", !blocked && self.focus == Focus::Aux && self.aux.visible);

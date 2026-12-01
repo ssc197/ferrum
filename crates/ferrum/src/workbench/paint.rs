@@ -217,6 +217,11 @@ impl Workbench {
             self.window_theme_dark = Some(th.dark);
             cx.set_window_theme(th.dark);
         }
+        // The first-run page instead of the workbench.
+        if crate::agent_mode::firstrun::shown(self) {
+            crate::agent_mode::firstrun::paint(self, scene, cx, &th);
+            return;
+        }
         let l = self.layout.clone();
         let radius = m.px(PANEL_RADIUS);
 
@@ -348,7 +353,9 @@ impl Workbench {
 
         // ---- secondary side bar (Chat)
         let ca0 = cpu();
-        if l.aux.w > 0.0 {
+        if l.aux.w > 0.0 && agent && crate::agent_mode::pages::paint(self, scene, cx, &th, l.aux) {
+            // a page in the centre; the chat behind it is not laid out
+        } else if l.aux.w > 0.0 {
             // Agent Mode: the centre is Hearth, so the composer and cards read as raised
             // surfaces
             crate::view_kit::panel(scene, l.aux, if agent { th.editor_bg } else { th.sidebar_bg });
@@ -484,6 +491,9 @@ impl Workbench {
     /// (`workbench.layoutControl.enabled`, default true) Toggle Primary Side Bar, Toggle
     /// Panel, Toggle Secondary Side Bar: 22 px buttons 10 px apart, 12 px from the edge.
     pub fn title_controls(&self) -> Vec<(Rect, Hit)> {
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            return crate::agent_mode::layout::title_controls(self);
+        }
         let m = self.m;
         let t = self.layout.titlebar;
         if t.w <= 0.0 {

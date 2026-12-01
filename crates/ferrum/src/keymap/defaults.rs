@@ -230,7 +230,10 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+alt+e", "ferrum.mode.agent", "!ferrumAgentMode"),
     ("ctrl+l", "workbench.action.chat.newChat", "chatFocus"),
     ("ctrl+i", "inlineChat.start", "editorFocus && inlineChatHasProvider && !editorReadonly && !inlineChatVisible"),
-    // ---- Agent Mode's chat list
+    // ---- Agent Mode's chat list. `ctrl+k` is a single key in
+    // Agent Mode: its filter lets a key bound under `ferrumAgentMode` beat the IDE's
+    // `ctrl+k` chords (`agent_mode::commands::resolve`).
+    ("ctrl+k", "ferrum.agentMode.search", "ferrumAgentMode"),
     ("ctrl+n", "ferrum.agentMode.newChat", "ferrumAgentMode"),
     ("ctrl+shift+n", "ferrum.agentMode.newChatNoProject", "ferrumAgentMode"),
     ("ctrl+tab", "ferrum.agentMode.nextChat", "ferrumAgentMode"),

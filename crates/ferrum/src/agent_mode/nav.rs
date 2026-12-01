@@ -407,6 +407,15 @@ pub(crate) fn current(wb: &Workbench) -> Option<(String, String, String)> {
     Some((key, a, i))
 }
 
+/// The title of the chat on screen (the user's rename, else the index title), if it is in
+/// the index.
+pub fn current_title(wb: &mut Workbench) -> Option<String> {
+    let (f, a, i) = current(wb)?;
+    let e = crate::agent::history::index(wb).entries.iter().find(|e| e.folder == f && e.agent == a && e.id == i)?;
+    let t = e.renamed.as_deref().filter(|t| !t.is_empty()).unwrap_or(&e.title);
+    (!t.is_empty()).then(|| ferrum_agent::policy::reveal(t))
+}
+
 fn is_current(cur: &Option<(String, String, String)>, r: &Row) -> bool {
     cur.as_ref().is_some_and(|(f, a, i)| *f == r.folder && *a == r.agent && *i == r.id)
 }
@@ -538,8 +547,12 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
 
     // Projects, Customize
     let waiting = customize_waiting(wb);
-    for (p, rect, icon, text) in [(Part::Projects, geo.projects, Icon::Folder, "Projects"), (Part::Customize, geo.customize, Icon::Customize, "Customize")] {
-        nav_row(scene, cx, wb, th, rect, icon, text, hover == Some(Hover::Part(p)), kb && part == p);
+    let page = super::pages::page(wb);
+    for (p, rect, icon, text, pg) in [
+        (Part::Projects, geo.projects, Icon::Folder, "Projects", super::pages::AgentPage::Projects),
+        (Part::Customize, geo.customize, Icon::Customize, "Customize", super::pages::AgentPage::Customize),
+    ] {
+        nav_row(scene, cx, wb, th, rect, icon, text, hover == Some(Hover::Part(p)), kb && part == p, page == pg);
         if p == Part::Customize && waiting {
             let d = m.px(7.0);
             scene.fill_rounded(Rect::new(rect.right() - m.px(10.0) - d, rect.y + ((rect.h - d) * 0.5).round(), d, d), d * 0.5, th.state_warning);
@@ -569,7 +582,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
     // Settings, pinned to the bottom
     let st = geo.settings;
     scene.fill_rect(Rect::new(st.x, st.y - m.px(7.0), st.w, 1.0), th.panel_divider);
-    nav_row(scene, cx, wb, th, st, Icon::Gear, "Settings", hover == Some(Hover::Part(Part::Settings)), kb && part == Part::Settings);
+    nav_row(scene, cx, wb, th, st, Icon::Gear, "Settings", hover == Some(Hover::Part(Part::Settings)), kb && part == Part::Settings, page == super::pages::AgentPage::Settings);
 
     scene.pop_clip();
     crate::view_kit::panel_finish(scene, r, m.px(crate::workbench::paint::PANEL_RADIUS), th.frame_bg, th.panel_outline);
@@ -577,14 +590,17 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn nav_row(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, th: &UiTheme, r: Rect, icon: Icon, text: &str, hover: bool, ring: bool) {
+fn nav_row(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, th: &UiTheme, r: Rect, icon: Icon, text: &str, hover: bool, ring: bool, active: bool) {
     let m = wb.m;
-    if hover {
+    // the row of the page on screen
+    if active {
+        scene.fill_rounded(r, m.px(6.0), th.surface_active);
+    } else if hover {
         scene.fill_rounded(r, m.px(6.0), th.list_hover_bg);
     }
     let isz = m.px(16.0);
     icons::draw(scene, icon, Rect::new(r.x + m.px(10.0), r.y + ((r.h - isz) * 0.5).round(), isz, isz), th.icon_subtle);
-    let l = cx.text().shape(text, FontId::UI, m.ui, th.sidebar_fg);
+    let l = cx.text().shape(text, FontId::UI, m.ui, if active { th.text_strong } else { th.sidebar_fg });
     scene.draw_text_line(&l, Point::new(r.x + m.px(36.0), r.y), r.h);
     if ring {
         crate::view_kit::focus_ring(scene, th, &m, r, m.px(6.0));
@@ -592,7 +608,8 @@ fn nav_row(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, th: &UiTheme, r: Rect
 }
 
 /// A routine waits for approval or a Connections card waits: the
-/// routines keep no such state yet, so the dot comes with the Customize page.
+/// routines keep no "waits for approval" state yet and Connections has not shipped, so no
+/// dot is shown.
 fn customize_waiting(wb: &Workbench) -> bool {
     let _ = wb;
     false
@@ -757,6 +774,37 @@ fn hit(wb: &Workbench, pos: Point) -> Option<Hover> {
         });
     }
     None
+}
+
+/// The tooltip of the nav item under `pos`: a chat row's full title, then
+/// "<agent> · <project or No project> · <date and time>" and "N messages"; the row's
+/// `···` button and the header plus are named.
+pub fn tooltip_at(wb: &mut Workbench, pos: Point) -> Option<(Rect, String)> {
+    let h = hit(wb, pos)?;
+    let rect_of = |wb: &Workbench, it: Item| wb.am.nav.geo.lines.iter().find(|(i, _, _)| *i == it).map(|(_, r, b)| (*r, *b));
+    match h {
+        Hover::Row(si, ri) => {
+            let r = wb.am.nav.sections.get(si)?.rows.get(ri)?.clone();
+            let (rect, _) = rect_of(wb, Item::Row(si, ri))?;
+            let root = super::scratch::root().ok();
+            let project = if is_scratch_key(&r.folder, root.as_deref()) { "No project".to_string() } else { folder_name(&r.folder) };
+            let (_, when) = crate::agent::history::when(wb, r.updated_ms);
+            let mut t = format!("{}\n{} \u{b7} {project}", r.title, agent_label(wb, &r.agent));
+            if !when.is_empty() {
+                t.push_str(&format!(" \u{b7} {when}"));
+            }
+            if let Some(n) = r.messages {
+                t.push_str(&format!("\n{n} message{}", if n == 1 { "" } else { "s" }));
+            }
+            Some((rect, t))
+        }
+        Hover::More(si, ri) => rect_of(wb, Item::Row(si, ri)).map(|(_, b)| (b, "More actions".to_string())),
+        Hover::HeaderPlus(si) => {
+            let name = wb.am.nav.sections.get(si)?.title.clone();
+            rect_of(wb, Item::Header(si)).map(|(_, b)| (b, format!("New chat in {name}")))
+        }
+        _ => None,
+    }
 }
 
 /// Pointer events over the nav (the workbench routes them here in Agent Mode). Returns:
@@ -1056,8 +1104,8 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
         }
         Part::Search => set_part(wb, Part::Search),
         Part::Projects => projects_pick(wb),
-        Part::Customize => show_customize(wb, cx),
-        Part::Settings => settings_pick(wb),
+        Part::Customize => super::pages::show(wb, cx, super::pages::AgentPage::Customize),
+        Part::Settings => super::pages::show(wb, cx, super::pages::AgentPage::Settings),
         Part::Group => set_group(wb, if wb.am.nav.group_by == GroupBy::Day { GroupBy::Project } else { GroupBy::Day }),
         Part::List => {}
     }
@@ -1086,33 +1134,6 @@ pub(crate) fn projects_pick(wb: &mut Workbench) {
             if let Some(f) = id.strip_prefix("folder:") {
                 new_chat_in(wb, cx, f);
             }
-        }
-    });
-}
-
-/// Customize: the Agent Customizations view in the editor window.
-fn show_customize(wb: &mut Workbench, cx: &mut Cx) {
-    super::open_in_editor(wb, cx, None);
-    if let Some(i) = wb.sidebar.index_of(crate::agent::customize::VIEW_ID) {
-        wb.sidebar.active = i;
-        wb.focus_sidebar(cx);
-    }
-}
-
-/// Settings: a Quick Pick of the settings Agent Mode uses.
-fn settings_pick(wb: &mut Workbench) {
-    use crate::quick_input::QuickItem;
-    let items = vec![
-        QuickItem { label: "Colour theme...".into(), id: "workbench.action.selectTheme".into(), ..Default::default() },
-        QuickItem { label: "Open settings.json in the editor".into(), id: "json".into(), ..Default::default() },
-    ];
-    crate::quick_input::open_pick(wb, "Settings", items, |wb, cx, it| {
-        if it.id == "json" {
-            super::open_in_editor(wb, cx, None);
-            wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
-        } else {
-            let id = it.id.clone();
-            wb.run_command(cx, &id, &Value::Null);
         }
     });
 }
@@ -1189,7 +1210,7 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
         return;
     }
     let agent = crate::agent::history::agent_name(wb, &wb.agent.selected.clone());
-    let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::title_text(wb) };
+    let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::project_name(wb) };
     let detail = match &target {
         Target::Folder(p) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
         Target::NoProject => "Starting a chat without a project stops it. Open a new window to keep both.".to_string(),
@@ -1353,8 +1374,8 @@ pub fn register(wb: &mut Workbench) {
     c.register(Command::new("ferrum.agentMode.nextChat", "Next Chat", |wb, cx, _| step_chat(wb, cx, true)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.previousChat", "Previous Chat", |wb, cx, _| step_chat(wb, cx, false)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.showProjects", "Show Projects", |wb, _cx, _| projects_pick(wb)).category("Ferrum"));
-    c.register(Command::new("ferrum.agentMode.showCustomize", "Show Customize", |wb, cx, _| show_customize(wb, cx)).category("Ferrum"));
-    c.register(Command::new("ferrum.agentMode.showSettings", "Show Settings", |wb, _cx, _| settings_pick(wb)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showCustomize", "Show Customize", |wb, cx, _| super::pages::show(wb, cx, super::pages::AgentPage::Customize)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showSettings", "Show Settings", |wb, cx, _| super::pages::show(wb, cx, super::pages::AgentPage::Settings)).category("Ferrum"));
     c.register(
         Command::new("ferrum.agentMode.pinChat", "Pin or Unpin Chat", |wb, _cx, _| {
             let Some((f, a, i)) = current(wb) else { return };
