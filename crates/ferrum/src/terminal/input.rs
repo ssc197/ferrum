@@ -8,7 +8,7 @@ use crate::workbench::Workbench;
 use ferrum_gfx::{Cx, Event, Key, Modifiers, MouseButton, Point, Rect};
 use ferrum_term::{MouseEvent, MouseKind, SearchDirection, SelectionKind, TermKey, TermMods};
 
-/// Opens `uri` with `xdg-open` on a worker thread. Only `http` / `https` links are allowed
+/// Opens `uri` with the platform's opener on a worker thread. Only `http` / `https` links are allowed
 /// (`mailto:` is refused: query parameters such as `attach=` make mail clients attach
 /// local files).
 /// The status text of a hovered link (an OSC 8 link names its real target).
@@ -21,25 +21,16 @@ pub fn link_text(info: &ferrum_term::LinkInfo) -> String {
 }
 
 pub fn open_uri(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    let ok = ["http://", "https://"].iter().any(|s| lower.starts_with(s))
-        && !uri.chars().any(|c| c.is_control() || c.is_whitespace());
-    if !ok {
+    // the platform's opener (xdg-open, open, ShellExecuteW), on this machine also in a remote
+    // window; checked first so the answer is synchronous, launched on a worker
+    // (ShellExecute can take a while)
+    if ferrum_platform::open::validate_url(uri).is_err() {
         return false;
     }
     let uri = uri.to_string();
     std::thread::spawn(move || {
-        match std::process::Command::new("xdg-open")
-            .arg(&uri)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(mut c) => {
-                let _ = c.wait();
-            }
-            Err(e) => log::warn!("xdg-open failed: {e}"),
+        if let Err(e) = ferrum_platform::open::open_url(&uri) {
+            log::warn!("opening {uri} failed: {e}");
         }
     });
     true

@@ -1,9 +1,11 @@
 //! Open a folder or a web URL with the operating system.
 //!
-//! Untrusted strings never reach a shell: Unix runs `xdg-open <arg>` directly (no shell);
-//! Windows calls `ShellExecuteW("open", ...)` with an absolute directory path or a URL that
-//! passed [`validate_url`] — never `cmd /c start`, whose parser treats `&`, `|` and `^` as
-//! commands.
+//! Untrusted strings never reach a shell: Linux runs `xdg-open <arg>` and macOS `open <arg>`
+//! directly (no shell, one argument); Windows calls `ShellExecuteW("open", ...)` with an
+//! absolute directory path or a URL that passed [`validate_url`] — never `cmd /c start`,
+//! whose parser treats `&`, `|` and `^` as commands. [`launch_for`] is the choice, per
+//! platform, so it is tested on every platform. A remote window opens links here, on the
+//! machine the window runs on (the call never goes to the remote host).
 
 use std::io;
 use std::path::Path;
@@ -23,6 +25,45 @@ pub fn validate_url(url: &str) -> Result<&str, String> {
         return Err(format!("the link has no host: `{url}`"));
     }
     Ok(url)
+}
+
+/// A platform's way to hand `target` to the default handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// Run `program` with exactly these arguments (no shell).
+    Exec { program: &'static str, args: Vec<std::ffi::OsString> },
+    /// `ShellExecuteW(NULL, verb, file, NULL, NULL, SW_SHOWNORMAL)`.
+    ShellExecute { verb: &'static str, file: std::ffi::OsString },
+}
+
+/// The operating systems [`launch_for`] knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+/// How `os` opens `target` (an already validated URL or absolute folder).
+pub fn launch_for(os: Os, target: &std::ffi::OsStr) -> Launch {
+    match os {
+        Os::Windows => Launch::ShellExecute { verb: "open", file: target.to_os_string() },
+        // `--` is not needed: a validated URL starts with `http`, a folder with `/`
+        Os::MacOs => Launch::Exec { program: "open", args: vec![target.to_os_string()] },
+        Os::Linux => Launch::Exec { program: "xdg-open", args: vec![target.to_os_string()] },
+    }
 }
 
 /// Show the absolute directory `dir` in the system file manager. Returns once the request
@@ -45,7 +86,15 @@ mod imp {
     use super::*;
 
     pub fn open(target: &std::ffi::OsStr) -> io::Result<()> {
-        let mut child = std::process::Command::new("xdg-open").arg(target).spawn()?;
+        let Launch::Exec { program, args } = launch_for(Os::current(), target) else {
+            return Err(io::Error::other("no opener for this platform"));
+        };
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -60,8 +109,11 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     pub fn open(target: &std::ffi::OsStr) -> io::Result<()> {
-        let verb = crate::wide(std::ffi::OsStr::new("open"));
-        let file = crate::wide(target);
+        let Launch::ShellExecute { verb, file } = launch_for(Os::Windows, target) else {
+            return Err(io::Error::other("no opener for this platform"));
+        };
+        let verb = crate::wide(std::ffi::OsStr::new(verb));
+        let file = crate::wide(&file);
         // SAFETY: NUL-terminated UTF-16 buffers outlive the call; no parameters, no
         // directory, no owner window are passed (null is allowed for each).
         let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
@@ -81,6 +133,22 @@ mod tests {
         }
         for bad in ["file:///C:/Windows/System32/calc.exe", "C:\\x.exe", "javascript:alert(1)", "https://a b", "https://x\"&calc", "https://x\\y", "https://", "http:///etc", "ms-settings:privacy", "https://a\nb", "\\\\srv\\share"] {
             assert!(validate_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn each_platform_hands_the_url_over_as_one_argument() {
+        let u = std::ffi::OsStr::new("https://example.com/a?b=c&d=e");
+        assert_eq!(launch_for(Os::Linux, u), Launch::Exec { program: "xdg-open", args: vec![u.into()] });
+        assert_eq!(launch_for(Os::MacOs, u), Launch::Exec { program: "open", args: vec![u.into()] });
+        assert_eq!(launch_for(Os::Windows, u), Launch::ShellExecute { verb: "open", file: u.into() });
+        // what the build runs on
+        let want = if cfg!(windows) { Os::Windows } else if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
+        assert_eq!(Os::current(), want);
+        // nothing is opened that did not pass the check (mailto included: `attach=` makes
+        // mail clients attach local files)
+        for bad in ["mailto:a@b.c?attach=/etc/passwd", "file:///etc/passwd", "https://x\"&calc"] {
+            assert!(open_url(bad).is_err(), "{bad}");
         }
     }
 
