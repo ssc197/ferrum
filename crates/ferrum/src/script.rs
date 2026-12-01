@@ -1516,6 +1516,17 @@ impl Workbench {
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
         out["chat"] = crate::agent::chat::dump_chat(self);
+        // Agent Mode
+        out["mode"] = Value::from(self.mode.name());
+        out["agentMode"] = crate::agent_mode::dump(self);
+        out["process"] = crate::agent_mode::dump_process(self);
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            let col = crate::agent_mode::layout::column(self, self.layout.aux_content);
+            out["layout"]["nav"] = rect_json(Rect::ZERO);
+            out["layout"]["centre"] = rect_json(self.layout.aux);
+            out["layout"]["pane"] = rect_json(Rect::ZERO);
+            out["layout"]["column"] = rect_json(col);
+        }
         out["titleBar"] = json!({
             "commandCenter": {
                 "visible": self.title_paint.command_center.is_some(),
@@ -1525,7 +1536,7 @@ impl Workbench {
             },
             "titleText": self.title_paint.title_text,
             "controls": self.title_controls().iter().map(|(r, h)| json!({
-                "id": match h { Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "id": match h { Hit::TitleOpenInEditor => "openInEditor", Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),

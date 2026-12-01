@@ -42,6 +42,9 @@ pub struct HostOpOutcome {
 pub enum HostTree {
     Local(FileTree),
     Remote(ferrum_remote::RemoteFileTree),
+    /// Agent Mode: owns no thread, no watch, no listing; every
+    /// query answers empty and every operation is a no-op.
+    Dormant,
 }
 
 fn l(p: &HostPath) -> Option<&std::path::Path> {
@@ -52,6 +55,11 @@ fn r(p: &HostPath) -> Option<&RemotePath> {
 }
 
 impl HostTree {
+    /// The Agent Mode variant (owns nothing).
+    pub fn is_dormant(&self) -> bool {
+        matches!(self, HostTree::Dormant)
+    }
+
     pub fn local(root: PathBuf, cfg: FileTreeConfig, waker: Waker, watcher: Option<&Watcher>) -> HostTree {
         let mut t = FileTree::new(root, cfg, waker);
         // Its own watches: dropped with the tree (a folder switch leaves none behind).
@@ -81,6 +89,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.visible_rows(),
             HostTree::Remote(t) => t.visible_rows(),
+            HostTree::Dormant => &[],
         }
     }
 
@@ -88,6 +97,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.revision(),
             HostTree::Remote(t) => t.revision(),
+            HostTree::Dormant => 0,
         }
     }
 
@@ -101,6 +111,8 @@ impl HostTree {
                 let e = t.entry(id);
                 HostEntry { name: e.name.clone(), path: HostPath::Remote(e.path.clone()), kind: e.kind, is_dir: e.is_dir, is_ignored: e.is_ignored, hidden: e.hidden }
             }
+            // (No rows: no id can name an entry.)
+            HostTree::Dormant => HostEntry { name: String::new(), path: HostPath::Local(PathBuf::new()), kind: EntryKind::File, is_dir: false, is_ignored: false, hidden: false },
         }
     }
 
@@ -109,6 +121,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => HostPath::Local(t.entry(id).path.clone()),
             HostTree::Remote(t) => HostPath::Remote(t.entry(id).path.clone()),
+            HostTree::Dormant => HostPath::Local(PathBuf::new()),
         }
     }
 
@@ -117,6 +130,7 @@ impl HostTree {
         Some(match self {
             HostTree::Local(t) => t.entry(id).is_dir,
             HostTree::Remote(t) => t.entry(id).is_dir,
+            HostTree::Dormant => return None,
         })
     }
 
@@ -124,6 +138,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.entry_id(l(path)?),
             HostTree::Remote(t) => t.entry_id(r(path)?),
+            HostTree::Dormant => None,
         }
     }
 
@@ -131,6 +146,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.row_index(l(path)?),
             HostTree::Remote(t) => t.row_index(r(path)?),
+            HostTree::Dormant => None,
         }
     }
 
@@ -138,6 +154,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => l(path).is_some_and(|p| t.is_expanded(p)),
             HostTree::Remote(t) => r(path).is_some_and(|p| t.is_expanded(p)),
+            HostTree::Dormant => false,
         }
     }
 
@@ -145,6 +162,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.expanded_paths().into_iter().map(HostPath::Local).collect(),
             HostTree::Remote(t) => t.expanded_paths().into_iter().map(HostPath::Remote).collect(),
+            HostTree::Dormant => Vec::new(),
         }
     }
 
@@ -152,6 +170,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.set_exclude_globs(globs),
             HostTree::Remote(t) => t.set_exclude_globs(globs),
+            HostTree::Dormant => {}
         }
     }
 
@@ -159,6 +178,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.set_use_trash(v),
             HostTree::Remote(t) => t.set_use_trash(v),
+            HostTree::Dormant => {}
         }
     }
 
@@ -166,11 +186,13 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.has_pending_ops(),
             HostTree::Remote(t) => t.has_pending_ops() || t.is_loading(),
+            HostTree::Dormant => false,
         }
     }
 
     pub fn expand(&mut self, p: &HostPath) {
         match self {
+            HostTree::Dormant => {}
             HostTree::Local(t) => {
                 if let Some(p) = l(p) {
                     t.expand(p)
@@ -186,6 +208,7 @@ impl HostTree {
 
     pub fn collapse(&mut self, p: &HostPath) {
         match self {
+            HostTree::Dormant => {}
             HostTree::Local(t) => {
                 if let Some(p) = l(p) {
                     t.collapse(p)
@@ -201,6 +224,7 @@ impl HostTree {
 
     pub fn toggle(&mut self, p: &HostPath) {
         match self {
+            HostTree::Dormant => {}
             HostTree::Local(t) => {
                 if let Some(p) = l(p) {
                     t.toggle(p)
@@ -216,6 +240,7 @@ impl HostTree {
 
     pub fn reveal(&mut self, p: &HostPath) {
         match self {
+            HostTree::Dormant => {}
             HostTree::Local(t) => {
                 if let Some(p) = l(p) {
                     t.reveal(p);
@@ -231,6 +256,7 @@ impl HostTree {
 
     pub fn load_more(&mut self, p: &HostPath) {
         match self {
+            HostTree::Dormant => {}
             HostTree::Local(t) => {
                 if let Some(p) = l(p) {
                     t.load_more(p)
@@ -248,6 +274,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.refresh_all(),
             HostTree::Remote(t) => t.refresh_all(),
+            HostTree::Dormant => {}
         }
     }
 
@@ -267,6 +294,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => t.poll(),
             HostTree::Remote(t) => t.poll(),
+            HostTree::Dormant => false,
         }
     }
 
@@ -298,6 +326,7 @@ impl HostTree {
                     skipped: o.skipped.into_iter().map(HostPath::Remote).collect(),
                 })
                 .collect(),
+            HostTree::Dormant => Vec::new(),
         }
     }
 
@@ -307,6 +336,7 @@ impl HostTree {
         match self {
             HostTree::Local(t) => l(p).map_or(0, |p| lf(t, p)),
             HostTree::Remote(t) => r(p).map_or(0, |p| rf(t, p)),
+            HostTree::Dormant => 0,
         }
     }
 
@@ -354,13 +384,21 @@ pub struct HostMatch {
 pub enum HostFinder {
     Local(FileFinder),
     Remote(ferrum_remote::RemoteFinder),
+    /// Agent Mode: no index, no walk, no thread; no results.
+    Dormant,
 }
 
 impl HostFinder {
+    /// The Agent Mode variant (owns nothing).
+    pub fn is_dormant(&self) -> bool {
+        matches!(self, HostFinder::Dormant)
+    }
+
     pub fn set_query(&self, q: &str) {
         match self {
             HostFinder::Local(f) => f.set_query(q),
             HostFinder::Remote(f) => f.set_query(q),
+            HostFinder::Dormant => {}
         }
     }
 
@@ -374,6 +412,7 @@ impl HostFinder {
                 let (q, v) = f.results_with_query(limit);
                 (q, v.into_iter().map(|m| HostMatch { path: HostPath::Remote(m.path), rel_path: m.rel_path, score: m.score, match_indices: m.match_indices }).collect())
             }
+            HostFinder::Dormant => (String::new(), Vec::new()),
         }
     }
 
@@ -385,6 +424,7 @@ impl HostFinder {
         match self {
             HostFinder::Local(f) => f.results_version(),
             HostFinder::Remote(f) => f.results_version(),
+            HostFinder::Dormant => 0,
         }
     }
 
@@ -393,6 +433,7 @@ impl HostFinder {
             HostFinder::Local(f) => f.is_indexing(),
             // A dead proxy never finishes indexing: do not keep the UI "busy" forever.
             HostFinder::Remote(f) => f.dead().is_none() && f.is_indexing(),
+            HostFinder::Dormant => false,
         }
     }
 
@@ -400,6 +441,7 @@ impl HostFinder {
         match self {
             HostFinder::Local(f) => f.file_count(),
             HostFinder::Remote(f) => f.file_count(),
+            HostFinder::Dormant => 0,
         }
     }
 
@@ -420,6 +462,7 @@ impl HostFinder {
         match self {
             HostFinder::Local(f) => f.refresh(),
             HostFinder::Remote(f) => f.refresh(),
+            HostFinder::Dormant => {}
         }
     }
 }
@@ -542,9 +585,16 @@ pub enum HostGitResult {
 pub enum HostGit {
     Local { svc: GitService, state: Option<Arc<HostRepoState>>, seen: Option<Arc<RepoState>> },
     Remote { svc: ferrum_remote::RemoteGit, state: Option<Arc<HostRepoState>>, results: Vec<HostGitResult>, no_repo: bool },
+    /// Agent Mode: no repository, no watch, never a `git` process.
+    Dormant,
 }
 
 impl HostGit {
+    /// The Agent Mode variant (owns nothing).
+    pub fn is_dormant(&self) -> bool {
+        matches!(self, HostGit::Dormant)
+    }
+
     pub fn local(root: PathBuf, waker: Waker, watcher: Option<&Watcher>) -> HostGit {
         HostGit::Local { svc: GitService::new(root, waker, watcher.map(Watcher::scoped)), state: None, seen: None }
 
@@ -558,6 +608,7 @@ impl HostGit {
         match self {
             HostGit::Local { svc, .. } => svc.set_trusted(trusted),
             HostGit::Remote { svc, .. } => svc.set_trusted(trusted),
+            HostGit::Dormant => {}
         }
     }
 
@@ -565,12 +616,14 @@ impl HostGit {
         match self {
             HostGit::Local { svc, .. } => svc.is_trusted(),
             HostGit::Remote { svc, .. } => svc.is_trusted(),
+            HostGit::Dormant => false,
         }
     }
 
     pub fn state(&self) -> Option<&Arc<HostRepoState>> {
         match self {
             HostGit::Local { state, .. } | HostGit::Remote { state, .. } => state.as_ref(),
+            HostGit::Dormant => None,
         }
     }
 
@@ -623,6 +676,7 @@ impl HostGit {
                 }
                 changed
             }
+            HostGit::Dormant => false,
         }
     }
 
@@ -634,7 +688,7 @@ impl HostGit {
     /// Results of remote git work since the last call (always empty locally).
     pub fn take_results(&mut self) -> Vec<HostGitResult> {
         match self {
-            HostGit::Local { .. } => Vec::new(),
+            HostGit::Local { .. } | HostGit::Dormant => Vec::new(),
             HostGit::Remote { results, .. } => std::mem::take(results),
         }
     }
@@ -643,6 +697,7 @@ impl HostGit {
         match self {
             HostGit::Local { svc, .. } => svc.refresh(),
             HostGit::Remote { svc, .. } => svc.refresh(),
+            HostGit::Dormant => {}
         }
     }
 
@@ -662,7 +717,7 @@ impl HostGit {
     pub fn remote_service(&self) -> Option<&ferrum_remote::RemoteGit> {
         match self {
             HostGit::Remote { svc, .. } => Some(svc),
-            HostGit::Local { .. } => None,
+            HostGit::Local { .. } | HostGit::Dormant => None,
         }
     }
 }

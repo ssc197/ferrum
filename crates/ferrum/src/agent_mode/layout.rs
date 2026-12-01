@@ -1,0 +1,130 @@
+//! The Agent Mode branch of `compute_layout` and its title bar:
+//! the chat is the centre panel (no navigation yet); the activity bar, editor
+//! area, editor groups, bottom panel and status bar get empty rects.
+
+use crate::icons::{self, Icon};
+use crate::workbench::paint::{Layout, toolbar_hover};
+use crate::workbench::{Hit, Workbench};
+use ferrum_gfx::{Cx, FontId, Point, Rect, Scene};
+
+/// The chat column's maximum width.
+pub const COLUMN_MAX: f32 = 760.0;
+/// The column keeps 24 px on each side of the panel.
+pub const COLUMN_MARGIN: f32 = 48.0;
+
+/// The Agent Mode layout: the title bar as in the IDE, the centre panel from `EDGE` to
+/// `W − EDGE` and from the title bar to `H − EDGE`.
+pub fn compute(wb: &Workbench) -> Layout {
+    let m = wb.m;
+    let gap = wb.gap();
+    let full = Rect::new(0.0, 0.0, wb.size.w, wb.size.h);
+    let (title, rest) = full.split_top(m.title_h.min(full.h));
+    let centre = Rect::new(rest.x + gap, rest.y, (rest.w - 2.0 * gap).max(0.0), (rest.h - gap).max(0.0));
+    let head = m.panel_header_h;
+    Layout {
+        titlebar: title,
+        aux: centre,
+        aux_content: Rect::new(centre.x, centre.y + head, centre.w, (centre.h - head).max(0.0)),
+        ..Default::default()
+    }
+}
+
+/// The chat's column inside the centre panel's content `rect`: `min(760, w − 48)` wide,
+/// centred. In the IDE the chat uses its whole rect.
+pub fn column(wb: &Workbench, rect: Rect) -> Rect {
+    if wb.mode != super::WindowMode::Agent {
+        return rect;
+    }
+    let w = wb.m.px(COLUMN_MAX).min(rect.w - wb.m.px(COLUMN_MARGIN)).max(0.0).round();
+    Rect::new((rect.x + (rect.w - w) * 0.5).round(), rect.y, w, rect.h)
+}
+
+/// dump-state `/chat/placement`: the column width in Agent Mode
+/// (`null` in the IDE: the whole rect) and the header kind.
+pub fn placement(wb: &Workbench) -> serde_json::Value {
+    let col = (wb.mode == super::WindowMode::Agent).then(|| column(wb, wb.layout.aux_content));
+    serde_json::json!({
+        "columnW": col.map(|r| r.w),
+        "column": col.map(|r| [r.x, r.y, r.w, r.h]),
+        "header": "tabs",
+    })
+}
+
+/// The title text: the window title without the product name.
+pub fn title_text(wb: &Workbench) -> String {
+    let folder = wb.workspace.as_ref().and_then(|w| w.root.file_name());
+    match folder {
+        Some(f) if wb.host.is_remote() => format!("{f} [{}]", wb.host.label()),
+        Some(f) => f,
+        None => "Chat".into(),
+    }
+}
+
+impl Workbench {
+    /// The title bar's "Open in editor" button: from the right edge, 12 px margin,
+    /// 26 high; icon only below 900 px.
+    pub fn layout_open_in_editor(&self) -> Option<Rect> {
+        if self.mode != super::WindowMode::Agent {
+            return None;
+        }
+        let m = self.m;
+        let t = self.layout.titlebar;
+        if t.w <= 0.0 {
+            return None;
+        }
+        let h = m.px(26.0);
+        let w = if self.size.w < 900.0 { h } else { self.title_paint.chat_label_w.map_or(m.px(120.0), |lw| m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0)) };
+        Some(Rect::new((t.right() - m.px(12.0) - w).round(), (t.y + (t.h - h) * 0.5).round(), w.round(), h))
+    }
+
+    /// The Agent Mode title bar: the mark, the title centred, "Open in editor" at the
+    /// right (with a warning dot while the hidden editor holds unsaved files). No menu bar
+    /// and no command centre.
+    pub(crate) fn paint_agent_title_bar(&mut self, scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme) {
+        let m = self.m;
+        let t = self.layout.titlebar;
+        if t.h <= 0.0 {
+            return;
+        }
+        let ms = m.px(18.0);
+        let logo = Rect::new(t.x + m.px(14.0), t.y + ((t.h - ms) * 0.5).round(), ms, ms);
+        let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
+        scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
+        const LABEL: &str = "Open in editor";
+        let label = cx.text().shape(LABEL, FontId::UI, m.px(12.0), th.desc_fg);
+        // (the button's width follows the label; `chat_label_w` is the IDE's Chat label and
+        // is not shown in Agent Mode, so it is reused for this label)
+        self.title_paint.chat_label_w = Some(label.width().ceil());
+        let button = self.layout_open_in_editor();
+        if let Some(r) = button {
+            let hovered = self.hover == Some(Hit::TitleOpenInEditor);
+            if hovered {
+                scene.fill_rounded(r, m.px(8.0), toolbar_hover(th));
+            }
+            let fg = if hovered { th.fg } else { th.desc_fg };
+            let isz = m.px(14.0);
+            let with_label = r.w > m.px(26.0);
+            let ix = if with_label { r.x + m.px(10.0) } else { r.x + (r.w - isz) * 0.5 };
+            icons::draw(scene, Icon::File, Rect::new(ix, r.y + ((r.h - isz) * 0.5).round(), isz, isz), fg);
+            if with_label {
+                let l = cx.text().shape(LABEL, FontId::UI, m.px(12.0), fg);
+                scene.draw_text_line(&l, Point::new(ix + isz + m.px(6.0), r.y), r.h);
+            }
+            if super::unsaved_count(self) > 0 {
+                let d = m.px(7.0);
+                scene.fill_rounded(Rect::new(r.right() - d - m.px(2.0), r.y + m.px(2.0), d, d), d * 0.5, th.state_warning);
+            }
+            self.hits.push(r, Hit::TitleOpenInEditor);
+        }
+        let title = title_text(self);
+        let free_l = logo.right() + m.px(12.0);
+        let free_r = button.map_or(t.right(), |r| r.x) - m.px(12.0);
+        if free_r > free_l {
+            let tl = crate::view_kit::ellipsize(cx, &title, FontId::UI, m.ui, free_r - free_l, th.title_fg);
+            let tx = (t.x + (t.w - tl.width()) * 0.5).max(free_l).min(free_r - tl.width());
+            scene.draw_text_line(&tl, Point::new(tx.round(), t.y), t.h);
+        }
+        self.title_paint.command_center = None;
+        self.title_paint.title_text = true;
+    }
+}

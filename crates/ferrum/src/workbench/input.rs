@@ -764,6 +764,9 @@ impl Workbench {
     // ------------------------------------------------------------------ mouse
 
     fn set_focus(&mut self, f: Focus, cx: &mut Cx) {
+        // Agent Mode: the editor, side bar and panel are not on screen; the chat keeps the
+        // keyboard.
+        let f = if self.mode == crate::agent_mode::WindowMode::Agent { Focus::Aux } else { f };
         if self.focus == f {
             return;
         }
@@ -966,6 +969,12 @@ impl Workbench {
                     Some(Hit::TitleAvatars) => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "ferrum.collab.showParticipants", &Value::Null);
+                        return;
+                    }
+                    Some(Hit::TitleOpenInEditor) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &Value::Null);
+                        cx.request_redraw();
                         return;
                     }
                     Some(Hit::TitleChat) => {

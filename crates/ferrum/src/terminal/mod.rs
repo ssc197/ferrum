@@ -27,7 +27,7 @@ mod input;
 mod powerline;
 
 pub use input::open_uri as open_external;
-pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, screen_text, shutdown_all, skip_shell_filter, take_terminals};
+pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, running_count, screen_text, shutdown_all, skip_shell_filter, take_terminals};
 
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;

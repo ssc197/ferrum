@@ -404,6 +404,12 @@ fn host_code_allowed(wb: &Workbench, path: &HostPath) -> bool {
 
 /// Open / close / re-open documents so the servers mirror `wb.docs`.
 fn reconcile(wb: &mut Workbench) {
+    // Agent Mode starts no language server: the documents the
+    // agent service preloads stay without one. `reconcile_needed` stays set, so the first
+    // reconcile after Open in Editor sees every document.
+    if wb.mode == crate::agent_mode::WindowMode::Agent {
+        return;
+    }
     let rc = rc(wb);
     let mut s = rc.borrow_mut();
     if !s.enabled || s.manager.is_none() {
@@ -1084,6 +1090,11 @@ pub(crate) fn no_provider(wb: &mut Workbench, what: &str) {
 }
 
 /// JSON for scripted tests (`dump-state` → `/lsp`).
+/// How many language servers this window runs (dump-state `/agentMode/services`).
+pub fn server_count(wb: &Workbench) -> usize {
+    wb.lsp.0.try_borrow().map(|s| s.servers.len()).unwrap_or(0)
+}
+
 pub fn dump_state(wb: &Workbench) -> Value {
     let Ok(s) = wb.lsp.0.try_borrow() else { return Value::Null };
     if !s.installed {

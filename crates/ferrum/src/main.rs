@@ -16,7 +16,7 @@ use workbench::StartOptions;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --join <link> | --open-url <ferrum://collab/join?...>\n       ferrum --remote wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]\n       ferrum --folder-uri vscode-remote://<authority>/linux/path"
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [--agent | --ide] [PATH[:LINE[:COL]]...]\n       ferrum --join <link> | --open-url <ferrum://collab/join?...>\n       ferrum --remote wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]\n       ferrum --folder-uri vscode-remote://<authority>/linux/path"
     );
     std::process::exit(2);
 }
@@ -54,6 +54,15 @@ fn main() {
     let mut paths = Vec::new();
     // `--new-window` (File > New Window): an empty window, no folder restored.
     let mut new_window = false;
+    // `--agent` / `--ide`: this window's mode; the setting is not written.
+    let mut mode: Option<ferrum::agent_mode::WindowMode> = None;
+    let mut set_mode = |m: ferrum::agent_mode::WindowMode| {
+        if mode.is_some_and(|x| x != m) {
+            eprintln!("ferrum: --agent and --ide cannot be used together");
+            usage();
+        }
+        mode = Some(m);
+    };
     // `--join <link>`: join a collaboration session.
     let mut join: Option<String> = None;
     // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
@@ -91,11 +100,17 @@ fn main() {
             "--no-render" => no_render = true,
             "--windowed" => windowed = true,
             "-n" | "--new-window" => new_window = true,
+            "--agent" => set_mode(ferrum::agent_mode::WindowMode::Agent),
+            "--ide" => set_mode(ferrum::agent_mode::WindowMode::Ide),
             "--join" => join = ferrum::collab::url::join_value(args.next().unwrap_or_else(|| usage()), std::io::stdin()),
             "-h" | "--help" => usage(),
             "--" => paths.extend(args.by_ref()),
             _ => paths.push(a),
         }
+    }
+    if mode == Some(ferrum::agent_mode::WindowMode::Agent) && join.is_some() {
+        eprintln!("ferrum: --agent cannot join a collaboration session");
+        usage();
     }
     // `--script FILE --windowed`: the script drives a REAL window (see `wscript.rs`).
     let windowed_script = windowed && script.is_some() && screenshot.is_none();
@@ -127,6 +142,7 @@ fn main() {
             open_url: open_url.clone(),
             unattended: true,
             model: None,
+            mode,
         };
         let code = match script::run(opts, start) {
             Ok(c) => c,
@@ -166,6 +182,7 @@ fn main() {
         // A windowed script or a timed exit is not a user at a window (crash recovery).
         unattended: windowed_script || std::env::var_os("FERRUM_EXIT_AFTER").is_some(),
         model: None,
+        mode,
     };
     log::info!("pre-window setup {:?}", started.elapsed());
     let mut app = app::FerrumApp::new(start);

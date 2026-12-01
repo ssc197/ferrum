@@ -225,6 +225,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     // ---- AI agents (VS Code's Copilot Chat defaults where they exist)
     ("ctrl+alt+i", "workbench.action.chat.open", ""),
     ("ctrl+alt+b", "workbench.action.toggleAuxiliaryBar", ""),
+    // ---- Agent Mode
+    ("ctrl+alt+e", "ferrum.mode.openInEditor", "ferrumAgentMode"),
+    ("ctrl+alt+e", "ferrum.mode.agent", "!ferrumAgentMode"),
     ("ctrl+l", "workbench.action.chat.newChat", "chatFocus"),
     ("ctrl+i", "inlineChat.start", "editorFocus && inlineChatHasProvider && !editorReadonly && !inlineChatVisible"),
 ];

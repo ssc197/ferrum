@@ -69,6 +69,13 @@ pub struct Folding {
     pub computed: u64,
 }
 
+impl Folding {
+    /// End the worker thread (Agent Mode: no editor; a later request starts it again).
+    pub fn stop_worker(&mut self) {
+        self.worker = None;
+    }
+}
+
 fn spawn_worker(waker: super::Waker) -> Worker {
     let (tx, jobs) = crossbeam_channel::unbounded::<Job>();
     let (done, rx) = crossbeam_channel::unbounded::<Done>();
