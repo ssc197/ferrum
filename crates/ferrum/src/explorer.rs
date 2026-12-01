@@ -371,8 +371,8 @@ impl Explorer {
                 let label = wb.host.short_label();
                 if label.is_empty() { n } else { format!("{n} [{}]", label.to_uppercase()) }
             }
-            None if wb.host.is_remote() => "NO FOLDER OPENED".into(),
-            None => "NO FOLDER OPENED".into(),
+            None if wb.host.is_remote() => "No folder opened".into(),
+            None => "No folder opened".into(),
         };
         let x = r.x + m.px(16.0);
         if self.collapsed {

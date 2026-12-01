@@ -710,23 +710,35 @@ impl Workbench {
         let p = l.panel;
         crate::view_kit::panel(scene, p, th.panel_bg);
         let header = Rect::new(p.x, p.y, p.w, m.panel_header_h);
-        let mut x = header.x + m.px(12.0);
+        // Text tabs like the chat header: sentence case, 16 px in
+        // and 16 px apart; the active one `ui.strong` ivory with a 2 px
+        // `panelTitle.activeBorder` underline on the header's bottom line.
+        self.panel_paint = super::PanelPaint::default();
+        let mut x = header.x + m.px(16.0);
         for i in 0..self.panel.views.len() {
-            let title = self.panel.views[i].as_ref().map(|v| v.title().to_uppercase()).unwrap_or_default();
+            let title = self.panel.views[i].as_ref().map(|v| v.title()).unwrap_or_default();
             let active = i == self.panel.active;
-            let fg = if active || self.hover == Some(Hit::PanelTab(i)) {
+            let hovered = self.hover == Some(Hit::PanelTab(i));
+            let fg = if active {
                 th.panel_title_active_fg
+            } else if hovered {
+                th.fg
             } else {
                 th.panel_title_inactive_fg
             };
-            let tl = cx.text().shape(&title, FontId::UI, m.ui_small, fg);
-            let r = Rect::new(x, header.y, tl.width() + m.px(16.0), header.h);
-            scene.draw_text_line(&tl, Point::new(r.x + m.px(8.0), r.y), r.h);
+            // widths with the semibold face, so a tab does not move when it becomes active
+            let w = cx.text().shape(&title, super::UI_SEMIBOLD, m.ui, fg).width().ceil();
+            let tl = cx.text().shape(&title, if active { super::UI_SEMIBOLD } else { FontId::UI }, m.ui, fg);
+            let r = Rect::new(x, header.y, w, header.h - 1.0);
+            scene.draw_text_line(&tl, Point::new(r.x, r.y), r.h);
             if active {
-                scene.fill_rect(Rect::new(r.x + m.px(8.0), r.bottom() - m.px(6.0), tl.width(), 1.0), th.panel_title_active_border);
+                let u = Rect::new(r.x, header.bottom() - m.px(2.0), r.w, m.px(2.0));
+                scene.fill_rounded(u, m.px(1.0), th.panel_title_active_border);
+                self.panel_paint.underline = Some(u);
             }
-            self.hits.push(r, Hit::PanelTab(i));
-            x = r.right() + m.px(4.0);
+            self.hits.push(Rect::new(r.x - m.px(6.0), r.y, r.w + m.px(12.0), r.h), Hit::PanelTab(i));
+            self.panel_paint.tabs.push((r, title, active));
+            x = r.right() + m.px(16.0);
         }
         let b = m.px(22.0);
         let close = Rect::new(header.right() - m.px(10.0) - b, header.y + (header.h - b) * 0.5, b, b);
@@ -735,10 +747,11 @@ impl Workbench {
             (maxi, Hit::PanelMaximize, if self.panel_maximized { Icon::ChevronDown } else { Icon::ChevronUp }),
             (close, Hit::PanelClose, Icon::Close),
         ] {
-            if self.hover == Some(hit) {
-                scene.fill_rounded(r, 3.0, th.status_hover_bg);
+            let hovered = self.hover == Some(hit);
+            if hovered {
+                scene.fill_rounded(r, m.px(6.0), toolbar_hover(&th));
             }
-            icons::draw(scene, icon, r.inset(m.px(5.0)), th.icon_fg);
+            icons::draw(scene, icon, r.inset(m.px(5.0)), if hovered { th.fg } else { th.icon_subtle });
             self.hits.push(r, hit);
         }
         let content = l.panel_content;

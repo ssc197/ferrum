@@ -13,7 +13,7 @@ use crate::workbench::Workbench;
 use crate::workbench::views::SidebarView;
 use ferrum_agent::customize::{Agent, Item, Scope, Section, State};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
-use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene};
 use serde_json::{Value, json};
 use std::any::Any;
 
@@ -682,9 +682,9 @@ impl SidebarView for CustomView {
                     let isz = m.px(16.0);
                     let ic = if self.collapsed.contains(sec) { Icon::ChevronRight } else { Icon::ChevronDown };
                     icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), yy + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
-                    let title = sec.title().to_uppercase();
-                    let sty = TextStyle::color(th.section_header_fg).bold();
-                    let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
+                    // sentence case, ui.small 600
+                    let title = sec.title();
+                    let l = cx.text().shape(title, crate::workbench::UI_SEMIBOLD, m.ui_small, th.section_header_fg);
                     scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
                     self.hits.push((rr, Hit::Header(*sec)));
                     let bw = if !wb.agent.custom.filter.trim().is_empty() {
@@ -1155,11 +1155,10 @@ impl CustomView {
         let hr = Rect::new(area.x, y, area.w, m.px(22.0));
         scene.fill_rect(hr, th.section_header_bg);
         let title = match &f.editing {
-            Some(it) => format!("EDIT MCP SERVER · {}", it.scope.name().to_uppercase()),
-            None => format!("ADD MCP SERVER{}", if f.queue.is_empty() { String::new() } else { format!(" (1 of {})", f.queue.len() + 1) }),
+            Some(it) => format!("Edit MCP server · {}", it.scope.name()),
+            None => format!("Add MCP server{}", if f.queue.is_empty() { String::new() } else { format!(" (1 of {})", f.queue.len() + 1) }),
         };
-        let sty = TextStyle::color(th.section_header_fg).bold();
-        let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
+        let l = cx.text().shape(&title, crate::workbench::UI_SEMIBOLD, m.ui_small, th.section_header_fg);
         scene.draw_text_line(&l, Point::new(hr.x + m.px(20.0), hr.y), hr.h);
         if f.editing.is_none() {
             let kind = cx.text().shape(&format!("from {}", f.kind), FontId::UI, m.ui_small, th.desc_fg);

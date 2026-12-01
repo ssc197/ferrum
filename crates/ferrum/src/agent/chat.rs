@@ -2357,9 +2357,7 @@ impl ChatView {
         let x = g.x.max(area.x + m.px(8.0)).min(area.right() - w - m.px(8.0));
         let y = (g.y - h - m.px(6.0)).max(area.y + m.px(4.0));
         let r = Rect::new(x, y, w, h);
-        scene.fill_rounded(Rect::new(r.x, r.y + m.px(2.0), r.w, r.h), m.px(8.0), Color::rgba(0x0000_0040));
-        scene.fill_rounded(r, m.px(8.0), th.get("editorWidget.background", th.surface_active));
-        scene.border(r, 1.0, m.px(8.0), th.get("editorWidget.border", th.sash_hover));
+        crate::view_kit::popup_box(scene, th, &m, r, m.px(10.0), th.surface_raised, th.popup_border, 1);
         let mut cy = r.y + pad;
         scene.draw_text_line(&title, Point::new(r.x + pad, cy), m.px(20.0));
         let close = Rect::new(r.right() - pad - m.px(20.0), cy, m.px(20.0), m.px(20.0));
@@ -3766,7 +3764,7 @@ fn paint_command_card(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c
     y += m.px(24.0);
     let label_w = (w * 0.45).min(m.px(220.0));
     for s in &c.sections {
-        let l = fit(cx, &s.title.to_uppercase(), m.ui_small, th.desc_fg, w);
+        let l = fit(cx, &s.title, m.ui_small, th.desc_fg, w);
         scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(20.0));
         y += m.px(22.0);
         for row in &s.rows {

@@ -411,7 +411,7 @@ impl EditorGroup {
             let dirty = t.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.shows_dirty());
             let close_hover = self.hover == Some(TabHit::Close(i));
             if close_hover {
-                scene.fill_rounded(cr, m.px(4.0), ferrum_gfx::Color::rgba(0xffffff14));
+                scene.fill_rounded(cr, m.px(4.0), th.fg.with_alpha(0.08));
             }
             if dirty && !close_hover && !hovered {
                 // A 6 px dot instead of the cross until hovered.

@@ -613,9 +613,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
         let resume_w = if paused { cx.text().shape("Resume", FontId::UI, fs, th.button_secondary_fg).width() + m.px(26.0) } else { 0.0 };
         let bw = (l.width() + m.px(20.0) + resume_w).min(body.w - m.px(24.0));
         let bar = Rect::new(body.right() - bw - m.px(20.0), body.y + m.px(6.0), bw, h + m.px(4.0));
-        scene.shadow(bar.translate(Point::new(0.0, m.px(4.0))).inset(m.px(2.0)), m.px(12.0), th.shadow);
-        scene.fill_rounded(bar, m.px(8.0), th.surface_raised);
-        scene.border(bar, 1.0, m.px(8.0), th.popup_border);
+        crate::view_kit::popup_box(scene, &th, &m, bar, m.px(8.0), th.surface_raised, th.popup_border, 1);
         scene.draw_text_line(&l, Point::new(bar.x + m.px(10.0), bar.y), bar.h);
         wb.agent.follow.resume_rect = None;
         if paused {

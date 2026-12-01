@@ -1640,7 +1640,7 @@ impl SidebarView for SearchView {
         let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
         let style = crate::editor::paint_style(&th);
         self.scrollbar.paint(scene, track, sm, &style);
-        if self.scroll > 0.5 {
+        if self.scroll > 0.5 && th.scrollbar_shadow.a > 0.0 {
             scene.push_clip(body);
             scene.shadow(Rect::new(body.x - 10.0, body.y - 6.0, body.w + 20.0, 6.0), 6.0, th.scrollbar_shadow);
             scene.pop_clip();

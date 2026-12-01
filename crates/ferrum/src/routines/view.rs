@@ -6,7 +6,7 @@
 
 use ferrum_agent::routines::store::{RunRecord, RunStatus};
 use ferrum_agent::routines::{Routine, Where, Zone, plan};
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 use serde_json::{Value, json};
 
 use super::Routines;
@@ -26,9 +26,9 @@ impl RSec {
     pub const ALL: [RSec; 3] = [RSec::Routines, RSec::CodexCloud, RSec::ClaudeAi];
     pub fn title(self) -> &'static str {
         match self {
-            RSec::Routines => "ROUTINES",
-            RSec::CodexCloud => "CODEX CLOUD TASKS",
-            RSec::ClaudeAi => "CLAUDE CODE (CLAUDE.AI)",
+            RSec::Routines => "Routines",
+            RSec::CodexCloud => "Codex cloud tasks",
+            RSec::ClaudeAi => "Claude Code (claude.ai)",
         }
     }
     /// The header's actions: (glyph, command, tooltip).
@@ -540,8 +540,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, row: &RRow, rr:
             let isz = m.px(16.0);
             icons::draw(scene, if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::new(rr.x + m.px(2.0), yy + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
             let title = sec.title();
-            let sty = TextStyle::color(th.section_header_fg).bold();
-            let l = cx.text().shape_line(title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
+            let l = cx.text().shape(title, crate::workbench::UI_SEMIBOLD, m.ui_small, th.section_header_fg);
             scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
             hits.push((rr, RHit::Header(*sec)));
             let bw = if *count > 0 { view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), yy + row_h * 0.5, *count) } else { 0.0 };

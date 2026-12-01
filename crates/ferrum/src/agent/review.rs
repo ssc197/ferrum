@@ -814,7 +814,7 @@ impl SidebarView for ReviewView {
         for e in &c.evidence {
             let res = match e.passed {
                 Some(true) => "passed",
-                Some(false) => "FAILED",
+                Some(false) => "failed",
                 None => "result unknown",
             };
             para(cx, scene, &mut y, &format!("\u{2022} `{}` {res}{}", e.text, if e.claimed { " (as the agent reports it)" } else { "" }), th.fg, false);
