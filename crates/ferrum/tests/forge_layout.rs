@@ -311,7 +311,7 @@ fn nav_arrow_screenshots() {
         ("back-enabled", "1440x900", jump.to_string()),
         ("back-hover", "1440x900", format!("{jump}\nmove-to /titleBar/back/rect\nwait 700")),
         ("both-enabled", "1440x900", format!("{jump}\ncmd workbench.action.gotoLine\ntype 10\nkey enter\nsettle\nclick-at /titleBar/back/rect\nsettle\nmove 700 400")),
-        ("keyboard-focus", "1440x900", format!("{jump}\nkey f6\nkey f6\nkey left\nkey left\nsettle")),
+        ("keyboard-focus", "1440x900", format!("{jump}\nkey f6\nkey f6\nkey left\nsettle")),
         ("narrow-900", "900x600", jump.to_string()),
         ("narrow-640", "640x600", jump.to_string()),
     ] {
