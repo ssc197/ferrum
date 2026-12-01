@@ -2,7 +2,8 @@
 //! Agent Mode window costs zero wakes, redraws and timers (the chat shown, and with an
 //! idle connected agent); the reference turn (the fake agent streams 2 000 chunks,
 //! rewrites 40 Rust files with announced diffs and floods 3 000 tool updates) costs the UI
-//! process less CPU and leaves it smaller in Agent Mode than in the IDE on the same folder.
+//! process less CPU in Agent Mode than in the IDE on the same folder, leaves it within the
+//! absolute RSS target, and starts no language server and no `git`.
 #![cfg(target_os = "linux")]
 
 #[path = "agent_env/mod.rs"]
@@ -124,10 +125,32 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
             .map(|o| o.iter().map(|(k, v)| format!("{k}={}ms", (v.as_u64().unwrap_or(0) - a["process"]["uiPhasesUs"][k].as_u64().unwrap_or(0)) / 1000)).collect())
             .unwrap_or_default();
         eprintln!("{mode}: UI phases during the turn {}", phases.join(" "));
-        results.push((cpu, rss));
+        results.push((cpu, rss, b));
     }
-    let ((ide_cpu, ide_rss), (agent_cpu, agent_rss)) = (results[0], results[1]);
+    let (ide_cpu, ide_rss, _) = results[0];
+    let (agent_cpu, agent_rss, ref after) = results[1];
     eprintln!("Agent Mode / IDE: CPU {:.2}, RSS {:.1} MB less", agent_cpu as f64 / ide_cpu.max(1) as f64, (ide_rss as f64 - agent_rss as f64) / 1024.0);
+    // the budget: UI-process CPU during the reference turn <= 80 % of the IDE's in the same
+    // run series (asserted with room for noise)
     assert!((agent_cpu as f64) <= 0.85 * ide_cpu as f64, "turn CPU: Agent Mode {agent_cpu} ms, IDE {ide_cpu} ms (target 0.80, asserted 0.85)");
-    assert!(agent_rss + 20 * 1024 <= ide_rss, "RSS after the turn: Agent Mode {agent_rss} kB, IDE {ide_rss} kB (at least 20 MB less)");
+    // Agent Mode itself. (The old "20 MB below the IDE" was the design's estimate of the
+    // difference while the IDE kept 87 MB after the turn; the memory work since then made
+    // the IDE side small too, so a difference no longer measures Agent Mode.)
+    assert!(agent_rss <= 60 * 1024, "RSS after the turn: Agent Mode {agent_rss} kB (target at most 60 MB)");
+    assert!(agent_rss < ide_rss, "Agent Mode is not larger than the IDE after the same turn: {agent_rss} kB vs {ide_rss} kB");
+    // the budget: language-server, git and shell processes: 0; none of the IDE
+    // services' threads existed after the turn either
+    let svc = &after["agentMode"]["services"];
+    assert_eq!(svc["git"], "dormant", "{svc}");
+    assert_eq!(svc["finder"], "dormant", "{svc}");
+    assert_eq!(svc["tree"], "dormant", "{svc}");
+    assert_eq!(svc["lsp"], "gated", "{svc}");
+    assert_eq!(svc["lspServers"], 0, "{svc}");
+    assert_eq!(svc["syntaxThreads"], 0, "{svc}");
+    let children: Vec<&str> = after["process"]["children"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!children.iter().any(|c| *c == "git" || c.contains("lsp") || c.contains("analyzer") || c.ends_with("sh")), "no git, language server or shell: {children:?}");
+    let threads: Vec<&str> = after["process"]["threadNames"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for bad in ["ferrum-git", "ferrum-finder", "ferrum-tree-loa", "ferrum-syntax", "lsp-", "ferrum-term"] {
+        assert!(!threads.iter().any(|t| t.starts_with(bad)), "no {bad}* thread in Agent Mode: {threads:?}");
+    }
 }
