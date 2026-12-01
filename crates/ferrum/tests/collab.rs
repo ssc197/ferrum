@@ -1134,7 +1134,7 @@ fn flooding_guest() {
     let t0 = Instant::now();
     let mut sent = 0usize;
     while sent < 2000 || !e.root.join("marks/hostBenchDone").exists() {
-        assert!(t0.elapsed() < Duration::from_secs(120), "flood stuck at {sent} op(s), {:?} {:?}", gd.phase(), gd.stats());
+        assert!(t0.elapsed() < Duration::from_secs(120), "flood stuck at {sent} op(s), {:?} {:?}\nhost:\n{}", gd.phase(), gd.stats(), tail(&std::fs::read_to_string(&h.err).unwrap_or_default()));
         raw.pump(&mut gd);
         if !gd.is_live() {
             // Resynchronised: the fresh snapshot is on its way.
