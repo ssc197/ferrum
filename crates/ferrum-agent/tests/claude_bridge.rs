@@ -216,7 +216,7 @@ fn prompt_streams_text_and_ends_the_turn() {
     assert!(init.prompt_embedded_context && init.system_prompt);
     let s = h.rt.session(&sid).unwrap();
     assert_eq!(s.mode.as_deref(), Some("default"));
-    assert_eq!(s.mode_names.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Ask", "Auto-edit", "Plan"]);
+    assert_eq!(s.mode_names.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Manual", "Auto-edit", "Plan"]);
     assert!(s.config_options.iter().any(|o| o.id == "model" && o.values.iter().any(|v| v.0 == "haiku")));
     h.rt.prompt(&sid, "Reply with the single word OK").unwrap();
     let (stop, err) = h.turn_end();
