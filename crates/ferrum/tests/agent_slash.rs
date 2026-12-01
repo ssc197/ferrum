@@ -211,3 +211,35 @@ fn project_skills_found_on_disk_stay_behind_the_switch() {
     assert_eq!(source_of(&m, "release"), None, "{m:?}");
     assert_eq!(source_of(&m, "deploy"), None, "{m:?}");
 }
+
+/// `FERRUM_SHOTS=dir cargo test -p ferrum --test agent_slash -- --ignored screenshots`: the
+/// `/` menu of Claude Code and of Codex, the usage cards.
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |n: &str| format!("wait 400\nshot {}\n", dir.join(format!("{n}.png")).display());
+    for (agent, fake, script, open) in [("claude", FAKE_CLAUDE, claude_script(), OPEN_CLAUDE), ("codex", FAKE_CODEX, codex_script(), OPEN_CODEX)] {
+        let id = if agent == "claude" { "claude-code" } else { "codex" };
+        let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": id, "workbench.colorTheme": "Default Dark Modern"}));
+        on_path(&e, agent, fake, script);
+        let s = format!(
+            "{open}{}wait-for 20000 /agent/slash/cards == 1\n{}text /\n{}",
+            submit("/usage"),
+            shot(&format!("{agent}-usage-card")),
+            shot(&format!("{agent}-menu")),
+        );
+        let script_path = e.root.join("shots.txt");
+        std::fs::write(&script_path, s).unwrap();
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        c.arg("--size").arg("1400x860").arg("--script").arg(&script_path).arg(&e.ws)
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("HOME", e.root.join("home"))
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+}
