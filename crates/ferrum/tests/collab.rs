@@ -320,10 +320,13 @@ fn reject_and_full() {
         &[("FERRUM_TEST_COLLAB_MAX", "2")],
     );
     let l = link(&e, &mut h);
-    let mut g1 = guest(&e, &l, &format!("{JOINED}wait-for 60000 /collab/phase == \"ended\""));
+    // The third participant starts only once the first guest's window is connected (its
+    // own mark): the host ends the session as soon as the third is refused, and a first
+    // guest still finishing its connect would see the end before `connected`.
+    let mut g1 = guest(&e, &l, &format!("{JOINED}cmd ferrum.collab.test.mark {{\"firstJoined\": true}}\nwait-for 60000 /collab/phase == \"ended\""));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !std::fs::read_to_string(&g1.err).unwrap_or_default().contains("collab: admitted as participant") {
-        assert!(g1.running() && Instant::now() < deadline, "the first guest never joined");
+    while !e.root.join("marks/firstJoined").exists() {
+        assert!(g1.running() && Instant::now() < deadline, "the first guest never joined:\n{}", tail(&std::fs::read_to_string(&g1.err).unwrap_or_default()));
         std::thread::sleep(Duration::from_millis(50));
     }
     let g2 = ferrum(
