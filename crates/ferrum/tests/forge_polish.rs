@@ -256,6 +256,23 @@ fn cycles_the_parts_and_the_command_centre_takes_enter() {
     assert_eq!(st["focus"], "panel", "{}", st["chromeFocus"]);
 }
 
+/// cost no wakes and no repaints while idle (4 s).
+#[test]
+fn chrome_focus_and_panel_tabs_stay_idle() {
+    let e = env(None);
+    // Restricted Mode: no language server whose progress would wake the window
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    let a = e.root.join("a.json");
+    let b = e.root.join("b.json");
+    let script = format!("settle\ncmd workbench.action.output.toggleOutput\nsettle\nkey f6\nkey f6\nsettle\nblur\nsettle\ndump-state {}\nwait 4000\ndump-state {}", a.display(), b.display());
+    run(&e, &script, None);
+    let (a, b): (Value, Value) = (serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap(), serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap());
+    assert_eq!(b["chromeFocus"]["part"], "titleBar");
+    assert_eq!(a["redraws"], b["redraws"], "idle repaint: {} -> {}", a["redraws"], b["redraws"]);
+    assert_eq!(a["wakes"], b["wakes"], "idle wake: {} -> {}", a["wakes"], b["wakes"]);
+    assert_eq!(a["timers"], b["timers"]);
+}
+
 #[test]
 fn the_title_bar_focus_ring_is_drawn_in_focus_border() {
     let e = env(None);
