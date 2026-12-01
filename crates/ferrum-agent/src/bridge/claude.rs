@@ -905,6 +905,9 @@ impl ClaudeBridge {
 
     fn session_prompt(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        if let Some(why) = refused_command(p) {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, why));
+        }
         let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
         if blocks.is_empty() {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "the prompt is empty"));
@@ -940,6 +943,9 @@ impl ClaudeBridge {
     /// and not in a mode the user did not choose; otherwise an error and the app falls back.
     fn session_steer(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        if let Some(why) = refused_command(p) {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, why));
+        }
         let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
         if blocks.is_empty() {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "the message is empty"));
@@ -2108,4 +2114,15 @@ impl ClaudeBridge {
     pub fn on_child_spawn_failed(&mut self, child: ChildId, error: String) -> Vec<ClaudeOut> {
         self.child_gone(child, format!("Claude Code could not be started: {}", one_line(&error, 500)))
     }
+}
+
+/// A slash command Claude Code would run that changes its permission mode behind Ferrum's
+/// mode picker: `/config permissionMode=...` (Claude Code 2.1.333
+/// lists `permissionMode=default|plan|acceptEdits|auto|dontAsk` among its `/config` keys,
+/// and writes them to its own settings). Refused; the mode picker is the way.
+fn refused_command(p: &Value) -> Option<&'static str> {
+    let text = p.pointer("/prompt/0/text").and_then(Value::as_str)?;
+    let (name, rest) = crate::slash::parse(text)?;
+    (name == "config" && rest.to_lowercase().contains("permissionmode"))
+        .then_some("Not sent: change Claude Code's mode with the mode picker (`/config permissionMode` would switch it behind Ferrum's back).")
 }

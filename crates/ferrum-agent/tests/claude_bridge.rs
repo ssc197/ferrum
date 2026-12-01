@@ -973,3 +973,19 @@ fn slash_reported_commands_carry_their_kind() {
     assert!(get("pdf").skill && !get("pdf").project);
     assert!(get("release").skill && get("release").project);
 }
+
+/// `/config permissionMode=...` would switch Claude Code's mode (and write its own
+/// settings) behind Ferrum's mode picker: the bridge refuses it, nothing reaches the CLI.
+#[test]
+fn slash_config_permission_mode_is_refused() {
+    let mut h = start(json!({}), |_| {});
+    let sid = h.session();
+    h.rt.prompt(&sid, "/config permissionMode=dontAsk").unwrap();
+    let (stop, error) = h.turn_end();
+    assert_eq!(stop, None);
+    assert!(error.as_deref().is_some_and(|e| e.contains("mode picker")), "{error:?}");
+    assert!(!h.cli_log().iter().filter_map(|l| l.get("in")).any(|l| l.get("type") == Some(&json!("user"))), "nothing sent");
+    // other /config keys go through
+    h.rt.prompt(&sid, "/config theme=dark").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+}

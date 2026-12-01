@@ -69,14 +69,16 @@ pub fn ferrum_commands(kind: Option<BridgeKind>) -> &'static [FerrumCommand] {
 /// itself: not listed. Claude Code 2.1.333 in stream-JSON mode (checked live): `/focus`
 /// answers "isn't available here yet", `/fast` "not available in the Agent SDK"; `/color`
 /// colours the terminal's prompt bar (nothing in Ferrum); `/clear` starts another session
-/// behind the chat (Ferrum's New Chat does that); `extra-usage` is a renamed stub; names
+/// behind the chat (Ferrum's New Chat does that); `/config` sets terminal settings and
+/// the permission mode (the mode picker does that; the bridge refuses
+/// `/config permissionMode`); `extra-usage` is a renamed stub; names
 /// starting with `__` and `workflow-launch-exec` are internal.
 pub fn hidden(kind: Option<BridgeKind>, name: &str) -> bool {
     if name.starts_with("__") {
         return true;
     }
     match kind {
-        Some(BridgeKind::Claude) => matches!(name, "focus" | "fast" | "color" | "clear" | "extra-usage" | "workflow-launch-exec"),
+        Some(BridgeKind::Claude) => matches!(name, "focus" | "fast" | "color" | "clear" | "config" | "extra-usage" | "workflow-launch-exec"),
         _ => false,
     }
 }
