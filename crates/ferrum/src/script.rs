@@ -1525,10 +1525,13 @@ impl Workbench {
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
-        out["chat"] = crate::agent::chat::dump_chat(self);
         // Agent Mode
         out["mode"] = Value::from(self.mode.name());
         out["agentMode"] = crate::agent_mode::dump(self);
+        let (project, scratch) = crate::agent_mode::scratch::dump(self);
+        out["agentMode"]["project"] = project;
+        out["agentMode"]["scratch"] = scratch;
+        out["chat"] = crate::agent::chat::dump_chat(self);
         out["process"] = crate::agent_mode::dump_process(self);
         if self.mode == crate::agent_mode::WindowMode::Agent {
             let col = crate::agent_mode::layout::column(self, self.layout.aux_content);

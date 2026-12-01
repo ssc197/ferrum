@@ -359,6 +359,13 @@ fn setting(wb: &Workbench) -> Value {
 /// {server: hash}}, "disabled": [key], "userHooks": {slot: hash}, "folders": {folder:
 /// {"disabled": [key], "hooks": {slot: hash}, "plugins": {id: bool}, "off": bool}}}`.
 pub fn launch_ctx(wb: &Workbench) -> LaunchCtx {
+    if wb.workspace.is_some() && wb.trust.scratch {
+        // a scratch folder: the safe launch, the user's own (User-scope) items only; no
+        // per-folder choice applies and nothing of the folder loads
+        let mut ctx = launch_ctx_from(&setting(wb), None, false, true);
+        ctx.project_off = true;
+        return ctx;
+    }
     launch_ctx_from(&setting(wb), root_key(wb).as_deref(), wb.agent.settings.claude_project_settings, wb.workspace.is_none() || wb.is_trusted())
 }
 
@@ -393,7 +400,7 @@ pub fn launch_ctx_from(s: &Value, root: Option<&str>, claude_project_settings: b
 /// Turn "Load this project's skills, commands and subagents" on (after the confirmation,
 /// which lists what the project's settings ALSO apply) or off for this folder.
 pub fn set_project_skills(wb: &mut Workbench, on: bool, confirmed: bool) {
-    if wb.workspace.is_none() || !require_trust(wb) {
+    if wb.workspace.is_none() || refuse_in_scratch(wb) || !require_trust(wb) {
         return;
     }
     if on && !confirmed {
@@ -467,7 +474,7 @@ pub fn instructions_source(wb: &mut Workbench) -> Option<ferrum_agent::bridge::c
 
 /// Turn "Load this project's instructions" on or off for this folder.
 pub fn set_instructions(wb: &mut Workbench, on: bool) {
-    if wb.workspace.is_none() || !require_trust(wb) {
+    if wb.workspace.is_none() || refuse_in_scratch(wb) || !require_trust(wb) {
         return;
     }
     if write_folder(wb, |f| f["noInstructions"] = json!(!on)) {
@@ -652,7 +659,8 @@ enum HostKind {
 }
 
 fn host(wb: &mut Workbench, need_trust: bool) -> HostKind {
-    let trusted = wb.workspace.is_none() || wb.is_trusted();
+    // (a scratch folder: the user's own items may be changed; the folder's never load)
+    let trusted = wb.agents_trusted();
     if !super::hostfs::folder_is_remote(wb) {
         return HostKind::Local { root: super::hostfs::root(wb), trusted };
     }
@@ -721,7 +729,7 @@ fn submit(wb: &mut Workbench, req: Request, tag: Tag) {
     let tx = wb.agent.custom.tx.clone();
     let waker = wb.waker.clone();
     let need_trust = !matches!(req, Request::Scan);
-    if need_trust && !(wb.workspace.is_none() || wb.is_trusted()) {
+    if need_trust && !wb.agents_trusted() {
         let _ = tx.send(Done { tag, answer: json!({"ok": false, "error": "This folder is in Restricted Mode: trust it to change or run agent customizations."}) });
         waker();
         return;
@@ -1100,8 +1108,18 @@ fn with_item(wb: &mut Workbench, a: &Value, f: impl FnOnce(&mut Workbench, Item)
     }
 }
 
+/// A per-project switch in a scratch folder: refused (a scratch folder has no project
+/// customizations; its launch is always the safe launch with the user's own items).
+fn refuse_in_scratch(wb: &mut Workbench) -> bool {
+    if wb.workspace.is_some() && wb.trust.scratch {
+        wb.notify(Level::Info, "A scratch folder has no project customizations: only your own (User) items load there.");
+        return true;
+    }
+    false
+}
+
 fn require_trust(wb: &mut Workbench) -> bool {
-    if wb.workspace.is_some() && !wb.is_trusted() {
+    if wb.workspace.is_some() && !wb.agents_trusted() {
         wb.notify(Level::Warning, "This folder is in Restricted Mode: its agent customizations are shown read-only. Trust the folder to change or run them.");
         return false;
     }
@@ -1112,7 +1130,7 @@ fn require_trust(wb: &mut Workbench) -> bool {
 
 /// Turn a project MCP server on for this folder: bound to its exact definition.
 pub fn turn_on(wb: &mut Workbench, it: &Item) {
-    if !require_trust(wb) {
+    if !require_trust(wb) || (it.scope != Scope::User && refuse_in_scratch(wb)) {
         return;
     }
     if it.section != Section::Mcp {

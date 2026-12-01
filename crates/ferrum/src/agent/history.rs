@@ -207,7 +207,7 @@ fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Ms
     let tx = wb.agent.history.tx.clone();
     let waker = wb.waker.clone();
     let Some((_, path)) = folder(wb) else { return };
-    let trusted = wb.is_trusted();
+    let trusted = wb.agents_trusted();
     let remote = if super::hostfs::folder_is_remote(wb) {
         if !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_HISTORY)) {
             let _ = tx.send(done(json!({"ok": false, "error": "The Ferrum server on the remote host is too old to list Claude Code's chats: reconnect to update it."})));
@@ -739,20 +739,73 @@ fn delete(wb: &mut Workbench, s: Summary) {
         h::CODEX if codex_ready(wb) => (Some("Delete It in Codex Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. Codex keeps the chat unless you delete it there too (Codex's own thread/delete).", ferrum_agent::policy::reveal(&s.title))),
         _ => (None, format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list; {name} keeps its own record.", ferrum_agent::policy::reveal(&s.title))),
     };
-    let mut buttons = vec!["Remove from List"];
+    let mut buttons: Vec<String> = vec!["Remove from List".into()];
     if let Some(x) = extra {
-        buttons.push(x);
+        buttons.push(x.into());
     }
-    buttons.push("Cancel");
+    // a chat without a project: its scratch folder goes with it
+    let scratch = scratch_folder(wb);
+    let mut detail = detail;
+    let trash = scratch.as_ref().map(|f| {
+        let (n, more) = ferrum_agent::scratch::count_files(f, 10_000);
+        buttons.push(format!("Delete Chat and Move Its Scratch Folder to the Trash ({n}{} file{})", if more { "+" } else { "" }, if n == 1 && !more { "" } else { "s" }));
+        detail.push_str(" Its scratch folder is removed with it when it is empty.");
+        buttons.len() - 1
+    });
+    buttons.push("Cancel".into());
     let cancel = buttons.len() - 1;
-    let m = crate::modal::Modal::new("Delete this chat from the history?", &detail, &buttons, cancel, move |wb, _cx, c| {
+    let labels: Vec<&str> = buttons.iter().map(String::as_str).collect();
+    let m = crate::modal::Modal::new("Delete this chat from the history?", &detail, &labels, cancel, move |wb, _cx, c| {
         if c == cancel {
             return;
         }
+        if Some(c) == trash {
+            delete_with_scratch_folder(wb, &s);
+            return;
+        }
         delete_now(wb, &s, c == 1);
+        remove_scratch_if_empty(wb);
     });
     let m = if extra.is_some() { m.irreversible(1) } else { m };
+    let m = match trash {
+        Some(t) => m.irreversible(t),
+        None => m,
+    };
     wb.show_modal(m);
+}
+
+/// The window's folder when it is a scratch folder of this machine (computed again).
+fn scratch_folder(wb: &Workbench) -> Option<PathBuf> {
+    if !wb.trust.scratch || super::hostfs::folder_is_remote(wb) {
+        return None;
+    }
+    super::root(wb).filter(|f| crate::agent_mode::scratch::is_scratch(f))
+}
+
+/// "Remove from List" of a scratch chat: an empty scratch folder is removed (`rmdir`).
+fn remove_scratch_if_empty(wb: &mut Workbench) {
+    let (Some(f), Ok(root)) = (scratch_folder(wb), crate::agent_mode::scratch::root()) else { return };
+    match ferrum_agent::scratch::remove_if_empty(&root, &f) {
+        Ok(true) => log::info!("empty scratch folder {} removed with its chat", f.display()),
+        Ok(false) => {}
+        Err(e) => wb.notify(Level::Warning, &format!("The scratch folder was not removed: {e}")),
+    }
+}
+
+/// The third button: the chat's agent is stopped, the chat removed from the list, and its
+/// scratch folder moved to the trash (never unlinked).
+fn delete_with_scratch_folder(wb: &mut Workbench, s: &Summary) {
+    let (Some(f), Ok(root)) = (scratch_folder(wb), crate::agent_mode::scratch::root()) else {
+        wb.notify(Level::Warning, "This chat's scratch folder is not a scratch folder any more: nothing was moved.");
+        return;
+    };
+    super::stop_all(wb, "scratch folder deleted");
+    delete_now(wb, s, false);
+    let op = ferrum_workspace::fsops::ResourceOp::Delete { path: f.clone(), recursive: true, ignore_if_not_exists: false };
+    match ferrum_workspace::fsops::apply(&op, &[root]) {
+        Ok(_) => wb.notify(Level::Info, "The chat was deleted and its scratch folder moved to the trash."),
+        Err(e) => wb.notify(Level::Warning, &format!("The scratch folder was not moved to the trash: {e}")),
+    }
 }
 
 pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
@@ -829,6 +882,8 @@ pub fn register(wb: &mut Workbench) {
             match s("do").as_str() {
                 "rename" => rename_to(wb, &sum.agent, &sum.id, &s("title")),
                 "delete" => delete_now(wb, &sum, a.get("agentToo").and_then(Value::as_bool) == Some(true)),
+                // the Delete dialog itself (the pick's choice)
+                "deleteDialog" => delete(wb, sum),
                 "clear" => clear_now(wb),
                 _ => {}
             }

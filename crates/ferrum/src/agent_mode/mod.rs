@@ -9,10 +9,11 @@
 //! touched by a switch: the same connection, session, turn, cards and queue.
 //!
 //! The mode, the dormant services, the chat-only window and the switch.
-//! The navigation, the side pane, pages, the scratch folder and the first-run page are
+//! `scratch`: the private folder of a chat without a project.
 
 pub mod layout;
 pub mod light;
+pub mod scratch;
 
 use crate::host::HostPath;
 use crate::workbench::Workbench;

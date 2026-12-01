@@ -294,6 +294,8 @@ pub struct AgentService {
     pub history: history::History,
     /// Ferrum's slash commands waiting for their bridge's answer (`customize::slash`).
     pub slash: customize::slash::Requests,
+    /// A chat without a project: its scratch folder (`agent_mode::scratch`).
+    pub scratch: crate::agent_mode::scratch::ScratchChat,
 }
 
 /// One agent's detection result: (id, what was found, why it cannot be started here).
@@ -313,6 +315,9 @@ pub enum Unavailable {
     RemoteFailed,
     /// Restricted Mode: the folder is not trusted.
     Restricted,
+    /// A chat without a project, and this run has no scratch folder
+    /// (`agent_mode::scratch::NOT_CONFIGURED`).
+    NoScratch,
 }
 
 impl Unavailable {
@@ -324,6 +329,7 @@ impl Unavailable {
             Unavailable::RemoteTooOld => "remoteTooOld",
             Unavailable::RemoteFailed => "remoteFailed",
             Unavailable::Restricted => "restricted",
+            Unavailable::NoScratch => "noScratch",
         }
     }
 
@@ -351,6 +357,7 @@ impl Unavailable {
                 "Agents need a trusted folder",
                 "Agents need a trusted folder, and this one is in Restricted Mode. An agent reads, changes and runs code in the folder it works in: trust the folder first if you trust its authors.",
             ),
+            Unavailable::NoScratch => ("No scratch folder", "No scratch folder is configured for this run. Open a folder to work with an agent."),
         }
     }
 }
@@ -433,6 +440,7 @@ impl Default for AgentService {
             handoff_failed_mode: None,
             history: Default::default(),
             slash: Default::default(),
+            scratch: Default::default(),
         }
     }
 }
@@ -484,6 +492,7 @@ pub fn install(wb: &mut Workbench) {
     handoff::register(wb);
     history::register(wb);
     customize::install(wb);
+    crate::agent_mode::scratch::register_commands(wb);
 }
 
 /// User settings changed (or first read): registry, selection.
@@ -512,7 +521,13 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
     if !wb.agent.settings.enabled {
         return Some(Unavailable::Off);
     }
-    let Some(ws) = wb.workspace.as_ref() else { return Some(Unavailable::NoFolder) };
+    let Some(ws) = wb.workspace.as_ref() else {
+        // a chat without a project: its scratch folder comes with the first message
+        if wb.agent.scratch.pending {
+            return crate::agent_mode::scratch::root().err().map(|_| Unavailable::NoScratch);
+        }
+        return Some(Unavailable::NoFolder);
+    };
     if ws.root.is_remote() {
         // The agent runs INSIDE the remote host (started and supervised by the Ferrum
         // server there): it needs the connection and a server that hosts agents.
@@ -525,10 +540,23 @@ pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
             return Some(Unavailable::RemoteFailed);
         }
     }
-    if !wb.is_trusted() {
+    // a scratch folder: agents run (and nothing else that runs a folder's content does)
+    if !wb.agents_trusted() {
         return Some(Unavailable::Restricted);
     }
     None
+}
+
+/// The agent settings that apply in the open folder: the user's, except that in a scratch
+/// folder Claude Code always gets Ferrum's safe launch (`ferrum.agent.claude.projectSettings`
+/// is not honoured there: nothing in a scratch folder is the user's configuration,
+pub fn settings_here(wb: &Workbench) -> std::borrow::Cow<'_, AgentSettings> {
+    if wb.workspace.is_some() && wb.trust.scratch && wb.agent.settings.claude_project_settings {
+        let mut s = wb.agent.settings.clone();
+        s.claude_project_settings = false;
+        return std::borrow::Cow::Owned(s);
+    }
+    std::borrow::Cow::Borrowed(&wb.agent.settings)
 }
 
 /// [`unavailable`] as the sentence shown to the user (with the host's name and, when the
@@ -613,7 +641,7 @@ pub fn ensure_detect(wb: &mut Workbench, force: bool) {
     let claude_limits: BTreeMap<String, registry::LaunchLimits> = entries
         .iter()
         .filter(|e| matches!(e.kind, registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }))
-        .map(|e| (e.id.clone(), wb.agent.settings.claude_options(&e.id).limits))
+        .map(|e| (e.id.clone(), settings_here(wb).claude_options(&e.id).limits))
         .collect();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
@@ -664,7 +692,7 @@ pub(crate) fn policy_config_for(wb: &Workbench, root: &Path) -> PolicyConfig {
 fn policy_config(wb: &Workbench, root: &Path) -> PolicyConfig {
     let (editor_dirs, home) = hostfs::policy_places(wb);
     let mut cfg = PolicyConfig {
-        trusted: wb.is_trusted(),
+        trusted: wb.agents_trusted(),
         roots: vec![root.to_path_buf()],
         editor_dirs,
         home,
@@ -754,7 +782,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             };
             // The bridge checks the project-configuration gate right before EVERY process
             // it starts itself (Claude Code: one per session, resumes).
-            let mut opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: wb.agent.settings.claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
+            let mut opts = ferrum_agent::bridge::BridgeOptions { client_version: env!("CARGO_PKG_VERSION").into(), claude: settings_here(wb).claude_options(id), file_view: Some(view), gate: gate.clone(), host: host_seams.clone() };
             // "Load this project's skills, commands and subagents" (per folder): the project
             // setting source too (MCP strict and hooks off stay)
             opts.claude.limits.project_source = opts.claude.limits.user_settings_only && customize::launch_ctx(wb).loads_project_skills();
@@ -936,7 +964,7 @@ pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
 
 /// Bring every runtime's policy in line with the window's trust decision.
 fn sync_trust(wb: &mut Workbench) {
-    let trusted = wb.is_trusted();
+    let trusted = wb.agents_trusted();
     for c in wb.agent.conns.values_mut() {
         if let Some(rt) = c.rt.as_mut()
             && rt.policy().config().trusted != trusted
@@ -1445,6 +1473,12 @@ pub struct Caps {
 
 /// The second line of every chat's introduction.
 pub const INTRO_FERRUM: &str = "Ferrum shows what it does and lets you review or undo its changes.";
+
+/// The intro's second line: [`INTRO_FERRUM`], or for a chat without a project where it works
+/// (`agent_mode::scratch::INTRO`).
+pub fn intro_second(wb: &Workbench) -> &'static str {
+    if crate::agent_mode::scratch::chat_without_project(wb) { crate::agent_mode::scratch::INTRO } else { INTRO_FERRUM }
+}
 
 /// The first line of a chat's introduction: the agent, its mode, and the one thing that
 /// matters about that mode, in plain words. The full statement is [`Caps::summary`].

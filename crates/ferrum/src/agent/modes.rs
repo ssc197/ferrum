@@ -93,6 +93,10 @@ fn read_modes() -> Value {
 }
 
 fn folder_key(wb: &Workbench) -> Option<String> {
+    // a scratch folder has no per-folder override (each chat has its own folder)
+    if wb.trust.scratch {
+        return None;
+    }
     super::root(wb).map(|r| super::guard::decision_name(wb, &r))
 }
 

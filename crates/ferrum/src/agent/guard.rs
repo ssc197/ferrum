@@ -124,7 +124,7 @@ fn store_decision(name: &str, key: &str) -> std::io::Result<()> {
 /// Which agent family the dialog speaks about, and the launch profile that is part of the
 /// decision key (a change of the launch limits asks again).
 pub fn family_and_profile(wb: &Workbench, id: &str) -> (Family, LaunchProfile) {
-    launch_profile(id, wb.agent.entry(id).map(|e| &e.kind), &wb.agent.settings, &super::customize::gate_tag(wb))
+    launch_profile(id, wb.agent.entry(id).map(|e| &e.kind), &super::settings_here(wb), &super::customize::gate_tag(wb))
 }
 
 /// [`family_and_profile`] from its inputs (also the headless routine runs: the same key).
@@ -279,7 +279,7 @@ fn claude_probe_input(wb: &Workbench, id: &str) -> Option<(PathBuf, ferrum_agent
         Some(super::Avail::Ready { program, .. }) => program.clone(),
         _ => return None,
     };
-    Some((program, wb.agent.settings.claude_options(id).limits))
+    Some((program, super::settings_here(wb).claude_options(id).limits))
 }
 
 /// The dialog in its short form: the one-line message, at most three lines that matter for
@@ -514,15 +514,21 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
         Some(super::Avail::Ready { program, .. }) => format!("Ferrum starts: {}{}", program.display(), if super::hostfs::folder_is_remote(wb) { format!(" (in {})", wb.host.label()) } else { String::new() }),
         _ => String::new(),
     };
+    // a scratch folder starts empty: what is there was written during this chat
+    let scratch = wb.workspace.is_some() && wb.trust.scratch;
     let detail = format!(
-        "{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}{}{program}",
+        "{}{}\n\n{}\n\nStart the agent only if you have read these files and trust them. {tail}{}{program}",
+        if scratch { format!("{SCRATCH_SENTENCE}\n\n") } else { String::new() },
         cfg.summary(40),
         agent_paragraph(&name, family, &cfg, verified),
         if program.is_empty() { "" } else { "\n\n" }
     );
     let key = cfg.key;
     let r2 = root.clone();
-    let (message, mut summary) = gate_summary(&name, family, &cfg, verified);
+    let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
+    if scratch {
+        message = format!("{message} {SCRATCH_SENTENCE}");
+    }
     if matches!(family, Family::ClaudeBridge { limits: true } | Family::ClaudeBridgeProject)
         && let Some(l) = super::customize::gate_line(wb)
     {
@@ -593,6 +599,9 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     .for_folder(root);
     wb.show_modal(m);
 }
+
+/// The extra sentence of the dialog in a scratch folder.
+pub const SCRATCH_SENTENCE: &str = "This is a scratch folder of Ferrum: these files were written during this chat.";
 
 /// The tag of the project-configuration dialog.
 pub const GATE_DIALOG: &str = "agent-project-config";

@@ -2113,7 +2113,7 @@ impl ChatView {
         let th = &wb.theme;
         let m = wb.m;
         let sel = wb.agent.selected.clone();
-        let text = format!("{}\n{}", super::intro(wb, &sel), super::INTRO_FERRUM);
+        let text = format!("{}\n{}", super::intro(wb, &sel), super::intro_second(wb));
         let st = markdown::Style { th, m: &m, fg: th.desc_fg, default_lang: None };
         let lay = markdown::layout(cx, &markdown::plain(&text), &st, w);
         if paint {
@@ -3383,6 +3383,14 @@ fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec
 fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, text: Option<String>, now: bool) {
     let text = text.unwrap_or_else(|| v.input.text().to_string());
     if text.trim().is_empty() {
+        return;
+    }
+    // a chat without a project: its scratch folder is made (and opened) now, before the
+    // message goes the normal way
+    if let Err(e) = crate::agent_mode::scratch::before_send(wb, cx) {
+        let sel = wb.agent.selected.clone();
+        super::push_extra(wb, &sel, Extra::Error(e));
+        cx.request_redraw();
         return;
     }
     // the user's own message shows in the frame of the Enter that sent it
