@@ -59,6 +59,7 @@ fn scrollbar_style(th: &UiTheme) -> ScrollbarStyle {
         thumb_hover: th.slider_hover,
         thumb_active: th.slider_active,
         min_thumb: 20.0,
+        round: true,
     }
 }
 

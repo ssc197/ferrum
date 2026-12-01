@@ -63,6 +63,14 @@ impl Image {
     }
 }
 
+/// One painted item ([`Scene::inspect`]).
+#[derive(Clone, Debug)]
+pub enum Painted {
+    Text { layer: usize, text: String, origin: Point, size: f32, color: Option<Color>, clip: Rect },
+    Rect { layer: usize, rect: Rect, style: RectStyle, clip: Rect },
+    Shadow { layer: usize, rect: Rect, blur: f32, clip: Rect },
+}
+
 /// Full rect styling for [`Scene::rect`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectStyle {
@@ -183,6 +191,34 @@ impl Scene {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// What the scene draws, for audits and tests (script `dump-painted`): every text line
+    /// and every filled or outlined rect, in paint order, with its layer index.
+    pub fn inspect(&self) -> Vec<Painted> {
+        let mut out = Vec::new();
+        for (li, l) in self.used_layers().iter().enumerate() {
+            for p in &l.prims {
+                match p {
+                    Prim::Text(t) => out.push(Painted::Text {
+                        layer: li,
+                        text: t.line.text.to_string(),
+                        origin: t.origin,
+                        size: t.line.font_size,
+                        color: t.color.or_else(|| t.line.styles.first().map(|s| s.color)),
+                        clip: t.clip,
+                    }),
+                    Prim::Quad(q) if q.kind == QuadKind::Rect => out.push(Painted::Rect { layer: li, rect: q.rect, style: q.style, clip: q.clip }),
+                    Prim::Quad(q) => {
+                        if let QuadKind::Shadow { blur } = q.kind {
+                            out.push(Painted::Shadow { layer: li, rect: q.rect, blur, clip: q.clip });
+                        }
+                    }
+                    Prim::Image(_) => {}
+                }
+            }
+        }
+        out
     }
 
     // ----- clip & layers -----

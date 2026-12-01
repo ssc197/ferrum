@@ -31,6 +31,8 @@ pub struct ScrollbarStyle {
     pub thumb_hover: Color,
     pub thumb_active: Color,
     pub min_thumb: f32,
+    /// A pill-shaped slider: radius = half the bar's thickness.
+    pub round: bool,
 }
 
 impl Default for ScrollbarStyle {
@@ -42,6 +44,7 @@ impl Default for ScrollbarStyle {
             thumb_hover: Color::rgba(0x646464b3),
             thumb_active: Color::rgba(0xbfbfbf66),
             min_thumb: 20.0,
+            round: false,
         }
     }
 }
@@ -133,7 +136,11 @@ impl Scrollbar {
             } else {
                 style.thumb
             };
-            scene.fill_rect(t, c);
+            if style.round {
+                scene.fill_rounded(t, (t.w.min(t.h) * 0.5).floor(), c);
+            } else {
+                scene.fill_rect(t, c);
+            }
         }
     }
 
@@ -344,5 +351,24 @@ mod tests {
         s.jump(3.0);
         assert!(!s.is_animating());
         assert_eq!(s.value(), 3.0);
+    }
+
+    #[test]
+    fn a_rounded_slider_has_half_its_thickness_as_radius() {
+        use crate::geometry::Size;
+        use crate::scene::Painted;
+        let style = ScrollbarStyle { round: true, ..ScrollbarStyle::default() };
+        let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
+        let m = ScrollMetrics { viewport: 100.0, content: 400.0, offset: 0.0 };
+        Scrollbar::vertical().paint(&mut scene, Rect::new(190.0, 0.0, 10.0, 100.0), m, &style);
+        let radii: Vec<f32> = scene.inspect().iter().filter_map(|p| match p {
+            Painted::Rect { style, .. } if style.fill.a > 0.0 => Some(style.radius),
+            _ => None,
+        }).collect();
+        assert_eq!(radii, vec![5.0], "one thumb with radius 5");
+        // the default stays square
+        let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
+        Scrollbar::vertical().paint(&mut scene, Rect::new(190.0, 0.0, 10.0, 100.0), m, &ScrollbarStyle::default());
+        assert!(scene.inspect().iter().all(|p| !matches!(p, Painted::Rect { style, .. } if style.radius > 0.0)));
     }
 }

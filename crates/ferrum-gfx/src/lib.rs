@@ -28,7 +28,7 @@ pub use geometry::{Color, Point, Rect, Size};
 pub use headless::{Headless, RgbaImage, render_to_png};
 pub use input::{CursorIcon, Event, Key, Keystroke, KeystrokeParseError, Modifiers, MouseButton};
 pub use renderer::{GpuInfo, RenderStats};
-pub use scene::{Image, RectStyle, Scene, ring_strips};
+pub use scene::{Image, Painted, RectStyle, Scene, ring_strips};
 pub use software::{PixelRect, SoftwareRenderer, SoftwareStats};
 pub use text::{
     FontId, FontSpec, MonoMetrics, ShapedLine, TextConfig, TextStats, TextStyle, TextSystem, is_pua,
