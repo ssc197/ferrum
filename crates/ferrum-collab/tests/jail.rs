@@ -133,7 +133,12 @@ fn default_exclusions() {
     // Case: a Windows host's file system ignores case, so do its exclusions.
     assert_eq!(jail(WINDOWS).admit(&vp("/proj/.GIT/config")), Err(Refusal::Excluded));
     assert_eq!(jail(WINDOWS).admit(&vp("/proj/.Env")), Err(Refusal::Excluded));
-    assert!(jail(LINUX).admit(&vp("/proj/.GIT/config")).is_ok());
+    // A Linux host's folder may sit on a case-insensitive mount (WSL's
+    // /mnt/c, ext4 casefold, vfat, CIFS) where `.ENV` opens `.env` and `realpath` keeps the
+    // caller's spelling: exclusions ignore case on every host.
+    for p in ["/proj/.GIT/config", "/proj/.ENV", "/proj/ID_RSA", "/proj/server.PEM", "/proj/.SSH/known_hosts", "/proj/Secrets.yaml"] {
+        assert_eq!(jail(LINUX).admit(&vp(p)), Err(Refusal::Excluded), "{p}");
+    }
     // A user's own list replaces the default.
     let j = Jail::new(root(), "proj", &["**/build/**".into(), "*.log".into()], LINUX).unwrap();
     assert_eq!(j.admit(&vp("/proj/build")), Err(Refusal::Excluded));
