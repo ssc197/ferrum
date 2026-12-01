@@ -270,6 +270,11 @@ impl Workbench {
                 }
                 Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
                 Hit::TitleAvatars => return Some(Target::new(r, crate::collab::ui::avatars_tooltip(self), Place::Below)),
+                Hit::TitleNavToggle => {
+                    let t = if self.am.nav.visible && self.layout.sidebar.w > 0.0 { "Hide chat list" } else { "Show chat list" };
+                    return Some(Target::new(r, self.tip_with_key(t, "workbench.action.toggleSidebarVisibility"), Place::Below));
+                }
+                Hit::TitleNewChat => return Some(Target::new(r, self.tip_with_key("New chat", crate::agent_mode::nav::NEW_CHAT), Place::Below)),
                 Hit::TitleOpenInEditor => {
                     let mut t = self.tip_with_key("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR);
                     let n = crate::agent_mode::unsaved_count(self);

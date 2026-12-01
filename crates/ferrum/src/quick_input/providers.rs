@@ -214,6 +214,8 @@ fn command_items(wb: &Workbench, q: &str) -> Vec<QuickItem> {
         .commands
         .iter()
         .filter(|c| c.palette)
+        // Agent Mode lists only the commands flagged for it.
+        .filter(|c| wb.mode != crate::agent_mode::WindowMode::Agent || c.agent_mode)
         .map(|c| QuickItem {
             label: c.label(),
             keybinding: wb.keymap.label_for(&c.id),

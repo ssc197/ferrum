@@ -151,7 +151,7 @@ pub fn recovered_copies_detail(names: &[String]) -> String {
 const PANE_PATH_PREFIX: &str = "ferrum-pane:";
 
 impl Workbench {
-    pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
+    pub(crate) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
         // `--join <link>`: an empty window joins the session in place.
         // `--open-url <ferrum://...>`: the join prompt with the link (never a join by itself).

@@ -34,6 +34,10 @@ pub struct Command {
     pub palette: bool,
     /// Only registered in scripted test mode (never in a normal window).
     pub test_only: bool,
+    /// Available in Agent Mode: listed in its palette and run by its
+    /// keybindings. Set by [`Command::in_agent_mode`] or the policy of
+    /// `agent_mode::commands::flagged_by_default` when registered.
+    pub agent_mode: bool,
     pub handler: Handler,
 }
 
@@ -74,6 +78,7 @@ impl Command {
             category: None,
             palette: true,
             test_only: false,
+            agent_mode: false,
             handler: Rc::new(handler),
         }
     }
@@ -91,6 +96,11 @@ impl Command {
     pub fn test_only(mut self) -> Command {
         self.test_only = true;
         self.palette = false;
+        self
+    }
+    /// Available in Agent Mode.
+    pub fn in_agent_mode(mut self) -> Command {
+        self.agent_mode = true;
         self
     }
     /// `Category: Title` as shown in the palette.
@@ -147,7 +157,8 @@ impl CommandRegistry {
         self.insert(c);
     }
 
-    fn insert(&mut self, c: Command) {
+    fn insert(&mut self, mut c: Command) {
+        c.agent_mode |= crate::agent_mode::commands::flagged_by_default(&c.id);
         if let Some(&i) = self.by_id.get(&c.id) {
             self.cmds[i] = c;
         } else {

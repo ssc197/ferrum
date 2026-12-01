@@ -190,6 +190,8 @@ pub fn default_settings() -> Value {
         "ferrum.agent.codex.defaultMode": "ask",
         "ferrum.agent.claude.allowPersistentRules": false,
         "ferrum.agent.handoff.confirm": true,
+        // How Ferrum starts, user layer only: "ask" | "ide" | "agent".
+        "ferrum.startupMode": "ask",
         "ferrum.collab.userName": ""
     })
 }

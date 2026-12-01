@@ -11,10 +11,15 @@
 //! The mode, the dormant services, the chat-only window and the switch.
 //! `scratch`: the private folder of a chat without a project.
 //! `nav`: the navigation and the chat list.
+//! `firstrun`: the startup choice and the first-run page; `pages`: Customize and Settings in
+//! the centre; `commands`: the command and keybinding filter.
 
+pub mod commands;
+pub mod firstrun;
 pub mod layout;
 pub mod light;
 pub mod nav;
+pub mod pages;
 pub mod scratch;
 
 use crate::host::HostPath;
@@ -71,6 +76,10 @@ pub struct State {
     pub switches: u32,
     /// The navigation.
     pub nav: nav::Nav,
+    /// The first-run page while it is on screen.
+    pub first_run: Option<firstrun::FirstRun>,
+    /// The page in the centre.
+    pub pages: pages::Pages,
 }
 
 /// Is `wb` in Agent Mode?
@@ -90,6 +99,7 @@ pub fn register(wb: &mut Workbench) {
     );
     c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
     nav::register(wb);
+    firstrun::register(wb);
 }
 
 /// Agent Mode's start-up instead of `open_start_paths`: with a
@@ -203,6 +213,9 @@ pub fn open_in_editor(wb: &mut Workbench, cx: &mut Cx, file: Option<PathBuf>) {
         }
     }
     keep_chat_shown(wb);
+    // The IDE's OS title (Agent Mode's names the chat).
+    let folder = wb.workspace.as_ref().and_then(|w| w.root.file_name());
+    wb.set_window_title(cx, folder.as_deref());
     let file = file.or_else(|| wb.am.pending_file.take());
     match file {
         Some(f) => {
@@ -267,8 +280,10 @@ pub fn dump(wb: &mut Workbench) -> Value {
     let services = services(wb);
     let terminals = crate::terminal::running_count(wb);
     let nav = nav::dump(wb);
+    let pages = pages::dump(wb);
     json!({
-        "page": "chat",
+        "page": pages["page"].clone(),
+        "pages": pages,
         "nav": nav,
         "newWindows": wb.am.nav.new_windows,
         "services": services,
@@ -276,6 +291,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
         "switches": wb.am.switches,
         "titleBar": {
             "title": layout::title_text(wb),
+            "navToggle": (wb.mode == WindowMode::Agent).then(|| { let r = layout::left_buttons(wb).0; json!([r.x, r.y, r.w, r.h]) }),
+            "newChat": if wb.mode == WindowMode::Agent { layout::left_buttons(wb).1.map(|r| json!([r.x, r.y, r.w, r.h])) } else { None },
             "openInEditor": (wb.mode == WindowMode::Agent).then(|| json!({
                 "rect": wb.layout_open_in_editor().map(|r| json!([r.x, r.y, r.w, r.h])),
                 "unsaved": unsaved_count(wb),

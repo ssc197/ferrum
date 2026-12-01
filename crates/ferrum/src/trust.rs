@@ -775,7 +775,7 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
 /// Settings read from the user layer only, in every folder, trusted or not:
 /// 3.9: a workspace must not change who can reach the host or what is excluded).
 /// `crate::collab::setting` is how they are read.
-pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab."];
+pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode."];
 
 /// Settings whose workspace (`.vscode/settings.json`) value is ignored while the folder is
 /// untrusted: anything that selects a program, its arguments / environment, a resource
@@ -805,6 +805,10 @@ pub fn is_restricted_key(k: &str) -> bool {
         // Routines: which cloud services Ferrum lists (Codex Cloud, Claude Code's routines,
         // whose refresh costs tokens) is the user's choice only.
         "ferrum.routines.",
+        // Agent Mode: how Ferrum starts and the chat-first window's own settings are the
+        // user's choice only.
+        "ferrum.startupMode",
+        "ferrum.agentMode.",
     ];
     if PREFIXES.iter().any(|p| k == p.trim_end_matches('.') || k.starts_with(p)) {
         return true;

@@ -282,6 +282,16 @@ pub static SCHEMA: &[SettingDef] = &[
     d("editor.guides.indentation", Editor, "Draw indentation guides.", Bool),
     d("editor.quickSuggestions", Editor, "Show suggestions while typing.", Bool),
     // ---- Agents (read from the user settings only)
+    d(
+        "ferrum.startupMode",
+        Agents,
+        "How Ferrum starts: the IDE, Agent Mode, or ask.",
+        Segmented(&[("ide", "The IDE."), ("agent", "Agent Mode: a chat-first window."), ("ask", "Ask at the next start.")]),
+    )
+    .titled("Start in")
+    .labeled(&[("ide", "IDE"), ("agent", "Agent Mode"), ("ask", "Ask")])
+    .user_only()
+    .common(),
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d(
         "ferrum.agent.follow",
