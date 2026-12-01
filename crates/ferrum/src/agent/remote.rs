@@ -399,7 +399,7 @@ impl RemoteAgents {
                 .collect();
             (v, d.truncated || d.diff_cut)
         });
-        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated, missed: false }, diff))
+        Ok((Snap { local: None, slot: Some(slot), truncated: d.truncated, missed: false, approx: false }, diff))
     }
 
     /// A snapshot the user's typing started, so the server's first walk of the folder does
@@ -436,6 +436,10 @@ pub struct Snap {
     /// This machine's snapshot listed a nested instruction file or `.claude/` folder the
     /// configuration check's cached search had not found (its search was forgotten).
     pub missed: bool,
+    /// The last complete snapshot of a folder whose changes the file system does not report
+    /// (a WSL share or a network drive opened as a Windows folder), used so that the message
+    /// does not wait for a walk: what changed between the turns may be listed too.
+    pub approx: bool,
 }
 
 /// The reasons the server's snapshot gives are the literals of `ferrum_agent::manifest`

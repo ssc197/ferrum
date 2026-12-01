@@ -441,6 +441,8 @@ pub struct Tracker {
     /// The last snapshot's wall time and the paths it recorded (tests, diagnostics).
     pub last_us: u64,
     pub last_paths: usize,
+    /// Tests: every whole-folder walk takes at least this long (a slow file system).
+    walk_delay: std::time::Duration,
 }
 
 /// One snapshot of a [`Tracker`] and the paths it recorded anew (`None`: the whole folder
@@ -479,7 +481,27 @@ impl Tracker {
             updates: 0,
             last_us: 0,
             last_paths: 0,
+            walk_delay: std::time::Duration::ZERO,
         }
+    }
+
+    /// Tests: a file system that reports no change (a WSL share, a network drive) and whose
+    /// whole-folder walk takes at least `walk_delay`.
+    pub fn unwatched_for_test(mut self, walk_delay: std::time::Duration) -> Tracker {
+        self.tried = true;
+        self.walk_delay = walk_delay;
+        self
+    }
+
+    /// The file system does not report this folder's changes (known after the first
+    /// snapshot): every [`Tracker::snapshot`] walks the whole folder.
+    pub fn unwatched(&self) -> bool {
+        self.tried && self.watch.is_none()
+    }
+
+    /// The last snapshot taken, if any.
+    pub fn last(&self) -> Option<Arc<Manifest>> {
+        self.base.clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -538,6 +560,9 @@ impl Tracker {
         }
         let mut m = Manifest::default();
         let mut nested = Vec::new();
+        if !self.walk_delay.is_zero() {
+            std::thread::sleep(self.walk_delay);
+        }
         if walk(&mut m, &self.root, &self.root, self.max_entries, self.watch.as_ref(), &mut nested, &mut None) {
             log::info!("folder snapshots of {}: a change watch could not be added; every snapshot walks the folder", self.root.display());
             self.watch = None;

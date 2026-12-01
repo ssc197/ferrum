@@ -124,6 +124,11 @@ pub fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
 
 /// [`run`] with the folder on this machine, whatever binary the suite runs in.
 pub fn run_local(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
+    run_local_env(e, script, args, &[])
+}
+
+/// [`run_local`] with extra environment variables (test hooks).
+pub fn run_local_env(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
@@ -136,6 +141,9 @@ pub fn run_local(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
         .env("FERRUM_LOG", "warn")
         // No real adapters: detection of the built-ins finds nothing (fast, deterministic).
         .env("PATH", std::env::var("FERRUM_TEST_PATH").unwrap_or_else(|_| format!("{}:/usr/bin:/bin", e.root.join("bin").display())));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let out = common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }

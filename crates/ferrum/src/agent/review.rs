@@ -798,6 +798,9 @@ impl SidebarView for ReviewView {
                     let shown = if names.len() > 6 { format!("{} and {} more", names[..6].join(", "), names.len() - 6) } else { names.join(", ") };
                     para(cx, scene, &mut y, &format!("Saved in Ferrum during the turn ({}): {shown}", saved.len()), th.desc_fg, false);
                 }
+                if target(wb).is_some_and(|k| wb.agent.scans.approx.contains(&k)) {
+                    para(cx, scene, &mut y, "This folder's file system does not report changes (a WSL or network folder opened from Windows), so the message did not wait for a new snapshot: changes made between the turns may be listed too. Reopen the folder in WSL for exact, fast snapshots.", th.warning_icon, false);
+                }
                 if truncated {
                     para(cx, scene, &mut y, "This folder has more files than Ferrum compares per turn: changes beyond that bound (other than Git and agent control files) are not listed.", th.warning_icon, false);
                 }

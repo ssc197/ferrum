@@ -2539,6 +2539,7 @@ pub fn dump(wb: &Workbench) -> Value {
                                 "flags": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.flags.iter().map(|f| format!("{:?}", f.flag).split([' ', '{']).next().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default(),
                                 "notes": a.audits.get(&(c.id.clone(), t.id)).map(|x| x.notes.clone()).unwrap_or_default(),
                                 "scanned": guard::unannounced(wb, &c.id, t.id).is_some(),
+                                "approx": wb.agent.scans.approx.contains(&(c.id.clone(), t.id)),
                                 "unannounced": guard::unannounced(wb, &c.id, t.id).map(|(v, _)| v.iter().map(|u| json!({"path": u.path.display().to_string(), "change": u.change, "dangerous": u.dangerous.is_some(), "why": u.dangerous})).collect::<Vec<_>>()),
                             })
                         })
