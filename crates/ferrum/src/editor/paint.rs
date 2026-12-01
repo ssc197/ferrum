@@ -59,6 +59,7 @@ fn scrollbar_style(th: &UiTheme) -> ScrollbarStyle {
         thumb_hover: th.slider_hover,
         thumb_active: th.slider_active,
         min_thumb: 20.0,
+        round: true,
     }
 }
 
@@ -847,8 +848,8 @@ pub fn paint_editor(
         let t = cx.text().shape(note, FontId::UI, m.ui_small, th.widget_fg);
         let pad = m.px(6.0);
         let r = Rect::new(text.right() - t.width() - pad * 3.0, text.bottom() - m.px(26.0), t.width() + pad * 2.0, m.px(20.0));
-        scene.fill_rounded(r, 3.0, th.widget_bg);
-        scene.stroke_rect(r, 1.0, th.widget_border);
+        scene.fill_rounded(r, m.px(6.0), th.widget_bg);
+        scene.border(r, 1.0, m.px(6.0), th.widget_border);
         scene.draw_text_line(&t, Point::new(r.x + pad, r.y), r.h);
     }
 
@@ -893,7 +894,8 @@ pub fn paint_editor(
     for s in view.sels.iter() {
         let row = buf.row_of(s.head);
         let y = (vbar.y + frac(row) * vbar.h).floor();
-        scene.fill_rect(Rect::new(vbar.x + 1.0, y, vbar.w - 1.0, 2.0), th.cursor.with_alpha(0.6));
+        // the text colour, not the caret's: the accent colour stays off the scroll bar
+        scene.fill_rect(Rect::new(vbar.x + 1.0, y, vbar.w - 1.0, 2.0), th.fg.with_alpha(0.55));
     }
     // Other participants' carets: 3 px high, 6 px wide, in their colour.
     for rc in inp.remote {

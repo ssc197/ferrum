@@ -813,8 +813,8 @@ impl TerminalView {
             focus_border: th.focus_border,
             selection: th.selection,
             caret: th.input_fg,
-            radius: 2.0,
-            padding: wb.m.px(6.0),
+            radius: wb.m.px(6.0),
+            padding: wb.m.px(8.0),
         }
     }
 
@@ -834,11 +834,11 @@ impl TerminalView {
             let hdr = Rect::new(lr.x, lr.y, lr.w, row_h);
             let nb = Rect::new(hdr.right() - ib - m.px(6.0), hdr.y + (row_h - ib) * 0.5, ib, ib);
             if mouse.is_some_and(|p| nb.contains(p)) {
-                scene.fill_rounded(nb, 3.0, th.status_hover_bg);
+                scene.fill_rounded(nb, m.px(6.0), th.status_hover_bg);
             }
             draw_plus(scene, nb.inset(m.px(5.0)), th.icon_fg);
             self.geo.hits.push((nb, UiHit::New));
-            let lt = cx.text().shape("TERMINALS", FontId::UI, m.ui_small, th.panel_title_inactive_fg);
+            let lt = cx.text().shape("Terminals", crate::workbench::UI_SEMIBOLD, m.ui_small, th.panel_title_inactive_fg);
             scene.draw_text_line(&lt, Point::new(hdr.x + m.px(10.0), hdr.y), row_h);
             for (i, tab) in self.tabs.iter().enumerate() {
                 let r = Rect::new(lr.x + 1.0, lr.y + row_h * (i as f32 + 1.0), lr.w - 1.0, row_h);
@@ -867,7 +867,7 @@ impl TerminalView {
                 let kb = Rect::new(r.right() - ib - m.px(6.0), r.y + (row_h - ib) * 0.5, ib, ib);
                 if hovered || i == self.active {
                     if mouse.is_some_and(|p| kb.contains(p)) {
-                        scene.fill_rounded(kb, 3.0, th.status_hover_bg);
+                        scene.fill_rounded(kb, m.px(6.0), th.status_hover_bg);
                     }
                     draw_trash(scene, kb.inset(m.px(4.0)), fg);
                 }
@@ -880,7 +880,7 @@ impl TerminalView {
             let y = rect.y + m.px(4.0);
             for (k, hit) in [UiHit::New, UiHit::KillActive].into_iter().enumerate() {
                 let r = Rect::new(x + k as f32 * (ib + m.px(4.0)), y, ib, ib);
-                scene.fill_rounded(r, 3.0, if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
+                scene.fill_rounded(r, m.px(6.0), if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
                 if hit == UiHit::New {
                     draw_plus(scene, r.inset(m.px(5.0)), th.icon_fg);
                 } else {
@@ -976,6 +976,7 @@ impl PanelView for TerminalView {
             "find": json!({
                 "open": self.find.open,
                 "query": self.find.input.text(),
+                "rect": [self.geo.find.x, self.geo.find.y, self.geo.find.w, self.geo.find.h],
                 "match": self.tabs.get(self.active).is_some_and(|t| t.find_match.is_some()),
             }),
             "screen": self.tabs.get(self.active).map(|t| (0..t.buf.rows).map(|r| t.buf.row_text(r)).collect::<Vec<_>>()),
@@ -1247,12 +1248,14 @@ impl PanelView for TerminalView {
         // Find bar.
         self.geo.find = Rect::ZERO;
         if self.find.open {
-            let w = m.px(260.0).min(grid_rect.w);
-            let r = Rect::new(rect.right() - list_w - sb_w - w - m.px(8.0), rect.y + m.px(4.0), w, m.px(26.0));
+            // The Forge popup box, as the editor's find widget:
+            // radius 8, the popup border, elevation 1 through the one shadow helper.
+            let w = m.px(268.0).min(grid_rect.w);
+            let r = Rect::new(rect.right() - list_w - sb_w - w - m.px(12.0), rect.y + m.px(8.0), w, m.px(34.0));
             self.geo.find = r;
+            crate::view_kit::popup_box(scene, &wb.theme, &m, r, m.px(8.0), wb.theme.widget_bg, wb.theme.popup_border, 1);
             self.find.input.style = Self::find_style(wb);
-            scene.shadow(r.translate(Point::new(0.0, 2.0)), m.px(6.0), wb.theme.shadow);
-            self.find.input.paint(scene, cx, r);
+            self.find.input.paint(scene, cx, r.inset(m.px(4.0)));
         }
 
         self.paint_tab_ui(wb, scene, cx, rect, list_w);

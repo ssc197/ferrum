@@ -918,7 +918,7 @@ impl EditorOverlay for CompletionOverlay {
             let track_h = list.h - 2.0;
             let th_h = (track_h * MAX_ROWS as f32 / n as f32).max(m.px(16.0));
             let ty = list.y + 1.0 + (track_h - th_h) * c.top as f32 / (n - MAX_ROWS) as f32;
-            scene.fill_rect(Rect::new(list.right() - m.px(6.0), ty, m.px(5.0), th_h), th.slider);
+            scene.fill_rounded(Rect::new(list.right() - m.px(6.0), ty, m.px(4.0), th_h), m.px(2.0), th.slider);
         }
         // Details panel.
         if let Some(laid) = self.docs_layout(c, cx, th, m) {

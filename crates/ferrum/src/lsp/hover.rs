@@ -443,7 +443,7 @@ impl EditorOverlay for HoverOverlay {
                 let th_h = (track * vis / l.height).max(m.px(16.0));
                 let max = l.height - vis;
                 let y = rect.y + 2.0 + (track - th_h) * (h.scroll / max).clamp(0.0, 1.0);
-                scene.fill_rect(Rect::new(rect.right() - m.px(6.0), y, m.px(4.0), th_h), th.slider_hover);
+                scene.fill_rounded(Rect::new(rect.right() - m.px(6.0), y, m.px(4.0), th_h), m.px(2.0), th.slider_hover);
             }
         }
     }

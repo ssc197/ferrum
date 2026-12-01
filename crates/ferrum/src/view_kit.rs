@@ -68,7 +68,8 @@ pub fn icon_button(
     draw: impl FnOnce(&mut Scene, Rect, Color),
 ) {
     if hover {
-        scene.fill_rounded(rect, 3.0, th.list_hover_bg.lerp(th.fg, 0.12));
+        // r.md (6 at a 22 px button), scaled with the button
+        scene.fill_rounded(rect, (rect.h * 0.27).round().max(2.0), th.list_hover_bg.lerp(th.fg, 0.12));
     }
     draw(scene, rect.inset(rect.w * 0.2), th.icon_fg);
 }
@@ -85,8 +86,8 @@ pub fn input_style(th: &UiTheme, m: &Metrics) -> TextInputStyle {
         focus_border: th.focus_border,
         selection: th.selection,
         caret: th.input_fg,
-        radius: 2.0,
-        padding: m.px(4.0),
+        radius: m.px(6.0),
+        padding: m.px(6.0),
     }
 }
 
@@ -94,10 +95,10 @@ pub fn input_style(th: &UiTheme, m: &Metrics) -> TextInputStyle {
 #[allow(clippy::too_many_arguments)]
 pub fn paint_toggle(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, active: bool, hover: bool) {
     if active {
-        scene.fill_rounded(r, 3.0, th.input_option_active_bg);
-        scene.border(r, 1.0, 3.0, th.input_option_active_border);
+        scene.fill_rounded(r, m.px(4.0), th.input_option_active_bg);
+        scene.border(r, 1.0, m.px(4.0), th.input_option_active_border);
     } else if hover {
-        scene.fill_rounded(r, 3.0, th.list_hover_bg);
+        scene.fill_rounded(r, m.px(4.0), th.list_hover_bg);
     }
     let col = if active { th.input_fg } else { th.icon_fg };
     let st = TextStyle::color(col);
@@ -113,7 +114,7 @@ pub fn paint_toggle(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r
 #[allow(clippy::too_many_arguments)]
 pub fn paint_button(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = if hover && enabled { th.button_hover_bg } else { th.button_bg };
-    scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+    scene.fill_rounded(r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
     let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { th.button_fg } else { th.button_fg.fade(0.6) });
     scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
 }

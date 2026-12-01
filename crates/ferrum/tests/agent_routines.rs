@@ -575,7 +575,7 @@ fn cloud_sections_are_hidden_by_default_and_a_workspace_cannot_turn_them_on() {
     let (code, out) = window(&e, &format!("{VIEW}wait 500\n{}", dump(&e, "a.json")), None);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(sections(&a), ["ROUTINES (0)"], "{}", cloud(&a));
+    assert_eq!(sections(&a), ["Routines (0)"], "{}", cloud(&a));
     assert_eq!(cloud(&a)["codexEnabled"], false);
     assert_eq!(cloud(&a)["claudeVisibility"], "hidden");
     assert_eq!(log_lines(&e.root.join("bin/codex.cloud.log")), 0, "nothing listed");
@@ -598,7 +598,7 @@ fn codex_cloud_lists_once_when_enabled_and_shows_only_with_something_to_show() {
     let (code, out) = window(&e, &s, None);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(sections(&a), ["ROUTINES (0)", "CODEX CLOUD TASKS (1)"], "{}", cloud(&a));
+    assert_eq!(sections(&a), ["Routines (0)", "Codex cloud tasks (1)"], "{}", cloud(&a));
     assert_eq!(cloud(&state(&e, "b.json"))["autoListed"], true);
     assert_eq!(log_lines(&log), 1, "listed once");
     // no tasks: hidden; the command lists again and says why it stays hidden
@@ -611,7 +611,7 @@ fn codex_cloud_lists_once_when_enabled_and_shows_only_with_something_to_show() {
     let (code, out) = window(&e, &s, None);
     assert_eq!(code, 0, "{out}");
     let c = state(&e, "c.json");
-    assert_eq!(sections(&c), ["ROUTINES (0)"], "{}", cloud(&c));
+    assert_eq!(sections(&c), ["Routines (0)"], "{}", cloud(&c));
     let d = state(&e, "d.json");
     assert!(d["toasts"].to_string().contains("No Codex Cloud tasks"), "{}", d["toasts"]);
     assert_eq!(log_lines(&log), 3);
@@ -622,7 +622,7 @@ fn codex_cloud_lists_once_when_enabled_and_shows_only_with_something_to_show() {
     store(&e).save(std::slice::from_ref(&r)).unwrap();
     let (code, out) = window(&e, &format!("{VIEW}wait-for 15000 /agent/customize/routines/cloud/autoListed == true\nwait-for 15000 /agent/customize/routines/cloud/busy == null\n{}", dump(&e, "e.json")), Some(now()));
     assert_eq!(code, 0, "{out}");
-    assert_eq!(sections(&state(&e, "e.json"))[1], "CODEX CLOUD TASKS (0)");
+    assert_eq!(sections(&state(&e, "e.json"))[1], "Codex cloud tasks (0)");
 }
 
 #[test]
@@ -634,7 +634,7 @@ fn show_codex_cloud_tasks_turns_the_user_setting_on() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(cloud(&a)["codexEnabled"], true);
-    assert_eq!(sections(&a), ["ROUTINES (0)", "CODEX CLOUD TASKS (1)"]);
+    assert_eq!(sections(&a), ["Routines (0)", "Codex cloud tasks (1)"]);
     let user: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     assert_eq!(user["ferrum.routines.codexCloud.enabled"], true, "{user}");
 }
@@ -655,9 +655,9 @@ fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(cloud(&a)["claudeVisibility"], "compact");
-    assert_eq!(sections(&a), ["ROUTINES (0)", "Claude Code routines: Refresh (uses a few tokens)"]);
+    assert_eq!(sections(&a), ["Routines (0)", "Claude Code routines: Refresh (uses a few tokens)"]);
     let b = state(&e, "b.json");
-    assert_eq!(sections(&b)[1], "CLAUDE CODE (CLAUDE.AI) (1)", "{}", cloud(&b));
+    assert_eq!(sections(&b)[1], "Claude Code (claude.ai) (1)", "{}", cloud(&b));
     assert_eq!(log_lines(&plog), 1);
     // after a restart: shown from the remembered count, Claude Code not asked
     let (code, out) = window(&e, &format!("{VIEW}wait 500\n{}", dump(&e, "c.json")), None);
@@ -665,7 +665,7 @@ fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
     let c = state(&e, "c.json");
     assert_eq!(cloud(&c)["claudeVisibility"], "shown");
     assert_eq!(cloud(&c)["claudeCount"], 1);
-    assert_eq!(sections(&c)[1], "CLAUDE CODE (CLAUDE.AI) (1)");
+    assert_eq!(sections(&c)[1], "Claude Code (claude.ai) (1)");
     assert_eq!(log_lines(&plog), 1, "never refreshed automatically");
     // a refresh that returns none hides it (and says so), also after a restart; the
     // command offers the refresh again
@@ -674,7 +674,7 @@ fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
     let (code, out) = window(&e, &s, None);
     assert_eq!(code, 0, "{out}");
     let d = state(&e, "d.json");
-    assert_eq!(sections(&d), ["ROUTINES (0)"], "{}", cloud(&d));
+    assert_eq!(sections(&d), ["Routines (0)"], "{}", cloud(&d));
     assert!(d["toasts"].to_string().contains("reports no routines"), "{}", d["toasts"]);
     let s = format!("{VIEW}wait 300\n{}cmd routines.showClaudeRoutines\nsettle\n{}", dump(&e, "e.json"), dump(&e, "f.json"));
     let (code, out) = window(&e, &s, None);

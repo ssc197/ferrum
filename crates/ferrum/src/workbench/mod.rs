@@ -9,6 +9,7 @@ mod input;
 pub mod paint;
 pub mod views;
 pub mod breadcrumbs;
+pub mod chrome_focus;
 pub mod welcome;
 pub mod pane;
 
@@ -249,6 +250,30 @@ pub struct TitlePaint {
     pub command_center_text: String,
     pub title_text: bool,
     pub chat_label_w: Option<f32>,
+}
+
+/// The bottom panel's header as last painted (dump-state `/panelHeader`).
+#[derive(Clone, Debug, Default)]
+pub struct PanelPaint {
+    /// (rect, title, active) per view tab.
+    pub tabs: Vec<(Rect, String, bool)>,
+    pub underline: Option<Rect>,
+}
+
+/// A chrome part that takes the keyboard without being a `Focus`:
+/// F6 / Shift+F6 reach it; Left / Right (title and status bar) or Up / Down (activity bar)
+/// move between its items; Enter or Space activates; Escape returns to the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromePart {
+    TitleBar,
+    ActivityBar,
+    StatusBar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChromeFocus {
+    pub part: ChromePart,
+    pub index: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,6 +686,11 @@ pub struct Workbench {
     /// it is shown, its text, whether the window title text is drawn instead, and the
     /// Chat button's label width (the button's rect depends on it).
     pub title_paint: TitlePaint,
+    pub panel_paint: PanelPaint,
+    /// Keyboard focus in the title bar, activity bar or status bar, and the focus
+    /// ring last drawn for it.
+    pub chrome_focus: Option<ChromeFocus>,
+    pub chrome_ring: Option<Rect>,
     /// Breadcrumb segments as last painted: (group, rect, segment).
     pub breadcrumbs: Vec<(usize, Rect, breadcrumbs::Segment)>,
     /// The welcome page of empty editor groups.
@@ -823,6 +853,9 @@ impl Workbench {
             file_drag: None,
             window_theme_dark: None,
             title_paint: TitlePaint::default(),
+            panel_paint: PanelPaint::default(),
+            chrome_focus: None,
+            chrome_ring: None,
             breadcrumbs: Vec::new(),
             welcome: Default::default(),
             redraws: 0,

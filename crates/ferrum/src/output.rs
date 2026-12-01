@@ -243,7 +243,7 @@ impl PanelView for OutputView {
         let style = crate::editor::paint_style(th);
         self.scrollbar.paint(scene, track, self.metrics(), &style);
         let p = self.picker;
-        scene.border(p, 1.0, 2.0, th.menu_border);
+        scene.border(p, 1.0, m.px(6.0), th.menu_border);
         scene.draw_text_line(&pl, Point::new(p.x + m.px(8.0), p.y), p.h);
     }
 

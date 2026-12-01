@@ -680,7 +680,7 @@ impl Modal {
                     if *first && let Some((tag, tone)) = &row.tag {
                         let tl = cx.text().shape(tag, FontId::UI, m.ui_small, tone.color(th));
                         let tr = Rect::new(lr.right() - list_pad - m.px(8.0) - tl.width() - m.px(10.0), ly + m.px(1.0), tl.width() + m.px(10.0), row_h - m.px(2.0));
-                        scene.fill_rounded(tr, 3.0, tone.color(th).fade(0.14));
+                        scene.fill_rounded(tr, m.px(4.0), tone.color(th).fade(0.14));
                         scene.draw_text_line(&tl, Point::new(tr.x + m.px(5.0), tr.y), tr.h);
                     }
                     ly += row_h;

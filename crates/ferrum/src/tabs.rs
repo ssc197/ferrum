@@ -392,7 +392,18 @@ impl EditorGroup {
                 scene.pop_clip();
             }
             if active {
-                let c = if focused_group { th.get("tab.activeBorder", th.cursor) } else { th.get("tab.unfocusedActiveBorder", th.icon_subtle) };
+                // A theme that marks the active tab on top (`tab.activeBorderTop`, as the
+                // Oxide and Dark themes and most VS Code themes do) gets that colour as the
+                // underline: the strip has no top border to draw it on.
+                let visible = |c: ferrum_gfx::Color| c.a > 0.0;
+                let c = if focused_group {
+                    Some(th.get("tab.activeBorder", th.cursor)).filter(|c| visible(*c)).unwrap_or(th.tab_active_border_top)
+                } else {
+                    Some(th.get("tab.unfocusedActiveBorder", th.icon_subtle))
+                        .filter(|c| visible(*c))
+                        .or_else(|| Some(th.get("tab.unfocusedActiveBorderTop", th.icon_subtle)).filter(|c| visible(*c)))
+                        .unwrap_or(th.icon_subtle)
+                };
                 let u = m.px(2.0);
                 scene.fill_rounded(Rect::new(r.x + pad, strip.bottom() - u, (r.w - 2.0 * pad).max(0.0), u), u * 0.5, c);
             }
@@ -411,7 +422,7 @@ impl EditorGroup {
             let dirty = t.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.shows_dirty());
             let close_hover = self.hover == Some(TabHit::Close(i));
             if close_hover {
-                scene.fill_rounded(cr, m.px(4.0), ferrum_gfx::Color::rgba(0xffffff14));
+                scene.fill_rounded(cr, m.px(4.0), th.fg.with_alpha(0.08));
             }
             if dirty && !close_hover && !hovered {
                 // A 6 px dot instead of the cross until hovered.

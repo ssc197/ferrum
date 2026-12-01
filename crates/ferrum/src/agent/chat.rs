@@ -687,8 +687,8 @@ impl ChatView {
             if *code {
                 let r = Rect::new(x, y, w, l.height + pad * 2.0);
                 if r.bottom() >= clip.y && r.y <= clip.bottom() {
-                    scene.fill_rounded(r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
-                    scene.border(r, 1.0, 3.0, th.widget_border.fade(0.6));
+                    scene.fill_rounded(r, wb.m.px(8.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+                    scene.border(r, 1.0, wb.m.px(8.0), th.widget_border.fade(0.6));
                     markdown::paint(scene, l, Point::new(x + pad, y + pad), 0.0, clip.intersect(&r));
                 }
                 y += l.height + pad * 2.0 + gap;
@@ -1097,7 +1097,7 @@ impl SidebarView for ChatView {
             let h_ = m.px(24.0);
             let row = Rect::new(rect.x + m.px(16.0), bottom - h_, rect.w - m.px(32.0), h_);
             let k = self.push(row, Act::OpenHandoff(h.doc.clone()));
-            scene.fill_rounded(row, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.45 } else { 0.25 }));
+            scene.fill_rounded(row, m.px(6.0), th.badge_bg.fade(if self.is_hot(k) { 0.45 } else { 0.25 }));
             let l = shape(cx, &format!("Handed off at {} \u{2014} open the handoff document (this chat is read-only)", h.at), m.ui_small, th.fg);
             scene.push_clip(row);
             scene.draw_text_line(&l, Point::new(row.x + m.px(8.0), row.y), row.h);
@@ -1876,7 +1876,7 @@ impl ChatView {
             scene.fill_rect(Rect::new(r.x, r.bottom() - m.px(3.0), r.w, 1.0), col);
         }
         if self.is_focus(i) {
-            scene.border(r.inset(-m.px(2.0)), 1.0, 2.0, th.focus_border);
+            scene.border(r.inset(-m.px(2.0)), 1.0, m.px(4.0), th.focus_border);
         }
         l.width()
     }
@@ -2357,9 +2357,7 @@ impl ChatView {
         let x = g.x.max(area.x + m.px(8.0)).min(area.right() - w - m.px(8.0));
         let y = (g.y - h - m.px(6.0)).max(area.y + m.px(4.0));
         let r = Rect::new(x, y, w, h);
-        scene.fill_rounded(Rect::new(r.x, r.y + m.px(2.0), r.w, r.h), m.px(8.0), Color::rgba(0x0000_0040));
-        scene.fill_rounded(r, m.px(8.0), th.get("editorWidget.background", th.surface_active));
-        scene.border(r, 1.0, m.px(8.0), th.get("editorWidget.border", th.sash_hover));
+        crate::view_kit::popup_box(scene, th, &m, r, m.px(10.0), th.surface_raised, th.popup_border, 1);
         let mut cy = r.y + pad;
         scene.draw_text_line(&title, Point::new(r.x + pad, cy), m.px(20.0));
         let close = Rect::new(r.right() - pad - m.px(20.0), cy, m.px(20.0), m.px(20.0));
@@ -2438,7 +2436,7 @@ impl ChatView {
                 let st = markdown::Style { th: &th, m: &m, fg: th.fg, default_lang: None };
                 let lay = markdown::layout(cx, &markdown::plain(&t), &st, cw - m.px(24.0));
                 let rr = Rect::new(tr.x + pad, y + m.px(2.0), cw, lay.height + m.px(8.0));
-                scene.fill_rounded(rr, 3.0, c.fade(0.12));
+                scene.fill_rounded(rr, m.px(4.0), c.fade(0.12));
                 scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
                 markdown::paint(scene, &lay, Point::new(rr.x + m.px(12.0), rr.y + m.px(4.0)), 0.0, tr);
                 y += rr.h + gap;
@@ -2631,9 +2629,9 @@ impl ChatView {
                         if let Some((_, c)) = wb.agent.catchup.clone() {
                             let br = Rect::new(x, y + m.px(2.0), cw, m.px(26.0));
                             let k = self.push(br, Act::CatchupToggle);
-                            scene.fill_rounded(br, 3.0, th.get("editorInfo.background", th.info_icon.fade(0.15)));
+                            scene.fill_rounded(br, m.px(6.0), th.get("editorInfo.background", th.info_icon.fade(0.15)));
                             if self.is_hot(k) || self.is_focus(k) {
-                                scene.border(br, 1.0, 3.0, th.focus_border);
+                                scene.border(br, 1.0, m.px(6.0), th.focus_border);
                             }
                             let l = fit(cx, &catchup_text(&c), m.ui_small + 1.0, th.fg, cw - m.px(34.0));
                             scene.draw_text_line(&l, Point::new(br.x + m.px(8.0), br.y), br.h);
@@ -2692,10 +2690,10 @@ impl ChatView {
                             let rr = Rect::new(x, y, cw, m.px(22.0));
                             let k = self.push(rr, Act::ToggleThought(*i));
                             if self.is_hot(k) {
-                                scene.fill_rounded(rr, 3.0, th.list_hover_bg);
+                                scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
                             }
                             if self.is_focus(k) {
-                                scene.border(rr, 1.0, 3.0, th.focus_border);
+                                scene.border(rr, 1.0, m.px(6.0), th.focus_border);
                             }
                             let open = self.expanded_thoughts.contains(i);
                             icons::draw(scene, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(rr.x, rr.y + m.px(3.0), m.px(16.0), m.px(16.0)), th.desc_fg);
@@ -2769,7 +2767,7 @@ impl ChatView {
                         let err = matches!(r, Row::Extra(Extra::Error(_)));
                         let c = if err { th.error_icon } else { th.info_icon };
                         let rr = Rect::new(x, y + m.px(2.0), cw, h - m.px(6.0));
-                        scene.fill_rounded(rr, 3.0, c.fade(0.12));
+                        scene.fill_rounded(rr, m.px(4.0), c.fade(0.12));
                         scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
                         if let Some(l) = laid.get(&ri) {
                             Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
@@ -2786,7 +2784,7 @@ impl ChatView {
                                 _ => Status::Pending,
                             };
                             let br = Rect::new(x + m.px(2.0), yy + m.px(3.0), m.px(14.0), m.px(14.0));
-                            scene.border(br, 1.0, 2.0, th.desc_fg);
+                            scene.border(br, 1.0, m.px(4.0), th.desc_fg);
                             if s != Status::Pending {
                                 status_glyph(scene, br, s, &th);
                             }
@@ -3766,7 +3764,7 @@ fn paint_command_card(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c
     y += m.px(24.0);
     let label_w = (w * 0.45).min(m.px(220.0));
     for s in &c.sections {
-        let l = fit(cx, &s.title.to_uppercase(), m.ui_small, th.desc_fg, w);
+        let l = fit(cx, &s.title, m.ui_small, th.desc_fg, w);
         scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(20.0));
         y += m.px(22.0);
         for row in &s.rows {

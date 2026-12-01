@@ -1388,7 +1388,7 @@ impl SidebarView for SearchView {
             let hv = self.hover == Some(hit);
             let active = hit == Hit::Details && self.details_open;
             if active {
-                scene.fill_rounded(b, 3.0, th.input_option_active_bg);
+                scene.fill_rounded(b, m.px(4.0), th.input_option_active_bg);
             }
             view_kit::icon_button(scene, &th, b, hv, |sc, r, c| match draw {
                 0 => icons::draw(sc, Icon::Ellipsis, r.inset(-r.w * 0.1), c),
@@ -1640,7 +1640,7 @@ impl SidebarView for SearchView {
         let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
         let style = crate::editor::paint_style(&th);
         self.scrollbar.paint(scene, track, sm, &style);
-        if self.scroll > 0.5 {
+        if self.scroll > 0.5 && th.scrollbar_shadow.a > 0.0 {
             scene.push_clip(body);
             scene.shadow(Rect::new(body.x - 10.0, body.y - 6.0, body.w + 20.0, 6.0), 6.0, th.scrollbar_shadow);
             scene.pop_clip();
