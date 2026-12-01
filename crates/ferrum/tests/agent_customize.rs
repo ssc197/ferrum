@@ -410,7 +410,7 @@ fn remote_restricted_mode_shows_read_only_and_starts_nothing() {
 fn slash_in_the_chat_lists_commands_and_skills() {
     let e = setup(true, false);
     let s = format!(
-        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\nwait-for 15000 /agent/customize/scanned == true\nwait 300\ntext re\nwait 100\n{}key down\nkey tab\nwait 100\n{}",
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ntext /\nwait-for 15000 /agent/customize/scanned == true\nwait 300\ntext pd\nwait 100\n{}key tab\nwait 100\n{}",
         dump(&e, "s.json"),
         dump(&e, "t.json"),
     );
@@ -418,10 +418,11 @@ fn slash_in_the_chat_lists_commands_and_skills() {
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "s.json");
     let aux = st["auxViews"].to_string();
-    assert!(aux.contains("\"name\":\"review\"") && aux.contains("Review the diff"), "{aux}");
-    assert!(aux.contains("\"name\":\"release\""), "skills too: {aux}");
+    assert!(aux.contains("\"name\":\"pdf\"") && aux.contains("Fill PDF forms") && aux.contains("\"source\":\"skill\""), "the user's skill: {aux}");
+    // the project's command and skill do not load with the folder's switch off: not listed
+    assert!(!aux.contains("\"name\":\"review\"") && !aux.contains("\"name\":\"release\""), "{aux}");
     let t = state(&e, "t.json")["auxViews"].to_string();
-    assert!(t.contains("\"input\":\"/review \"") || t.contains("\"input\":\"/release \""), "{t}");
+    assert!(t.contains("\"input\":\"/pdf \""), "{t}");
 }
 
 // ------------------------------------------------------------------ energy

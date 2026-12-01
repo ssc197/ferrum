@@ -13,6 +13,8 @@ mod agent_env;
 mod chat_suite;
 #[path = "agent_claude.rs"]
 mod claude_suite;
+#[path = "agent_slash.rs"]
+mod slash_suite;
 
 #[test]
 fn this_binary_runs_the_suites_in_a_container() {

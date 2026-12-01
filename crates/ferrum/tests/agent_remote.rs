@@ -35,6 +35,8 @@ mod ask_suite;
 mod chat_suite;
 #[path = "agent_claude.rs"]
 mod claude_suite;
+#[path = "agent_slash.rs"]
+mod slash_suite;
 #[path = "agent_codex.rs"]
 mod codex_suite;
 #[path = "agent_review.rs"]
