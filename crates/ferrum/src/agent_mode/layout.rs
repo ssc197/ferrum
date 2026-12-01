@@ -25,14 +25,22 @@ pub fn compute(wb: &Workbench) -> Layout {
     let nav = if nav_w > 0.0 { Rect::new(rest.x + gap, rest.y, nav_w, h) } else { Rect::ZERO };
     let left = if nav_w > 0.0 { nav.right() + gap } else { rest.x + gap };
     let centre = Rect::new(left, rest.y, (rest.right() - gap - left).max(0.0), h);
+    // the side pane at the right; a window too narrow for both: it replaces the centre
+    let (centre, pane) = super::pane::split(wb, centre, gap);
     let head = m.panel_header_h;
+    // the sign-in task sheet at the bottom of the centre: the transcript shrinks
+    let sheet = super::pane::sheet_rect(wb, centre);
+    let content_h = (centre.h - head - sheet.h).max(0.0);
     Layout {
         titlebar: title,
         sidebar: nav,
         sidebar_content: nav,
         sidebar_sash: if nav_w > 0.0 { Rect::new(nav.right(), nav.y, gap, nav.h) } else { Rect::ZERO },
         aux: centre,
-        aux_content: Rect::new(centre.x, centre.y + head, centre.w, (centre.h - head).max(0.0)),
+        aux_content: if centre.w > 0.0 { Rect::new(centre.x, centre.y + head, centre.w, content_h) } else { Rect::ZERO },
+        panel: sheet,
+        panel_content: super::pane::sheet_content(wb, sheet),
+        pane,
         ..Default::default()
     }
 }
@@ -48,13 +56,15 @@ pub fn column(wb: &Workbench, rect: Rect) -> Rect {
 }
 
 /// dump-state `/chat/placement`: the column width in Agent Mode
-/// (`null` in the IDE: the whole rect) and the header kind.
+/// (`null` in the IDE: the whole rect) and the header kind (the IDE chat panel's tabs in the IDE, the Agent
+/// header in Agent Mode).
 pub fn placement(wb: &Workbench) -> serde_json::Value {
-    let col = (wb.mode == super::WindowMode::Agent).then(|| column(wb, wb.layout.aux_content));
+    let agent = wb.mode == super::WindowMode::Agent;
+    let col = agent.then(|| column(wb, wb.layout.aux_content));
     serde_json::json!({
         "columnW": col.map(|r| r.w),
         "column": col.map(|r| [r.x, r.y, r.w, r.h]),
-        "header": "tabs",
+        "header": if agent { "agent" } else { "tabs" },
     })
 }
 

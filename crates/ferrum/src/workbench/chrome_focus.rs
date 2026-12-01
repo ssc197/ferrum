@@ -127,7 +127,7 @@ fn current(wb: &Workbench) -> Stop {
             Focus::Editor => Stop::Editor,
             Focus::Sidebar => Stop::Sidebar,
             Focus::Panel => Stop::Panel,
-            Focus::Aux => Stop::Aux,
+            Focus::Aux | Focus::Pane => Stop::Aux,
         },
     }
 }

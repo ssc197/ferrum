@@ -1431,7 +1431,7 @@ impl Workbench {
             })).collect::<Vec<_>>(),
             "breadcrumbs": crate::workbench::breadcrumbs::dump(self),
             "breadcrumbSegments": self.breadcrumbs.iter().filter(|(g, _, _)| *g == self.active_group).map(|(_, r, s)| json!({ "label": s.label, "rect": rect_json(*r) })).collect::<Vec<_>>(),
-            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux" },
+            "focus": match self.focus { Focus::Editor => "editor", Focus::Sidebar => "sidebar", Focus::Panel => "panel", Focus::Aux => "aux", Focus::Pane => "pane" },
             "quickInput": quick,
             "modal": self.modal.as_ref().map(|m| json!({
                 "message": m.message,
@@ -1558,7 +1558,7 @@ impl Workbench {
             let col = crate::agent_mode::layout::column(self, self.layout.aux_content);
             out["layout"]["nav"] = rect_json(self.layout.sidebar);
             out["layout"]["centre"] = rect_json(self.layout.aux);
-            out["layout"]["pane"] = rect_json(Rect::ZERO);
+            out["layout"]["pane"] = rect_json(self.layout.pane);
             out["layout"]["column"] = rect_json(col);
         }
         out["titleBar"] = json!({

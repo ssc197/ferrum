@@ -31,6 +31,8 @@ use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene,
 use serde_json::{Value, json};
 
 mod ask;
+pub(crate) mod at_files;
+mod centre;
 
 use super::{CardId, Extra, VIEW_ID};
 use crate::icons::{self, Icon};
@@ -110,6 +112,16 @@ enum Act {
     ToggleActivity,
     CatchupToggle,
     CatchupDismiss,
+    /// Agent Mode's header: the title (rename), the project chip,
+    /// Changes (the side pane on the turn's review).
+    TitleRename,
+    ProjectChip,
+    Changes,
+    /// The change card: a file row (the side pane on that file), Keep all, Review, Undo.
+    ChangeFile(TurnId, PathBuf),
+    KeepAll(TurnId),
+    ReviewTurn(TurnId),
+    Undo(TurnId),
 }
 
 impl Act {
@@ -158,7 +170,7 @@ enum Btn {
 
 /// Thread CPU one chat frame may spend laying out new text (more follows in the next chat
 /// frames; the chat shows what is laid out so far).
-const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
+pub(crate) const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
 
 /// An activity row: text, status, provenance, location, flag, color.
 type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
@@ -233,6 +245,11 @@ pub struct ChatView {
     /// What this paint drew, for dump-state `/chat`: header, gauge,
     /// composer, queued messages.
     painted: Painted,
+    /// Agent Mode: the height of the inline agent choice in the empty state (last frame).
+    empty_choice_h: f32,
+    /// Agent Mode: the change card's files per (conn, turn), with the documents' versions
+    /// they were computed from.
+    change_cache: HashMap<(String, u64), (u64, std::rc::Rc<Vec<centre::ChangeRow>>)>,
 }
 
 /// The Forge chat's painted parts (dump-state `/chat`).
@@ -259,6 +276,12 @@ struct Painted {
     /// The inline agent choice as painted: purpose, cards (id, rect, selected).
     choice: Option<Value>,
     queued: Vec<Value>,
+    /// Agent Mode: the header, its project chip, the empty state,
+    /// the change cards.
+    agent_header: Option<Value>,
+    chip: Rect,
+    empty: Option<Value>,
+    changes: Vec<Value>,
 }
 
 impl ChatView {
@@ -309,6 +332,8 @@ impl ChatView {
             welcome_key: None,
             queued_tips: Vec::new(),
             painted: Painted::default(),
+            empty_choice_h: 0.0,
+            change_cache: HashMap::new(),
         }
     }
 }
@@ -792,33 +817,40 @@ impl SidebarView for ChatView {
         let rect = crate::agent_mode::layout::column(wb, super::review::below_header(&m, rect));
         self.painted = Painted { header, ..Default::default() };
         self.queued_tips.clear();
-        let tabs = super::review::header_tabs(wb, cx, header);
-        let k_review = self.push(tabs.review, Act::ReviewTab);
-        let k_hist = self.push(tabs.history, Act::History);
-        let hot = [false, self.is_hot(k_review), self.is_hot(k_hist)];
-        let foc = [false, self.is_focus(k_review), self.is_focus(k_hist)];
-        super::review::paint_header(wb, scene, cx, header, &tabs, false, hot, foc);
-        self.painted.tabs = vec![("Chat", tabs.chat, true), ("Review", tabs.review, false), ("History", tabs.history, false)];
-        self.painted.review_count = tabs.count;
-        let b = m.px(22.0);
-        let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
-        let y0 = (header.y + (header.h - b) * 0.5).round();
-        let more_r = Rect::new(header.right() - m.px(16.0) - b, y0, b, b);
-        let new_r = Rect::new(more_r.x - m.px(4.0) - b, y0, b, b);
-        if follow_on {
-            let eye = Rect::new(new_r.x - m.px(4.0) - b, y0, b, b);
-            self.icon_act(scene, wb, eye, Act::Follow, true, super::follow::draw_eye);
+        let agent_mode = centre::is_agent(wb);
+        if agent_mode {
+            // the Agent header replaces the tabs (History is the nav, Review the pane)
+            self.paint_agent_header(wb, scene, cx, header);
         }
-        self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
-        self.icon_act(scene, wb, more_r, Act::More, false, |s, r, c| {
-            let d = (r.w * 0.2).round().max(2.0);
-            for k in 0..3 {
-                let cx2 = r.x + r.w * (0.15 + 0.35 * k as f32);
-                s.fill_rounded(Rect::new((cx2 - d * 0.5).round(), (r.y + (r.h - d) * 0.5).round(), d, d), d * 0.5, c);
+        if !agent_mode {
+            let tabs = super::review::header_tabs(wb, cx, header);
+            let k_review = self.push(tabs.review, Act::ReviewTab);
+            let k_hist = self.push(tabs.history, Act::History);
+            let hot = [false, self.is_hot(k_review), self.is_hot(k_hist)];
+            let foc = [false, self.is_focus(k_review), self.is_focus(k_hist)];
+            super::review::paint_header(wb, scene, cx, header, &tabs, false, hot, foc);
+            self.painted.tabs = vec![("Chat", tabs.chat, true), ("Review", tabs.review, false), ("History", tabs.history, false)];
+            self.painted.review_count = tabs.count;
+            let b = m.px(22.0);
+            let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
+            let y0 = (header.y + (header.h - b) * 0.5).round();
+            let more_r = Rect::new(header.right() - m.px(16.0) - b, y0, b, b);
+            let new_r = Rect::new(more_r.x - m.px(4.0) - b, y0, b, b);
+            if follow_on {
+                let eye = Rect::new(new_r.x - m.px(4.0) - b, y0, b, b);
+                self.icon_act(scene, wb, eye, Act::Follow, true, super::follow::draw_eye);
             }
-        });
-        self.painted.more = more_r;
-        self.painted.follow = follow_on;
+            self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+            self.icon_act(scene, wb, more_r, Act::More, false, |s, r, c| {
+                let d = (r.w * 0.2).round().max(2.0);
+                for k in 0..3 {
+                    let cx2 = r.x + r.w * (0.15 + 0.35 * k as f32);
+                    s.fill_rounded(Rect::new((cx2 - d * 0.5).round(), (r.y + (r.h - d) * 0.5).round(), d, d), d * 0.5, c);
+                }
+            });
+            self.painted.more = more_r;
+            self.painted.follow = follow_on;
+        }
         // the context use as the agent last reported it (no polling): the gauge in the
         // composer; `meter` stays in dump-state
         self.meter = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0).map(|(used, size)| (used, size, used * 100 / size));
@@ -868,7 +900,8 @@ impl SidebarView for ChatView {
         let row_gap = m.px(10.0);
         let chip_fs = m.px(12.0);
         let chip_h = if self.attachments.iter().any(|a| a.image.is_some()) { m.px(40.0) } else { m.px(22.0) };
-        let box_w = (rect.w - m.px(32.0)).max(m.px(80.0));
+        // Agent Mode: the composer spans the column (padding 12 0 20)
+        let box_w = if agent_mode { rect.w.max(m.px(80.0)) } else { (rect.w - m.px(32.0)).max(m.px(80.0)) };
         let chips_w = (box_w - bpad * 2.0).max(m.px(60.0));
         let mut chip_pos: Vec<(f32, f32, f32)> = Vec::new();
         {
@@ -890,7 +923,11 @@ impl SidebarView for ChatView {
         let ta_h = self.input.height(lh, 0.0);
         let tool_h = m.px(28.0);
         let box_h = bpad + att_h + ta_h + row_gap + tool_h + bpad;
-        let input_box = Rect::new(rect.x + m.px(16.0), rect.bottom() - m.px(16.0) - box_h, box_w, box_h);
+        // Agent Mode's empty state places it under the heading
+        let empty = agent_mode && centre::is_empty(wb);
+        let box_x = if agent_mode { rect.x } else { rect.x + m.px(16.0) };
+        let box_y = if empty { self.empty_composer_y(wb, rect, box_h) } else { rect.bottom() - m.px(if agent_mode { 20.0 } else { 16.0 }) - box_h };
+        let input_box = Rect::new(box_x, box_y, box_w, box_h);
         let box_r = m.px(12.0);
         scene.fill_rounded(input_box, box_r, th.surface_raised);
         scene.border(input_box, 1.0, box_r, if focused && self.focus.is_none() { th.focus_border } else { th.popup_border });
@@ -938,7 +975,13 @@ impl SidebarView for ChatView {
         self.push(ta, Act::Input);
         // the chat's own agent names it (a resumed chat included)
         let name = wb.agent.display_name(&chat_agent(wb));
-        self.input.placeholder = if running || pending { format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter") } else { format!("Message {name} \u{2014} @ to add context, / for commands") };
+        self.input.placeholder = if running || pending {
+            format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter")
+        } else if agent_mode {
+            centre::PLACEHOLDER.to_string()
+        } else {
+            format!("Message {name} \u{2014} @ to add context, / for commands")
+        };
         self.painted.placeholder = self.input.placeholder.clone();
         let mut style = view_kit::input_style(&th, &m);
         style.background = Color::TRANSPARENT;
@@ -964,6 +1007,14 @@ impl SidebarView for ChatView {
         let left = input_box.x + bpad;
         let plus = Rect::new(left - m.px(4.0), small_y, m.px(22.0), m.px(22.0));
         let mut tx = plus.right() + m.px(6.0);
+        // Agent Mode, an empty chat: the footer's first chip is the project chip
+        let footer_chip = empty.then(|| {
+            let (t, _) = centre::chip_text(wb);
+            let l = shape(cx, &format!("{t} \u{25be}"), chip_fs, th.desc_fg);
+            let r = Rect::new(tx, small_y, (l.width() + m.px(16.0)).min(m.px(180.0)).ceil(), m.px(22.0));
+            tx = r.right() + m.px(6.0);
+            (r, l)
+        });
         // what the session offers: (act, label)
         let mut drops: Vec<(Act, String)> = Vec::new();
         if let Some(s) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)) {
@@ -1029,6 +1080,18 @@ impl SidebarView for ChatView {
         // paint left to right (the keyboard order): +, gauge, dropdowns, Stop, Send
         self.icon_act(scene, wb, plus, Act::Attach, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
         self.painted.chips.push((Act::Attach.label(), plus));
+        if let Some((r, l)) = footer_chip {
+            let i = self.push(r, Act::ProjectChip);
+            scene.fill_rounded(r, m.px(6.0), if self.is_hot(i) { th.surface_chip.lerp(th.fg, 0.06) } else { th.surface_chip });
+            if self.is_focus(i) {
+                view_kit::focus_ring(scene, &th, &m, r, m.px(6.0));
+            }
+            scene.push_clip(r);
+            scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y), r.h);
+            scene.pop_clip();
+            self.painted.chips.push((Act::ProjectChip.label(), r));
+            self.painted.chip = r;
+        }
         if let Some((used, size, pct, warn, col, l, gr)) = gauge {
             let i = self.push(gr, Act::Gauge);
             if self.is_hot(i) {
@@ -1091,6 +1154,20 @@ impl SidebarView for ChatView {
             scene.line(Point::new(ax - m.px(5.5), a0 + m.px(6.0)), Point::new(ax, a0 + 0.5), w, fg);
             scene.line(Point::new(ax + m.px(5.5), a0 + m.px(6.0)), Point::new(ax, a0 + 0.5), w, fg);
             self.painted.send = Some((send, can_send));
+        }
+        if empty {
+            // the empty state: the mark, the heading, the composer, the intro lines; no
+            // transcript (a past chat may still be reopened from the history)
+            super::history::maybe_reopen(wb);
+            self.transcript_rect = rect;
+            self.content_h = 0.0;
+            self.paint_empty(wb, scene, cx, rect, input_box);
+            if self.focus.is_some() && self.focus_index().is_none() {
+                self.focus = None;
+                self.input.set_focused(focused);
+            }
+            self.mirror(wb, None);
+            return;
         }
         let mut bottom = input_box.y - m.px(8.0);
 
@@ -1297,12 +1374,27 @@ impl SidebarView for ChatView {
                 true
             }
             Event::Scroll { delta, pos, .. } => {
-                if self.transcript_rect.contains(*pos) {
+                if self.transcript_rect.contains(*pos) || (centre::is_agent(wb) && wb.layout.aux.contains(*pos)) {
                     let max = (self.content_h - self.transcript_rect.h).max(0.0);
                     self.scroll = (self.scroll + delta.y).clamp(0.0, max);
                     self.stick_bottom = self.scroll >= max - 1.0;
                     cx.request_redraw();
                 }
+                true
+            }
+            Event::MouseDown { button: MouseButton::Right, pos, .. } => {
+                // a change card's file row: Open in Editor, Copy path
+                if let Some(Act::ChangeFile(_, p)) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)).map(|i| self.acts[i].1.clone()) {
+                    use crate::menu::MenuEntry;
+                    let f = p.to_string_lossy().into_owned();
+                    wb.open_context_menu(*pos, vec![MenuEntry::with_args("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR, json!({"file": f})), MenuEntry::with_args("Copy Path", "agent.copyText", json!({"text": f}))]);
+                    cx.request_redraw();
+                    return true;
+                }
+                false
+            }
+            Event::KeyDown { key: Key::F(2), .. } if centre::is_agent(wb) && !self.welcome_showing => {
+                centre::rename(wb, cx);
                 true
             }
             Event::KeyDown { key, mods, text, .. } => {
@@ -1586,6 +1678,10 @@ impl SidebarView for ChatView {
             Act::Send => "Send (Enter)".to_string(),
             Act::Stop => "Stop".to_string(),
             Act::Attach => "Attach File".to_string(),
+            Act::Undo(_) => crate::agent_mode::pane::UNDO_TOOLTIP.to_string(),
+            Act::Changes => wb.tip_with_key("Show or Hide Changes", crate::agent_mode::pane::TOGGLE_CHANGES),
+            Act::ProjectChip => "Project".to_string(),
+            Act::TitleRename => "Rename (F2)".to_string(),
             _ => return None,
         };
         Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
@@ -1671,6 +1767,15 @@ impl ChatView {
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             Act::NewChat => super::new_chat(wb, cx),
+            Act::More if centre::is_agent(wb) => centre::header_menu(wb, self.painted.more, !clicked),
+            Act::TitleRename => centre::rename(wb, cx),
+            Act::ProjectChip => centre::chip_clicked(wb, self.painted.chip),
+            Act::Changes => crate::agent_mode::pane::toggle_changes(wb, cx),
+            // a click opens the pane without moving the keyboard; Enter gives it the pane
+            Act::ChangeFile(t, p) => crate::agent_mode::pane::open_review(wb, cx, Some(t), Some(p), !clicked),
+            Act::ReviewTurn(t) => crate::agent_mode::pane::open_review(wb, cx, Some(t), None, !clicked),
+            Act::KeepAll(t) => super::review::keep_turn_cmd(wb, cx, &json!({"turn": t.0})),
+            Act::Undo(t) => super::review::revert_turn_cmd(wb, cx, &json!({"turn": t.0})),
             Act::More => {
                 // the title actions VS Code shows, in its order: each
                 // entry runs the command the old button ran
@@ -1708,6 +1813,11 @@ impl ChatView {
             Act::GaugeClose => {
                 self.gauge_pop = false;
                 self.focus = Some(Act::Gauge);
+            }
+            // Agent Mode: the handoff document in the side pane
+            Act::OpenHandoff(p) if centre::is_agent(wb) => {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: None });
             }
             Act::OpenHandoff(p) => {
                 wb.open_file(cx, &p, OpenOptions::default());
@@ -1751,6 +1861,16 @@ impl ChatView {
                 }
             }
             Act::Open(p, _) if !link_allowed(wb, &p) => {}
+            // Agent Mode: the pane on that file when the turn's review has it, else
+            // Open in Editor on it
+            Act::Open(p, _) if centre::is_agent(wb) => {
+                let in_turn = super::review::compute(wb).is_some_and(|c| c.review.files.iter().any(|f| f.path == p));
+                if in_turn {
+                    crate::agent_mode::pane::open_review(wb, cx, None, Some(p), !clicked);
+                } else {
+                    wb.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &json!({"file": p.to_string_lossy()}));
+                }
+            }
             Act::Open(p, line) => {
                 // A click moves focus to the file; Enter from the chat keeps typing focus here.
                 super::hostfs::open_in_editor(wb, cx, &p, OpenOptions { preview: true, goto: Some((line.max(1), 1)), focus: clicked, ..Default::default() });
@@ -1832,6 +1952,9 @@ impl ChatView {
             "choice": p.choice,
             "queued": p.queued,
             "cards": self.shown_cards,
+            "agentHeader": p.agent_header,
+            "empty": p.empty,
+            "changes": p.changes,
         })
     }
 
@@ -2395,7 +2518,10 @@ impl ChatView {
     fn paint_transcript(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, tr: Rect, now: Duration) {
         let th = wb.theme.clone();
         let m = wb.m;
-        let pad = m.px(16.0);
+        // Padding 18 16, 16 px between messages (Agent Mode: the
+        // column itself is the inset)
+        let agent_mode = centre::is_agent(wb);
+        let pad = if agent_mode { 0.0 } else { m.px(16.0) };
         let gap = m.px(6.0);
         let item_gap = m.px(16.0);
         let cw = tr.w - pad * 2.0;
@@ -2480,6 +2606,8 @@ impl ChatView {
             Pending,
             /// A queued message (by key).
             Queued(u64),
+            /// Agent Mode: the file-change card of a turn that edited files.
+            Changes(TurnId),
         }
         // Input wins: a frame that carries a key (the editor's or the chat input's) shows the
         // chat's last layout; streamed text is laid out in the chat's own frames (throttled,
@@ -2519,6 +2647,21 @@ impl ChatView {
         // extras after items not shown yet (cards, stop rows, notices): shown at once
         for e in &extras[ei..] {
             rows.push(Row::Extra(e.1.clone()));
+        }
+        // Agent Mode: each turn that changed files ends with its change card
+        if agent_mode && let Some(rt) = rto {
+            let mut with_cards = Vec::with_capacity(rows.len() + 2);
+            for r in rows {
+                let card = match &r {
+                    Row::Extra(Extra::Stop { turn, .. }) => rt.turn(*turn).filter(|t| !t.files.is_empty()).map(|t| t.id),
+                    _ => None,
+                };
+                with_cards.push(r);
+                if let Some(t) = card {
+                    with_cards.push(Row::Changes(t));
+                }
+            }
+            rows = with_cards;
         }
         if !sess.plan.is_empty() {
             rows.push(Row::Plan);
@@ -2591,6 +2734,10 @@ impl ChatView {
                 }
                 Row::Plan => m.px(26.0) + sess.plan.len() as f32 * m.px(20.0) + m.px(6.0),
                 Row::Working => m.px(26.0),
+                Row::Changes(t) => {
+                    let n = self.change_rows(wb, &sel, *t).len();
+                    if n == 0 { 0.0 } else { Self::change_card_height(wb, n) + item_gap }
+                }
             };
             heights.push(h);
         }
@@ -2793,6 +2940,12 @@ impl ChatView {
                             let l = fit(cx, &ferrum_agent::policy::reveal(&p.content), m.ui_small + 1.0, if s == Status::Done { th.desc_fg } else { th.fg }, cw - m.px(24.0));
                             scene.draw_text_line(&l, Point::new(x + m.px(22.0), yy), m.px(20.0));
                             yy += m.px(20.0);
+                        }
+                    }
+                    Row::Changes(t) => {
+                        let files = self.change_rows(wb, &sel, *t);
+                        if !files.is_empty() {
+                            self.paint_change_card(wb, scene, cx, Rect::new(x, y, cw, h - item_gap), *t, &files);
                         }
                     }
                     Row::Working => {
@@ -3621,6 +3774,9 @@ pub fn open_model_pick(wb: &mut Workbench) {
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
 /// listed files) with the quick-open matcher.
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
+    if centre::is_agent(wb) && at_files::open(wb) {
+        return;
+    }
     let root = super::hostfs::root_display(wb);
     let remote = super::hostfs::folder_is_remote(wb);
     let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(super::hostfs::doc_path).collect();
@@ -3653,6 +3809,11 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
         });
         super::open_chat(wb, cx);
     });
+}
+
+/// dump-state `/agent/attach`: Agent Mode's `@` search.
+pub fn attach_dump(wb: &Workbench) -> Value {
+    at_files::dump(wb)
 }
 
 /// Attach the active editor's selection (`#selection`).

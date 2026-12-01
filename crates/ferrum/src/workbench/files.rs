@@ -1701,7 +1701,8 @@ impl Workbench {
             return;
         }
         self.save_requests.insert(doc_id, (token, req));
-        if self.test_hold_saves || crate::lsp::format_on_save(self, cx, doc_id) {
+        // Agent Mode: no language server exists, so no format on save
+        if self.test_hold_saves || (self.mode != crate::agent_mode::WindowMode::Agent && crate::lsp::format_on_save(self, cx, doc_id)) {
             return;
         }
         self.resume_save(cx, doc_id);

@@ -30,7 +30,7 @@ pub const NEW_CHAT: &str = "ferrum.agentMode.newChat";
 pub const NEW_CHAT_NO_PROJECT: &str = "ferrum.agentMode.newChatNoProject";
 pub const SEARCH: &str = "ferrum.agentMode.search";
 /// The row actions (`{"do", "folder", "agent", "id"}`; the row menu runs it).
-const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
+pub(crate) const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
 
 /// Width limits of the nav, logical px.
 pub const WIDTH_DEFAULT: f32 = 280.0;
@@ -401,7 +401,7 @@ fn first_row(items: &[Item]) -> Option<usize> {
 }
 
 /// The chat on screen in this window: (folder key, agent, id).
-fn current(wb: &Workbench) -> Option<(String, String, String)> {
+pub(crate) fn current(wb: &Workbench) -> Option<(String, String, String)> {
     let (key, _) = crate::agent::history::folder(wb)?;
     let (a, i) = crate::agent::history::current(wb)?;
     Some((key, a, i))
@@ -1067,7 +1067,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
 
 /// Projects: a Quick Pick "Start a chat in" with "No
 /// project", the recent folders and "Open folder...".
-fn projects_pick(wb: &mut Workbench) {
+pub(crate) fn projects_pick(wb: &mut Workbench) {
     use crate::quick_input::QuickItem;
     let mut items = vec![QuickItem { label: "No project".into(), description: "a private scratch folder".into(), id: "none".into(), ..Default::default() }];
     for f in wb.store.state.recent_folders.iter().filter(|f| !super::scratch::is_scratch(f)).take(20) {

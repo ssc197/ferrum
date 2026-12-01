@@ -27,7 +27,7 @@ pub(crate) mod input;
 mod powerline;
 
 pub use input::open_uri as open_external;
-pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, running_count, screen_text, shutdown_all, skip_shell_filter, take_terminals};
+pub use cmds::{DEFAULT_COMMANDS_TO_SKIP_SHELL, add_default_bindings, cell_center, invalidate_rows, register_commands, running_count, screen_text, shell_count, shutdown_all, skip_shell_filter, take_terminals};
 
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
@@ -201,9 +201,14 @@ pub fn type_in_new_terminal(wb: &mut Workbench, cx: &mut Cx, text: &str) -> bool
 pub fn run_task(wb: &mut Workbench, cx: &mut Cx, task: Task) -> bool {
     let Some(i) = wb.panel.index_of(ID) else { return false };
     wb.panel.active = i;
+    // Agent Mode: the task sheet shows this one command; no shell is ever started there
+    let agent_mode = crate::agent_mode::is_agent(wb);
+    if agent_mode {
+        crate::agent_mode::pane::sheet_started(wb, task.tag.strip_prefix("agent.signin.").unwrap_or(&task.tag), &task.tag);
+    }
     wb.focus_panel(cx);
     cmds::with_view(wb, |v, _| {
-        v.user_started = true;
+        v.user_started |= !agent_mode;
         v.spawn_failed = false;
         v.tasks.push(task);
     })

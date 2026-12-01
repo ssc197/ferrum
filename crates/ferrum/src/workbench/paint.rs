@@ -21,6 +21,8 @@ pub struct Layout {
     pub panel_content: Rect,
     pub panel_sash: Rect,
     pub status: Rect,
+    /// Agent Mode's side pane (empty when closed).
+    pub pane: Rect,
     pub groups: Vec<Rect>,
     pub group_sashes: Vec<Rect>,
 }
@@ -339,15 +341,17 @@ impl Workbench {
             self.paint_overlays(scene, cx);
         }
 
-        // ---- panel
-        if l.panel.h > 0.0 {
+        // ---- panel (Agent Mode: the sign-in sheet, painted in the centre below)
+        if l.panel.h > 0.0 && !agent {
             self.paint_panel(scene, cx, &l);
         }
 
         // ---- secondary side bar (Chat)
         let ca0 = cpu();
         if l.aux.w > 0.0 {
-            crate::view_kit::panel(scene, l.aux, th.sidebar_bg);
+            // Agent Mode: the centre is Hearth, so the composer and cards read as raised
+            // surfaces
+            crate::view_kit::panel(scene, l.aux, if agent { th.editor_bg } else { th.sidebar_bg });
             let focused = self.focus == Focus::Aux && self.quick.is_none();
             let ai = self.aux.active;
             let (outer, content) = (l.aux, l.aux_content);
@@ -356,8 +360,14 @@ impl Workbench {
                 // The view paints its own title row (title + actions) above `content`.
                 v.paint(wb, scene, cx, content, focused)
             });
+            if agent {
+                crate::agent_mode::pane::paint_sheet(self, scene, cx, &th);
+            }
             scene.pop_clip();
             crate::view_kit::panel_finish(scene, l.aux, radius, th.frame_bg, th.panel_outline);
+        }
+        if agent {
+            crate::agent_mode::pane::paint(self, scene, cx, &th);
         }
         let ca1 = cpu();
 

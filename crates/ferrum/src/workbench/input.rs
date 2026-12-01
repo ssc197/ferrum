@@ -523,6 +523,7 @@ impl Workbench {
                 }
             }
             Focus::Sidebar if self.mode == crate::agent_mode::WindowMode::Agent => crate::agent_mode::nav::key(self, ev, cx),
+            Focus::Pane => crate::agent_mode::pane::key(self, ev, cx),
             Focus::Sidebar => {
                 let i = self.sidebar.active;
                 let rect = self.layout.sidebar_content;
@@ -557,7 +558,7 @@ impl Workbench {
                 }
                 cx.request_redraw();
             }
-            Focus::Sidebar | Focus::Panel | Focus::Aux => self.deliver_key(ev, &Key::Unknown, None, cx),
+            Focus::Sidebar | Focus::Panel | Focus::Aux | Focus::Pane => self.deliver_key(ev, &Key::Unknown, None, cx),
         }
     }
 
@@ -771,7 +772,8 @@ impl Workbench {
     fn set_focus(&mut self, f: Focus, cx: &mut Cx) {
         // Agent Mode: the editor and panel are not on screen; the chat keeps the keyboard,
         // the side bar's place is the navigation.
-        let f = if self.mode == crate::agent_mode::WindowMode::Agent && f != Focus::Sidebar { Focus::Aux } else { f };
+        // The side pane and the sign-in sheet (the panel's place) take it too.
+        let f = if self.mode == crate::agent_mode::WindowMode::Agent && !crate::agent_mode::pane::focusable(self, f) { Focus::Aux } else { f };
         if self.focus == f {
             return;
         }
@@ -808,6 +810,11 @@ impl Workbench {
         }
         self.sidebar.visible = true;
         self.set_focus(Focus::Sidebar, cx);
+    }
+
+    /// Agent Mode's side pane takes the keyboard (opened by a key).
+    pub fn set_focus_pane(&mut self, cx: &mut Cx) {
+        self.set_focus(Focus::Pane, cx);
     }
 
     pub fn focus_panel(&mut self, cx: &mut Cx) {
@@ -1094,6 +1101,12 @@ impl Workbench {
                     cx.request_redraw();
                     return;
                 }
+                if l.pane.contains(pos) {
+                    self.set_focus(Focus::Pane, cx);
+                    self.route_to_views(ev, pos, cx);
+                    cx.request_redraw();
+                    return;
+                }
                 if *button == MouseButton::Left && super::breadcrumbs::press(self, pos, cx) {
                     return;
                 }
@@ -1175,7 +1188,7 @@ impl Workbench {
                         return;
                     }
                 }
-                if l.sidebar.contains(pos) || l.panel.contains(pos) || l.aux.contains(pos) {
+                if l.sidebar.contains(pos) || l.panel.contains(pos) || l.aux.contains(pos) || l.pane.contains(pos) {
                     self.route_to_views(ev, pos, cx);
                     return;
                 }
@@ -1260,6 +1273,14 @@ impl Workbench {
             // the navigation takes the side bar's place
             if l.sidebar.contains(pos) || matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) {
                 crate::agent_mode::nav::pointer(self, ev, cx);
+            }
+            // the sign-in sheet's close cross
+            if matches!(ev, Event::MouseDown { .. }) && crate::agent_mode::pane::sheet_pointer(self, pos, cx) {
+                return;
+            }
+            // the side pane
+            if l.pane.contains(pos) || (matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) && l.pane.w > 0.0) {
+                crate::agent_mode::pane::pointer(self, ev, cx);
             }
         } else if l.sidebar_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.sidebar.w > 0.0) {
             let i = self.sidebar.active;

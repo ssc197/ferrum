@@ -119,7 +119,7 @@ fn agent_flag_opens_a_chat_only_window_with_dormant_services() {
     assert_eq!(aux[0], 296.0, "the centre starts after the nav (8 + 280 + 8): {aux:?}");
     assert!(aux[2] > 900.0, "the centre spans the rest of the window: {aux:?}");
     assert_eq!(a["auxVisible"], true);
-    assert_eq!(a["chat"]["placement"]["header"], "tabs", "{}", a["chat"]["placement"]);
+    assert_eq!(a["chat"]["placement"]["header"], "agent", "the Agent header since A4: {}", a["chat"]["placement"]);
     assert!(a["chat"]["placement"]["columnW"].as_f64().unwrap() <= 760.0, "{}", a["chat"]["placement"]);
     assert_eq!(a["focus"], "aux");
     // the process holds the user files' watch only (settings.json and keybindings.json

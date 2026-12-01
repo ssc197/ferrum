@@ -11,10 +11,12 @@
 //! The mode, the dormant services, the chat-only window and the switch.
 //! `scratch`: the private folder of a chat without a project.
 //! `nav`: the navigation and the chat list.
+//! `pane`: the side pane and the sign-in task sheet.
 
 pub mod layout;
 pub mod light;
 pub mod nav;
+pub mod pane;
 pub mod scratch;
 
 use crate::host::HostPath;
@@ -71,6 +73,8 @@ pub struct State {
     pub switches: u32,
     /// The navigation.
     pub nav: nav::Nav,
+    /// The side pane and the sign-in sheet.
+    pub pane: pane::Pane,
 }
 
 /// Is `wb` in Agent Mode?
@@ -90,6 +94,7 @@ pub fn register(wb: &mut Workbench) {
     );
     c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
     nav::register(wb);
+    pane::register(wb);
 }
 
 /// Agent Mode's start-up instead of `open_start_paths`: with a
@@ -267,9 +272,14 @@ pub fn dump(wb: &mut Workbench) -> Value {
     let services = services(wb);
     let terminals = crate::terminal::running_count(wb);
     let nav = nav::dump(wb);
+    let sheet = pane::dump_sheet(wb);
+    let pane_v = pane::dump(wb);
     json!({
         "page": "chat",
         "nav": nav,
+        "pane": pane_v,
+        "sheet": sheet,
+        "chatFill": "editor.background",
         "newWindows": wb.am.nav.new_windows,
         "services": services,
         "lastSwitch": wb.am.last_switch.map(|s| json!({ "to": s.to.name(), "cpuNs": s.cpu_ns, "wallUs": s.wall_us })),

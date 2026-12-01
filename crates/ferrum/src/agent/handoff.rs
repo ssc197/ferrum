@@ -255,6 +255,13 @@ fn finish(wb: &mut Workbench, cx: &mut Cx) {
     wb.agent.handoff.written += 1;
     wb.agent.handoff.last_doc = Some(path.clone());
     set_stage(wb, Stage::Review { path: path.clone() });
+    if crate::agent_mode::is_agent(wb) {
+        // Agent Mode: the document in the side pane with its actions; the pane is the
+        // prompt, so no sticky notification
+        crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: Some(path) });
+        wb.agent.chat_dirty = true;
+        return;
+    }
     wb.open_file(cx, &path, OpenOptions::default());
     wb.toasts.push_keyed(
         TOAST_REVIEW,
@@ -274,6 +281,11 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     f.agent = wb.agent.display_name(&job.conn);
     f.folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     f.branch = wb.workspace.as_ref().and_then(|w| w.branch.clone());
+    // the git service is dormant in Agent Mode: the branch from `.git/HEAD` (no `git`
+    // process)
+    if f.branch.is_none() && !super::hostfs::folder_is_remote(wb) {
+        f.branch = head_branch(&root);
+    }
     // the mode the USER had (the notes request switched the chat to the read-only one)
     if matches!(job.stage, Stage::Notes { .. } | Stage::Mode { .. }) {
         f.mode = wb.agent.handoff_prev_mode.clone().or(f.mode);
@@ -302,6 +314,28 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     let (doc, _) = hf::render(&f, notes.as_deref(), &format!("{date} {time}"), Some(DIFF_PLACEHOLDER));
     let (diff, _) = hf::mask_secrets(&f.diff);
     (doc, diff)
+}
+
+/// The branch named by `<root>/.git/HEAD` (at most 256 bytes read): `ref: refs/heads/<name>`
+/// gives the name; a `.git` file with `gitdir:` is followed once; anything else: none.
+pub fn head_branch(root: &Path) -> Option<String> {
+    fn read_small(p: &Path) -> Option<String> {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let n = std::fs::File::open(p).ok()?.read(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+    let dot = root.join(".git");
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        let t = read_small(&dot)?;
+        let d = PathBuf::from(t.trim().strip_prefix("gitdir:")?.trim());
+        if d.is_absolute() { d } else { root.join(d) }
+    };
+    let head = read_small(&git_dir.join("HEAD"))?;
+    let name = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!name.is_empty() && !name.contains(['\n', '\0'])).then(|| name.to_string())
 }
 
 /// The document as it is now: the open buffer (edited or not), else the file.
@@ -360,6 +394,7 @@ pub fn continue_with(wb: &mut Workbench, cx: &mut Cx, agent: &str) {
         wb.save_doc(cx, id, crate::docs::lane::SaveKind::Manual);
     }
     wb.toasts.dismiss_key(TOAST_REVIEW);
+    crate::agent_mode::pane::close_doc_of(wb, cx, &path);
     let (_, at) = hf::local_time(ferrum_agent::util::now_ms());
     wb.agent.handoff.handed.insert(extras_key(&conn, &session), Handed { at: at.clone(), doc: path.clone() });
     wb.agent.handoff.job = None;

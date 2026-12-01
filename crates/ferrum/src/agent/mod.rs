@@ -271,6 +271,8 @@ pub struct AgentService {
     pub unsupported: BTreeMap<String, String>,
     /// Commands Ferrum started in a terminal tab that exited: (tag, exit code).
     pub task_exits: Vec<(String, Option<i32>)>,
+    /// Agent Mode's `@` search over the Review snapshot (`chat::at_files`).
+    pub at: chat::at_files::AtSearch,
     /// "Learn more" pages opened (tests, diagnostics).
     pub learn_more_opened: u64,
     /// The agent host of a window on a remote host (a WSL distribution): everything that
@@ -430,6 +432,7 @@ impl Default for AgentService {
             welcome: Default::default(),
             unsupported: BTreeMap::new(),
             task_exits: Vec::new(),
+            at: Default::default(),
             learn_more_opened: 0,
             remote: None,
             pending_folder_modes: Vec::new(),
@@ -1032,7 +1035,7 @@ pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
         // the stamp the save left is the server's to tell: asked for now, recorded when
         // it arrives (`note_saved_arrived`)
         r.want_observed(vec![path.clone()]);
-        let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
+        let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave") && !crate::agent_mode::is_agent(wb);
         let how = match (silent, formatted) {
             (_, true) => "saved by format on save",
             (true, false) => "saved by auto save",
@@ -1042,7 +1045,7 @@ pub fn note_saved(wb: &mut Workbench, doc: crate::docs::DocId, silent: bool) {
         return;
     }
     let Some(stamp) = hostfs::stamp(wb, &path) else { return };
-    let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave");
+    let formatted = wb.is_trusted() && wb.settings.get_bool("editor.formatOnSave") && !crate::agent_mode::is_agent(wb);
     let how = match (silent, formatted) {
         (_, true) => "saved by format on save",
         (true, false) => "saved by auto save",
@@ -1089,7 +1092,8 @@ pub fn flag_turn(wb: &mut Workbench, conn: &str, turn: TurnId, note: String) {
 
 /// Is the chat on screen?
 pub fn chat_visible(wb: &Workbench) -> bool {
-    wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID)
+    // Agent Mode: not while the side pane is on screen instead of it (a narrow window)
+    wb.aux.visible && wb.aux.active_id() == Some(VIEW_ID) && !crate::agent_mode::pane::replaces_centre(wb)
 }
 
 /// How many requests that arrived while the chat was hidden still wait for the user (the
@@ -1632,7 +1636,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             sync_trust(wb);
         }
     }
+    chat::at_files::poll(wb);
     for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
+        crate::agent_mode::pane::task_ended(wb, cx, &tag);
         if !crate::host::connect::task_exited(wb, &tag, code) {
             welcome::task_exited(wb, &tag, code);
         }
@@ -2459,6 +2465,8 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("agent.reviewLastTurn", "Review Last Turn", |wb, cx, _| review::open_last(wb, cx)).category("Agent"));
     c.register(Command::new("agent.revertTurn", "Revert This Turn", review::revert_turn_cmd).category("Agent"));
     c.register(Command::new("agent.keepTurn", "Keep Changes of This Turn", review::keep_turn_cmd).category("Agent"));
+    c.register(Command::new("agent.revertFile", "Revert File (Agent Turn)", review::revert_file_cmd).category("Agent").hidden());
+    c.register(Command::new("agent.revertHunk", "Revert Hunk (Agent Turn)", review::revert_hunk_cmd).category("Agent").hidden());
     c.register(Command::new("agent.deleteCreatedFiles", "Delete Files the Agent Created", review::delete_created_cmd).category("Agent"));
     c.register(Command::new("agent.replayTurn", "Replay Turn", review::replay_cmd).category("Agent"));
     c.register(Command::new("agent.refreshAgents", "Check Installed Agents", |wb, _cx, _| {
@@ -2665,6 +2673,9 @@ pub fn dump(wb: &Workbench) -> Value {
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
         "attribution": a.attribution.dump(),
         "kept": a.kept.len(),
+        "saves": a.saves.iter().map(|s| json!({"path": s.path.display().to_string(), "how": s.how})).collect::<Vec<_>>(),
+        "savedCount": a.saves.len(),
+        "attach": chat::attach_dump(wb),
         "terminals": a.terms.len(),
         "follow": follow::dump(wb),
         "review": review::dump(wb),

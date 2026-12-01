@@ -83,18 +83,18 @@ fn the_agent_header_and_the_empty_state_replace_the_tabs_in_agent_mode() {
     assert_eq!(h["projectChip"]["text"], "ws", "{h}");
     assert_eq!(h["projectChip"]["fixed"], false, "{h}");
     assert_eq!(h["changes"], Value::Null, "no Changes button before a turn changed files: {h}");
-    assert!(chat["tabs"].as_array().is_none_or(|t| t.is_empty()), "no Chat / Review / History tabs: {}", chat["tabs"]);
+    assert!(chat["header"]["tabs"].as_array().is_none_or(|t| t.is_empty()), "no Chat / Review / History tabs: {}", chat["header"]);
     // the empty state: the heading, the composer under it, the column centred
     let em = &chat["empty"];
     assert_eq!(em["heading"], "What are we working on?", "{em}");
     let col = chat["placement"]["column"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
-    let composer = chat["composer"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let composer = chat["composer"]["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
     assert_eq!(composer[0], col[0], "the composer spans the column (padding 12 0 20): {composer:?} {col:?}");
     assert_eq!(composer[2], col[2]);
     let centre = a["layout"]["centre"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
     assert!(composer[1] < centre[1] + centre[3] * 0.6, "the composer sits under the heading, not at the bottom: {composer:?} {centre:?}");
-    assert_eq!(chat["placeholder"], "Ask anything \u{b7} @ files \u{b7} / commands \u{b7} paste images");
-    assert!(chat["chips"].to_string().contains("ProjectChip"), "the footer's first chip is the project chip while the chat is empty: {}", chat["chips"]);
+    assert_eq!(chat["composer"]["placeholder"], "Ask anything \u{b7} @ files \u{b7} / commands \u{b7} paste images");
+    assert!(chat["composer"]["chips"].to_string().contains("ProjectChip"), "the footer's first chip is the project chip while the chat is empty: {}", chat["composer"]["chips"]);
     assert_eq!(a["agentMode"]["chatFill"], "editor.background", "the centre is Hearth: {}", a["agentMode"]);
     // after a turn that changed files: the chip is fixed, Changes shows the count
     let b = state(&e, "after.json");
@@ -102,9 +102,9 @@ fn the_agent_header_and_the_empty_state_replace_the_tabs_in_agent_mode() {
     assert_eq!(h["projectChip"]["fixed"], true, "{h}");
     assert_eq!(h["changes"]["count"], 3, "{h}");
     assert_eq!(b["chat"]["empty"], Value::Null);
-    let composer = b["chat"]["composer"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let composer = b["chat"]["composer"]["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
     assert!(composer[1] + composer[3] > centre[1] + centre[3] - 40.0, "back at the bottom of the column: {composer:?}");
-    assert!(!b["chat"]["chips"].to_string().contains("ProjectChip"), "the chip is in the header only after the first message");
+    assert!(!b["chat"]["composer"]["chips"].to_string().contains("ProjectChip"), "the chip is in the header only after the first message");
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn undo_restores_the_files_on_disk_and_records_the_saves() {
     );
     agent(&e, &s);
     let b = state(&e, "before.json");
-    assert!(b["chat"]["tooltips"].to_string().contains("Restores the files on disk to what they were before this turn. Commands that ran are not undone."), "{}", b["chat"]["tooltips"]);
+    assert_eq!(b["chat"]["changes"][0]["undoTooltip"], "Restores the files on disk to what they were before this turn. Commands that ran are not undone.", "{}", b["chat"]["changes"]);
     let u = state(&e, "undone.json");
     assert_eq!(disk(&e, "src/a.rs"), A0);
     assert_eq!(disk(&e, "src/b.rs"), B0);
@@ -222,7 +222,7 @@ fn undo_restores_the_files_on_disk_and_records_the_saves() {
 
 #[test]
 fn undo_is_refused_when_a_later_turn_depends_on_it_and_nothing_changes() {
-    let second = json!([edit("src/a.rs", "pub fn a() {\n    let x = 10;\n    x\n}\n"), {"sleep_ms": 600}, {"text": "again"}]);
+    let second = json!([edit("src/a.rs", "pub fn a() {\n    let y = 2;\n    y\n}\n"), {"sleep_ms": 600}, {"text": "again"}]);
     let e = setup(json!([three_files(), second]));
     let s = format!(
         "settle\n{OPEN}{SUBMIT}{}{SUBMIT}{}cmd agent.revertTurn {{\"turn\": 1}}\nsettle\n{}",
@@ -234,7 +234,7 @@ fn undo_is_refused_when_a_later_turn_depends_on_it_and_nothing_changes() {
     let a = state(&e, "a.json");
     let last = a["agent"]["review"]["lastAction"].as_str().unwrap_or("");
     assert!(last.contains("cannot be reverted alone") && last.contains("Nothing was changed"), "{last}");
-    assert_eq!(disk(&e, "src/a.rs"), "pub fn a() {\n    let x = 10;\n    x\n}\n");
+    assert_eq!(disk(&e, "src/a.rs"), "pub fn a() {\n    let y = 2;\n    y\n}\n");
     assert_eq!(disk(&e, "src/b.rs"), "pub fn b() {\n    let y = 2;\n    y\n}\n");
     assert_eq!(doc(&a, "a.rs")["dirty"], false);
 }
@@ -290,7 +290,7 @@ fn a_handoff_opens_in_the_pane_and_continue_starts_the_new_chat() {
     let s = format!(
         "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"rename it\"}}\n{}\
          cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n{}\
-         click-at /agentMode/pane/buttons/0/rect\nwait-for 20000 /agent/conns/0/transcript contains \"Continue from this handoff\"\nsettle\n{}",
+         click-at /agentMode/pane/buttons/0/rect\nwait-for 5000 /chat/choosing == \"Handoff\"\nclick-at /chat/choice/cards/0/rect\nwait-for 20000 /agent/conns/0/transcript contains \"Continue from this handoff\"\nsettle\n{}",
         turn_done(0),
         dump(&e, "review.json"),
         dump(&e, "end.json")

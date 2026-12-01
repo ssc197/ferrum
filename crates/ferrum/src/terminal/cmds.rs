@@ -291,6 +291,11 @@ pub fn running_count(wb: &mut Workbench) -> usize {
     with_view(wb, |v, _| v.tabs.len()).unwrap_or(0)
 }
 
+/// Terminal tabs that run a shell (not a command task such as a sign-in).
+pub fn shell_count(wb: &mut Workbench) -> usize {
+    with_view(wb, |v, _| v.tabs.iter().filter(|t| t.task.is_none() && t.exited.is_none()).count()).unwrap_or(0)
+}
+
 /// Hang up every shell and wait briefly for each to be reaped (sequential; tests and tools).
 pub fn shutdown_all(wb: &mut Workbench) {
     for term in take_terminals(wb) {
