@@ -1062,6 +1062,120 @@ fn rust_analyzer_end_to_end() {
     assert_eq!(code, 0, "{err}\n{}", serde_json::to_string_pretty(&st["lsp"]).unwrap_or_default());
 }
 
+// ------------------------------------------------- navigation history (VS Code semantics)
+
+/// 60 numbered lines.
+fn long_text(tag: &str) -> String {
+    (1..=60).map(|i| format!("// {tag} {i}\n")).collect()
+}
+
+/// A workspace with `a.rs`, `b.rs`, `c.rs` (60 lines each) at the root.
+fn nav_env() -> (Env, PathBuf) {
+    let e = env(json!({}));
+    for n in ["a", "b", "c"] {
+        std::fs::write(e.ws.join(format!("{n}.rs")), long_text(n)).unwrap();
+    }
+    let a = e.ws.join("a.rs");
+    (e, a)
+}
+
+/// The explorer row of `name` in a dump-state.
+fn explorer_row(st: &Value, name: &str) -> usize {
+    st["sidebarViews"][0]["state"]["rows"].as_array().and_then(|r| r.iter().position(|x| x["name"] == name)).unwrap_or_else(|| panic!("no row {name}: {}", st["sidebarViews"][0]["state"]["rows"]))
+}
+
+const QUICK_C: &str = "cmd workbench.action.quickOpen\ntype c.rs\nwait-for 10000 /quickInput/items contains \"c.rs\"\nkey enter\nwait-for 3000 /active/path contains \"c.rs\"";
+
+/// Opening a file from the explorer and from Quick Open records where we were; Back walks
+/// them in reverse, Forward again, and a file whose preview tab was replaced (closed) is
+/// reopened by Back.
+#[test]
+fn history_records_explorer_and_quick_open() {
+    let (e, a) = nav_env();
+    let (code, err, st) = run(&e, "settle", &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}");
+    let b = explorer_row(&st, "b.rs");
+    let script = format!(
+        "settle\nassert-state /titleBar/back/enabled false\nclick-at /sidebarViews/0/state/rows/{b}/rect\nwait-for 3000 /active/path contains \"b.rs\"\nsettle\n\
+         assert-state /titleBar/back/enabled true\n{QUICK_C}\nsettle\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"b.rs\"\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"a.rs\"\nsettle\n\
+         assert-state /titleBar/back/enabled false\nassert-state /titleBar/forward/enabled true\n\
+         key ctrl+shift+-\nwait-for 3000 /active/path contains \"b.rs\"\nkey ctrl+shift+-\nwait-for 3000 /active/path contains \"c.rs\"\nsettle\n\
+         assert-state /titleBar/forward/enabled false"
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["titleBar"], st["lsp"]["nav"]);
+}
+
+/// A jump of more than 10 lines in one go (Ctrl+End, Ctrl+Home, go to line) is recorded;
+/// moving a line at a time and typing are not.
+#[test]
+fn history_records_far_jumps_but_not_keystrokes() {
+    let (e, a) = nav_env();
+    let script = "settle\nkey down\nkey down\nkey down\nkey end\nsettle\nassert-state /titleBar/back/enabled false\n\
+         type x\\n\\n\\n\ntext \\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\nyz\nsettle\nassert-state /active/cursors/0/line 19\nassert-state /titleBar/back/enabled false\n\
+         key ctrl+end\nsettle\nassert-state /titleBar/back/enabled true\n\
+         key ctrl+alt+-\nassert-state /active/cursors/0/line 19\nassert-state /active/cursors/0/col 3\n\
+         key ctrl+shift+-\nassert-state /active/cursors/0/line 76\n\
+         key ctrl+home\nkey ctrl+alt+-\nassert-state /active/cursors/0/line 76";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["active"]["cursors"], st["lsp"]["nav"]);
+}
+
+/// Going back to a file whose tab was closed reopens it, at the position it had.
+#[test]
+fn going_back_reopens_a_closed_file() {
+    let (e, a) = nav_env();
+    let script = format!(
+        "settle\n{QUICK_C}\nsettle\nkey ctrl+g\ntype 30\nkey enter\nsettle\nkey ctrl+w\nwait-for 3000 /active/path contains \"a.rs\"\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"c.rs\"\nwait-for 3000 /active/cursors/0/line == 30\n\
+         key ctrl+alt+-\nassert-state /active/cursors/0/line 1\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"a.rs\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["tabs"], st["lsp"]["nav"]);
+}
+
+/// Moving between editor groups is recorded; Back returns to the group it left.
+#[test]
+fn history_crosses_editor_groups() {
+    let (e, a) = nav_env();
+    let script = "settle\nkey ctrl+g\ntype 30\nkey enter\nkey ctrl+\\\nsettle\nassert-state /groups 2\nassert-state /activeGroup 1\n\
+         key ctrl+home\nkey ctrl+1\nsettle\nassert-state /activeGroup 0\nassert-state /active/cursors/0/line 30\n\
+         key ctrl+alt+-\nsettle\nassert-state /activeGroup 1\nassert-state /active/cursors/0/line 1\n\
+         key ctrl+alt+-\nsettle\nassert-state /activeGroup 1\nassert-state /active/cursors/0/line 30\n\
+         key ctrl+shift+-\nkey ctrl+shift+-\nsettle\nassert-state /activeGroup 0";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]["nav"]);
+}
+
+/// file → go to definition (another file) → the title bar's Back → its Forward.
+#[test]
+fn definition_then_title_bar_back_and_forward() {
+    let e = env(json!({}));
+    let target = e.ws.join("src/lib.rs");
+    let mut fake = json!({ "responses": {
+        "textDocument/definition": { "result": [ { "uri": uri(&target), "range": {"start": {"line": 2, "character": 7}, "end": {"line": 2, "character": 11}} } ] }
+    } });
+    fake["doc_dir"] = json!(p(&e.docs));
+    fake["log"] = json!(p(&e.log));
+    std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
+    std::fs::write(&target, "// lib\n\npub fn util() {}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "fn main() {\n    util();\n}\n").unwrap();
+    let script = format!(
+        "settle\n{READY}\nassert-state /titleBar/back/enabled false\nkey down\nkey end\nkey left left left\n\
+         key f12\nwait-for 3000 /active/path contains \"lib.rs\"\nwait-for 2000 /active/cursors/0/line == 3\nsettle\n\
+         assert-state /titleBar/back/enabled true\nassert-state /titleBar/forward/enabled false\n\
+         click-at /titleBar/back/rect\nwait-for 3000 /active/path == {}\nassert-state /active/cursors/0/line 2\nassert-state /active/cursors/0/col 9\nsettle\n\
+         assert-state /titleBar/back/enabled false\nassert-state /titleBar/forward/enabled true\n\
+         click-at /titleBar/forward/rect\nwait-for 3000 /active/path contains \"lib.rs\"\nassert-state /active/cursors/0/line 3\nsettle\n\
+         assert-state /titleBar/forward/enabled false",
+        js(&f)
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["titleBar"], st["lsp"]["nav"]);
+}
+
 /// ctrl+hover underlines the word as a link, ctrl+click goes to its definition.
 #[test]
 fn ctrl_hover_link_and_ctrl_click_definition() {

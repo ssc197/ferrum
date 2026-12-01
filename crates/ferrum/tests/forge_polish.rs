@@ -256,6 +256,40 @@ fn cycles_the_parts_and_the_command_centre_takes_enter() {
     assert_eq!(st["focus"], "panel", "{}", st["chromeFocus"]);
 }
 
+/// The title bar's Back / Forward buttons are stops of the title-bar cycle while they are
+/// enabled (VS Code's action bar skips disabled actions); Enter / Space run them.
+#[test]
+fn back_and_forward_take_part_in_the_title_bar_focus_cycle() {
+    let e = env(None);
+    let body: String = (1..=60).map(|i| format!("// line {i}\n")).collect();
+    std::fs::write(e.ws.join("src/main.rs"), body).unwrap();
+    // no history: Left from the command centre skips both disabled buttons
+    let st = run(&e, &format!("{TO_TITLE}\nkey left\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "menu:Help", "{}", st["chromeFocus"]);
+    // after a jump: Back is enabled, Forward is not
+    let jump = "settle\ncmd workbench.action.gotoLine\ntype 40\nkey enter\nsettle";
+    let st = run(&e, &format!("{jump}\nkey f6\nkey f6\nkey left\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "back", "{}", st["chromeFocus"]);
+    let ring = rect(&st["chromeFocus"]["ring"]);
+    let b = rect(&st["titleBar"]["back"]["rect"]);
+    assert_eq!(ring, [b[0] - 2.0, b[1] - 2.0, b[2] + 4.0, b[3] + 4.0], "the ring is 2 px outside: {}", st["chromeFocus"]);
+    // Enter goes back (and leaves the title bar), as a click would
+    let st = run(&e, &format!("{jump}\nkey f6\nkey f6\nkey left\nkey enter\nsettle"), None);
+    assert_eq!(st["active"]["cursors"][0]["line"], 1, "{}", st["active"]);
+    assert!(st["chromeFocus"]["part"].is_null(), "{}", st["chromeFocus"]);
+    // now Forward is the enabled one: Left from the centre lands on it; Space goes forward
+    let st = run(&e, &format!("{jump}\ncmd workbench.action.navigateBack\nsettle\nkey f6\nkey f6\nkey left\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "forward", "{}", st["chromeFocus"]);
+    let st = run(&e, &format!("{jump}\ncmd workbench.action.navigateBack\nsettle\nkey f6\nkey f6\nkey left\nkey space\nsettle"), None);
+    assert_eq!(st["active"]["cursors"][0]["line"], 40, "{}", st["active"]);
+    // with both enabled: menus → back → forward → command centre
+    let both = format!("{jump}\ncmd workbench.action.gotoLine\ntype 10\nkey enter\nsettle\ncmd workbench.action.navigateBack\nsettle");
+    let st = run(&e, &format!("{both}\nkey f6\nkey f6\nkey left\nkey left\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "back", "{}", st["chromeFocus"]);
+    let st = run(&e, &format!("{both}\nkey f6\nkey f6\nkey left\nkey left\nkey right\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "forward", "{}", st["chromeFocus"]);
+}
+
 /// cost no wakes and no repaints while idle (4 s).
 #[test]
 fn chrome_focus_and_panel_tabs_stay_idle() {
