@@ -6,7 +6,7 @@
 //! `key ctrl+shift+p` (space-separated keys = sequence), `type hello`, `click x y`,
 //! `rclick x y`, `mclick x y`, `dblclick x y`, `tripleclick x y`, `drag x1 y1 x2 y2`,
 //! `move x y`, `scroll x y dy`, `cmd <id> [json args]`, `wait <ms>`, `settle`,
-//! `shot <path.png>`, `assert-text <substr>`, `assert-no-text <substr>`,
+//! `shot <path.png>`, `dump-painted <path.json>`, `assert-text <substr>`, `assert-no-text <substr>`,
 //! `assert-state <json-pointer> <json value>`, `dump-state <path.json>`,
 //! `resize w h`, `write-file <path> <text with \n escapes>`, `blur`, `focus`.
 //! Terminal: `wait-term <timeout_ms> <text>` (until the terminal screen contains text),
@@ -733,6 +733,35 @@ impl Runner {
                 if got != want {
                     bail!("assert-state {ptr}: expected {want}, got {got}");
                 }
+            }
+            "dump-painted" => {
+                // dump-painted <path.json>: what one paint of the window draws (texts with
+                // their size and colour, filled / outlined rects, shadows), for the Forge
+                // audits. No rasterising, so it works with --no-render.
+                let (size, scale) = (self.size, self.scale);
+                self.wb.size = size;
+                let mut scene = ferrum_gfx::Scene::new(size, scale);
+                self.wb.paint(&mut scene, self.h.cx());
+                let hex = |c: ferrum_gfx::Color| {
+                    let [r, g, b, a] = c.to_u8();
+                    format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+                };
+                let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+                let items: Vec<Value> = scene
+                    .inspect()
+                    .into_iter()
+                    .map(|p| match p {
+                        ferrum_gfx::Painted::Text { layer, text, origin, size, color, clip } => {
+                            json!({"kind": "text", "layer": layer, "text": text, "x": origin.x, "y": origin.y, "size": size, "color": color.map(hex), "clip": rj(clip)})
+                        }
+                        ferrum_gfx::Painted::Rect { layer, rect, style, clip } => json!({
+                            "kind": "rect", "layer": layer, "rect": rj(rect), "fill": hex(style.fill), "border": hex(style.border_color),
+                            "borderWidth": style.border_width, "radius": style.radius, "clip": rj(clip),
+                        }),
+                        ferrum_gfx::Painted::Shadow { layer, rect, blur, clip } => json!({"kind": "shadow", "layer": layer, "rect": rj(rect), "blur": blur, "clip": rj(clip)}),
+                    })
+                    .collect();
+                std::fs::write(rest.trim(), serde_json::to_string(&items)?).with_context(|| format!("write {rest}"))?;
             }
             "dump-state" => {
                 let s = self.dump();
