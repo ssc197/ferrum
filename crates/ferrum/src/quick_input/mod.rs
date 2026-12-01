@@ -12,7 +12,7 @@ use crate::icons::{self, Icon};
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::{TextInput, TextInputStyle};
-use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, RectStyle, Scene, TextStyle};
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene, TextStyle};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuickItem {
@@ -83,6 +83,7 @@ pub struct QuickInput {
     /// Informational line shown instead of / above items (go to line, prompts).
     pub message: String,
     pub rect: Rect,
+    input_rect: Rect,
     rows: Vec<(Rect, usize)>,
     /// Last text the items were computed for.
     pub(crate) computed_for: Option<String>,
@@ -117,6 +118,7 @@ impl QuickInput {
             title: String::new(),
             message: String::new(),
             rect: Rect::ZERO,
+            input_rect: Rect::ZERO,
             rows: Vec::new(),
             computed_for: None,
             finder_version: u64::MAX,
@@ -256,155 +258,146 @@ impl QuickInput {
         QuickOutcome::None
     }
 
+    /// The box: 600 wide (at most the window less 32), centred, its top
+    /// at `top`; radius 14, `quickInput.background`, a 1 px popup border, elevation 2,
+    /// padding 8. The optional title row (32), the 36 px input, the message row (28), then
+    /// the list 4 px below the input: rows of `quick_row_h`, radius 6, padding 0 10.
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, top: f32, th: &UiTheme, m: &Metrics) {
         self.rows.clear();
-        let w = m.px(600.0).min(area.w - m.px(20.0));
-        let row_h = m.px(22.0);
-        let pad = m.px(6.0);
-        let input_h = m.px(26.0);
+        let w = m.px(600.0).min(area.w - m.px(32.0)).max(m.px(120.0));
+        let row_h = m.quick_row_h;
+        let pad = m.px(8.0);
+        let input_h = m.px(36.0);
+        let label_fs = m.px(12.0);
         let n_rows = self.items.len().saturating_sub(self.scroll).min(MAX_ROWS);
-        let msg_h = if self.message.is_empty() { 0.0 } else { m.px(26.0) };
-        let title_h = if self.title.is_empty() { 0.0 } else { m.px(26.0) };
-        let list_h = n_rows as f32 * row_h;
-        let h = title_h + pad + input_h + pad + msg_h + list_h + if n_rows > 0 { pad } else { 0.0 };
-        let r = Rect::new(area.x + (area.w - w) * 0.5, top, w, h);
+        let msg_h = if self.message.is_empty() { 0.0 } else { m.px(28.0) };
+        let title_h = if self.title.is_empty() { 0.0 } else { m.px(32.0) };
+        // A group separator: 6 px of space and a 1 px line above the group's first row.
+        let sep_h = m.px(6.0) + 1.0;
+        let seps = (self.scroll..self.scroll + n_rows).enumerate().filter(|(k, i)| *k > 0 && self.items[*i].group.is_some()).count();
+        let list_h = n_rows as f32 * row_h + seps as f32 * sep_h;
+        let list_gap = if n_rows > 0 { m.px(4.0) } else { 0.0 };
+        let h = pad + title_h + input_h + msg_h + list_gap + list_h + pad;
+        let r = Rect::new((area.x + (area.w - w) * 0.5).round(), top, w, h);
         self.rect = r;
         scene.push_layer();
-        scene.shadow_rounded(r.translate(Point::new(0.0, 3.0)), 6.0, m.px(12.0), th.shadow);
-        scene.rect(
-            r,
-            RectStyle {
-                fill: th.quick_bg,
-                border_color: th.widget_border,
-                border_width: 1.0,
-                radius: 6.0,
-            },
-        );
-        let mut y = r.y;
+        let border = th.popup_border;
+        crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.quick_bg, border, 2);
+        let mut y = r.y + pad;
         if title_h > 0.0 {
-            let l = cx.text().shape(&self.title, FontId::UI, m.ui, th.quick_fg);
-            scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, y), title_h);
+            let l = crate::view_kit::ellipsize(cx, &self.title, crate::workbench::UI_SEMIBOLD, m.ui, r.w - pad * 4.0, th.text_strong);
+            scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), y), title_h);
             y += title_h;
         }
-        y += pad;
         self.input.style = TextInputStyle {
             font: FontId::UI,
             font_size: m.ui,
             text: th.input_fg,
             placeholder: th.input_placeholder,
-            background: th.input_bg,
-            border: th.input_border,
+            background: th.editor_bg,
+            border,
             focus_border: th.focus_border,
             selection: th.selection,
             caret: th.input_fg,
-            radius: 2.0,
-            padding: m.px(6.0),
+            radius: m.px(8.0),
+            padding: m.px(12.0),
         };
-        self.input.paint(scene, cx, Rect::new(r.x + pad, y, r.w - pad * 2.0, input_h));
-        y += input_h + pad;
+        self.input_rect = Rect::new(r.x + pad, y, r.w - pad * 2.0, input_h);
+        self.input.paint(scene, cx, self.input_rect);
+        y += input_h;
         if msg_h > 0.0 {
-            let l = cx.text().shape(&self.message, FontId::UI, m.ui, th.desc_fg);
+            let l = cx.text().shape(&self.message, FontId::UI, label_fs, th.desc_fg);
             scene.push_clip(Rect::new(r.x + pad, y, r.w - pad * 2.0, msg_h));
-            scene.draw_text_line(&l, Point::new(r.x + m.px(11.0), y), msg_h);
+            scene.draw_text_line(&l, Point::new(r.x + pad + m.px(12.0), y), msg_h);
             scene.pop_clip();
             y += msg_h;
         }
-        let list_top = y;
-        scene.push_clip(Rect::new(r.x, list_top, r.w, list_h));
+        let list_top = y + list_gap;
+        let list = Rect::new(r.x + pad, list_top, r.w - pad * 2.0, list_h);
+        let scrollbar = self.items.len() > MAX_ROWS;
+        scene.push_clip(list);
+        let hl = th.list_highlight_fg;
+        let mut ry = list_top;
         for (k, idx) in (self.scroll..self.scroll + n_rows).enumerate() {
             let item = &self.items[idx];
-            let rr = Rect::new(r.x + pad, list_top + k as f32 * row_h, r.w - pad * 2.0, row_h);
+            if item.group.is_some() && k > 0 {
+                ry += m.px(6.0);
+                scene.fill_rect(Rect::new(list.x, ry, list.w, 1.0), th.get("pickerGroup.border", th.popup_border));
+                ry += 1.0;
+            }
+            let rr = Rect::new(list.x, ry, list.w, row_h);
+            ry += row_h;
             let sel = idx == self.selected;
             if sel {
-                scene.fill_rounded(rr, 3.0, th.quick_focus_bg);
+                scene.fill_rounded(rr, m.px(6.0), th.quick_focus_bg);
             } else if self.hover == Some(idx) {
-                scene.fill_rounded(rr, 3.0, th.list_hover_bg);
+                scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
             }
             let fg = if sel { th.quick_focus_fg } else { th.quick_fg };
-            let mut x = rr.x + m.px(8.0);
+            let mut x = rr.x + m.px(10.0);
+            let s = m.px(14.0);
             if let Some(ic) = item.icon {
-                let s = m.px(14.0);
-                icons::draw(scene, ic, Rect::new(x, rr.y + (row_h - s) * 0.5, s, s), th.icon_fg);
-                x += s + m.px(6.0);
+                icons::draw(scene, ic, Rect::new(x, (rr.y + (row_h - s) * 0.5).round(), s, s), th.icon_fg);
+                x += s + m.px(8.0);
             } else if matches!(self.mode, QuickMode::Files) {
                 // A file row: its file-type mark, centred in a 14 px box.
-                let (s, s6) = (m.px(14.0), m.px(6.0));
+                let s6 = m.px(6.0);
                 let g = crate::filemark::group(&item.label, None);
                 scene.fill_rounded(Rect::new((x + (s - s6) * 0.5).round(), (rr.y + (row_h - s6) * 0.5).round(), s6, s6), m.px(2.0), th.file_marks[g.index()]);
                 x += s + m.px(8.0);
             }
-            let label = shape_highlighted(cx, &item.label, &item.highlights, m.ui, fg, th.list_highlight_fg, true);
+            let label = shape_highlighted(cx, &item.label, &item.highlights, m.ui, fg, hl);
             scene.draw_text_line(&label, Point::new(x, rr.y), row_h);
             x += label.width() + m.px(8.0);
-            // Right side: keybinding caps or group label.
-            let mut right = rr.right() - m.px(6.0);
+            // Right side: the keybinding (keys separated by spaces, no key caps) or the
+            // group's name.
+            let mut right = rr.right() - m.px(10.0) - if scrollbar { m.px(4.0) } else { 0.0 };
             if let Some(kb) = &item.keybinding {
-                for part in kb.split(' ').rev() {
-                    for (pi, key) in part.split('+').rev().enumerate() {
-                        let kl = cx.text().shape(key, FontId::UI, m.ui_small, th.keybinding_fg);
-                        let cw = kl.width() + m.px(8.0);
-                        let cap = Rect::new(right - cw, rr.y + m.px(3.0), cw, row_h - m.px(6.0));
-                        scene.rect(
-                            cap,
-                            RectStyle {
-                                fill: th.keybinding_bg,
-                                border_color: th.keybinding_border,
-                                border_width: 1.0,
-                                radius: 3.0,
-                            },
-                        );
-                        scene.draw_text_line(&kl, Point::new(cap.x + m.px(4.0), cap.y), cap.h);
-                        right = cap.x - m.px(2.0);
-                        let _ = pi;
-                    }
-                    right -= m.px(4.0);
-                }
-            }
-            if let Some(g) = &item.group
-                && item.keybinding.is_none()
-            {
-                let gl = cx.text().shape(g, FontId::UI, m.ui_small + 1.0, th.desc_fg);
+                let text = kb.split(' ').map(|chord| chord.replace('+', " ")).collect::<Vec<_>>().join("  ");
+                let kl = cx.text().shape(&text, FontId::UI, label_fs, th.text_subtle);
+                right -= kl.width();
+                scene.draw_text_line(&kl, Point::new(right.round(), rr.y), row_h);
+                right -= m.px(12.0);
+            } else if let Some(g) = &item.group {
+                let gl = cx.text().shape(g, crate::workbench::UI_MEDIUM, m.ui_small, th.get("pickerGroup.foreground", th.desc_fg));
                 right -= gl.width();
-                scene.draw_text_line(&gl, Point::new(right, rr.y), row_h);
-                right -= m.px(8.0);
+                scene.draw_text_line(&gl, Point::new(right.round(), rr.y), row_h);
+                right -= m.px(12.0);
             }
             if !item.description.is_empty() && x < right {
-                let dl = shape_highlighted(
-                    cx,
-                    &item.description,
-                    &item.desc_highlights,
-                    m.ui_small + 1.0,
-                    if sel { fg.fade(0.85) } else { th.desc_fg },
-                    th.list_highlight_fg,
-                    false,
-                );
+                let dl = shape_highlighted(cx, &item.description, &item.desc_highlights, label_fs, th.text_subtle, hl);
                 scene.push_clip(Rect::new(x, rr.y, (right - x).max(0.0), row_h));
                 scene.draw_text_line(&dl, Point::new(x, rr.y), row_h);
                 scene.pop_clip();
             }
-            if let Some(g) = &item.group
-                && k > 0
-            {
-                let _ = g;
-                scene.fill_rect(Rect::new(rr.x, rr.y, rr.w, 1.0), th.widget_border);
-            }
             self.rows.push((rr, idx));
         }
         scene.pop_clip();
+        // Scroll bar: 6 px, inside the right padding.
+        if scrollbar && list_h > 0.0 {
+            let n = self.items.len() as f32;
+            let track = Rect::new(r.right() - pad + 1.0, list.y, m.px(6.0).min(pad - 1.0), list.h);
+            let th_h = (track.h * MAX_ROWS as f32 / n).max(m.px(20.0)).min(track.h);
+            let max_scroll = (self.items.len() - MAX_ROWS) as f32;
+            let ty = track.y + (track.h - th_h) * (self.scroll as f32 / max_scroll).min(1.0);
+            scene.fill_rounded(Rect::new(track.x, ty.round(), track.w, th_h.round()), track.w * 0.5, th.get("scrollbarSlider.background", th.desc_fg.fade(0.3)));
+        }
         scene.pop_layer();
+    }
+
+    /// Painted rects for scripted tests: the box, the input and each visible row.
+    pub fn dump_rects(&self) -> serde_json::Value {
+        let j = |r: Rect| serde_json::json!([r.x, r.y, r.w, r.h]);
+        serde_json::json!({
+            "rect": j(self.rect),
+            "input": j(self.input_rect),
+            "rows": self.rows.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>(),
+        })
     }
 }
 
-/// Shape `text` with `hl` byte positions bolded in `hl_color`.
-fn shape_highlighted(
-    cx: &mut Cx,
-    text: &str,
-    hl: &[usize],
-    size: f32,
-    fg: Color,
-    hl_color: Color,
-    bold: bool,
-) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
+/// Shape `text` with `hl` byte positions in `hl_color` (colour only, no bold).
+fn shape_highlighted(cx: &mut Cx, text: &str, hl: &[usize], size: f32, fg: Color, hl_color: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
     if hl.is_empty() {
         return cx.text().shape(text, FontId::UI, size, fg);
     }
@@ -421,9 +414,7 @@ fn shape_highlighted(
         if i > pos {
             runs.push((pos..i, TextStyle::color(fg)));
         }
-        let mut st = TextStyle::color(hl_color);
-        st.bold = bold;
-        runs.push((i..end, st));
+        runs.push((i..end, TextStyle::color(hl_color)));
         pos = end;
     }
     if pos < text.len() {

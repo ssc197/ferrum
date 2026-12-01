@@ -183,6 +183,93 @@ pub fn panel_finish(scene: &mut Scene, rect: Rect, radius: f32, frame: Color, bo
     }
 }
 
+/// Elevation 1 or 2: the shadow's downward offset, blur and colour
+/// (`widget.shadow` at the level's alpha: 45 % / 55 %, light themes 18 % / 24 %).
+pub fn elevation(th: &UiTheme, m: &Metrics, level: u8) -> (f32, f32, Color) {
+    let two = level >= 2;
+    let a = match (th.dark, two) {
+        (true, false) => 0.45,
+        (true, true) => 0.55,
+        (false, false) => 0.18,
+        (false, true) => 0.24,
+    };
+    let (dy, blur) = if two { (18.0, 48.0) } else { (8.0, 24.0) };
+    (m.px(dy), m.px(blur), th.shadow.with_alpha(a))
+}
+
+/// The one way popups get a shadow: a radius-0 shadow inset 4 px,
+/// clipped to the ring around `popup.inset(radius)` ([`Scene::ring_shadow`]). Call it on
+/// the popup's layer before painting the popup's own rect.
+pub fn popup_shadow(scene: &mut Scene, th: &UiTheme, m: &Metrics, popup: Rect, radius: f32, level: u8) {
+    let (dy, blur, c) = elevation(th, m, level);
+    scene.ring_shadow(popup, radius, dy, m.px(4.0), blur, c);
+}
+
+/// A popup's box: its shadow, the rounded fill with a 1 px
+/// border, then an opaque square fill over the interior (inside the corners) so the
+/// interior's tiles start there and nothing under the popup is drawn in them.
+#[allow(clippy::too_many_arguments)]
+pub fn popup_box(scene: &mut Scene, th: &UiTheme, m: &Metrics, rect: Rect, radius: f32, fill: Color, border: Color, level: u8) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    popup_shadow(scene, th, m, rect, radius, level);
+    scene.rect(rect, RectStyle { fill, border_color: border, border_width: 1.0, radius });
+    if fill.a >= 1.0 {
+        let inner = rect.inset(radius.max(1.0));
+        if inner.w > 0.0 && inner.h > 0.0 {
+            scene.fill_rect(inner, fill);
+        }
+    }
+}
+
+/// Word-wrap `detail` to `width` (measured by `measure`). Paragraphs (`\n`) each wrap on
+/// their own (path lists are one path per line); a token wider than the column (a long
+/// path without spaces) is broken into pieces that fit, so no text is ever clipped.
+pub fn wrap_detail(detail: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for para in detail.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if measure(&cand) <= width {
+                line = cand;
+            } else if measure(word) <= width {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                // A token wider than the column: fill the rest of the current line, then
+                // continue on new lines, character by character.
+                let mut cur = if line.is_empty() { String::new() } else { format!("{line} ") };
+                let mut tok = 0usize;
+                for ch in word.chars() {
+                    cur.push(ch);
+                    tok += 1;
+                    if measure(&cur) > width {
+                        cur.pop();
+                        if tok == 1 {
+                            // Not even one character fits after the text already there.
+                            if !cur.trim().is_empty() {
+                                lines.push(cur.trim_end().to_string());
+                            }
+                            cur = ch.to_string();
+                        } else {
+                            lines.push(std::mem::take(&mut cur));
+                            cur.push(ch);
+                        }
+                        tok = 1;
+                    }
+                }
+                line = cur;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 /// `text` shaped to fit `max_w`: cut with a trailing `…` when it does not.
 pub fn ellipsize(cx: &mut Cx, text: &str, font: FontId, fs: f32, max_w: f32, fg: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
     let full = cx.text().shape(text, font, fs, fg);

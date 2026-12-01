@@ -126,7 +126,7 @@ fn quick_input_box_is_600_wide_centred_at_the_top_with_28_px_rows() {
 fn quick_open_rows_follow_the_density() {
     let e = env(true);
     std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.density": "compact", "ferrum.lsp.enabled": false }).to_string()).unwrap();
-    let st = run(&e, "settle\ncmd workbench.action.quickOpen\nsettle");
+    let st = run(&e, "settle\ncmd workbench.action.quickOpen\ntype file\nwait-for 10000 /quickInput/rows/2 != null\nsettle");
     let rows = st["quickInput"]["rows"].as_array().unwrap();
     assert!(rows.len() >= 2, "{}", st["quickInput"]);
     assert_eq!(rect(&rows[1])[1] - rect(&rows[0])[1], 24.0);

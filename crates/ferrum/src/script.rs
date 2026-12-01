@@ -1319,6 +1319,9 @@ impl Workbench {
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
                 "descriptions": q.items.iter().take(30).map(|i| i.description.clone()).collect::<Vec<_>>(),
                 "selected": q.selected,
+                "rect": q.dump_rects()["rect"],
+                "input": q.dump_rects()["input"],
+                "rows": q.dump_rects()["rows"],
             })
         });
         let sidebar_views: Vec<Value> = (0..self.sidebar.views.len())

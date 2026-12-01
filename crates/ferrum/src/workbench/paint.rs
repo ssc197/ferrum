@@ -368,7 +368,8 @@ impl Workbench {
         }
         crate::collab::ui::paint_popover(self, scene, cx);
         if let Some(q) = self.quick.as_mut() {
-            q.paint(scene, cx, full, l.titlebar.bottom() + m.px(6.0), &th, &m);
+            // Top y = 6: the box covers the command centre.
+            q.paint(scene, cx, full, l.titlebar.y + m.px(6.0), &th, &m);
         }
         if let Some(md) = self.modal.as_mut() {
             md.paint(scene, cx, full, &th, &m);

@@ -444,3 +444,41 @@ fn forge_panel_interior_starts_at_its_occluder_and_a_blink_dirties_one_tile() {
     r.render(&scene, &mut ts(), &mut fb, w, h, 1);
     assert_eq!(r.stats().tiles_dirty, 1, "{:?}", r.stats());
 }
+
+/// A popup's ring shadow never reaches the tiles inside the popup
+/// (they start at the popup's interior fill, its occluder), only the ring around it.
+#[test]
+fn popup_ring_shadow_stays_out_of_the_popup_interior() {
+    let (w, h) = (1024u32, 640u32);
+    let popup = Rect::new(212.0, 6.0, 600.0, 330.0);
+    let (radius, fill) = (14.0, Color::rgb(0x1a1714));
+    let paint = |scene: &mut Scene| {
+        scene.clear(Size::new(w as f32, h as f32), 1.0);
+        scene.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), Color::rgb(0x141210));
+        for i in 0..24 {
+            scene.fill_rect(Rect::new(40.0, 20.0 + i as f32 * 22.0, 300.0 + i as f32 * 11.0, 10.0), Color::rgb(0xd9d2c7));
+        }
+        scene.push_layer();
+        scene.ring_shadow(popup, radius, 18.0, 4.0, 48.0, Color::rgba(0x0000008c));
+        scene.rect(popup, RectStyle { fill, border_color: Color::rgb(0x2e2822), border_width: 1.0, radius });
+        scene.fill_rect(popup.inset(radius), fill);
+        scene.pop_layer();
+    };
+    let mut r = SoftwareRenderer::new();
+    r.set_threads(1);
+    let mut fb = vec![0u32; (w * h) as usize];
+    let mut scene = Scene::new(Size::new(w as f32, h as f32), 1.0);
+    paint(&mut scene);
+    r.render(&scene, &mut ts(), &mut fb, w, h, 0);
+    // a tile well inside the popup: no shadow item, drawing starts after the interior fill
+    assert_eq!(r.shadows_in(256, 64, 320, 128), 0);
+    let (first, n) = r.occluder_start(256, 64, 320, 128);
+    assert!(first >= n - 2, "the interior starts at the popup's fill: {first} of {n}");
+    // the ring below the popup has all four strips' worth of shadow (at least one)
+    assert!(r.shadows_in(256, 340, 320, 400) >= 1);
+    // the strips never overlap the interior
+    let s = popup.translate(Point::new(0.0, 18.0)).inset(4.0);
+    for strip in crate::scene::ring_strips(popup, radius, s, 48.0) {
+        assert!(strip.intersect(&popup.inset(radius)).is_empty(), "{strip:?}");
+    }
+}

@@ -712,52 +712,7 @@ impl Modal {
     }
 }
 
-/// Word-wrap `detail` to `width` (measured by `measure`). Paragraphs (`\n`) each wrap on
-/// their own (path lists are one path per line); a token wider than the column (a long
-/// path without spaces) is broken into pieces that fit, so no text is ever clipped.
-pub fn wrap_detail(detail: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for para in detail.split('\n') {
-        let mut line = String::new();
-        for word in para.split_whitespace() {
-            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if measure(&cand) <= width {
-                line = cand;
-            } else if measure(word) <= width {
-                lines.push(std::mem::take(&mut line));
-                line = word.to_string();
-            } else {
-                // A token wider than the column: fill the rest of the current line, then
-                // continue on new lines, character by character.
-                let mut cur = if line.is_empty() { String::new() } else { format!("{line} ") };
-                let mut tok = 0usize;
-                for ch in word.chars() {
-                    cur.push(ch);
-                    tok += 1;
-                    if measure(&cur) > width {
-                        cur.pop();
-                        if tok == 1 {
-                            // Not even one character fits after the text already there.
-                            if !cur.trim().is_empty() {
-                                lines.push(cur.trim_end().to_string());
-                            }
-                            cur = ch.to_string();
-                        } else {
-                            lines.push(std::mem::take(&mut cur));
-                            cur.push(ch);
-                        }
-                        tok = 1;
-                    }
-                }
-                line = cur;
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line);
-        }
-    }
-    lines
-}
+pub use crate::view_kit::wrap_detail;
 
 #[cfg(test)]
 mod tests {

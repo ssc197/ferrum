@@ -262,6 +262,14 @@ impl SoftwareRenderer {
         (occluder(&self.items, 0, IRect::new(x0, y0, x1, y1)).0, self.items.len())
     }
 
+    /// How many shadow items of the last frame touch the device-pixel region
+    /// `x0..x1, y0..y1` (after clipping).
+    #[cfg(test)]
+    pub(crate) fn shadows_in(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> usize {
+        let reg = IRect::new(x0, y0, x1, y1);
+        self.items.iter().filter(|it| matches!(it.kind, ItemKind::Shadow { .. }) && !it.bbox.intersect(&reg).is_empty()).count()
+    }
+
     /// Forget the previous frame: the next `render` repaints everything.
     pub fn invalidate(&mut self) {
         self.prev_tiles.clear();

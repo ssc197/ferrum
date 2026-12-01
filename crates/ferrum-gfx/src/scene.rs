@@ -335,6 +335,26 @@ impl Scene {
         self.shadow_rounded(rect, 0.0, blur, color);
     }
 
+    /// The drop shadow of a popup: a radius-0 shadow (the rasteriser
+    /// draws it row-separably) of `popup` moved down `dy` and inset `inset` (standing in for
+    /// the rounded corners), drawn four times, each clipped to one strip of the ring around
+    /// `popup.inset(radius)`. No shadow pixel is computed under the popup's opaque interior,
+    /// and tiles inside it do not contain the shadow at all.
+    pub fn ring_shadow(&mut self, popup: Rect, radius: f32, dy: f32, inset: f32, blur: f32, color: Color) {
+        if color.a <= 0.0 || popup.is_empty() {
+            return;
+        }
+        let s = popup.translate(Point::new(0.0, dy)).inset(inset);
+        for strip in ring_strips(popup, radius, s, blur) {
+            if strip.is_empty() {
+                continue;
+            }
+            self.push_clip(strip);
+            self.shadow(s, blur, color);
+            self.pop_clip();
+        }
+    }
+
     /// Soft drop shadow of a rounded rect (offset the rect yourself for a directional shadow).
     pub fn shadow_rounded(&mut self, rect: Rect, radius: f32, blur: f32, color: Color) {
         if color.a <= 0.0 || rect.is_empty() {
@@ -456,4 +476,18 @@ mod tests {
         assert_eq!(s.current_clip(), Rect::INFINITE);
         assert_eq!(s.scale_factor(), 2.0);
     }
+}
+
+/// The four clip strips of [`Scene::ring_shadow`] (above, below, left, right): the area the
+/// shadow of `shadow` (blur `blur`) can reach, minus `popup.inset(radius)`.
+pub fn ring_strips(popup: Rect, radius: f32, shadow: Rect, blur: f32) -> [Rect; 4] {
+    let inner = popup.inset(radius.min(popup.w * 0.5).min(popup.h * 0.5).max(0.0));
+    let ext = shadow.inset(-blur.max(0.0) * 1.5 - 1.0).union(&popup);
+    let h = |a: f32, b: f32| (b - a).max(0.0);
+    [
+        Rect::new(ext.x, ext.y, ext.w, h(ext.y, inner.y)),
+        Rect::new(ext.x, inner.bottom(), ext.w, h(inner.bottom(), ext.bottom())),
+        Rect::new(ext.x, inner.y, h(ext.x, inner.x), inner.h),
+        Rect::new(inner.right(), inner.y, h(inner.right(), ext.right()), inner.h),
+    ]
 }
