@@ -10,6 +10,8 @@
 //! ```json
 //! { "init": "ok" | "error" | "silent" | {"exit": 3},
 //!   "set_mode": "ok" | "error",
+//!   "commands": [{name, description, argumentHint, builtin}],  // initialize's commands
+//!   "usage": <get_usage answer> | "error", "status": <get_status answer> | "error",
 //!   "turns": [ [step, ...], ... ] }
 //! ```
 //! The n-th user message runs `turns[n]` (`resume_turns[n]` in a process started with
@@ -187,7 +189,7 @@ impl Fake {
                         Value::Object(o) if o.contains_key("exit") => std::process::exit(o["exit"].as_i64().unwrap_or(1) as i32),
                         _ => self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
                             "models":[{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}],
-                            "commands":[{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>"},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}],
+                            "commands":self.script.get("commands").cloned().unwrap_or(json!([{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>","builtin":true},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}])),
                             "account":{"email":"fake@example.invalid"},
                             "current_permission_mode":"default"}}})),
                     },
@@ -221,6 +223,22 @@ impl Fake {
                         self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
                             "categories":[],"totalTokens":used,"maxTokens":window,"rawMaxTokens":window,"percentage":used * 100 / window.max(1),
                             "gridRows":[],"model":"fake-model","memoryFiles":[]}}}));
+                    }
+                    // `/usage` and `/status` (control requests of the CLI 2.1.333): the
+                    // script's `"usage"` / `"status"` answers (`"error"`: an error answer)
+                    "get_usage" | "get_status" => {
+                        let key = if sub == "get_usage" { "usage" } else { "status" };
+                        let dflt = if sub == "get_usage" {
+                            json!({"session":{"total_cost_usd":0.0123,"total_api_duration_ms":4000,"total_duration_ms":9000,"total_lines_added":3,"total_lines_removed":1,"model_usage":{}},
+                                "subscription_type":"max","rate_limits_available":true,
+                                "rate_limits":{"five_hour":{"utilization":12,"resets_at":"2026-12-01T10:29:59.99+00:00"},"seven_day":{"utilization":68,"resets_at":"2026-12-03T22:59:59.99+00:00"},"extra_usage":{"is_enabled":false}}})
+                        } else {
+                            json!({"sections":[{"title":"Session","rows":[{"label":"Version","value":"0.0.0-fake"},{"label":"Email","value":"fake@example.invalid"},{"label":"Organization","value":"Fake Org"}]},{"title":"Environment","rows":[{"label":"Model","value":"fake-model"}]}]})
+                        };
+                        match self.script.get(key).cloned().unwrap_or(dflt) {
+                            Value::String(e) if e == "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":format!("{sub} is not supported in this context")}})),
+                            r => self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":r}})),
+                        }
                     }
                     "interrupt" => {
                         self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"still_queued":[]}}}));

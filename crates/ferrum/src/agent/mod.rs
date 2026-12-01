@@ -163,6 +163,8 @@ pub enum Extra {
     Error(String),
     Notice(String),
     Card(CardId),
+    /// The card a Ferrum slash command shows (`/usage`, `/status`:).
+    Command(Box<ferrum_agent::slash::Card>),
 }
 
 /// Context-audit results and flags per finished turn.
@@ -289,6 +291,8 @@ pub struct AgentService {
     pub handoff_failed_mode: Option<(String, String)>,
     /// Chat history: past chats of the folder, the one reopened, Ferrum's index (`history`).
     pub history: history::History,
+    /// Ferrum's slash commands waiting for their bridge's answer (`customize::slash`).
+    pub slash: customize::slash::Requests,
 }
 
 /// One agent's detection result: (id, what was found, why it cannot be started here).
@@ -427,6 +431,7 @@ impl Default for AgentService {
             handoff_prev_mode: None,
             handoff_failed_mode: None,
             history: Default::default(),
+            slash: Default::default(),
         }
     }
 }
@@ -772,6 +777,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
+    // the folder's "Load this project's skills" (the Codex bridge sends a project skill's
+    // `/name` as Codex's skill input only then)
+    let lc = customize::launch_ctx(wb);
+    rc.project_skills = lc.project_skills && lc.trusted && !lc.project_off;
     // the user's choice: folder override, default-mode setting, per-agent mode, the asking mode
     rc.preferred_mode = modes::start_mode(wb, id);
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
@@ -1212,6 +1221,12 @@ pub fn submit_how(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachment
         && let Some(h) = handoff::handed_off(wb, &c.id, s)
     {
         return Err(format!("This chat was handed off at {}: it is read-only. Continue in the new chat (New Chat).", h.at));
+    }
+    // a Ferrum command (`/usage`, `/status`, `/model`) of the chat's agent runs at once when
+    // the chat's agent runs (also during a turn); otherwise it starts the agent like a message
+    // and runs when the session is there (`prompt_now`)
+    if blocks.is_empty() && customize::slash::run_now(wb, &id, text) {
+        return Ok(());
     }
     if send::busy(wb, &id) {
         send::enqueue(wb, send::Message { agent: id.clone(), text: text.to_string(), blocks, attachments });
@@ -2125,7 +2140,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::Notice(n) => push_extra(wb, id, Extra::Notice(n)),
-            RuntimeEvent::ExtDone { req, result } => history::ext_done(wb, id, req, result),
+            RuntimeEvent::ExtDone { req, result } => {
+                if !customize::slash::ext_done(wb, id, req, &result) {
+                    history::ext_done(wb, id, req, result)
+                }
+            }
             RuntimeEvent::AgentExited { info, expected } => {
                 let name = wb.agent.display_name(id);
                 let msg = if expected {
@@ -2188,6 +2207,16 @@ fn send_released(wb: &mut Workbench, id: &str, session: &str, text: String, bloc
 /// Send a chat prompt now (`guard::send_prompt` calls this once the folder snapshot that
 /// precedes it exists).
 pub(crate) fn prompt_now(wb: &mut Workbench, id: &str, session: &str, text: &str, blocks: Vec<Value>, before: Option<remote::Snap>) -> Result<(), String> {
+    // a Ferrum command that waited for the agent to start: it runs now, nothing is sent
+    if blocks.is_empty() && customize::slash::run_in_session(wb, id, session, text) {
+        if let Some(g) = wb.agent.gates.get(id) {
+            g.message_sent();
+        }
+        send::on_agent(wb, id, send::Event::PromptSent, None);
+        send::on_agent(wb, id, send::Event::TurnEnded, None);
+        wb.agent.chat_dirty = true;
+        return Ok(());
+    }
     let r = with_rt(wb, id, |rt, _| rt.prompt_with(session, text, blocks)).unwrap_or(Err("the agent is not running".into()));
     match r {
         Ok(turn) => {
@@ -2586,6 +2615,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "modeButtons": modes::card_modes(wb, c).iter().map(|m| m.label()).collect::<Vec<_>>(),
             "modeNote": modes::card_note(&modes::card_modes(wb, c)),
         })).collect::<Vec<_>>(),
+        "slash": a.slash.dump(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
         "attribution": a.attribution.dump(),
         "kept": a.kept.len(),

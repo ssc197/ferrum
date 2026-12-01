@@ -302,6 +302,9 @@ enum Ctl {
     Custom { what: &'static str },
     /// The context meter after a turn (`get_context_usage`).
     ContextUsage,
+    /// A Ferrum slash command answered as a card (`_ferrum/command`: `get_usage`,
+    /// `get_status`).
+    Command { req: Value, which: &'static str },
 }
 
 #[derive(Debug)]
@@ -351,8 +354,8 @@ struct Sess {
     streamed: HashSet<String>,
     stream_msg: Option<String>,
     models: Vec<(String, String)>,
-    /// (name, description, argument hint).
-    commands: Vec<(String, String, String)>,
+    /// (name, description, argument hint, built into the CLI) from `initialize`.
+    commands: Vec<(String, String, String, bool)>,
     notes: Vec<String>,
     last_used: u64,
     /// Waiting for a process slot or for its previous process to be gone before it starts.
@@ -799,6 +802,7 @@ impl ClaudeBridge {
             "session/set_config_option" => self.session_set_config(id, &params, &mut out),
             "session/close" => self.session_close(id, &params, &mut out),
             "_ferrum/customize" => self.ferrum_customize(id, &params, &mut out),
+            crate::slash::COMMAND_METHOD => self.ferrum_command(id, &params, &mut out),
             _ => out.push(rpc_error(&id, code::METHOD_NOT_FOUND, format!("`{}` is not supported by the Claude Code bridge", one_line(method, 80)))),
         }
         out
@@ -901,6 +905,9 @@ impl ClaudeBridge {
 
     fn session_prompt(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        if let Some(why) = refused_command(p) {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, why));
+        }
         let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
         if blocks.is_empty() {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "the prompt is empty"));
@@ -936,6 +943,9 @@ impl ClaudeBridge {
     /// and not in a mode the user did not choose; otherwise an error and the app falls back.
     fn session_steer(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
         let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        if let Some(why) = refused_command(p) {
+            return out.push(rpc_error(&id, code::INVALID_REQUEST, why));
+        }
         let blocks = p.get("prompt").and_then(Value::as_array).map(|a| prompt::to_claude_content(a)).unwrap_or_default();
         if blocks.is_empty() {
             return out.push(rpc_error(&id, code::INVALID_PARAMS, "the message is empty"));
@@ -1035,6 +1045,30 @@ impl ClaudeBridge {
             }
         }
         out.push(rpc_result(&id, json!({ "sent": sent })));
+    }
+
+    /// `_ferrum/command {sessionId, command}`: `/usage` and
+    /// `/status` as Claude Code's own control requests (`get_usage` with `skip_behaviors`
+    /// and `detached`: plan rate limits without the transcript scan, not held behind a
+    /// running turn by a CLI listing `get_usage_detached_v1`; `get_status`: the rows of its
+    /// /status). Never a prompt: nothing reaches the model. Needs the chat's process.
+    fn ferrum_command(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
+        let Some(sid) = self.sess_param(p) else { return out.push(rpc_error(&id, code::RESOURCE_NOT_FOUND, "unknown session")) };
+        let (which, req) = match str_of(p, "command") {
+            Some("usage") => ("usage", json!({ "subtype": "get_usage", "skip_behaviors": true, "detached": true })),
+            Some("status") => ("status", json!({ "subtype": "get_status" })),
+            other => return out.push(rpc_error(&id, code::INVALID_PARAMS, format!("`/{}` is not a Ferrum command for Claude Code", one_line(other.unwrap_or(""), 80)))),
+        };
+        let ctl = self.ctl_id();
+        let Some(s) = self.sessions.get_mut(&sid) else { return };
+        let Some(child) = s.child.filter(|_| s.proc == Proc::Ready) else {
+            return out.push(rpc_error(&id, code::INTERNAL_ERROR, "Claude Code is not running for this chat right now. Send a message, then try again."));
+        };
+        if s.controls.len() >= 16 {
+            return out.push(rpc_error(&id, code::INTERNAL_ERROR, "Claude Code has not answered the previous requests yet."));
+        }
+        s.controls.insert(ctl.clone(), Ctl::Command { req: id, which });
+        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, req) });
     }
 
     fn session_close(&mut self, id: Value, p: &Value, out: &mut Vec<ClaudeOut>) {
@@ -1275,7 +1309,14 @@ impl ClaudeBridge {
                     .map(|a| {
                         a.iter()
                             .take(MAX_COMMANDS)
-                            .filter_map(|c| Some((one_line(str_of(c, "name")?, 100), one_line(str_of(c, "description").unwrap_or(""), 300), one_line(str_of(c, "argumentHint").unwrap_or(""), 100))))
+                            .filter_map(|c| {
+                                Some((
+                                    one_line(str_of(c, "name")?, 100),
+                                    one_line(str_of(c, "description").unwrap_or(""), 300),
+                                    one_line(str_of(c, "argumentHint").unwrap_or(""), 100),
+                                    c.get("builtin").and_then(Value::as_bool) == Some(true),
+                                ))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -1327,6 +1368,20 @@ impl ClaudeBridge {
                     _ => s.no_context_usage = true,
                 }
             }
+            Ctl::Command { req, which } => {
+                if !ok {
+                    out.push(rpc_error(&req, code::INTERNAL_ERROR, format!("Claude Code did not answer /{which}: {}", err())));
+                    return;
+                }
+                let body = r.get("response").cloned().unwrap_or(Value::Null);
+                let card = if which == "usage" {
+                    crate::slash::claude_usage_card(&body)
+                } else {
+                    let facts = [("Mode", s.mode.name().to_string()), ("Model", s.model.clone().unwrap_or_else(|| "the CLI's default".into())), ("Session", sid.to_string())];
+                    crate::slash::claude_status_card(&body, &facts)
+                };
+                out.push(rpc_result(&req, card.to_json()));
+            }
             Ctl::Custom { what } => {
                 if ok {
                     self.counters.live_changes += 1;
@@ -1354,7 +1409,17 @@ impl ClaudeBridge {
                 let cmds: Vec<Value> = s
                     .commands
                     .iter()
-                    .map(|(n, d, h)| if h.is_empty() { json!({ "name": n, "description": d }) } else { json!({ "name": n, "description": d, "input": { "hint": h } }) })
+                    .map(|(n, d, h, builtin)| {
+                        // Claude Code lists its own commands as `builtin`; everything else
+                        // (skills, commands, plugins) is a skill to it ("an available skill
+                        // (invoked via /command syntax)"); a project item says "(project)"
+                        let meta = json!({ "ferrum": { "kind": if *builtin { "command" } else { "skill" }, "project": d.ends_with("(project)") } });
+                        let mut c = json!({ "name": n, "description": d, "_meta": meta });
+                        if !h.is_empty() {
+                            c["input"] = json!({ "hint": h });
+                        }
+                        c
+                    })
                     .collect();
                 out.push(update(sid, json!({ "sessionUpdate": "available_commands_update", "availableCommands": cmds })));
             }
@@ -1928,7 +1993,7 @@ impl ClaudeBridge {
             }
         }
         for (_, c) in s.controls.drain() {
-            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } = c {
+            if let Ctl::SetMode { req: Some(id), .. } | Ctl::SetModel { req: Some(id), .. } | Ctl::Command { req: id, .. } = c {
                 out.push(rpc_error(&id, code::AGENT_EXITED, why.to_string()));
             }
         }
@@ -2049,4 +2114,15 @@ impl ClaudeBridge {
     pub fn on_child_spawn_failed(&mut self, child: ChildId, error: String) -> Vec<ClaudeOut> {
         self.child_gone(child, format!("Claude Code could not be started: {}", one_line(&error, 500)))
     }
+}
+
+/// A slash command Claude Code would run that changes its permission mode behind Ferrum's
+/// mode picker: `/config permissionMode=...` (Claude Code 2.1.333
+/// lists `permissionMode=default|plan|acceptEdits|auto|dontAsk` among its `/config` keys,
+/// and writes them to its own settings). Refused; the mode picker is the way.
+fn refused_command(p: &Value) -> Option<&'static str> {
+    let text = p.pointer("/prompt/0/text").and_then(Value::as_str)?;
+    let (name, rest) = crate::slash::parse(text)?;
+    (name == "config" && rest.to_lowercase().contains("permissionmode"))
+        .then_some("Not sent: change Claude Code's mode with the mode picker (`/config permissionMode` would switch it behind Ferrum's back).")
 }

@@ -354,6 +354,18 @@ pub struct PlanEntry {
     pub status: String,
 }
 
+/// A slash command an agent reports (`available_commands_update`). `skill` / `project`
+/// come from Ferrum's own bridges (`_meta.ferrum.kind == "skill"`, `_meta.ferrum.project`:
+/// a project-scope item, listed only while the folder's "Load this project's skills" is on).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentCommand {
+    pub name: String,
+    pub description: String,
+    pub hint: String,
+    pub skill: bool,
+    pub project: bool,
+}
+
 /// A `session/update` payload.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionUpdate {
@@ -363,8 +375,8 @@ pub enum SessionUpdate {
     ToolCall(ToolCallFields),
     ToolCallUpdate(ToolCallFields),
     Plan(Vec<PlanEntry>),
-    /// (name, description, argument hint) of each slash command / skill.
-    AvailableCommands(Vec<(String, String, String)>),
+    /// Each slash command / skill the agent reports (untrusted text: sanitise before use).
+    AvailableCommands(Vec<AgentCommand>),
     /// Ferrum's own update from the bridges: the MCP servers the agent reports (name,
     /// status: connected / failed / pending / ..., error text).
     McpStatus(Vec<(String, String, String)>),
@@ -406,11 +418,13 @@ impl SessionUpdate {
                     list(u.get("availableCommands"))
                         .iter()
                         .filter_map(|c| {
-                            Some((
-                                short(c.get("name"))?,
-                                short(c.get("description")).unwrap_or_default(),
-                                short(c.pointer("/input/hint")).unwrap_or_default(),
-                            ))
+                            Some(AgentCommand {
+                                name: short(c.get("name"))?,
+                                description: short(c.get("description")).unwrap_or_default(),
+                                hint: short(c.pointer("/input/hint")).unwrap_or_default(),
+                                skill: c.pointer("/_meta/ferrum/kind").and_then(Value::as_str) == Some("skill"),
+                                project: c.pointer("/_meta/ferrum/project").and_then(Value::as_bool) == Some(true),
+                            })
                         })
                         .collect(),
                 )

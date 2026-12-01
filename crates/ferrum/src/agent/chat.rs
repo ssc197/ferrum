@@ -2442,6 +2442,7 @@ impl ChatView {
                     let flags = wb.agent.audits.get(&(sel.clone(), *turn)).map(|a| a.flags.len() + a.notes.len()).unwrap_or(0);
                     m.px(26.0) + flags.min(6) as f32 * m.px(19.0)
                 }
+                Row::Extra(Extra::Command(c)) => command_card_height(wb, c),
                 Row::Extra(Extra::Error(t)) | Row::Extra(Extra::Notice(t)) => {
                     let l = self.md(cx, wb, (format!("x:{t}"), 0), t, cw - m.px(24.0), th.fg, true);
                     laid.insert(ri, l.clone());
@@ -2622,6 +2623,7 @@ impl ChatView {
                             }
                         }
                     }
+                    Row::Extra(Extra::Command(c)) => paint_command_card(wb, scene, cx, Rect::new(x, y, cw, h), c),
                     Row::Extra(Extra::Error(_)) | Row::Extra(Extra::Notice(_)) => {
                         let err = matches!(r, Row::Extra(Extra::Error(_)));
                         let c = if err { th.error_icon } else { th.info_icon };
@@ -3437,6 +3439,11 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
 }
 
 pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
+    open_model_pick(wb);
+}
+
+/// The chat's model picker (also `/model`).
+pub fn open_model_pick(wb: &mut Workbench) {
     let Some((_, rt, sid)) = wb.agent.current() else { return };
     let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned()) else { return };
     let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
@@ -3540,6 +3547,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("view".into(), json!(if wb.aux.visible { wb.aux.active_id() } else { None }));
         o.insert("agent".into(), json!(chat_agent(wb)));
         o.insert("pendingStatus".into(), json!(pending_status(wb)));
+        o.insert("pendingStatusSeen".into(), json!(wb.agent.send.seen.join(" | ")));
         o.insert("available".into(), json!(super::available_agents(wb)));
         o.insert("lastChoice".into(), json!(wb.agent.last_choice));
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
@@ -3565,6 +3573,66 @@ pub fn diff_lines(old: &str, new: &str, max: usize) -> Vec<(String, char)> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------- Ferrum command cards
+
+/// Rows of a command card: a title row, per section a heading and its rows (a row with a
+/// share has a bar under it), the note.
+fn command_card_height(wb: &Workbench, c: &ferrum_agent::slash::Card) -> f32 {
+    let m = wb.m;
+    let mut h = m.px(30.0);
+    for s in &c.sections {
+        h += m.px(22.0);
+        for r in &s.rows {
+            h += if r.pct.is_some() { m.px(30.0) } else { m.px(20.0) };
+        }
+    }
+    if !c.note.is_empty() {
+        h += m.px(22.0);
+    }
+    h + m.px(10.0)
+}
+
+/// A Ferrum command's card (`/usage`, `/status`): every text in it was sanitised when the
+/// card was read (`Card::from_json`); it is drawn as plain text.
+fn paint_command_card(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &ferrum_agent::slash::Card) {
+    let m = wb.m;
+    let th = &wb.theme;
+    let rr = Rect::new(r.x, r.y + m.px(2.0), r.w, r.h - m.px(6.0));
+    scene.fill_rounded(rr, 4.0, th.input_bg);
+    scene.border(rr, 1.0, 4.0, th.widget_border);
+    let pad = m.px(12.0);
+    let w = rr.w - 2.0 * pad;
+    let x = rr.x + pad;
+    let mut y = rr.y + m.px(6.0);
+    let t = fit(cx, &c.title, m.ui + 1.0, th.text_strong, w);
+    scene.draw_text_line(&t, Point::new(x, y), m.px(22.0));
+    y += m.px(24.0);
+    let label_w = (w * 0.45).min(m.px(220.0));
+    for s in &c.sections {
+        let l = fit(cx, &s.title.to_uppercase(), m.ui_small, th.desc_fg, w);
+        scene.draw_text_line(&l, Point::new(x, y + m.px(2.0)), m.px(20.0));
+        y += m.px(22.0);
+        for row in &s.rows {
+            let l = fit(cx, &row.label, m.ui_small + 1.0, th.desc_fg, label_w - m.px(8.0));
+            scene.draw_text_line(&l, Point::new(x, y), m.px(20.0));
+            let v = fit(cx, &row.value, m.ui_small + 1.0, th.fg, w - label_w);
+            scene.draw_text_line(&v, Point::new(x + label_w, y), m.px(20.0));
+            y += m.px(20.0);
+            if let Some(p) = row.pct {
+                let bar = Rect::new(x + label_w, y + m.px(2.0), w - label_w, m.px(4.0));
+                scene.fill_rounded(bar, 2.0, th.widget_border);
+                let col = if p >= 90 { th.error_icon } else if p >= 75 { th.warning_icon } else { th.link_fg };
+                scene.fill_rounded(Rect::new(bar.x, bar.y, bar.w * f32::from(p) / 100.0, bar.h), 2.0, col);
+                y += m.px(10.0);
+            }
+        }
+    }
+    if !c.note.is_empty() {
+        let n = fit(cx, &c.note, m.ui_small, th.desc_fg, w);
+        scene.draw_text_line(&n, Point::new(x, y + m.px(2.0)), m.px(20.0));
+    }
 }
 
 #[cfg(test)]

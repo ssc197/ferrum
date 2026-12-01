@@ -69,6 +69,10 @@ pub struct RuntimeConfig {
     pub resolve_program: ProgramResolver,
     /// Transcript text kept per session (older text is dropped from the front).
     pub max_transcript_bytes: usize,
+    /// The folder's "Load this project's skills" switch is on: `session/new` says so to
+    /// Ferrum's bridges (`_meta.ferrum.projectSkills`; the Codex bridge then sends a
+    /// project skill's `/name` as Codex's skill input, otherwise as text).
+    pub project_skills: bool,
 }
 
 impl RuntimeConfig {
@@ -82,6 +86,7 @@ impl RuntimeConfig {
             clock: Arc::new(crate::util::now_ms),
             resolve_program: Arc::new(crate::registry::resolve_on_path),
             max_transcript_bytes: 4 << 20,
+            project_skills: false,
         }
     }
 }
@@ -314,8 +319,8 @@ pub struct SessionState {
     pub config_options: Vec<crate::protocol::ConfigOption>,
     /// The agent's title for the session (`session_info_update`).
     pub title: Option<String>,
-    /// Slash commands / skills the agent advertises: (name, description, argument hint).
-    pub commands: Vec<(String, String, String)>,
+    /// Slash commands / skills the agent advertises (untrusted text).
+    pub commands: Vec<crate::protocol::AgentCommand>,
     /// MCP servers the agent reports: (name, status, error) (bridges only; no polling).
     pub mcp_status: Vec<(String, String, String)>,
     /// Document versions the agent knows (last read or own write), for stale-write checks.
@@ -529,6 +534,9 @@ impl AgentRuntime {
         }
         let init = self.init.as_ref().ok_or("the agent is not ready yet")?;
         let mut params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
+        if self.cfg.project_skills {
+            params["_meta"] = json!({ "ferrum": { "projectSkills": true } });
+        }
         let extra: Vec<String> =
             self.policy.config().roots.iter().filter(|r| *r != cwd).map(|r| r.to_string_lossy().into_owned()).collect();
         if init.additional_directories && !extra.is_empty() {

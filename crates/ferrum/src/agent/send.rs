@@ -228,6 +228,10 @@ pub struct Outbox {
     /// Messages restored / reconciled (tests, diagnostics).
     pub restored: u64,
     pub lost: u64,
+    /// Every status line the message on its way had, in order (dump-state
+    /// `/chat/pendingStatusSeen`: a start can be quicker than a frame; tests read what was
+    /// said, not what one frame happened to show). Cleared by the next Send.
+    pub seen: Vec<String>,
 }
 
 impl Outbox {
@@ -442,6 +446,8 @@ pub fn begin(wb: &mut Workbench, message: Message, released: bool) -> bool {
     match wb.agent.send.machine.on(if released { Event::Released } else { Event::Submit }) {
         Effect::Take => {
             wb.agent.send.message = Some(message);
+            wb.agent.send.seen.clear();
+            note_status(wb);
             wb.agent.chat_dirty = true;
             true
         }
@@ -488,8 +494,19 @@ pub fn on(wb: &mut Workbench, ev: Event, notice: Option<String>) -> Effect {
     if !wb.agent.send.phase().holds_message() {
         wb.agent.send.message = None;
     }
+    note_status(wb);
     wb.agent.chat_dirty = true;
     effect
+}
+
+/// Record the status line of the message on its way when it changed (bounded).
+fn note_status(wb: &mut Workbench) {
+    if let Some(s) = super::chat::pending_status(wb)
+        && wb.agent.send.seen.last() != Some(&s)
+        && wb.agent.send.seen.len() < 16
+    {
+        wb.agent.send.seen.push(s);
+    }
 }
 
 /// `ev` only when the message on its way belongs to `agent` (events of a connection).

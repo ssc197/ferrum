@@ -311,6 +311,65 @@ pub fn main() {
                 }
             }
             "turn/interrupt" => f.send(&json!({ "id": id, "result": {} })),
+            // `/usage`: the script's `"rate_limits"` (schema GetAccountRateLimitsResponse)
+            "account/rateLimits/read" => {
+                let r = script.get("rate_limits").cloned().unwrap_or(json!({ "rateLimits": { "limitId": "codex", "limitName": null,
+                    "primary": { "usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1798014361 }, "secondary": null,
+                    "credits": { "hasCredits": false, "unlimited": false, "balance": null }, "planType": "plus" }, "rateLimitsByLimitId": null }));
+                f.send(&json!({ "id": id, "result": r }));
+            }
+            // `/model`: the script's `"models"` (Model rows of ModelListResponse)
+            "model/list" => {
+                let data = script.get("models").cloned().unwrap_or(json!([]));
+                f.send(&json!({ "id": id, "result": { "data": data, "nextCursor": null } }));
+            }
+            // the session's commands: the script's `"skills"` (SkillMetadata rows)
+            "skills/list" => {
+                let cwd = m.pointer("/params/cwds/0").cloned().unwrap_or(Value::Null);
+                let skills = script.get("skills").cloned().unwrap_or(json!([]));
+                f.send(&json!({ "id": id, "result": { "data": [{ "cwd": cwd, "skills": skills, "errors": [] }] } }));
+            }
+            // `/compact`: a turn of its own with one contextCompaction item (as 0.145.0 does)
+            "thread/compact/start" => {
+                f.send(&json!({ "id": id, "result": {} }));
+                f.turn = format!("019a0000-0000-7000-8000-00000000c{turn_ix:03}");
+                let turn = json!({ "id": f.turn, "items": [], "status": "inProgress" });
+                f.notify("turn/started", json!({ "threadId": f.thread, "turn": turn }));
+                let item = f.next_item("cc");
+                f.notify("item/started", f.with_ids(json!({ "item": { "type": "contextCompaction", "id": item } })));
+                f.notify("item/completed", f.with_ids(json!({ "item": { "type": "contextCompaction", "id": item } })));
+                f.notify("thread/compacted", json!({ "threadId": f.thread, "turnId": f.turn }));
+                f.notify("turn/completed", json!({ "threadId": f.thread, "turn": { "id": f.turn, "items": [], "status": "completed", "error": null } }));
+            }
+            // `/review`: `"review"` steps (commands with approval), then the review text
+            // (`"review_text"`) in `exitedReviewMode`
+            "review/start" => {
+                f.turn = format!("019a0000-0000-7000-8000-00000000r{turn_ix:03}");
+                let turn = json!({ "id": f.turn, "items": [], "status": "inProgress" });
+                f.send(&json!({ "id": id, "result": { "turn": turn, "reviewThreadId": f.thread } }));
+                f.notify("turn/started", json!({ "threadId": f.thread, "turn": turn }));
+                let entered = f.next_item("rv");
+                f.notify("item/completed", f.with_ids(json!({ "item": { "type": "enteredReviewMode", "id": entered, "review": "current changes" } })));
+                let cwd_s = std::env::current_dir().unwrap_or_default().to_string_lossy().to_string();
+                for s in script.get("review").and_then(Value::as_array).cloned().unwrap_or_default() {
+                    let Some(c) = s.get("command").and_then(Value::as_str) else { continue };
+                    let item = f.next_item("call");
+                    let mut accepted = true;
+                    if s.get("approve").and_then(Value::as_bool) == Some(true) {
+                        let r = f.request("item/commandExecution/requestApproval", f.with_ids(json!({ "itemId": item, "startedAtMs": 1, "command": c, "cwd": cwd_s,
+                            "commandActions": [{ "type": "unknown", "command": c }], "reason": "review" })));
+                        let d = r.pointer("/result/decision").cloned().unwrap_or(Value::Null);
+                        accepted = d == "accept" || d == "acceptForSession";
+                    }
+                    let st = if accepted { "completed" } else { "declined" };
+                    f.notify("item/completed", f.with_ids(json!({ "item": { "type": "commandExecution", "id": item, "command": c, "cwd": cwd_s, "commandActions": [],
+                        "processId": null, "source": "agent", "status": st, "aggregatedOutput": if accepted { s.get("output").cloned().unwrap_or(json!("")) } else { Value::Null }, "exitCode": if accepted { json!(0) } else { Value::Null } } })));
+                }
+                let done = f.next_item("rv");
+                let text = script.get("review_text").and_then(Value::as_str).unwrap_or("No issues found.");
+                f.notify("item/completed", f.with_ids(json!({ "item": { "type": "exitedReviewMode", "id": done, "review": text } })));
+                f.notify("turn/completed", json!({ "threadId": f.thread, "turn": { "id": f.turn, "items": [], "status": "completed", "error": null } }));
+            }
             "turn/start" => {
                 f.turn = format!("019a0000-0000-7000-8000-0000000001{turn_ix:02}");
                 f.interrupted = false;
