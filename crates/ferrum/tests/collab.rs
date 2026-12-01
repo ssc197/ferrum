@@ -2487,3 +2487,53 @@ fn session_details_view() {
     check(&gr, "guest");
     check(&hr, "host");
 }
+
+/// guest whose connection broke (the "Disconnected" banner with Rejoin, no retry by itself)
+/// and a host showing a join card nobody has answered: no wake and no redraw on either side
+/// while idle.
+#[test]
+fn waiting_states_cost_no_wakes() {
+    let e = env();
+    let probe = |name: &str| format!("dump-state {}\n", e.root.join(name).display());
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}wait-for 60000 /collab/marks/joined == true\ncmd ferrum.collab.test.dropGuest {{\"participant\": 1}}\nwait-for 30000 /collab/participants <= 1\ncmd notifications.clearAll\n{}\
+             wait-for 60000 /collab/pending/0/name == \"Second\"\nblur\nsettle\nwait 500\n{}wait 3000\n{}{}{}\
+             cmd ferrum.collab.reject\nwait-for 10000 /collab/events/rejected >= 1\nwait 300\n",
+            mark("dropped"),
+            probe("h0.json"),
+            probe("h1.json"),
+            mark("hostIdleDone"),
+            wait_mark("guestIdleDone"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd ferrum.collab.test.mark {{\"joined\": true}}\nwait-for 30000 /collab/phase == \"disconnected\"\ncmd notifications.clearAll\nblur\nsettle\nwait 500\n{}wait 3000\n{}{}{}",
+            probe("g0.json"),
+            probe("g1.json"),
+            mark("guestIdleDone"),
+            wait_mark("hostIdleDone"),
+        ),
+    );
+    await_mark(&e, "dropped", &mut [&mut h, &mut g]);
+    std::fs::create_dir_all(e.root.join("second-cfg")).unwrap();
+    std::fs::write(e.root.join("second-cfg/settings.json"), json!({"ferrum.collab.userName": "Second"}).to_string()).unwrap();
+    let second = ferrum(&e, &e.root.join("second-cfg"), "guest-home", "cmd ferrum.collab.test.mark {\"secondStarted\": true}\nwait-for 120000 /collab/phase == \"failed\"", &["--join".into(), l.clone()], None, &[]);
+    std::fs::create_dir_all(e.root.join("second-cfg")).unwrap();
+    let gr = g.finish();
+    let hr = h.finish();
+    let _ = second.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
+    for (who, a, b) in [("host with a join card", read("h0.json"), read("h1.json")), ("disconnected guest", read("g0.json"), read("g1.json"))] {
+        print_idle_changes(who, &a, &b);
+        assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
+        assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
+    }
+}
