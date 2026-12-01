@@ -224,6 +224,10 @@ impl Workbench {
             && let Some(next) = self.toasts.expire(std::time::Instant::now()) {
                 self.timers.request(cx, next + Duration::from_millis(20), TIMER_TOAST);
             }
+        // Every toast is gone (cleared, dismissed): no expiry timer left to repaint for.
+        if self.toasts.list.is_empty() && cx.has_timer(TIMER_TOAST) {
+            self.timers.cancel(cx, TIMER_TOAST);
+        }
         self.kick_scroll_animation(cx);
     }
 

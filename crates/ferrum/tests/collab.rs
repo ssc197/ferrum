@@ -582,27 +582,34 @@ fn idle_shared_session_does_not_wake() {
     check(&hr, "host");
     let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
     for (who, a, b) in [("host", read("h0.json"), read("h1.json")), ("guest", read("g0.json"), read("g1.json"))] {
-        if a["wakes"] != b["wakes"] || a["redraws"] != b["redraws"] {
-            for (k, v) in a.as_object().unwrap() {
-                let w = b.get(k).cloned().unwrap_or_default();
-                if &w == v {
-                    continue;
-                }
-                match (v.as_object(), w.as_object()) {
-                    (Some(x), Some(y)) => {
-                        for (kk, vv) in x {
-                            if y.get(kk) != Some(vv) {
-                                eprintln!("{who}: changed while idle: {k}/{kk}: {vv} -> {}", y.get(kk).cloned().unwrap_or_default());
-                            }
-                        }
-                    }
-                    _ => eprintln!("{who}: changed while idle: {k}: {v} -> {w}"),
-                }
-            }
-        }
+        print_idle_changes(who, &a, &b);
         assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
         assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
         assert_eq!(a["collab"]["linkBytes"], b["collab"]["linkBytes"], "{who}: link bytes while idle");
+    }
+}
+
+/// What changed in a dump between two idle probes (printed when something woke).
+fn print_idle_changes(who: &str, a: &Value, b: &Value) {
+    if a["wakes"] == b["wakes"] && a["redraws"] == b["redraws"] {
+        return;
+    }
+    eprintln!("{who}: notifications at the start: {}", a["notifications"]);
+    for (k, v) in a.as_object().unwrap() {
+        let w = b.get(k).cloned().unwrap_or_default();
+        if &w == v {
+            continue;
+        }
+        match (v.as_object(), w.as_object()) {
+            (Some(x), Some(y)) => {
+                for (kk, vv) in x {
+                    if y.get(kk) != Some(vv) {
+                        eprintln!("{who}: changed while idle: {k}/{kk}: {vv} -> {}", y.get(kk).cloned().unwrap_or_default());
+                    }
+                }
+            }
+            _ => eprintln!("{who}: changed while idle: {k}: {v} -> {w}"),
+        }
     }
 }
 
@@ -1571,6 +1578,7 @@ fn presence_idle_energy() {
     check(&hr, "host");
     let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
     for (who, a, b) in [("host", read("h0.json"), read("h1.json")), ("guest", read("g0.json"), read("g1.json"))] {
+        print_idle_changes(who, &a, &b);
         assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
         assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
         assert_eq!(a["collab"]["linkBytes"], b["collab"]["linkBytes"], "{who}: link bytes while idle");
