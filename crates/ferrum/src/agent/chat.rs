@@ -3574,19 +3574,6 @@ pub fn diff_lines(old: &str, new: &str, max: usize) -> Vec<(String, char)> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    /// The folder is stripped only where a path starts, never inside another path.
-    #[test]
-    fn shorten_paths_is_a_prefix_strip() {
-        let sep = std::path::MAIN_SEPARATOR;
-        let root = format!("{sep}home{sep}u{sep}ws");
-        let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
-        let s = super::shorten_paths(&t, &root);
-        assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
-    }
-}
-
 // ---------------------------------------------------------------- Ferrum command cards
 
 /// Rows of a command card: a title row, per section a heading and its rows (a row with a
@@ -3644,5 +3631,18 @@ fn paint_command_card(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c
     if !c.note.is_empty() {
         let n = fit(cx, &c.note, m.ui_small, th.desc_fg, w);
         scene.draw_text_line(&n, Point::new(x, y + m.px(2.0)), m.px(20.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The folder is stripped only where a path starts, never inside another path.
+    #[test]
+    fn shorten_paths_is_a_prefix_strip() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = format!("{sep}home{sep}u{sep}ws");
+        let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
+        let s = super::shorten_paths(&t, &root);
+        assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
     }
 }
