@@ -121,6 +121,7 @@ pub fn paint_editor(
 ) {
     let th = inp.theme;
     let m = inp.m;
+    crate::docs::syntax::painted(doc.id);
     scene.fill_rect(rect, th.editor_bg);
     // Find matches are recomputed lazily after edits (the widget's count and the highlights
     // below never describe an older text).

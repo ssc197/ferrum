@@ -424,6 +424,7 @@ impl Workbench {
             md.paint(scene, cx, full, &th, &m);
         }
         self.paint_tooltip(scene, cx);
+        self.keep_syntax();
         if !self.first_frame_done {
             self.first_frame_done = true;
             let msg = format!(
@@ -445,6 +446,25 @@ impl Workbench {
         log::trace!("paint {:?}", t0.elapsed());
         let d = |a: Option<u64>, b: Option<u64>| b.zip(a).map(|(b, a)| b.saturating_sub(a)).unwrap_or(0);
         crate::agent::perf::PAINT_CPU.set(crate::agent::perf::PaintCpu { total_ns: d(c0, cpu()), editor_ns: d(ce0, ce1), aux_ns: d(ca0, ca1) });
+    }
+
+    /// Syntax trees for the documents painted this frame and the [`KEEP_RECENT`] painted
+    /// last before them; every other document's tree and parser thread are released (a
+    /// parked document painted again is reparsed, its cached colours shown meanwhile).
+    ///
+    /// [`KEEP_RECENT`]: crate::docs::syntax::KEEP_RECENT
+    fn keep_syntax(&mut self) {
+        let painted = crate::docs::syntax::take_painted();
+        for &id in &painted {
+            self.docs.unpark_syntax(id);
+        }
+        let recent = &mut self.syntax_recent;
+        recent.retain(|id| !painted.contains(id));
+        recent.truncate(crate::docs::syntax::KEEP_RECENT);
+        let mut keep = painted;
+        keep.extend(recent.iter().copied());
+        self.docs.park_syntax(|id| keep.contains(&id));
+        *recent = keep;
     }
 
     /// The title bar's controls at its right end, left to right: the

@@ -736,6 +736,8 @@ pub struct Workbench {
     pub redraws: u64,
     pub wakes: u64,
     syntax_seen: std::collections::HashMap<DocId, u64>,
+    /// Documents painted most recently, newest first (`paint.rs` `keep_syntax`).
+    pub(crate) syntax_recent: Vec<DocId>,
     /// Language intelligence (LSP) state shared by its extension, overlays and commands.
     pub lsp: crate::lsp::Lsp,
     /// Document lifecycle event bus (see `docs::bus`).
@@ -903,6 +905,7 @@ impl Workbench {
             redraws: 0,
             wakes: 0,
             syntax_seen: Default::default(),
+            syntax_recent: Vec::new(),
             lsp: Default::default(),
             bus: DocBus::default(),
             trust: Default::default(),

@@ -270,6 +270,7 @@ pub fn services(wb: &mut Workbench) -> Value {
         "lspServers": crate::lsp::server_count(wb),
         "syntax": wb.docs.syntax_enabled(),
         "syntaxThreads": wb.docs.syntax_handles(),
+        "syntaxParked": wb.docs.syntax_parked(),
         "journalScan": wb.am.journal_scanned,
         "workspaceSettings": settings_layer,
         "terminals": terminals,

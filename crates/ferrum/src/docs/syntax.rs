@@ -14,6 +14,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Documents a syntax tree is kept for besides the ones painted in the last frame: the
+/// most recently painted (switching back to a recent tab shows its colours at once).
+pub const KEEP_RECENT: usize = 4;
+
+thread_local! {
+    static PAINTED: std::cell::RefCell<Vec<crate::docs::DocId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An editor painted document `id` this frame (UI thread).
+pub fn painted(id: crate::docs::DocId) {
+    PAINTED.with(|p| {
+        let mut p = p.borrow_mut();
+        if !p.contains(&id) {
+            p.push(id);
+        }
+    });
+}
+
+/// The documents painted since the last call (UI thread).
+pub fn take_painted() -> Vec<crate::docs::DocId> {
+    PAINTED.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 pub struct Shared {
     pub state: SyntaxState,
     /// The text the current tree was parsed from.
