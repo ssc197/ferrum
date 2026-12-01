@@ -1011,9 +1011,9 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
             "pendingInput": pending, "peakPending": peak, "inbox": g.inbox.len(), "outbox": g.queued.load(Ordering::SeqCst), "agent": false,
         }));
     }
-    if let Some(a) = &h.agent {
-        parts.push(json!({"id": super::presence::AGENT_ID, "name": a.name, "role": "agent", "color": a.color, "you": false, "agent": true, "owner": 0}));
-    }
+    // The running agent is a participant of the roster, listed apart here so
+    // that `participants` counts people.
+    let agents: Vec<Value> = h.agent.iter().map(|a| json!({"id": super::presence::AGENT_ID, "name": a.name, "role": "agent", "color": a.color, "you": false, "agent": true, "owner": 0})).collect();
     let (sent, received) = h.guests.values().map(|g| g.gw.traffic()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     json!({
         "role": "host",
@@ -1026,6 +1026,7 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
         "folder": h.root_name,
         "hostName": h.host_name,
         "participants": parts,
+        "agents": agents,
         "pending": h.pending.iter().map(|p| json!({"ticket": p.ticket, "name": p.name, "peer": p.peer.ip().to_string(), "code": code_text(p.code), "message": p.message(), "color": p.color})).collect::<Vec<_>>(),
         "docs": h.docs.iter().map(|sd| {
             let gens: Vec<Value> = sd.hd.guests().iter().filter_map(|g| sd.hd.sub_info(*g).map(|s| json!({"guest": g, "generation": s.generation, "phase": format!("{:?}", s.phase), "sent": s.sent, "acked": s.acked}))).collect();

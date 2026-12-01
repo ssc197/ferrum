@@ -126,8 +126,11 @@ fn apply(wb: &mut Workbench, _cx: &mut Cx) {
     };
     let side = f.side;
     let gi = if side {
+        // The side group: the one showing this follow's views, else the one opened for it
+        // (still empty), else a new one.
         let views = f.views.clone();
-        match side_group(wb, &views) {
+        let opened = (views.is_empty() && f.group < wb.groups.len() && wb.groups[f.group].tabs.is_empty()).then_some(f.group);
+        match opened.or_else(|| side_group(wb, &views)) {
             Some(g) => g,
             None => return stop(wb),
         }

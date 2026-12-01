@@ -1494,12 +1494,16 @@ fn presence_and_follow() {
 fn agent_presence_in_session() {
     let e = env();
     let d = |n: &str| e.root.join(n);
+    // The host has notes.txt open (the agent writes through the buffers) and works in main.rs.
     let mut h = host(
         &e,
         &format!(
-            "{ACCEPT}{}cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n\
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/text contains \"a needle\"\ncmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/text contains \"needle one\"\n\
+             {}cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n\
              cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\n\
-             wait-for 30000 /collab/participants contains \"Fake Agent\"\ndump-state {}\n{}{GUEST_GONE}",
+             wait-for 30000 /collab/agents contains \"Fake Agent\"\ndump-state {}\n{}{GUEST_GONE}",
+            p(&e.ws.join("notes.txt")),
+            p(&e.ws.join("src/main.rs")),
             wait_mark("guestJoined"),
             d("host-agent.json").display(),
             wait_mark("guestFollowedAgent"),
@@ -1525,9 +1529,10 @@ fn agent_presence_in_session() {
     check(&hr, "host");
     let hs = read_json(&d("host-agent.json"));
     let gs = read_json(&d("guest-agent.json"));
-    let agent = |s: &Value| s["collab"]["participants"].as_array().unwrap().iter().find(|p| p["agent"] == true).cloned().unwrap_or_else(|| panic!("no agent: {}", s["collab"]["participants"]));
-    let ha = agent(&hs);
-    let ga = agent(&gs);
+    let agent = |s: &Value, list: &str| s["collab"][list].as_array().unwrap().iter().find(|p| p["agent"] == true).cloned().unwrap_or_else(|| panic!("no agent: {}", s["collab"][list]));
+    let ha = agent(&hs, "agents");
+    let ga = agent(&gs, "participants");
+    assert_eq!(hs["collab"]["participants"].as_array().unwrap().len(), 2, "the host's people: Sam and Guest");
     assert_eq!(ha["name"], "Fake Agent");
     assert_eq!(ga["name"], "Fake Agent");
     assert_eq!(ga["id"], ha["id"]);
