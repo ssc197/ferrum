@@ -346,8 +346,10 @@ mod tests {
         assert!(crate::trust::is_restricted_key(SETTING));
         assert!(crate::trust::is_restricted_key("ferrum.agentMode.anything"));
         std::fs::write(&user, r#"{"ferrum.startupMode": "ide"}"#).unwrap();
-        let s = Settings::load(user, Some(&ws));
-        assert_eq!(user_setting(&s).as_deref(), Some("ide"));
+        let mut s = Settings::load(user, Some(&ws));
+        assert_eq!(user_setting(&s).as_deref(), Some("ide"), "the user layer only, even in a trusted folder");
+        // in Restricted Mode no accessor sees the workspace's value either
+        s.set_workspace_restriction(Some(crate::trust::is_restricted_key));
         assert_eq!(s.get_string(SETTING), "ide");
     }
 

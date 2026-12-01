@@ -290,8 +290,7 @@ pub static SCHEMA: &[SettingDef] = &[
     )
     .titled("Start in")
     .labeled(&[("ide", "IDE"), ("agent", "Agent Mode"), ("ask", "Ask")])
-    .user_only()
-    .common(),
+    .user_only(),
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d(
         "ferrum.agent.follow",
