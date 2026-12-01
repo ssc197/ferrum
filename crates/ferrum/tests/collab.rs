@@ -559,7 +559,7 @@ fn idle_shared_session_does_not_wake() {
     let mut h = host(
         &e,
         &format!(
-            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 30000 /collab/docs/0/guests >= 1\nwait-for 30000 /collab/marks/guestIdle == true\nblur\ncmd notifications.clearAll\nsettle\nwait 500\n{}wait 4000\n{}cmd ferrum.collab.test.mark {{\"hostIdleDone\": true}}\n{GUEST_GONE}",
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 30000 /collab/docs/0/guests >= 1\nwait-for 30000 /collab/marks/guestIdle == true\nblur\ncmd notifications.clearAll\nsettle\nwait-for 10000 /collab/presence/flagTimer == false\nwait 500\n{}wait 4000\n{}cmd ferrum.collab.test.mark {{\"hostIdleDone\": true}}\n{GUEST_GONE}",
             p(&e.ws.join("notes.txt")),
             probe("h0.json"),
             probe("h1.json")
@@ -570,7 +570,7 @@ fn idle_shared_session_does_not_wake() {
         &e,
         &l,
         &format!(
-            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nblur\ncmd notifications.clearAll\nsettle\nwait 500\ncmd ferrum.collab.test.mark {{\"guestIdle\": true}}\nwait 300\n\
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nblur\ncmd notifications.clearAll\nsettle\nwait-for 10000 /collab/presence/flagTimer == false\nwait 500\ncmd ferrum.collab.test.mark {{\"guestIdle\": true}}\nwait-for 10000 /collab/presence/remote/0/sels == []\nwait 300\n\
              {}wait 4000\n{}wait-for 30000 /collab/marks/hostIdleDone == true\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             probe("g0.json"),
             probe("g1.json")
@@ -1261,4 +1261,323 @@ fn large_file() {
     assert_eq!(s["active"]["bytes"].as_u64().unwrap() as usize, size + "HOSTSTARTHOSTENDGUESTSTARTGUESTEND".len());
     let progress = s["collab"]["docs"][0]["progressShown"].as_u64().unwrap();
     assert!(progress >= 2, "the load and the resync showed progress: {}", s["collab"]["docs"]);
+}
+
+// ------------------------------------------------------------------ presence and follow
+//
+// Dump-state `/collab/presence` (`crates/ferrum/src/collab/presence.rs`):
+//
+// * `mine`: this participant's presence as last computed (`{path, doc, sels, topLine,
+//   lines}`; `sels` are `[anchor, head]` in chars), or `null` outside a session;
+// * `remote`: `[{id, name, color, agent, path, doc, sels, topLine, flag}]` sorted by id: the
+//   other participants' carets as this window holds them now (chars, in this window's text),
+//   `flag`: the name flag is shown;
+// * `flagTimer`: the one-shot name-flag timer is armed; `sent` / `received`: presence
+//   messages;
+// * `follow`: `{id, name, side, group, notShared, inSync}` while following, else `null`
+//   (`inSync`: the followed group shows the participant's file at its top line).
+//
+// `/collab/participants[]` also has `agent` and `owner`; `/editorGroups/*/tabs[]` has
+// `presence` (the ids whose dots the tab shows).
+
+/// A file long enough to scroll.
+fn long_file(e: &Env) -> String {
+    let text: String = (1..=300).map(|i| format!("// line {i:03} of the long file\n")).collect();
+    std::fs::write(e.ws.join("long.rs"), &text).unwrap();
+    p(&e.ws.join("long.rs"))
+}
+
+fn sels(v: &Value) -> Vec<(u64, u64)> {
+    v.as_array().map(|a| a.iter().map(|s| (s[0].as_u64().unwrap(), s[1].as_u64().unwrap())).collect()).unwrap_or_default()
+}
+
+fn remote_of(state: &Value, id: u64) -> &Value {
+    state["collab"]["presence"]["remote"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id)).unwrap_or_else(|| panic!("no remote {id}: {}", state["collab"]["presence"]))
+}
+
+/// Carets are exact after concurrent typing settles. Both sides type at once (at
+/// different lines, then at the same position); at quiescence each side holds the other's
+/// caret exactly where the other's own caret is, and the name flags are hidden again.
+#[test]
+fn carets_exact_after_concurrent_typing() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let (h1, hw1) = typing("h", 20, 3);
+    let (g1, gw1) = typing("g", 20, 3);
+    let (h2, hw2) = typing("H", 10, 3);
+    let (g2, gw2) = typing("G", 10, 3);
+    let d = |n: &str| e.root.join(n);
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}{}\
+             key ctrl+end\n{h1}{}{}wait-for 60000 /active/text contains \"{}\"\n{}{}key ctrl+end\n{h2}{}{}\
+             wait-for 60000 /active/text contains \"{}\"\nwait-for 60000 /active/text contains \"{}\"\nwait 1500\n\
+             wait-for 10000 /collab/presence/flagTimer == false\ndump-state {}\n{}{}{GUEST_GONE}",
+            wait_mark("guestReady"),
+            mark("hostReady"),
+            mark("hostTyped"),
+            wait_mark("guestTyped"),
+            gw1.last().unwrap().trim_end(),
+            mark("hostPhase2"),
+            wait_mark("guestPhase2"),
+            mark("hostTyped2"),
+            wait_mark("guestTyped2"),
+            hw2.last().unwrap().trim_end(),
+            gw2.last().unwrap().trim_end(),
+            d("host-carets.json").display(),
+            mark("hostDumped"),
+            wait_mark("guestDumped"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n{}{}\
+             key ctrl+home\nkey down\n{g1}{}{}wait-for 60000 /active/text contains \"{}\"\n{}{}key ctrl+end\n{g2}{}{}\
+             wait-for 60000 /active/text contains \"{}\"\nwait-for 60000 /active/text contains \"{}\"\nwait 1500\n\
+             wait-for 10000 /collab/presence/flagTimer == false\ndump-state {}\n{}{}cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestReady"),
+            wait_mark("hostReady"),
+            mark("guestTyped"),
+            wait_mark("hostTyped"),
+            hw1.last().unwrap().trim_end(),
+            mark("guestPhase2"),
+            wait_mark("hostPhase2"),
+            mark("guestTyped2"),
+            wait_mark("hostTyped2"),
+            hw2.last().unwrap().trim_end(),
+            gw2.last().unwrap().trim_end(),
+            d("guest-carets.json").display(),
+            mark("guestDumped"),
+            wait_mark("hostDumped"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let hs = read_json(&d("host-carets.json"));
+    let gs = read_json(&d("guest-carets.json"));
+    assert_eq!(hs["active"]["text"], gs["active"]["text"], "the texts converged");
+    let text = hs["active"]["text"].as_str().unwrap().to_string();
+    for w in hw1.iter().chain(&gw1) {
+        assert_eq!(text.matches(w.trim_end()).count(), 1, "{w:?} in {text:?}");
+    }
+    let typed: usize = [&hw1, &hw2, &gw1, &gw2].iter().map(|v| v.iter().map(String::len).sum::<usize>()).sum();
+    assert_eq!(text.len(), "a needle\nb\n".len() + typed);
+    let hmine = sels(&hs["collab"]["presence"]["mine"]["sels"]);
+    let gmine = sels(&gs["collab"]["presence"]["mine"]["sels"]);
+    assert!(!hmine.is_empty() && !gmine.is_empty(), "both have a caret: {hmine:?} {gmine:?}");
+    let hg = remote_of(&hs, 1);
+    let gh = remote_of(&gs, 0);
+    assert_eq!(sels(&hg["sels"]), gmine, "the host holds the guest's caret exactly: {}", hs["collab"]["presence"]);
+    assert_eq!(sels(&gh["sels"]), hmine, "the guest holds the host's caret exactly: {}", gs["collab"]["presence"]);
+    assert_eq!(hg["path"], "/proj/notes.txt");
+    assert_eq!(gh["name"], "Sam");
+    assert_eq!(hg["name"], "Guest");
+    // Quiescent: the flags are hidden and their timer is not armed.
+    assert_eq!(hg["flag"], false);
+    assert_eq!(hs["collab"]["presence"]["flagTimer"], false);
+    assert_eq!(gs["collab"]["presence"]["flagTimer"], false);
+    // The tab of notes.txt carries the other participant's dot on both sides.
+    let dots = |s: &Value| s["editorGroups"][0]["tabs"].as_array().unwrap().iter().find(|t| t["title"] == "notes.txt").map(|t| t["presence"].clone()).unwrap_or_default();
+    assert_eq!(dots(&hs), json!([1]), "host tab dots");
+    assert_eq!(dots(&gs), json!([0]), "guest tab dots");
+}
+
+/// A guest follows the host on join; the follow opens the
+/// host's file as a preview tab and scrolls to its top line; a key stops it; Follow to the
+/// Side keeps the user's group byte-identical while the side group follows; the host's
+/// Focus Participants makes the guest follow again.
+#[test]
+fn presence_and_follow() {
+    let e = env();
+    let long = long_file(&e);
+    let main = p(&e.ws.join("src/main.rs"));
+    let d = |n: &str| e.root.join(n);
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}{}cmd workbench.test.open {{\"path\": \"{long}\", \"line\": 200}}\nwait-for 10000 /active/text contains \"line 200\"\nsettle\ndump-state {}\n{}{}\
+             cmd workbench.test.open {{\"path\": \"{main}\"}}\nwait-for 10000 /active/text contains \"needle one\"\nkey down\nkey end\n{}{}\
+             cmd workbench.test.open {{\"path\": \"{long}\", \"line\": 40}}\nsettle\nwait 300\n{}{}\
+             cmd ferrum.collab.focus\n{}{GUEST_GONE}",
+            wait_mark("guestJoined"),
+            d("host-at-200.json").display(),
+            mark("hostAt200"),
+            wait_mark("guestStopped"),
+            mark("hostAtMain"),
+            wait_mark("sideSeen"),
+            mark("hostAt40"),
+            wait_mark("sideDone"),
+            wait_mark("guestFocused"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}wait-for 10000 /notifications contains \"You are following Sam. Type or click to stop.\"\nwait-for 10000 /collab/presence/follow/id == 0\n{}{}\
+             wait-for 30000 /active/path contains \"long.rs\"\nwait-for 30000 /collab/presence/follow/inSync == true\nsettle\n\
+             wait-for 5000 /statusById/status.collab.follow == \"Following Sam\"\ndump-state {}\n\
+             key down\nwait-for 5000 /collab/presence/follow == null\nwait-for 5000 /statusById/status.collab.follow == null\n{}\
+             cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\nkey ctrl+end\ntype mine\n\
+             cmd ferrum.collab.followToSide {{\"participant\": 0}}\nwait-for 10000 /collab/presence/follow/side == true\n{}\
+             wait-for 30000 /editorGroups/1/tabs contains \"main.rs\"\nwait-for 30000 /collab/presence/follow/inSync == true\nsettle\ndump-state {}\n{}{}\
+             type more\nwait-for 30000 /editorGroups/1/tabs contains \"long.rs\"\nwait-for 30000 /collab/presence/follow/inSync == true\nsettle\ndump-state {}\n{}\
+             cmd ferrum.collab.stopFollowing\nwait-for 5000 /collab/presence/follow == null\n\
+             wait-for 30000 /notifications contains \"Sam requested you to follow them.\"\nwait-for 10000 /collab/presence/follow/id == 0\nwait-for 10000 /collab/presence/follow/side == false\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestJoined"),
+            wait_mark("hostAt200"),
+            d("guest-followed.json").display(),
+            mark("guestStopped"),
+            wait_mark("hostAtMain"),
+            d("guest-side1.json").display(),
+            mark("sideSeen"),
+            wait_mark("hostAt40"),
+            d("guest-side2.json").display(),
+            mark("sideDone"),
+            mark("guestFocused"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let h200 = read_json(&d("host-at-200.json"));
+    let gf = read_json(&d("guest-followed.json"));
+    let top = h200["collab"]["presence"]["mine"]["topLine"].as_u64().unwrap();
+    assert!(top > 100, "the host scrolled: top line {top}");
+    assert_eq!(gf["collab"]["presence"]["mine"]["topLine"].as_u64(), Some(top), "the follower's top line is the host's");
+    assert_eq!(gf["collab"]["presence"]["follow"]["side"], false);
+    assert!(gf["active"]["path"].as_str().unwrap().ends_with("long.rs"));
+    let tab = gf["editorGroups"][0]["tabs"].as_array().unwrap().iter().find(|t| t["active"] == true).unwrap().clone();
+    assert_eq!(tab["preview"], true, "followed files open as preview tabs: {tab}");
+    // Follow to the side: the user's group (0) is untouched by the side group's moves.
+    let s1 = read_json(&d("guest-side1.json"));
+    let s2 = read_json(&d("guest-side2.json"));
+    for s in [&s1, &s2] {
+        assert_eq!(s["groups"], 2, "a side group");
+        assert_eq!(s["editorGroups"][0]["active"], true, "the user's group keeps focus");
+        assert_eq!(s["focus"], "editor");
+        assert!(s["active"]["path"].as_str().unwrap().ends_with("notes.txt"));
+    }
+    assert_eq!(s1["active"]["scrollTop"], s2["active"]["scrollTop"]);
+    assert_eq!(s1["editorGroups"][0]["tabs"].as_array().unwrap().len(), s2["editorGroups"][0]["tabs"].as_array().unwrap().len());
+    let text2 = s2["active"]["text"].as_str().unwrap();
+    assert!(text2.contains("minemore"), "typing in the user's group went to its own document: {text2}");
+    // The caret the user put there stays (after "minemore").
+    let c2 = &s2["active"]["cursors"][0];
+    let lines: Vec<&str> = text2.split('\n').collect();
+    let at = lines[c2["line"].as_u64().unwrap() as usize - 1];
+    assert!(at.ends_with("minemore") && c2["col"].as_u64().unwrap() as usize == at.chars().count() + 1, "{c2} in {at:?}");
+    let side_tabs = |s: &Value| s["editorGroups"][1]["tabs"].as_array().unwrap().iter().filter(|t| t["active"] == true).map(|t| t["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(side_tabs(&s1), ["main.rs"]);
+    assert_eq!(side_tabs(&s2), ["long.rs"]);
+}
+
+/// An agent turn on the host makes the agent a
+/// participant ("agent of Sam") that guests see in the roster and can follow.
+#[test]
+fn agent_presence_in_session() {
+    let e = env();
+    let d = |n: &str| e.root.join(n);
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}{}cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n\
+             cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\n\
+             wait-for 30000 /collab/participants contains \"Fake Agent\"\ndump-state {}\n{}{GUEST_GONE}",
+            wait_mark("guestJoined"),
+            d("host-agent.json").display(),
+            wait_mark("guestFollowedAgent"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 120000 /collab/participants contains \"Fake Agent\"\n\
+             cmd ferrum.collab.follow {{\"name\": \"Fake Agent\"}}\nwait-for 10000 /collab/presence/follow/name == \"Fake Agent\"\n\
+             wait-for 60000 /active/path contains \"notes.txt\"\nwait-for 60000 /active/text contains \"agent was here\"\nsettle\ndump-state {}\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestJoined"),
+            d("guest-agent.json").display(),
+            mark("guestFollowedAgent"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let hs = read_json(&d("host-agent.json"));
+    let gs = read_json(&d("guest-agent.json"));
+    let agent = |s: &Value| s["collab"]["participants"].as_array().unwrap().iter().find(|p| p["agent"] == true).cloned().unwrap_or_else(|| panic!("no agent: {}", s["collab"]["participants"]));
+    let ha = agent(&hs);
+    let ga = agent(&gs);
+    assert_eq!(ha["name"], "Fake Agent");
+    assert_eq!(ga["name"], "Fake Agent");
+    assert_eq!(ga["id"], ha["id"]);
+    assert_eq!(ga["color"], 3, "agents take participant 4 (Brass) when free");
+    assert_eq!(ga["owner"], 0, "the agent of the host");
+    let r = remote_of(&gs, ga["id"].as_u64().unwrap());
+    assert_eq!(r["path"], "/proj/notes.txt", "the guest sees where the agent is");
+}
+
+/// With both carets on screen and the guest following the
+/// host, nothing is sent, nothing wakes and nothing repaints while nobody does anything; the
+/// name-flag timer is not armed when idle.
+#[test]
+fn presence_idle_energy() {
+    let e = env();
+    let probe = |name: &str| format!("dump-state {}\n", e.root.join(name).display());
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 30000 /collab/docs/0/guests >= 1\nkey ctrl+end\n{}{}\
+             cmd notifications.clearAll\nsettle\nwait-for 10000 /collab/presence/flagTimer == false\nwait 500\n{}wait 4000\n{}{}{GUEST_GONE}",
+            mark("hostReady"),
+            wait_mark("guestIdle"),
+            probe("h0.json"),
+            probe("h1.json"),
+            mark("hostIdleDone"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /collab/presence/follow/inSync == true\nwait-for 10000 /collab/presence/remote/0/sels != []\n\
+             cmd notifications.clearAll\nsettle\nwait-for 10000 /collab/presence/flagTimer == false\nwait 500\n{}wait 300\n\
+             {}wait 4000\n{}{}cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            wait_mark("hostReady"),
+            mark("guestIdle"),
+            probe("g0.json"),
+            probe("g1.json"),
+            wait_mark("hostIdleDone"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
+    for (who, a, b) in [("host", read("h0.json"), read("h1.json")), ("guest", read("g0.json"), read("g1.json"))] {
+        assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
+        assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
+        assert_eq!(a["collab"]["linkBytes"], b["collab"]["linkBytes"], "{who}: link bytes while idle");
+        assert_eq!(a["collab"]["presence"]["sent"], b["collab"]["presence"]["sent"], "{who}: presence sent while idle");
+        assert_eq!(b["collab"]["presence"]["flagTimer"], false, "{who}: the flag timer is not armed while idle");
+    }
+    let g1 = read("g1.json");
+    assert_eq!(g1["collab"]["presence"]["follow"]["id"], 0, "the guest still follows the host");
+    assert!(!sels(&remote_of(&g1, 0)["sels"]).is_empty(), "the host's caret is on the guest's screen");
 }
