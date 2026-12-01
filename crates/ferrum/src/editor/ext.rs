@@ -60,6 +60,25 @@ pub struct InlineDecoration {
     pub style: InlineStyle,
 }
 
+/// A whole-line decoration: a full-width tint,
+/// a bar at the text area's left edge and, on the first line, an optional tag after the
+/// text (right-aligned in the text area when the line is too long for it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineDecoration {
+    pub row: u32,
+    pub background: Color,
+    /// The 2 px bar at the text area's left edge.
+    pub bar: Color,
+    pub tag: Option<LineTag>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineTag {
+    pub text: String,
+    pub fg: Color,
+    pub bg: Color,
+}
+
 /// A mark in the vertical scrollbar's overview ruler.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverviewMark {
@@ -78,6 +97,8 @@ pub trait EditorExtension {
     fn gutter(&self, _doc: &Document, _rows: Range<u32>, _out: &mut Vec<GutterDecoration>) {}
     /// Inline decorations intersecting the visible byte `range`.
     fn inline(&self, _doc: &Document, _range: Range<usize>, _out: &mut Vec<InlineDecoration>) {}
+    /// Whole-line decorations for the visible `rows`.
+    fn lines(&self, _doc: &Document, _rows: Range<u32>, _out: &mut Vec<LineDecoration>) {}
     /// Overview ruler marks for the whole document (keep it cheap; it's per frame).
     fn overview(&self, _doc: &Document, _out: &mut Vec<OverviewMark>) {}
     /// Called on every UI wake (poll your background channels here).
