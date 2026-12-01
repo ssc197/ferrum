@@ -676,7 +676,18 @@ fn walk(d: &Path) -> Vec<PathBuf> {
 /// Both processes idle with a shared document open: no wake, no redraw, no link byte for 4 s.
 #[test]
 fn idle_shared_session_does_not_wake() {
-    let e = env();
+    idle_shared_session_does_not_wake_on(HostKind::Local);
+}
+
+/// The same with the host's window on a remote (its folder
+/// relayed through its server): nothing wakes either side while idle.
+#[test]
+fn remote_host_idle_session_does_not_wake() {
+    idle_shared_session_does_not_wake_on(HostKind::Test);
+}
+
+fn idle_shared_session_does_not_wake_on(kind: HostKind) {
+    let e = env_on(kind);
     let probe = |name: &str| format!("dump-state {}\n", e.root.join(name).display());
     let mut h = host(
         &e,
@@ -705,7 +716,7 @@ fn idle_shared_session_does_not_wake() {
     let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
     for (who, a, b) in [("host", read("h0.json"), read("h1.json")), ("guest", read("g0.json"), read("g1.json"))] {
         print_idle_changes(who, &a, &b);
-        assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
+        assert_eq!(a["wakes"], b["wakes"], "{kind:?} {who}: wakes while idle");
         assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
         assert_eq!(a["collab"]["linkBytes"], b["collab"]["linkBytes"], "{who}: link bytes while idle");
     }
@@ -2389,4 +2400,64 @@ fn eight_invalid_messages_disconnect() {
     check(&hr, "host");
     assert!(hr.err.contains("protocol error") || hr.err.contains("8 of 8"), "{}", tail(&hr.err));
     assert!(again.err().is_some_and(|e| e.contains("did not accept")), "the token was revoked: the host was asked again");
+}
+
+/// With the host's
+/// window on a remote, a file created in the shared folder on the server appears in the
+/// guest's explorer (the relayed watcher), and an excluded one does not.
+#[test]
+fn remote_host_relays_watcher_events() {
+    let e = env_on(HostKind::Test);
+    let mut h = host(&e, &format!("{ACCEPT}{GUEST_GONE}"));
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 30000 /remote/tree contains \"fresh-on-server.txt\"\nassert-state /collab/role \"guest\"\ndump-state {}\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestJoined"),
+            e.root.join("g-watch.json").display()
+        ),
+    );
+    await_mark(&e, "guestJoined", &mut [&mut h, &mut g]);
+    std::fs::write(e.ws.join(".env.fresh"), "SECRET=1\n").unwrap();
+    std::fs::write(e.ws.join("fresh-on-server.txt"), "new\n").unwrap();
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let rows = read_json(&e.root.join("g-watch.json"))["remote"]["tree"].to_string();
+    assert!(!rows.contains(".env.fresh"), "{rows}");
+}
+
+/// An agent turn on a host whose window is a remote
+/// edits the shared document through the host's buffers, and the guest sees it live.
+#[test]
+fn remote_host_agent_turn_reaches_the_guest() {
+    let e = env_on(HostKind::Test);
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 60000 /collab/marks/guestOpened == true\n\
+             cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n\
+             cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\n\
+             wait-for 10000 /active/text contains \"agent was here\"\n{GUEST_GONE}"
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\n{}\
+             wait-for 120000 /active/text contains \"agent was here\"\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestOpened")
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
 }
