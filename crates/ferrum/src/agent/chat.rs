@@ -47,8 +47,12 @@ enum Act {
     /// The header's `···`: a menu with Follow Agent, Review Changes, Start Fresh with
     /// Handoff (with a session) and Hide Chat.
     More,
-    /// The composer's context gauge: Start Fresh with Handoff.
+    /// The composer's context gauge: opens the context popover
     Gauge,
+    /// The context popover's "Start Fresh with Handoff" (the only way the gauge hands off).
+    GaugeHandoff,
+    /// The context popover's close button.
+    GaugeClose,
     /// A handed-off chat's banner: open its document.
     OpenHandoff(PathBuf),
     /// The header's History button (the chat list picker).
@@ -160,6 +164,10 @@ type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Opt
 pub struct ChatView {
     /// The context meter as painted: (used, window, %).
     meter: Option<(u64, u64, u64)>,
+    /// The context popover of the gauge is open.
+    gauge_pop: bool,
+    /// The folder whose first Review snapshot was started when the chat was shown.
+    warmed_root: Option<PathBuf>,
     input: TextArea,
     /// `/` suggestions (slash commands and skills).
     slash: super::customize::slash::Slash,
@@ -236,6 +244,8 @@ struct Painted {
     follow: bool,
     /// (used, size, %, warning)
     gauge: Option<(u64, u64, u64, bool, Rect)>,
+    /// The context popover as painted.
+    gauge_pop: Option<Rect>,
     composer: Rect,
     placeholder: String,
     send: Option<(Rect, bool)>,
@@ -255,6 +265,8 @@ impl ChatView {
         input.max_lines = 10;
         ChatView {
             meter: None,
+            gauge_pop: false,
+            warmed_root: None,
             input,
             scroll: 0.0,
             stick_bottom: true,
@@ -743,6 +755,17 @@ impl SidebarView for ChatView {
             self.last_width = w;
         }
         super::ensure_detect(wb, false);
+        // A folder on a network share (a WSL folder opened from Windows): the walk for the
+        // first message's Review snapshot starts when the chat is shown, not when Send is
+        // pressed (every later message uses the last complete snapshot: `guard::send_prompt`).
+        if let Some(root) = super::root(wb)
+            && self.warmed_root.as_ref() != Some(&root)
+            && super::unavailable(wb).is_none()
+            && super::hostfs::on_network_share(wb)
+        {
+            self.warmed_root = Some(root);
+            super::guard::warm(wb);
+        }
         // Catch-up: the user is looking again.
         if let Some(since) = wb.agent.away_since
             && wb.window_focused
@@ -1163,6 +1186,7 @@ impl SidebarView for ChatView {
             super::arm_chat_frame(wb, cx, super::REPAINT_MS);
         }
         scene.pop_clip();
+        self.paint_gauge_popover(wb, scene, cx, rect);
 
         // focus requested from outside (toast "Show Request")
         if let Some(pid) = wb.agent.focus_card
@@ -1230,6 +1254,9 @@ impl SidebarView for ChatView {
                     return true;
                 }
                 let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                if self.gauge_pop && !self.painted.gauge_pop.is_some_and(|r| r.contains(*pos)) && !hit.is_some_and(|i| self.acts[i].1 == Act::Gauge) {
+                    self.gauge_pop = false;
+                }
                 match hit {
                     Some(i) if self.acts[i].1 == Act::Input => {
                         self.focus = None;
@@ -1308,6 +1335,12 @@ impl SidebarView for ChatView {
                 match key {
                     // the welcome has no input box and nothing to stop
                     Key::Escape if self.welcome_showing => return true,
+                    Key::Escape if self.gauge_pop => {
+                        self.gauge_pop = false;
+                        self.focus = Some(Act::Gauge);
+                        cx.request_redraw();
+                        return true;
+                    }
                     Key::Escape => {
                         // Stops the turn only from the input (a picker, toast or dialog took
                         // its Escape before it got here); on a focused button or card it only
@@ -1319,6 +1352,20 @@ impl SidebarView for ChatView {
                         } else {
                             super::cancel(wb);
                         }
+                        cx.request_redraw();
+                        return true;
+                    }
+                    Key::Tab if self.gauge_pop => {
+                        // the open context popover holds Tab: its button, its close button
+                        let order: Vec<usize> = (0..n).filter(|&i| self.acts[i].1 == Act::GaugeHandoff).chain((0..n).filter(|&i| self.acts[i].1 == Act::GaugeClose)).collect();
+                        let pos = self.focus_index().and_then(|f| order.iter().position(|&o| o == f));
+                        let to = match (pos, mods.shift) {
+                            (None, _) => order.first().copied(),
+                            (Some(p), false) => order.get((p + 1) % order.len().max(1)).copied(),
+                            (Some(p), true) => order.get((p + order.len() - 1) % order.len().max(1)).copied(),
+                        };
+                        self.focus_at(to);
+                        self.input.set_focused(self.focus.is_none());
                         cx.request_redraw();
                         return true;
                     }
@@ -1529,7 +1576,7 @@ impl SidebarView for ChatView {
             Act::Gauge => {
                 let (used, size, _) = self.meter?;
                 let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
-                format!("Context used: {} of {} tokens", k(used), k(size))
+                format!("Context used: {} of {} tokens \u{2014} click for details", k(used), k(size))
             }
             Act::Send if self.painted.stop.is_some() => "Send (queues while busy)".to_string(),
             Act::Send => "Send (Enter)".to_string(),
@@ -1643,7 +1690,20 @@ impl ChatView {
                 }
             }
             Act::Gauge => {
+                // a click opens (or closes) the popover; the handoff starts only from its button
+                self.gauge_pop = !self.gauge_pop;
+                if self.gauge_pop && !clicked {
+                    self.focus = Some(Act::GaugeHandoff);
+                }
+            }
+            Act::GaugeHandoff => {
+                self.gauge_pop = false;
+                self.focus = None;
                 wb.run_command(cx, "workbench.action.chat.handoff", &serde_json::json!({}));
+            }
+            Act::GaugeClose => {
+                self.gauge_pop = false;
+                self.focus = Some(Act::Gauge);
             }
             Act::OpenHandoff(p) => {
                 wb.open_file(cx, &p, OpenOptions::default());
@@ -1755,6 +1815,7 @@ impl ChatView {
                 "follow": p.follow,
             },
             "gauge": p.gauge.map(|(used, size, pct, warn, r)| json!({"pct": pct, "used": used, "size": size, "warning": warn, "rect": rj(r), "tooltip": format!("Context used: {} of {} tokens", k(used), k(size))})),
+            "gaugePopover": p.gauge_pop.map(rj),
             "composer": composer.then(|| json!({
                 "rect": rj(p.composer),
                 "placeholder": p.placeholder,
@@ -2249,6 +2310,78 @@ impl ChatView {
         }
         scene.pop_clip();
         top - m.px(2.0)
+    }
+
+    /// The gauge's context popover: what is used of the context
+    /// window, what a handoff is, and the one button that starts it. Above the gauge, inside
+    /// the chat; Escape, the close button, the gauge again or a click elsewhere close it.
+    fn paint_gauge_popover(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect) {
+        let Some((used, size, pct, warn, g)) = self.painted.gauge.filter(|_| self.gauge_pop && self.meter.is_some()) else {
+            self.gauge_pop = false;
+            return;
+        };
+        let th = &wb.theme;
+        let m = wb.m;
+        let pad = m.px(12.0);
+        let w = m.px(300.0).min(area.w - m.px(16.0)).max(m.px(160.0));
+        let tw = w - 2.0 * pad;
+        let thousands = |n: u64| {
+            let s = n.to_string();
+            let mut out = String::new();
+            for (i, ch) in s.chars().enumerate() {
+                if i > 0 && (s.len() - i) % 3 == 0 {
+                    out.push(',');
+                }
+                out.push(ch);
+            }
+            out
+        };
+        let title = shape(cx, "Context window", m.ui, th.text_strong);
+        let usage = fit(cx, &format!("{} of {} tokens used ({pct}%)", thousands(used), thousands(size)), m.ui, if warn { th.state_warning } else { th.fg }, tw);
+        let explain = [
+            "Start fresh with handoff: Ferrum writes a handoff document",
+            "(your messages, the files changed, the plan) and starts a new",
+            "chat that continues from it, instead of compacting this one.",
+        ];
+        let line_h = m.px(18.0);
+        let btn_h = m.px(26.0);
+        let h = pad + m.px(20.0) + m.px(20.0) + m.px(10.0) + line_h * explain.len() as f32 + m.px(10.0) + btn_h + pad;
+        let x = g.x.max(area.x + m.px(8.0)).min(area.right() - w - m.px(8.0));
+        let y = (g.y - h - m.px(6.0)).max(area.y + m.px(4.0));
+        let r = Rect::new(x, y, w, h);
+        scene.fill_rounded(Rect::new(r.x, r.y + m.px(2.0), r.w, r.h), m.px(8.0), Color::rgba(0x0000_0040));
+        scene.fill_rounded(r, m.px(8.0), th.get("editorWidget.background", th.surface_active));
+        scene.border(r, 1.0, m.px(8.0), th.get("editorWidget.border", th.sash_hover));
+        let mut cy = r.y + pad;
+        scene.draw_text_line(&title, Point::new(r.x + pad, cy), m.px(20.0));
+        let close = Rect::new(r.right() - pad - m.px(20.0), cy, m.px(20.0), m.px(20.0));
+        self.icon_act(scene, wb, close, Act::GaugeClose, false, |s, r, c| {
+            let lw = (r.w / 10.0).clamp(1.0, 1.6);
+            s.line(Point::new(r.x + r.w * 0.2, r.y + r.h * 0.2), Point::new(r.right() - r.w * 0.2, r.bottom() - r.h * 0.2), lw, c);
+            s.line(Point::new(r.right() - r.w * 0.2, r.y + r.h * 0.2), Point::new(r.x + r.w * 0.2, r.bottom() - r.h * 0.2), lw, c);
+        });
+        cy += m.px(20.0);
+        scene.draw_text_line(&usage, Point::new(r.x + pad, cy), m.px(20.0));
+        cy += m.px(22.0);
+        let bar = Rect::new(r.x + pad, cy, tw, m.px(4.0));
+        scene.fill_rounded(bar, m.px(2.0), th.get("ferrum.gauge.track", th.sash_hover));
+        scene.fill_rounded(Rect::new(bar.x, bar.y, (bar.w * pct.min(100) as f32 / 100.0).max(m.px(2.0)), bar.h), m.px(2.0), if warn { th.state_warning } else { th.desc_fg });
+        cy += m.px(8.0);
+        for l in explain {
+            let sl = fit(cx, l, m.px(12.0), th.desc_fg, tw);
+            scene.draw_text_line(&sl, Point::new(r.x + pad, cy), line_h);
+            cy += line_h;
+        }
+        cy += m.px(10.0);
+        let label = "Start Fresh with Handoff";
+        let bw = (shape(cx, label, m.ui, th.button_fg).width() + m.px(24.0)).min(tw);
+        let enabled = wb.agent.current().is_some();
+        self.button(scene, cx, wb, Rect::new(r.x + pad, cy, bw, btn_h), label, Act::GaugeHandoff, Btn::Secondary, enabled);
+        if !enabled {
+            let l = fit(cx, "after the first message", m.px(12.0), th.desc_fg, tw - bw - m.px(8.0));
+            scene.draw_text_line(&l, Point::new(r.x + pad + bw + m.px(8.0), cy), btn_h);
+        }
+        self.painted.gauge_pop = Some(r);
     }
 
     fn paint_transcript(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, tr: Rect, now: Duration) {

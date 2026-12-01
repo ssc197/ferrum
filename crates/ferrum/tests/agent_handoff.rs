@@ -103,6 +103,47 @@ fn the_threshold_notice_comes_at_a_turn_boundary_only() {
     assert!(handoff(&end)["stage"].is_null(), "nothing starts without the user");
 }
 
+/// A click on the context gauge started a handoff at once.
+/// Now a click (or Enter on the gauge) opens a popover with what is used, what a handoff is
+/// and the one button that starts it; Escape and a second click close it; nothing starts
+/// until that button.
+#[test]
+fn the_gauge_opens_a_popover_and_only_its_button_hands_off() {
+    let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "turns": [[{"text": "a"}]]}), json!({}));
+    let s = format!(
+        "{OPEN_CLAUDE}{}{}settle\nclick-at /chat/gauge/rect\nsettle\n{}key escape\nsettle\n{}click-at /chat/gauge/rect\nsettle\nclick-at /chat/gauge/rect\nsettle\n{}\
+         click-at /chat/gauge/rect\nsettle\n{}key tab\nsettle\ndump-state {}\nkey enter\nwait-for 20000 /agent/handoff/stage == \"review\"\n{}",
+        submit("one"),
+        turn_done(0),
+        dump(&e, "open.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "toggled.json"),
+        dump(&e, "again.json"),
+        p(&e.root.join("tab.json")),
+        dump(&e, "end.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    let tab = state(&e, "tab.json");
+    assert_eq!(code, 0, "{out}\nafter Tab: focus {} focused {} acts {}", tab["agent"]["view"]["focus"], tab["focus"], tab["agent"]["view"]["acts"]);
+    let open = state(&e, "open.json");
+    assert!(open["chat"]["gaugePopover"].is_array(), "a click opens the popover: {}", open["chat"]);
+    assert!(handoff(&open)["stage"].is_null(), "a click on the gauge starts nothing: {}", handoff(&open));
+    let acts = open["agent"]["view"]["acts"].to_string();
+    assert!(acts.contains("GaugeHandoff") && acts.contains("GaugeClose"), "{acts}");
+    let esc = state(&e, "esc.json");
+    assert_eq!(esc["chat"]["gaugePopover"], Value::Null, "Escape closes it");
+    assert!(handoff(&esc)["stage"].is_null());
+    let toggled = state(&e, "toggled.json");
+    assert_eq!(toggled["chat"]["gaugePopover"], Value::Null, "a second click closes it");
+    assert!(handoff(&toggled)["stage"].is_null());
+    // opened by a click the focus stays on the gauge; Tab goes into the popover (its button
+    // first: Tab cycles inside it while it is open) and Enter there starts the handoff
+    let again = state(&e, "again.json");
+    assert!(again["chat"]["gaugePopover"].is_array());
+    let end = state(&e, "end.json");
+    assert_eq!(handoff(&end)["stage"], "review", "{}", handoff(&end));
+}
+
 const NOTES_400: &str = "w ";
 
 #[test]
