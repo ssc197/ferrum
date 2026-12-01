@@ -167,7 +167,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     // parameter hints, find widget, then the snippet session, then selection / cursors.
     ("escape", "leaveSnippet", "editorTextFocus && inSnippetMode"),
     // ---- find widget
-    ("ctrl+f", "settings.action.search", "inSettingsEditor"),
+    ("ctrl+f", "settings.action.search", "inSettingsEditor && !editorFocus && !editorIsOpen && !terminalFocus"),
     ("ctrl+f", "actions.find", "editorFocus || editorIsOpen"),
     ("ctrl+h", "editor.action.startFindReplaceAction", "editorFocus || editorIsOpen"),
     ("f3", "editor.action.nextMatchFindAction", "editorFocus"),
