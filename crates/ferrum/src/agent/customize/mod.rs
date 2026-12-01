@@ -41,6 +41,8 @@ use std::time::Duration;
 
 pub const VIEW_ID: &str = "workbench.view.agentCustomizations";
 /// Its slot in the activity bar: directly under the Explorer
+/// Only the bar's order: the side bar's
+/// views keep their registration order (`Workbench::activity_slot_view`).
 pub const ACTIVITY_SLOT: usize = 1;
 /// Output channel of every CLI command and test the view runs.
 pub const OUTPUT: &str = "Agent Customizations";
@@ -1763,16 +1765,6 @@ fn add_marketplace(wb: &mut Workbench, args: &Value) {
 /// Register the view and its commands.
 pub fn install(wb: &mut Workbench) {
     wb.register_sidebar_view(Box::new(view::CustomView::new()));
-    // second in the activity bar, under the Explorer (the views registered later follow it)
-    if let Some(i) = wb.sidebar.index_of(VIEW_ID)
-        && i > ACTIVITY_SLOT
-        && wb.sidebar.views.len() > ACTIVITY_SLOT
-    {
-        let v = wb.sidebar.views.remove(i);
-        let id = wb.sidebar.ids.remove(i);
-        wb.sidebar.views.insert(ACTIVITY_SLOT, v);
-        wb.sidebar.ids.insert(ACTIVITY_SLOT, id);
-    }
     crate::routines::install(wb);
     use crate::commands::Command;
     let c = &mut wb.commands;

@@ -240,6 +240,8 @@ impl Workbench {
         if let Some((r, h)) = self.hits.hit_rect(pos) {
             match h {
                 Hit::Activity(i) => {
+                    let slot = i;
+                    let i = self.activity_slot_view(slot).unwrap_or_else(|k| self.sidebar.views.len() + k);
                     let (title, cmd) = match self.sidebar.views.get(i).and_then(|v| v.as_ref()) {
                         Some(v) if v.id() == crate::agent::customize::VIEW_ID => {
                             let mut t = self.tip_with_key(crate::agent::customize::TOOLTIP, v.id());

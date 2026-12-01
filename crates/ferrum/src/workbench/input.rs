@@ -1136,12 +1136,15 @@ impl Workbench {
         }
     }
 
-    fn activity_clicked(&mut self, i: usize, cx: &mut Cx) {
-        if i >= self.sidebar.views.len() {
-            let cmd = if i == self.sidebar.views.len() { "workbench.view.search" } else { "workbench.view.scm" };
-            self.run_command(cx, cmd, &Value::Null);
-            return;
-        }
+    fn activity_clicked(&mut self, slot: usize, cx: &mut Cx) {
+        let i = match self.activity_slot_view(slot) {
+            Ok(i) => i,
+            Err(k) => {
+                let cmd = if k == 0 { "workbench.view.search" } else { "workbench.view.scm" };
+                self.run_command(cx, cmd, &Value::Null);
+                return;
+            }
+        };
         if self.sidebar.visible && self.sidebar.active == i {
             self.sidebar.visible = false;
             self.set_focus(Focus::Editor, cx);

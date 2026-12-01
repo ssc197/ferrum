@@ -162,6 +162,23 @@ impl Workbench {
         Rect::new((a.x + (a.w - b) * 0.5).round(), a.bottom() - m.px(6.0) - b, b, b)
     }
 
+    /// What activity-bar slot `slot` shows: `Ok(view index)` of the side bar, or `Err(k)`, the
+    /// k-th placeholder (Search, Source Control) after the views. The views keep their
+    /// registration order except Agent Customizations, which is second, directly under the
+    /// Explorer.
+    pub fn activity_slot_view(&self, slot: usize) -> Result<usize, usize> {
+        let n = self.sidebar.views.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        let at = crate::agent::customize::ACTIVITY_SLOT;
+        if let Some(i) = self.sidebar.index_of(crate::agent::customize::VIEW_ID)
+            && i > at
+        {
+            order.remove(i);
+            order.insert(at, i);
+        }
+        order.get(slot).copied().ok_or(slot.saturating_sub(n))
+    }
+
     /// The number of activity-bar view buttons (real views and placeholders).
     pub fn activity_count(&self) -> usize {
         let placeholders = ["workbench.view.search", "workbench.view.scm"].iter().filter(|id| self.sidebar.index_of(id).is_none()).count();
@@ -614,7 +631,8 @@ impl Workbench {
         // Agent Customizations (Ferrum's headline feature): the agent accent in every state,
         // and the badge dot while something there needs the user
         let agent_fg = crate::agent::customize::agent_accent(th);
-        for (i, v) in self.sidebar.views.iter().enumerate() {
+        for i in (0..self.sidebar.views.len()).filter_map(|s| self.activity_slot_view(s).ok()) {
+            let v = &self.sidebar.views[i];
             let icon = v.as_ref().map(|v| v.icon()).unwrap_or(Icon::Files);
             let agents = v.as_ref().is_some_and(|v| v.id() == crate::agent::customize::VIEW_ID);
             let badge = v.as_ref().and_then(|v| v.badge()).or_else(|| (agents && crate::agent::customize::needs_attention(self).is_some()).then_some(1));

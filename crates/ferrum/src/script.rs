@@ -1432,12 +1432,12 @@ impl Workbench {
                 "panelHeaderH": self.m.panel_header_h,
             },
             "activityBar": {
-                "buttons": (0..self.activity_count()).map(|i| json!({
-                    "id": self.sidebar.ids.get(i).copied().unwrap_or(if i == self.sidebar.views.len() && self.sidebar.index_of("workbench.view.search").is_none() { "workbench.view.search" } else { "workbench.view.scm" }),
-                    "badge": self.sidebar.views.get(i).and_then(|v| v.as_ref()).is_some_and(|v| v.badge().is_some() || (v.id() == crate::agent::customize::VIEW_ID && crate::agent::customize::needs_attention(self).is_some())),
-                    "rect": rect_json(self.activity_button(i)),
-                    "active": self.sidebar.visible && self.sidebar.active == i && i < self.sidebar.views.len(),
-                    "hover": self.hover == Some(Hit::Activity(i)),
+                "buttons": (0..self.activity_count()).map(|slot| (slot, self.activity_slot_view(slot))).map(|(slot, v)| json!({
+                    "id": match v { Ok(i) => self.sidebar.ids.get(i).copied().unwrap_or(""), Err(k) => if k == 0 && self.sidebar.index_of("workbench.view.search").is_none() { "workbench.view.search" } else { "workbench.view.scm" } },
+                    "badge": v.ok().and_then(|i| self.sidebar.views.get(i)).and_then(|v| v.as_ref()).is_some_and(|v| v.badge().is_some() || (v.id() == crate::agent::customize::VIEW_ID && crate::agent::customize::needs_attention(self).is_some())),
+                    "rect": rect_json(self.activity_button(slot)),
+                    "active": v.is_ok_and(|i| self.sidebar.visible && self.sidebar.active == i),
+                    "hover": self.hover == Some(Hit::Activity(slot)),
                 })).collect::<Vec<_>>(),
                 "manage": rect_json(self.activity_manage_button()),
                 "agentTooltip": crate::agent::customize::TOOLTIP,
