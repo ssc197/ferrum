@@ -149,10 +149,14 @@ impl Workbench {
         // the user; everything else (releases, moves, wakes, timers) is "background".
         let user = matches!(ev, Event::KeyDown { repeat: false, .. } | Event::MouseDown { .. } | Event::TextInput(_));
         let was = std::mem::replace(&mut self.in_user_input, user);
+        // A key that edits or moves the caret in a followed group stops following.
+        let follow = crate::collab::follow::input_snapshot(self, &ev);
         self.dispatch_input(&ev, cx);
+        crate::collab::follow::after_input(self, follow, cx);
         self.in_user_input = was;
         if let Event::MouseMove { pos, .. } = &ev {
             self.tooltip_move(*pos, cx);
+            crate::collab::presence::pointer_moved(self, *pos, cx);
         }
         self.flush_doc_events();
         self.after_event(cx);
@@ -184,7 +188,7 @@ impl Workbench {
     fn after_event(&mut self, cx: &mut Cx) {
         crate::lsp::after_event(self, cx);
         // Shared documents send what this turn changed.
-        crate::collab::end_of_turn(self);
+        crate::collab::end_of_turn(self, cx);
         self.flush_doc_events();
         // The dialog on screen is about a document that was closed meanwhile: cancel it.
         if self.modal.as_ref().is_some_and(|m| m.doc.is_some_and(|d| self.docs.get(d).is_none())) {
@@ -927,6 +931,11 @@ impl Workbench {
                         crate::collab::ui::share_clicked(self, cx);
                         return;
                     }
+                    Some(Hit::TitleAvatars) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, "ferrum.collab.showParticipants", &Value::Null);
+                        return;
+                    }
                     Some(Hit::TitleChat) => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "workbench.action.chat.toggle", &Value::Null);
@@ -1019,6 +1028,11 @@ impl Workbench {
                     return;
                 }
                 for gi in 0..self.groups.len() {
+                    // A followed group: the follow bar, else a click there stops
+                    // following.
+                    if self.groups[gi].rect.contains(pos) && crate::collab::follow::group_press(self, gi, pos, cx) {
+                        return;
+                    }
                     // The agent's group: its "Following paused — Resume" bar, else any press
                     // there pauses following.
                     if self.groups[gi].rect.contains(pos) && crate::agent::follow::group_press(self, gi, pos, cx) {
@@ -1088,10 +1102,11 @@ impl Workbench {
                     self.route_to_views(ev, pos, cx);
                     return;
                 }
-                if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos))
-                    && crate::agent::follow::is_agent_group(self, gi)
-                {
-                    crate::agent::follow::user_interacted(self);
+                if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos)) {
+                    crate::collab::follow::user_scrolled(self, gi, cx);
+                    if crate::agent::follow::is_agent_group(self, gi) {
+                        crate::agent::follow::user_interacted(self);
+                    }
                 }
                 for g in &mut self.groups {
                     if g.strip.contains(pos) {

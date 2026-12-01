@@ -96,6 +96,31 @@ impl CollabBackend {
         self.docs.contains_key(&id)
     }
 
+    /// The host's id of document `id` (once the host opened it for this guest).
+    pub fn wire_of(&self, id: DocId) -> Option<u32> {
+        self.docs.get(&id).and_then(GuestDoc::doc)
+    }
+
+    /// The local document of the host's document `wire`.
+    pub fn doc_of_wire(&self, wire: u32) -> Option<DocId> {
+        self.docs.iter().find(|(_, g)| g.doc() == Some(wire)).map(|(id, _)| *id)
+    }
+
+    /// The virtual path of document `id`.
+    pub fn path_of(&self, id: DocId) -> Option<RemotePath> {
+        self.docs.get(&id).map(|g| g.path().clone())
+    }
+
+    /// Send this guest's presence
+    /// False: not connected.
+    pub fn send_presence(&mut self, presence: msg::PresenceW) -> bool {
+        if self.detached {
+            return false;
+        }
+        self.chan.send(Msg::PresenceMine(msg::PresenceMine { presence }));
+        true
+    }
+
     fn request_id(&mut self) -> u64 {
         let rid = self.next_request;
         self.next_request += 1;
@@ -199,7 +224,14 @@ impl CollabBackend {
             return;
         }
         let msgs = self.chan.drain();
+        // Presence is reported after the edits of this poll (it refers to the text with
+        // them: the views and the carets follow the edits first).
+        let mut presence = Vec::new();
         for m in msgs {
+            if let Msg::PresenceOf(p) = m {
+                presence.push(p);
+                continue;
+            }
             if let Msg::DocSaveDone(r) = &m {
                 if let Some(id) = self.saves.remove(&r.id)
                     && !r.ok
@@ -243,6 +275,10 @@ impl CollabBackend {
             self.turn(id, docs, tab_width, out);
         }
         self.progress_events(docs, out);
+        for p in presence {
+            let doc = p.presence.doc.and_then(|w| self.doc_of_wire(w)).unwrap_or(0);
+            out.push(StoreEvent::CollabPresence { doc, participant: p.participant, presence: p.presence });
+        }
     }
 
     /// The end of a UI turn: every document sends this turn's local ops (one `DocOps`) or

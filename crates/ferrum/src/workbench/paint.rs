@@ -135,11 +135,13 @@ impl Workbench {
         let strip_h = m.tab_strip_h;
         // The breadcrumb row sits between the strip and the body when shown.
         let crumbs: Vec<bool> = (0..self.groups.len()).map(|i| super::breadcrumbs::shown(self, i)).collect();
+        // The follow bar pushes the strip and the body down.
+        let bars: Vec<f32> = (0..self.groups.len()).map(|i| crate::collab::follow::bar_height(self, i)).collect();
         for (i, g) in self.groups.iter_mut().enumerate() {
             let r = l.groups.get(i).copied().unwrap_or(Rect::ZERO);
-            let top = strip_h + if crumbs[i] { m.breadcrumb_h } else { 0.0 };
+            let top = bars[i] + strip_h + if crumbs[i] { m.breadcrumb_h } else { 0.0 };
             g.rect = r;
-            g.strip = Rect::new(r.x, r.y, r.w, strip_h.min(r.h));
+            g.strip = Rect::new(r.x, r.y + bars[i], r.w, strip_h.min((r.h - bars[i]).max(0.0)));
             g.body = Rect::new(r.x, r.y + top, r.w, (r.h - top).max(0.0));
         }
         self.layout = l;
@@ -247,12 +249,16 @@ impl Workbench {
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
+            crate::collab::follow::paint_bar(self, gi, scene, cx);
             if super::breadcrumbs::shown(self, gi) {
                 let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
                 let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
                 super::breadcrumbs::paint(self, gi, scene, cx, row, &th);
             }
             let body = self.groups[gi].body;
+            // Other participants' carets in this group's document.
+            let remote = self.groups[gi].active_view().map(|v| crate::collab::presence::carets(self, v.doc)).unwrap_or_default();
+            let local_caret = crate::collab::ui::local_caret(self);
             let editor_focused = focused_group
                 && self.focus == Focus::Editor
                 && self.window_focused
@@ -271,6 +277,8 @@ impl Workbench {
                     exts: &exts,
                     settings: &self.editor,
                     fold_ranges: if self.editor.folding { self.folding.docs.get(&view.doc).map(|r| r.ranges.as_slice()) } else { None },
+                    remote: &remote,
+                    local_caret,
                 };
                 scene.push_clip(body);
                 paint_editor(view, doc, scene, cx, body, &inp);
@@ -287,6 +295,7 @@ impl Workbench {
         for g in &self.groups {
             crate::view_kit::panel_finish(scene, g.rect, radius, th.frame_bg, th.panel_outline);
         }
+        crate::collab::follow::paint_outline(self, scene);
         self.extensions = exts;
         let ce1 = cpu();
         self.paint_overlays(scene, cx);
@@ -427,10 +436,17 @@ impl Workbench {
         };
         out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
         // The Share button, 8 px left of Chat.
+        let mut left = (right - cw).round();
         if crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
-            let x = (right - cw).round() - m.px(8.0) - sw;
+            let x = left - m.px(8.0) - sw;
             out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
+            left = x.round();
+        }
+        // The avatar stack: where the Share button is (guest) or left of it.
+        if let Some(aw) = crate::collab::ui::avatars_width(self) {
+            let ah = m.px(24.0);
+            out.push((Rect::new((left - m.px(8.0) - aw).round(), (t.y + (t.h - ah) * 0.5).round(), aw.round(), ah), Hit::TitleAvatars));
         }
         out.reverse();
         out
@@ -521,6 +537,8 @@ impl Workbench {
             let hovered = self.hover == Some(*hit);
             if *hit == Hit::TitleShare {
                 crate::collab::ui::paint_share(self, scene, cx, *r, hovered);
+            } else if *hit == Hit::TitleAvatars {
+                crate::collab::ui::paint_avatars(self, scene, cx, *r);
             } else if *hit == Hit::TitleChat {
                 let shown = self.aux.visible;
                 if shown {

@@ -256,6 +256,7 @@ impl Workbench {
                     return Some(Target::new(r, t, Place::Below));
                 }
                 Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
+                Hit::TitleAvatars => return Some(Target::new(r, crate::collab::ui::avatars_tooltip(self), Place::Below)),
                 Hit::TitleChat => {
                     let n = crate::agent::attention_count(self);
                     let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");
@@ -296,7 +297,10 @@ impl Workbench {
                 Some(crate::tabs::TabHit::Tab(i)) => {
                     let r = g.tab_rect(i)?.intersect(&g.strip);
                     let doc = self.docs.get(g.tabs.get(i)?.view.doc)?;
-                    return Some(Target::new(r, doc.tab_tooltip(), Place::Below));
+                    // The participants whose file it is.
+                    let names = crate::collab::presence::tab_names(self, doc.id);
+                    let tip = if names.is_empty() { doc.tab_tooltip() } else { format!("{}\n{}", doc.tab_tooltip(), names.join(", ")) };
+                    return Some(Target::new(r, tip, Place::Below));
                 }
                 Some(crate::tabs::TabHit::Close(i)) => {
                     let r = g.close_rect(i)?;

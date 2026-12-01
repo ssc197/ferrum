@@ -576,6 +576,9 @@ pub enum StoreEvent {
     /// A collaboration guest's document loads from the host: the percentage received
     /// (`None`: done).
     CollabProgress { doc: DocId, percent: Option<u8> },
+    /// Another participant's presence reached a collaboration guest, after the
+    /// edits that came before it; `doc`: the local document it is about (0: none).
+    CollabPresence { doc: DocId, participant: u8, presence: ferrum_remote::msg_types::PresenceW },
 }
 
 impl StoreEvent {
@@ -605,7 +608,8 @@ impl StoreEvent {
             | StoreEvent::CollabEdited { doc, .. }
             | StoreEvent::CollabReloaded { doc, .. }
             | StoreEvent::CollabMessage { doc, .. }
-            | StoreEvent::CollabProgress { doc, .. } => *doc,
+            | StoreEvent::CollabProgress { doc, .. }
+            | StoreEvent::CollabPresence { doc, .. } => *doc,
         }
     }
 }

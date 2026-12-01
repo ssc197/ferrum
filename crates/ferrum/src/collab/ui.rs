@@ -49,7 +49,7 @@ pub fn initials(name: &str) -> String {
 
 /// The text colour on a participant colour: the colour's own dark tint
 /// or white on a dark colour.
-fn on_color(c: Color) -> Color {
+pub fn on_color(c: Color) -> Color {
     let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     if lum > 0.35 { Color { r: c.r * 0.11, g: c.g * 0.11, b: c.b * 0.11, a: 1.0 } } else { Color::rgb(0xffffff) }
 }
@@ -59,6 +59,60 @@ pub fn avatar(scene: &mut Scene, cx: &mut Cx, r: Rect, c: Color, text: &str, fs:
     scene.fill_rounded(r, r.w * 0.5, c);
     let l = cx.text().shape(text, UI_SEMIBOLD, fs, on_color(c));
     scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
+}
+
+/// The local caret of a guest: not the accent caret, so it never looks like
+/// another person's (`None`: the theme's caret).
+pub fn local_caret(wb: &Workbench) -> Option<Color> {
+    wb.collab.guest.as_ref().filter(|g| g.phase == GuestPhase::Connected).map(|_| wb.theme.fg)
+}
+
+// ---- avatar stack --------------------------------------------------------
+
+/// The participants the title bar stacks: a guest always, the host while others are present
+/// (host first, at most 5, then "+n").
+fn stacked(wb: &Workbench) -> Vec<super::presence::Part> {
+    let parts = super::presence::participants(wb);
+    if !super::presence::in_session(wb) || parts.len() < 2 {
+        return Vec::new();
+    }
+    parts
+}
+
+/// The stack's width (`None`: not shown): 24 px avatars overlapping by 6 px, "+n" after.
+pub fn avatars_width(wb: &Workbench) -> Option<f32> {
+    let parts = stacked(wb);
+    if parts.is_empty() {
+        return None;
+    }
+    let m = &wb.m;
+    let n = parts.len().min(5) as f32;
+    let more = if parts.len() > 5 { m.px(26.0) } else { 0.0 };
+    Some(m.px(24.0) + (n - 1.0) * m.px(18.0) + more)
+}
+
+pub fn paint_avatars(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect) {
+    let parts = stacked(wb);
+    let m = wb.m;
+    let th = &wb.theme;
+    let s = m.px(24.0);
+    let ring = m.px(2.0);
+    for (i, p) in parts.iter().take(5).enumerate() {
+        let a = Rect::new(r.x + i as f32 * m.px(18.0), r.y, s, s);
+        // A 2 px ring in the frame colour separates the overlapping avatars.
+        scene.fill_rounded(Rect::new(a.x - ring, a.y - ring, s + ring * 2.0, s + ring * 2.0), s * 0.5 + ring, th.frame_bg);
+        let text = if p.agent { "\u{2726}".to_string() } else { initials(&p.name) };
+        avatar(scene, cx, a, color(th, p.color), &text, m.px(10.0));
+    }
+    if parts.len() > 5 {
+        let l = cx.text().shape(&format!("+{}", parts.len() - 5), FontId::UI, m.px(11.0), th.text_subtle);
+        scene.draw_text_line(&l, Point::new(r.x + 4.0 * m.px(18.0) + s + m.px(4.0), r.y), s);
+    }
+}
+
+/// The stack's tooltip: every participant's name.
+pub fn avatars_tooltip(wb: &Workbench) -> String {
+    stacked(wb).iter().map(|p| if p.you { format!("{} (you)", p.name) } else { p.name.clone() }).collect::<Vec<_>>().join("\n")
 }
 
 // ---- Share button ------------------------------------------------------------
@@ -437,43 +491,47 @@ fn unregister(h: &mut crate::workbench::views::ViewHost<dyn crate::workbench::vi
 
 /// One row of the panel.
 struct Row {
+    id: u8,
     name: String,
     you: bool,
+    agent: bool,
     color: u8,
     detail: String,
+    following: bool,
 }
 
+/// buffer.rs`, "not in a shared file"; "· following" on the followed row.
 fn rows(wb: &Workbench) -> Vec<Row> {
-    if let Some(h) = &wb.collab.host {
-        let mut v = vec![Row { name: h.host_name.clone(), you: true, color: 0, detail: "host".into() }];
-        for g in h.guests.values() {
-            v.push(Row { name: g.name.clone(), you: false, color: g.color, detail: if g.read_only { "read-only".into() } else { "can edit".into() } });
-        }
-        return v;
-    }
-    if let Some(g) = &wb.collab.guest {
-        return g
-            .participants
-            .iter()
-            .map(|p| Row {
-                name: p.name.clone(),
-                you: p.id == g.you,
-                color: p.color,
-                detail: match p.role {
-                    ferrum_remote::msg_types::RoleW::Host => "host".into(),
-                    ferrum_remote::msg_types::RoleW::ReadOnly => "read-only".into(),
-                    ferrum_remote::msg_types::RoleW::ReadWrite => "can edit".into(),
-                },
-            })
-            .collect();
-    }
-    Vec::new()
+    let following = wb.collab.presence.follow.as_ref().map(|f| f.id);
+    super::presence::participants(wb)
+        .into_iter()
+        .map(|p| {
+            let role = match p.role {
+                _ if p.agent => "agent",
+                ferrum_remote::msg_types::RoleW::Host => "host",
+                ferrum_remote::msg_types::RoleW::ReadOnly => "read-only",
+                ferrum_remote::msg_types::RoleW::ReadWrite => "can edit",
+            };
+            let mut detail = if p.you {
+                role.to_string()
+            } else {
+                let at = super::presence::location(wb, p.id);
+                if p.agent && at != "not in a shared file" { format!("{role} · editing {}", at.split(':').next().unwrap_or(&at)) } else { format!("{role} · {at}") }
+            };
+            if following == Some(p.id) {
+                detail.push_str(" · following");
+            }
+            Row { id: p.id, name: p.name, you: p.you, agent: p.agent, color: p.color, detail, following: following == Some(p.id) }
+        })
+        .collect()
 }
 
 #[derive(Default)]
 pub struct SessionView {
     button: Rect,
     row_rects: Vec<Rect>,
+    /// The rows' Follow / Stop buttons: (participant, rect).
+    follow_rects: Vec<(u8, Rect)>,
 }
 
 impl crate::workbench::views::SidebarView for SessionView {
@@ -513,15 +571,32 @@ impl crate::workbench::views::SidebarView for SessionView {
             y += row + m.px(12.0);
         }
         self.row_rects.clear();
+        self.follow_rects.clear();
         for r in rows(wb) {
             let rr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(34.0));
+            let pc = color(&th, r.color);
+            if r.following {
+                // The followed row: its colour at 12 % over the panel.
+                scene.fill_rounded(Rect::new(rr.x - m.px(6.0), rr.y - m.px(6.0), rr.w + m.px(12.0), rr.h + m.px(12.0)), m.px(8.0), pc.with_alpha(0.12).over(th.sidebar_bg));
+            }
             let a = Rect::new(rr.x, rr.y + (rr.h - m.px(26.0)) * 0.5, m.px(26.0), m.px(26.0));
-            avatar(scene, cx, a, color(&th, r.color), &initials(&r.name), m.px(11.0));
+            let text = if r.agent { "\u{2726}".to_string() } else { initials(&r.name) };
+            avatar(scene, cx, a, pc, &text, m.px(11.0));
             let tx = a.right() + m.px(10.0);
+            // Follow / Stop at the right (not on the local user's row).
+            let mut right = rr.right();
+            if !r.you {
+                let label = if r.following { "Stop" } else { "Follow" };
+                let l = cx.text().shape(label, FontId::UI, m.px(12.0), th.desc_fg);
+                let b = Rect::new(rr.right() - l.width() - m.px(8.0), rr.y + (rr.h - m.px(22.0)) * 0.5, l.width() + m.px(8.0), m.px(22.0));
+                scene.draw_text_line(&l, Point::new(b.x + m.px(4.0), b.y), b.h);
+                self.follow_rects.push((r.id, b));
+                right = b.x - m.px(6.0);
+            }
             let name = if r.you { format!("{} (you)", r.name) } else { r.name.clone() };
-            let n = crate::view_kit::ellipsize(cx, &name, FontId::UI, m.ui, rr.right() - tx, th.fg);
+            let n = crate::view_kit::ellipsize(cx, &name, FontId::UI, m.ui, (right - tx).max(0.0), th.fg);
             scene.draw_text_line(&n, Point::new(tx, rr.y), m.px(18.0));
-            let d = crate::view_kit::ellipsize(cx, &r.detail, FontId::UI, m.px(11.0), rr.right() - tx, th.text_subtle);
+            let d = crate::view_kit::ellipsize(cx, &r.detail, FontId::UI, m.px(11.0), (right - tx).max(0.0), th.text_subtle);
             scene.draw_text_line(&d, Point::new(tx, rr.y + m.px(18.0)), m.px(14.0));
             self.row_rects.push(rr);
             y += rr.h + m.px(12.0);
@@ -537,6 +612,17 @@ impl crate::workbench::views::SidebarView for SessionView {
 
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         if let Event::MouseDown { pos, button: MouseButton::Left, .. } = ev
+            && let Some((id, _)) = self.follow_rects.iter().find(|(_, r)| r.contains(*pos)).copied()
+        {
+            if wb.collab.presence.follow.as_ref().is_some_and(|f| f.id == id) {
+                super::follow::stop(wb);
+                cx.request_redraw();
+            } else {
+                super::follow::start(wb, cx, id, false);
+            }
+            return true;
+        }
+        if let Event::MouseDown { pos, button: MouseButton::Left, .. } = ev
             && self.button.contains(*pos)
         {
             let cmd = if wb.collab.host.is_some() { "ferrum.collab.end" } else { "ferrum.collab.leave" };
@@ -547,7 +633,7 @@ impl crate::workbench::views::SidebarView for SessionView {
     }
 
     fn dump_state(&self) -> Value {
-        serde_json::json!({ "rows": self.row_rects.len(), "button": crate::script::rect_json(self.button) })
+        serde_json::json!({ "rows": self.row_rects.len(), "button": crate::script::rect_json(self.button), "follow": self.follow_rects.iter().map(|(id, r)| serde_json::json!({"id": id, "rect": crate::script::rect_json(*r)})).collect::<Vec<_>>() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

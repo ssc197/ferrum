@@ -167,6 +167,7 @@ impl Workbench {
             return;
         }
         self.docs.after_edit(doc_id, edits);
+        crate::collab::presence::edited(self, doc_id, edits, origin);
         self.journal.note_edit_from(doc_id, origin);
         self.fold_ranges_edited(doc_id, edits);
         let Some(doc) = self.docs.get(doc_id) else { return };

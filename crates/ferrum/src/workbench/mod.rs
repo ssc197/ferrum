@@ -415,6 +415,8 @@ pub enum Hit {
     TitleChat,
     /// The title bar's Share button.
     TitleShare,
+    /// The title bar's avatar stack.
+    TitleAvatars,
     /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
     TitleLayout(u8),
     Activity(usize),
@@ -1445,6 +1447,7 @@ impl Workbench {
             }
             TIMER_QUIT_WAIT => self.quit_wait_expired(cx),
             TIMER_TOOLTIP => self.tooltip_fired(cx),
+            crate::collab::presence::TIMER_FLAG => crate::collab::presence::flag_timer(self, cx),
             TIMER_LANE_STATUS => {
                 self.lane_status(cx, true);
                 cx.request_redraw();
@@ -1857,6 +1860,7 @@ impl Workbench {
             StoreEvent::CollabReloaded { doc, old, lost, undo_reset } => crate::collab::guest::reloaded(self, doc, old, lost, undo_reset),
             StoreEvent::CollabMessage { text, .. } => self.notify(crate::notify::Level::Error, &text),
             StoreEvent::CollabProgress { doc, percent } => crate::collab::guest::progress(self, doc, percent),
+            StoreEvent::CollabPresence { participant, presence, .. } => crate::collab::presence::received(self, cx, participant, presence),
             StoreEvent::LoadFailed(id, e) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 log::warn!("{title}: {e}");

@@ -9,8 +9,6 @@ use serde_json::Value;
 
 const CAT: &str = "Collaboration";
 
-const LATER: &str = "Following participants arrives with a later update.";
-
 pub fn register(r: &mut CommandRegistry) {
     r.register(
         Command::new("ferrum.collab.start", "Start Collaboration Session", |wb, cx, a| {
@@ -64,11 +62,37 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(Command::new("ferrum.collab.retryJoin", "Retry Joining", |wb, cx, _| guest::retry(wb, cx)).category(CAT).hidden());
     r.register(Command::new("ferrum.collab.showMenu", "Show Session Menu", |wb, _cx, _| show_menu(wb)).category(CAT));
     r.register(Command::new("ferrum.collab.showParticipants", "Show Participants", |wb, cx, _| super::ui::show_participants(wb, cx)).category(CAT));
-    r.register(Command::new("ferrum.collab.focus", "Focus Participants", |wb, _cx, _| wb.notify(Level::Info, LATER)).category(CAT));
-    for (id, title) in [("ferrum.collab.follow", "Follow Participant..."), ("ferrum.collab.followToSide", "Follow Participant to the Side...")] {
-        r.register(Command::new(id, title, |wb, _cx, _| wb.notify(Level::Info, LATER)).category(CAT));
+    r.register(
+        Command::new("ferrum.collab.focus", "Focus Participants", |wb, _cx, _| {
+            if !super::presence::in_session(wb) {
+                return wb.notify(Level::Info, "Not in a collaboration session.");
+            }
+            super::follow::request_focus(wb);
+        })
+        .category(CAT),
+    );
+    // Quick Pick of the other participants (with where each one is).
+    for (id, title, side) in [("ferrum.collab.follow", "Follow Participant...", false), ("ferrum.collab.followToSide", "Follow Participant to the Side...", true)] {
+        r.register(
+            Command::new(id, title, move |wb, cx, a| {
+                let parts = super::presence::participants(wb);
+                let by_arg = a.get("participant").and_then(Value::as_u64).map(|n| n as u8).or_else(|| a.get("name").and_then(Value::as_str).and_then(|n| parts.iter().find(|p| p.name == n).map(|p| p.id)));
+                if let Some(id) = by_arg {
+                    return super::follow::start(wb, cx, id, side);
+                }
+                pick_follow(wb, side);
+            })
+            .category(CAT),
+        );
     }
-    r.register(Command::new("ferrum.collab.stopFollowing", "Stop Following", |_wb, _cx, _| {}).category(CAT));
+    r.register(
+        Command::new("ferrum.collab.stopFollowing", "Stop Following", |wb, cx, _| {
+            super::follow::stop(wb);
+            wb.toasts.dismiss_key(super::follow::TOAST_FOCUS);
+            cx.request_redraw();
+        })
+        .category(CAT),
+    );
     // whose role would change.
     r.register(
         Command::new("ferrum.collab.makeReadOnly", "Make Participant Read-Only...", |wb, _cx, a| {
@@ -261,6 +285,38 @@ pub fn show_menu(wb: &mut Workbench) {
     quick_input::open_pick(wb, "Collaboration", items, |wb, cx, it| {
         let id = it.id.clone();
         wb.run_command(cx, &id, &Value::Null);
+    });
+}
+
+/// `ferrum.collab.follow` / `followToSide` without a participant: the Quick Pick of COLLAB
+/// 3.6 (the name, its role, where it is).
+fn pick_follow(wb: &mut Workbench, side: bool) {
+    if !super::presence::in_session(wb) {
+        return wb.notify(Level::Info, "Not in a collaboration session.");
+    }
+    let items: Vec<QuickItem> = super::presence::participants(wb)
+        .into_iter()
+        .filter(|p| !p.you)
+        .map(|p| {
+            let description = if p.agent {
+                format!("Agent of {}", super::presence::part(wb, p.owner.unwrap_or(0)).map(|o| o.name).unwrap_or_default())
+            } else if p.id == 0 {
+                "Host".into()
+            } else if p.role == ferrum_remote::msg_types::RoleW::ReadOnly {
+                "Read-Only".into()
+            } else {
+                String::new()
+            };
+            QuickItem { label: p.name.clone(), id: p.id.to_string(), description, detail: super::presence::location(wb, p.id).replace(':', " : line "), ..Default::default() }
+        })
+        .collect();
+    if items.is_empty() {
+        return wb.notify(Level::Info, "Nobody else is in the session.");
+    }
+    quick_input::open_pick(wb, "Select a participant to follow", items, move |wb, cx, it| {
+        if let Ok(id) = it.id.parse::<u8>() {
+            super::follow::start(wb, cx, id, side);
+        }
     });
 }
 

@@ -58,6 +58,9 @@ pub struct EditorGroup {
     /// Tab being dragged: (index, press x).
     pub drag: Option<(usize, f32)>,
     content_w: f32,
+    /// Collaboration presence dots: per document, the participants whose
+    /// active file it is, in participant order (`collab::presence::refresh_tab_dots`).
+    pub presence: Vec<(crate::docs::DocId, Vec<(u8, ferrum_gfx::Color)>)>,
 }
 
 impl EditorGroup {
@@ -264,7 +267,7 @@ impl EditorGroup {
             } else {
                 None
             };
-            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + close_gap + close_s + pad;
+            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + self.dots_width(t.view.doc, cx, th, m) + close_gap + close_s + pad;
             let w = w.max(m.px(72.0)).round();
             self.tab_rects.push(Rect::new(x.round(), tab_y, w, tab_h));
             shaped.push((label, desc));
@@ -303,6 +306,7 @@ impl EditorGroup {
                 scene.draw_text_line(d, Point::new(lx + m.px(6.0), r.y), r.h);
                 lx += m.px(6.0) + d.width();
             }
+            lx = self.paint_dots(scene, cx, th, m, t.view.doc, lx, r);
             let cr = Rect::new((lx + close_gap).round(), (r.y + (r.h - close_s) * 0.5).round(), close_s, close_s);
             self.close_rects.push(cr);
             let dirty = docs.get(t.view.doc).is_some_and(|d| d.shows_dirty());
@@ -331,6 +335,56 @@ impl EditorGroup {
         }
     }
 
+    /// The presence dots of `doc`'s tab: (shown colours, "+n" beyond three).
+    fn dots_of(&self, doc: crate::docs::DocId) -> (Vec<ferrum_gfx::Color>, usize) {
+        match self.presence.iter().find(|p| p.0 == doc) {
+            Some((_, v)) => (v.iter().take(3).map(|x| x.1).collect(), v.len().saturating_sub(3)),
+            None => (Vec::new(), 0),
+        }
+    }
+
+    fn more_label(cx: &mut Cx, th: &UiTheme, m: &Metrics, more: usize) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
+        cx.text().shape(&format!("+{more}"), FontId::UI, m.px(11.0), th.text_subtle)
+    }
+
+    /// The width the dots take after the label: 6 px, then 6 px circles 2 px apart, then
+    /// "+n".
+    fn dots_width(&self, doc: crate::docs::DocId, cx: &mut Cx, th: &UiTheme, m: &Metrics) -> f32 {
+        let (dots, more) = self.dots_of(doc);
+        if dots.is_empty() {
+            return 0.0;
+        }
+        let n = dots.len() as f32;
+        let mut w = m.px(6.0) + n * m.px(6.0) + (n - 1.0) * m.px(2.0);
+        if more > 0 {
+            w += m.px(4.0) + Self::more_label(cx, th, m, more).width();
+        }
+        w
+    }
+
+    /// Paint the dots of `doc`'s tab from `x`; returns the x after them.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dots(&self, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, doc: crate::docs::DocId, x: f32, r: Rect) -> f32 {
+        let (dots, more) = self.dots_of(doc);
+        if dots.is_empty() {
+            return x;
+        }
+        let d = m.px(6.0);
+        let mut x = x + m.px(6.0);
+        let y = (r.y + (r.h - d) * 0.5).round();
+        for c in dots {
+            scene.fill_rounded(Rect::new(x.round(), y, d, d), d * 0.5, c);
+            x += d + m.px(2.0);
+        }
+        x -= m.px(2.0);
+        if more > 0 {
+            let l = Self::more_label(cx, th, m, more);
+            scene.draw_text_line(&l, Point::new(x + m.px(4.0), r.y), r.h);
+            x += m.px(4.0) + l.width();
+        }
+        x
+    }
+
     /// The tabs as last painted, for dump-state: rect, title, active.
     pub fn tab_dump(&self, docs: &DocStore) -> Vec<serde_json::Value> {
         self.tabs
@@ -344,6 +398,7 @@ impl EditorGroup {
                     "active": i == self.active,
                     "preview": t.preview,
                     "kind": "editor",
+                    "presence": self.presence.iter().find(|p| p.0 == t.view.doc).map(|p| p.1.iter().map(|x| x.0).collect::<Vec<_>>()).unwrap_or_default(),
                 })
             })
             .collect()

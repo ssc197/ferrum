@@ -1485,7 +1485,7 @@ impl Workbench {
             },
             "titleText": self.title_paint.title_text,
             "controls": self.title_controls().iter().map(|(r, h)| json!({
-                "id": match h { Hit::TitleShare => "share", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "id": match h { Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),

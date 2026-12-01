@@ -114,7 +114,7 @@ fn approx_size(m: &Msg) -> u64 {
 }
 
 impl Guest {
-    fn send(&self, ch: CollabChannel, m: Msg) {
+    pub fn send(&self, ch: CollabChannel, m: Msg) {
         let n = approx_size(&m);
         self.queued.fetch_add(n, Ordering::SeqCst);
         let _ = self.out.send(Out::Msg(ch, m, n));
@@ -167,6 +167,8 @@ pub struct HostSession {
     saves: Vec<(DocId, u8, u64)>,
     /// The outbox bound (tests lower it).
     outbox_max: u64,
+    /// The running agent as a participant.
+    pub agent: Option<super::presence::AgentPart>,
 }
 
 impl HostSession {
@@ -175,8 +177,26 @@ impl HostSession {
     }
 
     /// Lowest free colour index (the host is 0).
-    fn free_color(&self) -> u8 {
-        (1u8..8).find(|c| !self.guests.values().any(|g| g.color == *c) && !self.pending.iter().any(|p| p.color == *c)).unwrap_or(7)
+    pub fn free_color(&self) -> u8 {
+        (1u8..8).find(|c| self.color_free(*c)).unwrap_or(7)
+    }
+
+    /// No guest, join request or agent has colour `c`.
+    pub fn color_free(&self, c: u8) -> bool {
+        !self.guests.values().any(|g| g.color == c) && !self.pending.iter().any(|p| p.color == c) && self.agent.as_ref().is_none_or(|a| a.color != c)
+    }
+
+    /// The virtual path of a host file guests may open (inside the folder, not excluded).
+    pub fn virtual_path(&self, real: &std::path::Path) -> Option<RemotePath> {
+        let v = self.jail.to_virtual(real)?;
+        self.jail.admit(&v).ok()?;
+        Some(v)
+    }
+
+    /// The host file of a virtual path, through the whole jail (excluded and escaping
+    /// paths are `None`).
+    pub fn real_path(&self, v: &RemotePath) -> Option<PathBuf> {
+        self.jail.check(v, &PlatformResolve).ok()
     }
 
     fn roster(&self, you: u8) -> Msg {
@@ -184,10 +204,13 @@ impl HostSession {
         for g in self.guests.values() {
             parts.push(msg::ParticipantW { id: g.id, name: g.name.clone(), color: g.color, role: if g.read_only { msg::RoleW::ReadOnly } else { msg::RoleW::ReadWrite }, agent: false, owner: None });
         }
+        if let Some(a) = &self.agent {
+            parts.push(msg::ParticipantW { id: super::presence::AGENT_ID, name: a.name.clone(), color: a.color, role: msg::RoleW::ReadWrite, agent: true, owner: Some(0) });
+        }
         Msg::Roster(msg::Roster { you, host_name: self.host_name.clone(), folder_name: self.root_name.clone(), read_only_session: self.read_only, participants: parts })
     }
 
-    fn broadcast_roster(&self) {
+    pub fn broadcast_roster(&self) {
         for g in self.guests.values() {
             g.send(CollabChannel::Session, self.roster(g.id));
         }
@@ -319,6 +342,7 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         started: Instant::now(),
         decisions: HashMap::new(),
         saves: Vec::new(),
+        agent: None,
         outbox_max: if super::test_mode() { std::env::var("FERRUM_TEST_COLLAB_OUTBOX").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_OUTBOX) } else { MAX_OUTBOX },
     }));
     wb.collab.events = Counters::default();
@@ -399,6 +423,7 @@ pub fn end(wb: &mut Workbench, reason: u8) {
         let _ = std::thread::Builder::new().name("collab-stop".into()).spawn(move || l.stop());
     }
     wb.collab.events.ended += 1;
+    super::presence::reset(wb, None);
     wb.toasts.dismiss_key(TOAST_STARTED);
     log::info!("collab: session ended ({} guest(s) disconnected)", h.guests.len());
     wb.collab.ui.popover = false;
@@ -499,8 +524,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                         g.send(CollabChannel::Session, h.roster(id));
                     }
                 }
-                GatewayEvent::Opened(CollabChannel::Docs) => {}
-                GatewayEvent::Message(CollabChannel::Session, m, _) => session_message(wb, id, m),
+                // Every participant's last presence goes to the new guest.
+                GatewayEvent::Opened(CollabChannel::Docs) => super::presence::snapshot_sent(wb, id),
+                GatewayEvent::Message(CollabChannel::Session, m, _) => session_message(wb, cx, id, m),
                 GatewayEvent::Message(CollabChannel::Docs, m, size) => {
                     if let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&id)) {
                         g.inbox.push_back((m, size));
@@ -598,14 +624,15 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
     wb.notify(Level::Info, &text);
 }
 
-fn session_message(wb: &mut Workbench, id: u8, m: Msg) {
+fn session_message(wb: &mut Workbench, cx: &mut Cx, id: u8, m: Msg) {
     match m {
         Msg::Leave(_) => {
             if let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&id)) {
                 g.left = true;
             }
         }
-        Msg::FocusRequest(_) | Msg::PresenceMine(_) => {}
+        // Focus Participants of a guest.
+        Msg::FocusRequest(_) => super::follow::focus_requested_by_guest(wb, cx, id),
         other => strike(wb, id, other.name()),
     }
 }
@@ -640,7 +667,7 @@ fn docs_message(wb: &mut Workbench, cx: &mut Cx, id: u8, m: Msg) {
     match m {
         Msg::DocOpen(o) => open_for(wb, id, o.id, o.path),
         Msg::DocSave(s) => guest_save(wb, cx, id, s.id, s.doc),
-        Msg::PresenceMine(_) => {}
+        Msg::PresenceMine(p) => super::presence::received(wb, cx, id, p.presence),
         other => {
             let Some(wire) = doc_of(&other) else { return strike(wb, id, other.name()) };
             let Some(h) = wb.collab.host.as_mut() else { return };
@@ -721,7 +748,9 @@ fn doc_events(wb: &mut Workbench, doc: DocId, events: Vec<DocEvent>) {
             DocEvent::Unshared => close_unshared(wb, doc),
             DocEvent::ProtocolError { guest, why } => strike(wb, guest, why),
             DocEvent::Resync { guest, reason } => log::info!("collab: document {doc} resynchronised for participant {guest} ({reason:?})"),
-            DocEvent::Snapshotted { .. } | DocEvent::Resumed { .. } => {}
+            // The guest's positions referred to its old text: the others' presence again.
+            DocEvent::Snapshotted { guest } => super::presence::snapshot_sent(wb, guest),
+            DocEvent::Resumed { .. } => {}
         }
     }
 }
@@ -943,6 +972,7 @@ fn guest_gone(wb: &mut Workbench, id: u8, why: &str) {
         let _ = sd.hd.take_events();
     }
     h.broadcast_roster();
+    super::presence::forget(wb, id);
     for doc in unshared {
         close_unshared(wb, doc);
     }
@@ -973,13 +1003,16 @@ pub fn remove(wb: &mut Workbench, id: u8) {
 pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
     let th = &wb.theme;
     let _ = th;
-    let mut parts = vec![json!({"id": 0, "name": h.host_name, "role": "host", "color": 0, "you": true})];
+    let mut parts = vec![json!({"id": 0, "name": h.host_name, "role": "host", "color": 0, "you": true, "agent": false})];
     for g in h.guests.values() {
         let (pending, peak) = g.gw.pending_input();
         parts.push(json!({
             "id": g.id, "name": g.name, "role": if g.read_only { "readOnly" } else { "readWrite" }, "color": g.color, "you": false, "peer": g.peer.ip().to_string(),
-            "pendingInput": pending, "peakPending": peak, "inbox": g.inbox.len(), "outbox": g.queued.load(Ordering::SeqCst),
+            "pendingInput": pending, "peakPending": peak, "inbox": g.inbox.len(), "outbox": g.queued.load(Ordering::SeqCst), "agent": false,
         }));
+    }
+    if let Some(a) = &h.agent {
+        parts.push(json!({"id": super::presence::AGENT_ID, "name": a.name, "role": "agent", "color": a.color, "you": false, "agent": true, "owner": 0}));
     }
     let (sent, received) = h.guests.values().map(|g| g.gw.traffic()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     json!({

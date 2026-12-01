@@ -76,6 +76,11 @@ impl GuestSession {
     pub fn folder(&self) -> &str {
         &self.invite.name
     }
+
+    /// The session channel, once connected.
+    pub fn session_channel(&self) -> Option<&CollabChannel> {
+        self.session.as_ref()
+    }
 }
 
 fn session_hex(inv: &Invite) -> String {
@@ -337,8 +342,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 let joined: Vec<String> = r.participants.iter().filter(|p| p.id != r.you && p.id != 0 && !g.participants.iter().any(|q| q.id == p.id)).map(|p| p.name.clone()).collect();
                 let left: Vec<String> = g.participants.iter().filter(|q| q.id != r.you && q.id != 0 && !r.participants.iter().any(|p| p.id == q.id)).map(|p| p.name.clone()).collect();
                 let first = g.participants.is_empty();
+                let gone: Vec<u8> = g.participants.iter().filter(|q| !r.participants.iter().any(|p| p.id == q.id)).map(|q| q.id).collect();
                 g.participants = r.participants;
-                if !first {
+                for id in gone {
+                    super::presence::forget(wb, id);
+                }
+                if first {
+                    super::follow::follow_host_on_join(wb, cx);
+                } else {
                     for n in joined {
                         wb.notify(Level::Info, &format!("{} joined the collaboration session.", ferrum_collab::presence::sanitize_name(&n, 64)));
                     }
@@ -352,6 +363,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 return true;
             }
             Msg::Notice(n) => wb.notify(Level::Info, &ferrum_collab::presence::sanitize_name(&n.text, 200)),
+            Msg::FocusRequested(f) => super::follow::focus_requested(wb, cx, f.from),
             _ => {}
         }
     }
@@ -393,6 +405,7 @@ fn close_window(wb: &mut Workbench, cx: &mut Cx, last: Phase) {
     wb.toasts.dismiss_key(TOAST_FAILED);
     wb.docs.collab = None;
     wb.collab.guest = None;
+    super::presence::reset(wb, Some(cx));
     if wb.host.is_collab() {
         wb.switch_host_now(cx, HostTarget::Local(None));
     }
@@ -413,7 +426,7 @@ pub fn dump(wb: &Workbench, g: &GuestSession) -> Value {
         "name": g.name,
         "readOnly": g.read_only,
         "error": g.error,
-        "participants": g.participants.iter().map(|p| json!({"id": p.id, "name": p.name, "color": p.color, "role": format!("{:?}", p.role), "you": p.id == g.you})).collect::<Vec<_>>(),
+        "participants": g.participants.iter().map(|p| json!({"id": p.id, "name": p.name, "color": p.color, "role": format!("{:?}", p.role), "you": p.id == g.you, "agent": p.agent, "owner": p.owner})).collect::<Vec<_>>(),
         "docs": wb.docs.collab_dump(),
         "linkBytes": json!([traffic.0, traffic.1]),
         "convergenceFailures": wb.docs.collab.as_ref().map_or(0, |c| c.convergence_failures),

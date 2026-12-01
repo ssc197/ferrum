@@ -36,6 +36,10 @@ pub struct PaintInput<'a> {
     pub settings: &'a EditorSettings,
     /// The document's fold ranges (sorted by start) when folding is on and they are known.
     pub fold_ranges: Option<&'a [FoldRange]>,
+    /// Other participants' carets, selections and name flags.
+    pub remote: &'a [crate::collab::presence::RemoteCaret],
+    /// The local caret's colour when it is not `editorCursor.foreground` (a guest's).
+    pub local_caret: Option<Color>,
 }
 
 fn digits(n: usize) -> usize {
@@ -515,6 +519,17 @@ pub fn paint_editor(
             _ => {}
         }
     }
+    // Other participants' selections: their colour at 22 % over the editor, under the
+    // local selection.
+    for rc in inp.remote {
+        let c = rc.color.with_alpha(0.22).over(th.editor_bg);
+        for &(a, h) in &rc.sels {
+            if a != h {
+                let (s, e) = (a.min(h).min(buf.len_bytes()), a.max(h).min(buf.len_bytes()));
+                rr(s..e, true, &mut |r| scene.fill_rect(r, c));
+            }
+        }
+    }
     // Selections.
     let sel_color = if inp.focused { th.selection } else { th.inactive_selection };
     for s in view.sels.iter().filter(|s| !s.is_empty()) {
@@ -760,7 +775,44 @@ pub fn paint_editor(
             if inp.caret_on {
                 // A 2 px line, 18 px high, centred on the line.
                 let (w, h) = if block { (adv, lh) } else { (2.0, m.px(18.0).min(lh)) };
-                scene.fill_rect(Rect::new(x.round(), (y + (lh - h) * 0.5).round(), w, h), th.cursor);
+                scene.fill_rect(Rect::new(x.round(), (y + (lh - h) * 0.5).round(), w, h), inp.local_caret.unwrap_or(th.cursor));
+            }
+        }
+    }
+    // Other participants' carets: 2 px, 20 px high, never blinking; the name flag above
+    // (below on the first visible line) while shown.
+    let first_vrow = lines.first().map(|l| l.vrow);
+    for rc in inp.remote {
+        for (k, &(_, head)) in rc.sels.iter().enumerate() {
+            let head = head.min(buf.len_bytes());
+            let r = buf.row_of(head);
+            if !rows32.contains(&r) {
+                continue;
+            }
+            let col = head - buf.line_start(r);
+            let Some(l) = seg_at(r, col, false) else { continue };
+            let x = (x0 + l.x_of(col)).round();
+            let y = y_of(l.vrow);
+            let h = m.px(20.0).min(lh);
+            let top = (y + (lh - h) * 0.5).round();
+            scene.fill_rect(Rect::new(x, top, 2.0, h), rc.color);
+            if k == 0
+                && let Some(name) = &rc.flag
+            {
+                let fs = m.px(10.0);
+                let fg = crate::collab::ui::on_color(rc.color);
+                let t = cx.text().shape(name, crate::workbench::UI_SEMIBOLD, fs, fg);
+                let fh = m.px(15.0);
+                let fw = t.width() + m.px(10.0);
+                let below = Some(l.vrow) == first_vrow;
+                let fy = if below { top + h } else { top - fh + m.px(2.0) };
+                let fr = Rect::new(x, fy, fw, fh);
+                let rad = m.px(4.0);
+                scene.fill_rounded(fr, rad, rc.color);
+                // Square where it meets the caret (radius 4 4 4 0; hanging below: 0 4 4 4).
+                let sq = if below { Rect::new(x, fy, rad, rad) } else { Rect::new(x, fy + fh - rad, rad, rad) };
+                scene.fill_rect(sq, rc.color);
+                scene.draw_text_line(&t, Point::new(x + m.px(5.0), fy), fh);
             }
         }
     }
@@ -838,6 +890,14 @@ pub fn paint_editor(
         let row = buf.row_of(s.head);
         let y = (vbar.y + frac(row) * vbar.h).floor();
         scene.fill_rect(Rect::new(vbar.x + 1.0, y, vbar.w - 1.0, 2.0), th.cursor.with_alpha(0.6));
+    }
+    // Other participants' carets: 3 px high, 6 px wide, in their colour.
+    for rc in inp.remote {
+        for &(_, head) in &rc.sels {
+            let row = buf.row_of(head.min(buf.len_bytes()));
+            let y = (vbar.y + frac(row) * vbar.h).floor();
+            scene.fill_rect(Rect::new(vbar.right() - m.px(6.0), y, m.px(6.0), m.px(3.0)), rc.color);
+        }
     }
     view.vbar.paint(scene, vbar, vm, &style);
     if hbar_h > 0.0 {

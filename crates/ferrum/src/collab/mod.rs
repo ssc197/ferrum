@@ -18,7 +18,9 @@
 
 pub mod commands;
 pub mod docs;
+pub mod follow;
 pub mod guest;
+pub mod presence;
 pub mod session;
 pub mod ui;
 
@@ -33,6 +35,8 @@ pub struct Collab {
     pub guest: Option<Box<guest::GuestSession>>,
     /// UI state (popover, the participants view).
     pub ui: ui::CollabUi,
+    /// Carets, flags and following.
+    pub presence: presence::State,
     /// Counters for dump-state and tests (host: joined, left, rejected, refusedPaths).
     pub events: Counters,
     /// How the last guest session of this window ended (dump-state `/collab/phase` once
@@ -120,8 +124,9 @@ pub fn window_closing(wb: &mut Workbench) {
     }
 }
 
-/// The end of a UI turn: shared documents send what this turn changed.
-pub fn end_of_turn(wb: &mut Workbench) {
+/// The end of a UI turn: shared documents send what this turn changed, then
+/// presence (after the turn's ops, on the same channel).
+pub fn end_of_turn(wb: &mut Workbench, cx: &mut Cx) {
     if wb.collab.host.is_some() {
         // A document that finished loading this turn serves the guests that wait for it.
         session::serve_waiting(wb);
@@ -130,6 +135,7 @@ pub fn end_of_turn(wb: &mut Workbench) {
     if wb.docs.collab.is_some() {
         wb.docs.collab_end_of_turn();
     }
+    presence::end_of_turn(wb, cx);
 }
 
 pub fn update_status(wb: &mut Workbench) {
@@ -197,6 +203,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "refusedPaths": e.refused_paths, "ended": e.ended,
     });
     v["popover"] = json!(c.ui.popover);
+    v["presence"] = presence::dump(wb);
     if test_mode() {
         v["marks"] = commands::read_marks();
     }
