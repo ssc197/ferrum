@@ -1425,7 +1425,7 @@ impl Workbench {
                 "moreLines": m.dump_layout()["moreLines"],
             })),
             "modalQueue": self.modal_queue.iter().map(|m| m.message.clone()).collect::<Vec<_>>(),
-            "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided, "scratch": self.trust.scratch, "agentsTrusted": self.agents_trusted() },
+            "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided },
             "pendingQuit": self.pending_quit,
             "docCount": self.docs.iter().count(),
             "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.host_path().map(|p| p.display()), "remote": d.is_remote(), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer) })).collect::<Vec<_>>(),

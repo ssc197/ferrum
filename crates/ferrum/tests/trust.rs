@@ -1115,8 +1115,8 @@ fn a_scratch_folder_is_never_trusted_and_starts_no_language_server() {
     let store = e.cfg.join("workspace-trust.json");
     ferrum::trust::record_to(&store, &f, true).unwrap();
     let before = std::fs::read_to_string(&store).unwrap();
-    let script = "settle\nwait 1500\nassert-state /modal null\nassert-state /trust/scratch true\nassert-state /trust/trusted false\nassert-state /trust/decided true\n\
-                  assert-state /trust/agentsTrusted true\nassert-state /lsp/servers []\nassert-state /statusById/status.workspace.trust \"Scratch folder\"\n\
+    let script = "settle\nwait 1500\nassert-state /modal null\nassert-state /agentMode/project/scratch true\nassert-state /trust/trusted false\nassert-state /trust/decided true\n\
+                  assert-state /agentMode/project/agentsTrusted true\nassert-state /lsp/servers []\nassert-state /statusById/status.workspace.trust \"Scratch folder\"\n\
                   cmd workbench.trust.set {\"trusted\": true}\nsettle\nassert-state /trust/trusted false\nassert-state /lsp/servers []\n\
                   cmd workbench.trust.manage\nsettle\nassert-state /modal null\nwait 1000\nassert-state /lsp/servers []";
     let (code, err, st) = run_scratch(&e, script, &[&p(&f), &p(&rs)]);
@@ -1136,7 +1136,7 @@ fn without_a_scratch_root_the_same_folder_is_an_ordinary_folder() {
     let e = env(json!({}), json!({}), json!({}));
     let (_, f) = scratch(&e);
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &f, true).unwrap();
-    let (code, err, st) = run(&e, "settle\nassert-state /trust/scratch false\nassert-state /trust/trusted true", &[&p(&f)]);
+    let (code, err, st) = run(&e, "settle\nassert-state /agentMode/project/scratch false\nassert-state /trust/trusted true", &[&p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["trust"]);
 }
 
@@ -1170,7 +1170,7 @@ fn look_alike_scratch_folders_are_ordinary_folders() {
     // the look-alike sibling carries a "trusted" record: an ordinary trusted folder
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &sibling, true).unwrap();
     for (dir, trusted) in [(&link, false), (&shared, false), (&nested, false), (&named, false), (&sibling, true)] {
-        let script = format!("settle\nassert-state /trust/scratch false\nassert-state /trust/agentsTrusted {trusted}\nassert-state /trust/decided {trusted}");
+        let script = format!("settle\nassert-state /agentMode/project/scratch false\nassert-state /agentMode/project/agentsTrusted {trusted}\nassert-state /trust/decided {trusted}");
         let (code, err, st) = run_scratch(&e, &script, &[&p(dir)]);
         assert_eq!(code, 0, "{}: {err}\n{}", dir.display(), st["trust"]);
         if !trusted {
@@ -1178,6 +1178,6 @@ fn look_alike_scratch_folders_are_ordinary_folders() {
         }
     }
     // the real one, for contrast
-    let (code, err, st) = run_scratch(&e, "settle\nassert-state /trust/scratch true\nassert-state /modal null", &[&p(&real)]);
+    let (code, err, st) = run_scratch(&e, "settle\nassert-state /agentMode/project/scratch true\nassert-state /modal null", &[&p(&real)]);
     assert_eq!(code, 0, "{err}\n{}", st["trust"]);
 }
