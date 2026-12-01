@@ -85,7 +85,7 @@ mod tests {
         assert!(r.iter().all(|k| k.contains("minimap")), "{r:?}");
         assert_eq!(r.len(), 7);
         let r: Vec<&str> = filter(&all(), &parse("minimap side"), |_| false).iter().map(|d| d.key).collect();
-        assert_eq!(r, ["editor.minimap.side"]);
+        assert_eq!(r, ["editor.minimap.side", "editor.minimap.enabled"], "key match, then description match");
         // "Save" is in keys (files.autoSave...) and in descriptions; key matches come first.
         let r: Vec<&str> = filter(&all(), &parse("save"), |_| false).iter().map(|d| d.key).collect();
         let first_desc_only = r.iter().position(|k| !k.to_lowercase().contains("save")).unwrap_or(r.len());
@@ -96,7 +96,8 @@ mod tests {
     #[test]
     fn enum_values_are_searched() {
         let r: Vec<&str> = filter(&all(), &parse("afterDelay"), |_| false).iter().map(|d| d.key).collect();
-        assert_eq!(r, ["files.autoSave"]);
+        // The enum value of files.autoSave; Auto Save Delay names it in its description.
+        assert_eq!(r, ["files.autoSave", "files.autoSaveDelay"]);
     }
 
     #[test]
