@@ -182,6 +182,22 @@ struct Forge {
     caret_on: bool,
     typed: String,
     hover_row: usize,
+    /// A 600 x 330 quick-input-like popup at the top: `None`, or
+    popup: Popup,
+    /// Text typed into the popup's input.
+    popup_text: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Popup {
+    None,
+    /// The earlier form: `shadow_rounded(r + (0, 3), radius 6, blur 12)` and a radius-6 rect.
+    Main,
+    /// The ring-clipped radius-0 shadow (level 2: y 18, blur 48, 55 %), a radius-14 rect
+    /// and the interior's opaque fill (`view_kit::popup_box`).
+    Forge,
+    /// The floating panel without the shadow (the popup's own cost).
+    ForgeNoShadow,
 }
 
 impl Forge {
@@ -283,6 +299,45 @@ impl Forge {
         }
         let st = cx.text().shape("main  ↓0 ↑1   0 problems        Ln 21, Col 49   Spaces 4   UTF-8   LF   Rust", FontId::UI, 12.0, Color::rgb(0x938a7f));
         scene.draw_text_line(&st, Point::new(62.0, size.h - status_h), status_h);
+        self.paint_popup(scene, cx);
+    }
+
+    fn paint_popup(&self, scene: &mut Scene, cx: &mut Cx) {
+        if self.popup == Popup::None {
+            return;
+        }
+        let size = scene.size();
+        let (fill, border) = (Color::rgb(0x1a1714), Color::rgb(0x2e2822));
+        let r = Rect::new(((size.w - 600.0) * 0.5).round(), 6.0, 600.0, 330.0);
+        scene.push_layer();
+        match self.popup {
+            Popup::Main => {
+                scene.shadow_rounded(r.translate(Point::new(0.0, 3.0)), 6.0, 12.0, Color::rgba(0x00000066));
+                scene.rect(r, RectStyle { fill, border_color: border, border_width: 1.0, radius: 6.0 });
+            }
+            _ => {
+                if self.popup == Popup::Forge {
+                    scene.ring_shadow(r, 14.0, 18.0, 4.0, 48.0, Color::rgba(0x0000008c));
+                }
+                scene.rect(r, RectStyle { fill, border_color: border, border_width: 1.0, radius: 14.0 });
+                scene.fill_rect(r.inset(14.0), fill);
+            }
+        }
+        let input = Rect::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 36.0);
+        scene.rect(input, RectStyle { fill: Color::rgb(0x141210), border_color: Color::rgb(0xe07b4c), border_width: 1.0, radius: 8.0 });
+        let t = cx.text().shape(&format!(">{}", self.popup_text), FontId::UI, 13.0, Color::rgb(0xe9e3da));
+        scene.draw_text_line(&t, Point::new(input.x + 12.0, input.y), input.h);
+        for i in 0..10 {
+            let row = Rect::new(r.x + 8.0, input.bottom() + 4.0 + i as f32 * 28.0, r.w - 16.0, 28.0);
+            if i == 1 {
+                scene.fill_rounded(row, 6.0, Color::rgb(0x2a221c));
+            }
+            let l = cx.text().shape(&format!("View: Toggle Something Number {i}"), FontId::UI, 13.0, Color::rgb(0xe9e3da));
+            scene.draw_text_line(&l, Point::new(row.x + 10.0, row.y), row.h);
+            let k = cx.text().shape("Ctrl Shift P", FontId::UI, 12.0, Color::rgb(0x938a7f));
+            scene.draw_text_line(&k, Point::new(row.right() - 10.0 - k.width(), row.y), row.h);
+        }
+        scene.pop_layer();
     }
 }
 
@@ -295,7 +350,7 @@ fn forge_main() {
         let mut scene = Scene::new(logical, scale);
         println!("== {w}x{h} @{scale}x, 1 raster thread");
         for floating in [false, true] {
-            let mut ed = Forge { floating, caret_on: true, typed: String::new(), hover_row: 99 };
+            let mut ed = Forge { floating, caret_on: true, typed: String::new(), hover_row: 99, popup: Popup::None, popup_text: String::new() };
             let mut r = SoftwareRenderer::new();
             r.set_threads(1);
             let mut frame = |r: &mut SoftwareRenderer, ed: &Forge, cx: &mut Cx, age: u8| {
@@ -340,6 +395,64 @@ fn forge_main() {
                 btiles,
                 median(hover)
             );
+            if !floating {
+                continue;
+            }
+            // Opening a 600 x 330 popup over the Forge chrome: the
+            // frame that shows it (incremental: only its tiles), typing in it, and a caret
+            // blink in the editor under it, for each way of drawing the popup.
+            ed.hover_row = 99;
+            ed.caret_on = true;
+            for kind in [Popup::ForgeNoShadow, Popup::Main, Popup::Forge] {
+                let mut open = Vec::new();
+                let mut otiles = 0;
+                let mut close = Vec::new();
+                for _ in 0..21 {
+                    ed.popup = Popup::None;
+                    frame(&mut r, &ed, &mut cx, 1);
+                    ed.popup = kind;
+                    let (t, st) = frame(&mut r, &ed, &mut cx, 1);
+                    open.push(t);
+                    otiles = st.tiles_repainted;
+                    ed.popup = Popup::None;
+                    close.push(frame(&mut r, &ed, &mut cx, 1).0);
+                }
+                ed.popup = kind;
+                frame(&mut r, &ed, &mut cx, 1);
+                let mut ptyped = Vec::new();
+                let mut ptiles = Vec::new();
+                for i in 0..30 {
+                    ed.popup_text.push((b'a' + (i % 26) as u8) as char);
+                    let (t, st) = frame(&mut r, &ed, &mut cx, 1);
+                    ptyped.push(t);
+                    ptiles.push(st.tiles_repainted);
+                }
+                ed.popup_text.clear();
+                ptiles.sort();
+                let mut pblink = Vec::new();
+                for _ in 0..30 {
+                    ed.caret_on = !ed.caret_on;
+                    pblink.push(frame(&mut r, &ed, &mut cx, 1).0);
+                }
+                ed.caret_on = true;
+                println!(
+                    "    popup {:>13}: open {:?} ({} tiles); close {:?}; typing in it {:?} ({} tiles); caret blink under it {:?}",
+                    match kind {
+                        Popup::Main => "plain",
+                        Popup::Forge => "floating",
+                        Popup::ForgeNoShadow => "no shadow",
+                        Popup::None => "",
+                    },
+                    median(open),
+                    otiles,
+                    median(close),
+                    median(ptyped),
+                    ptiles[ptiles.len() / 2],
+                    median(pblink)
+                );
+                ed.popup = Popup::None;
+                frame(&mut r, &ed, &mut cx, 1);
+            }
         }
     }
 }
