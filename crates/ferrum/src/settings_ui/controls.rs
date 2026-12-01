@@ -270,7 +270,7 @@ pub fn paint(ed: &mut SettingsEditor, wb: &mut Workbench, scene: &mut Scene, cx:
             scene.fill_rect(Rect::new(x0, (sy + row.h - 1.0).round(), cw, 1.0), th.panel_divider);
         }
         if kf && ed.part == Part::List && ed.focused == Some(i) {
-            scene.border(Rect::new(x0 - m.px(8.0), sy + 1.0, cw + m.px(16.0), row.h - 2.0), 1.0, m.px(6.0), th.focus_border);
+            scene.border(Rect::new(x0 - m.px(30.0), sy + 1.0, cw + m.px(38.0), row.h - 2.0), 1.0, m.px(6.0), th.focus_border);
         }
         p.rows.push(pr);
     }

@@ -146,6 +146,10 @@ pub fn recovered_copies_detail(names: &[String]) -> String {
     )
 }
 
+/// The `path` of a pane tab in the saved window state (`ferrum-pane:settings`: never a
+/// file path, which is absolute).
+const PANE_PATH_PREFIX: &str = "ferrum-pane:";
+
 impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
@@ -2839,6 +2843,14 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let mut active = None;
         for (gi, g) in self.groups.iter().enumerate() {
             for (ti, t) in g.tabs.iter().enumerate() {
+                if let Some(kind) = t.pane_kind() {
+                    // A pane (the Settings editor) is restored as its kind.
+                    if gi == self.active_group && ti == g.active {
+                        active = Some(tabs.len());
+                    }
+                    tabs.push(TabState { path: PathBuf::from(format!("{PANE_PATH_PREFIX}{kind}")), pinned: true, ..Default::default() });
+                    continue;
+                }
                 let Some(view) = t.view() else { continue };
                 let Some(d) = self.docs.get(view.doc) else { continue };
                 if d.is_virtual() {
@@ -2969,6 +2981,13 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         }
         let mut active_vid = None;
         for (i, t) in ws.open_tabs.iter().enumerate() {
+            if t.path.to_str() == Some(&format!("{PANE_PATH_PREFIX}{}", crate::settings_ui::PANE_ID)) {
+                crate::settings_ui::open(self, cx, crate::settings_ui::schema_view::Scope::User, None);
+                if ws.active_tab == Some(i) {
+                    active_vid = super::pane::find_pane(self, crate::settings_ui::PANE_ID).map(|(gi, ti)| self.groups[gi].tabs[ti].id());
+                }
+                continue;
+            }
             if !t.path.is_file() {
                 continue;
             }

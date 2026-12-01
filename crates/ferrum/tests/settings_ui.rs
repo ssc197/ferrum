@@ -340,6 +340,23 @@ fn closing_the_settings_tab_needs_no_prompt() {
     assert!(st["modal"].is_null());
 }
 
+/// The window state keeps the Settings tab as a tab kind; reopening the folder restores it
+/// (the journal never sees it: it is not a document).
+#[test]
+fn the_window_state_restores_the_settings_tab() {
+    let e = env(None);
+    let (code, out, _) = run_args(&e, &[&e.ws, &e.ws.join("src/main.rs")], "settle\nkey ctrl+,\nsettle", None);
+    assert_eq!(code, 0, "{out}");
+    // Reopen the folder from an empty window (the welcome page's recent list).
+    let (code, out, st) = run_args(&e, &[], "settle\nwait-state 5000 /welcome/recent/0/name \"proj\"\nclick-at /welcome/recent/0/rect\nsettle", None);
+    assert_eq!(code, 0, "{out}");
+    let tabs = st["editorGroups"][0]["tabs"].as_array().unwrap();
+    let kinds: Vec<&str> = tabs.iter().map(|t| t["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["editor", "settings"], "{tabs:?}");
+    assert_eq!(tabs[1]["active"], true, "{tabs:?}");
+    assert_eq!(st["settingsEditor"]["scope"], "user");
+}
+
 #[test]
 #[ignore]
 fn screenshots() {
