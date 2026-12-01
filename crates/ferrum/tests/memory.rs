@@ -17,9 +17,13 @@ fn fix() -> Option<PathBuf> {
 }
 
 fn open_files(dir: &Path, n: usize) -> String {
+    open_files_in(dir, "agentsrc", "rs", n)
+}
+
+fn open_files_in(dir: &Path, sub: &str, ext: &str, n: usize) -> String {
     (0..n)
         .map(|i| {
-            let f = dir.join("agentsrc").join(format!("f{i:02}.rs"));
+            let f = dir.join(sub).join(format!("f{i:02}.{ext}"));
             format!("cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 15000 /active/loaded == true\n", f.display())
         })
         .collect()
@@ -63,6 +67,10 @@ fn memory_of_typical_sessions() {
     measure("idle small folder", &small, json!([]), "");
     measure("idle large folder", &large, json!([]), "wait 2000\n");
     measure("large + 40 files open", &large, json!([]), &open_files(&large, 40));
+    if large.join("agenttxt").is_dir() {
+        // the same text without a grammar: what the syntax layer costs
+        measure("large + 40 .txt open", &large, json!([]), &open_files_in(&large, "agenttxt", "txt", 40));
+    }
     let w = large.join("agentsrc").join("agent_new.rs");
     let turn = json!([[
         {"text": "working"},
