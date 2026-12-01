@@ -8,6 +8,7 @@
 //! messages); during a turn the chat repaints at most every [`REPAINT_MS`] and only while
 //! it is visible.
 
+pub mod added;
 pub mod ask;
 pub mod attach;
 pub mod attribution;
@@ -501,6 +502,7 @@ pub fn reload_settings(wb: &mut Workbench) {
         wb.agent.follow.set_default(s.follow);
     }
     wb.agent.settings = s;
+    added::migrate_once(wb);
 }
 
 // ---------------------------------------------------------------- availability
@@ -1152,9 +1154,10 @@ pub enum ChoicePurpose {
     Handoff,
 }
 
-/// The agents that can start a chat now (installed, signed in, usable), in the list order.
+/// The agents that can start a chat now (added, installed, signed in, usable), in the list
+/// order. An installed agent the user has not added is never one (`added.rs`).
 pub fn available_agents(wb: &Workbench) -> Vec<String> {
-    welcome::rows(wb).into_iter().filter(|r| r.state == welcome::RowState::Ready).map(|r| r.id).collect()
+    welcome::rows(wb).into_iter().filter(|r| r.state == welcome::RowState::Ready && added::is_added(wb, &r.id)).map(|r| r.id).collect()
 }
 
 /// The inline choice: `id` was picked. A new chat with it (the choice stays shown until the
@@ -2335,6 +2338,7 @@ fn register_commands(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.attachFile", "Attach File...", |wb, cx, _| chat::attach_file(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.attachSelection", "Attach Selection", |wb, cx, _| chat::attach_selection(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectAgent", "Select Agent...", |wb, cx, _| chat::pick_agent(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.addAgent", "Add Agent...", |wb, _cx, _| added::show_add(wb)).category("Chat"));
     c.register(Command::new("workbench.action.chat.chooseAgent", "Choose Agent...", |wb, cx, _| welcome::reopen(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.learnMore", "Learn More About Agents in Ferrum", |wb, cx, _| chat::learn_more(wb, cx)).category("Chat"));
     c.register(

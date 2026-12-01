@@ -216,6 +216,8 @@ pub fn choose(wb: &mut Workbench, id: &str) {
     if wb.agent.entry(id).is_none() {
         return;
     }
+    // the first-run list (and Choose Agent...) adds the agent it chose
+    super::added::add(wb, id);
     if let Err(e) = wb.settings.set_user("ferrum.agent.defaultAgent", json!(id)) {
         // The chat still opens for this window; the choice is asked again next time.
         wb.notify(Level::Warning, &format!("The agent choice could not be saved to your settings ({e:#}). It applies to this window only."));

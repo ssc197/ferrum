@@ -74,6 +74,8 @@ enum Act {
     ChooseAgent(String),
     /// Close the handoff's agent choice (the document stays for later).
     CancelChoice,
+    /// "+ Add another agent" (the agents installed but not added: `added.rs`).
+    AddAgent,
     Attach,
     RemoveAttachment(usize),
     ToggleTool(String),
@@ -1727,6 +1729,7 @@ impl ChatView {
                 self.focus = None;
             }
             Act::CancelChoice => wb.agent.choice = None,
+            Act::AddAgent => super::added::show_add(wb),
             Act::PickMode => pick_mode(wb, cx),
             Act::PickModel => pick_model(wb, cx),
             Act::Attach => attach_file(wb, cx),
@@ -1937,6 +1940,11 @@ impl ChatView {
             self.agent_card(wb, scene, cx, rr, &row, Act::ChooseAgent(row.id.clone()), sel);
             cards.push(json!({"id": row.id, "rect": [rr.x, rr.y, rr.w, rr.h], "selected": sel}));
             y += rr.h + m.px(8.0);
+        }
+        if !super::added::not_added(wb).is_empty() {
+            y += m.px(2.0);
+            let _ = self.link(scene, cx, wb, Point::new(at.x, y), "+ Add another agent", Act::AddAgent);
+            y += m.px(24.0);
         }
         if handoff {
             y += m.px(4.0);
@@ -3476,21 +3484,34 @@ pub fn show_history(wb: &mut Workbench, cx: &mut Cx) {
     super::history::show(wb, cx);
 }
 
+/// The "+ Add another agent..." item of Select Agent... (never an agent id: those are at most
+/// 64 characters of a settings key).
+const ADD_AGENT_ITEM: &str = "\u{0}add-agent";
+
 pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
     super::ensure_detect(wb, false);
-    let items: Vec<QuickItem> = wb
+    // the added agents only; the others through "+ Add another agent..." (`added.rs`)
+    let mut items: Vec<QuickItem> = wb
         .agent
         .entries
         .iter()
+        .filter(|e| super::added::is_added(wb, &e.id))
         .map(|e| {
             // the same words as the welcome's rows
             let st = super::welcome::row_state(wb, &e.id).label();
             QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
         })
         .collect();
+    if !super::added::not_added(wb).is_empty() {
+        items.push(QuickItem { label: "+ Add another agent...".into(), description: String::new(), detail: "Installed agents you have not added to Ferrum yet".into(), id: ADD_AGENT_ITEM.into(), ..Default::default() });
+    }
     // the agent is fixed per chat: choosing one opens a new chat with it (the old chat
     // stays in the history)
     crate::quick_input::open_pick(wb, "Start a chat with", items, |wb, cx, it| {
+        if it.id == ADD_AGENT_ITEM {
+            super::added::show_add(wb);
+            return;
+        }
         wb.agent.last_choice = Some(it.id.clone());
         wb.agent.choice = None;
         wb.agent.selected = it.id.clone();
@@ -3682,6 +3703,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("pendingStatus".into(), json!(pending_status(wb)));
         o.insert("pendingStatusSeen".into(), json!(wb.agent.send.seen.join(" | ")));
         o.insert("available".into(), json!(super::available_agents(wb)));
+        o.insert("notAdded".into(), json!(super::added::not_added(wb)));
         o.insert("lastChoice".into(), json!(wb.agent.last_choice));
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
     }

@@ -1,0 +1,159 @@
+//! The agents the user added to Ferrum
+//!
+//! * The USER setting `ferrum.agent.addedAgents` lists the built-in agents (Claude Code,
+//!   Codex) the user added. An agent the user defined (`ferrum.agent.customAgents`) is
+//!   configuration the user wrote, so it is always added.
+//! * Only added agents are ready choices: the new chat's "Start a chat with...", the handoff's
+//!   choice, Chat: Select Agent... An installed agent that is not added is offered only in
+//!   the add flow ("+ Add another agent", Chat: Add Agent..., Agent Customizations' More
+//!   Actions) and in the first-run list, where choosing one adds it.
+//! * Users from before the list (the setting is not there): the agent they chose
+//!   (`ferrum.agent.defaultAgent`) and every agent they had a chat with (Ferrum's chat
+//!   history) are added once, and the list is written, so nobody loses an agent they used.
+
+use serde_json::json;
+
+use super::welcome::{self, RowState};
+use crate::notify::Level;
+use crate::workbench::Workbench;
+
+pub const KEY: &str = "ferrum.agent.addedAgents";
+
+/// The ids of the built-in agents (the ones that must be added).
+fn builtin_ids() -> Vec<String> {
+    ferrum_agent::registry::builtin().into_iter().map(|e| e.id).collect()
+}
+
+/// The setting's list (`None`: not set).
+fn setting(wb: &Workbench) -> Option<Vec<String>> {
+    let v = ferrum_workspace::settings::lookup(wb.settings.user_layer(), KEY)?;
+    Some(v.as_array()?.iter().filter_map(|x| x.as_str().map(str::to_string)).filter(|s| !s.is_empty() && s.len() <= 64).collect())
+}
+
+/// The built-in agents a user from before the list gets: the chosen agent and every agent
+/// of a chat in the history, in that order, each once, built-in agents only.
+pub fn migrate(chosen: Option<&str>, used: &[String], builtin: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in chosen.into_iter().map(str::to_string).chain(used.iter().cloned()) {
+        if builtin.contains(&id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Is `id` added (a built-in agent in the list, or any agent the user defined)?
+pub fn is_added(wb: &Workbench, id: &str) -> bool {
+    if !builtin_ids().iter().any(|b| b == id) {
+        return wb.agent.entry(id).is_some();
+    }
+    setting(wb).unwrap_or_default().iter().any(|a| a == id)
+}
+
+/// Users from before the list: add the chosen agent and the agents of past chats once (the
+/// setting is written). Nothing while the user has not chosen an agent and has no chat (the
+/// first-run list adds the one they choose).
+pub fn migrate_once(wb: &mut Workbench) {
+    if setting(wb).is_some() {
+        return;
+    }
+    let chosen = wb.agent.settings.default_chosen.then(|| wb.agent.settings.default_agent.clone());
+    let mut used = super::history::agents_used(wb);
+    used.extend(wb.agent.conns.keys().cloned());
+    let list = migrate(chosen.as_deref(), &used, &builtin_ids());
+    if chosen.is_none() && list.is_empty() {
+        return;
+    }
+    if let Err(e) = wb.settings.set_user(KEY, json!(list)) {
+        log::warn!("agents: the added agents could not be saved ({e:#})");
+    } else {
+        log::info!("agents: added {list:?} (the agent you chose and the agents of your chats)");
+    }
+}
+
+/// Add `id` (written to the user settings).
+pub fn add(wb: &mut Workbench, id: &str) {
+    if !builtin_ids().iter().any(|b| b == id) {
+        return;
+    }
+    let mut list = setting(wb).unwrap_or_default();
+    if list.iter().any(|a| a == id) {
+        return;
+    }
+    list.push(id.to_string());
+    if let Err(e) = wb.settings.set_user(KEY, json!(list)) {
+        wb.notify(Level::Warning, &format!("{} could not be added to your settings ({e:#}).", wb.agent.display_name(id)));
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// The agents that are not added (the add flow lists them with their state).
+pub fn not_added(wb: &Workbench) -> Vec<String> {
+    wb.agent.entries.iter().map(|e| e.id.clone()).filter(|id| !is_added(wb, id)).collect()
+}
+
+/// "Add Agent..." (`workbench.action.chat.addAgent`): the agents not added yet, with what
+/// Ferrum found about each. Choosing one adds it; a ready one opens a new chat with it, one
+/// that needs a sign-in or an install shows that step.
+pub fn show_add(wb: &mut Workbench) {
+    super::ensure_detect(wb, false);
+    let rows: Vec<welcome::Row> = welcome::rows(wb).into_iter().filter(|r| !is_added(wb, &r.id)).collect();
+    if rows.is_empty() {
+        wb.notify(Level::Info, "Every agent Ferrum knows is already added. Your own ACP agents are added in the setting ferrum.agent.customAgents.");
+        return;
+    }
+    let items: Vec<crate::quick_input::QuickItem> = rows
+        .iter()
+        .map(|r| crate::quick_input::QuickItem {
+            label: r.name.clone(),
+            description: r.shown.clone(),
+            detail: match r.state {
+                RowState::Ready => "Installed and signed in: adds it to your agents.".into(),
+                RowState::SignInNeeded => "Installed: adds it and shows its own sign-in.".into(),
+                RowState::NotInstalled => "Not installed: adds it and shows how to install it.".into(),
+                RowState::NotUsable(_) => "Adds it and shows why it cannot be used here.".into(),
+                RowState::Checking => "Still being checked.".into(),
+            },
+            id: r.id.clone(),
+            ..Default::default()
+        })
+        .collect();
+    crate::quick_input::open_pick(wb, "Add an agent to Ferrum", items, |wb, cx, it| {
+        let id = it.id.clone();
+        add(wb, &id);
+        match welcome::row_state(wb, &id) {
+            RowState::Ready => {
+                wb.agent.last_choice = Some(id.clone());
+                wb.agent.choice = None;
+                wb.agent.selected = id;
+                super::new_chat_for_selected(wb, cx);
+            }
+            _ => {
+                // its own step (sign-in, install, why not usable), in the chat
+                wb.agent.welcome.forced = true;
+                welcome::pick(wb, &id);
+                super::open_chat(wb, cx);
+            }
+        }
+        wb.agent.chat_dirty = true;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_from_before_the_list_keep_the_agents_they_used() {
+        let b = vec!["claude-code".to_string(), "codex".to_string()];
+        // chose Claude Code, never used Codex: Codex is not added
+        assert_eq!(migrate(Some("claude-code"), &[], &b), vec!["claude-code"]);
+        // a chat with Codex in the history: added too, once, after the chosen one
+        assert_eq!(migrate(Some("claude-code"), &["codex".into(), "claude-code".into(), "codex".into()], &b), vec!["claude-code", "codex"]);
+        // no choice but a chat
+        assert_eq!(migrate(None, &["codex".into()], &b), vec!["codex"]);
+        // user-defined agents are always added: never listed
+        assert_eq!(migrate(Some("fake"), &["fake".into()], &b), Vec::<String>::new());
+        assert_eq!(migrate(None, &[], &b), Vec::<String>::new());
+    }
+}
