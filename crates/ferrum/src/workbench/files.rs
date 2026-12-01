@@ -1197,6 +1197,10 @@ impl Workbench {
         if !self.docs.get(doc).is_some_and(|d| d.is_file()) {
             return;
         }
+        if self.docs.get(doc).is_some_and(|d| d.collab) {
+            self.notify(Level::Info, "Only the host can revert a shared file.");
+            return;
+        }
         self.toasts.dismiss_key(&format!("revert.stale.{doc}"));
         // Revert File ALWAYS reads the file — also for a document without
         // unsaved changes (no press then: nothing of the user's is discarded): what lands
