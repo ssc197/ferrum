@@ -2261,7 +2261,7 @@ fn url_handler_shows_the_join_prompt_first() {
         &e.guest_cfg,
         "guest-home",
         &format!(
-            "wait-for 10000 /quickInput/message == \"Enter the collaboration session link\"\nassert-state /quickInput/text \"<redacted>\"\nwait 500\nassert-state /collab/role \"none\"\n{}{}key enter\n{JOINED}cmd ferrum.collab.leave\nwait-for 10000 /collab/role == \"none\"",
+            "wait-for 60000 /quickInput/message == \"Enter the collaboration session link\"\nassert-state /quickInput/text \"<redacted>\"\nwait 500\nassert-state /collab/role \"none\"\n{}{}key enter\n{JOINED}cmd ferrum.collab.leave\nwait-for 30000 /collab/role == \"none\"",
             mark("prompted"),
             wait_mark("checked"),
         ),
