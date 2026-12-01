@@ -341,6 +341,9 @@ mod tests {
         let link2 = root.join("20261201-fedcba");
         std::os::unix::fs::symlink(&real, &link2).unwrap();
         assert!(!is_scratch_in(&root, &link2), "a link in the root");
+        // the same without the owner / mode check (Windows has none): the link check alone
+        assert!(!is_scratch_as(&root, &link2, None), "a link in the root, no mode check");
+        assert!(is_scratch_as(&root, &real, None));
         // the project itself, opened through its own path, is not scratch
         assert!(!is_scratch_in(&root, &project));
         // a scratch root that is a link: nothing below it is scratch
@@ -349,6 +352,7 @@ mod tests {
         let linked_root = b.join("linked-root");
         std::os::unix::fs::symlink(&elsewhere, &linked_root).unwrap();
         assert!(!is_scratch_in(&linked_root, &linked_root.join(f.file_name().unwrap())), "the root is a link");
+        assert!(!is_scratch_as(&linked_root, &linked_root.join(f.file_name().unwrap()), None), "the root is a link, no mode check");
         // and creating under a root that is a link is refused
         assert!(create_in(&linked_root, "20261201").is_err());
     }
