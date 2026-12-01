@@ -269,6 +269,22 @@ fn the_title_bar_focus_ring_is_drawn_in_focus_border() {
     run(&e, &format!("{TO_TITLE}\nassert-pixel {x} {y} #E07B4C"), Some(&shot));
 }
 
+/// Themes that mark the active tab with `tab.activeBorderTop` (Oxide, Dark, most VS Code
+/// themes) still get the underline: the strip has no top border.
+#[test]
+fn the_active_tab_is_underlined_in_every_theme() {
+    for (theme, want) in [("Ferrum Forge", "#C8551F"), ("Ferrum Light", "#B7410E"), ("Ferrum Oxide", "#B7410E"), ("Ferrum Dark", "#5EA1FF")] {
+        let e = env(Some(json!({ "workbench.colorTheme": theme })));
+        let st = run(&e, "settle", None);
+        let g = &st["editorGroups"][0];
+        let t = rect(&g["tabs"][0]["rect"]);
+        let s = rect(&g["strip"]);
+        let (x, y) = (t[0] + t[2] / 2.0, s[1] + s[3] - 1.0);
+        let shot = e.root.join("t.png");
+        run(&e, &format!("settle\nassert-pixel {x} {y} {want}"), Some(&shot));
+    }
+}
+
 #[test]
 fn the_terminal_find_bar_is_a_popup_with_its_shadow() {
     let e = env(None);
