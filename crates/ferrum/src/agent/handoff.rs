@@ -305,8 +305,39 @@ fn current_text(wb: &Workbench, path: &Path) -> Option<String> {
     }
 }
 
-/// "Continue in New Session".
-pub fn continue_new(wb: &mut Workbench, cx: &mut Cx) {
+/// "Continue in New Session": the new chat's agent follows the new-chat rule (one agent
+/// available: that one; two or more: the inline choice, the last one chosen preselected;
+/// none: the chat's own agent, whose setup then shows). `{"agent": id}` names it directly.
+/// The document is plain Markdown with its Facts and Notes fenced, so any agent can take
+/// it (Claude Code to Codex and back).
+pub fn continue_new(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    let Some(Job { conn, stage: Stage::Review { .. }, .. }) = wb.agent.handoff.job.clone() else {
+        wb.notify(Level::Info, "There is no handoff document to continue from.");
+        return;
+    };
+    if let Some(a) = args.get("agent").and_then(Value::as_str).filter(|a| wb.agent.entry(a).is_some()) {
+        return continue_with(wb, cx, a);
+    }
+    let avail = super::available_agents(wb);
+    match avail.len() {
+        0 => continue_with(wb, cx, &conn),
+        1 => continue_with(wb, cx, &avail[0]),
+        _ => {
+            let pre = wb.agent.last_choice.clone().filter(|c| avail.contains(c)).or_else(|| Some(conn.clone()).filter(|c| avail.contains(c))).unwrap_or_else(|| avail[0].clone());
+            wb.agent.last_choice = Some(pre);
+            wb.agent.choice = Some(super::ChoicePurpose::Handoff);
+            wb.aux.visible = true;
+            if let Some(i) = wb.aux.index_of(super::VIEW_ID) {
+                wb.aux.active = i;
+            }
+            wb.agent.chat_dirty = true;
+            cx.request_redraw();
+        }
+    }
+}
+
+/// Continue the reviewed handoff in a new chat with `agent`.
+pub fn continue_with(wb: &mut Workbench, cx: &mut Cx, agent: &str) {
     let Some(Job { conn, session, stage: Stage::Review { path }, .. }) = wb.agent.handoff.job.clone() else {
         wb.notify(Level::Info, "There is no handoff document to continue from.");
         return;
@@ -325,8 +356,9 @@ pub fn continue_new(wb: &mut Workbench, cx: &mut Cx) {
     wb.agent.handoff.handed.insert(extras_key(&conn, &session), Handed { at: at.clone(), doc: path.clone() });
     wb.agent.handoff.job = None;
     push_extra(wb, &conn, Extra::Notice(format!("Handed off at {at}: this chat is read-only now; the new chat continues from the document.")));
-    wb.agent.selected = conn.clone();
-    super::new_chat(wb, cx);
+    wb.agent.choice = None;
+    wb.agent.selected = agent.to_string();
+    super::new_chat_for_selected(wb, cx);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "handoff.md".into());
     let block = json!({"type": "resource", "resource": {"uri": format!("ferrum-handoff:{name}"), "mimeType": "text/markdown", "text": text}});
     if let Err(e) = super::submit(wb, hf::CONTINUE_TEXT, vec![block]) {
@@ -477,7 +509,7 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("Chat"),
     );
-    c.register(Command::new("workbench.action.chat.continueHandoff", "Continue in New Session", |wb, cx, _| continue_new(wb, cx)).category("Chat"));
+    c.register(Command::new("workbench.action.chat.continueHandoff", "Continue in New Session", continue_new).category("Chat"));
     c.register(Command::new("workbench.action.chat.saveHandoff", "Save Handoff to Project...", |wb, cx, a| {
         save_to_project(wb, a);
         finish_save(wb, cx);

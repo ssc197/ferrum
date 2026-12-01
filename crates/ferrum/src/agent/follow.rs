@@ -27,7 +27,7 @@ use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 use serde_json::{Value, json};
 
 use crate::docs::Document;
-use crate::editor::ext::{EditorExtension, GutterDecoration, GutterLane, GutterMark, InlineDecoration, InlineStyle};
+use crate::editor::ext::{EditorExtension, GutterDecoration, GutterLane, GutterMark, InlineDecoration, InlineStyle, LineDecoration, LineTag};
 use crate::editor::{EditorView, ViewId};
 use crate::host::HostPath;
 use crate::tabs::{EditorGroup, Tab};
@@ -133,6 +133,13 @@ pub struct Decor {
     /// `ferrum.agent.readMark` / `.writeMark` of the current theme ([`set_colors`]).
     pub read_mark: Color,
     pub write_mark: Color,
+    /// The "is editing" line style: tint, left bar, tag colours.
+    pub editing_bg: Color,
+    pub editing_border: Color,
+    pub tag_fg: Color,
+    pub tag_bg: Color,
+    /// The running agent's name (the tag reads "<name> is editing").
+    pub agent_name: String,
 }
 
 /// Take the agent mark colours from the current theme (start-up and every theme change).
@@ -140,6 +147,11 @@ pub fn set_colors(wb: &Workbench) {
     let mut d = wb.agent.decor.borrow_mut();
     d.read_mark = wb.theme.agent_read_mark;
     d.write_mark = wb.theme.agent_write_mark;
+    d.editing_bg = wb.theme.agent_editing_bg;
+    d.editing_border = wb.theme.agent_editing_border;
+    // accent tag text (#F0A27C in Forge) on `ferrum.tag.accentBackground`
+    d.tag_fg = wb.theme.get("ferrum.tag.accentForeground", wb.theme.get("textLink.activeForeground", wb.theme.link_fg));
+    d.tag_bg = wb.theme.tag_accent_bg;
 }
 
 /// The selected agent's current (running or last) chat turn.
@@ -388,8 +400,10 @@ fn refresh_decor_now(wb: &mut Workbench) {
     let Some((id, turn, running)) = current_turn(wb) else { return };
     let Some(rt) = wb.agent.rt(&id) else { return };
     let pres = ferrum_agent::presence::presence(rt.activity(), turn);
+    let name = wb.agent.display_name(&id);
     let mut d = wb.agent.decor.borrow_mut();
     d.active = running;
+    d.agent_name = name;
     d.files.clear();
     for (p, f) in pres {
         let ranges = |m: &ferrum_agent::presence::LineMap| -> Vec<Range<u32>> { m.ranges.clone() };
@@ -476,8 +490,27 @@ impl EditorExtension for AgentDecorations {
         if e < range.start || a > range.end {
             return;
         }
-        let c = if *doing == Doing::Writing { d.write_mark } else { d.read_mark };
-        out.push(InlineDecoration { range: a..e.max(a + 1).min(b.len_bytes()), style: InlineStyle::Background(c.with_alpha(0.13)) });
+        // the lines being written are decorated whole (`lines`); reading keeps its tint
+        if *doing == Doing::Writing {
+            return;
+        }
+        out.push(InlineDecoration { range: a..e.max(a + 1).min(b.len_bytes()), style: InlineStyle::Background(d.read_mark.with_alpha(0.13)) });
+    }
+
+    /// The lines the running agent is writing: tint, left bar, and "<Agent> is editing"
+    /// after the first of them. Static: no pulse, no timer.
+    fn lines(&self, doc: &Document, rows: Range<u32>, out: &mut Vec<LineDecoration>) {
+        let d = self.decor.borrow();
+        let Some((p, lines, Doing::Writing)) = &d.loc else { return };
+        if !d.active || super::hostfs::doc_path(doc).as_deref() != Some(p.as_path()) {
+            return;
+        }
+        let max = doc.buffer.max_row();
+        let (first, end) = (lines.start.min(max), lines.end.max(lines.start + 1).min(max + 1));
+        for row in first.max(rows.start)..end.min(rows.end) {
+            let tag = (row == first).then(|| LineTag { text: format!("{} is editing", d.agent_name), fg: d.tag_fg, bg: d.tag_bg });
+            out.push(LineDecoration { row, background: d.editing_bg, bar: d.editing_border, tag });
+        }
     }
 }
 
@@ -574,20 +607,23 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
             });
             format!("Following {name}{}", doing.map(|d| format!(" \u{2014} {d}")).unwrap_or_default())
         };
-        let l = cx.text().shape(&text, FontId::UI, m.ui_small, th.fg);
-        let resume_w = if paused { cx.text().shape("Resume", FontId::UI, m.ui_small, th.button_fg).width() + m.px(22.0) } else { 0.0 };
-        let bw = (l.width() + m.px(16.0) + resume_w).min(body.w - m.px(24.0));
-        let bar = Rect::new(body.right() - bw - m.px(20.0), body.y + m.px(4.0), bw, h);
-        scene.shadow_rounded(bar, 4.0, 6.0, th.shadow);
-        scene.fill_rounded(bar, 4.0, th.get("editorWidget.background", th.widget_bg));
-        scene.border(bar, 1.0, 4.0, th.widget_border);
-        scene.draw_text_line(&l, Point::new(bar.x + m.px(8.0), bar.y), h);
+        // Forge: a raised bar with the popup outline; Resume is a
+        // secondary button (the editor's one accent is its caret)
+        let fs = m.px(12.0);
+        let l = cx.text().shape(&text, FontId::UI, fs, th.text_strong);
+        let resume_w = if paused { cx.text().shape("Resume", FontId::UI, fs, th.button_secondary_fg).width() + m.px(26.0) } else { 0.0 };
+        let bw = (l.width() + m.px(20.0) + resume_w).min(body.w - m.px(24.0));
+        let bar = Rect::new(body.right() - bw - m.px(20.0), body.y + m.px(6.0), bw, h + m.px(4.0));
+        scene.shadow(bar.translate(Point::new(0.0, m.px(4.0))).inset(m.px(2.0)), m.px(12.0), th.shadow);
+        scene.fill_rounded(bar, m.px(8.0), th.surface_raised);
+        scene.border(bar, 1.0, m.px(8.0), th.popup_border);
+        scene.draw_text_line(&l, Point::new(bar.x + m.px(10.0), bar.y), bar.h);
         wb.agent.follow.resume_rect = None;
         if paused {
-            let rl = cx.text().shape("Resume", FontId::UI, m.ui_small, th.button_fg);
-            let rr = Rect::new(bar.x + m.px(16.0) + l.width(), bar.y + m.px(3.0), rl.width() + m.px(14.0), h - m.px(6.0));
-            scene.fill_rounded(rr, 2.0, th.button_bg);
-            scene.draw_text_line(&rl, Point::new(rr.x + m.px(7.0), rr.y), rr.h);
+            let rl = cx.text().shape("Resume", FontId::UI, fs, th.button_secondary_fg);
+            let rr = Rect::new(bar.x + m.px(20.0) + l.width(), bar.y + m.px(3.0), rl.width() + m.px(16.0), bar.h - m.px(6.0));
+            scene.fill_rounded(rr, m.px(6.0), th.button_secondary_bg);
+            scene.draw_text_line(&rl, Point::new(rr.x + m.px(8.0), rr.y), rr.h);
             wb.agent.follow.resume_rect = Some(rr);
         }
         scene.pop_layer();

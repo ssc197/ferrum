@@ -6,7 +6,7 @@
 
 use super::ext::{
     EditorExtension, GutterDecoration, GutterLane, GutterMark, InlineDecoration, InlineStyle,
-    OverviewMark,
+    LineDecoration, OverviewMark,
 };
 use super::fold::FoldRange;
 use super::layout::{LONG_LINE, LayoutParams, LineLayout, Seg, layout_line};
@@ -396,9 +396,11 @@ pub fn paint_editor(
     };
     let mut gutter_decos: Vec<GutterDecoration> = Vec::new();
     let mut inline_decos: Vec<InlineDecoration> = Vec::new();
+    let mut line_decos: Vec<LineDecoration> = Vec::new();
     for e in inp.exts {
         e.gutter(doc, rows32.clone(), &mut gutter_decos);
         e.inline(doc, vis_bytes.clone(), &mut inline_decos);
+        e.lines(doc, rows32.clone(), &mut line_decos);
     }
 
     // ---- backgrounds (clipped to the text area)
@@ -423,6 +425,15 @@ pub fn paint_editor(
                 }
                 last = r;
             }
+        }
+    }
+    // Whole-line decorations (an agent editing them): the tint over the text area's width
+    // and a 2 px bar at its left edge, on every visual row of the line.
+    for d in line_decos.iter().filter(|d| rows32.contains(&d.row)) {
+        for l in segs_of(d.row) {
+            let y = y_of(l.vrow);
+            scene.fill_rect(Rect::new(text.x, y, text.w, lh), d.background);
+            scene.fill_rect(Rect::new(text.x, y, m.px(2.0), lh), d.bar);
         }
     }
     // Folded lines: VS Code's `editor.foldingHighlight` background on the header line.
@@ -640,6 +651,26 @@ pub fn paint_editor(
             }
             view.fold_markers.push((Rect::new(x, y, w, lh), l.row));
         }
+    }
+    // Line tags: 14 px after the end of the line's last visual row, or right-aligned in the
+    // text area when the line is too long for the tag.
+    view.line_tags.clear();
+    for d in &line_decos {
+        let Some(tag) = &d.tag else { continue };
+        let Some(l) = lines.iter().rfind(|l| l.row == d.row) else { continue };
+        let fs = m.px(11.0);
+        let t = cx.text().shape(&tag.text, crate::workbench::UI_MEDIUM, fs, tag.fg);
+        let (pw, ph) = (t.width() + m.px(12.0), m.px(16.0).min(lh));
+        let end = x0 + if l.wrapped { l.win_x + l.shaped.width() } else { l.end_x() };
+        let mut x = end + m.px(14.0);
+        if x + pw > text.right() - m.px(4.0) {
+            x = (text.right() - m.px(4.0) - pw).max(text.x);
+        }
+        let y = y_of(l.vrow) + ((lh - ph) * 0.5).round();
+        let r = Rect::new(x.round(), y, pw, ph);
+        scene.fill_rounded(r, m.px(4.0), tag.bg);
+        scene.draw_text_line(&t, Point::new(r.x + m.px(6.0), r.y), r.h);
+        view.line_tags.push((r, d.row, tag.text.clone()));
     }
     let lines = &view.lines;
     // Whitespace inside selections (editor.renderWhitespace = selection).

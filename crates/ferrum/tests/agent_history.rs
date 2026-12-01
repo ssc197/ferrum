@@ -303,6 +303,46 @@ fn codex_threads_are_listed_read_and_resumed() {
     assert!(log.lines().any(|l| l.contains("\"thread/list\"")));
 }
 
+/// Every status line of a chat names the chat's own agent. A Codex chat,
+/// with Claude Code installed too and the default: a new Codex chat (Select Agent) names
+/// Codex in its placeholder and pending status; resumed from the history while a Claude
+/// chat was on screen, the placeholder names Codex.
+#[test]
+fn a_resumed_codex_chat_names_codex_everywhere() {
+    let e = env_codex();
+    let bin = e.root.join("bin");
+    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "claude here"}]]}).to_string()).unwrap();
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    settings["ferrum.agent.defaultAgent"] = json!("claude-code");
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\nsettle\n{}\
+         cmd workbench.action.chat.selectAgent\nwait 200\ntype Codex\nwait 200\nkey enter\nsettle\n{}\
+         cmd workbench.action.chat.submit {{\"text\": \"hi\"}}\nwait-for 15000 /chat/pendingStatus contains \"Codex\"\n{}{}\
+         cmd workbench.action.chat.selectAgent\nwait 200\ntype Claude\nwait 200\nkey enter\nsettle\n\
+         {SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"019a0000-0000-7000-8000-0000000000aa\"\nsettle\n{}",
+        dump(&e, "start.json"),
+        dump(&e, "new.json"),
+        dump(&e, "pending.json"),
+        turn_done(0),
+        pick("Codex old"),
+        dump(&e, "resumed.json"),
+    );
+    let (code, out) = run_home(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "start.json")["chat"]["agent"], "claude-code");
+    let r = state(&e, "resumed.json");
+    assert_eq!(r["chat"]["agent"], "codex", "{}", r["chat"]);
+    assert!(r["chat"]["composer"]["placeholder"].as_str().unwrap_or("").contains("Message Codex"), "{}", r["chat"]["composer"]);
+    let n = state(&e, "new.json");
+    assert_eq!(n["chat"]["agent"], "codex", "Select Agent opens a new chat with Codex: {}", n["chat"]);
+    assert!(n["chat"]["composer"]["placeholder"].as_str().unwrap_or("").contains("Codex"));
+    let pnd = state(&e, "pending.json");
+    let status = pnd["chat"]["pendingStatus"].as_str().unwrap_or("");
+    assert!(status.contains("Codex") && !status.contains("Claude"), "{status}");
+}
+
 /// A WSL window: Claude Code's store of the DISTRIBUTION (the server's HOME), read by the
 /// Ferrum server (`AgentHistory`); picking a chat shows it.
 #[test]

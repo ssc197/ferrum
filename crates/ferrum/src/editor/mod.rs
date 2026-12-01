@@ -107,6 +107,8 @@ pub struct EditorView {
     pub gutter_hover: bool,
     /// Folded-line placeholders (`⋯`) of the last paint: rect and fold header line.
     pub fold_markers: Vec<(Rect, u32)>,
+    /// Line tags of the last paint ("Claude is editing"): rect, line (0-based), text.
+    pub line_tags: Vec<(Rect, u32, String)>,
     /// A visible note while wrapping is incomplete ("Wrapping lines… 40%").
     pub wrap_note: Option<String>,
     pub minimap: minimap::Minimap,
@@ -138,6 +140,7 @@ impl EditorView {
             end_affinity: None,
             gutter_hover: false,
             fold_markers: Vec::new(),
+            line_tags: Vec::new(),
             wrap_note: None,
             minimap: minimap::Minimap::default(),
         }

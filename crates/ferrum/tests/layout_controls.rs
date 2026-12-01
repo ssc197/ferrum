@@ -180,18 +180,21 @@ fn tooltips_name_the_toggles_with_their_keys_and_hover_marks_one_button() {
 }
 
 #[test]
-fn the_chats_hide_button_closes_it_with_its_tooltip() {
+fn the_chats_more_menu_hides_it() {
     let e = env(true, "claude", json!([]));
     // the chat's Hide button: where the chat view last painted it (its `acts` in dump-state)
     let (code, out) = window(&e, &format!("settle\ncmd workbench.action.chat.open\nsettle\n{}", dump(&e, "open.json")), Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
     let acts = state(&e, "open.json")["agent"]["view"]["acts"].clone();
-    let hide = acts.as_array().unwrap().iter().find(|a| a["act"] == "Hide").unwrap_or_else(|| panic!("no Hide act: {acts}"))["rect"].clone();
-    let (x, y) = (hide[0].as_f64().unwrap() + hide[2].as_f64().unwrap() / 2.0, hide[1].as_f64().unwrap() + hide[3].as_f64().unwrap() / 2.0);
-    let s = format!("settle\nassert-state /auxVisible true\nmove 640 400\nmove {x} {y}\nwait 700\n{}click {x} {y}\nsettle\n{}", dump(&e, "tip.json"), dump(&e, "hidden.json"));
+    // Forge: Hide moved into the header's ··· menu, its last entry
+    let more = acts.as_array().unwrap().iter().find(|a| a["act"] == "More").unwrap_or_else(|| panic!("no More act: {acts}"))["rect"].clone();
+    let (x, y) = (more[0].as_f64().unwrap() + more[2].as_f64().unwrap() / 2.0, more[1].as_f64().unwrap() + more[3].as_f64().unwrap() / 2.0);
+    let s = format!("settle\nassert-state /auxVisible true\nmove 640 400\nmove {x} {y}\nwait 700\n{}click {x} {y}\nsettle\n{}key up\nkey enter\nsettle\n{}", dump(&e, "tip.json"), dump(&e, "menu.json"), dump(&e, "hidden.json"));
     let (code, out) = window(&e, &s, Some(&e.ws), None);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "tip.json")["tooltip"]["shown"], "Hide Secondary Side Bar (Ctrl+Alt+B)");
+    assert_eq!(state(&e, "tip.json")["tooltip"]["shown"], "More Actions...");
+    let menu = state(&e, "menu.json")["contextMenu"].clone();
+    assert_eq!(menu.as_array().and_then(|m| m.last()).cloned(), Some(json!("Hide Chat")), "{menu}");
     let h = state(&e, "hidden.json");
     assert_eq!(h["auxVisible"], false);
     assert_eq!(h["focus"], "editor");

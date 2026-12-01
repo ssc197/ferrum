@@ -303,9 +303,10 @@ fn chat_is_keyboard_operable_and_the_status_item_follows_the_agent() {
     let turns = json!([[{"permission": {"tool_id": "t1", "tool_call": {"kind": "edit", "title": "Edit a.txt"}, "stop_if_rejected": true}}]]);
     let e = env(true, "claude", turns);
     let s = format!(
-        "{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}key escape\n{}key tab\nkey tab\nkey tab\nkey enter\n{}",
+        "{OPEN}{SUBMIT}wait-for 15000 /agent/cards >= 1\n{}key escape\n{}key tab\nkey tab\nkey tab\nkey tab\nkey enter\n{}key enter\n{}",
         dump(&e, "waiting.json"),
         dump(&e, "stopped.json"),
+        dump(&e, "menu.json"),
         dump(&e, "keys.json")
     );
     let (code, out) = run(&e, &s, &[&p(&e.ws)]);
@@ -314,7 +315,12 @@ fn chat_is_keyboard_operable_and_the_status_item_follows_the_agent() {
     assert_eq!(w["statusById"]["status.agent"], "Fake Agent (Manual): waiting for you", "{}", w["statusById"]);
     let st = state(&e, "stopped.json");
     assert!(st["agent"]["cards"][0]["answer"].as_str().unwrap().contains("Cancelled"), "Escape stops the turn and withdraws the request: {}", st["agent"]["cards"]);
+    // Tab walks the header (Review, History, New Chat, ···); Enter on ··· opens its menu
+    // with Follow Agent selected, Enter toggles following
+    let mn = state(&e, "menu.json");
+    assert_eq!(mn["agent"]["view"]["focus"], "More", "{}", mn["agent"]["view"]["focus"]);
+    assert_eq!(mn["contextMenu"][0], "Follow Agent", "{}", mn["contextMenu"]);
+    assert_eq!(mn["contextMenuSelected"], 0);
     let k = state(&e, "keys.json");
-    assert_eq!(k["agent"]["view"]["focus"], "Follow", "{}", k["agent"]["view"]["focus"]);
-    assert_eq!(k["agent"]["follow"]["mode"], "Side", "Enter on the focused Follow action toggles following");
+    assert_eq!(k["agent"]["follow"]["mode"], "Side", "Enter on Follow Agent toggles following");
 }
