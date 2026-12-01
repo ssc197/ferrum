@@ -2296,7 +2296,7 @@ fn leave_then_resume_needs_a_new_approval() {
     let again = raw_dial(&l, "Host", Some(token));
     let hr = h.finish();
     check(&hr, "host");
-    let err = again.err().expect("a guest that left must not be admitted again without the host");
+    let err = again.expect_err("a guest that left must not be admitted again without the host");
     assert!(err.contains("did not accept"), "{err}");
 }
 
