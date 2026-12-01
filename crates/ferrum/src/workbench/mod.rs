@@ -883,6 +883,34 @@ impl Workbench {
             })
             .test_only(),
         );
+    // Scripted tests: a notification with `level`, `message`, button `actions` (labels; the
+        // buttons run nothing) and `sticky`.
+            self.commands.register(
+            crate::commands::Command::new("workbench.test.notify", "Test: Notify", |wb, _, args| {
+                let level = match args.get("level").and_then(Value::as_str) {
+                    Some("error") => crate::notify::Level::Error,
+                    Some("warning") => crate::notify::Level::Warning,
+                    _ => crate::notify::Level::Info,
+                };
+                let msg = args.get("message").and_then(Value::as_str).unwrap_or("");
+                let actions: Vec<crate::notify::ToastAction> = args
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|l| crate::notify::ToastAction::new(l, "noop", Value::Null))
+                    .collect();
+                let sticky = args.get("sticky").and_then(Value::as_bool).unwrap_or(false);
+                if actions.is_empty() && !sticky {
+                    wb.notify(level, msg);
+                } else {
+                    let key = format!("test.notify.{}", wb.toasts.list.len() + wb.toasts.hidden_count());
+                    wb.toasts.push_keyed(&key, level, msg, actions, sticky);
+                }
+            })
+            .test_only(),
+        );
         // Scripted tests only: `{"us": 0}` sets the minimap's frame budget (its pause path).
         self.commands.register(
             crate::commands::Command::new("workbench.test.minimapBudget", "Minimap Budget (test)", |wb, _, a| {
