@@ -1348,3 +1348,60 @@ fn tooltips_and_explorer_polish_in_a_remote_window() {
     let rows = r.state["sidebarViews"][0]["state"]["rows"].as_array().expect("rows");
     assert!(rows.iter().any(|x| x["twistie"].is_array()) && rows.iter().all(|x| x["icon"].is_array()), "{rows:?}");
 }
+
+// ------------------------------------------------- Ctrl+click without a server, remotely
+
+/// Opens `web/app.ts` with Quick Open in the remote window.
+const OPEN_APP: &str = "wait-for 10000 /remote/tree contains \"src/\"\ncmd workbench.action.quickOpen\ntype app.ts\nwait-for 10000 /quickInput/items contains \"app.ts\"\nkey enter\nwait-for 10000 /active/path contains \"app.ts\"\nsettle";
+
+fn click_files(e: &Env) {
+    std::fs::create_dir_all(e.ws.join("web/lib")).unwrap();
+    std::fs::write(e.ws.join("web/app.ts"), "import { util } from './util';\nhelper();\n").unwrap();
+    std::fs::write(e.ws.join("web/util.ts"), "export const util = 1;\n").unwrap();
+    std::fs::write(e.ws.join("web/lib/help.ts"), "export function helper() {}\n").unwrap();
+}
+
+/// The window point of (1-based line, column + 0.5) in the active editor of `r`.
+fn point(r: &Run, line: u32, col: u32) -> (f64, f64) {
+    let d = &r.state["active"]["display"];
+    let (tx, ty) = (d["text"][0].as_f64().unwrap(), d["text"][1].as_f64().unwrap());
+    let (lh, adv) = (d["lineH"].as_f64().unwrap(), d["adv"].as_f64().unwrap());
+    (tx + (col as f64 - 0.5) * adv, ty + (line as f64 - 0.5) * lh)
+}
+
+/// Restricted Mode (no language server): Ctrl+click on an import opens the file and on a
+/// call finds its definition in another file of the folder, both resolved on the remote host
+/// with a bounded number of batched `PathProbe` requests from a worker thread.
+#[test]
+fn ctrl_click_resolves_imports_and_definitions_in_a_remote_window() {
+    let e = env();
+    record_remote_trust(&e, false);
+    click_files(&e);
+    let r = run(&e, OPEN_APP);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let (ix, iy) = point(&r, 1, 25);
+    let (hx, hy) = point(&r, 2, 3);
+    let script = format!(
+        "{OPEN_APP}\nctrlclick {ix} {iy}\nwait-for 10000 /active/path contains \"util.ts\"\nkey ctrl+alt+-\nwait-for 10000 /active/path contains \"app.ts\"\nsettle\n\
+         ctrlclick {hx} {hy}\nwait-for 10000 /active/path contains \"help.ts\"\nwait-for 5000 /active/cursors/0/col == 17"
+    );
+    let r = run(&e, &script);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["lsp"]);
+    let n = r.state["lsp"]["clickRequests"].as_u64().unwrap_or(999);
+    assert!((1..=64).contains(&n), "remote requests of the last click: {n}");
+}
+
+/// A server without `path-probe` (an older build): no remote resolution, and the click
+/// says so instead of failing silently.
+#[test]
+fn ctrl_click_on_an_older_server_says_no_definition() {
+    let e = env();
+    record_remote_trust(&e, false);
+    click_files(&e);
+    let r = run(&e, OPEN_APP);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let (ix, iy) = point(&r, 1, 25);
+    let script = format!("{OPEN_APP}\nctrlclick {ix} {iy}\nwait-for 10000 /status contains \"No definition found for 'util'\"");
+    let r = run_full(&e, &script, &[], None, &[("FERRUM_SERVER_WITHOUT_CAPS", "path-probe")], true);
+    assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["status"]);
+}
