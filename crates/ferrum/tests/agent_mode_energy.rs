@@ -108,7 +108,8 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
         let cpu = n(&b, "/process/cpuMs") - n(&a, "/process/cpuMs");
         let rss = n(&b, "/process/rssKb");
         eprintln!(
-            "{mode}: UI process CPU during the turn {cpu} ms, RSS after {:.1} MB, threads after {} {:?}, children {:?}",
+            "{mode}: UI process CPU during the turn {cpu} ms, chat frames {}, RSS after {:.1} MB, threads after {} {:?}, children {:?}",
+            n(&b, "/agent/chatFrames") - n(&a, "/agent/chatFrames"),
             rss as f64 / 1024.0,
             n(&b, "/process/threads"),
             b["process"]["threadNames"],
