@@ -85,3 +85,34 @@ fn memory_of_typical_sessions() {
     measure("small + agent turn", &small, turn.clone(), &chat);
     measure("large + agent turn", &large, turn, &chat);
 }
+
+/// A document not painted recently gives up its syntax tree and parser thread (only the
+/// painted documents and the `KEEP_RECENT` (4) painted last keep one); shown again, it is
+/// parsed again and its colours come back.
+#[test]
+fn documents_not_shown_release_their_syntax_tree_and_get_it_back_when_shown() {
+    let e = env(true, "claude", json!([]));
+    let files: Vec<PathBuf> = (0..7).map(|i| e.ws.join(format!("a{i}.rs"))).collect();
+    for f in &files {
+        std::fs::write(f, "fn main() {\n    let x = \"text\";\n    println!(\"{x}\");\n}\n").unwrap();
+    }
+    let mut s = String::from("settle\n");
+    for f in &files {
+        s.push_str(&format!("cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 15000 /active/loaded == true\nsettle\n", f.display()));
+    }
+    s.push_str(&dump(&e, "a.json"));
+    let first = files[0].display();
+    s.push_str(&format!("cmd workbench.test.open {{\"path\": \"{first}\"}}\nwait-for 15000 /active/path == \"{first}\"\nsettle\nwait-for 15000 /active/hl/lines >= 3\n"));
+    s.push_str(&dump(&e, "b.json"));
+    let (code, out) = run_local(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    let svc = |v: &Value, k: &str| v["agentMode"]["services"][k].as_u64().unwrap_or_else(|| panic!("{k}: {}", v["agentMode"]["services"]));
+    assert_eq!(svc(&a, "syntaxThreads"), 5, "the shown document and the 4 shown last keep a tree");
+    assert_eq!(svc(&a, "syntaxParked"), 2, "the two shown first gave theirs up");
+    assert_eq!(a["active"]["hl"]["live"], true);
+    assert_eq!(b["active"]["hl"]["live"], true, "shown again: parsed again: {}", b["active"]["hl"]);
+    assert_eq!(b["active"]["hl"]["parked"], false);
+    assert!(b["active"]["hl"]["lines"].as_u64().unwrap() >= 3, "its colours are back: {}", b["active"]["hl"]);
+    assert_eq!(svc(&b, "syntaxThreads"), 5);
+}

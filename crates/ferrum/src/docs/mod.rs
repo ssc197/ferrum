@@ -270,6 +270,11 @@ impl Document {
         self.hl.generation
     }
 
+    /// Cached lines that have at least one highlight span (tests).
+    pub fn highlighted_lines(&self) -> usize {
+        self.hl.lines.values().filter(|s| !s.is_empty()).count()
+    }
+
     /// Cached highlight spans for `row`.
     pub fn line_spans(&self, row: u32) -> Option<&LineSpans> {
         self.hl.lines.get(&row)
