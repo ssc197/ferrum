@@ -230,6 +230,11 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+alt+e", "ferrum.mode.agent", "!ferrumAgentMode"),
     ("ctrl+l", "workbench.action.chat.newChat", "chatFocus"),
     ("ctrl+i", "inlineChat.start", "editorFocus && inlineChatHasProvider && !editorReadonly && !inlineChatVisible"),
+    // ---- Agent Mode's chat list
+    ("ctrl+n", "ferrum.agentMode.newChat", "ferrumAgentMode"),
+    ("ctrl+shift+n", "ferrum.agentMode.newChatNoProject", "ferrumAgentMode"),
+    ("ctrl+tab", "ferrum.agentMode.nextChat", "ferrumAgentMode"),
+    ("ctrl+shift+tab", "ferrum.agentMode.previousChat", "ferrumAgentMode"),
 ];
 
 /// VS Code's Windows keymap where it differs from the Linux one (added after

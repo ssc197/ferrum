@@ -72,6 +72,9 @@ impl Workbench {
                     crate::agent::welcome::window_focused(self);
                     // Re-reads of changed files that failed are tried again.
                     self.window_focused_files(cx);
+                    if self.mode == crate::agent_mode::WindowMode::Agent {
+                        crate::agent_mode::nav::window_focused(self);
+                    }
                 }
                 if *f && let Some(m) = self.modal.as_mut() {
                     // The click that brings the window back (or the key typed right after)
@@ -519,6 +522,7 @@ impl Workbench {
                     cx.request_redraw();
                 }
             }
+            Focus::Sidebar if self.mode == crate::agent_mode::WindowMode::Agent => crate::agent_mode::nav::key(self, ev, cx),
             Focus::Sidebar => {
                 let i = self.sidebar.active;
                 let rect = self.layout.sidebar_content;
@@ -765,9 +769,9 @@ impl Workbench {
     // ------------------------------------------------------------------ mouse
 
     fn set_focus(&mut self, f: Focus, cx: &mut Cx) {
-        // Agent Mode: the editor, side bar and panel are not on screen; the chat keeps the
-        // keyboard.
-        let f = if self.mode == crate::agent_mode::WindowMode::Agent { Focus::Aux } else { f };
+        // Agent Mode: the editor and panel are not on screen; the chat keeps the keyboard,
+        // the side bar's place is the navigation.
+        let f = if self.mode == crate::agent_mode::WindowMode::Agent && f != Focus::Sidebar { Focus::Aux } else { f };
         if self.focus == f {
             return;
         }
@@ -797,6 +801,11 @@ impl Workbench {
 
     /// Focus the side bar (shows it if hidden).
     pub fn focus_sidebar(&mut self, cx: &mut Cx) {
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            self.am.nav.visible = true;
+            self.set_focus(Focus::Sidebar, cx);
+            return;
+        }
         self.sidebar.visible = true;
         self.set_focus(Focus::Sidebar, cx);
     }
@@ -941,6 +950,7 @@ impl Workbench {
                 match self.hits.hit(pos) {
                     Some(h @ (Hit::SidebarSash | Hit::AuxSash | Hit::PanelSash | Hit::GroupSash(_))) => {
                         let start_size = match h {
+                            Hit::SidebarSash if self.mode == crate::agent_mode::WindowMode::Agent => self.layout.sidebar.w,
                             Hit::SidebarSash => self.sidebar.size,
                             Hit::AuxSash => self.layout.aux.w,
                             Hit::PanelSash => self.panel.size,
@@ -1120,6 +1130,9 @@ impl Workbench {
             }
             Event::MouseUp { pos, .. } => {
                 let drag = self.drag.take();
+                if matches!(drag, Some(WbDrag::Sash { hit: Hit::SidebarSash, .. })) && self.mode == crate::agent_mode::WindowMode::Agent {
+                    crate::agent_mode::nav::save_state(self);
+                }
                 if let Some(WbDrag::Tab { group, index, moved, .. }) = drag
                     && moved
                 {
@@ -1243,7 +1256,12 @@ impl Workbench {
 
     fn route_to_views(&mut self, ev: &Event, pos: Point, cx: &mut Cx) {
         let l = self.layout.clone();
-        if l.sidebar_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.sidebar.w > 0.0) {
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            // the navigation takes the side bar's place
+            if l.sidebar.contains(pos) || matches!(ev, Event::MouseUp { .. } | Event::MouseMove { .. }) {
+                crate::agent_mode::nav::pointer(self, ev, cx);
+            }
+        } else if l.sidebar_content.contains(pos) || (matches!(ev, Event::MouseUp { .. }) && l.sidebar.w > 0.0) {
             let i = self.sidebar.active;
             super::views::with_sidebar(self, i, |v, wb| v.event(wb, ev, cx, l.sidebar_content));
         }
@@ -1422,6 +1440,11 @@ impl Workbench {
         match self.drag {
             Some(WbDrag::Sash { hit, start, start_size }) => {
                 match hit {
+                    Hit::SidebarSash if self.mode == crate::agent_mode::WindowMode::Agent => {
+                        let px = (start_size + pos.x - start.x).max(0.0);
+                        let nav = crate::agent_mode::nav::WIDTH_MIN..=crate::agent_mode::nav::WIDTH_MAX;
+                        self.am.nav.width = (px / m.px(1.0)).round().clamp(*nav.start(), *nav.end());
+                    }
                     Hit::SidebarSash => {
                         self.sidebar.size = (start_size + pos.x - start.x).clamp(super::paint::SIDEBAR_MIN, (self.size.w - 300.0).max(super::paint::SIDEBAR_MIN))
                     }

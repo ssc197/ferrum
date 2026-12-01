@@ -89,3 +89,39 @@ pub fn sleep(wb: &mut Workbench, cx: &mut Cx) {
         wb.drop_doc(id);
     }
 }
+
+/// Agent Mode's light open of a local folder as the window's project:
+/// the agents of the previous folder stop, the trust decision and its prompt,
+/// dormant services, the user settings layer only. Documents stay as they are (none is on
+/// screen; a dirty one keeps its journal).
+pub fn open_project(wb: &mut Workbench, cx: &mut Cx, root: &std::path::Path) {
+    if wb.host.is_remote() {
+        wb.switch_host(cx, crate::host::ui::HostTarget::Local(Some(root.to_path_buf())));
+        return;
+    }
+    wb.open_folder_now(cx, root, false);
+}
+
+/// The window leaves its project (a new chat without a project): the agents stop, no
+/// folder, no workspace settings, no trust state.
+pub fn close_project(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.workspace.is_none() {
+        return;
+    }
+    if wb.host.is_remote() {
+        wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
+        return;
+    }
+    crate::lsp::stop_all(wb, "folder closed");
+    crate::agent::stop_all(wb, "folder closed");
+    wb.workspace = None;
+    wb.trust = Default::default();
+    crate::trust::set_open_folder(None);
+    wb.settings = crate::trust::load_settings(None, true);
+    if let Some(w) = &wb.watcher {
+        wb.settings.watch(w);
+    }
+    wb.apply_settings(cx);
+    wb.set_window_title(cx, None);
+    log::info!("agent mode: the project was closed for a chat without a project");
+}

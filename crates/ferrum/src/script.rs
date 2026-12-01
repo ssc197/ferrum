@@ -826,6 +826,14 @@ impl Runner {
                     self.pump(20);
                 }
             }
+            "bench-nav-search" => {
+                // bench-nav-search <n> <query>: Agent Mode's chat search over the index, one
+                // keystroke per run.
+                let mut it = rest.split_whitespace();
+                let n: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(50);
+                let q = it.next().unwrap_or("parser").to_string();
+                println!("{}", crate::agent_mode::nav::bench_search(&mut self.wb, n, &q));
+            }
             "bench-paint" => {
                 // bench-paint <n> [rebuild]: scene build time per frame (and GPU render when
                 // rendering is on). `rebuild` drops the terminal row caches before each frame.
@@ -1547,7 +1555,7 @@ impl Workbench {
         out["process"] = crate::agent_mode::dump_process(self);
         if self.mode == crate::agent_mode::WindowMode::Agent {
             let col = crate::agent_mode::layout::column(self, self.layout.aux_content);
-            out["layout"]["nav"] = rect_json(Rect::ZERO);
+            out["layout"]["nav"] = rect_json(self.layout.sidebar);
             out["layout"]["centre"] = rect_json(self.layout.aux);
             out["layout"]["pane"] = rect_json(Rect::ZERO);
             out["layout"]["column"] = rect_json(col);

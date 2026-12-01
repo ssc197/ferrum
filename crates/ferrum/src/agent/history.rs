@@ -97,6 +97,12 @@ pub struct History {
     pick_live: Option<u64>,
     pub reads: u64,
     pub resumed: u64,
+    /// Bumped on every change of the index (Agent Mode's chat list rebuilds on a change).
+    pub version: u64,
+    /// The index file's modification time when it was read, and after this window's last
+    /// write (written by the writer thread): another window's write differs from both.
+    loaded_mtime: Option<std::time::SystemTime>,
+    written_mtime: std::sync::Arc<std::sync::Mutex<Option<std::time::SystemTime>>>,
 }
 
 impl Default for History {
@@ -120,6 +126,9 @@ impl Default for History {
             pick_live: None,
             reads: 0,
             resumed: 0,
+            version: 0,
+            loaded_mtime: None,
+            written_mtime: Default::default(),
         }
     }
 }
@@ -128,7 +137,7 @@ impl Default for History {
 
 /// (index key, the folder on the agent's host): a local folder by its path, a remote one
 /// prefixed with the host (`WSL: Ubuntu:/home/u/p`).
-fn folder(wb: &Workbench) -> Option<(String, String)> {
+pub(crate) fn folder(wb: &Workbench) -> Option<(String, String)> {
     let root = super::root(wb)?;
     let path = root.to_string_lossy().into_owned();
     let key = if super::hostfs::folder_is_remote(wb) { format!("{}:{path}", wb.host.label()) } else { path.clone() };
@@ -139,8 +148,31 @@ fn index_path() -> PathBuf {
     crate::journal::state_dir().join("chat-history.json")
 }
 
-fn index(wb: &mut Workbench) -> &mut Index {
-    wb.agent.history.index.get_or_insert_with(|| Index::load(&index_path()))
+pub(crate) fn index(wb: &mut Workbench) -> &mut Index {
+    let hs = &mut wb.agent.history;
+    if hs.index.is_none() {
+        hs.loaded_mtime = std::fs::metadata(index_path()).and_then(|m| m.modified()).ok();
+        hs.version += 1;
+    }
+    hs.index.get_or_insert_with(|| Index::load(&index_path()))
+}
+
+/// The window gained the focus: another window may have written the index (its
+/// modification time is compared first; no watcher, no timer). Returns: re-read.
+pub fn reload_if_changed(wb: &mut Workbench) -> bool {
+    let hs = &mut wb.agent.history;
+    if hs.index.is_none() {
+        return false;
+    }
+    let Ok(m) = std::fs::metadata(index_path()).and_then(|m| m.modified()) else { return false };
+    let written = hs.written_mtime.lock().ok().and_then(|w| *w);
+    if Some(m) == hs.loaded_mtime || Some(m) == written {
+        return false;
+    }
+    hs.index = Some(Index::load(&index_path()));
+    hs.loaded_mtime = Some(m);
+    hs.version += 1;
+    true
 }
 
 /// Every agent of a chat in Ferrum's history (any folder): the agents a user from before the
@@ -156,12 +188,14 @@ pub fn agents_used(wb: &mut Workbench) -> Vec<String> {
 }
 
 /// Write the index on the writer thread (blocked on its queue when idle).
-fn save(wb: &mut Workbench) {
+pub(crate) fn save(wb: &mut Workbench) {
     let Some(ix) = wb.agent.history.index.as_ref() else { return };
     let text = ix.to_json().to_string();
     let hs = &mut wb.agent.history;
+    hs.version += 1;
     if hs.writer.is_none() {
         let (tx, rx) = unbounded::<(PathBuf, String)>();
+        let written = hs.written_mtime.clone();
         let spawned = std::thread::Builder::new().name("ferrum-agent-history".into()).spawn(move || {
             while let Ok((p, t)) = rx.recv() {
                 // only the newest of what is queued
@@ -171,6 +205,9 @@ fn save(wb: &mut Workbench) {
                 }
                 if let Err(e) = ferrum_agent::routines::store::write_private(&p, &t) {
                     log::warn!("chat history: the index could not be written: {e}");
+                }
+                if let (Ok(m), Ok(mut w)) = (std::fs::metadata(&p).and_then(|m| m.modified()), written.lock()) {
+                    *w = Some(m);
                 }
             }
         });
@@ -307,7 +344,7 @@ fn gather_done(wb: &mut Workbench) {
 }
 
 /// Today / Yesterday / Last 7 days / Older (local time), and the time to show.
-fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
+pub(crate) fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
     let zone = wb.agent.history.zone.get_or_insert_with(ferrum_agent::routines::Zone::local);
     if ms <= 0 {
         return ("Older", String::new());
@@ -324,7 +361,7 @@ fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
     }
 }
 
-fn agent_name(wb: &Workbench, agent: &str) -> String {
+pub(crate) fn agent_name(wb: &Workbench, agent: &str) -> String {
     match agent {
         h::CLAUDE => "Claude Code".into(),
         h::CODEX => "Codex".into(),
@@ -333,7 +370,7 @@ fn agent_name(wb: &Workbench, agent: &str) -> String {
 }
 
 /// The current chat of this window (agent, session): the live one or the restored one.
-fn current(wb: &Workbench) -> Option<(String, String)> {
+pub(crate) fn current(wb: &Workbench) -> Option<(String, String)> {
     let sel = wb.agent.selected.clone();
     if let Some(sid) = wb.agent.conns.get(&sel).and_then(|c| c.session.clone()) {
         return Some((sel, sid));
@@ -431,7 +468,7 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
 
 /// Show past chat `s` (its transcript from the agent's store); it resumes with the next
 /// message. A chat of this window that still runs is simply shown again.
-fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
+pub(crate) fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
     if wb.agent.entry(&s.agent).is_none() {
         wb.notify(Level::Warning, &format!("{} is not an agent of this Ferrum.", s.agent));
         return;
@@ -450,7 +487,7 @@ fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
             c.session = Some(s.id.clone());
         }
         if let Some((key, _)) = folder(wb) {
-            index(wb).set_open(&key, Some((&s.agent, &s.id)));
+            note_shown(wb, &key, &s.agent, &s.id);
             save(wb);
         }
         super::open_chat(wb, cx);
@@ -525,10 +562,16 @@ fn show_restored(wb: &mut Workbench, s: Summary, t: Transcript, deferred: bool, 
         super::push_extra(wb, &s.agent, super::Extra::Notice(n));
     }
     if let Some((k, _)) = folder(wb) {
-        index(wb).set_open(&k, Some((&s.agent, &s.id)));
+        note_shown(wb, &k, &s.agent, &s.id);
         save(wb);
     }
     wb.agent.chat_dirty = true;
+}
+
+/// The window's folder was opened to show a chat the user picked: its own open chat is not
+/// looked for (Agent Mode's chat list).
+pub fn skip_reopen(wb: &mut Workbench) {
+    wb.agent.history.reopen_checked = wb.workspace.as_ref().map(|w| format!("{:?}", w.root));
 }
 
 /// The chat each folder had open is shown again after a restart (once per folder; nothing
@@ -600,7 +643,7 @@ pub fn on_session_ready(wb: &mut Workbench, agent: &str, session: &str) {
         }
     }
     if let Some((key, _)) = folder(wb) {
-        index(wb).set_open(&key, Some((agent, session)));
+        note_shown(wb, &key, agent, session);
         save(wb);
     }
 }
@@ -612,9 +655,8 @@ pub fn on_turn_started(wb: &mut Workbench, agent: &str, session: &str) {
     let Some(s) = chat else { return };
     let title = s.title.clone().or_else(|| s.transcript.iter().find_map(|t| if let ferrum_agent::runtime::TranscriptItem::User(u) = t { Some(u.clone()) } else { None })).unwrap_or_default();
     let now = now_ms();
-    let ix = index(wb);
-    ix.touch(&key, agent, session, &title, now);
-    ix.set_open(&key, Some((agent, session)));
+    index(wb).touch(&key, agent, session, &title, now);
+    note_shown(wb, &key, agent, session);
     save(wb);
 }
 
@@ -623,7 +665,21 @@ pub fn on_new_chat(wb: &mut Workbench) {
     wb.agent.history.restored = None;
     if let Some((key, _)) = folder(wb) {
         index(wb).set_open(&key, None);
+        if crate::agent_mode::is_agent(wb) {
+            index(wb).set_last(None);
+        }
         save(wb);
+    }
+}
+
+/// `(key, agent, id)` is the chat on screen: the folder's open chat, and in Agent Mode the
+/// chat the next start without a path shows.
+fn note_shown(wb: &mut Workbench, key: &str, agent: &str, id: &str) {
+    let agent_mode = crate::agent_mode::is_agent(wb);
+    let ix = index(wb);
+    ix.set_open(key, Some((agent, id)));
+    if agent_mode {
+        ix.set_last(Some((key, agent, id)));
     }
 }
 
@@ -715,7 +771,7 @@ pub fn pick_delete(wb: &mut Workbench, cx: &mut Cx) {
 }
 
 /// Rename: Ferrum's own title for the chat (the agent's store is not changed).
-fn rename(wb: &mut Workbench, s: Summary) {
+pub(crate) fn rename(wb: &mut Workbench, s: Summary) {
     let title = s.title.clone();
     crate::quick_input::open_prompt(wb, "Rename the chat (empty: the agent's own title)", &title, Some(0..title.len()), move |wb, _cx, t| rename_to(wb, &s.agent, &s.id, &t));
 }
@@ -730,9 +786,47 @@ pub fn rename_to(wb: &mut Workbench, agent: &str, id: &str, title: &str) {
     wb.agent.chat_dirty = true;
 }
 
+/// Agent Mode's chat list: rename a chat of any folder (`key`: the index key).
+pub(crate) fn rename_in(wb: &mut Workbench, key: &str, agent: &str, id: &str, title: &str) {
+    index(wb).rename(key, agent, id, Some(title.trim()));
+    save(wb);
+    if folder(wb).is_some_and(|(k, _)| k == key)
+        && let Some(r) = wb.agent.history.restored.as_mut().filter(|r| r.agent == agent && r.id == id)
+    {
+        r.title = h::one_line(title, h::TITLE_MAX);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// Agent Mode's chat list: pin or unpin a chat of any folder.
+pub(crate) fn pin_in(wb: &mut Workbench, key: &str, agent: &str, id: &str, pinned: bool) {
+    index(wb).pin(key, agent, id, pinned);
+    save(wb);
+}
+
+/// Agent Mode's chat list: Delete... of a chat. The window's folder: the existing dialog
+/// (with the agent's own record and the scratch folder); another folder: removed from
+/// Ferrum's list only (its agent store is read in that folder).
+pub(crate) fn delete_in(wb: &mut Workbench, key: &str, s: Summary) {
+    if folder(wb).is_some_and(|(k, _)| k == key) {
+        delete(wb, s);
+        return;
+    }
+    let name = agent_name(wb, &s.agent);
+    let detail = format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list; {name} keeps its own record.", ferrum_agent::policy::reveal(&s.title));
+    let key = key.to_string();
+    let m = crate::modal::Modal::new("Delete this chat from the history?", &detail, &["Remove from List", "Cancel"], 1, move |wb, _cx, c| {
+        if c == 0 {
+            index(wb).hide(&key, &s.agent, &s.id);
+            save(wb);
+        }
+    });
+    wb.show_modal(m);
+}
+
 /// Delete from the history: Ferrum's index (always); the agent's own record only when the
 /// user asks for it too (Claude Code: the session file to the trash; Codex: `thread/delete`).
-fn delete(wb: &mut Workbench, s: Summary) {
+pub(crate) fn delete(wb: &mut Workbench, s: Summary) {
     let name = agent_name(wb, &s.agent);
     let (extra, detail) = match s.agent.as_str() {
         h::CLAUDE => (Some("Delete the Agent's Session File Too"), format!("\u{201c}{}\u{201d} is removed from Ferrum's chat list. {name} keeps its own session file unless you delete it too (it is moved to the trash).", ferrum_agent::policy::reveal(&s.title))),

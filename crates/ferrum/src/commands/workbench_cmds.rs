@@ -427,6 +427,11 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.focusSideBar", "Focus into Primary Side Bar", "View", |wb, cx, _| wb.focus_sidebar(cx)));
     // Layout.
     r.register(c("workbench.action.toggleSidebarVisibility", "Toggle Primary Side Bar Visibility", "View", |wb, cx, _| {
+        if crate::agent_mode::is_agent(wb) {
+            // Agent Mode: the chat list
+            crate::agent_mode::nav::toggle(wb, cx);
+            return;
+        }
         wb.sidebar.visible = !wb.sidebar.visible;
         if !wb.sidebar.visible && wb.focus == Focus::Sidebar {
             wb.focus_editor(cx);

@@ -228,7 +228,7 @@ impl Workbench {
     }
 
     /// Replace the workspace. Only called once nothing unsaved would be lost.
-    fn open_folder_now(&mut self, cx: &mut Cx, root: &Path, restore: bool) {
+    pub(crate) fn open_folder_now(&mut self, cx: &mut Cx, root: &Path, restore: bool) {
         // A folder inside a WSL distribution (`\\wsl$\<distro>\...`, `\\wsl.localhost\...`, a
         // drive mapped to one): offer (or, by the user's choice, do) a reopen in WSL — from
         // EVERY way a folder opens (command line, session restore, Open Folder / Recent,
@@ -3088,8 +3088,24 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         }
     }
 
+    /// Write `ui-state.json`'s `agentMode` object: the nav's width,
+    /// visibility and grouping, collapsed sections. Global, not per workspace.
+    pub(crate) fn save_agent_mode_state(&self, state: Value) {
+        let mut v = Self::read_ui_state();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("agentMode".into(), state);
+        }
+        let path = Self::ui_state_path();
+        if let Ok(text) = serde_json::to_string_pretty(&v)
+            && let Err(e) = ferrum_workspace::util::write_atomic(&path, text.as_bytes())
+        {
+            log::warn!("saving {}: {e}", path.display());
+        }
+    }
+
     pub(super) fn load_ui_state_global(&mut self) {
         let v = Self::read_ui_state();
+        crate::agent_mode::nav::load_state(self, &v);
         if let Some(a) = v.get("recentCommands").and_then(Value::as_array) {
             self.recent_commands = a.iter().filter_map(|s| s.as_str().map(String::from)).collect();
         }

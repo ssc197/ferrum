@@ -397,7 +397,7 @@ impl QuickInput {
 }
 
 /// Shape `text` with `hl` byte positions in `hl_color` (colour only, no bold).
-fn shape_highlighted(cx: &mut Cx, text: &str, hl: &[usize], size: f32, fg: Color, hl_color: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
+pub(crate) fn shape_highlighted(cx: &mut Cx, text: &str, hl: &[usize], size: f32, fg: Color, hl_color: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
     if hl.is_empty() {
         return cx.text().shape(text, FontId::UI, size, fg);
     }

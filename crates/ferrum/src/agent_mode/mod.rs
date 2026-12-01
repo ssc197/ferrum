@@ -10,9 +10,11 @@
 //!
 //! The mode, the dormant services, the chat-only window and the switch.
 //! `scratch`: the private folder of a chat without a project.
+//! `nav`: the navigation and the chat list.
 
 pub mod layout;
 pub mod light;
+pub mod nav;
 pub mod scratch;
 
 use crate::host::HostPath;
@@ -67,6 +69,8 @@ pub struct State {
     pub last_switch: Option<SwitchCost>,
     /// Switches in this window (both directions).
     pub switches: u32,
+    /// The navigation.
+    pub nav: nav::Nav,
 }
 
 /// Is `wb` in Agent Mode?
@@ -85,6 +89,7 @@ pub fn register(wb: &mut Workbench) {
         .category("Ferrum"),
     );
     c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
+    nav::register(wb);
 }
 
 /// Agent Mode's start-up instead of `open_start_paths`: with a
@@ -109,9 +114,34 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx) {
         }
         if let Some(f) = folder {
             wb.open_folder(cx, &f, false);
+        } else if wb.start.paths.is_empty() {
+            restore_last(wb, cx);
         }
     }
     show_chat(wb, cx);
+}
+
+/// A start without a path: the chat an Agent Mode window last showed (`Index::last`), its
+/// project opened light and its transcript read from the agent's store; nothing is started
+/// None, or its folder is gone: a new chat.
+fn restore_last(wb: &mut Workbench, cx: &mut Cx) {
+    let Some((key, agent, id)) = crate::agent::history::index(wb).last.clone() else { return };
+    let Some(path) = std::path::Path::new(&key).is_absolute().then(|| PathBuf::from(&key)).filter(|p| p.is_dir()) else { return };
+    let entry = crate::agent::history::index(wb).entries.iter().find(|e| e.folder == key && e.agent == agent && e.id == id).cloned();
+    wb.open_folder(cx, &path, false);
+    if wb.workspace.as_ref().and_then(|w| w.local_root()).is_none_or(|r| !ferrum_platform::paths::eq(&r, &path)) {
+        return;
+    }
+    crate::agent::history::skip_reopen(wb);
+    let s = ferrum_agent::history::Summary {
+        agent,
+        id,
+        title: entry.as_ref().map(|e| e.renamed.clone().unwrap_or_else(|| e.title.clone())).unwrap_or_default(),
+        created_ms: entry.as_ref().map_or(0, |e| e.created_ms),
+        updated_ms: entry.as_ref().map_or(0, |e| e.updated_ms),
+        messages: entry.as_ref().and_then(|e| e.messages),
+    };
+    crate::agent::history::open_past(wb, cx, s);
 }
 
 /// The chat fills the window and has the keyboard.
@@ -236,8 +266,11 @@ pub fn unsaved_count(wb: &Workbench) -> usize {
 pub fn dump(wb: &mut Workbench) -> Value {
     let services = services(wb);
     let terminals = crate::terminal::running_count(wb);
+    let nav = nav::dump(wb);
     json!({
         "page": "chat",
+        "nav": nav,
+        "newWindows": wb.am.nav.new_windows,
         "services": services,
         "lastSwitch": wb.am.last_switch.map(|s| json!({ "to": s.to.name(), "cpuNs": s.cpu_ns, "wallUs": s.wall_us })),
         "switches": wb.am.switches,

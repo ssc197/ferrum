@@ -28,6 +28,8 @@ pub struct Entry {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub messages: Option<u32>,
+    /// Pinned in Agent Mode's chat list.
+    pub pinned: bool,
 }
 
 /// The whole index.
@@ -40,6 +42,11 @@ pub struct Index {
     pub cleared: BTreeMap<String, i64>,
     /// Per folder: the chat that was open (agent, id).
     pub open: BTreeMap<String, (String, String)>,
+    /// The chat an Agent Mode window last showed (folder, agent, id): shown again by the
+    /// next Agent Mode start without a path.
+    pub last: Option<(String, String, String)>,
+    /// Folders removed from Agent Mode's project list ("Remove from list"): their chats stay.
+    pub hidden_projects: Vec<String>,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -52,11 +59,13 @@ impl Index {
             "version": 1,
             "entries": self.entries.iter().map(|e| json!({
                 "folder": e.folder, "agent": e.agent, "id": e.id, "title": e.title, "renamed": e.renamed,
-                "created": e.created_ms, "updated": e.updated_ms, "messages": e.messages,
+                "created": e.created_ms, "updated": e.updated_ms, "messages": e.messages, "pinned": e.pinned,
             })).collect::<Vec<_>>(),
             "hidden": self.hidden.iter().map(|(f, a, i)| json!([f, a, i])).collect::<Vec<_>>(),
             "cleared": self.cleared,
             "open": self.open.iter().map(|(f, (a, i))| (f.clone(), json!([a, i]))).collect::<serde_json::Map<_, _>>(),
+            "last": self.last.as_ref().map(|(f, a, i)| json!([f, a, i])),
+            "hiddenProjects": self.hidden_projects,
         })
     }
 
@@ -76,6 +85,7 @@ impl Index {
                 created_ms: e.get("created").and_then(Value::as_i64).unwrap_or(0),
                 updated_ms: e.get("updated").and_then(Value::as_i64).unwrap_or(0),
                 messages: e.get("messages").and_then(Value::as_u64).map(|n| n.min(u32::MAX as u64) as u32),
+                pinned: e.get("pinned").and_then(Value::as_bool).unwrap_or(false),
             });
         }
         for h in v.get("hidden").and_then(Value::as_array).into_iter().flatten().take(HIDDEN_MAX) {
@@ -100,6 +110,17 @@ impl Index {
                 {
                     ix.open.insert(f.clone(), (a.into(), i.into()));
                 }
+            }
+        }
+        if let Some([f, a, i]) = v.get("last").and_then(Value::as_array).map(Vec::as_slice)
+            && let (Some(f), Some(a), Some(i)) = (f.as_str(), a.as_str(), i.as_str())
+            && valid_id(i)
+        {
+            ix.last = Some((f.into(), a.into(), i.into()));
+        }
+        for f in v.get("hiddenProjects").and_then(Value::as_array).into_iter().flatten().take(FOLDERS_MAX) {
+            if let Some(f) = f.as_str() {
+                ix.hidden_projects.push(f.into());
             }
         }
         ix
@@ -148,8 +169,11 @@ impl Index {
                 created_ms: now_ms,
                 updated_ms: now_ms,
                 messages: Some(1),
+                pinned: false,
             }),
         }
+        // a chat used again in a project that was removed from the list brings it back
+        self.hidden_projects.retain(|f| f != folder);
         if self.entries.len() > ENTRIES_MAX {
             self.entries.sort_by_key(|e| std::cmp::Reverse(e.updated_ms));
             self.entries.truncate(ENTRIES_MAX);
@@ -179,6 +203,34 @@ impl Index {
         if self.open.get(folder).is_some_and(|(a, i)| a == agent && i == id) {
             self.open.remove(folder);
         }
+        if self.last.as_ref().is_some_and(|(f, a, i)| f == folder && a == agent && i == id) {
+            self.last = None;
+        }
+    }
+
+    /// Pin or unpin a chat (Agent Mode's list). A chat Ferrum has no entry for gets one.
+    pub fn pin(&mut self, folder: &str, agent: &str, id: &str, pinned: bool) {
+        match self.find_mut(folder, agent, id) {
+            Some(e) => e.pinned = pinned,
+            None if pinned && valid_id(id) => self.entries.push(Entry { folder: folder.into(), agent: agent.into(), id: id.into(), pinned, ..Default::default() }),
+            None => {}
+        }
+    }
+
+    /// The chat an Agent Mode window shows now (`None`: a new, empty chat).
+    pub fn set_last(&mut self, chat: Option<(&str, &str, &str)>) {
+        self.last = match chat {
+            Some((f, a, i)) if valid_id(i) => Some((f.into(), a.into(), i.into())),
+            _ => None,
+        };
+    }
+
+    /// "Remove from list" of a project (`false`: shown again).
+    pub fn hide_project(&mut self, folder: &str, hidden: bool) {
+        self.hidden_projects.retain(|f| f != folder);
+        if hidden {
+            self.hidden_projects.push(folder.into());
+        }
     }
 
     /// Clear the folder's history: nothing active up to now is listed any more.
@@ -187,6 +239,9 @@ impl Index {
         self.hidden.retain(|(f, _, _)| f != folder);
         self.cleared.insert(folder.into(), now_ms);
         self.open.remove(folder);
+        if self.last.as_ref().is_some_and(|(f, _, _)| f == folder) {
+            self.last = None;
+        }
     }
 
     pub fn set_open(&mut self, folder: &str, chat: Option<(&str, &str)>) {
@@ -271,6 +326,31 @@ mod tests {
         // a chat used after the clear is listed again
         ix.touch("/w", "codex", "t10", "new", 200);
         assert_eq!(ix.merge("/w", &[]).len(), 1);
+    }
+
+    #[test]
+    fn pinned_last_and_hidden_projects_round_trip() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let mut ix = Index::default();
+        ix.touch("/w", "claude-code", id, "hello", 5);
+        ix.pin("/w", "claude-code", id, true);
+        ix.set_last(Some(("/w", "claude-code", id)));
+        ix.hide_project("/old", true);
+        let back = Index::from_json(&ix.to_json());
+        assert_eq!(back, ix);
+        assert!(back.entries[0].pinned);
+        assert_eq!(back.last, Some(("/w".into(), "claude-code".into(), id.into())));
+        assert_eq!(back.hidden_projects, vec!["/old".to_string()]);
+        // an index written before these fields loads with their defaults
+        let old = Index::from_json(&json!({"entries": [{"folder": "/w", "agent": "a", "id": id, "title": "t"}]}));
+        assert!(!old.entries[0].pinned && old.last.is_none() && old.hidden_projects.is_empty());
+        // using a chat of a removed project brings it back; hiding the last chat forgets it
+        ix.touch("/old", "claude-code", id, "x", 6);
+        assert!(ix.hidden_projects.is_empty());
+        ix.hide("/w", "claude-code", id);
+        assert_eq!(ix.last, None);
+        ix.pin("/n", "codex", "bad id with spaces", true);
+        assert!(!ix.entries.iter().any(|e| e.folder == "/n"));
     }
 
     #[test]

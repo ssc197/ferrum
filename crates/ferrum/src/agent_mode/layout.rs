@@ -19,10 +19,18 @@ pub fn compute(wb: &Workbench) -> Layout {
     let gap = wb.gap();
     let full = Rect::new(0.0, 0.0, wb.size.w, wb.size.h);
     let (title, rest) = full.split_top(m.title_h.min(full.h));
-    let centre = Rect::new(rest.x + gap, rest.y, (rest.w - 2.0 * gap).max(0.0), (rest.h - gap).max(0.0));
+    let h = (rest.h - gap).max(0.0);
+    // the nav: stored width, hidden by ctrl+b and in a window narrower than 600
+    let nav_w = if wb.am.nav.visible && wb.size.w >= 600.0 { m.px(wb.am.nav.width).min((rest.w - 3.0 * gap - m.px(320.0)).max(0.0)).round() } else { 0.0 };
+    let nav = if nav_w > 0.0 { Rect::new(rest.x + gap, rest.y, nav_w, h) } else { Rect::ZERO };
+    let left = if nav_w > 0.0 { nav.right() + gap } else { rest.x + gap };
+    let centre = Rect::new(left, rest.y, (rest.right() - gap - left).max(0.0), h);
     let head = m.panel_header_h;
     Layout {
         titlebar: title,
+        sidebar: nav,
+        sidebar_content: nav,
+        sidebar_sash: if nav_w > 0.0 { Rect::new(nav.right(), nav.y, gap, nav.h) } else { Rect::ZERO },
         aux: centre,
         aux_content: Rect::new(centre.x, centre.y + head, centre.w, (centre.h - head).max(0.0)),
         ..Default::default()

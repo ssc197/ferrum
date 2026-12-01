@@ -226,8 +226,10 @@ impl Workbench {
             self.paint_activity_bar(scene, &th);
         }
 
-        // ---- side bar
-        if l.sidebar.w > 0.0 {
+        // ---- side bar (Agent Mode: the navigation)
+        if agent {
+            crate::agent_mode::nav::paint(self, scene, cx, &th);
+        } else if l.sidebar.w > 0.0 {
             crate::view_kit::panel(scene, l.sidebar, th.sidebar_bg);
             let title_r = Rect::new(l.sidebar.x, l.sidebar.y, l.sidebar.w, m.panel_header_h);
             // Sentence case: "Explorer", not "EXPLORER".

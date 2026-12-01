@@ -1,0 +1,1488 @@
+//! Agent Mode's navigation: New chat, Search, Projects,
+//! Customize, the "By day / By project" control, the chat list and Settings.
+//!
+//! The list is Ferrum's own chat index (`<state>/chat-history.json`, `agent::history`)
+//! across every folder; nothing is read from an agent's store to paint it. The model is
+//! rebuilt only when the index changes (its version), the grouping, the query, the
+//! collapsed sections or the day change; painting walks the visible rows only (a virtual
+//! list). Search is the fuzzy matcher over titles, project names and agent names (no
+//! message text in v1), on the UI thread.
+//!
+//! A chat of another folder opens with a light folder switch (`light::open_project`):
+//! dormant services, the transcript read from the agent's store on the history thread,
+//! nothing started until the next message resumes it there. While this window's agent
+//! works the switch asks first (Stop and Switch / Open in New Window / Cancel).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use ferrum_agent::history::Summary;
+use ferrum_gfx::ui::TextInput;
+use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene};
+use serde_json::{Value, json};
+
+use crate::icons::{self, Icon};
+use crate::menu::MenuEntry;
+use crate::theme::UiTheme;
+use crate::workbench::{Focus, Workbench};
+
+pub const NEW_CHAT: &str = "ferrum.agentMode.newChat";
+pub const NEW_CHAT_NO_PROJECT: &str = "ferrum.agentMode.newChatNoProject";
+pub const SEARCH: &str = "ferrum.agentMode.search";
+/// The row actions (`{"do", "folder", "agent", "id"}`; the row menu runs it).
+const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
+
+/// Width limits of the nav, logical px.
+pub const WIDTH_DEFAULT: f32 = 280.0;
+pub const WIDTH_MIN: f32 = 220.0;
+pub const WIDTH_MAX: f32 = 400.0;
+const ROW_H: f32 = 30.0;
+const HEADER_H: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupBy {
+    #[default]
+    Day,
+    Project,
+}
+
+impl GroupBy {
+    fn name(self) -> &'static str {
+        match self {
+            GroupBy::Day => "day",
+            GroupBy::Project => "project",
+        }
+    }
+}
+
+/// The nav's parts in keyboard order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    NewChat,
+    Search,
+    Projects,
+    Customize,
+    Group,
+    List,
+    Settings,
+}
+
+const PARTS: [Part; 7] = [Part::NewChat, Part::Search, Part::Projects, Part::Customize, Part::Group, Part::List, Part::Settings];
+
+impl Part {
+    fn name(self) -> &'static str {
+        match self {
+            Part::NewChat => "newChat",
+            Part::Search => "search",
+            Part::Projects => "projects",
+            Part::Customize => "customize",
+            Part::Group => "group",
+            Part::List => "list",
+            Part::Settings => "settings",
+        }
+    }
+}
+
+/// A chat of the list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub folder: String,
+    pub agent: String,
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub updated_ms: i64,
+    pub messages: Option<u32>,
+    /// Matched byte positions of the title (search).
+    pub highlights: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Section {
+    pub title: String,
+    /// The folder key of a project section.
+    pub folder: Option<String>,
+    /// The host tag of a remote project ("WSL: Ubuntu").
+    pub tag: Option<String>,
+    pub collapsed: bool,
+    pub rows: Vec<Row>,
+}
+
+/// One line of the list: a section header or a row (indices into the model).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Item {
+    Header(usize),
+    Row(usize, usize),
+}
+
+/// What the pointer is over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    Part(Part),
+    Segment(usize),
+    Header(usize),
+    HeaderPlus(usize),
+    Row(usize, usize),
+    More(usize, usize),
+}
+
+#[derive(Default)]
+struct Geo {
+    new_chat: Rect,
+    search: Rect,
+    projects: Rect,
+    customize: Rect,
+    group: Rect,
+    segments: [Rect; 2],
+    list: Rect,
+    settings: Rect,
+    /// (item, rect, the `···` or plus button) of the painted lines.
+    lines: Vec<(Item, Rect, Rect)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BuiltFor {
+    version: u64,
+    group_by: GroupBy,
+    query: String,
+    collapsed: BTreeSet<String>,
+    day: i64,
+}
+
+pub struct Nav {
+    pub visible: bool,
+    /// Logical px.
+    pub width: f32,
+    pub group_by: GroupBy,
+    pub collapsed: BTreeSet<String>,
+    pub pinned_projects: Vec<String>,
+    pub search: TextInput,
+    pub focus: Part,
+    /// The keyboard row of the list (an index into `items`, always a row).
+    focus_item: Option<usize>,
+    scroll: f32,
+    hover: Option<Hover>,
+    sections: Vec<Section>,
+    items: Vec<Item>,
+    built: Option<BuiltFor>,
+    geo: Geo,
+    pub painted_rows: usize,
+    /// Headless runs record the windows "Open in New Window" would start.
+    pub new_windows: Vec<Vec<String>>,
+    pub loaded: bool,
+}
+
+impl Default for Nav {
+    fn default() -> Nav {
+        Nav {
+            visible: true,
+            width: WIDTH_DEFAULT,
+            group_by: GroupBy::Day,
+            collapsed: BTreeSet::new(),
+            pinned_projects: Vec::new(),
+            search: TextInput::new().with_placeholder("Search chats"),
+            focus: Part::NewChat,
+            focus_item: None,
+            scroll: 0.0,
+            hover: None,
+            sections: Vec::new(),
+            items: Vec::new(),
+            built: None,
+            geo: Geo::default(),
+            painted_rows: 0,
+            new_windows: Vec::new(),
+            loaded: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- state
+
+/// The `agentMode` object of `ui-state.json`, read once per window.
+pub fn load_state(wb: &mut Workbench, v: &Value) {
+    let nav = &mut wb.am.nav;
+    nav.loaded = true;
+    let Some(a) = v.get("agentMode") else { return };
+    if let Some(w) = a.get("navWidth").and_then(Value::as_f64) {
+        nav.width = (w as f32).clamp(WIDTH_MIN, WIDTH_MAX);
+    }
+    if let Some(b) = a.get("navVisible").and_then(Value::as_bool) {
+        nav.visible = b;
+    }
+    nav.group_by = if a.get("groupBy").and_then(Value::as_str) == Some("project") { GroupBy::Project } else { GroupBy::Day };
+    nav.collapsed = a.get("collapsed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    nav.pinned_projects = a.get("pinnedProjects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+}
+
+/// The `agentMode` object of `ui-state.json`.
+pub fn state_json(wb: &Workbench) -> Value {
+    let nav = &wb.am.nav;
+    json!({
+        "navWidth": nav.width,
+        "navVisible": nav.visible,
+        "groupBy": nav.group_by.name(),
+        "paneWidth": Value::Null,
+        "collapsed": nav.collapsed,
+        "pinnedProjects": nav.pinned_projects,
+    })
+}
+
+/// Write the `agentMode` object (a user action changed it).
+pub fn save_state(wb: &mut Workbench) {
+    wb.save_agent_mode_state(state_json(wb));
+}
+
+// ---------------------------------------------------------------------------- model
+
+/// The host tag and the path of an index folder key: a local path has no tag; a remote one
+/// is `<host label>:<path>` (`agent::history::folder`).
+fn split_key(key: &str) -> (Option<&str>, &str) {
+    if Path::new(key).is_absolute() {
+        return (None, key);
+    }
+    match key.find(":/") {
+        Some(i) => (Some(&key[..i]), &key[i + 1..]),
+        None => (None, key),
+    }
+}
+
+/// The local folder of a key (`None`: a remote project).
+fn local_path(key: &str) -> Option<PathBuf> {
+    match split_key(key) {
+        (None, p) => Some(PathBuf::from(p)),
+        _ => None,
+    }
+}
+
+fn folder_name(key: &str) -> String {
+    let (_, p) = split_key(key);
+    p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+}
+
+/// A scratch folder by its name and place only (no file system access while painting; the
+/// trust rules check it again when it is opened).
+fn is_scratch_key(key: &str, root: Option<&Path>) -> bool {
+    let (Some(root), Some(p)) = (root, local_path(key)) else { return false };
+    p.parent() == Some(root) && p.file_name().is_some_and(|n| ferrum_agent::scratch::is_scratch_name(&n.to_string_lossy()))
+}
+
+fn agent_label(wb: &Workbench, agent: &str) -> String {
+    crate::agent::history::agent_name(wb, agent)
+}
+
+fn day_now(wb: &mut Workbench) -> i64 {
+    // the day boundary moves the Today / Yesterday sections; the zone is cached by History
+    let (_, _) = crate::agent::history::when(wb, 1);
+    ferrum_agent::util::now_ms() as i64 / 86_400_000
+}
+
+/// Rebuild the sections when what they are made of changed.
+fn rebuild(wb: &mut Workbench) {
+    let version = {
+        let _ = crate::agent::history::index(wb);
+        wb.agent.history.version
+    };
+    let want = BuiltFor { version, group_by: wb.am.nav.group_by, query: wb.am.nav.search.text().to_string(), collapsed: wb.am.nav.collapsed.clone(), day: day_now(wb) };
+    if wb.am.nav.built.as_ref() == Some(&want) {
+        return;
+    }
+    let scratch_root = super::scratch::root().ok();
+    let ix = crate::agent::history::index(wb);
+    let hidden_projects = ix.hidden_projects.clone();
+    let mut rows: Vec<Row> = ix
+        .entries
+        .iter()
+        .filter(|e| (e.created_ms > 0 || e.updated_ms > 0) && !hidden_projects.contains(&e.folder))
+        .map(|e| Row {
+            folder: e.folder.clone(),
+            agent: e.agent.clone(),
+            id: e.id.clone(),
+            title: ferrum_agent::policy::reveal(e.renamed.as_deref().filter(|t| !t.is_empty()).unwrap_or(if e.title.is_empty() { "(untitled chat)" } else { &e.title })),
+            pinned: e.pinned,
+            updated_ms: e.updated_ms,
+            messages: e.messages,
+            highlights: Vec::new(),
+        })
+        .collect();
+    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
+    let query = want.query.trim().to_string();
+    let mut sections: Vec<Section> = Vec::new();
+    if !query.is_empty() {
+        let mut scored: Vec<(i32, Row)> = Vec::new();
+        for mut r in rows {
+            let project = if is_scratch_key(&r.folder, scratch_root.as_deref()) { "No project".to_string() } else { folder_name(&r.folder) };
+            let t = crate::fuzzy::fuzzy_match(&query, &r.title);
+            let other = crate::fuzzy::fuzzy_match(&query, &project).map(|m| m.0).into_iter().chain(crate::fuzzy::fuzzy_match(&query, &agent_label(wb, &r.agent)).map(|m| m.0)).max();
+            let score = match (&t, other) {
+                (Some((s, _)), o) => (*s).max(o.unwrap_or(i32::MIN)),
+                (None, Some(o)) => o,
+                (None, None) => continue,
+            };
+            if let Some((_, h)) = t {
+                r.highlights = h;
+            }
+            scored.push((score, r));
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated_ms.cmp(&a.1.updated_ms)));
+        sections.push(Section { rows: scored.into_iter().map(|(_, r)| r).collect(), ..Default::default() });
+    } else {
+        let (pinned, rest): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| r.pinned);
+        if !pinned.is_empty() {
+            sections.push(Section { title: "Pinned".into(), rows: pinned, ..Default::default() });
+        }
+        match want.group_by {
+            GroupBy::Day => {
+                for r in rest {
+                    let (g, _) = crate::agent::history::when(wb, r.updated_ms);
+                    match sections.iter_mut().find(|s| s.title == g && s.folder.is_none() && s.title != "Pinned") {
+                        Some(s) => s.rows.push(r),
+                        None => sections.push(Section { title: g.into(), rows: vec![r], ..Default::default() }),
+                    }
+                }
+            }
+            GroupBy::Project => {
+                let mut scratch = Section { title: "No project".into(), folder: Some(String::new()), ..Default::default() };
+                for r in rest {
+                    if is_scratch_key(&r.folder, scratch_root.as_deref()) {
+                        scratch.rows.push(r);
+                        continue;
+                    }
+                    match sections.iter_mut().find(|s| s.folder.as_deref() == Some(r.folder.as_str())) {
+                        Some(s) => s.rows.push(r),
+                        None => {
+                            let (tag, _) = split_key(&r.folder);
+                            let tag = tag.map(String::from);
+                            sections.push(Section { title: folder_name(&r.folder), folder: Some(r.folder.clone()), tag, rows: vec![r], ..Default::default() })
+                        }
+                    }
+                }
+                if !scratch.rows.is_empty() {
+                    sections.push(scratch);
+                }
+                for s in &mut sections {
+                    if let Some(f) = &s.folder {
+                        s.collapsed = want.collapsed.contains(f);
+                    }
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for (si, s) in sections.iter().enumerate() {
+        if !s.title.is_empty() {
+            items.push(Item::Header(si));
+        }
+        if !s.collapsed {
+            items.extend((0..s.rows.len()).map(|ri| Item::Row(si, ri)));
+        }
+    }
+    let nav = &mut wb.am.nav;
+    // the keyboard row follows its chat
+    let focused = nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).map(|r| (r.folder.clone(), r.agent.clone(), r.id.clone()));
+    nav.sections = sections;
+    nav.items = items;
+    nav.focus_item = focused.and_then(|(f, a, i)| nav.items.iter().position(|it| row_of(&nav.sections, *it).is_some_and(|r| r.folder == f && r.agent == a && r.id == i)));
+    if nav.focus_item.is_none() && nav.focus == Part::List {
+        nav.focus_item = first_row(&nav.items);
+    }
+    nav.built = Some(want);
+}
+
+fn row_of(sections: &[Section], it: Item) -> Option<&Row> {
+    match it {
+        Item::Row(si, ri) => sections.get(si).and_then(|s| s.rows.get(ri)),
+        Item::Header(_) => None,
+    }
+}
+
+fn first_row(items: &[Item]) -> Option<usize> {
+    items.iter().position(|i| matches!(i, Item::Row(..)))
+}
+
+/// The chat on screen in this window: (folder key, agent, id).
+fn current(wb: &Workbench) -> Option<(String, String, String)> {
+    let (key, _) = crate::agent::history::folder(wb)?;
+    let (a, i) = crate::agent::history::current(wb)?;
+    Some((key, a, i))
+}
+
+fn is_current(cur: &Option<(String, String, String)>, r: &Row) -> bool {
+    cur.as_ref().is_some_and(|(f, a, i)| *f == r.folder && *a == r.agent && *i == r.id)
+}
+
+/// The state slot of the chat on screen: waiting for the user, a turn running, idle.
+fn live_state(wb: &Workbench) -> &'static str {
+    let waiting = wb.agent.cards.values().any(|c| c.answer.is_none()) || wb.agent.send.phase().holds_message();
+    if waiting {
+        "waiting"
+    } else if wb.agent.any_running() {
+        "running"
+    } else {
+        "idle"
+    }
+}
+
+fn row_state(wb: &Workbench, cur: &Option<(String, String, String)>, r: &Row) -> &'static str {
+    if crate::agent::handoff::handed_off(wb, &r.agent, &r.id).is_some() {
+        return "handedOff";
+    }
+    if is_current(cur, r) { live_state(wb) } else { "idle" }
+}
+
+/// This window's agent works: a turn runs, a message is held or queued, a card waits
+pub fn busy(wb: &Workbench) -> bool {
+    wb.agent.any_running()
+        || wb.agent.send.phase().holds_message()
+        || !wb.agent.send.queued.is_empty()
+        || wb.agent.cards.values().any(|c| c.answer.is_none())
+        || wb.agent.conns.values().any(|c| c.queued.is_some())
+}
+
+/// The agent colour of a chat.
+fn agent_colour(th: &UiTheme, agent: &str) -> Color {
+    match agent {
+        ferrum_agent::history::CLAUDE => th.participants[3],
+        ferrum_agent::history::CODEX => th.participants[2],
+        _ => th.participants[7],
+    }
+}
+
+// ---------------------------------------------------------------------------- layout
+
+/// The nav's rects inside the panel `r`.
+fn geometry(wb: &Workbench, r: Rect) -> Geo {
+    let m = wb.m;
+    let inner = r.inset(m.px(8.0));
+    let mut y = inner.y;
+    let row = |y: f32, h: f32| Rect::new(inner.x, y, inner.w, m.px(h));
+    let new_chat = row(y, 36.0);
+    y = new_chat.bottom() + m.px(6.0);
+    let search = row(y, 32.0);
+    y = search.bottom() + m.px(8.0);
+    let projects = row(y, 32.0);
+    let customize = row(projects.bottom(), 32.0);
+    y = customize.bottom() + m.px(12.0);
+    let group = row(y, 28.0);
+    let pad = m.px(3.0);
+    let half = ((group.w - pad * 2.0) * 0.5).floor();
+    let segments = [Rect::new(group.x + pad, group.y + pad, half, group.h - pad * 2.0), Rect::new(group.x + pad + half, group.y + pad, group.w - pad * 2.0 - half, group.h - pad * 2.0)];
+    let settings = Rect::new(inner.x, inner.bottom() - m.px(32.0), inner.w, m.px(32.0));
+    let list_top = group.bottom() + m.px(8.0);
+    let list = Rect::new(inner.x, list_top, inner.w, (settings.y - m.px(7.0) - list_top).max(0.0));
+    Geo { new_chat, search, projects, customize, group, segments, list, settings, lines: Vec::new() }
+}
+
+fn item_h(wb: &Workbench, it: Item) -> f32 {
+    match it {
+        Item::Header(_) => wb.m.px(HEADER_H),
+        Item::Row(..) => wb.m.px(ROW_H),
+    }
+}
+
+/// The top of item `i` in the list's content (before the scroll).
+fn item_top(wb: &Workbench, i: usize) -> f32 {
+    wb.am.nav.items.iter().take(i).map(|it| item_h(wb, *it)).sum()
+}
+
+fn content_h(wb: &Workbench) -> f32 {
+    wb.am.nav.items.iter().map(|it| item_h(wb, *it)).sum()
+}
+
+// ---------------------------------------------------------------------------- paint
+
+pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
+    let r = wb.layout.sidebar;
+    if r.w <= 0.0 || r.h <= 0.0 {
+        wb.am.nav.painted_rows = 0;
+        return;
+    }
+    rebuild(wb);
+    let m = wb.m;
+    crate::view_kit::panel(scene, r, th.sidebar_bg);
+    let mut geo = geometry(wb, r);
+    let focused = wb.focus == Focus::Sidebar && wb.quick.is_none() && wb.modal.is_none();
+    let kb = focused && wb.window_focused;
+    let hover = wb.am.nav.hover;
+    let part = wb.am.nav.focus;
+    scene.push_clip(r);
+
+    // New chat
+    let nc = geo.new_chat;
+    scene.fill_rounded(nc, m.px(8.0), if hover == Some(Hover::Part(Part::NewChat)) { th.list_active_bg } else { th.surface_active });
+    let isz = m.px(16.0);
+    icons::draw(scene, Icon::Add, Rect::new(nc.x + m.px(10.0), nc.y + ((nc.h - isz) * 0.5).round(), isz, isz), th.text_strong);
+    let label = cx.text().shape("New chat", FontId::UI, m.ui, th.text_strong);
+    scene.draw_text_line(&label, Point::new(nc.x + m.px(36.0), nc.y), nc.h);
+    if let Some(k) = wb.keymap.label_for(NEW_CHAT) {
+        let kl = cx.text().shape(&k, FontId::UI, m.ui_small, th.text_subtle);
+        scene.draw_text_line(&kl, Point::new((nc.right() - m.px(10.0) - kl.width()).round(), nc.y), nc.h);
+    }
+    if kb && part == Part::NewChat {
+        crate::view_kit::focus_ring(scene, th, &m, nc, m.px(8.0));
+    }
+
+    // Search
+    let mut style = crate::view_kit::input_style(th, &m);
+    style.radius = m.px(8.0);
+    style.padding = m.px(28.0);
+    let sr = geo.search;
+    {
+        let s = &mut wb.am.nav.search;
+        s.style = style;
+        s.set_focused(focused && part == Part::Search);
+        s.paint(scene, cx, sr);
+    }
+    let ssz = m.px(13.0);
+    icons::draw(scene, Icon::Search, Rect::new(sr.x + m.px(9.0), sr.y + ((sr.h - ssz) * 0.5).round(), ssz, ssz), th.icon_subtle);
+
+    // Projects, Customize
+    let waiting = customize_waiting(wb);
+    for (p, rect, icon, text) in [(Part::Projects, geo.projects, Icon::Folder, "Projects"), (Part::Customize, geo.customize, Icon::Customize, "Customize")] {
+        nav_row(scene, cx, wb, th, rect, icon, text, hover == Some(Hover::Part(p)), kb && part == p);
+        if p == Part::Customize && waiting {
+            let d = m.px(7.0);
+            scene.fill_rounded(Rect::new(rect.right() - m.px(10.0) - d, rect.y + ((rect.h - d) * 0.5).round(), d, d), d * 0.5, th.state_warning);
+        }
+    }
+
+    // By day / By project
+    let g = geo.group;
+    scene.fill_rounded(g, m.px(8.0), th.editor_bg);
+    let sel = if wb.am.nav.group_by == GroupBy::Day { 0 } else { 1 };
+    for (i, (seg, text)) in geo.segments.iter().zip(["By day", "By project"]).enumerate() {
+        if i == sel {
+            scene.fill_rounded(*seg, m.px(6.0), th.list_active_bg);
+        } else if hover == Some(Hover::Segment(i)) {
+            scene.fill_rounded(*seg, m.px(6.0), th.list_hover_bg);
+        }
+        let l = cx.text().shape(text, FontId::UI, m.ui_small, if i == sel { th.text_strong } else { th.desc_fg });
+        scene.draw_text_line(&l, Point::new((seg.x + (seg.w - l.width()) * 0.5).round(), seg.y), seg.h);
+    }
+    if kb && part == Part::Group {
+        crate::view_kit::focus_ring(scene, th, &m, g, m.px(8.0));
+    }
+
+    // The list
+    paint_list(wb, scene, cx, th, &mut geo, focused, kb);
+
+    // Settings, pinned to the bottom
+    let st = geo.settings;
+    scene.fill_rect(Rect::new(st.x, st.y - m.px(7.0), st.w, 1.0), th.panel_divider);
+    nav_row(scene, cx, wb, th, st, Icon::Gear, "Settings", hover == Some(Hover::Part(Part::Settings)), kb && part == Part::Settings);
+
+    scene.pop_clip();
+    crate::view_kit::panel_finish(scene, r, m.px(crate::workbench::paint::PANEL_RADIUS), th.frame_bg, th.panel_outline);
+    wb.am.nav.geo = geo;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_row(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, th: &UiTheme, r: Rect, icon: Icon, text: &str, hover: bool, ring: bool) {
+    let m = wb.m;
+    if hover {
+        scene.fill_rounded(r, m.px(6.0), th.list_hover_bg);
+    }
+    let isz = m.px(16.0);
+    icons::draw(scene, icon, Rect::new(r.x + m.px(10.0), r.y + ((r.h - isz) * 0.5).round(), isz, isz), th.icon_subtle);
+    let l = cx.text().shape(text, FontId::UI, m.ui, th.sidebar_fg);
+    scene.draw_text_line(&l, Point::new(r.x + m.px(36.0), r.y), r.h);
+    if ring {
+        crate::view_kit::focus_ring(scene, th, &m, r, m.px(6.0));
+    }
+}
+
+/// A routine waits for approval or a Connections card waits: the
+/// routines keep no such state yet, so the dot comes with the Customize page.
+fn customize_waiting(wb: &Workbench) -> bool {
+    let _ = wb;
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, geo: &mut Geo, focused: bool, kb: bool) {
+    let m = wb.m;
+    let list = geo.list;
+    let total = content_h(wb);
+    let max = (total - list.h).max(0.0);
+    wb.am.nav.scroll = wb.am.nav.scroll.clamp(0.0, max);
+    let scroll = wb.am.nav.scroll;
+    let bar = total > list.h;
+    let row_w = list.w - if bar { m.px(6.0) } else { 0.0 };
+    let cur = current(wb);
+    let live = live_state(wb);
+    let hover = wb.am.nav.hover;
+    let focus_item = if wb.am.nav.focus == Part::List { wb.am.nav.focus_item } else { None };
+    let mut painted = 0;
+    if wb.am.nav.items.is_empty() {
+        let text = if wb.am.nav.search.text().trim().is_empty() { "No chats yet. Start one with New chat." } else { "No chats match." };
+        let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, list.w - m.px(20.0), th.text_subtle);
+        scene.draw_text_line(&l, Point::new((list.x + (list.w - l.width()) * 0.5).round(), list.y + m.px(12.0)), m.px(22.0));
+    }
+    scene.push_clip(list);
+    let mut y = list.y - scroll;
+    let n = wb.am.nav.items.len();
+    for i in 0..n {
+        let it = wb.am.nav.items[i];
+        let h = item_h(wb, it);
+        let top = y;
+        y += h;
+        if top + h <= list.y {
+            continue;
+        }
+        if top >= list.bottom() {
+            break;
+        }
+        let rr = Rect::new(list.x, top, row_w, h);
+        match it {
+            Item::Header(si) => {
+                let s = &wb.am.nav.sections[si];
+                let mut x = rr.x + m.px(10.0);
+                if s.folder.is_some() {
+                    let c = m.px(8.0);
+                    icons::draw(scene, if s.collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::new(x, rr.y + ((h - c) * 0.5).round(), c, c), th.icon_subtle);
+                    x += c + m.px(6.0);
+                }
+                let tl = cx.text().shape(&s.title, crate::workbench::UI_SEMIBOLD, m.ui_small, th.desc_fg);
+                scene.draw_text_line(&tl, Point::new(x, rr.y), h);
+                x += tl.width() + m.px(6.0);
+                if let Some(tag) = &s.tag {
+                    let tg = cx.text().shape(tag, FontId::UI, m.ui_small, th.fg);
+                    let tr = Rect::new(x, rr.y + ((h - m.px(18.0)) * 0.5).round(), tg.width() + m.px(12.0), m.px(18.0));
+                    let bg = if tag.starts_with("WSL") { th.tag_success_bg } else { th.tag_info_bg };
+                    scene.fill_rounded(tr, m.px(4.0), bg);
+                    scene.draw_text_line(&tg, Point::new(tr.x + m.px(6.0), tr.y), tr.h);
+                }
+                let plus = Rect::new(rr.right() - m.px(8.0) - m.px(20.0), rr.y + ((h - m.px(20.0)) * 0.5).round(), m.px(20.0), m.px(20.0));
+                let show_plus = s.folder.as_deref().is_some_and(|f| !f.is_empty()) && matches!(hover, Some(Hover::Header(x) | Hover::HeaderPlus(x)) if x == si);
+                if show_plus {
+                    crate::view_kit::icon_button(scene, th, plus, hover == Some(Hover::HeaderPlus(si)), |sc, r, c| icons::draw(sc, Icon::Add, r, c));
+                }
+                geo.lines.push((it, rr, if show_plus { plus } else { Rect::ZERO }));
+            }
+            Item::Row(si, ri) => {
+                painted += 1;
+                let row = wb.am.nav.sections[si].rows[ri].clone();
+                let on_screen = is_current(&cur, &row);
+                let hovered = matches!(hover, Some(Hover::Row(a, b) | Hover::More(a, b)) if a == si && b == ri);
+                if on_screen {
+                    scene.fill_rounded(rr, m.px(6.0), if focused { th.list_active_bg } else { th.list_inactive_bg });
+                } else if hovered {
+                    scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
+                }
+                let keyboard = kb && focus_item == Some(i);
+                if keyboard {
+                    scene.border(rr, 1.0, m.px(6.0), th.list_focus_outline);
+                }
+                let sq = m.px(14.0);
+                scene.fill_rounded(Rect::new(rr.x + m.px(10.0), rr.y + ((h - sq) * 0.5).round(), sq, sq), m.px(4.0), agent_colour(th, &row.agent));
+                let tx = rr.x + m.px(10.0) + sq + m.px(8.0);
+                let more = Rect::new(rr.right() - m.px(8.0) - m.px(22.0), rr.y + ((h - m.px(22.0)) * 0.5).round(), m.px(22.0), m.px(22.0));
+                let fg = if on_screen { th.text_strong } else { th.sidebar_fg };
+                let tw = (more.x - m.px(6.0) - tx).max(0.0);
+                let title = if row.highlights.is_empty() {
+                    crate::view_kit::ellipsize(cx, &row.title, FontId::UI, m.ui, tw, fg)
+                } else {
+                    crate::quick_input::shape_highlighted(cx, &row.title, &row.highlights, m.ui, fg, th.list_highlight_fg)
+                };
+                scene.push_clip(Rect::new(tx, rr.y, tw, h));
+                scene.draw_text_line(&title, Point::new(tx, rr.y), h);
+                scene.pop_clip();
+                // the state slot: exactly one of the warning dot, the running dot, the pin
+                if hovered || keyboard {
+                    crate::view_kit::icon_button(scene, th, more, hover == Some(Hover::More(si, ri)), |sc, r, c| icons::draw(sc, Icon::Ellipsis, r, c));
+                } else if crate::agent::handoff::handed_off(wb, &row.agent, &row.id).is_some() {
+                    let l = cx.text().shape("handed off", FontId::UI, m.ui_small, th.text_subtle);
+                    scene.draw_text_line(&l, Point::new(more.right() - l.width(), rr.y), h);
+                } else {
+                    let d = m.px(6.0);
+                    let dot = Rect::new(more.right() - m.px(8.0) - d, rr.y + ((h - d) * 0.5).round(), d, d);
+                    match (on_screen, live, row.pinned) {
+                        (true, "waiting", _) => scene.fill_rounded(dot, d * 0.5, th.state_warning),
+                        (true, "running", _) => scene.fill_rounded(dot, d * 0.5, th.desc_fg),
+                        (_, _, true) => paint_pin(scene, Rect::new(more.right() - m.px(12.0) - m.px(5.0), rr.y + ((h - m.px(12.0)) * 0.5).round(), m.px(12.0), m.px(12.0)), th.icon_subtle),
+                        _ => {}
+                    }
+                }
+                geo.lines.push((it, rr, more));
+            }
+        }
+    }
+    scene.pop_clip();
+    if bar {
+        let track = Rect::new(list.right() - m.px(6.0), list.y, m.px(6.0), list.h);
+        let th_h = (list.h * list.h / total).max(m.px(20.0));
+        let ty = track.y + (track.h - th_h) * (scroll / max.max(1.0));
+        scene.fill_rounded(Rect::new(track.x + m.px(1.0), ty, m.px(4.0), th_h), m.px(2.0), th.slider);
+    }
+    wb.am.nav.painted_rows = painted;
+}
+
+/// A pin mark: a round head on a short needle.
+fn paint_pin(scene: &mut Scene, r: Rect, c: Color) {
+    let head = (r.w * 0.55).round();
+    scene.fill_rounded(Rect::new(r.x + (r.w - head) * 0.5, r.y, head, head), head * 0.5, c);
+    let w = (r.w * 0.14).max(1.0);
+    scene.fill_rect(Rect::new((r.x + (r.w - w) * 0.5).round(), r.y + head - 1.0, w, r.h - head + 1.0), c);
+}
+
+// ---------------------------------------------------------------------------- pointer
+
+fn hit(wb: &Workbench, pos: Point) -> Option<Hover> {
+    let g = &wb.am.nav.geo;
+    if !wb.layout.sidebar.contains(pos) {
+        return None;
+    }
+    for (p, r) in [(Part::NewChat, g.new_chat), (Part::Search, g.search), (Part::Projects, g.projects), (Part::Customize, g.customize), (Part::Settings, g.settings)] {
+        if r.contains(pos) {
+            return Some(Hover::Part(p));
+        }
+    }
+    for (i, s) in g.segments.iter().enumerate() {
+        if s.contains(pos) {
+            return Some(Hover::Segment(i));
+        }
+    }
+    if !g.list.contains(pos) {
+        return None;
+    }
+    for (it, r, b) in &g.lines {
+        if !r.contains(pos) {
+            continue;
+        }
+        return Some(match *it {
+            Item::Header(si) if b.contains(pos) => Hover::HeaderPlus(si),
+            Item::Header(si) => Hover::Header(si),
+            Item::Row(si, ri) if b.contains(pos) => Hover::More(si, ri),
+            Item::Row(si, ri) => Hover::Row(si, ri),
+        });
+    }
+    None
+}
+
+/// Pointer events over the nav (the workbench routes them here in Agent Mode). Returns:
+/// used.
+pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+    match ev {
+        Event::MouseMove { pos, .. } => {
+            let h = hit(wb, *pos);
+            if h != wb.am.nav.hover {
+                wb.am.nav.hover = h;
+                cx.request_redraw();
+            }
+            if wb.am.nav.search.is_focused() {
+                wb.am.nav.search.event(ev, cx);
+            }
+            h.is_some()
+        }
+        Event::MouseLeave => {
+            wb.am.nav.hover = None;
+            false
+        }
+        Event::Scroll { delta, pos, .. } if wb.am.nav.geo.list.contains(*pos) => {
+            wb.am.nav.scroll += delta.y;
+            cx.request_redraw();
+            true
+        }
+        Event::MouseUp { .. } => {
+            wb.am.nav.search.event(ev, cx);
+            false
+        }
+        Event::MouseDown { button, pos, .. } => {
+            let h = hit(wb, *pos);
+            wb.am.nav.hover = h;
+            cx.request_redraw();
+            match (h, button) {
+                (Some(Hover::Part(Part::Search)), MouseButton::Left) => {
+                    wb.am.nav.focus = Part::Search;
+                    wb.am.nav.search.event(ev, cx);
+                }
+                (Some(Hover::Part(p)), MouseButton::Left) => {
+                    wb.am.nav.focus = p;
+                    activate(wb, cx, p);
+                }
+                (Some(Hover::Segment(i)), MouseButton::Left) => {
+                    wb.am.nav.focus = Part::Group;
+                    set_group(wb, if i == 0 { GroupBy::Day } else { GroupBy::Project });
+                }
+                (Some(Hover::Header(si)), MouseButton::Left) => toggle_section(wb, si, None),
+                (Some(Hover::HeaderPlus(si)), MouseButton::Left) => {
+                    if let Some(f) = wb.am.nav.sections.get(si).and_then(|s| s.folder.clone()) {
+                        new_chat_in(wb, cx, &f);
+                    }
+                }
+                (Some(Hover::Row(si, ri)), MouseButton::Left) => {
+                    focus_row_at(wb, si, ri);
+                    if let Some(r) = wb.am.nav.sections.get(si).and_then(|s| s.rows.get(ri)).cloned() {
+                        open_row(wb, cx, r);
+                    }
+                }
+                (Some(Hover::More(si, ri) | Hover::Row(si, ri)), _) => {
+                    focus_row_at(wb, si, ri);
+                    if let Some(r) = wb.am.nav.sections.get(si).and_then(|s| s.rows.get(ri)).cloned() {
+                        row_menu(wb, *pos, &r);
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn focus_row_at(wb: &mut Workbench, si: usize, ri: usize) {
+    let nav = &mut wb.am.nav;
+    nav.focus = Part::List;
+    nav.focus_item = nav.items.iter().position(|it| *it == Item::Row(si, ri));
+}
+
+fn set_group(wb: &mut Workbench, g: GroupBy) {
+    if wb.am.nav.group_by != g {
+        wb.am.nav.group_by = g;
+        wb.am.nav.scroll = 0.0;
+        save_state(wb);
+    }
+}
+
+/// Collapse or expand a project section (`want`: the state; `None`: toggle). Stored.
+fn toggle_section(wb: &mut Workbench, si: usize, want: Option<bool>) {
+    let Some(f) = wb.am.nav.sections.get(si).and_then(|s| s.folder.clone()) else { return };
+    let collapsed = wb.am.nav.collapsed.contains(&f);
+    let to = want.unwrap_or(!collapsed);
+    if to == collapsed {
+        return;
+    }
+    if to {
+        wb.am.nav.collapsed.insert(f);
+    } else {
+        wb.am.nav.collapsed.remove(&f);
+    }
+    save_state(wb);
+}
+
+fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
+    let a = |what: &str| json!({"do": what, "folder": r.folder, "agent": r.agent, "id": r.id, "title": r.title});
+    let entries = vec![
+        MenuEntry::with_args(if r.pinned { "Unpin" } else { "Pin" }, CHAT_ACTION, a(if r.pinned { "unpin" } else { "pin" })),
+        MenuEntry::with_args("Rename...", CHAT_ACTION, a("rename")),
+        MenuEntry::with_args("Open in New Window", CHAT_ACTION, a("newWindow")),
+        MenuEntry::with_args("Open in Editor", CHAT_ACTION, a("openInEditor")),
+        MenuEntry::with_args("Delete...", CHAT_ACTION, a("delete")),
+    ];
+    wb.open_context_menu(pos, entries);
+}
+
+// ---------------------------------------------------------------------------- keyboard
+
+/// A key or text event while the nav has the keyboard.
+pub fn key(wb: &mut Workbench, ev: &Event, cx: &mut Cx) {
+    cx.request_redraw();
+    let part = wb.am.nav.focus;
+    let (k, mods) = match ev {
+        Event::KeyDown { key, mods, .. } => (Some(*key), *mods),
+        _ => (None, ferrum_gfx::Modifiers::NONE),
+    };
+    // Tab / Shift+Tab move between the parts
+    if k == Some(Key::Tab) {
+        let i = PARTS.iter().position(|p| *p == part).unwrap_or(0);
+        let next = if mods.shift { (i + PARTS.len() - 1) % PARTS.len() } else { (i + 1) % PARTS.len() };
+        set_part(wb, PARTS[next]);
+        return;
+    }
+    if part == Part::Search {
+        if k == Some(Key::Escape) {
+            if wb.am.nav.search.text().is_empty() {
+                back_to_composer(wb, cx);
+            } else {
+                wb.am.nav.search.set_text("");
+            }
+            return;
+        }
+        if k == Some(Key::Down) {
+            set_part(wb, Part::List);
+            return;
+        }
+        if k == Some(Key::Enter) {
+            set_part(wb, Part::List);
+            if let Some(r) = focused_row(wb) {
+                open_row(wb, cx, r);
+            }
+            return;
+        }
+        wb.am.nav.search.event(ev, cx);
+        wb.am.nav.scroll = 0.0;
+        return;
+    }
+    // typing moves the focus to Search with the character
+    if let Event::TextInput(t) = ev {
+        if part == Part::List && !t.is_empty() && !t.chars().any(char::is_control) {
+            set_part(wb, Part::Search);
+            let s = &mut wb.am.nav.search;
+            let cur = format!("{}{t}", s.text());
+            s.set_text(cur);
+        }
+        return;
+    }
+    let Some(k) = k else { return };
+    if k == Key::Escape {
+        back_to_composer(wb, cx);
+        return;
+    }
+    match part {
+        Part::Group => match k {
+            Key::Left => set_group(wb, GroupBy::Day),
+            Key::Right => set_group(wb, GroupBy::Project),
+            Key::Enter | Key::Space => set_group(wb, if wb.am.nav.group_by == GroupBy::Day { GroupBy::Project } else { GroupBy::Day }),
+            _ => {}
+        },
+        Part::List => list_key(wb, cx, k, mods),
+        p => {
+            if matches!(k, Key::Enter | Key::Space) {
+                activate(wb, cx, p);
+            }
+        }
+    }
+}
+
+fn list_key(wb: &mut Workbench, cx: &mut Cx, k: Key, mods: ferrum_gfx::Modifiers) {
+    let rows: Vec<usize> = wb.am.nav.items.iter().enumerate().filter(|(_, it)| matches!(it, Item::Row(..))).map(|(i, _)| i).collect();
+    let cur = wb.am.nav.focus_item;
+    let pos = cur.and_then(|c| rows.iter().position(|r| *r == c));
+    let go = |wb: &mut Workbench, i: Option<usize>| {
+        if let Some(i) = i {
+            wb.am.nav.focus_item = Some(i);
+            reveal_item(wb, i);
+        }
+    };
+    match k {
+        Key::Down => go(wb, pos.map_or(rows.first().copied(), |p| rows.get(p + 1).or(rows.get(p)).copied())),
+        Key::Up => go(wb, pos.map_or(rows.first().copied(), |p| rows.get(p.saturating_sub(1)).copied())),
+        Key::Home => go(wb, rows.first().copied()),
+        Key::End => go(wb, rows.last().copied()),
+        Key::Enter => {
+            if let Some(r) = focused_row(wb) {
+                open_row(wb, cx, r);
+            }
+        }
+        Key::F(2) => {
+            if let Some(r) = focused_row(wb) {
+                rename_row(wb, r);
+            }
+        }
+        Key::Delete => {
+            if let Some(r) = focused_row(wb) {
+                delete_row(wb, r);
+            }
+        }
+        Key::F(10) if mods.shift => menu_for_focused(wb),
+        Key::ContextMenu => menu_for_focused(wb),
+        Key::Left | Key::Right => {
+            // a project's section: Left collapses, Right expands
+            if let Some(Item::Row(si, _)) = cur.and_then(|c| wb.am.nav.items.get(c).copied()) {
+                toggle_section(wb, si, Some(k == Key::Left));
+                rebuild(wb);
+                let first_of = wb.am.nav.items.iter().position(|it| matches!(it, Item::Row(s, _) if *s == si));
+                if first_of.is_some() {
+                    wb.am.nav.focus_item = first_of;
+                } else {
+                    // collapsed: the focus goes to the next visible row
+                    wb.am.nav.focus_item = wb.am.nav.items.iter().position(|it| matches!(it, Item::Row(s, _) if *s > si)).or(first_row(&wb.am.nav.items));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn menu_for_focused(wb: &mut Workbench) {
+    let Some(r) = focused_row(wb) else { return };
+    let i = wb.am.nav.focus_item.unwrap_or(0);
+    let at = wb.am.nav.geo.lines.iter().find(|(it, _, _)| Some(*it) == wb.am.nav.items.get(i).copied()).map(|(_, rr, _)| Point::new(rr.x + rr.w * 0.5, rr.bottom()));
+    let pos = at.unwrap_or(Point::new(wb.layout.sidebar.x + 20.0, wb.layout.sidebar.y + 200.0));
+    row_menu(wb, pos, &r);
+}
+
+fn reveal_item(wb: &mut Workbench, i: usize) {
+    let top = item_top(wb, i);
+    let h = wb.m.px(ROW_H);
+    let list_h = wb.am.nav.geo.list.h;
+    let nav = &mut wb.am.nav;
+    if top < nav.scroll {
+        nav.scroll = top;
+    } else if top + h > nav.scroll + list_h && list_h > 0.0 {
+        nav.scroll = top + h - list_h;
+    }
+}
+
+fn focused_row(wb: &Workbench) -> Option<Row> {
+    let nav = &wb.am.nav;
+    nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).cloned()
+}
+
+fn set_part(wb: &mut Workbench, p: Part) {
+    rebuild(wb);
+    let nav = &mut wb.am.nav;
+    nav.focus = p;
+    if p == Part::List && nav.focus_item.is_none_or(|i| !matches!(nav.items.get(i), Some(Item::Row(..)))) {
+        nav.focus_item = first_row(&nav.items);
+    }
+    if p == Part::Search {
+        nav.search.set_focused(true);
+        nav.search.select_all();
+    }
+}
+
+/// Give the nav the keyboard at `p` (shows it when hidden).
+pub fn focus(wb: &mut Workbench, cx: &mut Cx, p: Part) {
+    if !wb.am.nav.visible {
+        wb.am.nav.visible = true;
+        save_state(wb);
+    }
+    wb.focus_sidebar(cx);
+    set_part(wb, p);
+    cx.request_redraw();
+}
+
+fn back_to_composer(wb: &mut Workbench, cx: &mut Cx) {
+    wb.am.nav.search.set_focused(false);
+    crate::agent::open_chat(wb, cx);
+}
+
+/// Enter / a click on a part.
+fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
+    match p {
+        Part::NewChat => {
+            wb.run_command(cx, NEW_CHAT, &Value::Null);
+        }
+        Part::Search => set_part(wb, Part::Search),
+        Part::Projects => projects_pick(wb),
+        Part::Customize => show_customize(wb, cx),
+        Part::Settings => settings_pick(wb),
+        Part::Group => set_group(wb, if wb.am.nav.group_by == GroupBy::Day { GroupBy::Project } else { GroupBy::Day }),
+        Part::List => {}
+    }
+}
+
+// ---------------------------------------------------------------------------- pages (interim)
+
+/// Projects: a Quick Pick "Start a chat in" with "No
+/// project", the recent folders and "Open folder...".
+fn projects_pick(wb: &mut Workbench) {
+    use crate::quick_input::QuickItem;
+    let mut items = vec![QuickItem { label: "No project".into(), description: "a private scratch folder".into(), id: "none".into(), ..Default::default() }];
+    for f in wb.store.state.recent_folders.iter().filter(|f| !super::scratch::is_scratch(f)).take(20) {
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.to_string_lossy().into_owned());
+        items.push(QuickItem { label: name, description: crate::pathfmt::path(f), id: format!("folder:{}", f.to_string_lossy()), ..Default::default() });
+    }
+    items.push(QuickItem { label: "Open folder...".into(), id: "open".into(), ..Default::default() });
+    crate::quick_input::open_pick(wb, "Start a chat in", items, |wb, cx, it| match it.id.as_str() {
+        "none" => {
+            wb.run_command(cx, NEW_CHAT_NO_PROJECT, &Value::Null);
+        }
+        "open" => {
+            wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
+        }
+        id => {
+            if let Some(f) = id.strip_prefix("folder:") {
+                new_chat_in(wb, cx, f);
+            }
+        }
+    });
+}
+
+/// Customize: the Agent Customizations view in the editor window.
+fn show_customize(wb: &mut Workbench, cx: &mut Cx) {
+    super::open_in_editor(wb, cx, None);
+    if let Some(i) = wb.sidebar.index_of(crate::agent::customize::VIEW_ID) {
+        wb.sidebar.active = i;
+        wb.focus_sidebar(cx);
+    }
+}
+
+/// Settings: a Quick Pick of the settings Agent Mode uses.
+fn settings_pick(wb: &mut Workbench) {
+    use crate::quick_input::QuickItem;
+    let items = vec![
+        QuickItem { label: "Colour theme...".into(), id: "workbench.action.selectTheme".into(), ..Default::default() },
+        QuickItem { label: "Open settings.json in the editor".into(), id: "json".into(), ..Default::default() },
+    ];
+    crate::quick_input::open_pick(wb, "Settings", items, |wb, cx, it| {
+        if it.id == "json" {
+            super::open_in_editor(wb, cx, None);
+            wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
+        } else {
+            let id = it.id.clone();
+            wb.run_command(cx, &id, &Value::Null);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------- actions
+
+fn summary(r: &Row) -> Summary {
+    Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
+}
+
+fn rename_row(wb: &mut Workbench, r: Row) {
+    let title = r.title.clone();
+    crate::quick_input::open_prompt(wb, "Rename the chat (empty: the agent's own title)", &title, Some(0..title.len()), move |wb, _cx, t| {
+        crate::agent::history::rename_in(wb, &r.folder, &r.agent, &r.id, &t);
+    });
+}
+
+fn delete_row(wb: &mut Workbench, r: Row) {
+    let s = summary(&r);
+    crate::agent::history::delete_in(wb, &r.folder, s);
+}
+
+/// Where a switch goes.
+#[derive(Clone, Debug)]
+enum Target {
+    Folder(PathBuf),
+    NoProject,
+}
+
+/// What follows the switch.
+#[derive(Clone, Debug)]
+enum Then {
+    Open(Row),
+    NewChat,
+}
+
+/// Open chat `r`: in this folder as "Show Chats..." does; in another one after a light
+/// folder switch (asked first while this window's agent works).
+pub(crate) fn open_row(wb: &mut Workbench, cx: &mut Cx, r: Row) {
+    let here = crate::agent::history::folder(wb).map(|(k, _)| k);
+    if here.as_deref() == Some(r.folder.as_str()) {
+        crate::agent::history::open_past(wb, cx, summary(&r));
+        crate::agent::open_chat(wb, cx);
+        return;
+    }
+    let Some(path) = local_path(&r.folder) else {
+        wb.notify(crate::notify::Level::Info, &format!("{} is a remote project: open it with \u{201c}Connect to WSL, SSH or a container\u{201d}, then pick the chat.", folder_name(&r.folder)));
+        return;
+    };
+    if !path.is_dir() {
+        wb.notify(crate::notify::Level::Warning, &format!("The folder {} does not exist any more.", crate::pathfmt::path(&path)));
+        return;
+    }
+    guarded_switch(wb, cx, Target::Folder(path), Then::Open(r));
+}
+
+/// A new chat in project `key` (the section's plus, the Projects pick).
+fn new_chat_in(wb: &mut Workbench, cx: &mut Cx, key: &str) {
+    let here = crate::agent::history::folder(wb).map(|(k, _)| k);
+    if here.as_deref() == Some(key) {
+        wb.run_command(cx, NEW_CHAT, &Value::Null);
+        return;
+    }
+    match local_path(key).filter(|p| p.is_dir()) {
+        Some(p) => guarded_switch(wb, cx, Target::Folder(p), Then::NewChat),
+        None => wb.notify(crate::notify::Level::Info, &format!("{} cannot be opened from here.", folder_name(key))),
+    }
+}
+
+/// Switch this window's project, asking first while its agent works.
+fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
+    if !busy(wb) {
+        switch_now(wb, cx, target, then);
+        return;
+    }
+    let agent = crate::agent::history::agent_name(wb, &wb.agent.selected.clone());
+    let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::title_text(wb) };
+    let detail = match &target {
+        Target::Folder(p) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        Target::NoProject => "Starting a chat without a project stops it. Open a new window to keep both.".to_string(),
+    };
+    let m = crate::modal::Modal::new(&format!("{agent} is still working in {project}."), &detail, &["Stop and Switch", "Open in New Window", "Cancel"], 2, move |wb, cx, c| match c {
+        0 => switch_now(wb, cx, target.clone(), then.clone()),
+        1 => {
+            let mut args = vec!["--agent".to_string()];
+            if let Target::Folder(p) = &target {
+                args.push(p.to_string_lossy().into_owned());
+            }
+            spawn_window(wb, args);
+        }
+        _ => {}
+    })
+    .irreversible(0);
+    wb.show_modal(m);
+}
+
+/// Start `ferrum <args>` as a window of its own (headless runs only record it).
+fn spawn_window(wb: &mut Workbench, args: Vec<String>) {
+    if wb.headless {
+        wb.am.nav.new_windows.push(args);
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            wb.notify(crate::notify::Level::Error, &format!("Could not open a new window: {e}"));
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match ferrum_platform::process::spawn_detached(&mut cmd) {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new().name("new-window-reap".into()).spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => wb.notify(crate::notify::Level::Error, &format!("Could not open a new window: {e}")),
+    }
+}
+
+fn switch_now(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
+    match target {
+        Target::Folder(p) => {
+            super::light::open_project(wb, cx, &p);
+            let opened = wb.workspace.as_ref().and_then(|w| w.local_root()).is_some_and(|r| ferrum_platform::paths::eq(&r, &p));
+            if !opened {
+                return;
+            }
+            match then {
+                Then::Open(r) => {
+                    crate::agent::history::skip_reopen(wb);
+                    crate::agent::history::open_past(wb, cx, summary(&r));
+                    crate::agent::open_chat(wb, cx);
+                }
+                Then::NewChat => {
+                    crate::agent::history::skip_reopen(wb);
+                    crate::agent::new_chat(wb, cx);
+                }
+            }
+        }
+        Target::NoProject => {
+            super::light::close_project(wb, cx);
+            super::scratch::new_chat(wb);
+            crate::agent::new_chat(wb, cx);
+        }
+    }
+    cx.request_redraw();
+}
+
+/// New Chat (`ctrl+n`): a new chat in the current project; in a scratch chat, a new chat
+/// without a project (its own scratch folder at its first message).
+fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.trust.scratch && wb.workspace.is_some() {
+        new_chat_no_project(wb, cx);
+        return;
+    }
+    crate::agent::new_chat(wb, cx);
+}
+
+fn new_chat_no_project(wb: &mut Workbench, cx: &mut Cx) {
+    if wb.workspace.is_none() {
+        super::scratch::new_chat(wb);
+        crate::agent::new_chat(wb, cx);
+        return;
+    }
+    guarded_switch(wb, cx, Target::NoProject, Then::NewChat);
+}
+
+/// Next / previous chat in list order (`ctrl+tab`).
+fn step_chat(wb: &mut Workbench, cx: &mut Cx, forward: bool) {
+    rebuild(wb);
+    let cur = current(wb);
+    let rows: Vec<Row> = wb.am.nav.items.iter().filter_map(|it| row_of(&wb.am.nav.sections, *it)).cloned().collect();
+    if rows.is_empty() {
+        return;
+    }
+    let at = rows.iter().position(|r| is_current(&cur, r));
+    let next = match at {
+        Some(i) if forward => (i + 1) % rows.len(),
+        Some(i) => (i + rows.len() - 1) % rows.len(),
+        None => 0,
+    };
+    open_row(wb, cx, rows[next].clone());
+}
+
+/// A row action (the row menu).
+fn chat_action(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    rebuild(wb);
+    let found = wb.am.nav.sections.iter().flat_map(|sec| sec.rows.iter()).find(|r| r.folder == s("folder") && r.agent == s("agent") && r.id == s("id")).cloned();
+    let Some(r) = found else { return };
+    match s("do").as_str() {
+        "open" => open_row(wb, cx, r),
+        "pin" => crate::agent::history::pin_in(wb, &r.folder, &r.agent, &r.id, true),
+        "unpin" => crate::agent::history::pin_in(wb, &r.folder, &r.agent, &r.id, false),
+        "rename" => rename_row(wb, r),
+        "delete" => delete_row(wb, r),
+        "newWindow" => match local_path(&r.folder) {
+            Some(p) => spawn_window(wb, vec!["--agent".into(), p.to_string_lossy().into_owned()]),
+            None => wb.notify(crate::notify::Level::Info, "A remote project opens in a new window from the Remote menu."),
+        },
+        "openInEditor" => {
+            open_row(wb, cx, r.clone());
+            let here = crate::agent::history::folder(wb).map(|(k, _)| k);
+            if here.as_deref() == Some(r.folder.as_str()) {
+                super::open_in_editor(wb, cx, None);
+            }
+        }
+        _ => {}
+    }
+    cx.request_redraw();
+}
+
+/// Toggle the nav (`ctrl+b` in Agent Mode). Stored.
+pub fn toggle(wb: &mut Workbench, cx: &mut Cx) {
+    wb.am.nav.visible = !wb.am.nav.visible;
+    if !wb.am.nav.visible && wb.focus == Focus::Sidebar {
+        crate::agent::open_chat(wb, cx);
+    }
+    save_state(wb);
+    cx.request_redraw();
+}
+
+/// The window gained the focus: another window may have changed the chat index.
+pub fn window_focused(wb: &mut Workbench) {
+    if wb.am.nav.visible && crate::agent::history::reload_if_changed(wb) {
+        log::info!("agent mode: the chat index changed in another window");
+    }
+}
+
+pub fn register(wb: &mut Workbench) {
+    use crate::commands::Command;
+    let c = &mut wb.commands;
+    c.register(Command::new(NEW_CHAT, "New Chat", |wb, cx, _| new_chat(wb, cx)).category("Ferrum"));
+    c.register(Command::new(NEW_CHAT_NO_PROJECT, "New Chat Without a Project", |wb, cx, _| new_chat_no_project(wb, cx)).category("Ferrum"));
+    c.register(Command::new(SEARCH, "Search Chats", |wb, cx, _| focus(wb, cx, Part::Search)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.nextChat", "Next Chat", |wb, cx, _| step_chat(wb, cx, true)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.previousChat", "Previous Chat", |wb, cx, _| step_chat(wb, cx, false)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showProjects", "Show Projects", |wb, _cx, _| projects_pick(wb)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showCustomize", "Show Customize", |wb, cx, _| show_customize(wb, cx)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showSettings", "Show Settings", |wb, _cx, _| settings_pick(wb)).category("Ferrum"));
+    c.register(
+        Command::new("ferrum.agentMode.pinChat", "Pin or Unpin Chat", |wb, _cx, _| {
+            let Some((f, a, i)) = current(wb) else { return };
+            let pinned = crate::agent::history::index(wb).entries.iter().any(|e| e.folder == f && e.agent == a && e.id == i && e.pinned);
+            crate::agent::history::pin_in(wb, &f, &a, &i, !pinned);
+        })
+        .category("Ferrum"),
+    );
+    c.register(
+        Command::new("ferrum.agentMode.groupBy", "Group Chats By Day or Project", |wb, _cx, a| {
+            let g = match a.get("by").and_then(Value::as_str) {
+                Some("project") => GroupBy::Project,
+                Some("day") => GroupBy::Day,
+                _ if wb.am.nav.group_by == GroupBy::Day => GroupBy::Project,
+                _ => GroupBy::Day,
+            };
+            set_group(wb, g);
+        })
+        .category("Ferrum"),
+    );
+    c.register(Command::new("ferrum.agentMode.focusList", "Focus Chat List", |wb, cx, _| focus(wb, cx, Part::List)).category("Ferrum"));
+    c.register(Command::new(CHAT_ACTION, "Chat List Action", |wb, cx, a| chat_action(wb, cx, a)).hidden());
+}
+
+// ---------------------------------------------------------------------------- dump / bench
+
+fn rect_json(r: Rect) -> Value {
+    json!([r.x, r.y, r.w, r.h])
+}
+
+/// dump-state `/agentMode/nav`.
+pub fn dump(wb: &mut Workbench) -> Value {
+    if wb.mode != super::WindowMode::Agent {
+        return Value::Null;
+    }
+    rebuild(wb);
+    let cur = current(wb);
+    let nav = &wb.am.nav;
+    let painted: Vec<(Item, Rect, Rect)> = nav.geo.lines.clone();
+    let rect_of = |it: Item| painted.iter().find(|(i, _, _)| *i == it).map(|(_, r, b)| (*r, *b));
+    let sections: Vec<Value> = nav
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(si, s)| {
+            json!({
+                "title": s.title,
+                "tag": s.tag,
+                "folder": s.folder,
+                "collapsed": s.collapsed,
+                "rect": rect_of(Item::Header(si)).map(|(r, _)| rect_json(r)),
+                "rows": s.rows.iter().enumerate().map(|(ri, r)| {
+                    let rr = rect_of(Item::Row(si, ri));
+                    json!({
+                        "title": r.title,
+                        "agent": r.agent,
+                        "folder": r.folder,
+                        "pinned": r.pinned,
+                        "state": row_state(wb, &cur, r),
+                        "current": is_current(&cur, r),
+                        "highlights": r.highlights,
+                        "rect": rr.map(|(r, _)| rect_json(r)),
+                        "more": rr.map(|(_, b)| rect_json(b)),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let focused = wb.focus == Focus::Sidebar;
+    let g = &nav.geo;
+    json!({
+        "visible": nav.visible,
+        "width": nav.width,
+        "rect": rect_json(wb.layout.sidebar),
+        "groupBy": nav.group_by.name(),
+        "query": nav.search.text(),
+        "focus": focused.then(|| nav.focus.name()),
+        "focusRow": nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).filter(|_| focused && nav.focus == Part::List).map(|r| json!({"title": r.title, "folder": r.folder})),
+        "sections": sections,
+        "totalRows": nav.sections.iter().map(|s| s.rows.len()).sum::<usize>(),
+        "paintedRows": nav.painted_rows,
+        "empty": nav.items.is_empty().then(|| if nav.search.text().trim().is_empty() { "No chats yet. Start one with New chat." } else { "No chats match." }),
+        "newChat": rect_json(g.new_chat),
+        "search": rect_json(g.search),
+        "projects": rect_json(g.projects),
+        "customize": rect_json(g.customize),
+        "groupControl": { "rect": rect_json(g.group), "segments": g.segments.iter().map(|r| rect_json(*r)).collect::<Vec<_>>() },
+        "list": rect_json(g.list),
+        "settings": rect_json(g.settings),
+    })
+}
+
+/// `bench-nav-search <n> <query>`: the search over the index, `n` times, one keystroke
+/// each (the query typed a character at a time, cycling); prints the times.
+pub fn bench_search(wb: &mut Workbench, n: usize, query: &str) -> String {
+    let mut times = Vec::with_capacity(n);
+    let chars: Vec<char> = query.chars().collect();
+    for k in 0..n.max(1) {
+        let len = 1 + k % chars.len().max(1);
+        let q: String = chars.iter().take(len).collect();
+        wb.am.nav.search.set_text(q);
+        let t0 = std::time::Instant::now();
+        rebuild(wb);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    wb.am.nav.search.set_text(query);
+    rebuild(wb);
+    times.sort_by(|a, b| a.total_cmp(b));
+    let q = |f: f64| times[((times.len() - 1) as f64 * f).round() as usize];
+    let entries = crate::agent::history::index(wb).entries.len();
+    format!("bench-nav-search {} queries over {entries} entries: median {:.3} ms, p95 {:.3} ms, max {:.3} ms", times.len(), q(0.5), q(0.95), times[times.len() - 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_keys() {
+        assert_eq!(split_key("/home/u/p"), (None, "/home/u/p"));
+        assert_eq!(split_key("WSL: Ubuntu:/home/u/proj"), (Some("WSL: Ubuntu"), "/home/u/proj"));
+        assert_eq!(folder_name("WSL: Ubuntu:/home/u/proj"), "proj");
+        assert_eq!(folder_name("/home/u/p/"), "p");
+        assert_eq!(local_path("SSH: box:/srv/x"), None);
+        let root = Path::new("/s");
+        assert!(is_scratch_key("/s/20261130-a1b2c3", Some(root)));
+        assert!(!is_scratch_key("/s/x/20261130-a1b2c3", Some(root)));
+        assert!(!is_scratch_key("/t/20261130-a1b2c3", Some(root)));
+        assert!(!is_scratch_key("/s/20261130-a1b2c3", None));
+    }
+}
