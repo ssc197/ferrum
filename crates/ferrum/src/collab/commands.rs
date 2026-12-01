@@ -10,7 +10,6 @@ use serde_json::Value;
 const CAT: &str = "Collaboration";
 
 const LATER: &str = "Following participants arrives with a later update.";
-const EDIT_LATER: &str = "Editing together arrives with the next update.";
 
 pub fn register(r: &mut CommandRegistry) {
     r.register(
@@ -70,19 +69,36 @@ pub fn register(r: &mut CommandRegistry) {
         r.register(Command::new(id, title, |wb, _cx, _| wb.notify(Level::Info, LATER)).category(CAT));
     }
     r.register(Command::new("ferrum.collab.stopFollowing", "Stop Following", |_wb, _cx, _| {}).category(CAT));
+    // whose role would change.
     r.register(
-        Command::new("ferrum.collab.makeReadOnly", "Make Participant Read-Only...", |wb, _cx, _| {
-            wb.notify(Level::Info, "Every participant is read-only in this version.");
+        Command::new("ferrum.collab.makeReadOnly", "Make Participant Read-Only...", |wb, _cx, a| {
+            if let Some(id) = a.get("participant").and_then(Value::as_u64) {
+                return session::set_role(wb, id as u8, true);
+            }
+            pick_role(wb, true);
         })
         .category(CAT),
     );
-    r.register(Command::new("ferrum.collab.makeReadWrite", "Make Participant Read-Write...", |wb, _cx, _| wb.notify(Level::Info, EDIT_LATER)).category(CAT));
-    r.register(Command::new("ferrum.collab.makeSessionReadOnly", "Make Session Read-Only", |wb, _cx, _| {
-        if let Some(h) = wb.collab.host.as_mut() {
-            h.read_only = true;
-            super::update_status(wb);
-        }
-    }).category(CAT).hidden());
+    r.register(
+        Command::new("ferrum.collab.makeReadWrite", "Make Participant Read-Write...", |wb, _cx, a| {
+            if let Some(id) = a.get("participant").and_then(Value::as_u64) {
+                return session::set_role(wb, id as u8, false);
+            }
+            pick_role(wb, false);
+        })
+        .category(CAT),
+    );
+    r.register(Command::new("ferrum.collab.makeSessionReadOnly", "Make Session Read-Only", |wb, _cx, _| session::set_session_read_only(wb, true)).category(CAT).hidden());
+    // The popover's "Guests can edit" switch.
+    r.register(
+        Command::new("ferrum.collab.toggleGuestsCanEdit", "Toggle Guests Can Edit", |wb, _cx, _| {
+            if let Some(ro) = wb.collab.host.as_ref().map(|h| h.read_only) {
+                session::set_session_read_only(wb, !ro);
+            }
+        })
+        .category(CAT)
+        .hidden(),
+    );
     r.register(
         Command::new("ferrum.collab.remove", "Remove Participant...", |wb, _cx, a| {
             if let Some(id) = a.get("participant").and_then(Value::as_u64) {
@@ -97,7 +113,9 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(
         Command::new("ferrum.collab.accept", "Accept Join Request", |wb, _cx, a| {
             let ticket = a.get("ticket").or_else(|| a.get("participant")).and_then(Value::as_u64);
-            let ro = a.get("readOnly").and_then(Value::as_bool).unwrap_or(true);
+            // Accept: read-write, unless the session is read-only.
+            let session_ro = wb.collab.host.as_ref().is_some_and(|h| h.read_only);
+            let ro = a.get("readOnly").and_then(Value::as_bool).unwrap_or(session_ro);
             session::decide(wb, ticket, true, ro);
         })
         .category(CAT)
@@ -128,6 +146,17 @@ pub fn register(r: &mut CommandRegistry) {
         Command::new("ferrum.collab.test.mark", "Collaboration Test Mark", |wb, _cx, a| {
             if super::test_mode() && wb.start.test_mode {
                 write_marks(a);
+            }
+        })
+        .hidden(),
+    );
+    r.register(
+        Command::new("ferrum.collab.test.resync", "Collaboration Test Resync", |wb, _cx, _| {
+            if super::test_mode()
+                && wb.start.test_mode
+                && let Some(id) = wb.active_doc_id()
+            {
+                wb.docs.collab_resync(id);
             }
         })
         .hidden(),
@@ -209,6 +238,7 @@ pub fn show_menu(wb: &mut Workbench) {
         add("Follow Participant...", "ferrum.collab.follow");
         add("Focus Participants", "ferrum.collab.focus");
         add("Make Participant Read-Only...", "ferrum.collab.makeReadOnly");
+        add("Make Participant Read-Write...", "ferrum.collab.makeReadWrite");
         add("Remove Participant...", "ferrum.collab.remove");
         add("Stop Collaboration Session", "ferrum.collab.end");
     } else if let Some(g) = wb.collab.guest.as_ref() {
@@ -234,9 +264,29 @@ pub fn show_menu(wb: &mut Workbench) {
     });
 }
 
+/// Pick a guest whose role becomes `read_only`.
+fn pick_role(wb: &mut Workbench, read_only: bool) {
+    let Some(h) = wb.collab.host.as_ref() else { return };
+    let items: Vec<QuickItem> = h.guests.values().filter(|g| g.read_only != read_only).map(|g| QuickItem { label: g.name.clone(), id: g.id.to_string(), description: role_text(g.read_only).into(), ..Default::default() }).collect();
+    if items.is_empty() {
+        let text = if read_only { "Every guest is read-only." } else { "Every guest can edit." };
+        return wb.notify(Level::Info, text);
+    }
+    let placeholder = if read_only { "Select a participant to make read-only" } else { "Select a participant to make read-write" };
+    quick_input::open_pick(wb, placeholder, items, move |wb, _cx, it| {
+        if let Ok(id) = it.id.parse::<u8>() {
+            session::set_role(wb, id, read_only);
+        }
+    });
+}
+
+fn role_text(read_only: bool) -> &'static str {
+    if read_only { "Read-Only" } else { "Can edit" }
+}
+
 fn pick_participant(wb: &mut Workbench, placeholder: &str, then: impl FnOnce(&mut Workbench, u8) + 'static) {
     let Some(h) = wb.collab.host.as_ref() else { return };
-    let items: Vec<QuickItem> = h.guests.values().map(|g| QuickItem { label: g.name.clone(), id: g.id.to_string(), description: "Read-Only".into(), ..Default::default() }).collect();
+    let items: Vec<QuickItem> = h.guests.values().map(|g| QuickItem { label: g.name.clone(), id: g.id.to_string(), description: role_text(g.read_only).into(), ..Default::default() }).collect();
     if items.is_empty() {
         return wb.notify(Level::Info, "Nobody else is in the session.");
     }

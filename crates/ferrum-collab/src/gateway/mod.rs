@@ -29,13 +29,18 @@ use ferrum_remote_proto::msg::{self, Msg, code};
 use ferrum_remote_proto::{Handler, Link, LinkOptions, RemotePath};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Channels a guest may have open at once.
 pub const MAX_CHANNELS: usize = 16;
 /// Most bytes a worker leaves queued on the link before keeping output in its outbox.
 pub const HIGH_WATER: usize = 512 * 1024;
+/// The host's receive window on a guest's documents channel: the bound of a guest's input
+/// waiting for the UI thread
+/// A larger message (a `DocOps` is at most 8 MiB) still gets through
+/// alone, so at most `DOCS_WINDOW + 32 MiB` (the link's message limit) is ever held.
+pub const DOCS_WINDOW: u32 = 4 << 20;
 
 /// What a guest's `Welcome` announces. `fs-subscriptions` is not among
 /// them: the guest's finder forwards watcher events itself (`FinderApply`), so no service
@@ -74,8 +79,12 @@ pub enum CollabChannel {
 pub enum GatewayEvent {
     /// The guest opened a collaboration channel (the app may send on it from now on).
     Opened(CollabChannel),
-    /// A message of the guest on a collaboration channel.
-    Message(CollabChannel, Msg),
+    /// A message of the guest on a collaboration channel, and its size on the link. A
+    /// documents-channel message stays counted against the channel's window until the app
+    /// calls [`Gateway::consumed`] with that size
+    /// a session-channel message is consumed at
+    /// once (size 0).
+    Message(CollabChannel, Msg, u32),
     /// The link ended (the guest left, closed or the connection broke). Reported once.
     Closed(String),
 }
@@ -100,6 +109,9 @@ pub(crate) struct Shared {
     chans: Mutex<HashMap<u32, Kind>>,
     collab: Mutex<HashMap<CollabChannel, u32>>,
     closed: AtomicBool,
+    /// Documents-channel bytes received and not yet consumed by the app, and their peak.
+    pending: AtomicU64,
+    peak: AtomicU64,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,6 +208,8 @@ impl Gateway {
             chans: Mutex::new(HashMap::new()),
             collab: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            pending: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
         });
         let max = sh.cfg.max_channels;
         let link = Link::start(reader, writer, Arc::new(GwHandler(sh.clone())), LinkOptions { preamble_scan: 0, max_channels: max + 4 })?;
@@ -223,6 +237,24 @@ impl Gateway {
             Some(id) => self.link.send_blocking(id, m),
             None => false,
         }
+    }
+
+    /// The app integrated a documents-channel message of `size` bytes: its credit goes back
+    /// to the guest.
+    pub fn consumed(&self, ch: CollabChannel, size: u32) {
+        if size == 0 {
+            return;
+        }
+        // (Every size handed out was added: the subtraction cannot pass zero.)
+        self.sh.pending.fetch_sub(size as u64, Ordering::SeqCst);
+        if let Some(id) = lock(&self.sh.collab).get(&ch).copied() {
+            self.link.consumed(id, size);
+        }
+    }
+
+    /// Documents-channel bytes received and not consumed yet (now, and the peak).
+    pub fn pending_input(&self) -> (u64, u64) {
+        (self.sh.pending.load(Ordering::SeqCst), self.sh.peak.load(Ordering::SeqCst))
     }
 
     /// Is the collaboration channel open?
@@ -281,7 +313,10 @@ impl Handler for GwHandler {
             Some(Kind::Collab(c)) => {
                 let c = *c;
                 drop(chans);
-                link.consumed(chan, size);
+                let deferred = c == CollabChannel::Docs && !matches!(m, Msg::Close(_));
+                if !deferred {
+                    link.consumed(chan, size);
+                }
                 if let Msg::Close(_) = m {
                     lock(&sh.chans).remove(&chan);
                     lock(&sh.collab).remove(&c);
@@ -289,7 +324,14 @@ impl Handler for GwHandler {
                     link.forget(chan);
                     return;
                 }
-                sh.push(GatewayEvent::Message(c, m));
+                let size = if deferred {
+                    let now = sh.pending.fetch_add(size as u64, Ordering::SeqCst) + size as u64;
+                    sh.peak.fetch_max(now, Ordering::SeqCst);
+                    size
+                } else {
+                    0
+                };
+                sh.push(GatewayEvent::Message(c, m, size));
                 return;
             }
             None => {}
@@ -321,9 +363,9 @@ impl Handler for GwHandler {
                 chans.insert(chan, Kind::Collab(c));
                 drop(collab);
                 drop(chans);
-                // The documents channel carries snapshots: the remote documents' window.
+                // What the guest may have in flight towards the UI thread.
                 if c == CollabChannel::Docs {
-                    link.set_recv_window(chan, 8 << 20);
+                    link.set_recv_window(chan, DOCS_WINDOW);
                 }
                 link.send(chan, &msg::Opened { pid: 0, info: String::new() }.into());
                 sh.push(GatewayEvent::Opened(c));

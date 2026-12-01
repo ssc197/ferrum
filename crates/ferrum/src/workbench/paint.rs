@@ -651,7 +651,7 @@ impl Workbench {
             // VS Code: `proj [WSL: Ubuntu]`.
             .map(|n| if self.host.is_remote() { format!("{n} [{}]", self.host.label()) } else { n });
         let file = self.active_doc_view().map(|(d, _)| {
-            let dirty = if d.is_dirty() { "● " } else { "" };
+            let dirty = if d.shows_dirty() { "● " } else { "" };
             format!("{dirty}{}", d.title())
         });
         match (file, folder) {

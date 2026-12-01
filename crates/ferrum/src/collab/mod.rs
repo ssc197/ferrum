@@ -127,6 +127,9 @@ pub fn end_of_turn(wb: &mut Workbench) {
         session::serve_waiting(wb);
         session::flush(wb);
     }
+    if wb.docs.collab.is_some() {
+        wb.docs.collab_end_of_turn();
+    }
 }
 
 pub fn update_status(wb: &mut Workbench) {

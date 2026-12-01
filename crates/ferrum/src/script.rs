@@ -1223,7 +1223,7 @@ impl Workbench {
                 "remote": d.is_remote(),
                 "saving": self.docs.save_pending(d.id),
                 "title": d.title(),
-                "dirty": d.is_dirty(),
+                "dirty": d.shows_dirty(),
                 "language": d.language.id,
                 "lineCount": b.len_lines(),
                 "eol": format!("{:?}", b.line_ending()),
@@ -1237,6 +1237,10 @@ impl Workbench {
                 // (The length last OBSERVED on disk: of the file that differs, while it does.)
                 "diskBytes": d.disk_now.or(d.disk).map(|s| s.len),
                 "text": (b.len_bytes() <= 65536).then(|| b.text()),
+                "bytes": b.len_bytes(),
+                // A big document's ends (its text is not dumped).
+                "head": (b.len_bytes() > 65536).then(|| b.rope().chars().take(200).collect::<String>()),
+                "tail": (b.len_bytes() > 65536).then(|| { let r = b.rope(); r.slice(r.len_chars().saturating_sub(200)..).to_string() }),
                 "attribution": crate::workbench::history::attribution_json(b),
                 "authorBytes": crate::workbench::history::author_bytes_json(b),
                 "undoNode": b.current_undo_node().0,
@@ -1299,7 +1303,7 @@ impl Workbench {
                     "group": gi,
                     "title": d.map(|d| d.title()),
                     "path": d.and_then(|d| d.host_path().map(|p| p.display())),
-                    "dirty": d.is_some_and(|d| d.is_dirty()),
+                    "dirty": d.is_some_and(|d| d.shows_dirty()),
                     "deleted": d.is_some_and(|d| d.deleted_on_disk),
                     "preview": t.preview,
                     "active": act,

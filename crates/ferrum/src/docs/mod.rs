@@ -160,6 +160,10 @@ pub struct Document {
     /// A collaboration guest's document (`crate::collab::docs`): the host's text, never
     /// journaled, saved or prompted for on the guest.
     pub collab: bool,
+    /// A guest's document: its dirty dot, from the host's word.
+    /// Never "unsaved work" of the guest: no prompt, no journal ([`Document::is_dirty`]
+    /// stays false).
+    pub collab_dirty: bool,
 }
 
 /// Length (UTF-8 bytes) and 128-bit hash of a document's text.
@@ -240,6 +244,12 @@ impl Document {
 
     pub fn is_ready(&self) -> bool {
         self.load == LoadState::Ready
+    }
+
+    /// The tab's dirty dot: unsaved changes, or (a collaboration guest's document) the
+    /// host's document is dirty.
+    pub fn shows_dirty(&self) -> bool {
+        self.is_dirty() || (self.collab && self.collab_dirty && self.is_ready())
     }
 
     /// A virtual (non-file) document (see [`Document::virtual_name`]).
@@ -557,6 +567,15 @@ pub enum StoreEvent {
     /// A collaboration guest's document received the host's edits (already applied to the
     /// buffer): views, syntax and the other observers follow, as for an edit by a tool.
     CollabEdited { doc: DocId, edits: Vec<TextEdit> },
+    /// A collaboration guest's document was resynchronised: the host's fresh
+    /// snapshot replaced the text that was `old` (its length in bytes, its end point and
+    /// LSP end); `lost` local changes were not applied; `undo_reset`: it had undo history.
+    CollabReloaded { doc: DocId, old: (usize, ferrum_text::Point, (u32, u32)), lost: usize, undo_reset: bool },
+    /// What a collaboration guest is told about one of its documents (a failed save).
+    CollabMessage { doc: DocId, text: String },
+    /// A collaboration guest's document loads from the host: the percentage received
+    /// (`None`: done).
+    CollabProgress { doc: DocId, percent: Option<u8> },
 }
 
 impl StoreEvent {
@@ -583,7 +602,10 @@ impl StoreEvent {
             | StoreEvent::Recovered { doc, .. }
             | StoreEvent::Duplicate { doc, .. }
             | StoreEvent::Rebound { doc, .. }
-            | StoreEvent::CollabEdited { doc, .. } => *doc,
+            | StoreEvent::CollabEdited { doc, .. }
+            | StoreEvent::CollabReloaded { doc, .. }
+            | StoreEvent::CollabMessage { doc, .. }
+            | StoreEvent::CollabProgress { doc, .. } => *doc,
         }
     }
 }
@@ -1029,6 +1051,7 @@ impl DocStore {
                 path_gen: 0,
                 wrap_override: None,
                 collab: false,
+                collab_dirty: false,
             },
         );
         id
@@ -2500,6 +2523,37 @@ impl DocStore {
     /// The collaboration guest's documents as dump-state shows them.
     pub fn collab_dump(&self) -> serde_json::Value {
         self.collab.as_ref().map_or(serde_json::Value::Null, |c| c.dump(&self.docs))
+    }
+
+    /// The collaboration guest's connection is gone: its documents stay, read-only.
+    pub fn collab_detach(&mut self) {
+        if let Some(c) = self.collab.as_mut() {
+            c.detach(&mut self.docs);
+        }
+    }
+
+    /// Ctrl+S on a collaboration guest's document: the host saves it.
+    pub fn collab_save(&mut self, id: DocId) -> bool {
+        self.collab.as_mut().is_some_and(|c| c.save(id))
+    }
+
+    /// Ask the host for a fresh snapshot of a guest's document.
+    pub fn collab_resync(&mut self, id: DocId) {
+        if let Some(c) = self.collab.as_mut() {
+            c.resync(id, &mut self.docs);
+        }
+    }
+
+    /// A collaboration guest's documents: the end of a UI turn sends this turn's edits
+    /// What it integrated (ops that waited for an atomic hold) is reported at
+    /// the next poll.
+    pub fn collab_end_of_turn(&mut self) {
+        let Some(c) = self.collab.as_mut() else { return };
+        let before = self.deferred.len();
+        c.flush(&mut self.docs, &mut self.deferred);
+        if self.deferred.len() > before {
+            (self.waker)();
+        }
     }
 
     /// Bind remote document `id` to `new` (canonical path, explorer move, Save As within

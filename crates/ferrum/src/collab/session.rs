@@ -8,6 +8,11 @@
 //! streamed by the thread is never overtaken by a later relay) and the UI thread never
 //! waits for a slow guest. Shared documents are the host's own `Document`s (opened in the
 //! background when no tab shows them), each with a `HostDoc` flushed at the end of every UI
+//! turn. Guests are read-write or read-only (the host decides at approval and may change
+//! it); a read-write guest's ops are integrated into the host's buffers as edits like any
+//! other (views, syntax, language servers, journal, autosave), within these bounds:
+//! at most 4 ms of integration per UI turn, a guest's unread input bounded by its
+//! documents channel's window, its outbox by 32 MiB.
 
 use super::Counters;
 use crate::docs::{DocId, LoadState};
@@ -24,7 +29,8 @@ use ferrum_collab::sync::{HostDoc, HostEvent as DocEvent, HostOut, Snapshot};
 use ferrum_gfx::Cx;
 use ferrum_remote::{Msg, RemotePath, msg_types as msg};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,14 +40,19 @@ use std::time::{Duration, Instant};
 const MAX_STRIKES: u32 = 8;
 /// Documents one guest may have open.
 const MAX_DOCS_PER_GUEST: usize = 64;
+/// Output waiting for one guest before it is disconnected ("connection too slow").
+const MAX_OUTBOX: u64 = 32 << 20;
+/// Integration of guests' messages per UI turn.
+const TURN_BUDGET: Duration = Duration::from_millis(4);
 pub const TOAST_JOIN: &str = "collab.join";
 pub const TOAST_STARTED: &str = "collab.started";
 
-/// What a guest's sender thread sends, in order.
+/// What a guest's sender thread sends, in order, with its size (counted in the guest's
+/// outbox until sent).
 #[allow(clippy::large_enum_variant)] // one per message in flight, like `Msg` itself
 enum Out {
-    Msg(CollabChannel, Msg),
-    Snapshot(Snapshot),
+    Msg(CollabChannel, Msg, u64),
+    Snapshot(Snapshot, u64),
     /// Send what is queued, then close the link.
     Close,
 }
@@ -78,6 +89,11 @@ pub struct Guest {
     pub joined_at: Instant,
     gw: Arc<Gateway>,
     out: Sender<Out>,
+    /// Bytes queued for the sender thread and not sent yet (the outbox of 6.3).
+    queued: Arc<AtomicU64>,
+    /// Documents-channel messages received and not integrated yet (with their size on the
+    /// link: the credit goes back when they are integrated).
+    inbox: VecDeque<(Msg, u32)>,
     strikes: u32,
     /// It said `Leave` (a close that follows is not a disconnect).
     left: bool,
@@ -85,9 +101,29 @@ pub struct Guest {
     excluded_notice: Option<Instant>,
 }
 
+/// About what a message costs in the outbox (exact for ops and snapshot data).
+fn approx_size(m: &Msg) -> u64 {
+    let ops = |v: &[ferrum_remote_proto::wire::Bytes]| v.iter().map(|b| b.0.len() as u64).sum::<u64>();
+    64 + match m {
+        Msg::DocRelay(r) => ops(&r.ops),
+        Msg::DocSnap(c) => c.data.len() as u64,
+        Msg::DocSnapEnd(e) => ops(&e.tail),
+        Msg::Roster(r) => 64 * r.participants.len() as u64,
+        _ => 0,
+    }
+}
+
 impl Guest {
     fn send(&self, ch: CollabChannel, m: Msg) {
-        let _ = self.out.send(Out::Msg(ch, m));
+        let n = approx_size(&m);
+        self.queued.fetch_add(n, Ordering::SeqCst);
+        let _ = self.out.send(Out::Msg(ch, m, n));
+    }
+
+    fn send_snapshot(&self, s: Snapshot) {
+        let n = s.size() + 64 * 1024;
+        self.queued.fetch_add(n, Ordering::SeqCst);
+        let _ = self.out.send(Out::Snapshot(s, n));
     }
 }
 
@@ -124,6 +160,12 @@ pub struct HostSession {
     pub docs: Vec<SharedDoc>,
     next_wire: u32,
     pub started: Instant,
+    /// The host's decisions on join requests not admitted yet: ticket -> read-only.
+    decisions: HashMap<u64, bool>,
+    /// Guests' saves in progress: (document, guest, `DocSave` request id).
+    saves: Vec<(DocId, u8, u64)>,
+    /// The outbox bound (tests lower it).
+    outbox_max: u64,
 }
 
 impl HostSession {
@@ -274,6 +316,9 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         docs: Vec::new(),
         next_wire: 1,
         started: Instant::now(),
+        decisions: HashMap::new(),
+        saves: Vec::new(),
+        outbox_max: if super::test_mode() { std::env::var("FERRUM_TEST_COLLAB_OUTBOX").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_OUTBOX) } else { MAX_OUTBOX },
     }));
     wb.collab.events = Counters::default();
     let mut text = "Invitation link copied to clipboard! Send it to anyone you trust or click \"More info\" to learn about secure sharing.".to_string();
@@ -309,7 +354,9 @@ pub fn decide(wb: &mut Workbench, ticket: Option<u64>, accept: bool, read_only: 
         return;
     };
     let p = h.pending.remove(i);
-    let _ = read_only; // Every guest is read-only
+    if accept {
+        h.decisions.insert(p.ticket, read_only);
+    }
     if let Some(l) = &h.listener {
         l.decide(p.ticket, if accept { Decision::Accept } else { Decision::Reject });
     }
@@ -373,20 +420,23 @@ pub fn request_end(wb: &mut Workbench) {
     wb.show_modal(m);
 }
 
-fn sender_thread(gw: Arc<Gateway>, rx: Receiver<Out>) {
+fn sender_thread(gw: Arc<Gateway>, rx: Receiver<Out>, queued: Arc<AtomicU64>) {
     while let Ok(o) = rx.recv() {
         match o {
-            Out::Msg(ch, m) => {
-                if !gw.send_blocking(ch, &m) && gw.is_closed() {
+            Out::Msg(ch, m, n) => {
+                let ok = gw.send_blocking(ch, &m);
+                queued.fetch_sub(n, Ordering::SeqCst);
+                if !ok && gw.is_closed() {
                     return;
                 }
             }
-            Out::Snapshot(s) => {
+            Out::Snapshot(s, n) => {
                 for m in s.messages() {
                     if !gw.send_blocking(CollabChannel::Docs, &m) {
                         break;
                     }
                 }
+                queued.fetch_sub(n, Ordering::SeqCst);
             }
             Out::Close => {
                 gw.flush_and_close(Duration::from_millis(500), "the host ended the session");
@@ -410,12 +460,13 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 let text = p.message();
                 h.pending.push(p.clone());
                 log::info!("collab: join request from {} ({})", t.peer, p.name);
-                // Every guest is read-only, so the card offers what a read-only session
-                // offers: Accept Read-Only and Reject.
-                let actions = vec![
-                    ToastAction::new("Accept read-only", "ferrum.collab.accept", json!({"ticket": p.ticket, "readOnly": true})),
-                    ToastAction::new("Reject", "ferrum.collab.reject", json!({"ticket": p.ticket})),
-                ];
+                // read-only session offers Accept read-only and Reject.
+                let mut actions = Vec::new();
+                if !h.read_only {
+                    actions.push(ToastAction::new("Accept", "ferrum.collab.accept", json!({"ticket": p.ticket, "readOnly": false})));
+                }
+                actions.push(ToastAction::new("Accept read-only", "ferrum.collab.accept", json!({"ticket": p.ticket, "readOnly": true})));
+                actions.push(ToastAction::new("Reject", "ferrum.collab.reject", json!({"ticket": p.ticket})));
                 let key = format!("{TOAST_JOIN}.{}", p.ticket);
                 wb.toasts.push_keyed(&key, Level::Info, &text, actions, true);
                 super::ui::attach_join_card(wb, &key, &p);
@@ -436,6 +487,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             Some(g) => g.gw.poll(),
             None => continue,
         };
+        let mut gone = None;
         for ev in evs {
             changed = true;
             match ev {
@@ -447,15 +499,27 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     }
                 }
                 GatewayEvent::Opened(CollabChannel::Docs) => {}
-                GatewayEvent::Message(CollabChannel::Session, m) => session_message(wb, id, m),
-                GatewayEvent::Message(CollabChannel::Docs, m) => docs_message(wb, id, m),
+                GatewayEvent::Message(CollabChannel::Session, m, _) => session_message(wb, id, m),
+                GatewayEvent::Message(CollabChannel::Docs, m, size) => {
+                    if let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&id)) {
+                        g.inbox.push_back((m, size));
+                    }
+                }
                 GatewayEvent::Closed(why) => {
-                    guest_gone(wb, id, &why);
+                    gone = Some(why);
                     break;
                 }
             }
         }
+        if let Some(why) = gone {
+            // What arrived before the end is the guest's work: integrated, whatever the
+            // budget (a crashed guest's last edits are kept).
+            integrate(wb, cx, Some(id), None);
+            guest_gone(wb, id, &why);
+        }
     }
+    // Guests' documents messages, within the turn's budget.
+    changed |= integrate(wb, cx, None, Some(Instant::now() + TURN_BUDGET));
     // Documents that finished loading for a waiting guest.
     changed |= serve_waiting(wb);
     flush(wb);
@@ -463,6 +527,34 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         cx.request_redraw();
     }
     changed
+}
+
+/// Integrate guests' documents messages in arrival order per guest, round robin between
+/// guests: those of `only`, or of everyone; until `deadline` (then the waker continues
+/// next turn). True when something was handled.
+fn integrate(wb: &mut Workbench, cx: &mut Cx, only: Option<u8>, deadline: Option<Instant>) -> bool {
+    let mut any = false;
+    loop {
+        let ids: Vec<u8> = match wb.collab.host.as_ref() {
+            Some(h) => h.guests.iter().filter(|(g, x)| only.is_none_or(|o| o == **g) && !x.inbox.is_empty()).map(|(g, _)| *g).collect(),
+            None => return any,
+        };
+        if ids.is_empty() {
+            return any;
+        }
+        for id in ids {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                // More is waiting: the next turn continues (one wake, no timer).
+                (wb.waker)();
+                return any;
+            }
+            let next = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&id)).and_then(|g| g.inbox.pop_front().map(|(m, n)| (m, n, g.gw.clone())));
+            let Some((m, size, gw)) = next else { continue };
+            any = true;
+            docs_message(wb, cx, id, m);
+            gw.consumed(CollabChannel::Docs, size);
+        }
+    }
 }
 
 fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
@@ -484,18 +576,25 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
     };
     let (tx, rx) = unbounded();
     let g2 = gw.clone();
-    if std::thread::Builder::new().name("collab-send".into()).spawn(move || sender_thread(g2, rx)).is_err() {
+    let queued = Arc::new(AtomicU64::new(0));
+    let q2 = queued.clone();
+    if std::thread::Builder::new().name("collab-send".into()).spawn(move || sender_thread(g2, rx, q2)).is_err() {
         gw.close("cannot start a thread");
         return;
     }
-    log::info!("collab: {} joined as participant {} from {}", name, a.participant, a.peer);
-    h.guests.insert(a.participant, Guest { id: a.participant, name: name.clone(), color, read_only: true, peer: a.peer, joined_at: Instant::now(), gw, out: tx, strikes: 0, left: false, excluded_notice: None });
+    let read_only = a.ticket.and_then(|t| h.decisions.remove(&t)).unwrap_or(h.read_only);
+    log::info!("collab: {} joined as participant {} from {}{}", name, a.participant, a.peer, if read_only { " (read-only)" } else { "" });
+    h.guests.insert(
+        a.participant,
+        Guest { id: a.participant, name: name.clone(), color, read_only, peer: a.peer, joined_at: Instant::now(), gw, out: tx, queued, inbox: VecDeque::new(), strikes: 0, left: false, excluded_notice: None },
+    );
     h.broadcast_roster();
     if let Some(t) = a.ticket {
         wb.toasts.dismiss_key(&format!("{TOAST_JOIN}.{t}"));
     }
     wb.collab.events.joined += 1;
-    wb.notify(Level::Info, &format!("{name} joined the collaboration session as read-only."));
+    let text = if read_only { format!("{name} joined the collaboration session as read-only.") } else { format!("{name} joined the collaboration session.") };
+    wb.notify(Level::Info, &text);
 }
 
 fn session_message(wb: &mut Workbench, id: u8, m: Msg) {
@@ -536,14 +635,10 @@ fn doc_of(m: &Msg) -> Option<u32> {
     })
 }
 
-fn docs_message(wb: &mut Workbench, id: u8, m: Msg) {
+fn docs_message(wb: &mut Workbench, cx: &mut Cx, id: u8, m: Msg) {
     match m {
         Msg::DocOpen(o) => open_for(wb, id, o.id, o.path),
-        Msg::DocSave(s) => {
-            if let Some(g) = wb.collab.host.as_ref().and_then(|h| h.guests.get(&id)) {
-                g.send(CollabChannel::Docs, Msg::DocSaveDone(msg::DocSaveDone { id: s.id, ok: false, message: "Cannot edit in a read-only collaboration session.".into() }));
-            }
-        }
+        Msg::DocSave(s) => guest_save(wb, cx, id, s.id, s.doc),
         Msg::PresenceMine(_) => {}
         other => {
             let Some(wire) = doc_of(&other) else { return strike(wb, id, other.name()) };
@@ -551,6 +646,144 @@ fn docs_message(wb: &mut Workbench, id: u8, m: Msg) {
             let Some(sd) = h.docs.iter_mut().find(|d| d.wire == wire) else { return };
             let Some(d) = wb.docs.get_mut(sd.doc) else { return };
             sd.hd.on_message(&mut d.buffer, id, other);
+            let (doc, events) = (sd.doc, sd.hd.take_events());
+            doc_events(wb, doc, events);
+        }
+    }
+}
+
+fn save_done(wb: &Workbench, guest: u8, request: u64, ok: bool, message: String) {
+    if let Some(g) = wb.collab.host.as_ref().and_then(|h| h.guests.get(&guest)) {
+        g.send(CollabChannel::Docs, Msg::DocSaveDone(msg::DocSaveDone { id: request, ok, message }));
+    }
+}
+
+/// A guest's `DocSave`: the host's own save of that document, as if the host
+/// had pressed Ctrl+S. A conflict prompt appears on the host only.
+fn guest_save(wb: &mut Workbench, cx: &mut Cx, guest: u8, request: u64, wire: u32) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    let Some(g) = h.guests.get(&guest) else { return };
+    if g.read_only {
+        return save_done(wb, guest, request, false, super::docs::READ_ONLY.into());
+    }
+    let Some(doc) = h.docs.iter().find(|d| d.wire == wire && d.hd.guests().contains(&guest)).map(|d| d.doc) else {
+        return save_done(wb, guest, request, false, "The host does not share this file any more.".into());
+    };
+    let Some(d) = wb.docs.get(doc) else { return };
+    let title = d.title();
+    if d.conflict {
+        save_done(wb, guest, request, false, format!("The host needs to resolve a save conflict for '{title}'."));
+        wb.save_doc(cx, doc, crate::workbench::SaveKind::Manual);
+        return;
+    }
+    h.saves.push((doc, guest, request));
+    log::info!("collab: participant {guest} saves '{title}'");
+    if !wb.save_doc(cx, doc, crate::workbench::SaveKind::Manual) {
+        save_finished(wb, doc, Some("The host did not save the file.".into()));
+    }
+}
+
+/// The host's save of `doc` ended (`None`: written): guests that asked for it are told.
+pub fn save_finished(wb: &mut Workbench, doc: DocId, error: Option<String>) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    if !h.saves.iter().any(|s| s.0 == doc) {
+        return;
+    }
+    let done: Vec<(DocId, u8, u64)> = h.saves.iter().filter(|s| s.0 == doc).copied().collect();
+    h.saves.retain(|s| s.0 != doc);
+    for (_, g, r) in done {
+        save_done(wb, g, r, error.is_none(), error.clone().unwrap_or_default());
+    }
+}
+
+/// The text a guest gets for a failed save of the host.
+pub fn save_failure_text(title: &str, e: &crate::docs::SaveFailure) -> String {
+    use crate::docs::SaveFailure::*;
+    match e {
+        ReadOnly => "the file is read-only".into(),
+        Lossy => "the file has characters its encoding cannot hold".into(),
+        Other(s) => s.clone(),
+        NotConnected(l) => format!("{l} is not connected"),
+        RemoteIncomplete { why, .. } => why.clone(),
+        Changed { .. } => return format!("The host needs to resolve a save conflict for '{title}'."),
+        Cancelled => "the save was cancelled".into(),
+        #[allow(unreachable_patterns)]
+        _ => "the save failed".into(),
+    }
+}
+
+/// What a shared document's sync machine reported (after a message or a flush).
+fn doc_events(wb: &mut Workbench, doc: DocId, events: Vec<DocEvent>) {
+    for e in events {
+        match e {
+            DocEvent::Edited { edits, .. } => host_edited(wb, doc, &edits),
+            DocEvent::Unshared => close_unshared(wb, doc),
+            DocEvent::ProtocolError { guest, why } => strike(wb, guest, why),
+            DocEvent::Resync { guest, reason } => log::info!("collab: document {doc} resynchronised for participant {guest} ({reason:?})"),
+            DocEvent::Snapshotted { .. } | DocEvent::Resumed { .. } => {}
+        }
+    }
+}
+
+/// Guests' ops changed a host document: an edit like any other for the views, syntax,
+/// language servers, the journal and autosave. A document opened in the background for a
+/// guest gets a tab once it has unsaved changes: no unsaved text is ever invisible on
+/// the host.
+fn host_edited(wb: &mut Workbench, doc: DocId, edits: &[ferrum_text::TextEdit]) {
+    wb.notify_edit(doc, None, edits, crate::docs::bus::EditOrigin::Remote);
+    if wb.docs.get(doc).is_some_and(|d| d.views == 0 && d.is_dirty()) {
+        wb.open_doc_background(doc);
+    }
+}
+
+/// A guest's role changed (`makeReadOnly` / `makeReadWrite`, the session switch): its
+/// documents follow at the end of the turn (`DocState`), the roster now.
+pub fn set_role(wb: &mut Workbench, id: u8, read_only: bool) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    let Some(g) = h.guests.get_mut(&id) else { return };
+    if g.read_only == read_only {
+        return;
+    }
+    g.read_only = read_only;
+    let name = g.name.clone();
+    for sd in &mut h.docs {
+        sd.hd.set_readonly(id, read_only);
+    }
+    h.broadcast_roster();
+    log::info!("collab: {name} is {} now", if read_only { "read-only" } else { "read-write" });
+    let text = if read_only { format!("{name} is read-only now.") } else { format!("{name} can edit now.") };
+    wb.notify(Level::Info, &text);
+    super::update_status(wb);
+}
+
+/// The popover's "Guests can edit" switch: off makes the session and every
+/// guest read-only; on makes them read-write.
+pub fn set_session_read_only(wb: &mut Workbench, read_only: bool) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    h.read_only = read_only;
+    let ids: Vec<u8> = h.guests.keys().copied().collect();
+    for id in ids {
+        set_role(wb, id, read_only);
+    }
+    if let Some(h) = wb.collab.host.as_ref() {
+        h.broadcast_roster();
+    }
+    super::update_status(wb);
+}
+
+/// Guests whose outbox passed the bound are disconnected ("connection too slow"); the
+/// host never waits for them.
+fn check_outboxes(wb: &mut Workbench) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    let max = h.outbox_max;
+    for g in h.guests.values_mut() {
+        let q = g.queued.load(Ordering::SeqCst);
+        if q > max && !g.gw.is_closed() {
+            log::warn!("collab: {} disconnected: connection too slow ({q} bytes waiting)", g.name);
+            if let Some(l) = &h.listener {
+                l.participant_left(g.id, false);
+            }
+            g.gw.close("connection too slow");
         }
     }
 }
@@ -628,7 +861,8 @@ pub fn serve_waiting(wb: &mut Workbench) -> bool {
             LoadState::Ready => {
                 for (g, r) in sd.waiting.drain(..) {
                     any = true;
-                    sd.hd.open(g, r, sd.path.clone(), true);
+                    let ro = h.guests.get(&g).is_none_or(|x| x.read_only);
+                    sd.hd.open(g, r, sd.path.clone(), ro);
                 }
             }
         }
@@ -645,8 +879,7 @@ pub fn serve_waiting(wb: &mut Workbench) -> bool {
 /// states, checks, floors), in order, to each guest's sender.
 pub fn flush(wb: &mut Workbench) {
     let Some(h) = wb.collab.host.as_mut() else { return };
-    let mut unshared = Vec::new();
-    let mut strikes = Vec::new();
+    let mut events = Vec::new();
     for sd in &mut h.docs {
         let Some(d) = wb.docs.get_mut(sd.doc) else { continue };
         if !d.is_ready() || sd.hd.guests().is_empty() {
@@ -662,27 +895,20 @@ pub fn flush(wb: &mut Workbench) {
                 }
                 HostOut::Snapshot(g, s) => {
                     if let Some(gu) = h.guests.get(&g) {
-                        let _ = gu.out.send(Out::Snapshot(s));
+                        gu.send_snapshot(s);
                     }
                 }
             }
         }
-        for e in sd.hd.take_events() {
-            match e {
-                DocEvent::Unshared => unshared.push(sd.doc),
-                DocEvent::ProtocolError { guest, why } => strikes.push((guest, why)),
-                DocEvent::Resync { guest, reason } => log::info!("collab: document {} resynchronised for participant {guest} ({reason:?})", sd.wire),
-                // No guest edit reaches the host.
-                DocEvent::Edited { .. } | DocEvent::Snapshotted { .. } | DocEvent::Resumed { .. } => {}
-            }
+        let ev = sd.hd.take_events();
+        if !ev.is_empty() {
+            events.push((sd.doc, ev));
         }
     }
-    for doc in unshared {
-        close_unshared(wb, doc);
+    for (doc, ev) in events {
+        doc_events(wb, doc, ev);
     }
-    for (g, why) in strikes {
-        strike(wb, g, why);
-    }
+    check_outboxes(wb);
 }
 
 /// No guest has the document any more: a background document nobody edited is closed.
@@ -747,7 +973,11 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
     let _ = th;
     let mut parts = vec![json!({"id": 0, "name": h.host_name, "role": "host", "color": 0, "you": true})];
     for g in h.guests.values() {
-        parts.push(json!({"id": g.id, "name": g.name, "role": if g.read_only { "readOnly" } else { "readWrite" }, "color": g.color, "you": false, "peer": g.peer.ip().to_string()}));
+        let (pending, peak) = g.gw.pending_input();
+        parts.push(json!({
+            "id": g.id, "name": g.name, "role": if g.read_only { "readOnly" } else { "readWrite" }, "color": g.color, "you": false, "peer": g.peer.ip().to_string(),
+            "pendingInput": pending, "peakPending": peak, "inbox": g.inbox.len(), "outbox": g.queued.load(Ordering::SeqCst),
+        }));
     }
     let (sent, received) = h.guests.values().map(|g| g.gw.traffic()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     json!({
@@ -772,6 +1002,9 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
                 "subs": gens,
                 "background": sd.background,
                 "graphRuns": st.map(|s| s.graph_runs),
+                "maxOpsMsg": sd.hd.stats().max_ops_msg,
+                "integratedOps": sd.hd.stats().integrated_ops,
+                "resyncs": sd.hd.stats().resyncs,
                 "stats": format!("{:?}", sd.hd.stats()),
             })
         }).collect::<Vec<_>>(),

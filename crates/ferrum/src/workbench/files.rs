@@ -474,6 +474,21 @@ impl Workbench {
         Some(vid)
     }
 
+    /// Give `doc` a tab without activating it or moving the focus
+    pub fn open_doc_background(&mut self, doc_id: DocId) {
+        if self.groups.iter().any(|g| g.index_of_doc(doc_id).is_some()) || self.groups.is_empty() {
+            return;
+        }
+        let gi = self.active_group.min(self.groups.len() - 1);
+        let vid = self.alloc_view_id();
+        let view = EditorView::new(vid, doc_id);
+        if let Some(d) = self.docs.get_mut(doc_id) {
+            d.views += 1;
+        }
+        self.groups[gi].add_inactive(Tab { view, preview: false });
+        self.apply_pending_view_state(doc_id);
+    }
+
     pub fn reveal_in_explorer(&mut self, path: &Path) {
         let p = crate::host::HostPath::Local(path.to_path_buf());
         super::views::with_sidebar_of::<crate::explorer::Explorer, _>(self, crate::explorer::ID, |e, wb| {
@@ -1359,6 +1374,7 @@ impl Workbench {
     /// auto-save with nothing to do): what waited for it goes on — an editor that was being
     /// closed closes now through the normal path (it asks if the document is unsaved).
     fn save_not_run(&mut self, cx: &mut Cx, doc_id: DocId) {
+        crate::collab::session::save_finished(self, doc_id, Some("The host did not save the file.".into()));
         if self.docs.save_pending(doc_id) {
             return; // another save of it is still to come
         }
@@ -1505,6 +1521,9 @@ impl Workbench {
         if !doc.is_ready() {
             return false;
         }
+        if doc.collab {
+            return self.collab_guest_save(doc_id, kind);
+        }
         if doc.is_virtual() {
             if !kind.silent() {
                 self.notify(Level::Info, &format!("'{}' is a virtual document and cannot be saved.", doc.title()));
@@ -1546,6 +1565,25 @@ impl Workbench {
         let r = self.docs.request(doc_id, Req::Save(req));
         self.pump_lanes(cx);
         r != crate::docs::lane::Pushed::Dropped
+    }
+
+    /// A collaboration guest's save: the host saves; the guest's own
+    /// auto-save is ignored for session documents; Save As is the host's only.
+    fn collab_guest_save(&mut self, doc_id: DocId, kind: SaveKind) -> bool {
+        if kind.silent() {
+            return false;
+        }
+        if kind == SaveKind::SaveAs {
+            self.notify(Level::Info, "Only the host can save a shared file under another name.");
+            return false;
+        }
+        if self.docs.collab_save(doc_id) {
+            return true;
+        }
+        if kind != SaveKind::SaveAll {
+            self.notify(Level::Info, crate::collab::docs::READ_ONLY);
+        }
+        false
     }
 
     /// The skip rules of auto-save for the document as it is NOW (one quiet hint in the
@@ -2191,6 +2229,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
 
     /// Bookkeeping after a document was written (`Saved` already published).
     pub(super) fn after_saved(&mut self, cx: &mut Cx, id: DocId) {
+        crate::collab::session::save_finished(self, id, None);
         // what Ferrum's own save pipeline wrote is attributed as such in an agent turn's Review
         let silent = self.save_kinds.get(&id).is_some_and(|k| k.silent());
         crate::agent::note_saved(self, id, silent);
@@ -2263,6 +2302,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
 
     pub(super) fn on_save_failed(&mut self, cx: &mut Cx, doc_id: DocId, e: SaveFailure) {
         let title = self.docs.get(doc_id).map(|d| d.title()).unwrap_or_default();
+        crate::collab::session::save_finished(self, doc_id, Some(crate::collab::session::save_failure_text(&title, &e)));
         let kind = self.save_kinds.remove(&doc_id).unwrap_or(SaveKind::Manual);
         // "Changed on disk" found by the save's own check asks like any conflict: a pending
         // quit / close-all goes on when the user answers (Overwrite) or stops (Cancel).
@@ -2391,7 +2431,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let ids: Vec<DocId> = self
             .docs
             .iter()
-            .filter(|d| d.is_dirty() && !d.is_virtual() && d.is_file())
+            .filter(|d| (d.is_dirty() || d.collab && d.collab_dirty) && !d.is_virtual() && d.is_file())
             .map(|d| d.id)
             .collect();
         // Documents restored from a crash and not kept yet are saved only when confirmed.

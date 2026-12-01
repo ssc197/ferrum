@@ -95,6 +95,17 @@ impl EditorGroup {
         }
     }
 
+    /// Append a tab without activating it (an empty group shows it).
+    pub fn add_inactive(&mut self, tab: Tab) {
+        let id = tab.view.id;
+        self.tabs.push(tab);
+        if self.tabs.len() == 1 {
+            self.activate(0);
+        } else {
+            self.mru.push(id);
+        }
+    }
+
     /// Insert a tab after the active one (or replace the existing preview tab when
     /// `replaceable` allows it; the workbench never lets a preview tab whose document
     /// has unsaved changes be replaced). Returns the index; the replaced preview tab (if
@@ -294,7 +305,7 @@ impl EditorGroup {
             }
             let cr = Rect::new((lx + close_gap).round(), (r.y + (r.h - close_s) * 0.5).round(), close_s, close_s);
             self.close_rects.push(cr);
-            let dirty = docs.get(t.view.doc).is_some_and(|d| d.is_dirty());
+            let dirty = docs.get(t.view.doc).is_some_and(|d| d.shows_dirty());
             let close_hover = self.hover == Some(TabHit::Close(i));
             if close_hover {
                 scene.fill_rounded(cr, m.px(4.0), ferrum_gfx::Color::rgba(0xffffff14));

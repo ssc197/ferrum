@@ -310,9 +310,7 @@ pub fn disconnected(wb: &mut Workbench, reason: &str) {
     // The session channel stays: what arrived before the end (a `SessionEnded` the host
     // sent right before closing) is still read by the next wake.
     log::info!("collab: disconnected from the session: {reason}");
-    if let Some(c) = wb.docs.collab.as_mut() {
-        c.detach();
-    }
+    wb.docs.collab_detach();
     wb.toasts.push_keyed(
         TOAST_BANNER,
         Level::Warning,
@@ -420,4 +418,63 @@ pub fn dump(wb: &Workbench, g: &GuestSession) -> Value {
         "linkBytes": json!([traffic.0, traffic.1]),
         "convergenceFailures": wb.docs.collab.as_ref().map_or(0, |c| c.convergence_failures),
     })
+}
+
+/// A guest's document was resynchronised: its views follow the new text as
+/// one whole-document edit, keep their cursors (clamped), and the guest is told what was
+/// lost.
+pub fn reloaded(wb: &mut Workbench, doc: crate::docs::DocId, old: (usize, ferrum_text::Point, (u32, u32)), lost: usize, undo_reset: bool) {
+    let Some(d) = wb.docs.get(doc) else { return };
+    let b = &d.buffer;
+    let len = b.len_bytes();
+    let edit = ferrum_text::TextEdit {
+        start_byte: 0,
+        old_end_byte: old.0,
+        new_end_byte: len,
+        start_point: ferrum_text::Point { row: 0, col: 0 },
+        old_end_point: old.1,
+        new_end_point: b.offset_to_point(len),
+        start_lsp: (0, 0),
+        old_end_lsp: old.2,
+        // (A guest runs no language server; big documents spare the copy.)
+        new_text: if len <= 1 << 20 { b.text() } else { String::new() },
+    };
+    let title = d.title();
+    let kept: Vec<(usize, usize, ferrum_text::SelectionSet)> = wb
+        .groups
+        .iter()
+        .enumerate()
+        .flat_map(|(gi, g)| g.tabs.iter().enumerate().filter(|(_, t)| t.view.doc == doc).map(move |(ti, t)| (gi, ti, t.view.sels.clone())))
+        .collect();
+    wb.notify_edit(doc, None, &[edit], crate::docs::bus::EditOrigin::Reload);
+    if let Some(d) = wb.docs.get(doc) {
+        for (gi, ti, sels) in kept {
+            if let Some(t) = wb.groups.get_mut(gi).and_then(|g| g.tabs.get_mut(ti)) {
+                t.view.sels = sels;
+                t.view.sels.clip(&d.buffer);
+            }
+        }
+    }
+    if lost > 0 || undo_reset {
+        let mut text = format!("'{title}' was resynchronised with the host.");
+        if lost > 0 {
+            text.push_str(&format!(" {lost} of your recent changes were not applied."));
+        }
+        if undo_reset {
+            text.push_str(" Your undo history for this file was reset.");
+        }
+        wb.notify(Level::Info, &text);
+    }
+}
+
+/// "Loading 'big.log' from the host… 40 %", until the document is loaded.
+pub fn progress(wb: &mut Workbench, doc: crate::docs::DocId, percent: Option<u8>) {
+    let key = format!("collab.loading.{doc}");
+    match percent {
+        Some(p) => {
+            let title = wb.docs.get(doc).map(|d| d.title()).unwrap_or_default();
+            wb.toasts.push_keyed(&key, Level::Info, &format!("Loading '{title}' from the host… {p} %"), Vec::new(), false);
+        }
+        None => wb.toasts.dismiss_key(&key),
+    }
 }

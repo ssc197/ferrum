@@ -1826,6 +1826,9 @@ impl Workbench {
             }
             StoreEvent::Recovered { doc, info } => crate::journal::ui::recovered(self, cx, doc, *info),
             StoreEvent::CollabEdited { doc, edits } => self.notify_edit(doc, None, &edits, EditOrigin::Reload),
+            StoreEvent::CollabReloaded { doc, old, lost, undo_reset } => crate::collab::guest::reloaded(self, doc, old, lost, undo_reset),
+            StoreEvent::CollabMessage { text, .. } => self.notify(crate::notify::Level::Error, &text),
+            StoreEvent::CollabProgress { doc, percent } => crate::collab::guest::progress(self, doc, percent),
             StoreEvent::LoadFailed(id, e) => {
                 let title = self.docs.get(id).map(|d| d.title()).unwrap_or_default();
                 log::warn!("{title}: {e}");

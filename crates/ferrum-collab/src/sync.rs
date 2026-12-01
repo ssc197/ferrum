@@ -1147,6 +1147,19 @@ impl GuestDoc {
         }
     }
 
+    /// Ask the host for a fresh snapshot (the app's "resynchronise" and tests; a mismatch or
+    /// a gap does it by itself).
+    pub fn resync(&mut self) {
+        if self.phase == GuestPhase::Live {
+            self.request_resync();
+        }
+    }
+
+    /// While a snapshot streams in: (bytes received, bytes announced).
+    pub fn load_progress(&self) -> Option<(u64, u64)> {
+        (self.phase == GuestPhase::Loading).then(|| (self.text.len() as u64, self.size))
+    }
+
     fn request_resync(&mut self) {
         if matches!(self.phase, GuestPhase::AwaitReset | GuestPhase::Closed | GuestPhase::Detached) {
             return;

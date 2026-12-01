@@ -25,6 +25,8 @@ pub fn author_of(origin: EditOrigin) -> Author {
         EditOrigin::SaveHook => Author::Tool(ToolKind::SaveHook),
         EditOrigin::Reload => Author::Tool(ToolKind::Reload),
         EditOrigin::Virtual => Author::Tool(ToolKind::Virtual),
+        // (Never through `apply_edits`: integrated ops carry their own author.)
+        EditOrigin::Remote => Author::Tool(ToolKind::Reload),
     }
 }
 

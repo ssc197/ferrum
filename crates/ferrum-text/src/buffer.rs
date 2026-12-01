@@ -517,6 +517,16 @@ impl Buffer {
         }
     }
 
+    /// A clean buffer sharing `rope` (LF text, taken as it is: nothing is detected or
+    /// normalised). O(1). A collaboration guest shows a document's last text with it while
+    /// the host's fresh snapshot loads.
+    pub fn from_rope(rope: Rope) -> Self {
+        let mut b = Buffer::new();
+        b.attr = AttrMap::new(rope.len_chars() as u64);
+        b.rope = rope;
+        b
+    }
+
     /// A clean buffer from text. CRLF is detected and normalized; indent detected.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
