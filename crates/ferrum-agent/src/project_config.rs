@@ -1,8 +1,9 @@
 //! Project-level agent configuration: the files a repository can
 //! ship that Claude Code or Codex read when started in it, and what they would do
 //! (pre-approved tools, hooks, MCP servers, environment overrides incl. base URLs, extra
-//! directories, instruction files). [`scan_bounded`] reads them — bounded in entries, bytes
-//! and time, regular files only, never following a link out of the folder, never executing
+//! directories, instruction files). [`scan_bounded`] reads them — bounded in entries and bytes
+//! (the search for nested files also in time), regular files only, never following a link
+//! out of the folder, never executing
 //! anything — so the app can show a blocking summary before EVERY start of an agent
 //! process in a folder and remember the decision for exactly that content.
 //!
@@ -61,7 +62,10 @@ pub const MAX_TOTAL: u64 = 32 << 20;
 pub const MAX_CONTROL_ENTRIES: usize = 5_000;
 /// Entries looked at while searching nested instruction files (more: reported).
 pub const MAX_WALK: usize = 200_000;
-/// Time for the whole scan (more: the search for nested instruction files stops, reported).
+/// Time for the search for nested instruction files (more: it stops, reported). Reading the
+/// control folders and the files the search found has no time budget (bounded by
+/// [`MAX_CONTROL_ENTRIES`], [`MAX_FILE`] and [`MAX_TOTAL`]): a budget made the result depend on
+/// how busy the machine was.
 pub const MAX_TIME: Duration = Duration::from_secs(3);
 const MAX_DEPTH: usize = 12;
 /// `@` imports followed from instruction files: hops and files in all.
@@ -287,7 +291,6 @@ pub struct LaunchProfile {
 struct Scan<'a> {
     root: &'a Path,
     croot: PathBuf,
-    deadline: Instant,
     /// (rel, type, content hash) of every entry.
     entries: BTreeMap<String, (char, String)>,
     cfg: ProjectConfig,
@@ -311,6 +314,8 @@ impl Scan<'_> {
     /// entry. None: not present (or failed: recorded as a failure).
     fn read(&mut self, p: &Path, rel: &str, outside_ok: bool) -> Option<String> {
         let md = std::fs::symlink_metadata(p).ok()?;
+        #[cfg(test)]
+        std::thread::sleep(tests::SLOW_READ.with(|d| d.get()));
         let mut ty = 'f';
         if md.file_type().is_symlink() {
             match std::fs::canonicalize(p) {
@@ -407,10 +412,8 @@ impl Scan<'_> {
                 self.fail(format!("the agent configuration folders hold more than {MAX_CONTROL_ENTRIES} entries"));
                 return;
             }
-            if Instant::now() > self.deadline {
-                self.fail(format!("checking the agent configuration folders took longer than {} s", MAX_TIME.as_secs()));
-                return;
-            }
+            // (no time budget here: whether an entry can be checked must not depend on how
+            // busy the machine or the share is; the bounds are entries and bytes)
             let krel = rel_of(self.root, &k);
             // `.claude/worktrees` holds separate checkouts (Git worktrees an agent works in),
             // not configuration of this folder: each is its own folder with its own check
@@ -808,7 +811,6 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
     let mut s = Scan {
         root,
         croot,
-        deadline: Instant::now() + MAX_TIME,
         entries: BTreeMap::new(),
         cfg: ProjectConfig::default(),
         bytes: 0,
@@ -1638,6 +1640,41 @@ impl ProjectConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Each file read of a scan on this thread takes this long (a slow network share).
+        pub(super) static SLOW_READ: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    /// A folder opened through the WSL share
+    /// (`\\wsl.localhost\Ubuntu\...`) asked before every start, "some items could not be
+    /// checked". Over the share each file of the control folders costs several round trips
+    /// (measured: the 110 entries of the six `.claude/` folders took
+    /// 1.2-3.3 s, more while a snapshot walk ran), and the control folders had a 3 s
+    /// wall-clock budget whose overrun failed the scan closed ("checking the agent
+    /// configuration folders took longer than 3 s"). Whether a file can be checked never
+    /// depends on how busy the machine is: the bounds are entries and bytes, and a slow
+    /// scan gives the same key as a fast one.
+    #[test]
+    fn a_slow_share_never_makes_the_scan_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude/skills")).unwrap();
+        for i in 0..12 {
+            std::fs::write(dir.join(format!(".claude/skills/s{i}.md")), format!("skill {i}\n")).unwrap();
+        }
+        let p = LaunchProfile { tag: "claude-code claude-bridge user_settings_only=true no_hooks=true ps=on".into() };
+        let fast = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
+        assert!(fast.failures.is_empty() && fast.key.is_some(), "{:?}", fast.failures);
+        SLOW_READ.with(|d| d.set(Duration::from_millis(300)));
+        let t = Instant::now();
+        let slow = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
+        SLOW_READ.with(|d| d.set(Duration::ZERO));
+        assert!(t.elapsed() > MAX_TIME, "the scan was slower than the old budget: {:?}", t.elapsed());
+        assert!(slow.failures.is_empty(), "{:?}", slow.failures);
+        assert_eq!(slow.key, fast.key, "the same key, however long the reads took");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn summarises_what_the_project_configuration_would_do() {
