@@ -250,6 +250,8 @@ pub struct TitlePaint {
     pub command_center_text: String,
     pub title_text: bool,
     pub chat_label_w: Option<f32>,
+    /// Back and Forward as painted: (rect, enabled); `None` when they are not shown.
+    pub nav: Option<[(Rect, bool); 2]>,
 }
 
 /// The bottom panel's header as last painted (dump-state `/panelHeader`).
@@ -478,6 +480,8 @@ pub enum Hit {
     TitleAvatars,
     /// The title bar's layout controls: 0 Primary Side Bar, 1 Panel, 2 Secondary Side Bar.
     TitleLayout(u8),
+    /// The title bar's history buttons left of the command centre: 0 Back, 1 Forward.
+    TitleNav(u8),
     Activity(usize),
     ActivityManage,
     SidebarSash,

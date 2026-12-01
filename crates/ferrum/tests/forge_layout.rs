@@ -184,13 +184,85 @@ fn without_the_command_centre_the_title_text_is_shown() {
     let (code, out, st) = run_sized(&e, "640x600", "settle", None);
     assert_eq!(code, 0, "{out}");
     assert_eq!(st["titleBar"]["commandCenter"]["visible"], false, "{}", st["titleBar"]);
-    // between 220 and 420 it shrinks
+    // between 220 and 420 free it shrinks (Back / Forward keep their 54 px left of it)
     let (code, out, st) = run_sized(&e, "900x600", "settle", None);
     assert_eq!(code, 0, "{out}");
     let c = &st["titleBar"]["commandCenter"];
     assert_eq!(c["visible"], true, "{c}");
     let w = rect(&c["rect"])[2];
-    assert!((220.0..420.0).contains(&w), "{c}");
+    assert!((166.0..420.0).contains(&w), "{c}");
+}
+
+/// Back / Forward (VS Code's `workbench.action.navigateBack` / `navigateForward` buttons):
+/// two 22 px buttons immediately left of the command centre, disabled while the history
+/// is empty in their direction.
+#[test]
+fn back_and_forward_sit_left_of_the_command_centre() {
+    let e = env(None);
+    let st = run(&e, "settle");
+    let tb = &st["titleBar"];
+    let (b, f, c) = (&tb["back"], &tb["forward"], &tb["commandCenter"]);
+    assert_eq!(b["visible"], true, "{tb}");
+    assert_eq!(f["visible"], true, "{tb}");
+    let (br, fr, cr) = (rect(&b["rect"]), rect(&f["rect"]), rect(&c["rect"]));
+    assert_eq!(cr, [510.0, 6.0, 420.0, 26.0], "the command centre stays centred: {tb}");
+    assert_eq!((br[2], br[3], fr[2], fr[3]), (22.0, 22.0, 22.0, 22.0), "{tb}");
+    assert_eq!(fr[0] + fr[2] + 6.0, cr[0], "forward ends 6 px left of the centre: {tb}");
+    assert_eq!(br[0] + br[2] + 4.0, fr[0], "back is 4 px left of forward: {tb}");
+    assert_eq!(br[1] + br[3] * 0.5, 19.0, "vertically centred: {tb}");
+    // a fresh window has no history: both disabled, and a click does nothing
+    assert_eq!(b["enabled"], false, "{tb}");
+    assert_eq!(f["enabled"], false, "{tb}");
+    assert_eq!(b["label"], "Go Back", "{tb}");
+    assert_eq!(f["label"], "Go Forward", "{tb}");
+    let st = run(&e, "settle\nclick-at /titleBar/back/rect\nsettle");
+    assert_eq!(st["active"]["cursors"][0]["line"], 1, "{}", st["active"]);
+}
+
+/// Go to line far away records history: Back is enabled, a click on it returns, then
+/// Forward is enabled and Back disabled.
+#[test]
+fn back_and_forward_clicks_walk_the_history() {
+    let e = env(None);
+    let body: String = (1..=60).map(|i| format!("// line {i}\n")).collect();
+    std::fs::write(e.ws.join("src/main.rs"), body).unwrap();
+    let st = run(&e, "settle\ncmd workbench.action.gotoLine\ntype 40\nkey enter\nsettle");
+    assert_eq!(st["active"]["cursors"][0]["line"], 40, "{}", st["active"]);
+    assert_eq!(st["titleBar"]["back"]["enabled"], true, "{}", st["titleBar"]);
+    assert_eq!(st["titleBar"]["forward"]["enabled"], false, "{}", st["titleBar"]);
+    let st = run(&e, "settle\ncmd workbench.action.gotoLine\ntype 40\nkey enter\nsettle\nclick-at /titleBar/back/rect\nsettle");
+    assert_eq!(st["active"]["cursors"][0]["line"], 1, "{}", st["active"]);
+    assert_eq!(st["titleBar"]["back"]["enabled"], false, "{}", st["titleBar"]);
+    assert_eq!(st["titleBar"]["forward"]["enabled"], true, "{}", st["titleBar"]);
+    let st = run(&e, "settle\ncmd workbench.action.gotoLine\ntype 40\nkey enter\nsettle\nclick-at /titleBar/back/rect\nsettle\nclick-at /titleBar/forward/rect\nsettle");
+    assert_eq!(st["active"]["cursors"][0]["line"], 40, "{}", st["active"]);
+    assert_eq!(st["titleBar"]["back"]["enabled"], true, "{}", st["titleBar"]);
+    assert_eq!(st["titleBar"]["forward"]["enabled"], false, "{}", st["titleBar"]);
+}
+
+/// Narrow windows: the arrows stay while the command centre is shown and there is room
+/// for both; where the command centre gives way to the title text they go too.
+#[test]
+fn back_and_forward_follow_the_command_centre_in_narrow_windows() {
+    let e = env(None);
+    let (code, out, st) = run_sized(&e, "900x600", "settle", None);
+    assert_eq!(code, 0, "{out}");
+    let tb = &st["titleBar"];
+    assert_eq!(tb["commandCenter"]["visible"], true, "{tb}");
+    assert_eq!(tb["back"]["visible"], true, "{tb}");
+    let (fr, cr) = (rect(&tb["forward"]["rect"]), rect(&tb["commandCenter"]["rect"]));
+    assert!(cr[2] < 420.0, "the centre shrinks: {tb}");
+    assert_eq!(fr[0] + fr[2] + 6.0, cr[0], "{tb}");
+    let (code, out, st) = run_sized(&e, "640x600", "settle", None);
+    assert_eq!(code, 0, "{out}");
+    let tb = &st["titleBar"];
+    assert_eq!(tb["commandCenter"]["visible"], false, "{tb}");
+    assert_eq!(tb["back"]["visible"], false, "{tb}");
+    assert_eq!(tb["forward"]["visible"], false, "{tb}");
+    // with `window.commandCenter` off there are no arrows either (VS Code)
+    let e = env(Some(json!({ "window.commandCenter": false })));
+    let st = run(&e, "settle");
+    assert_eq!(st["titleBar"]["back"]["visible"], false, "{}", st["titleBar"]);
 }
 
 #[test]
@@ -220,4 +292,31 @@ fn panel_corners_are_masked_with_the_frame() {
                   assert-pixel 1431 38 #0F0D0B\nassert-pixel 1427 42 #141210\nassert-pixel 312 400 #0F0D0B\nassert-pixel 4 400 #0F0D0B";
     let (code, out, _) = run_sized(&e, "1440x900", script, Some(&shot));
     assert_eq!(code, 0, "{out}");
+}
+
+/// `FERRUM_SHOTS=<dir> cargo test -p ferrum --test forge_layout -- --ignored nav_arrow_screenshots`:
+/// the title bar's Back / Forward buttons disabled, enabled, hovered, keyboard-focused and
+/// in narrow windows.
+#[test]
+#[ignore]
+fn nav_arrow_screenshots() {
+    let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = env(None);
+    let body: String = (1..=60).map(|i| format!("// line {i}\n")).collect();
+    std::fs::write(e.ws.join("src/main.rs"), body).unwrap();
+    let jump = "settle\ncmd workbench.action.gotoLine\ntype 40\nkey enter\nsettle";
+    for (name, size, script) in [
+        ("disabled", "1440x900", "settle".to_string()),
+        ("back-enabled", "1440x900", jump.to_string()),
+        ("back-hover", "1440x900", format!("{jump}\nmove-to /titleBar/back/rect\nwait 700")),
+        ("both-enabled", "1440x900", format!("{jump}\ncmd workbench.action.gotoLine\ntype 10\nkey enter\nsettle\nclick-at /titleBar/back/rect\nsettle\nmove 700 400")),
+        ("keyboard-focus", "1440x900", format!("{jump}\nkey f6\nkey f6\nkey left\nsettle")),
+        ("narrow-900", "900x600", jump.to_string()),
+        ("narrow-640", "640x600", jump.to_string()),
+    ] {
+        let p = dir.join(format!("{name}.png"));
+        let (code, out, _) = run_sized(&e, size, &script, Some(&p));
+        assert_eq!(code, 0, "{name}: {out}");
+    }
 }

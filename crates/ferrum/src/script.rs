@@ -1182,6 +1182,18 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
 }
 
 impl Workbench {
+    /// dump-state `/titleBar/back` (0) or `/titleBar/forward` (1).
+    fn nav_button_dump(&self, i: usize) -> Value {
+        let b = self.title_paint.nav.map(|n| n[i]);
+        json!({
+            "visible": b.is_some(),
+            "rect": b.map(|(r, _)| rect_json(r)),
+            "enabled": b.is_some_and(|(_, on)| on),
+            "hover": self.hover == Some(Hit::TitleNav(i as u8)),
+            "label": if i == 0 { "Go Back" } else { "Go Forward" },
+        })
+    }
+
     /// No background work pending (used by `settle`).
     pub fn is_idle(&self) -> bool {
         if self.docs.busy() {
@@ -1549,6 +1561,8 @@ impl Workbench {
                 "hover": self.hover == Some(Hit::CommandCenter),
             },
             "titleText": self.title_paint.title_text,
+            "back": self.nav_button_dump(0),
+            "forward": self.nav_button_dump(1),
             "controls": self.title_controls().iter().map(|(r, h)| json!({
                 "id": match h { Hit::TitleOpenInEditor => "openInEditor", Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],

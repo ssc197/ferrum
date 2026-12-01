@@ -421,6 +421,75 @@ fn mk_temp(host: &Host, prefix: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("temp name collision"))
 }
 
+/// Bounds of one `PathProbe` answer: entries asked (beyond them: missing / unread /
+/// empty), the size of a file read, the names of a directory, all the texts together.
+pub const PROBE_PATHS: usize = 512;
+pub const PROBE_READS: usize = 128;
+pub const PROBE_LISTS: usize = 64;
+pub const PROBE_FILE: u64 = 1 << 20;
+pub const PROBE_NAMES: usize = 1000;
+pub const PROBE_TEXT_TOTAL: usize = 8 << 20;
+
+/// `PathProbe`: kinds, small reads (only files containing `contains` when it is not
+/// empty), directory listings; bounded by the `PROBE_*` limits.
+pub fn path_probe(q: &msg::PathProbe) -> msg::PathProbed {
+    let kinds = q
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| match std::fs::metadata(p.to_native()) {
+            Ok(m) if i < PROBE_PATHS && m.is_file() => 1,
+            Ok(m) if i < PROBE_PATHS && m.is_dir() => 2,
+            _ => 0,
+        })
+        .collect();
+    let mut budget = PROBE_TEXT_TOTAL;
+    let texts = q
+        .read
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i >= PROBE_READS {
+                return None;
+            }
+            let path = p.to_native();
+            let m = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= PROBE_FILE)?;
+            if m.len() as usize > budget {
+                return None;
+            }
+            let t = std::fs::read_to_string(&path).ok()?;
+            if !q.contains.is_empty() && !t.contains(q.contains.as_str()) {
+                return None;
+            }
+            budget -= t.len();
+            Some(t)
+        })
+        .collect();
+    let lists = q
+        .list
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i >= PROBE_LISTS {
+                return Vec::new();
+            }
+            let Ok(rd) = std::fs::read_dir(p.to_native()) else { return Vec::new() };
+            let mut v: Vec<String> = rd
+                .flatten()
+                .take(PROBE_NAMES)
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    let dir = e.file_type().ok()?.is_dir();
+                    Some(if dir { format!("{name}/") } else { name })
+                })
+                .collect();
+            v.sort();
+            v
+        })
+        .collect();
+    msg::PathProbed { id: q.id, kinds, texts, lists }
+}
+
 fn settings_layer(id: u64, root: &RemotePath) -> msg::SettingsLayer {
     let root = root.to_native();
     // The user layer is the client's; only the workspace layer lives here.
@@ -460,6 +529,14 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
         Msg::EnvQuery(q) => send(Msg::EnvInfo(env_info(q.id))),
         Msg::PathQuery(q) => send(Msg::PathInfo(path_info(q.id, &q.path, q.canonicalize))),
         Msg::SettingsQuery(q) => send(Msg::SettingsLayer(settings_layer(q.id, &q.root))),
+        Msg::PathProbe(q) => {
+            // reads take a while on a slow disk: off the control thread
+            let link = link.clone();
+            let id = q.id;
+            if std::thread::Builder::new().name("ferrum-path-probe".into()).spawn(move || link.send(CONTROL, &Msg::PathProbed(path_probe(&q)))).is_err() {
+                send(Msg::Error(msg::Error { id, code: code::BUSY, message: "no thread for the probe".into() }));
+            }
+        }
         Msg::MkTemp(q) => match mk_temp(host, &q.prefix) {
             Ok(d) => send(Msg::Done(msg::Done { id: q.id, path: Some(rp(&d)) })),
             Err(e) => send(Msg::Error(msg::Error { id: q.id, code: code::IO, message: e.to_string() })),
@@ -496,6 +573,27 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_probe_answers_kinds_reads_and_lists_within_bounds() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("a.ts"), "export function helper() {}\n").unwrap();
+        std::fs::write(root.join("b.ts"), "const x = 1;\n").unwrap();
+        std::fs::write(root.join("big.ts"), vec![b'a'; (PROBE_FILE + 1) as usize]).unwrap();
+        let p = |n: &str| RemotePath::parse(&root.join(n).to_string_lossy()).unwrap();
+        let q = msg::PathProbe { id: 3, paths: vec![p("a.ts"), p("lib"), p("nope")], read: vec![p("a.ts"), p("b.ts"), p("big.ts"), p("nope")], contains: "helper".into(), list: vec![p(""), p("nope")] };
+        let a = path_probe(&q);
+        assert_eq!(a.id, 3);
+        assert_eq!(a.kinds, vec![1, 2, 0]);
+        assert_eq!(a.texts, vec![Some("export function helper() {}\n".to_string()), None, None, None], "only files containing `helper`, none over 1 MiB");
+        assert_eq!(a.lists, vec![vec!["a.ts".to_string(), "b.ts".into(), "big.ts".into(), "lib/".into()], vec![]]);
+        // past the bounds: nothing more is answered
+        let many = msg::PathProbe { id: 4, paths: vec![p("a.ts"); PROBE_PATHS + 2], read: vec![], contains: String::new(), list: vec![] };
+        let a = path_probe(&many);
+        assert_eq!(a.kinds.iter().filter(|k| **k == 1).count(), PROBE_PATHS);
+    }
 
     #[test]
     fn mountinfo_fields_and_escapes() {

@@ -1062,6 +1062,120 @@ fn rust_analyzer_end_to_end() {
     assert_eq!(code, 0, "{err}\n{}", serde_json::to_string_pretty(&st["lsp"]).unwrap_or_default());
 }
 
+// ------------------------------------------------- navigation history (VS Code semantics)
+
+/// 60 numbered lines.
+fn long_text(tag: &str) -> String {
+    (1..=60).map(|i| format!("// {tag} {i}\n")).collect()
+}
+
+/// A workspace with `a.rs`, `b.rs`, `c.rs` (60 lines each) at the root.
+fn nav_env() -> (Env, PathBuf) {
+    let e = env(json!({}));
+    for n in ["a", "b", "c"] {
+        std::fs::write(e.ws.join(format!("{n}.rs")), long_text(n)).unwrap();
+    }
+    let a = e.ws.join("a.rs");
+    (e, a)
+}
+
+/// The explorer row of `name` in a dump-state.
+fn explorer_row(st: &Value, name: &str) -> usize {
+    st["sidebarViews"][0]["state"]["rows"].as_array().and_then(|r| r.iter().position(|x| x["name"] == name)).unwrap_or_else(|| panic!("no row {name}: {}", st["sidebarViews"][0]["state"]["rows"]))
+}
+
+const QUICK_C: &str = "cmd workbench.action.quickOpen\ntype c.rs\nwait-for 10000 /quickInput/items contains \"c.rs\"\nkey enter\nwait-for 3000 /active/path contains \"c.rs\"";
+
+/// Opening a file from the explorer and from Quick Open records where we were; Back walks
+/// them in reverse, Forward again, and a file whose preview tab was replaced (closed) is
+/// reopened by Back.
+#[test]
+fn history_records_explorer_and_quick_open() {
+    let (e, a) = nav_env();
+    let (code, err, st) = run(&e, "settle", &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}");
+    let b = explorer_row(&st, "b.rs");
+    let script = format!(
+        "settle\nassert-state /titleBar/back/enabled false\nclick-at /sidebarViews/0/state/rows/{b}/rect\nwait-for 3000 /active/path contains \"b.rs\"\nsettle\n\
+         assert-state /titleBar/back/enabled true\n{QUICK_C}\nsettle\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"b.rs\"\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"a.rs\"\nsettle\n\
+         assert-state /titleBar/back/enabled false\nassert-state /titleBar/forward/enabled true\n\
+         key ctrl+shift+-\nwait-for 3000 /active/path contains \"b.rs\"\nkey ctrl+shift+-\nwait-for 3000 /active/path contains \"c.rs\"\nsettle\n\
+         assert-state /titleBar/forward/enabled false"
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["titleBar"], st["lsp"]["nav"]);
+}
+
+/// A jump of more than 10 lines in one go (Ctrl+End, Ctrl+Home, go to line) is recorded;
+/// moving a line at a time and typing are not.
+#[test]
+fn history_records_far_jumps_but_not_keystrokes() {
+    let (e, a) = nav_env();
+    let script = "settle\nkey down\nkey down\nkey down\nkey end\nsettle\nassert-state /titleBar/back/enabled false\n\
+         type x\\n\\n\\n\ntext \\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\nyz\nsettle\nassert-state /active/cursors/0/line 19\nassert-state /titleBar/back/enabled false\n\
+         key ctrl+end\nsettle\nassert-state /titleBar/back/enabled true\n\
+         key ctrl+alt+-\nassert-state /active/cursors/0/line 19\nassert-state /active/cursors/0/col 3\n\
+         key ctrl+shift+-\nassert-state /active/cursors/0/line 76\n\
+         key ctrl+home\nkey ctrl+alt+-\nassert-state /active/cursors/0/line 76";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["active"]["cursors"], st["lsp"]["nav"]);
+}
+
+/// Going back to a file whose tab was closed reopens it, at the position it had.
+#[test]
+fn going_back_reopens_a_closed_file() {
+    let (e, a) = nav_env();
+    let script = format!(
+        "settle\n{QUICK_C}\nsettle\nkey ctrl+g\ntype 30\nkey enter\nsettle\nkey ctrl+w\nwait-for 3000 /active/path contains \"a.rs\"\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"c.rs\"\nwait-for 3000 /active/cursors/0/line == 30\n\
+         key ctrl+alt+-\nassert-state /active/cursors/0/line 1\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"a.rs\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["tabs"], st["lsp"]["nav"]);
+}
+
+/// Moving between editor groups is recorded; Back returns to the group it left.
+#[test]
+fn history_crosses_editor_groups() {
+    let (e, a) = nav_env();
+    let script = "settle\nkey ctrl+g\ntype 30\nkey enter\nkey ctrl+\\\nsettle\nassert-state /groups 2\nassert-state /activeGroup 1\n\
+         key ctrl+home\nkey ctrl+1\nsettle\nassert-state /activeGroup 0\nassert-state /active/cursors/0/line 30\n\
+         key ctrl+alt+-\nsettle\nassert-state /activeGroup 1\nassert-state /active/cursors/0/line 1\n\
+         key ctrl+alt+-\nsettle\nassert-state /activeGroup 1\nassert-state /active/cursors/0/line 30\n\
+         key ctrl+shift+-\nkey ctrl+shift+-\nsettle\nassert-state /activeGroup 0";
+    let (code, err, st) = run(&e, script, &[&p(&e.ws), &p(&a)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]["nav"]);
+}
+
+/// file → go to definition (another file) → the title bar's Back → its Forward.
+#[test]
+fn definition_then_title_bar_back_and_forward() {
+    let e = env(json!({}));
+    let target = e.ws.join("src/lib.rs");
+    let mut fake = json!({ "responses": {
+        "textDocument/definition": { "result": [ { "uri": uri(&target), "range": {"start": {"line": 2, "character": 7}, "end": {"line": 2, "character": 11}} } ] }
+    } });
+    fake["doc_dir"] = json!(p(&e.docs));
+    fake["log"] = json!(p(&e.log));
+    std::fs::write(&e.fake_cfg, fake.to_string()).unwrap();
+    std::fs::write(&target, "// lib\n\npub fn util() {}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "fn main() {\n    util();\n}\n").unwrap();
+    let script = format!(
+        "settle\n{READY}\nassert-state /titleBar/back/enabled false\nkey down\nkey end\nkey left left left\n\
+         key f12\nwait-for 3000 /active/path contains \"lib.rs\"\nwait-for 2000 /active/cursors/0/line == 3\nsettle\n\
+         assert-state /titleBar/back/enabled true\nassert-state /titleBar/forward/enabled false\n\
+         click-at /titleBar/back/rect\nwait-for 3000 /active/path == {}\nassert-state /active/cursors/0/line 2\nassert-state /active/cursors/0/col 9\nsettle\n\
+         assert-state /titleBar/back/enabled false\nassert-state /titleBar/forward/enabled true\n\
+         click-at /titleBar/forward/rect\nwait-for 3000 /active/path contains \"lib.rs\"\nassert-state /active/cursors/0/line 3\nsettle\n\
+         assert-state /titleBar/forward/enabled false",
+        js(&f)
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["titleBar"], st["lsp"]["nav"]);
+}
+
 /// ctrl+hover underlines the word as a link, ctrl+click goes to its definition.
 #[test]
 fn ctrl_hover_link_and_ctrl_click_definition() {
@@ -1089,6 +1203,154 @@ fn ctrl_hover_link_and_ctrl_click_definition() {
     );
     let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", serde_json::to_string_pretty(&st["lsp"]).unwrap_or_default());
+}
+
+// ------------------------------------------- Ctrl+click without (or past) a language server
+
+/// The window point of (1-based line, 1-based column + 0.5) in `file` opened in `e.ws`.
+fn point_of(e: &Env, file: &Path, line: u32, col: u32) -> (f64, f64) {
+    let (code, err, st) = run(e, "settle", &[&p(&e.ws), &p(file)]);
+    assert_eq!(code, 0, "{err}");
+    let d = &st["active"]["display"];
+    let (tx, ty) = (d["text"][0].as_f64().unwrap(), d["text"][1].as_f64().unwrap());
+    let (lh, adv) = (d["lineH"].as_f64().unwrap(), d["adv"].as_f64().unwrap());
+    (tx + (col as f64 - 0.5) * adv, ty + (line as f64 - 0.5) * lh)
+}
+
+/// A workspace whose only configured server is the fake Rust one: TypeScript, Python,
+/// JSON and Markdown files have none.
+fn click_env() -> Env {
+    env(json!({}))
+}
+
+/// Ctrl+hover underlines an import specifier and Ctrl+click opens the imported file (no
+/// server: Ferrum's own resolver); Back returns.
+#[test]
+fn ctrl_click_on_an_import_opens_the_file_without_a_server() {
+    let e = click_env();
+    std::fs::write(e.ws.join("src/util.ts"), "export function util() {}\n").unwrap();
+    let f = e.ws.join("src/app.ts");
+    std::fs::write(&f, "import { util } from './util';\nutil();\n").unwrap();
+    // `./util` is columns 23-28 of line 1
+    let (x, y) = point_of(&e, &f, 1, 25);
+    let script = format!(
+        "settle\nctrlmove {x} {y}\nassert-state /lsp/link \"'./util'\"\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"util.ts\"\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"app.ts\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+/// Python: `from .models import User` opens models.py; a path in package.json and in a
+/// Markdown link open the file they name.
+#[test]
+fn ctrl_click_on_python_imports_and_paths_in_json_and_markdown() {
+    let e = click_env();
+    std::fs::create_dir_all(e.ws.join("app")).unwrap();
+    std::fs::write(e.ws.join("app/models.py"), "class User:\n    pass\n").unwrap();
+    let f = e.ws.join("app/views.py");
+    std::fs::write(&f, "from .models import User\n").unwrap();
+    let (x, y) = point_of(&e, &f, 1, 9);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"models.py\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    std::fs::write(e.ws.join("src/index.js"), "module.exports = 1;\n").unwrap();
+    let pj = e.ws.join("package.json");
+    std::fs::write(&pj, "{\n  \"main\": \"./src/index.js\"\n}\n").unwrap();
+    let (x, y) = point_of(&e, &pj, 2, 16);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"index.js\""), &[&p(&e.ws), &p(&pj)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let md = e.ws.join("README.md");
+    std::fs::write(&md, "See [models](app/models.py) and https://example.com/docs.\n").unwrap();
+    let (x, y) = point_of(&e, &md, 1, 17);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"models.py\""), &[&p(&e.ws), &p(&md)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    // a URL goes to the browser (recorded instead in scripted runs)
+    let (x, y) = point_of(&e, &md, 1, 40);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nsettle\nassert-state /lsp/openedUrl \"https://example.com/docs\""), &[&p(&e.ws), &p(&md)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+/// No server: Ctrl+click on a call jumps to the definition in the same file; one defined
+/// in two other files offers both in a picker; none says so in the status bar.
+#[test]
+fn ctrl_click_without_a_server_falls_back_to_definitions() {
+    let e = click_env();
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "def helper():\n    pass\n\nhelper()\nshared()\nnowhere()\n").unwrap();
+    std::fs::write(e.ws.join("a.py"), "def shared():\n    pass\n").unwrap();
+    std::fs::write(e.ws.join("b.py"), "x = 1\n\ndef shared():\n    pass\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nassert-state /active/cursors/0/col 5\nkey ctrl+alt+-\nassert-state /active/cursors/0/line 4"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let (x, y) = point_of(&e, &f, 5, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /quickInput/items/1 != null\nassert-state /quickInput/items/2 null\nkey enter\nwait-for 3000 /active/path contains \".py\"\nsettle"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["quickInput"]);
+    assert!(st["active"]["path"].as_str().is_some_and(|s| s.ends_with("a.py") || s.ends_with("b.py")), "{}", st["active"]["path"]);
+    let (x, y) = point_of(&e, &f, 6, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /status contains \"No definition found for 'nowhere'\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["status"]);
+}
+
+/// A server that answers no definition: the same-file fallback, then the status message.
+#[test]
+fn ctrl_click_when_the_server_finds_nothing() {
+    let e = env(json!({ "responses": { "textDocument/definition": { "result": [] } } }));
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "fn local() {}\nfn main() {\n    local();\n    missing();\n}\n").unwrap();
+    let (x, y) = point_of(&e, &f, 3, 6);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nassert-state /active/cursors/0/col 4"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let (x, y) = point_of(&e, &f, 4, 6);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nctrlclick {x} {y}\nwait-for 5000 /status contains \"No definition found for 'missing'\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["status"]);
+}
+
+/// End to end with the real rust-analyzer (when installed; slow, so ignored by default):
+/// Ctrl+click on a call into another file jumps to its definition, Ctrl+click on `mod`
+/// opens the module, and Back returns each time.
+/// `cargo test -p ferrum --test lsp -- --ignored real_rust_analyzer`
+#[test]
+#[ignore]
+fn real_rust_analyzer_ctrl_click() {
+    let Some(ra) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("rust-analyzer")).find(|f| f.is_file())) else {
+        eprintln!("rust-analyzer not installed: skipped");
+        return;
+    };
+    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": ra.to_string_lossy(), "args": [] } } }));
+    std::fs::write(e.ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(e.ws.join("src/util.rs"), "pub fn helper() {\n    println!(\"hi\");\n}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "mod util;\n\nfn main() {\n    util::helper();\n}\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 13);
+    let (mx, my) = point_of(&e, &f, 1, 6);
+    // rust-analyzer answers once it has loaded the crate: retry the click until it does
+    let script = format!(
+        "settle\nwait-for 60000 /lsp/servers/0/status == \"Ready\"\nwait 8000\nctrlclick {x} {y}\nwait-for 60000 /active/path contains \"util.rs\"\nassert-state /active/cursors/0/line 1\nassert-state /active/cursors/0/col 8\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"main.rs\"\nassert-state /active/cursors/0/line 4\n\
+         ctrlclick {mx} {my}\nwait-for 20000 /active/path contains \"util.rs\"\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"main.rs\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+/// Restricted Mode says that language servers are off (and the server-less fallback
+/// still works); a missing server's notice names the install command.
+#[test]
+fn ctrl_click_in_restricted_mode_and_missing_server_notice() {
+    let e = click_env();
+    record_trust(&e.cfg, &e.ws, false);
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "def helper():\n    pass\n\nhelper()\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nwait-for 3000 /toasts contains \"Restricted Mode\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
+    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE, "args": [] }, "python": { "command": "pyright-langserver", "args": ["--stdio"] } } }));
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "x = 1\n").unwrap();
+    let (code, err, st) = run(&e, "settle\nwait-for 10000 /toasts contains \"pyright\"\nsettle", &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
+    let msg = st["toasts"].to_string();
+    assert!(msg.contains("npm install -g pyright"), "{msg}");
 }
 
 /// `$/progress` shows in the status bar item; `window/logMessage` lands in the log.

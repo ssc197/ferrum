@@ -224,6 +224,45 @@ impl SyntaxState {
             .is_some_and(|t| t.root_node().has_error())
     }
 
+    /// The named nodes containing byte `at`, innermost first: (kind, byte range). Used to
+    /// find what a Ctrl+click landed on (an import specifier, a definition's name).
+    pub fn nodes_at(&self, at: usize) -> Vec<(String, Range<usize>)> {
+        let Some(t) = self.tree.as_ref() else { return Vec::new() };
+        let mut n = t.root_node().named_descendant_for_byte_range(at, at);
+        let mut out = Vec::new();
+        while let Some(x) = n {
+            out.push((x.kind().to_string(), x.byte_range()));
+            n = x.parent();
+        }
+        out
+    }
+
+    /// Every named node of one of `kinds` whose `name` field (or, without one, first
+    /// named child) is an identifier spelled `name`: definition sites. (node kind, name
+    /// byte range), in document order, at most `limit`.
+    pub fn definitions_named(&self, text: &str, name: &str, kinds: &[&str], limit: usize) -> Vec<(String, Range<usize>)> {
+        let Some(t) = self.tree.as_ref() else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut cur = t.root_node().walk();
+        let mut stack = vec![t.root_node()];
+        while let Some(node) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            if kinds.contains(&node.kind()) {
+                let nm = node.child_by_field_name("name").or_else(|| node.named_child(0));
+                if let Some(nm) = nm
+                    && text.get(nm.byte_range()) == Some(name)
+                {
+                    out.push((node.kind().to_string(), nm.byte_range()));
+                }
+            }
+            let kids: Vec<_> = node.named_children(&mut cur).collect();
+            stack.extend(kids.into_iter().rev());
+        }
+        out
+    }
+
     /// S-expression of the root tree (debugging / tests).
     pub fn sexp(&self) -> Option<String> {
         self.tree.as_ref().map(|t| t.root_node().to_sexp())

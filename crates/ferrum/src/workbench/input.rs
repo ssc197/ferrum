@@ -186,6 +186,7 @@ impl Workbench {
     }
 
     fn after_event(&mut self, cx: &mut Cx) {
+        crate::lsp::nav::observe(self);
         crate::lsp::after_event(self, cx);
         // Shared documents send what this turn changed.
         crate::collab::end_of_turn(self, cx);
@@ -958,6 +959,16 @@ impl Workbench {
                         // What VS Code's command centre does: Quick Open.
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "workbench.action.quickOpen", &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleNav(i)) => {
+                        // Disabled (nothing in that direction): the click does nothing.
+                        self.tooltip_hide(cx, true);
+                        if crate::lsp::nav::can_navigate(self, i == 0) {
+                            let cmd = if i == 0 { "workbench.action.navigateBack" } else { "workbench.action.navigateForward" };
+                            self.run_command(cx, cmd, &Value::Null);
+                        }
                         cx.request_redraw();
                         return;
                     }

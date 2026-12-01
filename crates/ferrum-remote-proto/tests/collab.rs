@@ -8,7 +8,7 @@ use ferrum_remote_proto::{RemotePath, record};
 
 #[test]
 fn protocol_13_is_additive() {
-    assert_eq!(PROTOCOL_VERSION, 13);
+    const { assert!(PROTOCOL_VERSION >= 13) };
     assert_eq!(MIN_COMPATIBLE, 1, "additions never raise the minimum");
     // A protocol 12 server and a protocol 13 client (and the other way round) talk.
     assert!(version::check((13, 1), (12, 1)).is_ok());

@@ -264,6 +264,10 @@ impl Workbench {
                     let t = format!("Search files{} · Commands{}", key("workbench.action.quickOpen"), key("workbench.action.showCommands"));
                     return Some(Target::new(r, t, Place::Below));
                 }
+                Hit::TitleNav(i) => {
+                    let (title, cmd) = if i == 0 { ("Go Back", "workbench.action.navigateBack") } else { ("Go Forward", "workbench.action.navigateForward") };
+                    return Some(Target::new(r, self.tip_with_key(title, cmd), Place::Below));
+                }
                 Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
                 Hit::TitleAvatars => return Some(Target::new(r, crate::collab::ui::avatars_tooltip(self), Place::Below)),
                 Hit::TitleOpenInEditor => {

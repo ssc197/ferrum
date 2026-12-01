@@ -31,6 +31,7 @@ pub mod folding;
 pub mod hover;
 pub mod limits;
 pub mod markdown;
+pub mod links;
 pub mod nav;
 pub mod problems;
 pub mod signature;
@@ -530,7 +531,7 @@ pub fn wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     if !rc.borrow().installed {
         return false;
     }
-    let mut redraw = false;
+    let mut redraw = nav::drain_clicks(wb, cx);
     {
         let mut s = rc.borrow_mut();
         s.root = wb.workspace.as_ref().map(|w| w.root.clone());
@@ -639,10 +640,9 @@ fn handle_manager_event(wb: &mut Workbench, cx: &mut Cx, ev: ManagerEvent) -> bo
             };
             if first {
                 let name = wb.docs.registry.by_id(&server.language_id).map(|l| l.name).unwrap_or("this language");
-                wb.notify(
-                    Level::Info,
-                    &format!("No language server for {name}: `{command}` was not found. Install it or set \"ferrum.lsp.servers\"."),
-                );
+                let remote = wb.host.is_remote().then(|| wb.host.label());
+                let how = nav::install_hint(&server.language_id, remote.as_deref()).unwrap_or_else(|| "Install it".into());
+                wb.notify(Level::Info, &format!("No language server for {name}: `{command}` was not found. {how}, or set \"ferrum.lsp.servers\"."));
             }
         }
         ManagerEvent::ServerRefused { server, command, reason } => {
@@ -942,6 +942,14 @@ pub fn after_event(wb: &mut Workbench, cx: &mut Cx) {
     drop(s);
     dismiss_foreign_overlays(wb, &rc);
     let active = wb.active_doc_view().map(|(d, v)| (d.id, v.sels.primary().head, d.buffer.version()));
+    // "No definition found" stays until the caret moves
+    let shown = rc.borrow().status_msg;
+    if let Some(at) = shown
+        && at != active
+    {
+        rc.borrow_mut().status_msg = None;
+        wb.status.remove(nav::STATUS_ID);
+    }
     let (changed, typed, moved) = {
         let mut s = rc.borrow_mut();
         let ch = std::mem::take(&mut s.change);
@@ -1147,6 +1155,8 @@ pub fn dump_state(wb: &Workbench) -> Value {
         "rename": s.rename.as_ref().map(|r| json!({"text": r.input.text()})),
         "codeActions": s.code_actions.iter().filter_map(|a| a.get("title").and_then(Value::as_str)).collect::<Vec<_>>(),
         "lightbulb": s.lightbulb.map(|(_, row, _)| row + 1),
+        "openedUrl": s.opened_url,
+        "clickRequests": s.click_requests,
         "link": s.link.as_ref().and_then(|(d, r)| wb.docs.get(*d).map(|doc| doc.buffer.slice(r.clone()).into_owned())),
         "nav": { "back": s.nav.back.len(), "forward": s.nav.forward.len() },
         "pendingSaves": s.pending_saves.len(),

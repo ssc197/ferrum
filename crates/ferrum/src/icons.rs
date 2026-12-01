@@ -20,6 +20,9 @@ pub enum Icon {
     Close,
     ArrowUp,
     ArrowDown,
+    /// Codicons `arrow-left` / `arrow-right` (the title bar's Back / Forward).
+    ArrowLeft,
+    ArrowRight,
     Dot,
     SplitRight,
     Ellipsis,
@@ -248,6 +251,16 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
             scene.line(p(-0.22, 0.08), p(0.0, 0.3), lw, c);
             scene.line(p(0.22, 0.08), p(0.0, 0.3), lw, c);
+        }
+        Icon::ArrowLeft => {
+            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
+            scene.line(p(-0.08, -0.22), p(-0.3, 0.0), lw, c);
+            scene.line(p(-0.08, 0.22), p(-0.3, 0.0), lw, c);
+        }
+        Icon::ArrowRight => {
+            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
+            scene.line(p(0.08, -0.22), p(0.3, 0.0), lw, c);
+            scene.line(p(0.08, 0.22), p(0.3, 0.0), lw, c);
         }
         Icon::Dot => {
             let rr = 0.2 * s;

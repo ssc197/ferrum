@@ -33,7 +33,9 @@ pub fn items(wb: &Workbench, part: ChromePart) -> Vec<Item> {
                 .iter()
                 .filter(|(r, h)| {
                     t.contains(Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5))
-                        && matches!(h, Hit::MenuTitle(_) | Hit::CommandCenter | Hit::TitleShare | Hit::TitleAvatars | Hit::TitleChat | Hit::TitleLayout(_))
+                        && (matches!(h, Hit::MenuTitle(_) | Hit::CommandCenter | Hit::TitleShare | Hit::TitleAvatars | Hit::TitleChat | Hit::TitleLayout(_))
+                            // Back / Forward while enabled (VS Code's action bar skips disabled ones)
+                            || matches!(h, Hit::TitleNav(i) if wb.title_paint.nav.is_some_and(|n| n[(*i as usize).min(1)].1)))
                 })
                 .copied()
                 .collect();
@@ -45,6 +47,8 @@ pub fn items(wb: &Workbench, part: ChromePart) -> Vec<Item> {
                     Hit::TitleShare => ("share".to_string(), m.px(8.0)),
                     Hit::TitleAvatars => ("avatars".to_string(), r.h * 0.5),
                     Hit::TitleChat => ("chat".to_string(), m.px(8.0)),
+                    Hit::TitleNav(0) => ("back".to_string(), m.px(6.0)),
+                    Hit::TitleNav(_) => ("forward".to_string(), m.px(6.0)),
                     Hit::TitleLayout(0) => ("layout:sidebar".to_string(), m.px(6.0)),
                     Hit::TitleLayout(1) => ("layout:panel".to_string(), m.px(6.0)),
                     _ => ("layout:auxiliaryBar".to_string(), m.px(6.0)),

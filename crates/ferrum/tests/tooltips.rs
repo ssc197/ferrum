@@ -152,6 +152,30 @@ fn untitled_tab_and_activity_status_bar_tooltips() {
     assert!(!r.states["end"]["timers"].as_array().unwrap().iter().any(|t| t == 10));
 }
 
+/// The title bar's Back / Forward buttons: "Go Back (key)" with the key from the keymap
+/// (VS Code's Linux default is Ctrl+Alt+-, Windows' Alt+Left), shown below the button,
+/// also while the button is disabled.
+#[test]
+fn back_and_forward_tooltips_name_their_keys() {
+    let e = env();
+    let r = run(&e, "settle\nmove-to /titleBar/back/rect\nwait 700\ndump back\nmove-to /titleBar/forward/rect\nwait 700\ndump forward", &[], None, "1280x800");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.tip("back")["shown"], "Go Back (Ctrl+Alt+-)");
+    assert_eq!(r.tip("forward")["shown"], "Go Forward (Ctrl+Shift+-)");
+    // a user binding replaces the key in the tooltip
+    std::fs::write(e.cfg.join("keybindings.json"), r#"[{ "key": "alt+left", "command": "workbench.action.navigateBack" }]"#).unwrap();
+    let r = run(&e, "settle\nmove-to /titleBar/back/rect\nwait 700\ndump back", &[], None, "1280x800");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.tip("back")["shown"], "Go Back (Alt+LeftArrow)");
+    let tip = rect_of(&r.tip("back")["rect"]);
+    let b = rect_of(&r.states["back"]["titleBar"]["back"]["rect"]);
+    assert!(tip[1] >= b[1] + b[3], "below the button: {tip:?} {b:?}");
+}
+
+fn rect_of(v: &Value) -> Vec<f64> {
+    v.as_array().unwrap_or_else(|| panic!("not a rect: {v}")).iter().map(|x| x.as_f64().unwrap()).collect()
+}
+
 #[test]
 fn tab_close_split_and_explorer_buttons_and_rows() {
     let e = env();

@@ -5,7 +5,8 @@
 
 #[allow(unused_imports)]
 use ferrum_lsp::Requests as _;
-use super::state::{GotoKind, NavEntry, Pending};
+use super::links::{self, Target};
+use super::state::{GotoKind, NavEntry, NavHistory, NavSeen, Pending};
 use crate::docs::DocId;
 use crate::notify::Level;
 use crate::quick_input::{QuickHooks, QuickItem, open_pick};
@@ -19,6 +20,13 @@ use serde_json::Value;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------- history
+//
+// VS Code's editor navigation history: a location is recorded when the active editor
+// changes (opening a file from anywhere, a tab click, another editor group, closing the
+// active tab), before every explicit jump (go to definition, Quick Open, go to line, the
+// Problems panel), and when the caret moves more than 10 lines at once without an edit
+// (Ctrl+End, a click far away). Typing and moving a line at a time are not recorded. An
+// entry keeps its file path, so Back to a closed file reopens it.
 
 fn current_location(wb: &Workbench) -> Option<NavEntry> {
     let (d, v) = wb.active_doc_view()?;
@@ -30,11 +38,54 @@ fn current_location(wb: &Workbench) -> Option<NavEntry> {
     let head = v.sels.primary().head;
     let row = b.row_of(head);
     let col = b.slice(b.line_start(row)..head).chars().count() as u32 + 1;
-    Some(NavEntry { path, line: row + 1, col })
+    Some(NavEntry { path, line: row + 1, col, group: wb.active_group })
+}
+
+fn seen_now(wb: &Workbench) -> Option<NavSeen> {
+    let entry = current_location(wb)?;
+    let (d, v) = wb.active_doc_view()?;
+    Some(NavSeen { view: v.id, version: d.buffer.version(), entry })
+}
+
+fn push(nav: &mut NavHistory, loc: NavEntry) {
+    if nav.back.last() != Some(&loc) {
+        nav.back.push(loc);
+        if nav.back.len() > 50 {
+            nav.back.remove(0);
+        }
+    }
+    nav.forward.clear();
+}
+
+/// Lines the caret may move at once without being recorded (VS Code's 10).
+const NEAR_LINES: u32 = 10;
+
+/// Record the jumps that did not go through [`before_jump`]: another editor became active
+/// (a tab click, a group focus, a closed tab), or the caret moved more than 10 lines in one
+/// step that did not edit. Called after every event, and before every explicit jump.
+pub fn observe(wb: &mut Workbench) {
+    // A picker previews locations (Go to Symbol, Go to Line); only what it lands on counts,
+    // and its accept goes through `before_jump`.
+    if wb.quick.is_some() {
+        return;
+    }
+    let now = seen_now(wb);
+    let Ok(mut s) = wb.lsp.0.try_borrow_mut() else { return };
+    let nav = &mut s.nav;
+    let prev = std::mem::replace(&mut nav.seen, now.clone());
+    if std::mem::take(&mut nav.resync) || nav.suppress {
+        return;
+    }
+    let (Some(p), Some(n)) = (prev, now) else { return };
+    let far = p.view == n.view && p.version == n.version && p.entry.line.abs_diff(n.entry.line) > NEAR_LINES;
+    if p.view != n.view || far {
+        push(nav, p.entry);
+    }
 }
 
 /// Record the current location before a jump (hook in `open_file` / `goto_line_col`).
 pub fn before_jump(wb: &mut Workbench) {
+    observe(wb);
     let Ok(s) = wb.lsp.0.try_borrow_mut() else { return };
     if s.nav.suppress {
         return;
@@ -42,23 +93,31 @@ pub fn before_jump(wb: &mut Workbench) {
     drop(s);
     let Some(loc) = current_location(wb) else { return };
     let Ok(mut s) = wb.lsp.0.try_borrow_mut() else { return };
-    if s.nav.back.last() != Some(&loc) {
-        s.nav.back.push(loc);
-        if s.nav.back.len() > 50 {
-            s.nav.back.remove(0);
-        }
-    }
-    s.nav.forward.clear();
+    push(&mut s.nav, loc);
+    s.nav.resync = true;
 }
 
 fn go_to_entry(wb: &mut Workbench, cx: &mut Cx, e: &NavEntry) {
+    let group = (e.group < wb.groups.len()).then_some(e.group);
     wb.lsp.0.borrow_mut().nav.suppress = true;
-    wb.open_host_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), ..Default::default() });
-    wb.lsp.0.borrow_mut().nav.suppress = false;
+    wb.open_host_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), group, ..Default::default() });
+    let mut s = wb.lsp.0.borrow_mut();
+    s.nav.suppress = false;
+    s.nav.resync = true;
+}
+
+/// Whether Back (`back`) or Forward has somewhere to go: an entry other than where the
+/// caret is. Read at paint time by the title bar's buttons.
+pub fn can_navigate(wb: &Workbench, back: bool) -> bool {
+    let cur = current_location(wb);
+    let Ok(s) = wb.lsp.0.try_borrow() else { return false };
+    let stack = if back { &s.nav.back } else { &s.nav.forward };
+    stack.iter().any(|e| Some(e) != cur.as_ref())
 }
 
 /// `workbench.action.navigateBack` / `navigateForward`.
 pub fn navigate(wb: &mut Workbench, cx: &mut Cx, back: bool) {
+    observe(wb);
     let cur = current_location(wb);
     let target = {
         let mut s = wb.lsp.0.borrow_mut();
@@ -84,6 +143,7 @@ pub fn navigate(wb: &mut Workbench, cx: &mut Cx, back: bool) {
 // ---------------------------------------------------------------------------- goto
 
 pub fn goto(wb: &mut Workbench, kind: GotoKind) {
+    wb.lsp.0.borrow_mut().click_fallback = None;
     let Some((doc, uri, _, _)) = super::active_tracked(wb) else {
         super::no_provider(wb, kind.noun());
         return;
@@ -211,8 +271,15 @@ pub fn on_response(wb: &mut Workbench, cx: &mut Cx, p: Pending, result: Value) {
             let locs = parse_locations(&result, wb.host.is_remote());
             match locs.len() {
                 0 => {
-                    let w = word_at_caret(wb);
-                    wb.notify(Level::Info, &format!("No {} found for '{w}'", kind.noun()));
+                    // Ctrl+click: Ferrum's own resolver and search, then the message
+                    let fb = wb.lsp.0.borrow_mut().click_fallback.take();
+                    match fb {
+                        Some(fb) => fallback(wb, cx, fb),
+                        None => {
+                            let w = word_at_caret(wb);
+                            status_message(wb, &format!("No {} found for '{w}'", kind.noun()));
+                        }
+                    }
                 }
                 1 => jump(wb, cx, &locs[0].0, locs[0].1.start),
                 n => {
@@ -446,7 +513,24 @@ fn workspace_symbol_items(wb: &Workbench, v: &Value) -> Vec<QuickItem> {
 
 // ---------------------------------------------------------------------------- mouse
 
-/// ctrl+hover underlines the word (link), ctrl+click goes to its definition.
+/// What a Ctrl+click points at in the document `doc` at byte `off` (an import, a path, a
+/// URL), from a window of lines around it (tree-sitter on ~35 lines: cheap per move).
+fn link_target(wb: &Workbench, doc: DocId, off: usize) -> Option<(std::ops::Range<usize>, Target)> {
+    let d = wb.docs.get(doc)?;
+    if !d.is_ready() {
+        return None;
+    }
+    let b = &d.buffer;
+    let row = b.row_of(off);
+    let start = b.line_start(row.saturating_sub(30));
+    let end = b.line_end((row + 5).min(b.max_row()));
+    let text = b.slice(start..end);
+    let (r, t) = links::target_at(d.language, &text, off.checked_sub(start)?)?;
+    Some((start + r.start..start + r.end, t))
+}
+
+/// ctrl+hover underlines the word or the import / path / URL (link), ctrl+click goes to
+/// its definition or opens it ([`ctrl_click`]).
 pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let m = wb.m;
     let (pos, mods, down) = match ev {
@@ -454,6 +538,13 @@ pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         Event::MouseDown { button: MouseButton::Left, pos, mods, click_count: 1 } => (*pos, *mods, true),
         _ => return false,
     };
+    if !mods.ctrl {
+        if !down && wb.lsp.0.borrow().link.is_some() {
+            wb.lsp.0.borrow_mut().link = None;
+            cx.request_redraw();
+        }
+        return false;
+    }
     let hit = (|| {
         let g = wb.groups.get(wb.active_group)?;
         if !g.body.contains(pos) {
@@ -468,12 +559,18 @@ pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             return None;
         }
         let off = v.offset_at(d, pos, &m);
-        let w = d.buffer.word_range_at(off).filter(|r| r.end > r.start && r.start <= off && off < r.end)?;
+        let w = d.buffer.word_range_at(off).filter(|r| r.end > r.start && r.start <= off && off < r.end);
         Some((v.doc, off, w))
     })();
     let tracked = hit.as_ref().is_some_and(|(d, _, _)| wb.lsp.0.borrow().docs.contains_key(d));
+    let target = hit.as_ref().and_then(|(d, off, _)| link_target(wb, *d, *off));
     if !down {
-        let want = if mods.ctrl && tracked { hit.as_ref().map(|(d, _, w)| (*d, w.clone())) } else { None };
+        let grammar = hit.as_ref().is_some_and(|(d, _, _)| wb.docs.get(*d).is_some_and(|x| x.language.has_grammar()));
+        let want = match (&target, &hit) {
+            (Some((r, _)), Some((d, _, _))) => Some((*d, r.clone())),
+            (None, Some((d, _, Some(w)))) if tracked || grammar => Some((*d, w.clone())),
+            _ => None,
+        };
         let mut s = wb.lsp.0.borrow_mut();
         if s.link != want {
             s.link = want.clone();
@@ -486,17 +583,263 @@ pub fn mouse_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         }
         return false;
     }
-    if mods.ctrl
-        && !mods.alt
-        && !mods.shift
-        && let Some((_, off, _)) = hit
-        && tracked
-    {
-        wb.with_active(|v, _, _| v.sels.set_single(Selection::cursor(off)));
-        wb.lsp.0.borrow_mut().link = None;
-        goto(wb, GotoKind::Definition);
-        cx.request_redraw();
-        return true;
+    if mods.alt || mods.shift {
+        return false;
     }
-    false
+    let Some((doc, off, w)) = hit else { return false };
+    let target = target.map(|t| t.1);
+    if target.is_none() && w.is_none() {
+        return false;
+    }
+    let word = w.and_then(|w| wb.docs.get(doc).map(|d| d.buffer.slice(w).into_owned())).unwrap_or_default();
+    wb.with_active(|v, _, _| v.sels.set_single(Selection::cursor(off)));
+    wb.lsp.0.borrow_mut().link = None;
+    ctrl_click(wb, cx, Fallback { doc, off, word, target });
+    cx.request_redraw();
+    true
+}
+
+// ---------------------------------------------------------------------------- ctrl+click
+//
+// Ctrl+click never fails silently. A URL opens in the browser.
+// With a language server that offers definitions, its answer wins; when it finds nothing
+// (or there is no server: none configured, not installed, Restricted Mode) Ferrum's own
+// resolver opens an import / path target, then a definition of the word in the same file
+// (tree-sitter), then definitions in the folder (a bounded search on a worker: one is
+// opened, several are offered in a picker), and otherwise the status bar says "No
+// definition found for 'x'".
+
+/// What a Ctrl+click asks for when no server answers.
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    pub doc: DocId,
+    pub off: usize,
+    pub word: String,
+    pub target: Option<Target>,
+}
+
+/// The answer of a worker started by a Ctrl+click (`requests`: remote round trips made).
+pub enum Found {
+    /// An import / path resolved to (file, 1-based line), or not (the word's definition
+    /// is searched next).
+    Link(Option<(HostPath, Option<u32>)>, Fallback, usize),
+    /// Definitions of the word in the folder: (path, 0-based line, 0-based UTF-16 column).
+    Defs(String, Vec<(HostPath, u32, u32)>, usize),
+}
+
+pub fn ctrl_click(wb: &mut Workbench, cx: &mut Cx, fb: Fallback) {
+    if let Some(Target::Url(u)) = &fb.target {
+        let u = u.clone();
+        open_url(wb, &u);
+        return;
+    }
+    let tracked = wb.lsp.0.borrow().docs.contains_key(&fb.doc);
+    let ready = wb.lsp.0.borrow().caps_for_doc(fb.doc).is_some();
+    let defines = super::has_cap(wb, fb.doc, |c| c.definition_provider.is_some());
+    if tracked && ready && defines {
+        goto(wb, GotoKind::Definition);
+        wb.lsp.0.borrow_mut().click_fallback = Some(fb);
+        return;
+    }
+    let restricted = {
+        let s = wb.lsp.0.borrow();
+        s.restricted.contains_key(&fb.doc) || s.restricted_inside.contains_key(&fb.doc)
+    };
+    if restricted && !std::mem::replace(&mut wb.lsp.0.borrow_mut().told_restricted, true) {
+        wb.notify(
+            Level::Info,
+            "Restricted Mode: language servers are off in this folder, so Go to Definition uses Ferrum's own search. Trust the folder to start them.",
+        );
+    }
+    fallback(wb, cx, fb);
+}
+
+/// A link opens on this machine, also in a remote window (the platform's opener).
+fn open_url(wb: &mut Workbench, url: &str) {
+    wb.lsp.0.borrow_mut().opened_url = Some(url.to_string());
+    if !wb.commands.test_mode && !crate::terminal::input::open_uri(url) {
+        wb.notify(Level::Warning, &format!("Could not open {url}"));
+    }
+}
+
+pub const STATUS_ID: &str = "status.lsp.message";
+
+/// "No definition found for 'x'" in the status bar until the caret moves (never silent).
+pub fn status_message(wb: &mut Workbench, text: &str) {
+    wb.status.set(crate::statusbar::StatusItem::new(STATUS_ID, text).left(1).icon(crate::icons::Icon::Info));
+    let at = wb.active_doc_view().map(|(d, v)| (d.id, v.sels.primary().head, d.buffer.version()));
+    wb.lsp.0.borrow_mut().status_msg = Some(at);
+}
+
+fn no_definition(wb: &mut Workbench, word: &str) {
+    status_message(wb, &format!("No definition found for '{word}'"));
+}
+
+/// A path as the resolver spells it (`/`-separated), local or remote.
+fn probe_path(p: &HostPath) -> String {
+    match p {
+        HostPath::Local(p) => p.to_string_lossy().replace('\\', "/"),
+        HostPath::Remote(r) => r.display().into_owned(),
+    }
+}
+
+/// Where the resolver and the search look: the local disk, or the remote host through
+/// `PathProbe` (`None`: a remote host that cannot answer it, an older server, or no
+/// connection).
+#[derive(Clone)]
+enum ProbeHost {
+    Local,
+    Remote(ferrum_remote::conn::Connection),
+}
+
+impl ProbeHost {
+    fn of(wb: &Workbench) -> Option<ProbeHost> {
+        if !wb.host.is_remote() {
+            return Some(ProbeHost::Local);
+        }
+        let c = wb.host.conn()?;
+        c.server_has(ferrum_remote_proto::version::CAP_PATH_PROBE).then(|| ProbeHost::Remote(c.clone()))
+    }
+
+    /// Runs on the worker thread.
+    fn probe(&self) -> Box<dyn links::Probe> {
+        match self {
+            ProbeHost::Local => Box::new(links::LocalProbe),
+            ProbeHost::Remote(c) => Box::new(links::RemoteProbe::new(c.clone())),
+        }
+    }
+
+    fn host_path(&self, s: String) -> Option<HostPath> {
+        match self {
+            ProbeHost::Local => Some(HostPath::Local(std::path::PathBuf::from(s))),
+            ProbeHost::Remote(_) => ferrum_remote_proto::RemotePath::parse(&s).ok().map(HostPath::Remote),
+        }
+    }
+}
+
+fn spawn_click(wb: &Workbench, job: impl FnOnce() -> Found + Send + 'static) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let waker = wb.waker.clone();
+    wb.lsp.0.borrow_mut().click_rx = Some(rx);
+    let started = std::thread::Builder::new().name("ferrum-ctrl-click".into()).spawn(move || {
+        let _ = tx.send(job());
+        waker();
+    });
+    if started.is_err() {
+        wb.lsp.0.borrow_mut().click_rx = None;
+    }
+}
+
+/// The server found nothing (or there is none): the import / path, then definitions.
+pub fn fallback(wb: &mut Workbench, _cx: &mut Cx, fb: Fallback) {
+    let file = wb.docs.get(fb.doc).and_then(|d| d.host_path()).map(|p| probe_path(&p));
+    let root = wb.workspace.as_ref().map(|w| probe_path(&w.root));
+    if let (Some(t), Some(file), Some(host)) = (fb.target.clone(), file, ProbeHost::of(wb)) {
+        let root = root.unwrap_or_else(|| links::parent(&file));
+        spawn_click(wb, move || {
+            let pr = host.probe();
+            let r = links::resolve(pr.as_ref(), &t, &file, &root).and_then(|(f, l)| host.host_path(f).map(|p| (p, l)));
+            Found::Link(r, fb, pr.requests())
+        });
+        return;
+    }
+    definition_fallback(wb, fb);
+}
+
+fn definition_fallback(wb: &mut Workbench, fb: Fallback) {
+    if fb.word.is_empty() || !fb.word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') {
+        let what = match &fb.target {
+            Some(Target::Js(s)) | Some(Target::RustMod(s)) | Some(Target::Path(s, _)) => s.clone(),
+            Some(Target::Py { module, .. }) => module.clone(),
+            _ => fb.word.clone(),
+        };
+        no_definition(wb, &what);
+        return;
+    }
+    let Some(d) = wb.docs.get(fb.doc) else { return };
+    let lang = d.language;
+    if d.buffer.len_bytes() <= 2 << 20 {
+        let text = d.buffer.text();
+        let defs = links::definitions_in(lang, &text, &fb.word, links::SEARCH_RESULTS);
+        if let Some(r) = defs.iter().find(|r| !(r.start <= fb.off && fb.off <= r.end)).cloned() {
+            before_jump(wb);
+            wb.with_active(|v, d, m| {
+                v.sels.set_single(Selection::cursor(r.start));
+                v.reveal(d, m, true);
+            });
+            return;
+        }
+    }
+    // the folder, on this machine or on the remote host
+    let here = wb.docs.get(fb.doc).and_then(|d| d.host_path()).map(|p| probe_path(&p));
+    let (Some(root), Some(host)) = (wb.workspace.as_ref().map(|w| probe_path(&w.root)), ProbeHost::of(wb)) else {
+        no_definition(wb, &fb.word);
+        return;
+    };
+    let word = fb.word.clone();
+    let here_row = wb.docs.get(fb.doc).map(|d| d.buffer.row_of(fb.off));
+    spawn_click(wb, move || {
+        let pr = host.probe();
+        let defs = links::search_definitions(pr.as_ref(), &root, lang, &word)
+            .into_iter()
+            .filter(|(p, l, _)| !(Some(p) == here.as_ref() && Some(*l) == here_row))
+            .filter_map(|(p, l, c)| host.host_path(p).map(|p| (p, l, c)))
+            .collect();
+        Found::Defs(word, defs, pr.requests())
+    });
+}
+
+/// A Ctrl+click worker answered (from `lsp::wake`).
+pub fn drain_clicks(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let found = wb.lsp.0.borrow().click_rx.as_ref().and_then(|r| r.try_recv().ok());
+    let Some(found) = found else { return false };
+    wb.lsp.0.borrow_mut().click_rx = None;
+    let n = match &found {
+        Found::Link(_, _, n) | Found::Defs(_, _, n) => *n,
+    };
+    wb.lsp.0.borrow_mut().click_requests += n;
+    match found {
+        Found::Link(Some((path, line)), _, _) => {
+            wb.open_host_file(cx, &path, OpenOptions { goto: line.map(|l| (l, 1)), ..Default::default() });
+        }
+        Found::Link(None, fb, _) => definition_fallback(wb, fb),
+        Found::Defs(word, defs, _) => match defs.len() {
+            0 => no_definition(wb, &word),
+            1 => jump(wb, cx, &defs[0].0, Position::new(defs[0].1, defs[0].2)),
+            n => {
+                let w = word.encode_utf16().count() as u32;
+                let locs: Vec<(HostPath, Range)> = defs.iter().map(|(p, l, c)| (p.clone(), Range::new(Position::new(*l, *c), Position::new(*l, *c + w)))).collect();
+                let items = location_items(wb, &locs);
+                open_pick(wb, &format!("{n} definitions of '{word}'"), items, |wb, cx, it| {
+                    if let Some((p, pos)) = parse_item_id(&it.id) {
+                        jump(wb, cx, &p, pos);
+                    }
+                });
+            }
+        },
+    }
+    true
+}
+
+/// "Install it in WSL with `…`": the install command of the usual server for `lang`
+/// (`remote`: the host's label).
+pub fn install_hint(lang: &str, remote: Option<&str>) -> Option<String> {
+    let windows = remote.is_none() && cfg!(windows);
+    let cmd = match lang {
+        "typescript" | "javascript" | "typescriptreact" | "javascriptreact" => "npm install -g typescript-language-server typescript`",
+        "python" => "npm install -g pyright` (or `pip install python-lsp-server`)",
+        "rust" => "rustup component add rust-analyzer`",
+        "go" => "go install golang.org/x/tools/gopls@latest`",
+        "c" | "cpp" if windows => "winget install LLVM.LLVM`",
+        "c" | "cpp" if cfg!(target_os = "macos") && remote.is_none() => "brew install llvm`",
+        "c" | "cpp" => "sudo apt install clangd`",
+        _ => return None,
+    };
+    let place = match remote {
+        Some(h) if h.starts_with("WSL") => "in WSL".to_string(),
+        Some(h) => format!("on {h}"),
+        None if windows => "in PowerShell".to_string(),
+        None => "in a terminal".to_string(),
+    };
+    Some(format!("Install it {place} with `{cmd}"))
 }

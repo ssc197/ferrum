@@ -643,10 +643,19 @@ impl Workbench {
         let enabled = self.settings.value("window.commandCenter").as_bool().unwrap_or(true);
         self.title_paint.command_center = None;
         self.title_paint.title_text = false;
+        self.title_paint.nav = None;
         if enabled && free >= m.px(220.0) {
-            let w = free.min(m.px(420.0)).round();
+            // Back / Forward left of the centre whenever the centre is shown: they keep their
+            // 54 px and the centre shrinks (its text is ellipsized).
+            let nav_w = m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0);
+            let nav = self.title_nav_shown();
+            let reserve = if nav { nav_w } else { 0.0 };
+            let w = (free - reserve).min(m.px(420.0)).round();
             let h = m.px(26.0);
-            let x = ((t.x + (t.w - w) * 0.5).max(free_l).min(free_r - w)).round();
+            let x = ((t.x + (t.w - w) * 0.5).max(free_l + reserve).min(free_r - w)).round();
+            if nav {
+                self.paint_title_nav(scene, th, x - m.px(6.0));
+            }
             let r = Rect::new(x, (t.y + (t.h - h) * 0.5).round(), w, h);
             let hovered = self.hover == Some(Hit::CommandCenter);
             scene.rect(
@@ -679,6 +688,37 @@ impl Workbench {
             scene.pop_clip();
             self.title_paint.title_text = true;
         }
+    }
+
+    /// Back / Forward are an IDE control: shown while there is an editor area (Agent Mode,
+    /// gives the editor area an empty rect).
+    fn title_nav_shown(&self) -> bool {
+        self.layout.editor_area.w > 0.0 && self.layout.editor_area.h > 0.0
+    }
+
+    /// Back and Forward (VS Code's `navigateBack` / `navigateForward` buttons), 22 px,
+    /// 4 px apart, ending at `right`. Enabled from the history as it is now: no timer.
+    fn paint_title_nav(&mut self, scene: &mut Scene, th: &crate::theme::UiTheme, right: f32) {
+        let m = self.m;
+        let t = self.layout.titlebar;
+        let b = m.px(22.0);
+        let y = (t.y + (t.h - b) * 0.5).round();
+        let fwd = Rect::new((right - b).round(), y, b, b);
+        let back = Rect::new((fwd.x - m.px(4.0) - b).round(), y, b, b);
+        let on = [crate::lsp::nav::can_navigate(self, true), crate::lsp::nav::can_navigate(self, false)];
+        let isz = m.px(16.0);
+        for (i, (r, icon)) in [(back, Icon::ArrowLeft), (fwd, Icon::ArrowRight)].into_iter().enumerate() {
+            let hit = Hit::TitleNav(i as u8);
+            let hovered = on[i] && self.hover == Some(hit);
+            if hovered {
+                scene.fill_rounded(r, m.px(6.0), toolbar_hover(th));
+            }
+            let fg = if hovered { th.fg } else if on[i] { th.text_subtle } else { th.text_subtle.fade(0.4) };
+            let ir = Rect::new((r.x + (r.w - isz) * 0.5).round(), (r.y + (r.h - isz) * 0.5).round(), isz, isz);
+            icons::draw(scene, icon, ir, fg);
+            self.hits.push(r, hit);
+        }
+        self.title_paint.nav = Some([(back, on[0]), (fwd, on[1])]);
     }
 
     /// The activity bar: a column on the frame with rounded buttons.
