@@ -113,9 +113,9 @@ fn a_manual_handoff_end_to_end() {
     let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "notes": long_notes, "turns": [[edit]]}), json!({}));
     let secret = "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwx12";
     let s = format!(
-        "{OPEN_CLAUDE}{}wait-for 15000 /agent/cards >= 1\ncmd agent.test.answer {{\"id\": 1, \"option\": 1}}\n{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n{}\
+        "{OPEN_CLAUDE}wait-for 60000 /agent/availKind/fake == \"ready\"\n{}wait-for 15000 /agent/cards >= 1\ncmd agent.test.answer {{\"id\": 1, \"option\": 1}}\n{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n{}\
          wait-for 15000 /active/loaded == true
-type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
+type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /chat/choosing == \"Handoff\"\nclick-at /chat/choice/cards/0/rect\n{}settle\n{}",
         submit(&format!("Rename one to uno. {secret}")),
         turn_done(0),
         dump(&e, "review.json"),
@@ -160,6 +160,46 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\n{}settle\n{}",
     assert_ne!(conn["session"], conn["history"][0], "a new session");
 }
 
+
+/// The handoff crosses agents: a Claude Code chat handed off, three
+/// agents available, the choice offered with Claude Code preselected, Codex picked: Codex
+/// receives exactly the reviewed document (plain Markdown, Facts and Notes fenced as
+/// written), the Claude chat becomes read-only.
+#[test]
+fn a_handoff_continues_with_another_agent() {
+    let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "notes": "Goal: rename. Next: tests.", "turns": [[{"text": "renamed"}]]}), json!({}));
+    let bin = e.root.join("bin");
+    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "Codex took over"}]]}).to_string()).unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}wait-for 60000 /agent/availKind/codex == \"ready\"\nwait-for 60000 /agent/availKind/fake == \"ready\"\n{}{}cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\n\
+         cmd workbench.action.chat.continueHandoff\nwait-for 5000 /chat/choosing == \"Handoff\"\nsettle\n{}click-at /chat/choice/cards/1/rect\n\
+         wait-for 30000 /agent/conns contains \"Codex took over\"\nsettle\n{}",
+        submit("Rename one to uno"),
+        turn_done(0),
+        dump(&e, "choice.json"),
+        dump(&e, "end.json")
+    );
+    ok(&e, &s);
+    let c = state(&e, "choice.json");
+    let cards = &c["chat"]["choice"]["cards"];
+    assert_eq!(cards.as_array().map(|x| x.iter().map(|k| k["id"].clone()).collect::<Vec<_>>()), Some(vec![json!("claude-code"), json!("codex"), json!("fake")]), "{}", c["chat"]);
+    assert_eq!(cards[0]["selected"], true, "the chat's own agent preselected");
+    let doc_path = handoff(&c)["doc"].as_str().unwrap().to_string();
+    let doc = std::fs::read_to_string(&doc_path).unwrap();
+    let end = state(&e, "end.json");
+    assert_eq!(end["chat"]["agent"], "codex", "{}", end["chat"]);
+    // Codex got the document as context of its first message
+    let log = std::fs::read_to_string(bin.join("codex.log")).unwrap();
+    let first = log.lines().find(|l| l.contains("turn/start")).unwrap_or_default().to_string();
+    assert!(first.contains("Continue from this handoff"), "{first}");
+    assert!(first.contains("## Facts (recorded by Ferrum)") && first.contains("Agent: Claude Code") && first.contains("Goal: rename. Next: tests."), "{first}");
+    let facts = doc.split("## Facts").nth(1).unwrap_or("").lines().nth(2).unwrap_or("").to_string();
+    assert!(first.contains(&facts.replace('"', "\\\"")), "the document as reviewed: {facts}");
+    // the Claude chat is read-only, the handoff recorded once
+    assert_eq!(handoff(&end)["handed"].as_array().map(Vec::len), Some(1), "{}", handoff(&end));
+    assert_eq!(end["chat"]["choosing"], Value::Null);
+}
 #[test]
 fn automatic_handoff_with_confirm_off() {
     let e = claude_env(
