@@ -248,6 +248,20 @@ record! {
 }
 record! { pub struct RemoveTemp { id: u64, path: RemotePath } }
 record! { pub struct Done { id: u64, path: Option<RemotePath> } }
+record! {
+    /// Many small file-system questions in one round trip (protocol 14, capability
+    /// `path-probe`; Ctrl+click's resolver and definition search in a remote window): the
+    /// kind of each of `paths` (0 missing, 1 file, 2 dir, as [`PathInfo`]), the text of each
+    /// of `read` (UTF-8 files up to 1 MiB; with `contains` non-empty only files containing
+    /// it), the entries of each of `list` (names, a directory's with a trailing `/`). The
+    /// server bounds every list (see `ferrum-server`), and answers [`PathProbed`].
+    pub struct PathProbe { id: u64, paths: Vec<RemotePath>, read: Vec<RemotePath>, contains: String, list: Vec<RemotePath> }
+}
+record! {
+    /// The answer to [`PathProbe`], index for index: `texts[i]` is `None` when `read[i]`
+    /// was missing, too large, not UTF-8, without `contains`, or past the answer's budget.
+    pub struct PathProbed { id: u64, kinds: Vec<u8>, texts: Vec<Option<String>>, lists: Vec<Vec<String>> }
+}
 
 // ---- channel opening ---------------------------------------------------------------------
 
@@ -1021,6 +1035,8 @@ messages! {
     0x8011 => MkTemp,
     0x8012 => RemoveTemp,
     0x0013 => Done,
+    0x8014 => PathProbe,
+    0x0015 => PathProbed,
 
     0x0101 => OpenFs,
     0x0102 => OpenTree,

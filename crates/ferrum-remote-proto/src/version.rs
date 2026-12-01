@@ -68,7 +68,11 @@
 /// their messages. Spoken only between two Ferrum processes (a host and its guests);
 /// `ferrum-server` neither implements nor announces it, and a protocol 12 peer skips the new
 /// types as `Unknown`.
-pub const PROTOCOL_VERSION: u16 = 13;
+/// 14 = batched path questions (additive, behind [`CAP_PATH_PROBE`]): `PathProbe` /
+/// `PathProbed` on the control channel (kinds, small reads, directory listings in one round
+/// trip), for Ctrl+click's resolver and definition search in a remote window. Without it a
+/// remote window's Ctrl+click has the language server and the same-file fallback only.
+pub const PROTOCOL_VERSION: u16 = 14;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -102,7 +106,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_CUSTOMIZE_2,
     CAP_AGENT_ROUTINES,
     CAP_AGENT_HISTORY,
+    CAP_PATH_PROBE,
 ];
+
+/// The server answers `PathProbe` (protocol 14, see [`PROTOCOL_VERSION`]).
+pub const CAP_PATH_PROBE: &str = "path-probe";
 
 /// The peer serves a collaboration session (protocol 13): announced by a hosting Ferrum
 /// process to its guests, never by `ferrum-server` (so it is not in [`CAPABILITIES`]).

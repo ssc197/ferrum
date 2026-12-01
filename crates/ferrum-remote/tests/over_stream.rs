@@ -143,7 +143,7 @@ fn dropping_the_connection_ends_the_stream() {
 /// protocol 12 server (which announces no `collab` capability) exactly as before.
 #[test]
 fn a_protocol_12_server_is_still_accepted() {
-    assert_eq!(PROTOCOL_VERSION, 13);
+    assert!(PROTOCOL_VERSION >= 13);
     let (c, s) = pair();
     let server = Arc::new(MiniServer { closed: Mutex::new(None), proto: 12 });
     let _sl = Link::start(s.try_clone().unwrap(), s, server.clone(), LinkOptions::default()).unwrap();
