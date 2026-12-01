@@ -266,6 +266,8 @@ pub struct Custom {
     pub cli_done: u64,
     pub show: Show,
     pub filter: String,
+    /// Ctrl+F / `/` (or the command) asked for the filter box: the view focuses it.
+    pub focus_filter: bool,
     /// `.mcp.json` edits waiting for their document to load.
     pending_edits: Vec<PendingEdit>,
     /// A read-only agent host channel of an untrusted remote folder (scan only).
@@ -318,6 +320,7 @@ impl Default for Custom {
             cli_done: 0,
             show: Show::All,
             filter: String::new(),
+            focus_filter: false,
             pending_edits: Vec::new(),
             untrusted: None,
             published: BTreeSet::new(),
@@ -1013,21 +1016,46 @@ fn publish_problems(wb: &mut Workbench) {
 
 // ------------------------------------------------------------------ items and states
 
+/// Does `it` match the filter text `f` (lower case)? Every word must be found in its name,
+/// description, what it runs, its source (user / project / local, a plugin's, a
+/// marketplace's) or its agent.
+pub fn matches_filter(it: &Item, f: &str) -> bool {
+    if f.trim().is_empty() {
+        return true;
+    }
+    let plugin = it.file.components().any(|c| c.as_os_str() == "plugins");
+    let hay = format!(
+        "{}\n{}\n{}\n{} {}{}{}\n{}",
+        it.name.to_lowercase(),
+        it.description.to_lowercase(),
+        it.detail.to_lowercase(),
+        it.scope.id(),
+        it.scope.name().to_lowercase(),
+        if plugin { " plugin" } else { "" },
+        if it.marketplace { " marketplace" } else { "" },
+        match it.agent {
+            Agent::Claude => "claude code",
+            Agent::Codex => "codex",
+        }
+    );
+    f.split_whitespace().all(|w| hay.contains(w))
+}
+
 /// The items the view shows, in order, with their states.
 pub fn rows(wb: &Workbench) -> Vec<(Item, State)> {
     let c = &wb.agent.custom;
     let Some(inv) = &c.inv else { return Vec::new() };
     let ctx = lock(&c.ctx).clone();
     let f = c.filter.to_lowercase();
-    let mut v: Vec<(Item, State)> = inv
-        .items
-        .iter()
-        .filter(|i| c.show.admits(i.scope))
-        .filter(|i| f.is_empty() || i.name.to_lowercase().contains(&f) || i.description.to_lowercase().contains(&f) || i.detail.to_lowercase().contains(&f))
-        .map(|i| (i.clone(), state_of(inv, i, &ctx)))
-        .collect();
+    let mut v: Vec<(Item, State)> = inv.items.iter().filter(|i| c.show.admits(i.scope)).filter(|i| matches_filter(i, &f)).map(|i| (i.clone(), state_of(inv, i, &ctx))).collect();
     v.sort_by_key(|a| (a.0.section, a.0.scope != Scope::User, a.0.agent, a.0.name.to_lowercase()));
     v
+}
+
+/// The items of `section` the Show selector admits, filter or not (the "12 of 57" count).
+pub fn section_total(wb: &Workbench, section: Section) -> usize {
+    let c = &wb.agent.custom;
+    c.inv.as_ref().map(|inv| inv.items.iter().filter(|i| i.section == section && c.show.admits(i.scope)).count()).unwrap_or(0)
 }
 
 /// The MCP servers the running agents report: name -> (status, error).
@@ -1721,6 +1749,13 @@ pub fn install(wb: &mut Workbench) {
         .category("Agent Customizations"),
     );
     c.register(Command::new("agentCustomizations.filter", "Filter", |wb, _cx, a| wb.agent.custom.filter = a.get("text").and_then(Value::as_str).unwrap_or("").to_string()).category("Agent Customizations"));
+    c.register(Command::new("agentCustomizations.focusFilter", "Focus Filter", |wb, _cx, _| wb.agent.custom.focus_filter = true).category("Agent Customizations"));
+    c.register(
+        Command::new("agentCustomizations.turnOffShown", "Turn Off All Shown...", |wb, _cx, a| controls::set_shown(wb, false, a.get("confirmed").and_then(Value::as_bool) == Some(true))).category("Agent Customizations"),
+    );
+    c.register(
+        Command::new("agentCustomizations.turnOnShown", "Turn On All Shown...", |wb, _cx, a| controls::set_shown(wb, true, a.get("confirmed").and_then(Value::as_bool) == Some(true))).category("Agent Customizations"),
+    );
     c.register(Command::new("agentCustomizations.turnOn", "Turn On for This Project", |wb, _cx, a| with_item(wb, a, |wb, it| turn_on(wb, &it))).category("Agent Customizations"));
     c.register(Command::new("agentCustomizations.turnOff", "Turn Off for This Project", |wb, _cx, a| with_item(wb, a, |wb, it| turn_off(wb, &it))).category("Agent Customizations"));
     c.register(Command::new("agentCustomizations.disable", "Disable", |wb, _cx, a| with_item(wb, a, |wb, it| controls::switch(wb, &it, false, false))).category("Agent Customizations"));
@@ -1858,6 +1893,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "scanned": c.inv.is_some(), "scanning": c.scanning, "scans": c.scans, "error": c.error, "items": items,
         "problems": c.inv.as_ref().map(|i| i.problems.iter().map(|(p, w)| json!([p.to_string_lossy(), w])).collect::<Vec<_>>()),
         "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
+        "counts": Section::ALL.iter().map(|sec| (sec.title().to_string(), json!([rows(wb).iter().filter(|(i, _)| i.section == *sec).count(), section_total(wb, *sec)]))).collect::<serde_json::Map<String, Value>>(),
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
         "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb),
     })
