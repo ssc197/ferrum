@@ -258,9 +258,9 @@ impl Workbench {
         // Dialogs about the previous folder (the trust prompt...) never apply to this one.
         self.drop_folder_modals(&crate::host::HostPath::Local(root.clone()));
         crate::trust::set_open_folder(Some(&root));
-        let decision = crate::trust::decide_open_folder(&root);
-        let trusted = decision == crate::trust::Decision::Trusted;
-        self.trust = crate::trust::TrustState { root: Some(crate::host::HostPath::Local(root.clone())), trusted, decided: decision != crate::trust::Decision::Undecided };
+        // (a scratch folder of Agent Mode: never trusted, never prompted; agents allowed)
+        self.trust = crate::trust::TrustState::of_local_folder(&root);
+        let trusted = self.trust.trusted;
         self.settings = crate::trust::load_settings(Some(&root), trusted);
         // No watcher yet (it could not be created): try again for this folder.
         self.try_start_watcher();
@@ -364,7 +364,7 @@ impl Workbench {
         let decision = crate::trust::decide_remote_folder(self);
         let trusted = decision == crate::trust::Decision::Trusted;
         let was = self.trust.trusted;
-        self.trust = crate::trust::TrustState { root: Some(host_root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided };
+        self.trust = crate::trust::TrustState { root: Some(host_root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided, scratch: false };
         // The user layer is local; the workspace layer comes from the server (requested
         // below) and is restricted until the folder is trusted.
         let mut settings = crate::trust::load_settings(None, trusted);

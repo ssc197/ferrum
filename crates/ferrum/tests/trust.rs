@@ -73,22 +73,30 @@ fn run(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
 
 /// Run `script` exactly as written (no pause before keys: input arrives as fast as typed).
 fn run_raw(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
+    run_raw_env(e, script, args, &[])
+}
+
+/// [`run_raw`] with extra environment variables.
+fn run_raw_env(e: &Env, script: &str, args: &[&str], vars: &[(&str, &Path)]) -> (i32, String, Value) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);
     let state = e.root.join(format!("state-{n}.json"));
     let script_path = e.root.join(format!("script-{n}.txt"));
     std::fs::write(&script_path, format!("{script}\ndump-state {}\n", state.display())).unwrap();
-    let out = common::output(Command::new(env!("CARGO_BIN_EXE_ferrum"))
-        .arg("--no-render")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render")
         .arg("--script")
         .arg(&script_path)
         .args(args)
         .env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", std::path::Path::new(&e.cfg).join("state"))
         .env("XDG_DATA_HOME", &e.xdg)
         .env("FERRUM_FAKE_LSP", &e.fake_cfg)
-        .env("FERRUM_LOG", "warn")
-        );
+        .env("FERRUM_LOG", "warn");
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    let out = common::output(&mut cmd);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     (out.status.code().unwrap_or(-1), stderr, v)
@@ -1076,4 +1084,100 @@ fn server_command_is_resolved_to_an_absolute_program_first_windows() {
     ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &bad, false).unwrap();
     let (code, err, st) = run(&e, "settle\nwait-for 120000 /lsp/servers/0/status == \"Refused\"", &[&p(&e.ws), &p(&f)]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+// ------------------------------------------------------------- Agent Mode scratch folders
+
+/// The scratch root of these runs (`FERRUM_SCRATCH_DIR`) and one scratch folder in it, made
+/// exactly as Ferrum makes them.
+fn scratch(e: &Env) -> (PathBuf, PathBuf) {
+    let root = e.root.join("scratch");
+    let f = ferrum_agent::scratch::create_in(&root, "20261201").unwrap();
+    (root, f)
+}
+
+fn run_scratch(e: &Env, script: &str, args: &[&str]) -> (i32, String, Value) {
+    let root = e.root.join("scratch");
+    run_raw_env(e, &deliberate(script), args, &[("FERRUM_SCRATCH_DIR", &root)])
+}
+
+/// A scratch folder is never trusted and never prompts; agents are
+/// allowed; language servers (and every other trust-gated feature) stay off; the status bar
+/// says "Scratch folder"; `workbench.trust.set` and Manage Workspace Trust refuse it; a
+/// "trusted" record for it changes nothing (trust is never taken from a record there).
+#[test]
+fn a_scratch_folder_is_never_trusted_and_starts_no_language_server() {
+    let e = env(json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE, "args": [] } } }), json!({}), json!({}));
+    let (_, f) = scratch(&e);
+    let rs = f.join("main.rs");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
+    // a record says "trusted" (written behind Ferrum's back): ignored
+    let store = e.cfg.join("workspace-trust.json");
+    ferrum::trust::record_to(&store, &f, true).unwrap();
+    let before = std::fs::read_to_string(&store).unwrap();
+    let script = "settle\nwait 1500\nassert-state /modal null\nassert-state /trust/scratch true\nassert-state /trust/trusted false\nassert-state /trust/decided true\n\
+                  assert-state /trust/agentsTrusted true\nassert-state /lsp/servers []\nassert-state /statusById/status.workspace.trust \"Scratch folder\"\n\
+                  cmd workbench.trust.set {\"trusted\": true}\nsettle\nassert-state /trust/trusted false\nassert-state /lsp/servers []\n\
+                  cmd workbench.trust.manage\nsettle\nassert-state /modal null\nwait 1000\nassert-state /lsp/servers []";
+    let (code, err, st) = run_scratch(&e, script, &[&p(&f), &p(&rs)]);
+    assert_eq!(code, 0, "{err}\n{}\n{}", st["trust"], st["lsp"]);
+    assert!(st["notifications"].to_string().contains("A scratch folder cannot be trusted"), "{}", st["notifications"]);
+    assert!(received(&e).is_empty(), "no language server ran: {:?}", received(&e));
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), before, "nothing was recorded");
+    assert_eq!(st["agentMode"]["project"]["scratch"], true);
+    assert_eq!(st["agentMode"]["project"]["agentsTrusted"], true);
+}
+
+/// The same folder without `FERRUM_SCRATCH_DIR` (a private run has no scratch root) is an
+/// ordinary folder: its "trusted" record applies (so the scratch rule, not the record,
+/// kept it untrusted above).
+#[test]
+fn without_a_scratch_root_the_same_folder_is_an_ordinary_folder() {
+    let e = env(json!({}), json!({}), json!({}));
+    let (_, f) = scratch(&e);
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &f, true).unwrap();
+    let (code, err, st) = run(&e, "settle\nassert-state /trust/scratch false\nassert-state /trust/trusted true", &[&p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["trust"]);
+}
+
+/// Security: folders that only look like scratch folders are not scratch: a link in
+/// the root, a folder of another mode (what a shared or another user's folder looks like to
+/// the owner / mode check), a sibling of the root, a folder below a scratch folder, a
+/// project folder in the root. A "trusted" record of a look-alike is an ordinary record;
+/// an undecided one prompts as any folder does.
+#[cfg(unix)]
+#[test]
+fn look_alike_scratch_folders_are_ordinary_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env(json!({}), json!({}), json!({}));
+    let (root, real) = scratch(&e);
+    let private = |d: &Path, mode: u32| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let project = e.root.join("project");
+    private(&project, 0o700);
+    let link = root.join("20261201-aaaaaa");
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    let shared = root.join("20261201-bbbbbb");
+    private(&shared, 0o755);
+    let sibling = e.root.join("20261201-cccccc");
+    private(&sibling, 0o700);
+    let nested = real.join("20261201-dddddd");
+    private(&nested, 0o700);
+    let named = root.join("myproject");
+    private(&named, 0o700);
+    // the look-alike sibling carries a "trusted" record: an ordinary trusted folder
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &sibling, true).unwrap();
+    for (dir, trusted) in [(&link, false), (&shared, false), (&nested, false), (&named, false), (&sibling, true)] {
+        let script = format!("settle\nassert-state /trust/scratch false\nassert-state /trust/agentsTrusted {trusted}\nassert-state /trust/decided {trusted}");
+        let (code, err, st) = run_scratch(&e, &script, &[&p(dir)]);
+        assert_eq!(code, 0, "{}: {err}\n{}", dir.display(), st["trust"]);
+        if !trusted {
+            assert!(st["modal"]["message"].as_str().unwrap_or("").contains("Do you trust the authors"), "{}: an undecided look-alike asks: {}", dir.display(), st["modal"]);
+        }
+    }
+    // the real one, for contrast
+    let (code, err, st) = run_scratch(&e, "settle\nassert-state /trust/scratch true\nassert-state /modal null", &[&p(&real)]);
+    assert_eq!(code, 0, "{err}\n{}", st["trust"]);
 }

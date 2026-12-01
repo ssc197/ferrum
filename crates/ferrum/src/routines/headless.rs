@@ -50,7 +50,8 @@ fn bridge(agent: AgentKind) -> BridgeKind {
 
 /// Is the folder trusted (exactly this folder, as when it is opened as the workspace)?
 pub fn trusted(root: &Path) -> bool {
-    crate::trust::decide_open_folder(root) == crate::trust::Decision::Trusted
+    // a scratch folder is never trusted (whatever a record says): routines cannot target one
+    !crate::agent_mode::scratch::is_scratch(root) && crate::trust::decide_open_folder(root) == crate::trust::Decision::Trusted
 }
 
 fn user_settings() -> (ferrum_workspace::Settings, crate::agent::settings::AgentSettings) {

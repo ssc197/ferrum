@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 pub mod agent;
+pub mod agent_mode;
 pub mod app;
 pub mod brand;
 pub mod clock;
