@@ -772,8 +772,17 @@ fn concurrent_typing_converges() {
     let ht = hc["active"]["text"].as_str().unwrap();
     let gt = gc["active"]["text"].as_str().unwrap();
     assert_eq!(ht, gt, "the texts converged");
-    for w in hw1.iter().chain(&hw2).chain(&gw1).chain(&gw2) {
-        assert_eq!(ht.matches(w.as_str()).count(), 1, "{w:?} whole, once, in {ht:?}");
+    // At different positions every word is whole. At the same position each side's
+    // keys keep their order (a subsequence of the text): with one run per keystroke
+    // integrated live, the other side's concurrent text may land at a key boundary inside
+    // a word (FugueMax keeps concurrent runs whole, not words typed across turns).
+    for w in hw2.iter().chain(&gw2) {
+        assert_eq!(ht.matches(w.trim_end()).count(), 1, "{w:?} whole, once, in {ht:?}");
+    }
+    let tail = &ht[ht.find("b\n").unwrap() + 2..];
+    for typed in [hw1.concat(), gw1.concat()] {
+        let mut it = tail.chars();
+        assert!(typed.chars().all(|c| it.any(|x| x == c)), "{typed:?} in order in {tail:?}");
     }
     let typed: usize = [&hw1, &hw2, &gw1, &gw2].iter().map(|v| v.iter().map(String::len).sum::<usize>()).sum();
     assert_eq!(ht.len(), original.len() + typed);

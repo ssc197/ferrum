@@ -170,14 +170,18 @@ impl Workbench {
         self.journal.note_edit_from(doc_id, origin);
         self.fold_ranges_edited(doc_id, edits);
         let Some(doc) = self.docs.get(doc_id) else { return };
-        let unpreview = !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual);
+        let unpreview = !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual | EditOrigin::Remote);
         for g in &mut self.groups {
             for t in &mut g.tabs {
                 if t.view.doc != doc_id {
                     continue;
                 }
                 if Some(t.view.id) != view {
-                    t.view.sels.map_through(edits);
+                    if origin == EditOrigin::Remote {
+                        t.view.sels.map_through_remote(edits);
+                    } else {
+                        t.view.sels.map_through(edits);
+                    }
                     t.view.sels.clip(&doc.buffer);
                 }
                 t.view.on_edits(&doc.buffer, edits);
@@ -192,7 +196,7 @@ impl Workbench {
         // A document flagged "changed on disk" whose unsaved changes are gone
         // (the user undid them) is a clean document with a pending external change: it is
         // read again and shows the file (VS Code). One flag test per edit.
-        let reread = (doc.conflict && !doc.is_dirty() && !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual)).then(|| doc.host_path()).flatten();
+        let reread = (doc.conflict && !doc.is_dirty() && !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual | EditOrigin::Remote)).then(|| doc.host_path()).flatten();
         self.publish(DocEvent::Changed(Rc::new(DocChange { doc: doc_id, edits: edits.to_vec(), version, origin })));
         if self.editor.auto_save == "afterDelay" && !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual) {
             self.autosave_pending = true;

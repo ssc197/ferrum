@@ -210,6 +210,23 @@ impl SelectionSet {
         self.normalize();
     }
 
+    /// Transform all selections through another participant's edits (collaboration):
+    /// text inserted exactly at a caret lands after it, so the local user's next keys
+    /// continue their own word instead of following the other's text.
+    pub fn map_through_remote(&mut self, edits: &[TextEdit]) {
+        if edits.is_empty() {
+            return;
+        }
+        for s in &mut self.sels {
+            *s = if s.is_empty() {
+                Selection::cursor(map_offset(s.head, edits, Bias::Left))
+            } else {
+                s.map_through(edits)
+            };
+        }
+        self.normalize();
+    }
+
     /// Transform all selections through sequential edits (as returned by
     /// [`Buffer::edit`] / undo / redo).
     pub fn map_through(&mut self, edits: &[TextEdit]) {
