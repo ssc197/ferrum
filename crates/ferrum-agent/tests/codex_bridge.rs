@@ -29,6 +29,14 @@ fn start(script: Value) -> Harness {
 }
 
 fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)>) -> Harness {
+    start_full(script, conn_cfg, files, |_| {})
+}
+
+fn start_cfg(script: Value, tweak: impl FnOnce(&mut RuntimeConfig)) -> Harness {
+    start_full(script, ConnectionConfig::default(), vec![], tweak)
+}
+
+fn start_full(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)>, tweak: impl FnOnce(&mut RuntimeConfig)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
     std::fs::create_dir_all(&root).unwrap();
@@ -67,6 +75,7 @@ fn start_with(script: Value, conn_cfg: ConnectionConfig, files: Vec<(&str, &str)
     };
     let mut rc = RuntimeConfig::new(AgentId(7), "Codex");
     rc.preferred_mode = Some("ask".into());
+    tweak(&mut rc);
     let rt = AgentRuntime::new(conn, Policy::new(cfg), Box::new(StdFs), rc);
     Harness { dir, root, rt, host: MemHost::default(), wakes, events: vec![], script: script_path }
 }
@@ -468,4 +477,168 @@ fn history_list_read_resume_delete() {
     // an open chat is not deleted; another is
     assert!(ext(&mut h, json!({"op": "delete", "sessionId": OLD})).is_err());
     assert!(ext(&mut h, json!({"op": "delete", "sessionId": OTHER})).is_ok());
+}
+
+// ---------------------------------------------------------------------- slash commands
+
+fn command(h: &mut Harness, sid: &str, name: &str) -> Result<Value, String> {
+    let r = h.rt.ext_request(ferrum_agent::slash::COMMAND_METHOD, json!({ "sessionId": sid, "command": name }));
+    match h.until("command answer", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::ExtDone { req, .. } if *req == r.0)) {
+        RuntimeEvent::ExtDone { result, .. } => result,
+        _ => unreachable!(),
+    }
+}
+
+fn skills_script() -> Value {
+    json!({"skills": [
+        {"name": "pdf", "description": "Fill PDF forms", "path": "/home/u/.agents/skills/pdf/SKILL.md", "scope": "user", "enabled": true},
+        {"name": "release", "description": "Ship it", "path": "$ROOT/.agents/skills/release/SKILL.md", "scope": "repo", "enabled": true},
+        {"name": "off", "description": "Turned off", "path": "/home/u/.agents/skills/off/SKILL.md", "scope": "user", "enabled": false},
+        {"name": "bad name;rm", "description": "x", "path": "/x/SKILL.md", "scope": "user", "enabled": true}
+    ]})
+}
+
+/// `/usage` is `account/rateLimits/read` (a card, no turn), `/status` the
+/// bridge's own facts.
+#[test]
+fn slash_usage_reads_the_account_rate_limits_and_status_is_local() {
+    let mut h = start(json!({"rate_limits": {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": 1798014361}, "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": null}, "credits": {"hasCredits": false, "unlimited": false, "balance": null}, "planType": "plus"}, "rateLimitsByLimitId": null}}));
+    let sid = h.session();
+    let c = command(&mut h, &sid, "usage").expect("usage").to_string();
+    assert!(c.contains("plus") && c.contains("7% used") && c.contains("40% used") && c.contains("5-hour window"), "{c}");
+    assert!(native_log(&h).iter().any(|v| v["method"] == "account/rateLimits/read"));
+    let st = command(&mut h, &sid, "status").expect("status").to_string();
+    assert!(st.contains("0.145.0") && st.contains("Ask") && st.contains(&sid), "{st}");
+    assert!(command(&mut h, &sid, "doctor").is_err());
+    assert!(h.rt.turns().is_empty(), "no turn");
+    assert!(!native_log(&h).iter().any(|v| v["method"] == "turn/start"));
+}
+
+#[test]
+fn slash_usage_on_a_codex_without_the_method_says_so() {
+    let mut h = start(json!({"missing": ["account/rateLimits/read"]}));
+    let sid = h.session();
+    let e = command(&mut h, &sid, "usage").unwrap_err();
+    assert!(e.contains("account/rateLimits/read"), "{e}");
+}
+
+/// Codex's skills (`skills/list`) are the session's commands; a project (`repo`) skill is
+/// marked so the app lists it only behind the folder's switch; a skill turned off in Codex
+/// and a name a command cannot have are not listed.
+#[test]
+fn slash_codex_skills_are_reported_as_commands() {
+    let mut h = start(skills_script());
+    let sid = h.session();
+    let end = Instant::now() + Duration::from_secs(10);
+    while h.rt.session(&sid).unwrap().commands.is_empty() && Instant::now() < end {
+        let ev = h.rt.poll_blocking(&mut h.host, Duration::from_millis(100));
+        h.events.extend(ev);
+    }
+    let c = h.rt.session(&sid).unwrap().commands.clone();
+    let names: Vec<&str> = c.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["pdf", "release"], "{c:?}");
+    assert!(c.iter().all(|x| x.skill));
+    assert!(!c[0].project && c[1].project);
+    let sl = native_log(&h).into_iter().find(|v| v["method"] == "skills/list").expect("skills/list asked");
+    assert_eq!(sl["params"]["cwds"][0], json!(h.root.to_string_lossy()));
+}
+
+/// `/pdf <text>` goes to Codex as its `skill` input; a project skill only with the folder's
+/// switch on (otherwise it stays text); an unknown `/word` stays text.
+#[test]
+fn slash_a_codex_skill_is_sent_as_codex_skill_input() {
+    let mut h = start(json!({"skills": skills_script()["skills"], "turns": [[{"text": "a"}], [{"text": "b"}], [{"text": "c"}]]}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "/pdf fill the form").unwrap();
+    h.turn_end();
+    h.rt.prompt(&sid, "/release now").unwrap();
+    h.turn_end();
+    h.rt.prompt(&sid, "/nothing here").unwrap();
+    h.turn_end();
+    let turns: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "turn/start").collect();
+    assert_eq!(turns[0]["params"]["input"][0], json!({"type": "skill", "name": "pdf", "path": "/home/u/.agents/skills/pdf/SKILL.md"}));
+    assert_eq!(turns[0]["params"]["input"][1]["text"], "fill the form");
+    assert_eq!(turns[1]["params"]["input"][0]["text"], "/release now", "a project skill without the switch is text");
+    assert_eq!(turns[2]["params"]["input"][0]["text"], "/nothing here");
+}
+
+#[test]
+fn slash_a_project_skill_is_sent_as_skill_with_the_switch_on() {
+    let mut h = start_cfg(json!({"skills": skills_script()["skills"], "turns": [[{"text": "a"}]]}), |rc| rc.project_skills = true);
+    let sid = h.session();
+    h.rt.prompt(&sid, "/release").unwrap();
+    h.turn_end();
+    let turn = native_log(&h).into_iter().find(|v| v["method"] == "turn/start").unwrap();
+    assert_eq!(turn["params"]["input"][0]["type"], "skill");
+    assert_eq!(turn["params"]["input"][0]["name"], "release");
+}
+
+/// `/compact` is `thread/compact/start` and runs as a turn (Codex compacts in a turn of
+/// its own: `turn/started`, a `contextCompaction` item, `turn/completed`; checked live with
+/// codex-cli 0.145.0); nothing is sent as a prompt.
+#[test]
+fn slash_compact_is_thread_compaction_as_a_turn() {
+    let mut h = start(json!({}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "/compact").unwrap();
+    match h.turn_end() {
+        RuntimeEvent::TurnEnded { stop, error, .. } => assert_eq!((stop, error), (Some(StopReason::EndTurn), None)),
+        _ => unreachable!(),
+    }
+    let log = native_log(&h);
+    assert!(log.iter().any(|v| v["method"] == "thread/compact/start" && v["params"]["threadId"] == json!(sid)));
+    assert!(!log.iter().any(|v| v["method"] == "turn/start"), "not a prompt");
+    assert!(h.agent_text(&sid).contains("compacted"), "{}", h.agent_text(&sid));
+}
+
+/// `/review` is `review/start` on the thread (uncommitted changes; `/review <text>`: custom
+/// instructions), inline: the review's turn streams like any turn and its commands ask
+/// through the normal approvals.
+#[test]
+fn slash_review_is_review_start_and_its_commands_still_ask() {
+    let mut h = start(json!({"review": [{"command": "git diff", "output": "diff", "exit": 0, "approve": true}], "review_text": "Looks good: one nit in a.rs"}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "/review").unwrap();
+    let p = permission(&mut h);
+    choose(&mut h, &p, reject);
+    h.turn_end();
+    assert!(h.agent_text(&sid).contains("one nit"), "{}", h.agent_text(&sid));
+    assert_eq!(decisions(&h), ["decline"], "the review's command asked and was declined");
+    let log = native_log(&h);
+    let r = log.iter().find(|v| v["method"] == "review/start").expect("review/start");
+    assert_eq!(r["params"]["target"], json!({"type": "uncommittedChanges"}));
+    assert_eq!(r["params"]["delivery"], "inline");
+    h.rt.prompt(&sid, "/review only the parser").unwrap();
+    let p = permission(&mut h);
+    choose(&mut h, &p, reject);
+    h.turn_end();
+    let r: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "review/start").collect();
+    assert_eq!(r[1]["params"]["target"], json!({"type": "custom", "instructions": "only the parser"}));
+}
+
+/// `review/start` takes no approval policy: Codex uses the one the thread last got. A
+/// review is refused while that one is LESS restrictive than the chat's current mode (the
+/// user switched to a mode that asks more since the last turn): it would bypass the mode.
+#[test]
+fn slash_review_never_runs_under_a_looser_policy_than_the_mode() {
+    let mut h = start(json!({"turns": [[{"text": "a"}], [{"text": "b"}]], "review": [], "review_text": "ok"}));
+    let sid = h.session();
+    h.rt.set_mode(&sid, "auto-edit");
+    h.until("mode", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::ModeChanged { .. }));
+    h.rt.prompt(&sid, "1").unwrap();
+    h.turn_end();
+    h.rt.set_mode(&sid, "ask");
+    h.until("mode", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::ModeChanged { .. }));
+    h.rt.prompt(&sid, "/review").unwrap();
+    match h.turn_end() {
+        RuntimeEvent::TurnEnded { error: Some(e), .. } => assert!(e.contains("Ask"), "{e}"),
+        other => panic!("refused expected: {other:?}"),
+    }
+    assert!(!native_log(&h).iter().any(|v| v["method"] == "review/start"));
+    // after a turn in Ask the thread has Ask: the review runs
+    h.rt.prompt(&sid, "2").unwrap();
+    h.turn_end();
+    h.rt.prompt(&sid, "/review").unwrap();
+    h.turn_end();
+    assert!(native_log(&h).iter().any(|v| v["method"] == "review/start"));
 }

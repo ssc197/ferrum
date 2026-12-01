@@ -150,8 +150,14 @@ pub struct Counters {
 enum NativePending {
     Initialize,
     /// `resume`: the thread to resume (`session/resume`) instead of a new one.
-    AccountRead { acp_id: Value, cwd: PathBuf, resume: Option<String> },
-    ThreadStart { acp_id: Value, cwd: PathBuf, resume: Option<String> },
+    AccountRead { acp_id: Value, cwd: PathBuf, resume: Option<String>, project_skills: bool },
+    ThreadStart { acp_id: Value, cwd: PathBuf, resume: Option<String>, project_skills: bool },
+    /// `_ferrum/command` `/usage`: `account/rateLimits/read`.
+    Usage { acp_id: Value },
+    /// The session's skills (`skills/list`), reported as its slash commands.
+    Skills { session: String },
+    /// `/compact` (`thread/compact/start`) and `/review` (`review/start`): the turn they run.
+    CommandTurn { session: String, method: &'static str },
     /// `_ferrum/history` (chat history): `op` list / read / delete for `folder`.
     History { acp_id: Value, op: &'static str, folder: String },
     TurnStart { session: String },
@@ -206,6 +212,18 @@ struct Session {
     turn: Option<Turn>,
     /// Notices shown once per session.
     noted: HashSet<&'static str>,
+    /// The mode whose approval policy Codex last got for this thread (`thread/start`, then
+    /// every `turn/start`): `review/start` takes none, Codex uses this one.
+    applied: Mode,
+    /// The folder's "Load this project's skills" switch (`session/new` `_meta`).
+    project_skills: bool,
+    /// Codex's skills: (name, SKILL.md path, a project (`repo`) skill).
+    skills: Vec<(String, String, bool)>,
+    /// `skills/list` answered (or failed).
+    skills_known: bool,
+    /// A `/...` prompt that came before the skills were known: (id, params), sent when
+    /// they are.
+    held: Option<(Value, Value)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,7 +404,8 @@ impl CodexBridge {
                 if !self.native_ready {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
                 }
-                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: None })]
+                let project_skills = project_skills_of(&params);
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: None, project_skills })]
             }
             // ACP `session/resume`: a thread of Codex's own store (`thread/resume`)
             "session/resume" => {
@@ -403,7 +422,8 @@ impl CodexBridge {
                 if !self.native_ready {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
                 }
-                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: Some(tid) })]
+                let project_skills = project_skills_of(&params);
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: Some(tid), project_skills })]
             }
             // chat history: Codex's own thread list / transcript / delete (no model call)
             crate::bridge::HISTORY_METHOD => self.history(id, &params),
@@ -437,6 +457,7 @@ impl CodexBridge {
                 }
             }
             "session/prompt" => self.prompt(id, &params),
+            crate::slash::COMMAND_METHOD => self.command(id, &params),
             crate::bridge::STEER_METHOD => self.steer(id, &params),
             _ => vec![BridgeOut::ToClient(error_response(&id, codes::METHOD_NOT_FOUND, &format!("not supported by the Codex bridge: {method}")))],
         }
@@ -482,21 +503,73 @@ impl CodexBridge {
         let Some(s) = self.sessions.get(&sid) else {
             return vec![BridgeOut::ToClient(error_response(&id, codes::RESOURCE_NOT_FOUND, "unknown session"))];
         };
-        if s.turn.is_some() {
+        if s.turn.is_some() || s.held.is_some() {
             return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_REQUEST, "Codex is still working on the previous prompt"))];
         }
+        // a `/name` before Codex said which skills it has: sent once it did
+        let slashed = params.pointer("/prompt/0/text").and_then(Value::as_str).is_some_and(|t| t.trim_start().starts_with('/'));
+        if slashed && !s.skills_known {
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                s.held = Some((id, params.clone()));
+            }
+            return vec![];
+        }
         let mode = s.mode;
-        let input = prompt_input(params.get("prompt"));
+        let mut input = prompt_input(params.get("prompt"));
         if input.is_empty() {
             return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "empty prompt"))];
         }
-        let p = json!({
-            "threadId": sid,
-            "input": input,
-            "approvalPolicy": mode.approval_policy(),
-            "sandboxPolicy": mode.sandbox_policy(),
-        });
-        let out = self.native_request("turn/start", p, NativePending::TurnStart { session: sid.clone() });
+        // `/compact`, `/review` and a skill's `/name`: the text of a
+        // prompt that is only that text (no attachment) for the two commands
+        let first = input.first().and_then(|b| b.get("text")).and_then(Value::as_str).map(str::to_string);
+        let alone = input.len() == 1;
+        let slash = first.as_deref().and_then(crate::slash::parse);
+        let out = match slash {
+            Some((name, rest)) if alone && name == "compact" && rest.is_empty() => {
+                self.native_request("thread/compact/start", json!({ "threadId": sid }), NativePending::CommandTurn { session: sid.clone(), method: "thread/compact/start" })
+            }
+            Some((name, rest)) if alone && name == "review" => {
+                // `review/start` carries no approval policy: Codex uses the one the thread
+                // last got. Never looser than the chat's mode: only when they are the same.
+                if s.applied != mode {
+                    return vec![BridgeOut::ToClient(error_response(
+                        &id,
+                        codes::INVALID_REQUEST,
+                        &format!(
+                            "Not reviewed: Codex would review with the permissions of {} (its last turn), and this chat is in {} now. Send a message first, then /review again.",
+                            s.applied.name(),
+                            mode.name()
+                        ),
+                    ))];
+                }
+                let target = if rest.is_empty() { json!({ "type": "uncommittedChanges" }) } else { json!({ "type": "custom", "instructions": rest }) };
+                self.native_request("review/start", json!({ "threadId": sid, "target": target, "delivery": "inline" }), NativePending::CommandTurn { session: sid.clone(), method: "review/start" })
+            }
+            other => {
+                // a skill Codex reported: its own `skill` input (a project skill only with the
+                // folder's switch on; otherwise the text goes as it is)
+                if let Some((name, rest)) = other
+                    && let Some((n, path, _)) = s.skills.iter().find(|(n, _, project)| *n == name && (!*project || s.project_skills))
+                {
+                    let mut v = vec![json!({ "type": "skill", "name": n, "path": path })];
+                    if !rest.is_empty() {
+                        v.push(json!({ "type": "text", "text": rest, "text_elements": [] }));
+                    }
+                    v.extend(input.drain(1..));
+                    input = v;
+                }
+                let p = json!({
+                    "threadId": sid,
+                    "input": input,
+                    "approvalPolicy": mode.approval_policy(),
+                    "sandboxPolicy": mode.sandbox_policy(),
+                });
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.applied = mode;
+                }
+                self.native_request("turn/start", p, NativePending::TurnStart { session: sid.clone() })
+            }
+        };
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.turn = Some(Turn {
                 prompt_id: id,
@@ -513,8 +586,64 @@ impl CodexBridge {
         vec![out]
     }
 
+    /// `_ferrum/command {sessionId, command}`: `/usage` = `account/rateLimits/read` (the
+    /// account's plan windows; no thread, no model call), `/status` = what the bridge
+    /// knows. Answered as a [`crate::slash::Card`].
+    fn command(&mut self, id: Value, params: &Value) -> Vec<BridgeOut> {
+        if !self.native_ready {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
+        }
+        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let Some(s) = self.sessions.get(sid) else {
+            return vec![BridgeOut::ToClient(error_response(&id, codes::RESOURCE_NOT_FOUND, "unknown session"))];
+        };
+        match params.get("command").and_then(Value::as_str) {
+            Some("usage") => vec![self.native_request("account/rateLimits/read", json!({}), NativePending::Usage { acp_id: id })],
+            Some("status") => {
+                let facts = [
+                    ("Codex", self.version.clone().unwrap_or_else(|| "(unknown version)".into())),
+                    ("Session", sid.to_string()),
+                    ("Mode", s.mode.name().to_string()),
+                    ("Approvals", s.mode.approval_policy().to_string()),
+                    ("Sandbox", s.mode.sandbox_mode().to_string()),
+                    ("Folder", s.cwd.to_string_lossy().into_owned()),
+                    ("Skills", s.skills.len().to_string()),
+                ];
+                vec![BridgeOut::ToClient(response(&id, crate::slash::codex_status_card(&facts).to_json()))]
+            }
+            other => vec![BridgeOut::ToClient(error_response(
+                &id,
+                codes::INVALID_PARAMS,
+                &format!("`/{}` is not a Ferrum command for Codex", other.unwrap_or("").chars().take(80).collect::<String>()),
+            ))],
+        }
+    }
+
+    /// `skills/list` answered: the enabled skills with a name a command can have are the
+    /// session's commands (`available_commands_update`; `repo` scope marked as project).
+    fn skills_listed(&mut self, sid: &str, r: &Value) -> Vec<BridgeOut> {
+        let Some(s) = self.sessions.get_mut(sid) else { return vec![] };
+        let rows = r.pointer("/data/0/skills").and_then(Value::as_array).map(|a| &a[..a.len().min(500)]).unwrap_or(&[]);
+        let mut cmds = Vec::new();
+        s.skills.clear();
+        for k in rows {
+            let (Some(name), Some(path)) = (k.get("name").and_then(Value::as_str).and_then(crate::slash::sanitize_name), k.get("path").and_then(Value::as_str)) else { continue };
+            if k.get("enabled").and_then(Value::as_bool) == Some(false) || path.len() > 4096 || s.skills.iter().any(|(n, _, _)| *n == name) {
+                continue;
+            }
+            let project = k.get("scope").and_then(Value::as_str) == Some("repo");
+            let desc = k.get("description").and_then(Value::as_str).unwrap_or("");
+            cmds.push(json!({ "name": name, "description": short(desc, 300), "_meta": { "ferrum": { "kind": "skill", "project": project } } }));
+            s.skills.push((name, path.to_string(), project));
+        }
+        vec![BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": "available_commands_update", "availableCommands": cmds })))]
+    }
+
     fn cancel(&mut self, sid: &str) -> Vec<BridgeOut> {
         let mut out = Vec::new();
+        if let Some((id, _)) = self.sessions.get_mut(sid).and_then(|s| s.held.take()) {
+            out.push(BridgeOut::ToClient(response(&id, json!({ "stopReason": "cancelled" }))));
+        }
         // pending approvals of the session: `cancel`
         let ids: Vec<i64> = self.approvals.iter().filter(|(_, a)| a.session == sid).map(|(k, _)| *k).collect();
         for k in ids {
@@ -637,7 +766,7 @@ impl CodexBridge {
                     out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &msg)));
                 }
             },
-            NativePending::AccountRead { acp_id, cwd, resume } => match result {
+            NativePending::AccountRead { acp_id, cwd, resume, project_skills } => match result {
                 Ok(r) => {
                     let signed_out = r.get("account").is_none_or(Value::is_null) && r.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true);
                     if signed_out {
@@ -661,13 +790,13 @@ impl CodexBridge {
                             }
                             None => "thread/start",
                         };
-                        out.push(self.native_request(method, p, NativePending::ThreadStart { acp_id, cwd, resume }));
+                        out.push(self.native_request(method, p, NativePending::ThreadStart { acp_id, cwd, resume, project_skills }));
                     }
                 }
                 Err(e) if missing(&e) => out.push(BridgeOut::ToClient(self.missing_method(&acp_id, "account/read"))),
                 Err(e) => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex: {}", err_msg(&e))))),
             },
-            NativePending::ThreadStart { acp_id, cwd, resume } => match result {
+            NativePending::ThreadStart { acp_id, cwd, resume, project_skills } => match result {
                 // a resume must come back as the thread that was asked for
                 Ok(r) => match r.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256).filter(|s| resume.as_deref().is_none_or(|w| w == *s)) {
                     Some(tid) => {
@@ -675,7 +804,11 @@ impl CodexBridge {
                             self.version = r.get("thread").and_then(|t| t.get("cliVersion")).and_then(Value::as_str).map(|s| s.chars().take(64).collect());
                         }
                         let tid = tid.to_string();
-                        self.sessions.insert(tid.clone(), Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new() });
+                        let skills_cwd = cwd.to_string_lossy().to_string();
+                        self.sessions.insert(
+                            tid.clone(),
+                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None },
+                        );
                         let modes: Vec<Value> = MODES.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
                         out.push(BridgeOut::ToClient(response(
                             &acp_id,
@@ -684,12 +817,46 @@ impl CodexBridge {
                         if !self.version_tested() {
                             out.push(BridgeOut::ToClient(session_update(&tid, json!({ "sessionUpdate": "notice", "severity": "warning", "title": self.untested_note() }))));
                         }
+                        // its skills are the chat's `/` commands (no model call)
+                        out.push(self.native_request("skills/list", json!({ "cwds": [skills_cwd] }), NativePending::Skills { session: tid.clone() }));
                     }
                     None => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, "Codex answered thread/start without the thread id"))),
                 },
                 Err(e) if missing(&e) => out.push(BridgeOut::ToClient(self.missing_method(&acp_id, if resume.is_some() { "thread/resume" } else { "thread/start" }))),
                 Err(e) if resume.is_some() => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex could not resume the chat: {}", err_msg(&e))))),
                 Err(e) => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex could not start a thread: {}", err_msg(&e))))),
+            },
+            NativePending::Usage { acp_id } => match result {
+                Ok(r) => out.push(BridgeOut::ToClient(response(&acp_id, crate::slash::codex_usage_card(&r).to_json()))),
+                Err(e) => {
+                    let msg = if missing(&e) { self.missing_text("account/rateLimits/read") } else { format!("Codex did not answer /usage: {}", err_msg(&e)) };
+                    out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &msg)));
+                }
+            },
+            NativePending::Skills { session } => {
+                match result {
+                    Ok(r) => out.extend(self.skills_listed(&session, &r)),
+                    Err(e) => log::debug!("codex: skills/list failed: {}", err_msg(&e)),
+                }
+                let held = self.sessions.get_mut(&session).and_then(|s| {
+                    s.skills_known = true;
+                    s.held.take()
+                });
+                if let Some((id, params)) = held {
+                    out.extend(self.prompt(id, &params));
+                }
+            }
+            NativePending::CommandTurn { session, method } => match result {
+                Ok(r) => {
+                    let tid = r.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str).map(str::to_string);
+                    out.extend(self.learn_turn_id(&session, tid));
+                }
+                Err(e) => {
+                    let msg = if missing(&e) { self.missing_text(method) } else { format!("Codex refused the command: {}", err_msg(&e)) };
+                    if let Some(t) = self.sessions.get_mut(&session).and_then(|s| s.turn.take()) {
+                        out.push(BridgeOut::ToClient(error_response(&t.prompt_id, codes::INTERNAL_ERROR, &msg)));
+                    }
+                }
             },
             NativePending::TurnStart { session } => match result {
                 Ok(r) => {
@@ -983,6 +1150,25 @@ impl CodexBridge {
             None
         };
         let Some(t) = self.turn_mut(sid) else { return vec![] };
+        // `/compact` and `/review` items: shown as the turn's text
+        match ty {
+            "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => {
+                if !completed || t.streamed.contains_key(&id) {
+                    return vec![];
+                }
+                t.streamed.insert(id.clone(), 0);
+                let (kind, text) = match ty {
+                    "contextCompaction" => ("agent_message_chunk", "Codex compacted the conversation.".to_string()),
+                    "enteredReviewMode" => ("agent_thought_chunk", format!("Reviewing {}", short(&s_text("review"), 300))),
+                    _ => ("agent_message_chunk", s_text("review")),
+                };
+                if text.is_empty() {
+                    return vec![];
+                }
+                return vec![BridgeOut::ToClient(session_update(sid, json!({ "sessionUpdate": kind, "messageId": id, "content": { "type": "text", "text": text } })))];
+            }
+            _ => {}
+        }
         // messages and reasoning: only what did not stream
         match ty {
             "agentMessage" | "plan" | "reasoning" => {
@@ -1373,7 +1559,7 @@ impl Bridge for CodexBridge {
             out.push(BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, &format!("Codex exited during startup ({how})"))));
         }
         for (_, p) in std::mem::take(&mut self.pending) {
-            if let NativePending::AccountRead { acp_id, .. } | NativePending::ThreadStart { acp_id, .. } | NativePending::History { acp_id, .. } = p {
+            if let NativePending::AccountRead { acp_id, .. } | NativePending::ThreadStart { acp_id, .. } | NativePending::History { acp_id, .. } | NativePending::Usage { acp_id } = p {
                 out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &format!("Codex exited ({how})"))));
             }
         }
@@ -1383,6 +1569,9 @@ impl Bridge for CodexBridge {
         let mut sids: Vec<String> = self.sessions.keys().cloned().collect();
         sids.sort();
         for sid in sids {
+            if let Some((id, _)) = self.sessions.get_mut(&sid).and_then(|s| s.held.take()) {
+                out.push(BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, &format!("Codex exited ({how})"))));
+            }
             let Some(t) = self.sessions.get_mut(&sid).and_then(|s| s.turn.take()) else { continue };
             out.extend(close_tools(&sid, &t, "failed"));
             out.push(BridgeOut::ToClient(error_response(
@@ -1825,3 +2014,8 @@ pub fn apply_unified(old: &str, diff: &str, reverse: bool) -> Option<String> {
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod tests;
+
+/// `session/new` / `session/resume` `_meta.ferrum.projectSkills` (the app's folder switch).
+fn project_skills_of(params: &Value) -> bool {
+    params.pointer("/_meta/ferrum/projectSkills").and_then(Value::as_bool) == Some(true)
+}

@@ -961,6 +961,12 @@ fn slash_usage_error_and_unknown_command_are_errors_not_prompts() {
 fn slash_reported_commands_carry_their_kind() {
     let mut h = start(json!({"commands": [{"name": "compact", "description": "Free up context", "argumentHint": "<instructions>", "builtin": true}, {"name": "pdf", "description": "Fill PDF forms (user)"}, {"name": "release", "description": "Ship it (project)"}]}), |_| {});
     let sid = h.session();
+    // the update follows the session's answer (maybe in a later batch)
+    let end = Instant::now() + Duration::from_secs(10);
+    while h.rt.session(&sid).unwrap().commands.is_empty() && Instant::now() < end {
+        let ev = h.rt.poll_blocking(&mut h.host, Duration::from_millis(100));
+        h.events.extend(ev);
+    }
     let c = h.rt.session(&sid).unwrap().commands.clone();
     let get = |n: &str| c.iter().find(|x| x.name == n).cloned().unwrap_or_else(|| panic!("{n} in {c:?}"));
     assert!(!get("compact").skill && get("compact").hint == "<instructions>");

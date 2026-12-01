@@ -132,12 +132,13 @@ fn running(cwd: &Path, mode: &str) -> (CodexBridge, Vec<Value>) {
     b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     sent.extend(agent_lines(&b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd}}))));
     sent.extend(agent_lines(&b.on_agent_line(&json!({"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}).to_string())));
-    b.on_agent_line(&json!({"id":2,"result":{"thread":{"id":"th1"}}}).to_string());
+    sent.extend(agent_lines(&b.on_agent_line(&json!({"id":2,"result":{"thread":{"id":"th1"}}}).to_string())));
     if mode != "ask" {
         b.on_client(json!({"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":"th1","modeId":mode}}));
     }
     sent.extend(agent_lines(&b.on_client(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"th1","prompt":[{"type":"text","text":"x"}]}}))));
-    b.on_agent_line(&json!({"id":3,"result":{"turn":{"id":"tu1"}}}).to_string());
+    let turn_id = sent.iter().find(|l| l["method"] == "turn/start").map(|l| l["id"].clone()).expect("turn/start");
+    b.on_agent_line(&json!({"id":turn_id,"result":{"turn":{"id":"tu1"}}}).to_string());
     (b, sent)
 }
 
@@ -163,6 +164,7 @@ fn every_request_the_bridge_sends_is_schema_valid() {
                 "thread/start" => "ThreadStartParams.json",
                 "turn/start" => "TurnStartParams.json",
                 "turn/interrupt" => "TurnInterruptParams.json",
+                "skills/list" => "SkillsListParams.json",
                 "initialized" => continue, // a notification without params
                 other => panic!("an unchecked method: {other}"),
             };
@@ -242,4 +244,45 @@ fn every_answer_the_bridge_can_send_is_schema_valid() {
         check("JSONRPCErrorError.json", &a["error"]);
         assert!(a.get("result").is_none(), "{m}: never an approval: {a}");
     }
+}
+
+/// The slash commands' requests (`skills/list`, a skill's `skill` input,
+/// `thread/compact/start`, `review/start` both targets, `account/rateLimits/read` without
+/// params) are valid against the 0.145 schema.
+#[test]
+fn slash_command_requests_are_schema_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = CodexBridge::new(&BridgeOptions::default());
+    b.on_start();
+    b.on_agent_line(&json!({"id":0,"result":{"userAgent":"ferrum/0.145.0 (x)"}}).to_string());
+    b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.path()}}));
+    b.on_agent_line(&json!({"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}).to_string());
+    let sent = agent_lines(&b.on_agent_line(&json!({"id":2,"result":{"thread":{"id":"th1"}}}).to_string()));
+    let sl = sent.iter().find(|l| l["method"] == "skills/list").expect("skills/list");
+    check("SkillsListParams.json", &sl["params"]);
+    b.on_agent_line(&json!({"id":sl["id"],"result":{"data":[{"cwd":dir.path(),"errors":[],"skills":[{"name":"pdf","description":"d","path":"/s/pdf/SKILL.md","scope":"user","enabled":true}]}]}}).to_string());
+    let mut n = 10;
+    let mut prompt = |b: &mut CodexBridge, text: &str| {
+        n += 1;
+        let out = agent_lines(&b.on_client(json!({"jsonrpc":"2.0","id":n,"method":"session/prompt","params":{"sessionId":"th1","prompt":[{"type":"text","text":text}]}})));
+        let l = out.into_iter().next().expect("a request");
+        // the turn ends so the next prompt is taken
+        b.on_agent_line(&json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"t","status":"completed"}}}).to_string());
+        l
+    };
+    let skill = prompt(&mut b, "/pdf fill it");
+    assert_eq!(skill["method"], "turn/start");
+    assert_eq!(skill["params"]["input"][0]["type"], "skill");
+    check("TurnStartParams.json", &skill["params"]);
+    let compact = prompt(&mut b, "/compact");
+    assert_eq!(compact["method"], "thread/compact/start");
+    check("ThreadCompactStartParams.json", &compact["params"]);
+    for text in ["/review", "/review the parser only"] {
+        let r = prompt(&mut b, text);
+        assert_eq!(r["method"], "review/start");
+        check("ReviewStartParams.json", &r["params"]);
+    }
+    let u = agent_lines(&b.on_client(json!({"jsonrpc":"2.0","id":99,"method":"_ferrum/command","params":{"sessionId":"th1","command":"usage"}})));
+    assert_eq!(u[0]["method"], "account/rateLimits/read");
 }

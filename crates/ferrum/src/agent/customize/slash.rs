@@ -30,10 +30,10 @@ pub fn suggestions(wb: &Workbench) -> Vec<Suggestion> {
     }
     if let Some(rt) = wb.agent.rt(&sel) {
         for s in rt.sessions() {
-            for (n, d, _hint) in &s.commands {
-                let e = m.entry(n.clone()).or_insert_with(|| Suggestion { name: n.clone(), description: String::new(), source: "agent" });
+            for c in &s.commands {
+                let e = m.entry(c.name.clone()).or_insert_with(|| Suggestion { name: c.name.clone(), description: String::new(), source: "agent" });
                 if e.description.is_empty() {
-                    e.description = d.clone();
+                    e.description = c.description.clone();
                 }
             }
         }
