@@ -332,8 +332,27 @@ fn run_ssh(inner: &Inner, cfg: &JoinConfig, route: &SshRoute) -> Result<Joined, 
         drop(explain(tunnel, JoinError::Cancelled));
         return Err(JoinError::Cancelled);
     }
-    let est = match noise::initiate(&mut duplex, &cfg.session, &cfg.secret) {
+    // The handshake's deadline (TCP has its socket timeout): a thread that ends ssh if
+    // the host has not answered by then. It lives only during the handshake.
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (stop, timed_out, limit) = (tunnel.interrupt(), timed_out.clone(), route.handshake_timeout);
+        let _ = std::thread::Builder::new().name("collab-ssh-deadline".into()).spawn(move || {
+            if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                timed_out.store(true, Ordering::SeqCst);
+                stop();
+            }
+        });
+    }
+    let hs = noise::initiate(&mut duplex, &cfg.session, &cfg.secret);
+    let _ = done_tx.send(());
+    let est = match hs {
         Ok(e) => e,
+        Err(_) if timed_out.load(Ordering::SeqCst) => {
+            drop(tunnel);
+            return Err(JoinError::Ssh(format!("the host did not answer through ssh within {} s", route.handshake_timeout.as_secs().max(1))));
+        }
         Err(e) => return Err(explain(tunnel, handshake_error(e))),
     };
     let code = est.security_code;
