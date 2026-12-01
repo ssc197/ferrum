@@ -384,14 +384,15 @@ fn wrong_session_id_gets_no_answer() {
     let mut hs = noise::initiator(&sid, &h.secret).unwrap();
     let mut msg1 = [0u8; 128];
     let n = hs.write_message(&[], &mut msg1).unwrap();
-    s.write_all(&noise::preamble(&sid)).unwrap();
-    s.write_all(&(n as u16).to_le_bytes()).unwrap();
-    s.write_all(&msg1[..n]).unwrap();
+    // (Windows: the host may have closed already, and the writes fail.)
+    let _ = s.write_all(&noise::preamble(&sid));
+    let _ = s.write_all(&(n as u16).to_le_bytes());
+    let _ = s.write_all(&msg1[..n]);
     assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
     // A preamble of another protocol or wire version: the same silence.
     for bad in [b"FERRUMRP\x01\x00".to_vec(), [&b"FERRUMCB"[..], &[2, 0], &h.session.0[..]].concat()] {
         let mut s = TcpStream::connect(h.l.local_addr()).unwrap();
-        s.write_all(&bad).unwrap();
+        let _ = s.write_all(&bad);
         assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
     }
 }
