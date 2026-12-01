@@ -17,13 +17,21 @@
 //!   `"ended"` | `"failed"`), `securityCode`, `hostName`, `you`, `participants`, `docs`
 //!   (`[{path, phase, readOnly, generation}]`), `banner`;
 //! * both: `convergenceFailures` (asserted 0).
+//! * Host `participants[]` also `pendingInput` / `peakPending` (documents-channel bytes
+//!   received and not integrated, now and at most), `inbox`, `outbox` (bytes queued for the
+//!   guest); host `docs[]` also `maxOpsMsg`, `integratedOps`, `resyncs`; guest `docs[]` also
+//!   `dirty` (the host's word), `resets`, `lostChanges`, `checksCompared`, `progressShown`;
+//!   `/active` also `bytes`, and `head` / `tail` (200 chars) for documents over 64 KiB.
 //!
 //! Scenarios: `join_browse_and_watch` (explorer, Ctrl+P, search, the host's typing and an
 //! agent turn seen live, the guest's edit refused, leave), `reject_and_full`,
 //! `host_ends_session`, `guest_killed`, `host_killed`, `excluded_and_escaping_paths` (a raw
 //! client built on `ferrum-collab`), `guest_window_is_restricted`,
 //! `idle_shared_session_does_not_wake`; screenshots with `FERRUM_COLLAB_SHOTS=<dir>`
-//! (ignored test `screenshots`).
+//! (ignored test `screenshots`). Editing together: `concurrent_typing_converges`,
+//! `undo_on_each_side_touches_only_its_own_edits`, `host_crash_keeps_guest_edits`,
+//! `guest_crash_loses_nothing_on_host`, `guest_save_writes_on_host`, `guest_role_changes`,
+//! `flooding_guest` and `slow_guest_is_disconnected` (raw clients), `large_file` (64 MiB).
 #![cfg(unix)]
 
 mod common;
