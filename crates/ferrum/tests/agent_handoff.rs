@@ -178,6 +178,11 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /ch
     assert!(!doc.contains("ghp_abc"));
     assert!(doc.contains(&format!("Previous session: {} ", rv["agent"]["conns"][0]["session"].as_str().unwrap())), "ids are not masked: {doc}");
     assert!(doc.contains("- `a.txt` (+2 \u{2212}1)"), "{doc}");
+    // a document once read "Full diff: [\u{0000}DIFF\u{0000}](...)": the
+    // link names the diff file written next to the document
+    let diff_name = std::path::Path::new(&doc_path).with_extension("diff").file_name().unwrap().to_string_lossy().into_owned();
+    assert!(doc.contains(&format!("Full diff: [{diff_name}](<")), "{doc}");
+    assert!(!doc.contains("DIFF") && !doc.contains("u{0000}"), "{doc}");
     assert!(doc.contains("Mode: Ask (default)") && doc.contains("Agent: Claude Code"), "the user's mode, not the notes request's: {doc}");
     assert!(!doc.contains("Write handoff notes"), "the notes request is not one of the user's messages");
     // the notes request ran in Plan mode, once, at the turn boundary
