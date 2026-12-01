@@ -37,6 +37,10 @@ pub enum Resolution {
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     bindings: Vec<Binding>,
+    /// The platform's own defaults (`defaults::WINDOWS_BINDINGS` on Windows): shown as the
+    /// primary key of their command, as VS Code does (Go Back is Alt+LeftArrow on Windows,
+    /// Ctrl+Alt+- on Linux).
+    platform_primary: Vec<(String, Vec<Keystroke>)>,
     /// Problem with the user keybindings file, if any.
     pub load_error: Option<String>,
 }
@@ -44,10 +48,22 @@ pub struct Keymap {
 impl Keymap {
     /// The built-in defaults only.
     pub fn with_defaults() -> Keymap {
+        Keymap::with_defaults_for(cfg!(windows))
+    }
+
+    /// The defaults of Windows (`windows`) or of Linux / macOS.
+    pub fn with_defaults_for(windows: bool) -> Keymap {
         let mut k = Keymap::default();
-        let platform: &[(&str, &str, &str)] = if cfg!(windows) { defaults::WINDOWS_BINDINGS } else { &[] };
-        for (keys, cmd, when) in defaults::DEFAULT_BINDINGS.iter().chain(platform) {
+        let platform: &[(&str, &str, &str)] = if windows { defaults::WINDOWS_BINDINGS } else { &[] };
+        for (keys, cmd, when) in defaults::DEFAULT_BINDINGS.iter() {
             k.add(keys, cmd, when, Value::Null, false);
+        }
+        for (keys, cmd, when) in platform {
+            if k.add(keys, cmd, when, Value::Null, false)
+                && let Some(b) = k.bindings.last()
+            {
+                k.platform_primary.push((cmd.to_string(), b.keys.clone()));
+            }
         }
         crate::terminal::add_default_bindings(&mut k);
         k
@@ -168,12 +184,15 @@ impl Keymap {
 
     /// Display label of the effective binding for `command` (e.g. `Ctrl+Shift+P`).
     pub fn label_for(&self, command: &str) -> Option<String> {
-        // Prefer user bindings, then the first default (VS Code shows the primary one).
+        // Prefer user bindings, then the platform's own default, then the first default
+        // (VS Code shows the primary one).
+        let platform = self.platform_primary.iter().find(|(c, _)| c == command).map(|(_, k)| k);
         let b = self
             .bindings
             .iter()
             .rev()
             .find(|b| b.user && b.command == command)
+            .or_else(|| platform.and_then(|k| self.bindings.iter().find(|b| !b.user && b.command == command && &b.keys == k)))
             .or_else(|| self.bindings.iter().find(|b| b.command == command))?;
         Some(format_label(&b.keys))
     }
@@ -511,5 +530,14 @@ mod self_check {
         assert_eq!(cmd("ctrl+-").as_deref(), Some("workbench.action.zoomOut"));
         assert_eq!(cmd("ctrl+shift+-").as_deref(), Some("workbench.action.navigateForward"));
         assert_eq!(cmd("ctrl+alt+-").as_deref(), Some("workbench.action.navigateBack"));
+        // the key shown (tooltips, menus) is the platform's primary, as in VS Code
+        let win = Keymap::with_defaults_for(true);
+        assert_eq!(win.label_for("workbench.action.navigateBack").as_deref(), Some("Alt+LeftArrow"));
+        assert_eq!(win.label_for("workbench.action.navigateForward").as_deref(), Some("Alt+RightArrow"));
+        let linux = Keymap::with_defaults_for(false);
+        assert_eq!(linux.label_for("workbench.action.navigateBack").as_deref(), Some("Ctrl+Alt+-"));
+        assert_eq!(linux.label_for("workbench.action.navigateForward").as_deref(), Some("Ctrl+Shift+-"));
+        // the other commands are unchanged
+        assert_eq!(win.label_for("workbench.action.quickOpen"), linux.label_for("workbench.action.quickOpen"));
     }
 }
