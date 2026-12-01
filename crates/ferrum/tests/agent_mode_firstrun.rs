@@ -298,3 +298,49 @@ fn the_title_bar_has_the_nav_toggle_new_chat_and_the_chat_title() {
     let ids: Vec<&str> = h["titleBar"]["controls"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
     assert_eq!(ids, ["navToggle", "newChat", "openInEditor"], "keyboard order of section 9");
 }
+
+// ---------------------------------------------------------------- screenshots
+
+/// `FERRUM_SHOTS=<dir> cargo test -p ferrum --test agent_mode_firstrun -- --ignored screenshots`
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-agent-mode-a5".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |n: &str| format!("shot {}\n", dir.join(format!("{n}.png")).display());
+    let render = |e: &Env, script: &str, size: &str, agent: bool| {
+        let sp = e.root.join("script.txt");
+        std::fs::write(&sp, script).unwrap();
+        std::fs::create_dir_all(home(e)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--size").arg(size).arg("--screenshot").arg(dir.join("unused.png")).arg("--script").arg(&sp);
+        if agent {
+            cmd.arg("--agent").arg(&e.ws);
+        }
+        cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
+            .env("FERRUM_LOG", "warn")
+            .env("HOME", home(e))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        let o = agent_env::common::output(&mut cmd);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+    let e = env(true, "generic", json!([]));
+    render(&e, &format!("cmd ferrum.test.firstRun\nsettle\n{}key right\nsettle\n{}", shot("first-run"), shot("first-run-agent-focused")), "1440x900", false);
+    render(&e, &format!("cmd ferrum.test.firstRun\nsettle\n{}", shot("first-run-narrow")), "700x900", false);
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    w(&e.ws.join(".mcp.json"), "{\"mcpServers\": {\"github\": {\"command\": \"/usr/bin/true\", \"args\": []}}}\n");
+    w(&home(&e).join(".claude/skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Fill PDF forms\n---\nBody\n");
+    let s = format!(
+        "settle\nwait 300\nsettle\n{}cmd ferrum.agentMode.showSettings\nsettle\n{}cmd ferrum.agentMode.showCustomize\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\nsettle\n{}key escape\ncmd workbench.action.toggleSidebarVisibility\nsettle\n{}cmd workbench.action.quickOpen\nsettle\n{}",
+        shot("agent-mode-title-bar"),
+        shot("agent-mode-settings-page"),
+        shot("agent-mode-customize-page"),
+        shot("agent-mode-nav-hidden"),
+        shot("agent-mode-refused-command")
+    );
+    render(&e, &s, "1440x900", true);
+}

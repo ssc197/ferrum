@@ -102,8 +102,9 @@ const NEEDS_EDITOR: &[&str] = &[
 ];
 
 /// What the user is told when an IDE command is refused in Agent Mode.
-pub fn refusal(title: &str) -> String {
-    format!("{title} is not available in Agent Mode. Use Open in Editor (Ctrl+Alt+E) to work in the editor.")
+pub fn refusal(title: &str, key: Option<&str>) -> String {
+    let key = key.map(|k| format!(" ({k})")).unwrap_or_default();
+    format!("{title} is not available in Agent Mode. Use Open in Editor{key} to work in the editor.")
 }
 
 /// The Agent Mode gate of `Workbench::run_command_from` for a user command: true when it
@@ -118,7 +119,7 @@ pub fn gate(wb: &mut Workbench, cx: &mut Cx, id: &str, args: &Value) -> bool {
         return false;
     }
     if !c.agent_mode {
-        let msg = refusal(&c.label());
+        let msg = refusal(&c.label(), wb.keymap.label_for(super::OPEN_IN_EDITOR).as_deref());
         log::info!("agent mode: refused {id}");
         wb.notify(crate::notify::Level::Info, &msg);
         return true;
@@ -213,7 +214,9 @@ mod tests {
 
     #[test]
     fn refusal_names_the_way_to_the_editor() {
-        let m = refusal("Go to File...");
+        let m = refusal("Go to File...", Some("Ctrl+Alt+E"));
+        assert!(m.contains("Open in Editor (Ctrl+Alt+E)"), "{m}");
+        assert!(!refusal("x", None).contains("()"));
         assert!(m.starts_with("Go to File... is not available in Agent Mode"), "{m}");
         assert!(m.contains("Open in Editor"), "{m}");
     }
