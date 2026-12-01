@@ -1376,7 +1376,7 @@ pub fn register(wb: &mut Workbench) {
         .category("Ferrum"),
     );
     c.register(Command::new("ferrum.agentMode.focusList", "Focus Chat List", |wb, cx, _| focus(wb, cx, Part::List)).category("Ferrum"));
-    c.register(Command::new(CHAT_ACTION, "Chat List Action", |wb, cx, a| chat_action(wb, cx, a)).hidden());
+    c.register(Command::new(CHAT_ACTION, "Chat List Action", chat_action).hidden());
 }
 
 // ---------------------------------------------------------------------------- dump / bench
