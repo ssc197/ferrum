@@ -720,7 +720,8 @@ fn a12_trust_prompt_mentions_agent_configuration() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     let script = root.join("s.txt");
-    std::fs::write(&script, format!("wait-for 5000 /modal != null\ndump-state {}\n", root.join("t.json").display())).unwrap();
+    // behind Learn more.
+    std::fs::write(&script, format!("wait-for 5000 /modal != null\nadvance 500\nclick-at /modal/learnMoreRect\ndump-state {}\n", root.join("t.json").display())).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--no-render")
         .arg("--script")
@@ -734,7 +735,9 @@ fn a12_trust_prompt_mentions_agent_configuration() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let t: Value = serde_json::from_str(&std::fs::read_to_string(root.join("t.json")).unwrap()).unwrap();
     let d = t["modal"]["detail"].to_string();
-    assert!(d.contains("CLAUDE.md") && d.contains(".mcp.json") && d.contains("AGENTS.md"), "{d}");
+    assert!(d.contains("agent configuration"), "{d}");
+    let more = t["modal"]["moreLines"].to_string();
+    assert!(more.contains("CLAUDE.md") && more.contains(".mcp.json") && more.contains("AGENTS.md"), "{more}");
 }
 
 // ------------------------------------------------------------------ A18, A20
