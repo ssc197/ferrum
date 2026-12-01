@@ -1263,6 +1263,7 @@ impl Workbench {
                     "minimap": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
                     "foldMarkers": v.fold_markers.iter().map(|(r, l)| json!([r.x, r.y, r.w, r.h, l + 1])).collect::<Vec<_>>(),
                     "gutterHover": v.gutter_hover,
+                    "lineTags": v.line_tags.iter().map(|(r, l, t)| json!({ "line": l + 1, "text": t, "rect": [r.x, r.y, r.w, r.h] })).collect::<Vec<_>>(),
                 },
                 "minimapState": {
                     "rect": [v.geo.minimap.x, v.geo.minimap.y, v.geo.minimap.w, v.geo.minimap.h],
@@ -1467,6 +1468,7 @@ impl Workbench {
         out["remote"] = crate::host::ui::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        out["chat"] = crate::agent::chat::dump_chat(self);
         out["titleBar"] = json!({
             "commandCenter": {
                 "visible": self.title_paint.command_center.is_some(),

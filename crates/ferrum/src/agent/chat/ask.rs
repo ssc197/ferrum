@@ -184,9 +184,9 @@ impl ChatView {
                     let bh = m.px(26.0);
                     let ok = c.q.complete(qs);
                     let sw = shape(cx, "Submit", m.ui, th.fg).width() + m.px(24.0);
-                    self.button(scene, cx, wb, Rect::new(x, by, sw, bh), "Submit", Act::QSubmit(pid), true, ok && !guarded);
+                    self.button(scene, cx, wb, Rect::new(x, by, sw, bh), "Submit", Act::QSubmit(pid), super::Btn::Secondary, ok && !guarded);
                     let kw = shape(cx, "Skip", m.ui, th.fg).width() + m.px(24.0);
-                    self.button(scene, cx, wb, Rect::new(x + sw + m.px(6.0), by, kw, bh), "Skip", Act::Card(pid, ferrum_agent::runtime::Choice::Deny), false, !guarded);
+                    self.button(scene, cx, wb, Rect::new(x + sw + m.px(6.0), by, kw, bh), "Skip", Act::Card(pid, ferrum_agent::runtime::Choice::Deny), super::Btn::Ghost, !guarded);
                     if !ok {
                         let hint = fit(cx, "Answer every question to submit", m.ui_small, th.desc_fg, inner - sw - kw - m.px(18.0));
                         scene.draw_text_line(&hint, Point::new(x + sw + kw + m.px(16.0), by + m.px(2.0)), m.px(22.0));

@@ -231,6 +231,11 @@ pub struct AgentService {
     pub turns_started: u64,
     /// The chat view's state mirrored at paint (dump-state).
     pub view_state: Value,
+    /// A new chat (or a handoff's new chat) with two or more agents available: the inline
+    /// "Start a chat with..." choice.
+    pub choice: Option<ChoicePurpose>,
+    /// The agent last chosen there: preselected the next time.
+    pub last_choice: Option<String>,
     /// `@` typed: open the file picker on the next wake.
     pub open_attach: bool,
     /// The project-configuration gate before the first start in a folder.
@@ -397,6 +402,8 @@ impl Default for AgentService {
             last_error: None,
             turns_started: 0,
             view_state: Value::Null,
+            choice: None,
+            last_choice: None,
             open_attach: false,
             project: Default::default(),
             scans: Default::default(),
@@ -1111,6 +1118,56 @@ pub fn hide_chat(wb: &mut Workbench, cx: &mut Cx) {
 
 /// A new chat with the selected agent (the old one stays in the history list).
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
+    // the agent is fixed per chat: with one agent available the chat is its; with two or
+    // more the empty chat offers the choice (the last one chosen preselected); with none
+    // the setup flow shows as before
+    let avail = available_agents(wb);
+    wb.agent.choice = None;
+    match avail.len() {
+        0 => {}
+        1 => wb.agent.selected = avail[0].clone(),
+        _ => {
+            let pre = wb.agent.last_choice.clone().filter(|c| avail.contains(c)).or_else(|| Some(wb.agent.selected.clone()).filter(|s| avail.contains(s))).unwrap_or_else(|| avail[0].clone());
+            wb.agent.selected = pre;
+            wb.agent.choice = Some(ChoicePurpose::NewChat);
+        }
+    }
+    new_chat_for_selected(wb, cx);
+}
+
+/// What the inline agent choice is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChoicePurpose {
+    NewChat,
+    /// "Continue in New Session" of a handoff: the document goes to the chosen agent.
+    Handoff,
+}
+
+/// The agents that can start a chat now (installed, signed in, usable), in the list order.
+pub fn available_agents(wb: &Workbench) -> Vec<String> {
+    welcome::rows(wb).into_iter().filter(|r| r.state == welcome::RowState::Ready).map(|r| r.id).collect()
+}
+
+/// The inline choice: `id` was picked. A new chat with it (the choice stays shown until the
+/// first message), or the handoff continues there.
+pub fn choose_agent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    wb.agent.last_choice = Some(id.to_string());
+    match wb.agent.choice.clone() {
+        Some(ChoicePurpose::Handoff) => {
+            wb.agent.choice = None;
+            handoff::continue_with(wb, cx, id);
+        }
+        _ => {
+            wb.agent.selected = id.to_string();
+            new_chat_for_selected(wb, cx);
+            wb.agent.choice = Some(ChoicePurpose::NewChat);
+        }
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// A new chat with the selected agent (no choice).
+pub fn new_chat_for_selected(wb: &mut Workbench, cx: &mut Cx) {
     let id = wb.agent.selected.clone();
     if let Some(c) = wb.agent.conns.get_mut(&id)
         && let Some(s) = c.session.take()
@@ -1145,6 +1202,10 @@ pub fn submit_how(wb: &mut Workbench, text: &str, blocks: Vec<Value>, attachment
     let id = wb.agent.selected.clone();
     if text.trim().is_empty() {
         return Ok(());
+    }
+    // a message fixes the new chat's agent: the inline choice goes
+    if wb.agent.choice == Some(ChoicePurpose::NewChat) {
+        wb.agent.choice = None;
     }
     // a chat that was handed off is read-only (it stays in the history)
     if let Some((c, _, s)) = wb.agent.current()

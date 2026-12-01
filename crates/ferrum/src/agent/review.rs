@@ -547,6 +547,8 @@ pub fn dump(wb: &Workbench) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     TabChat,
+    /// The header's History button: the chat list picker.
+    History,
     PickTurn,
     Keep,
     Revert,
@@ -606,22 +608,86 @@ impl ReviewView {
 }
 
 /// The CHAT / REVIEW tabs of the container title row; returns nothing (registers acts).
-pub fn paint_container_tabs(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, title: Rect, active_review: bool) -> (Rect, Rect) {
+/// The chat container's header: the panel header row plus 4 px (44
+/// px at the comfortable density), above the view's content rect `content`.
+pub fn header_rect(m: &crate::workbench::Metrics, content: Rect) -> Rect {
+    Rect::new(content.x, content.y - m.panel_header_h, content.w, m.panel_header_h + m.px(4.0))
+}
+
+/// The view's content under [`header_rect`].
+pub fn below_header(m: &crate::workbench::Metrics, content: Rect) -> Rect {
+    let d = m.px(4.0);
+    Rect::new(content.x, content.y + d, content.w, (content.h - d).max(0.0))
+}
+
+/// Where the header's text tabs are: Chat, Review (with the count of files to review),
+/// History (a button that opens the chat list); 16 px apart from 16 px in.
+pub struct HeaderTabs {
+    pub chat: Rect,
+    pub review: Rect,
+    pub history: Rect,
+    pub count: usize,
+}
+
+/// Files the review would show (the last turn that changed files): the Review tab's pill.
+pub fn review_count(wb: &Workbench) -> usize {
+    let Some((conn, turn)) = target(wb) else { return 0 };
+    wb.agent.rt(&conn).and_then(|rt| rt.turn(turn)).map_or(0, |t| t.files.len())
+}
+
+fn tab_font(on: bool) -> FontId {
+    if on { crate::workbench::UI_SEMIBOLD } else { FontId::UI }
+}
+
+pub fn header_tabs(wb: &Workbench, cx: &mut Cx, header: Rect) -> HeaderTabs {
+    let m = wb.m;
+    let th = &wb.theme;
+    let count = review_count(wb);
+    let mut x = header.x + m.px(16.0);
+    let mut out = [Rect::ZERO; 3];
+    for (i, label) in ["Chat", "Review", "History"].iter().enumerate() {
+        // widths with the semibold face, so a tab does not move when it becomes active
+        let mut w = cx.text().shape(label, tab_font(true), m.ui, th.fg).width();
+        if i == 1 && count > 0 {
+            w += m.px(6.0) + cx.text().shape(&count.to_string(), FontId::UI_MEDIUM, m.px(11.0), th.fg).width() + m.px(12.0);
+        }
+        out[i] = Rect::new(x, header.y, w.ceil(), header.h - 1.0);
+        x += w.ceil() + m.px(16.0);
+    }
+    HeaderTabs { chat: out[0], review: out[1], history: out[2], count }
+}
+
+/// Paint the header: the tabs (active `ui.strong` ivory with a 2 px ivory underline on the
+/// header's bottom line, inactive `panelTitle.inactiveForeground`), the Review pill, the
+/// 1 px divider. `hot` / `focus`: Chat, Review, History.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_header(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, header: Rect, tabs: &HeaderTabs, active_review: bool, hot: [bool; 3], focus: [bool; 3]) {
     let th = &wb.theme;
     let m = wb.m;
-    let mut x = title.x + m.px(12.0);
-    let mut rects = [Rect::ZERO; 2];
-    for (i, (label, on)) in [("CHAT", !active_review), ("REVIEW", active_review)].iter().enumerate() {
-        let l = cx.text().shape(label, FontId::UI, m.ui_small, if *on { th.panel_title_active_fg } else { th.panel_title_inactive_fg });
-        let r = Rect::new(x, title.y, l.width() + m.px(16.0), title.h);
-        scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y), r.h);
-        if *on {
-            scene.fill_rect(Rect::new(r.x + m.px(8.0), r.bottom() - m.px(6.0), l.width(), 1.0), th.panel_title_active_border);
+    scene.fill_rect(Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0), th.panel_divider);
+    for (i, (label, r)) in [("Chat", tabs.chat), ("Review", tabs.review), ("History", tabs.history)].into_iter().enumerate() {
+        let on = match i {
+            0 => !active_review,
+            1 => active_review,
+            _ => false,
+        };
+        let fg = if on { th.panel_title_active_fg } else if hot[i] { th.fg } else { th.panel_title_inactive_fg };
+        let l = cx.text().shape(label, tab_font(on), m.ui, fg);
+        scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
+        if i == 1 && tabs.count > 0 {
+            let n = cx.text().shape(&tabs.count.to_string(), FontId::UI_MEDIUM, m.px(11.0), th.badge_fg);
+            let ph = m.px(16.0);
+            let pr = Rect::new(r.x + l.width() + m.px(6.0), (r.y + (r.h - ph) * 0.5).round(), n.width() + m.px(12.0), ph);
+            scene.fill_rounded(pr, m.px(8.0), th.badge_bg);
+            scene.draw_text_line(&n, Point::new(pr.x + m.px(6.0), pr.y), pr.h);
         }
-        rects[i] = r;
-        x = r.right();
+        if on {
+            scene.fill_rounded(Rect::new(r.x, header.bottom() - m.px(2.0), r.w, m.px(2.0)), m.px(1.0), th.panel_title_active_border);
+        }
+        if focus[i] {
+            crate::view_kit::focus_ring(scene, th, &m, Rect::new(r.x - m.px(4.0), r.y + m.px(9.0), r.w + m.px(8.0), r.h - m.px(18.0)), m.px(4.0));
+        }
     }
-    (rects[0], rects[1])
 }
 
 impl SidebarView for ReviewView {
@@ -647,9 +713,15 @@ impl SidebarView for ReviewView {
         self.rect = rect;
         let th = wb.theme.clone();
         let m = wb.m;
-        let title = Rect::new(rect.x, rect.y - m.panel_header_h, rect.w, m.panel_header_h);
-        let (chat_tab, _) = paint_container_tabs(wb, scene, cx, title, true);
-        self.push(chat_tab, Act::TabChat);
+        let header = header_rect(&m, rect);
+        let rect = below_header(&m, rect);
+        self.rect = rect;
+        let tabs = header_tabs(wb, cx, header);
+        let kc = self.push(tabs.chat, Act::TabChat);
+        let kh = self.push(tabs.history, Act::History);
+        let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
+        let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
+        paint_header(wb, scene, cx, header, &tabs, true, hot, foc);
         let pad = m.px(12.0);
         let w = rect.w - pad * 2.0;
         scene.push_clip(rect);
@@ -935,6 +1007,7 @@ impl ReviewView {
                     wb.aux.active = i;
                 }
             }
+            Act::History => super::chat::show_history(wb, cx),
             Act::PickTurn => pick_turn(wb),
             Act::Keep => keep_turn_cmd(wb, cx, &Value::Null),
             Act::Revert => revert_turn_cmd(wb, cx, &Value::Null),

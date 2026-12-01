@@ -44,15 +44,17 @@ use crate::workbench::{OpenOptions, Workbench};
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     NewChat,
-    /// The title row's close button: hide the Secondary Side Bar.
-    Hide,
-    /// "Start Fresh with Handoff" (title action).
-    Handoff,
+    /// The header's `···`: a menu with Follow Agent, Review Changes, Start Fresh with
+    /// Handoff (with a session) and Hide Chat.
+    More,
+    /// The composer's context gauge: Start Fresh with Handoff.
+    Gauge,
     /// A handed-off chat's banner: open its document.
     OpenHandoff(PathBuf),
+    /// The header's History button (the chat list picker).
     History,
+    /// The header's eye, shown while following: toggles following.
     Follow,
-    Review,
     ReviewTab,
     Input,
     Send,
@@ -60,9 +62,14 @@ enum Act {
     Pause,
     Step,
     Resume,
-    PickAgent,
     PickMode,
     PickModel,
+    /// One of the agent's other select config options (effort and the like), by its id.
+    PickOption(String),
+    /// The inline "Start a chat with..." choice: this agent.
+    ChooseAgent(String),
+    /// Close the handoff's agent choice (the document stays for later).
+    CancelChoice,
     Attach,
     RemoveAttachment(usize),
     ToggleTool(String),
@@ -135,6 +142,14 @@ pub struct Attachment {
 
 use super::chat_layout::MdLayout;
 
+/// A text button's weight.
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
 /// Thread CPU one chat frame may spend laying out new text (more follows in the next chat
 /// frames; the chat shows what is laid out so far).
 const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
@@ -203,6 +218,35 @@ pub struct ChatView {
     /// the row Enter starts with is focused when the page or the detection state changes.
     welcome_showing: bool,
     welcome_key: Option<String>,
+    /// Queued messages' text rects and full text (their tooltip).
+    queued_tips: Vec<(Rect, String)>,
+    /// What this paint drew, for dump-state `/chat`: header, gauge,
+    /// composer, queued messages.
+    painted: Painted,
+}
+
+/// The Forge chat's painted parts (dump-state `/chat`).
+#[derive(Default, Clone)]
+struct Painted {
+    header: Rect,
+    /// (label, rect, active)
+    tabs: Vec<(&'static str, Rect, bool)>,
+    review_count: usize,
+    more: Rect,
+    follow: bool,
+    /// (used, size, %, warning)
+    gauge: Option<(u64, u64, u64, bool, Rect)>,
+    composer: Rect,
+    placeholder: String,
+    send: Option<(Rect, bool)>,
+    stop: Option<Rect>,
+    /// (act label, rect)
+    chips: Vec<(String, Rect)>,
+    /// The status line of the message on its way ("Starting Codex...").
+    pending: Option<String>,
+    /// The inline agent choice as painted: purpose, cards (id, rect, selected).
+    choice: Option<Value>,
+    queued: Vec<Value>,
 }
 
 impl ChatView {
@@ -249,6 +293,8 @@ impl ChatView {
             link_ok: HashMap::new(),
             welcome_showing: false,
             welcome_key: None,
+            queued_tips: Vec::new(),
+            painted: Painted::default(),
         }
     }
 }
@@ -343,48 +389,27 @@ fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiThem
             scene.line(p(-0.25, 0.0), p(0.25, 0.0), lw, c);
         }
         Status::Pending | Status::Running => {
-            // A static "in progress" ring (no animation: no timer while waiting).
-            let c = th.progress;
-            let rr = 0.28 * z;
-            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c.fade(0.35));
-            scene.line(p(0.0, -0.28), p(0.2, -0.2), lw, c);
-            scene.line(p(0.2, -0.2), p(0.28, 0.0), lw, c);
+            // A static 6 px Brass dot (no animation, no timer).
+            let d = (z * 0.43).round().max(4.0);
+            scene.fill_rounded(Rect::new((cx - d * 0.5).round(), (cy - d * 0.5).round(), d, d), d * 0.5, th.state_warning);
         }
     }
 }
 
-fn kind_glyph(scene: &mut Scene, r: Rect, k: Option<&ToolKind>, c: Color) {
-    let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
-    let p = |x: f32, y: f32| Point::new(cx + x * z, cy + y * z);
-    let lw = (z / 11.0).max(1.0);
-    match k {
-        Some(ToolKind::Read) => super::follow::draw_eye(scene, r, c),
-        Some(ToolKind::Edit) | Some(ToolKind::Move) => super::follow::draw_pencil(scene, r, c),
-        Some(ToolKind::Search) => {
-            let rr = 0.2 * z;
-            scene.border(Rect::new(cx - rr - 0.05 * z, cy - rr - 0.05 * z, rr * 2.0, rr * 2.0), lw, rr, c);
-            scene.line(p(0.12, 0.12), p(0.34, 0.34), lw * 1.3, c);
-        }
-        Some(ToolKind::Execute) => {
-            scene.line(p(-0.32, -0.2), p(-0.1, 0.0), lw, c);
-            scene.line(p(-0.1, 0.0), p(-0.32, 0.2), lw, c);
-            scene.line(p(0.0, 0.24), p(0.32, 0.24), lw, c);
-        }
-        Some(ToolKind::Delete) => {
-            scene.border(Rect::new(cx - 0.22 * z, cy - 0.18 * z, 0.44 * z, 0.5 * z), lw, 1.0, c);
-            scene.line(p(-0.32, -0.24), p(0.32, -0.24), lw, c);
-        }
-        Some(ToolKind::Fetch) => {
-            let rr = 0.3 * z;
-            scene.border(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), lw, rr, c);
-            scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);
-        }
-        _ => {
-            let rr = 0.1 * z;
-            scene.fill_rounded(Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0), rr, c);
-        }
+/// The context gauge's ring: a `w` px track, and the used arc from 12
+/// o'clock clockwise as `ceil(pct × 24 / 100)` segments of a 24-gon.
+fn draw_gauge(scene: &mut Scene, c: Point, r: f32, w: f32, pct: u64, track: Color, arc: Color) {
+    scene.border(Rect::new(c.x - r - w * 0.5, c.y - r - w * 0.5, (r + w * 0.5) * 2.0, (r + w * 0.5) * 2.0), w, r + w * 0.5, track);
+    let n = (pct.min(100) * 24).div_ceil(100) as usize;
+    let at = |k: usize| {
+        let a = std::f32::consts::TAU * k as f32 / 24.0 - std::f32::consts::FRAC_PI_2;
+        Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+    };
+    for k in 0..n {
+        scene.line(at(k), at(k + 1), w, arc);
     }
 }
+
 
 /// The catch-up line (also used by dump-state).
 pub fn catchup_text(c: &ferrum_agent::catchup::Catchup) -> String {
@@ -568,31 +593,45 @@ impl ChatView {
         self.focus_slot = i.unwrap_or(0);
     }
 
+    /// A text button: radius 8; primary is Rust (only where a surface
+    /// has no other accent), secondary the control fill, ghost no fill. The keyboard focus
+    /// ring is 2 px `focusBorder`, 2 px outside.
     #[allow(clippy::too_many_arguments)]
-    fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, act: Act, primary: bool, enabled: bool) {
+    fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, act: Act, kind: Btn, enabled: bool) {
         let th = &wb.theme;
         let m = wb.m;
         let i = self.push(r, act);
         let hot = self.is_hot(i) && enabled;
-        let (bg, fg) = if primary { (if hot { th.button_hover_bg } else { th.button_bg }, th.button_fg) } else { (if hot { th.list_hover_bg.lerp(th.fg, 0.1) } else { th.button_secondary_bg }, th.button_secondary_fg) };
-        scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.45) });
+        let rad = m.px(8.0).min(r.h * 0.5);
+        let (bg, fg) = match kind {
+            Btn::Primary => (if hot { th.button_hover_bg } else { th.button_bg }, th.button_fg),
+            Btn::Secondary => (if hot { th.button_secondary_hover_bg } else { th.button_secondary_bg }, th.button_secondary_fg),
+            Btn::Ghost => (if hot { th.button_secondary_bg } else { Color::TRANSPARENT }, if hot { th.button_secondary_fg } else { th.desc_fg }),
+        };
+        if bg.a > 0.0 {
+            scene.fill_rounded(r, rad, if enabled { bg } else { bg.fade(0.45) });
+        }
         if self.is_focus(i) {
-            scene.border(r.inset(-1.0), 1.0, 3.0, th.focus_border);
+            view_kit::focus_ring(scene, th, &m, r, rad);
         }
         let l = shape(cx, label, m.ui, if enabled { fg } else { fg.fade(0.5) });
-        scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+        scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), r.y), r.h);
     }
 
+    /// A 22 x 22 icon button: `ferrum.icon.subtle`, the toolbar hover, radius 6.
     fn icon_act(&mut self, scene: &mut Scene, wb: &Workbench, r: Rect, act: Act, active: bool, draw: impl FnOnce(&mut Scene, Rect, Color)) {
         let i = self.push(r, act);
         let th = &wb.theme;
-        if self.is_hot(i) || active {
-            scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, if active { 0.16 } else { 0.08 }));
+        let m = wb.m;
+        let rad = m.px(6.0);
+        if self.is_hot(i) {
+            scene.fill_rounded(r, rad, th.get("toolbar.hoverBackground", th.surface_active));
         }
         if self.is_focus(i) {
-            scene.border(r, 1.0, 3.0, th.focus_border);
+            view_kit::focus_ring(scene, th, &m, r, rad);
         }
-        draw(scene, r.inset(r.w * 0.22), if active { th.fg } else { th.icon_fg });
+        let c = if active { th.state_info } else if self.is_hot(i) { th.fg } else { th.icon_subtle };
+        draw(scene, r.inset(r.w * 0.22), c);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -696,7 +735,6 @@ impl SidebarView for ChatView {
         self.input.set_focused(focused && self.focus.is_none());
         let th = wb.theme.clone();
         let m = wb.m;
-        let pad = m.px(12.0);
         let now = wb.clock.now();
         self.acts.clear();
         let w = rect.w;
@@ -721,67 +759,59 @@ impl SidebarView for ChatView {
             }
         }
 
-        // ---- title row
-        let title = Rect::new(rect.x, rect.y - m.panel_header_h, rect.w, m.panel_header_h);
-        let (_, review_tab) = super::review::paint_container_tabs(wb, scene, cx, title, false);
-        self.push(review_tab, Act::ReviewTab);
+        // ---- header: Chat / Review / History, then the eye while
+        // following, `+` and `···`; 44 px with the divider at its bottom
+        let header = super::review::header_rect(&m, rect);
+        let rect = super::review::below_header(&m, rect);
+        self.painted = Painted { header, ..Default::default() };
+        self.queued_tips.clear();
+        let tabs = super::review::header_tabs(wb, cx, header);
+        let k_review = self.push(tabs.review, Act::ReviewTab);
+        let k_hist = self.push(tabs.history, Act::History);
+        let hot = [false, self.is_hot(k_review), self.is_hot(k_hist)];
+        let foc = [false, self.is_focus(k_review), self.is_focus(k_hist)];
+        super::review::paint_header(wb, scene, cx, header, &tabs, false, hot, foc);
+        self.painted.tabs = vec![("Chat", tabs.chat, true), ("Review", tabs.review, false), ("History", tabs.history, false)];
+        self.painted.review_count = tabs.count;
         let b = m.px(22.0);
-        let mut x = title.right() - m.px(8.0) - b;
         let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
-        let y0 = title.y + (title.h - b) * 0.5;
-        // VS Code's "Hide Secondary Side Bar" (x) at the right end of the title row (its
-        // action comes last in the keyboard order, after the other title actions)
-        let hide_r = Rect::new(x, y0, b, b);
-        x -= b + m.px(2.0);
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Review, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Check, r, c));
-        x -= b + m.px(2.0);
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Follow, follow_on, super::follow::draw_eye);
-        x -= b + m.px(2.0);
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::History, false, |s, r, c| icons::draw(s, Icon::History, r, c));
-        x -= b + m.px(2.0);
-        self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
-        // "Start Fresh with Handoff": a page with an arrow out of it
-        let has_session = wb.agent.current().is_some();
-        if has_session {
-            x -= b + m.px(2.0);
-            self.icon_act(scene, wb, Rect::new(x, y0, b, b), Act::Handoff, wb.agent.handoff.job.is_some(), |s, r, c| {
-                let (l, t, w, h) = (r.x + r.w * 0.22, r.y + r.h * 0.2, r.w * 0.4, r.h * 0.6);
-                s.line(Point::new(l, t), Point::new(l + w, t), 1.2, c);
-                s.line(Point::new(l, t), Point::new(l, t + h), 1.2, c);
-                s.line(Point::new(l, t + h), Point::new(l + w, t + h), 1.2, c);
-                let (ax, ay) = (l + w * 0.45, t + h * 0.5);
-                s.line(Point::new(ax, ay), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
-                s.line(Point::new(r.x + r.w * 0.68, ay - h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
-                s.line(Point::new(r.x + r.w * 0.68, ay + h * 0.18), Point::new(r.x + r.w * 0.82, ay), 1.2, c);
-            });
+        let y0 = (header.y + (header.h - b) * 0.5).round();
+        let more_r = Rect::new(header.right() - m.px(16.0) - b, y0, b, b);
+        let new_r = Rect::new(more_r.x - m.px(4.0) - b, y0, b, b);
+        if follow_on {
+            let eye = Rect::new(new_r.x - m.px(4.0) - b, y0, b, b);
+            self.icon_act(scene, wb, eye, Act::Follow, true, super::follow::draw_eye);
         }
-        self.icon_act(scene, wb, hide_r, Act::Hide, false, |s, r, c| icons::draw(s, Icon::Close, r, c));
-        // the context meter: used / window as the agent last reported it (no polling)
-        if let Some((used, size)) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0) {
-            let pct = used * 100 / size;
-            let k = |n: u64| if n >= 10_000 { format!("{}k", n / 1000) } else { n.to_string() };
-            let label = format!("{pct}% \u{00b7} {}/{}", k(used), k(size));
-            let warn = wb.agent.settings.handoff_auto.is_some_and(|t| pct >= t) || pct >= 90;
-            let col = if warn { th.warning_icon } else { th.desc_fg };
-            let right = x - m.px(6.0);
-            let left = review_tab.right() + m.px(8.0);
-            let mut bar_w = m.px(36.0);
-            let mut l = shape(cx, &label, m.ui_small, col);
-            // a narrow view: the percentage alone (the full numbers are in the toolbar line)
-            if right - left <= l.width() + bar_w + m.px(6.0) {
-                l = shape(cx, &format!("{pct}%"), m.ui_small, col);
-                bar_w = m.px(24.0);
+        self.icon_act(scene, wb, new_r, Act::NewChat, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+        self.icon_act(scene, wb, more_r, Act::More, false, |s, r, c| {
+            let d = (r.w * 0.2).round().max(2.0);
+            for k in 0..3 {
+                let cx2 = r.x + r.w * (0.15 + 0.35 * k as f32);
+                s.fill_rounded(Rect::new((cx2 - d * 0.5).round(), (r.y + (r.h - d) * 0.5).round(), d, d), d * 0.5, c);
             }
-            if right - left > l.width() + bar_w + m.px(6.0) {
-                let lx = right - l.width();
-                scene.draw_text_line(&l, Point::new(lx, title.y), title.h);
-                let br = Rect::new(lx - bar_w - m.px(6.0), title.y + title.h * 0.5 - m.px(2.0), bar_w, m.px(4.0));
-                scene.fill_rounded(br, 2.0, th.desc_fg.fade(0.25));
-                scene.fill_rounded(Rect::new(br.x, br.y, br.w * (pct.min(100) as f32 / 100.0), br.h), 2.0, if warn { th.warning_icon } else { th.focus_border });
+        });
+        self.painted.more = more_r;
+        self.painted.follow = follow_on;
+        // the context use as the agent last reported it (no polling): the gauge in the
+        // composer; `meter` stays in dump-state
+        self.meter = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0).map(|(used, size)| (used, size, used * 100 / size));
+
+        // ---- a handoff's agent choice (two or more agents can take it): the whole view
+        if wb.agent.choice == Some(super::ChoicePurpose::Handoff) {
+            self.welcome_showing = true;
+            self.input.set_focused(false);
+            self.transcript_rect = rect;
+            self.content_h = 0.0;
+            scene.push_clip(rect);
+            self.paint_choice(wb, scene, cx, Point::new(rect.x + m.px(16.0), rect.y + m.px(22.0)), rect.w - m.px(32.0), &super::ChoicePurpose::Handoff);
+            scene.pop_clip();
+            if self.focus.is_none() || self.focus_index().is_none() {
+                let want = wb.agent.last_choice.clone().map(Act::ChooseAgent);
+                let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w));
+                self.focus_at(at);
             }
-            self.meter = Some((used, size, pct));
-        } else {
-            self.meter = None;
+            self.mirror(wb, None);
+            return;
         }
 
         // ---- the welcome (no agent chosen yet, or the chosen one cannot be used): the whole
@@ -801,49 +831,59 @@ impl SidebarView for ChatView {
         self.welcome_showing = false;
         self.welcome_key = None;
 
-        // ---- bottom: input
+        // ---- bottom: the composer (padding 12 16 16; a raised box, radius 12, padding 12,
+        // rows 10 apart: attachment chips, the text area, the footer)
         let sel = wb.agent.selected.clone();
         let pending = wb.agent.send.pending_for(&sel).is_some();
         let running = wb.agent.current().is_some_and(|(_, rt, s)| rt.running_turn().is_some_and(|t| t.session == s));
-        let lh = (m.ui * 1.45).round();
-        // attachment chips, wrapped onto rows: (x offset, row, width)
-        let chip_h = if self.attachments.iter().any(|a| a.image.is_some()) { m.px(40.0) } else { m.px(20.0) };
-        let chips_w = (rect.w - pad * 1.33 - m.px(12.0)).max(m.px(60.0));
+        let lh = m.px(20.0);
+        let bpad = m.px(12.0);
+        let row_gap = m.px(10.0);
+        let chip_fs = m.px(12.0);
+        let chip_h = if self.attachments.iter().any(|a| a.image.is_some()) { m.px(40.0) } else { m.px(22.0) };
+        let box_w = (rect.w - m.px(32.0)).max(m.px(80.0));
+        let chips_w = (box_w - bpad * 2.0).max(m.px(60.0));
         let mut chip_pos: Vec<(f32, f32, f32)> = Vec::new();
         {
             let (mut x, mut row) = (0.0f32, 0.0f32);
             for a in &self.attachments {
-                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
-                let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) + m.px(4.0) } else { 0.0 };
-                let w = (shape(cx, &label, m.ui_small, th.fg).width() + m.px(26.0) + thumb_w).min(chips_w).max(m.px(40.0));
+                let label = if a.outside { format!("@ {} \u{2014} outside the folder", a.label) } else { format!("@ {}", a.label) };
+                let thumb_w = if a.image.is_some() { chip_h } else { 0.0 };
+                let w = (shape(cx, &label, chip_fs, th.fg).width() + m.px(16.0) + m.px(18.0) + thumb_w).min(chips_w).max(m.px(40.0));
                 if x > 0.0 && x + w > chips_w {
                     x = 0.0;
                     row += 1.0;
                 }
                 chip_pos.push((x, row, w));
-                x += w + m.px(4.0);
+                x += w + m.px(6.0);
             }
         }
         let rows = chip_pos.last().map(|c| c.1 + 1.0).unwrap_or(0.0);
-        let att_h = if self.attachments.is_empty() { 0.0 } else { rows * (chip_h + m.px(4.0)) + m.px(2.0) };
-        let ta_h = self.input.height(lh, 0.0) + m.px(10.0);
+        let att_h = if self.attachments.is_empty() { 0.0 } else { rows * chip_h + (rows - 1.0).max(0.0) * m.px(6.0) + row_gap };
+        let ta_h = self.input.height(lh, 0.0);
         let tool_h = m.px(28.0);
-        let box_h = att_h + ta_h + tool_h + m.px(4.0);
-        let input_box = Rect::new(rect.x + pad * 0.66, rect.bottom() - box_h - pad * 0.66, rect.w - pad * 1.33, box_h);
-        scene.fill_rounded(input_box, 4.0, th.input_bg);
-        scene.border(input_box, 1.0, 4.0, if focused && self.focus.is_none() { th.focus_border } else { th.input_border });
-        let mut iy = input_box.y + m.px(4.0);
+        let box_h = bpad + att_h + ta_h + row_gap + tool_h + bpad;
+        let input_box = Rect::new(rect.x + m.px(16.0), rect.bottom() - m.px(16.0) - box_h, box_w, box_h);
+        let box_r = m.px(12.0);
+        scene.fill_rounded(input_box, box_r, th.surface_raised);
+        scene.border(input_box, 1.0, box_r, if focused && self.focus.is_none() { th.focus_border } else { th.popup_border });
+        self.painted.composer = input_box;
+        let mut iy = input_box.y + bpad;
         if !self.attachments.is_empty() {
             for (i, a) in self.attachments.clone().iter().enumerate() {
                 let (ox, row, w) = chip_pos[i];
-                let label = if a.outside { format!("{} \u{2014} outside the folder", a.label) } else { a.label.clone() };
-                let l = shape(cx, &label, m.ui_small, if a.outside { th.warning_icon } else { th.fg });
+                let label = if a.outside { format!("@ {} \u{2014} outside the folder", a.label) } else { format!("@ {}", a.label) };
+                let l = shape(cx, &label, chip_fs, if a.outside { th.state_warning } else { th.editor_fg });
                 // an image: its thumbnail (PNG) or a placeholder square, then the name
                 let thumb_w = if a.image.is_some() { chip_h - m.px(4.0) } else { 0.0 };
-                let r = Rect::new(input_box.x + m.px(6.0) + ox, iy + row * (chip_h + m.px(4.0)), w, chip_h);
+                let r = Rect::new(input_box.x + bpad + ox, iy + row * (chip_h + m.px(6.0)), w, chip_h);
                 let k = self.push(r, Act::RemoveAttachment(i));
-                scene.fill_rounded(r, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.5 } else { 0.3 }));
-                let mut tx = r.x + m.px(6.0);
+                let hot = self.is_hot(k) || self.is_focus(k);
+                scene.fill_rounded(r, m.px(6.0), if self.is_hot(k) { th.surface_chip.lerp(th.fg, 0.06) } else { th.surface_chip });
+                if self.is_focus(k) {
+                    view_kit::focus_ring(scene, &th, &m, r, m.px(6.0));
+                }
+                let mut tx = r.x + m.px(8.0);
                 if let Some(img) = &a.image {
                     let tr = Rect::new(r.x + m.px(2.0), r.y + m.px(2.0), thumb_w, thumb_w);
                     match &img.thumb {
@@ -854,23 +894,30 @@ impl SidebarView for ChatView {
                         }
                         None => scene.fill_rounded(tr, 2.0, th.fg.fade(0.15)),
                     }
-                    tx = tr.right() + m.px(4.0);
+                    tx = tr.right() + m.px(6.0);
                 }
                 scene.push_clip(Rect::new(tx, r.y, r.right() - m.px(18.0) - tx, r.h));
                 scene.draw_text_line(&l, Point::new(tx, r.y), r.h);
                 scene.pop_clip();
-                icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + (r.h - m.px(12.0)) * 0.5, m.px(12.0), m.px(12.0)), th.icon_fg);
+                // the remove cross: on hover (and keyboard focus)
+                if hot {
+                    icons::draw(scene, Icon::Close, Rect::new(r.right() - m.px(16.0), r.y + (r.h - m.px(12.0)) * 0.5, m.px(12.0), m.px(12.0)), th.fg);
+                }
             }
             iy += att_h;
         }
-        let ta = Rect::new(input_box.x + m.px(2.0), iy, input_box.w - m.px(4.0), ta_h - m.px(4.0));
+        // (the text area draws its text 3 px inside its rect)
+        let ta = Rect::new(input_box.x + bpad, iy - 3.0, input_box.w - bpad * 2.0, ta_h + 6.0);
         self.push(ta, Act::Input);
-        let name = wb.agent.display_name(&sel);
-        self.input.placeholder = if running || pending { format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter") } else { format!("Ask {name} (@ attaches a file)") };
+        // the chat's own agent names it (a resumed chat included)
+        let name = wb.agent.display_name(&chat_agent(wb));
+        self.input.placeholder = if running || pending { format!("Queue a message for {name} (Enter) \u{00b7} Send now: Ctrl+Enter") } else { format!("Message {name} \u{2014} @ to add context, / for commands") };
+        self.painted.placeholder = self.input.placeholder.clone();
         let mut style = view_kit::input_style(&th, &m);
         style.background = Color::TRANSPARENT;
         style.border = Color::TRANSPARENT;
         style.focus_border = Color::TRANSPARENT;
+        style.padding = 0.0;
         self.input.style = style;
         self.input.paint(scene, cx, ta, lh);
         if self.focus.is_none() {
@@ -880,75 +927,150 @@ impl SidebarView for ChatView {
             self.slash.shown.clear();
             self.slash.hits.clear();
         }
-        // toolbar: agent / mode / model pickers, usage, attach, send/stop
-        let ty = input_box.bottom() - tool_h;
-        let mut tx = input_box.x + m.px(4.0);
-        let picker = |s: &mut Self, scene: &mut Scene, cx: &mut Cx, tx: &mut f32, label: String, act: Act| {
-            let l = fit(cx, &format!("{label} \u{25be}"), m.ui_small, th.desc_fg, m.px(130.0));
-            let r = Rect::new(*tx, ty + m.px(4.0), l.width() + m.px(10.0), tool_h - m.px(8.0));
-            let i = s.push(r, act);
-            if s.is_hot(i) {
-                scene.fill_rounded(r, 3.0, th.list_hover_bg.lerp(th.fg, 0.08));
-            }
-            if s.is_focus(i) {
-                scene.border(r, 1.0, 3.0, th.focus_border);
-            }
-            scene.draw_text_line(&l, Point::new(r.x + m.px(5.0), r.y), r.h);
-            *tx = r.right() + m.px(2.0);
-        };
-        picker(self, scene, cx, &mut tx, name.clone(), Act::PickAgent);
-        struct Bar {
-            mode: Option<String>,
-            mode_names: Vec<(String, String)>,
-            model: Option<ferrum_agent::protocol::ConfigOption>,
-            usage: Option<(u64, u64)>,
-        }
-        let sess = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).map(|s| Bar {
-            mode: s.mode.clone(),
-            mode_names: s.mode_names.clone(),
-            model: s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned(),
-            usage: s.usage,
-        });
-        if let Some(s) = &sess {
+        // footer (as in Zed): left `+` (attach) and the context gauge; right,
+        // in order, the permission mode, the agent's other select options (effort and the
+        // like), the model, then Stop / Send. Only what the chat's agent offers through its
+        // bridge is shown: the session's modes and select config options (Ferrum parses no
+        // boolean options yet, so there are no toggles).
+        let ty = input_box.bottom() - bpad - tool_h;
+        let small_y = ty + (tool_h - m.px(22.0)) * 0.5;
+        let left = input_box.x + bpad;
+        let plus = Rect::new(left - m.px(4.0), small_y, m.px(22.0), m.px(22.0));
+        let mut tx = plus.right() + m.px(6.0);
+        // what the session offers: (act, label)
+        let mut drops: Vec<(Act, String)> = Vec::new();
+        if let Some(s) = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)) {
             if let Some(mode) = &s.mode {
-                let mname = ferrum_agent::policy::reveal(&s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone()));
-                picker(self, scene, cx, &mut tx, mname, Act::PickMode);
+                drops.push((Act::PickMode, ferrum_agent::policy::reveal(&s.mode_names.iter().find(|(i, _)| i == mode).map(|(_, n)| n.clone()).unwrap_or_else(|| mode.clone()))));
             }
-            if let Some(o) = &s.model {
+            let is_model = |o: &ferrum_agent::protocol::ConfigOption| o.id == "model" || o.category.as_deref() == Some("model");
+            let is_mode = |o: &ferrum_agent::protocol::ConfigOption| o.id == "mode" || o.category.as_deref() == Some("mode");
+            let label = |o: &ferrum_agent::protocol::ConfigOption| {
                 let cur = o.current.clone().unwrap_or_default();
-                let n = ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur));
-                picker(self, scene, cx, &mut tx, n, Act::PickModel);
+                ferrum_agent::policy::reveal(&o.values.iter().find(|v| v.0 == cur).map(|v| v.1.clone()).unwrap_or(cur))
+            };
+            for o in s.config_options.iter().filter(|o| !is_model(o) && !is_mode(o) && !o.values.is_empty()) {
+                drops.push((Act::PickOption(o.id.clone()), label(o)));
+            }
+            if let Some(o) = s.config_options.iter().find(|o| is_model(o)) {
+                drops.push((Act::PickModel, label(o)));
             }
         }
-        let sb = m.px(24.0);
-        let send = Rect::new(input_box.right() - sb - m.px(4.0), ty + (tool_h - sb) * 0.5, sb, sb);
-        if running || pending {
-            self.icon_act(scene, wb, send, Act::Stop, false, |s, r, c| s.fill_rect(r.inset(r.w * 0.15), c));
-        } else {
-            self.icon_act(scene, wb, send, Act::Send, false, |s, r, c| {
-                let (cx2, cy2) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
-                s.line(Point::new(r.x, r.y), Point::new(r.right(), cy2), 1.5, c);
-                s.line(Point::new(r.x, r.bottom()), Point::new(r.right(), cy2), 1.5, c);
-                s.line(Point::new(r.x, r.y), Point::new(cx2 - r.w * 0.2, cy2), 1.5, c);
-                s.line(Point::new(r.x, r.bottom()), Point::new(cx2 - r.w * 0.2, cy2), 1.5, c);
-            });
+        // right to left: Send, Stop (while a turn runs)
+        let sb = m.px(28.0);
+        let srad = m.px(8.0);
+        let by = ty + (tool_h - sb) * 0.5;
+        let send = Rect::new(input_box.right() - bpad - sb, by, sb, sb);
+        let mut right = send.x - m.px(6.0);
+        let stop = (running || pending).then(|| {
+            let r = Rect::new(right - sb, by, sb, sb);
+            right = r.x - m.px(6.0);
+            r
+        });
+        // the gauge (left, after `+`)
+        let thr = wb.agent.settings.handoff_auto.unwrap_or(90);
+        let gauge = self.meter.map(|(used, size, pct)| {
+            let warn = pct >= thr;
+            let col = if warn { th.state_warning } else { th.desc_fg };
+            let l = shape(cx, &format!("{pct}%"), chip_fs, col);
+            let ring = m.px(14.0);
+            let gr = Rect::new(tx, small_y, ring + m.px(6.0) + l.width() + m.px(8.0), m.px(22.0));
+            tx = gr.right() + m.px(6.0);
+            (used, size, pct, warn, col, l, gr)
+        });
+        // the dropdowns share what is left; the model's label gives way first
+        let shaped: Vec<(Act, String, Arc<ShapedLine>)> = drops
+            .into_iter()
+            .map(|(a, l)| {
+                let t = format!("{l} \u{25be}");
+                let sl = shape(cx, &t, chip_fs, th.desc_fg);
+                (a, t, sl)
+            })
+            .collect();
+        let pad_d = m.px(16.0);
+        let room = (right - tx).max(0.0);
+        let mut widths: Vec<f32> = shaped.iter().map(|(_, _, l)| (l.width() + pad_d).min(m.px(150.0))).collect();
+        let mut over = widths.iter().sum::<f32>() + m.px(2.0) * widths.len().saturating_sub(1) as f32 - room;
+        for w in widths.iter_mut().rev() {
+            if over <= 0.0 {
+                break;
+            }
+            let cut = (*w - m.px(48.0)).max(0.0).min(over);
+            *w -= cut;
+            over -= cut;
         }
-        let at = Rect::new(send.x - sb - m.px(2.0), send.y, sb, sb);
-        self.icon_act(scene, wb, at, Act::Attach, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::OpenFile, r, c));
-        if let Some((used, size)) = sess.as_ref().and_then(|s| s.usage)
-            && size > 0
+        // paint left to right (the keyboard order): +, gauge, dropdowns, Stop, Send
+        self.icon_act(scene, wb, plus, Act::Attach, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
+        self.painted.chips.push((Act::Attach.label(), plus));
+        if let Some((used, size, pct, warn, col, l, gr)) = gauge {
+            let i = self.push(gr, Act::Gauge);
+            if self.is_hot(i) {
+                scene.fill_rounded(gr, m.px(6.0), th.get("toolbar.hoverBackground", th.surface_active));
+            }
+            if self.is_focus(i) {
+                view_kit::focus_ring(scene, &th, &m, gr, m.px(6.0));
+            }
+            let ring = m.px(14.0);
+            let c = Point::new(gr.x + m.px(4.0) + ring * 0.5, gr.y + gr.h * 0.5);
+            draw_gauge(scene, c, ring * 0.5 - m.px(1.0), m.px(2.0), pct, th.get("ferrum.gauge.track", th.sash_hover), col);
+            scene.draw_text_line(&l, Point::new(gr.x + m.px(4.0) + ring + m.px(6.0), gr.y), gr.h);
+            self.painted.gauge = Some((used, size, pct, warn, gr));
+        }
+        let total: f32 = widths.iter().sum::<f32>() + m.px(2.0) * widths.len().saturating_sub(1) as f32;
+        let mut dx = (right - total).max(tx);
+        for ((act, text, l), w) in shaped.into_iter().zip(widths) {
+            if w < m.px(24.0) {
+                continue;
+            }
+            let r = Rect::new(dx, small_y, w, m.px(22.0));
+            let label = act.label();
+            let i = self.push(r, act);
+            let rad = m.px(6.0);
+            if self.is_hot(i) {
+                scene.fill_rounded(r, rad, th.get("toolbar.hoverBackground", th.surface_active));
+            }
+            if self.is_focus(i) {
+                view_kit::focus_ring(scene, &th, &m, r, rad);
+            }
+            scene.push_clip(r);
+            let shown = if l.width() + pad_d > w { fit(cx, &text, chip_fs, th.desc_fg, w - pad_d) } else { l };
+            scene.draw_text_line(&shown, Point::new(r.x + m.px(8.0), r.y), r.h);
+            scene.pop_clip();
+            self.painted.chips.push((label, r));
+            dx = r.right() + m.px(2.0);
+        }
+        if let Some(stop) = stop {
+            let i = self.push(stop, Act::Stop);
+            scene.fill_rounded(stop, srad, if self.is_hot(i) { th.button_secondary_hover_bg } else { th.button_secondary_bg });
+            if self.is_focus(i) {
+                view_kit::focus_ring(scene, &th, &m, stop, srad);
+            }
+            let q = m.px(9.0);
+            scene.fill_rounded(Rect::new((stop.x + (sb - q) * 0.5).round(), (stop.y + (sb - q) * 0.5).round(), q, q), m.px(2.0), th.text_strong);
+            self.painted.stop = Some(stop);
+        }
         {
-            let l = shape(cx, &format!("{}% context", used * 100 / size), m.ui_small, th.desc_fg);
-            if at.x - l.width() - m.px(6.0) > tx {
-                scene.draw_text_line(&l, Point::new(at.x - l.width() - m.px(6.0), ty), tool_h);
+            let can_send = !self.input.text().trim().is_empty();
+            let i = self.push(send, Act::Send);
+            let (bg, fg) = if can_send { (th.accent_mark, th.button_fg) } else { (th.button_secondary_bg, th.icon_subtle) };
+            scene.fill_rounded(send, srad, if self.is_hot(i) && can_send { bg.lerp(th.button_hover_bg, 0.5) } else { bg });
+            if self.is_focus(i) {
+                view_kit::focus_ring(scene, &th, &m, send, srad);
             }
+            // a 14 px up arrow
+            let (ax, a0, a1) = (send.x + sb * 0.5, send.y + (sb - m.px(14.0)) * 0.5, send.y + (sb + m.px(14.0)) * 0.5);
+            let w = m.px(1.8);
+            scene.line(Point::new(ax, a0 + 1.0), Point::new(ax, a1), w, fg);
+            scene.line(Point::new(ax - m.px(5.5), a0 + m.px(6.0)), Point::new(ax, a0 + 0.5), w, fg);
+            scene.line(Point::new(ax + m.px(5.5), a0 + m.px(6.0)), Point::new(ax, a0 + 0.5), w, fg);
+            self.painted.send = Some((send, can_send));
         }
-        let mut bottom = input_box.y - m.px(6.0);
+        let mut bottom = input_box.y - m.px(8.0);
 
         // ---- a handed-off chat: read-only, with its document
         if let Some(h) = wb.agent.current().and_then(|(c, _, s)| super::handoff::handed_off(wb, &c.id, s)) {
             let h_ = m.px(24.0);
-            let row = Rect::new(rect.x + pad * 0.66, bottom - h_, rect.w - pad * 1.33, h_);
+            let row = Rect::new(rect.x + m.px(16.0), bottom - h_, rect.w - m.px(32.0), h_);
             let k = self.push(row, Act::OpenHandoff(h.doc.clone()));
             scene.fill_rounded(row, 3.0, th.badge_bg.fade(if self.is_hot(k) { 0.45 } else { 0.25 }));
             let l = shape(cx, &format!("Handed off at {} \u{2014} open the handoff document (this chat is read-only)", h.at), m.ui_small, th.fg);
@@ -961,30 +1083,30 @@ impl SidebarView for ChatView {
         // ---- run control (while a turn runs)
         if running {
             let caps = super::caps(wb, &sel);
-            let h = m.px(24.0);
-            let row = Rect::new(rect.x + pad * 0.66, bottom - h, rect.w - pad * 1.33, h);
+            let h = m.px(28.0);
+            let row = Rect::new(rect.x + m.px(16.0), bottom - h, rect.w - m.px(32.0), h);
             let mut bx = row.x;
             let paused = wb.agent.rt(&sel).is_some_and(|rt| rt.run_state() != ferrum_agent::runtime::RunState::Running);
-            let bw = |cx: &mut Cx, t: &str| shape(cx, t, m.ui, th.fg).width() + m.px(16.0);
+            let bw = |cx: &mut Cx, t: &str| shape(cx, t, m.ui, th.fg).width() + m.px(28.0);
             let w1 = bw(cx, "Stop");
-            self.button(scene, cx, wb, Rect::new(bx, row.y, w1, h), "Stop", Act::Stop, false, true);
-            bx += w1 + m.px(4.0);
+            self.button(scene, cx, wb, Rect::new(bx, row.y, w1, h), "Stop", Act::Stop, Btn::Secondary, true);
+            bx += w1 + m.px(8.0);
             if caps.gated {
                 if paused {
                     let w2 = bw(cx, "Resume");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Resume", Act::Resume, false, true);
-                    bx += w2 + m.px(4.0);
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Resume", Act::Resume, Btn::Secondary, true);
+                    bx += w2 + m.px(8.0);
                     let w3 = bw(cx, "Step");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w3, h), "Step", Act::Step, false, true);
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w3, h), "Step", Act::Step, Btn::Secondary, true);
                 } else {
                     let w2 = bw(cx, "Pause");
-                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Pause", Act::Pause, false, true);
+                    self.button(scene, cx, wb, Rect::new(bx, row.y, w2, h), "Pause", Act::Pause, Btn::Secondary, true);
                 }
             } else {
-                let l = fit(cx, &format!("{name} does not ask before each action in this mode: only Stop can interrupt it"), m.ui_small, th.desc_fg, row.right() - bx - m.px(4.0));
+                let l = fit(cx, &format!("{name} does not ask before each action in this mode: only Stop can interrupt it"), m.px(12.0), th.desc_fg, row.right() - bx - m.px(4.0));
                 scene.draw_text_line(&l, Point::new(bx + m.px(4.0), row.y), h);
             }
-            bottom = row.y - m.px(4.0);
+            bottom = row.y - m.px(8.0);
         }
 
         // ---- Peek
@@ -995,7 +1117,7 @@ impl SidebarView for ChatView {
             let clh = (code * 1.45).round();
             let rows = p.lines.len().max(1) as f32;
             let h = m.px(22.0) + rows * clh + m.px(8.0);
-            let r = Rect::new(rect.x + pad * 0.66, bottom - h, rect.w - pad * 1.33, h);
+            let r = Rect::new(rect.x + m.px(16.0), bottom - h, rect.w - m.px(32.0), h);
             markdown::frame(scene, r, &th);
             let head = fit(cx, &format!("{} \u{2014} {}", rel(wb, &p.path), format!("{:?}", p.doing).to_lowercase()), m.ui_small, th.desc_fg, r.w - m.px(12.0));
             scene.draw_text_line(&head, Point::new(r.x + m.px(6.0), r.y + m.px(2.0)), m.px(20.0));
@@ -1394,14 +1516,25 @@ impl SidebarView for ChatView {
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
+            return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
+        }
         let (r, a) = self.acts.iter().find(|(r, _)| r.contains(pos))?;
         let t = match a {
-            Act::Hide => wb.tip_with_key("Hide Secondary Side Bar", "workbench.action.toggleAuxiliaryBar"),
+            Act::More => "More Actions...".to_string(),
             Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
             Act::History => wb.tip_with_key("Show Chats...", "workbench.action.chat.history"),
-            Act::Handoff => "Start Fresh with Handoff".to_string(),
-            Act::Follow => "Follow the Agent".to_string(),
-            Act::Review => "Review Changes".to_string(),
+            Act::Follow => "Stop Following the Agent".to_string(),
+            Act::ReviewTab => "Review Changes".to_string(),
+            Act::Gauge => {
+                let (used, size, _) = self.meter?;
+                let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
+                format!("Context used: {} of {} tokens", k(used), k(size))
+            }
+            Act::Send if self.painted.stop.is_some() => "Send (queues while busy)".to_string(),
+            Act::Send => "Send (Enter)".to_string(),
+            Act::Stop => "Stop".to_string(),
+            Act::Attach => "Attach File".to_string(),
             _ => return None,
         };
         Some(crate::tooltip::Target::new(*r, t, crate::tooltip::Place::Below))
@@ -1487,8 +1620,29 @@ impl ChatView {
     fn activate(&mut self, wb: &mut Workbench, cx: &mut Cx, act: Act, clicked: bool) {
         match act {
             Act::NewChat => super::new_chat(wb, cx),
-            Act::Hide => super::hide_chat(wb, cx),
-            Act::Handoff => {
+            Act::More => {
+                // the title actions VS Code shows, in its order: each
+                // entry runs the command the old button ran
+                use crate::menu::MenuEntry;
+                let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
+                let mut entries = vec![MenuEntry::item("Follow Agent", "agent.toggleFollow"), MenuEntry::item("Review Changes", "agent.reviewLastTurn")];
+                if wb.agent.current().is_some() {
+                    entries.push(MenuEntry::with_args("Start Fresh with Handoff", "workbench.action.chat.handoff", json!({})));
+                }
+                entries.push(MenuEntry::item("Hide Chat", "workbench.action.chat.close"));
+                let r = self.painted.more;
+                wb.open_context_menu(Point::new(r.x, r.bottom() + wb.m.px(4.0)), entries);
+                if let Some(menu) = wb.context_menu.as_mut() {
+                    if follow_on {
+                        menu.checked = vec![0];
+                    }
+                    // opened from the keyboard: its first entry is selected
+                    if !clicked {
+                        menu.selected = Some(0);
+                    }
+                }
+            }
+            Act::Gauge => {
                 wb.run_command(cx, "workbench.action.chat.handoff", &serde_json::json!({}));
             }
             Act::OpenHandoff(p) => {
@@ -1496,7 +1650,7 @@ impl ChatView {
             }
             Act::History => show_history(wb, cx),
             Act::Follow => super::follow::toggle(wb, cx),
-            Act::Review | Act::ReviewTab => super::review::open_last(wb, cx),
+            Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
             Act::Send => submit_from_view_inner(self, wb, cx, None, false),
             Act::Queue(k, a) => super::send::act(wb, k, a),
@@ -1506,7 +1660,13 @@ impl ChatView {
             Act::Pause => super::run_control(wb, "pause"),
             Act::Step => super::run_control(wb, "step"),
             Act::Resume => super::run_control(wb, "resume"),
-            Act::PickAgent => pick_agent(wb, cx),
+            Act::PickOption(id) => pick_option(wb, cx, &id),
+            Act::ChooseAgent(id) => {
+                super::choose_agent(wb, cx, &id);
+                // back to the input: the next keys type the message
+                self.focus = None;
+            }
+            Act::CancelChoice => wb.agent.choice = None,
             Act::PickMode => pick_mode(wb, cx),
             Act::PickModel => pick_model(wb, cx),
             Act::Attach => attach_file(wb, cx),
@@ -1577,7 +1737,36 @@ impl ChatView {
             "welcome": welcome.map(|s| s.name()),
             "inputShown": welcome.is_none(),
             "meter": self.meter.map(|(u, s, p)| json!({"used": u, "size": s, "percent": p})),
+            "forge": self.forge_dump(welcome.is_none()),
         });
+    }
+
+    /// dump-state `/chat`: what the Forge chat painted.
+    fn forge_dump(&self, composer: bool) -> Value {
+        let p = &self.painted;
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
+        json!({
+            "header": {
+                "rect": rj(p.header),
+                "tabs": p.tabs.iter().map(|(l, r, on)| json!({"label": l, "rect": rj(*r), "active": on})).collect::<Vec<_>>(),
+                "reviewCount": p.review_count,
+                "more": rj(p.more),
+                "follow": p.follow,
+            },
+            "gauge": p.gauge.map(|(used, size, pct, warn, r)| json!({"pct": pct, "used": used, "size": size, "warning": warn, "rect": rj(r), "tooltip": format!("Context used: {} of {} tokens", k(used), k(size))})),
+            "composer": composer.then(|| json!({
+                "rect": rj(p.composer),
+                "placeholder": p.placeholder,
+                "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
+                "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
+                "stop": p.stop.map(|r| json!({"rect": rj(r)})),
+            })),
+            "pending": p.pending,
+            "choice": p.choice,
+            "queued": p.queued,
+            "cards": self.shown_cards,
+        })
     }
 
     /// The action Enter starts with on a welcome page: focused when the page appears or
@@ -1599,19 +1788,15 @@ impl ChatView {
             Screen::Blocked(super::Unavailable::Restricted) => Some(Act::Trust),
             Screen::Blocked(_) => None,
         };
-        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::Hide | Act::History | Act::Follow | Act::Review | Act::ReviewTab)));
+        let at = want.and_then(|w| self.acts.iter().position(|(_, a)| *a == w)).or_else(|| self.acts.iter().position(|(_, a)| a.focusable() && !matches!(a, Act::NewChat | Act::More | Act::History | Act::Follow | Act::ReviewTab)));
         self.focus_at(at);
     }
 
-    /// A button of the welcome: like every button, with the dialogs' focus ring (2 px,
-    /// outside the button) so the focused primary button is told apart from its fill.
+    /// A button of the welcome (no composer there, so its one primary action may be Rust);
+    /// the focus ring is the 2 px one outside the button, as on every button.
     #[allow(clippy::too_many_arguments)]
     fn welcome_button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, act: Act, primary: bool) {
-        let m = wb.m;
-        self.button(scene, cx, wb, r, label, act, primary, true);
-        if self.is_focus(self.acts.len() - 1) {
-            scene.border(Rect::new(r.x - m.px(3.0), r.y - m.px(3.0), r.w + m.px(6.0), r.h + m.px(6.0)), m.px(2.0), 5.0, wb.theme.focus_border);
-        }
+        self.button(scene, cx, wb, r, label, act, if primary { Btn::Primary } else { Btn::Secondary }, true);
     }
 
     /// A link-styled action (underlined when hot). Returns its width.
@@ -1632,6 +1817,76 @@ impl ChatView {
         l.width()
     }
 
+    /// An agent card (the first-run list and the "Start a chat with..." choice
+    /// 3.11): radius 12, `ferrum.surface.card`, 1 px panel border; the focused or selected
+    /// card a 1 px focus outline; the agent's square, its name and state, a status pill.
+    #[allow(clippy::too_many_arguments)]
+    fn agent_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rr: Rect, row: &super::welcome::Row, act: Act, selected: bool) {
+        use super::welcome::RowState;
+        let th = &wb.theme;
+        let m = wb.m;
+        let rh = rr.h;
+        let rad = m.px(12.0);
+        let i = self.push(rr, act);
+        let hot = self.is_hot(i);
+        scene.fill_rounded(rr, rad, if hot { th.tab_hover_bg } else { th.surface_card });
+        scene.border(rr, 1.0, rad, if self.is_focus(i) || selected { th.focus_border } else if hot { th.popup_border } else { th.panel_outline });
+        let (col, bg) = match row.state {
+            RowState::Ready => (th.state_success, th.tag_success_bg),
+            RowState::SignInNeeded | RowState::NotUsable(_) => (th.state_warning, th.tag_warning_bg),
+            RowState::NotInstalled | RowState::Checking => (th.desc_fg, th.surface_chip),
+        };
+        let av = m.px(18.0);
+        scene.fill_rounded(Rect::new(rr.x + m.px(14.0), rr.y + (rh - av) * 0.5, av, av), m.px(6.0), if matches!(row.state, RowState::Ready) { th.participants[3] } else { th.button_secondary_bg });
+        let pl = cx.text().shape(&row.shown, crate::workbench::UI_MEDIUM, m.px(11.0), col);
+        let ph = m.px(20.0);
+        let pr = Rect::new(rr.right() - pl.width() - m.px(30.0), rr.y + (rh - ph) * 0.5, pl.width() + m.px(16.0), ph);
+        scene.fill_rounded(pr, ph * 0.5, bg);
+        scene.draw_text_line(&pl, Point::new(pr.x + m.px(8.0), pr.y), pr.h);
+        let tx = rr.x + m.px(14.0) + av + m.px(10.0);
+        let tw = pr.x - tx - m.px(10.0);
+        let nl = view_kit::ellipsize(cx, &row.name, crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
+        let two = rh >= m.px(56.0);
+        scene.draw_text_line(&nl, Point::new(tx, if two { rr.y + m.px(11.0) } else { rr.y }), if two { m.px(20.0) } else { rh });
+        if two {
+            let dl = fit(cx, &row.state.detail(), m.px(12.0), th.desc_fg, tw);
+            scene.draw_text_line(&dl, Point::new(tx, rr.y + m.px(31.0)), m.px(18.0));
+        }
+    }
+
+    /// The inline agent choice: "Start a chat with..." (a new chat; the composer stays and
+    /// sends to the selected card) or "Continue the handoff with..." (the document goes to
+    /// the one picked). Only the agents that can start now. Returns the height used.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_choice(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, purpose: &super::ChoicePurpose) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let handoff = *purpose == super::ChoicePurpose::Handoff;
+        let mut y = at.y;
+        let head = if handoff { "Continue the handoff with\u{2026}" } else { "Start a chat with\u{2026}" };
+        let l = cx.text().shape(head, if handoff { crate::workbench::UI_SEMIBOLD } else { FontId::UI }, if handoff { m.px(16.0) } else { m.px(12.0) }, if handoff { th.text_strong } else { th.desc_fg });
+        scene.draw_text_line(&l, Point::new(at.x, y), m.px(22.0));
+        y += m.px(28.0);
+        let pre = if handoff { wb.agent.last_choice.clone() } else { Some(wb.agent.selected.clone()) };
+        let avail = super::available_agents(wb);
+        let mut cards = Vec::new();
+        for row in super::welcome::rows(wb).into_iter().filter(|r| avail.contains(&r.id)) {
+            let rr = Rect::new(at.x, y, w, m.px(44.0));
+            let sel = pre.as_deref() == Some(row.id.as_str());
+            self.agent_card(wb, scene, cx, rr, &row, Act::ChooseAgent(row.id.clone()), sel);
+            cards.push(json!({"id": row.id, "rect": [rr.x, rr.y, rr.w, rr.h], "selected": sel}));
+            y += rr.h + m.px(8.0);
+        }
+        if handoff {
+            y += m.px(4.0);
+            let w2 = self.link(scene, cx, wb, Point::new(at.x, y), "Not Now", Act::CancelChoice);
+            let _ = w2;
+            y += m.px(24.0);
+        }
+        self.painted.choice = Some(json!({"purpose": if handoff { "handoff" } else { "newChat" }, "cards": cards}));
+        y - at.y + m.px(8.0)
+    }
+
     /// The first-run flow (`welcome.rs`): a short title, one sentence, and the agents with
     /// their state; or the step of one agent (its own sign-in, how to install it, why it
     /// cannot be used here); or why agents cannot run in this window.
@@ -1639,18 +1894,20 @@ impl ChatView {
         use super::welcome::{RowState, Screen};
         let th = &wb.theme;
         let m = wb.m;
-        let pad = m.px(20.0);
+        let pad = m.px(16.0);
         let x = r.x + pad;
         let w = (r.w - pad * 2.0).max(m.px(120.0));
         let mut y = r.y + m.px(22.0);
-        let green = th.state_success;
+        // `ui.heading`: 16 / 22, 600, `ferrum.text.strong`
         let title = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str| {
-            for line in crate::modal::wrap_detail(text, w, |t| shape_bold(cx, t, m.ui + 3.0, th.fg).width()) {
-                let l = shape_bold(cx, &line, m.ui + 3.0, th.fg);
-                scene.draw_text_line(&l, Point::new(x, *y), m.px(26.0));
-                *y += m.px(26.0);
+            let hs = m.px(16.0);
+            let semi = crate::workbench::UI_SEMIBOLD;
+            for line in crate::modal::wrap_detail(text, w, |t| cx.text().shape(t, semi, hs, th.text_strong).width()) {
+                let l = cx.text().shape(&line, semi, hs, th.text_strong);
+                scene.draw_text_line(&l, Point::new(x, *y), m.px(22.0));
+                *y += m.px(22.0);
             }
-            *y += m.px(6.0);
+            *y += m.px(8.0);
         };
         let para = |cx: &mut Cx, scene: &mut Scene, y: &mut f32, text: &str, fg: Color| {
             let st = markdown::Style { th, m: &m, fg, default_lang: None };
@@ -1680,32 +1937,13 @@ impl ChatView {
                 title(cx, scene, &mut y, "Choose an agent");
                 para(cx, scene, &mut y, "Ferrum works with the coding agent you already use. Pick one to start chatting.", th.desc_fg);
                 y += m.px(2.0);
-                let rh = m.px(52.0);
                 for row in super::welcome::rows(wb) {
-                    let rr = Rect::new(x, y, w, rh);
-                    let i = self.push(rr, Act::Agent(row.id.clone()));
-                    let hot = self.is_hot(i);
-                    scene.fill_rounded(rr, 4.0, if hot { th.list_hover_bg.lerp(th.fg, 0.04) } else { th.input_bg.lerp(th.sidebar_bg, 0.5) });
-                    scene.border(rr, 1.0, 4.0, if self.is_focus(i) { th.focus_border } else { th.widget_border });
-                    let (col, strong) = match row.state {
-                        RowState::Ready => (green, true),
-                        RowState::SignInNeeded | RowState::NotUsable(_) => (th.warning_icon, true),
-                        RowState::NotInstalled | RowState::Checking => (th.desc_fg, false),
-                    };
-                    let pl = shape(cx, &row.shown, m.ui_small, col);
-                    let pr = Rect::new(rr.right() - pl.width() - m.px(26.0), rr.y + (rh - m.px(20.0)) * 0.5, pl.width() + m.px(14.0), m.px(20.0));
-                    scene.fill_rounded(pr, 10.0, col.fade(if strong { 0.16 } else { 0.10 }));
-                    scene.draw_text_line(&pl, Point::new(pr.x + m.px(7.0), pr.y), pr.h);
-                    let tw = pr.x - rr.x - m.px(24.0);
-                    let nl = fit(cx, &row.name, m.ui, th.fg, tw);
-                    let nl = if nl.width() <= tw { shape_bold(cx, &row.name, m.ui, th.fg) } else { nl };
-                    scene.draw_text_line(&nl, Point::new(rr.x + m.px(12.0), rr.y + m.px(7.0)), m.px(20.0));
-                    let dl = fit(cx, &row.state.detail(), m.ui_small, th.desc_fg, tw);
-                    scene.draw_text_line(&dl, Point::new(rr.x + m.px(12.0), rr.y + m.px(27.0)), m.px(18.0));
-                    y += rh + m.px(8.0);
+                    let rr = Rect::new(x, y, w, m.px(60.0));
+                    self.agent_card(wb, scene, cx, rr, &row, Act::Agent(row.id.clone()), false);
+                    y += rr.h + m.px(8.0);
                 }
                 y += m.px(6.0);
-                para(cx, scene, &mut y, "You can switch agents later with the agent picker under the message box.", th.desc_fg);
+                para(cx, scene, &mut y, "Each chat keeps its agent: New Chat (+) lets you pick another.", th.desc_fg);
             }
             Screen::SignIn(id) => {
                 let name = wb.agent.display_name(id);
@@ -1741,8 +1979,8 @@ impl ChatView {
                         let lines = crate::modal::wrap_detail(setup.install_command, w - m.px(20.0), |t| cx.text().shape(t, FontId::MONO, code, th.fg).width());
                         let lh = m.px(20.0);
                         let box_r = Rect::new(x, y, w, lh * lines.len().max(1) as f32 + m.px(14.0));
-                        scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.05)));
-                        scene.border(box_r, 1.0, 3.0, th.widget_border.fade(0.6));
+                        scene.fill_rounded(box_r, m.px(8.0), th.editor_bg);
+                        scene.border(box_r, 1.0, m.px(8.0), th.panel_divider);
                         for (k, l) in lines.iter().enumerate() {
                             let sl = cx.text().shape(l, FontId::MONO, code, th.fg);
                             scene.draw_text_line(&sl, Point::new(box_r.x + m.px(10.0), box_r.y + m.px(7.0) + lh * k as f32), lh);
@@ -1814,83 +2052,112 @@ impl ChatView {
         m.px(8.0) + lay.height + m.px(20.0) + m.px(10.0)
     }
 
-    /// The message that is on its way (not with the agent yet), with what it waits for.
-    /// Returns the height used.
+    /// The message that is on its way (not with the agent yet): the user's bubble, faded,
+    /// and what it waits for. Returns the height used.
     #[allow(clippy::too_many_arguments)]
     fn paint_pending(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
         let sel = wb.agent.selected.clone();
         let Some((text, phase)) = wb.agent.send.pending_for(&sel).map(|(t, p)| (t.to_string(), p)) else { return 0.0 };
+        let max = (w * 0.8).round();
         let st = markdown::Style { th, m: &m, fg: th.fg.fade(0.75), default_lang: None };
-        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w - m.px(16.0));
-        let h = m.px(32.0) + lay.height + m.px(12.0) + m.px(24.0);
+        let lay = markdown::layout(cx, &markdown::plain(&text), &st, max - m.px(28.0));
+        let bh = lay.height + m.px(20.0);
+        let h = bh + m.px(6.0) + m.px(20.0) + m.px(16.0);
         if paint {
-            let hl = shape_bold(cx, "You", m.ui, th.fg.fade(0.75));
-            scene.draw_text_line(&hl, Point::new(at.x, at.y + m.px(8.0)), m.px(22.0));
-            let bubble = Rect::new(at.x, at.y + m.px(32.0), w, lay.height + m.px(12.0));
-            scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.5));
-            scene.border(bubble, 1.0, 4.0, th.widget_border.fade(0.7));
-            markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
-            let name = wb.agent.display_name(&sel);
-            let what = match phase {
-                super::send::Phase::Gating => "Checking this folder's configuration\u{2026}".to_string(),
-                super::send::Phase::Starting => format!("Starting {name}\u{2026}"),
-                _ => "Sending\u{2026}".to_string(),
-            };
-            status_glyph(scene, Rect::new(at.x, bubble.bottom() + m.px(6.0), m.px(14.0), m.px(14.0)), Status::Running, th);
-            let l = fit(cx, &what, m.ui_small + 1.0, th.desc_fg, w - m.px(20.0));
-            scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), bubble.bottom() + m.px(2.0)), m.px(22.0));
+            let bw = (lay.width + m.px(28.0)).ceil().clamp(m.px(40.0), max);
+            let bubble = Rect::new(at.x + w - bw, at.y, bw, bh);
+            let r14 = m.px(14.0);
+            let fill = th.surface_chip.lerp(th.sidebar_bg, 0.4);
+            scene.fill_rounded(bubble, r14, fill);
+            scene.fill_rounded(Rect::new(bubble.right() - r14, bubble.bottom() - r14, r14, r14), m.px(4.0), fill);
+            markdown::paint(scene, &lay, Point::new(bubble.x + m.px(14.0), bubble.y + m.px(10.0)), 0.0, clip);
+            let _ = phase;
+            let what = pending_status(wb).unwrap_or_default();
+            self.painted.pending = Some(what.clone());
+            let l = fit(cx, &what, m.px(12.0), th.desc_fg, w - m.px(20.0));
+            let lx = at.x + w - l.width();
+            status_glyph(scene, Rect::new(lx - m.px(18.0), bubble.bottom() + m.px(9.0), m.px(14.0), m.px(14.0)), Status::Running, th);
+            scene.draw_text_line(&l, Point::new(lx, bubble.bottom() + m.px(6.0)), m.px(20.0));
         }
         h
     }
 
-    /// A queued message: "Queued — sends when <agent> finishes" (or why it waits), its text,
-    /// and Edit / Remove / Send Now (Send when it waits for the user). Returns the height.
+    /// A queued message: radius 10, a 1 px solid border, padding 10
+    /// 12: the "Queued" tag, the text on one line (all of it in the tooltip), and Edit /
+    /// Send Now (Send when it waits for the user) / Remove as icons. Why it waits, when it
+    /// does, on a second line. Several stack 6 px apart. Returns the height.
     #[allow(clippy::too_many_arguments)]
-    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, clip: Rect, paint: bool, key: u64) -> f32 {
+    fn paint_queued(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, at: Point, w: f32, _clip: Rect, paint: bool, key: u64) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
         let Some(q) = wb.agent.send.queued.iter().find(|q| q.key == key).cloned() else { return 0.0 };
         let name = wb.agent.display_name(&q.agent);
-        let n = q.attachments.len();
-        let text = if n == 0 { q.text.clone() } else { format!("{}\n\n+ {n} attachment{}", q.text, if n == 1 { "" } else { "s" }) };
-        let st = markdown::Style { th, m: &m, fg: th.fg.fade(0.7), default_lang: None };
-        let lay = markdown::layout(cx, &markdown::plain(&text), &st, w - m.px(16.0));
-        let bh = m.px(26.0);
-        let h = m.px(28.0) + lay.height + m.px(12.0) + m.px(6.0) + bh + m.px(10.0);
-        if !paint {
-            return h;
-        }
-        let head = if q.steering {
-            format!("Sending into {name}'s running turn\u{2026}")
+        let note = if q.steering {
+            Some(format!("Sending into {name}'s running turn\u{2026}"))
         } else if q.after_stop {
-            "Sends right after the stop".to_string()
-        } else if let Some(p) = &q.paused {
-            p.clone()
+            Some("Sends right after the stop".to_string())
         } else {
-            format!("Queued \u{2014} sends when {name} finishes")
+            q.paused.clone()
         };
-        let gl = if q.paused.is_some() && !q.after_stop { Status::Cancelled } else { Status::Pending };
-        status_glyph(scene, Rect::new(at.x, at.y + m.px(8.0), m.px(14.0), m.px(14.0)), gl, th);
-        let l = fit(cx, &head, m.ui_small + 1.0, if q.paused.is_some() { th.fg } else { th.desc_fg }, w - m.px(20.0));
-        scene.draw_text_line(&l, Point::new(at.x + m.px(20.0), at.y + m.px(4.0)), m.px(22.0));
-        let bubble = Rect::new(at.x, at.y + m.px(28.0), w, lay.height + m.px(12.0));
-        scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.5));
-        scene.border(bubble, 1.0, 4.0, th.widget_border.fade(0.5));
-        markdown::paint(scene, &lay, Point::new(bubble.x + m.px(8.0), bubble.y + m.px(6.0)), 0.0, clip);
-        let mut bx = at.x;
-        let by = bubble.bottom() + m.px(6.0);
-        use super::send::QueueAction as Q;
-        let send = if q.paused.is_some() && !q.after_stop { ("Send", Q::Send) } else { ("Send Now", Q::SendNow) };
-        for (label, a) in [("Edit", Q::Edit), ("Remove", Q::Remove), send] {
-            let bw = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
-            self.button(scene, cx, wb, Rect::new(bx, by, bw, bh), label, Act::Queue(key, a), false, !q.steering);
-            bx += bw + m.px(6.0);
+        let row_h = m.px(40.0);
+        let h = row_h + if note.is_some() { m.px(18.0) } else { 0.0 };
+        if !paint {
+            return h + m.px(6.0);
         }
-        h
+        let tag = if q.steering {
+            "Sending"
+        } else if q.after_stop {
+            "After stop"
+        } else if q.paused.is_some() {
+            "Waiting"
+        } else {
+            "Queued"
+        };
+        let r = Rect::new(at.x, at.y, w, h);
+        let rad = m.px(10.0);
+        scene.border(r, 1.0, rad, th.get("ferrum.queued.border", th.sash_hover));
+        // the tag
+        let tl = cx.text().shape(tag, crate::workbench::UI_MEDIUM, m.px(11.0), th.desc_fg);
+        let tr = Rect::new(r.x + m.px(12.0), r.y + (row_h - m.px(16.0)) * 0.5, tl.width() + m.px(12.0), m.px(16.0));
+        scene.fill_rounded(tr, m.px(4.0), th.surface_chip);
+        scene.draw_text_line(&tl, Point::new(tr.x + m.px(6.0), tr.y), tr.h);
+        // the actions, right to left: Remove, Send Now (Send), Edit
+        use super::send::QueueAction as Q;
+        let b = m.px(22.0);
+        let by = r.y + (row_h - b) * 0.5;
+        let rm = Rect::new(r.right() - m.px(8.0) - b, by, b, b);
+        let sn = Rect::new(rm.x - m.px(2.0) - b, by, b, b);
+        let ed = Rect::new(sn.x - m.px(2.0) - b, by, b, b);
+        // the text: one line, ellipsis
+        let n = q.attachments.len();
+        let first = q.text.lines().next().unwrap_or("").to_string();
+        let shown = if n == 0 { first } else { format!("{first} + {n} attachment{}", if n == 1 { "" } else { "s" }) };
+        let tx = tr.right() + m.px(10.0);
+        let l = fit(cx, &shown, m.ui, th.sidebar_fg, (ed.x - m.px(8.0) - tx).max(m.px(20.0)));
+        let text_r = Rect::new(tx, r.y, l.width(), row_h);
+        scene.draw_text_line(&l, Point::new(tx, r.y), row_h);
+        self.queued_tips.push((text_r, q.text.clone()));
+        let send = if q.paused.is_some() && !q.after_stop { Q::Send } else { Q::SendNow };
+        let dim = q.steering;
+        self.icon_act(scene, wb, ed, Act::Queue(key, Q::Edit), false, |s, r, c| super::follow::draw_pencil(s, r, if dim { c.fade(0.5) } else { c }));
+        self.icon_act(scene, wb, sn, Act::Queue(key, send), false, |s, r, c| {
+            let c = if dim { c.fade(0.5) } else { c };
+            let (ax, top, bot) = (r.x + r.w * 0.5, r.y + r.h * 0.05, r.bottom() - r.h * 0.05);
+            s.line(Point::new(ax, top + 1.0), Point::new(ax, bot), 1.5, c);
+            s.line(Point::new(ax - r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
+            s.line(Point::new(ax + r.w * 0.38, top + r.h * 0.4), Point::new(ax, top + 0.5), 1.5, c);
+        });
+        self.icon_act(scene, wb, rm, Act::Queue(key, Q::Remove), false, |s, r, c| icons::draw(s, Icon::Close, r, if dim { c.fade(0.5) } else { c }));
+        if let Some(n) = &note {
+            let l = fit(cx, n, m.px(12.0), if q.paused.is_some() { th.fg } else { th.desc_fg }, r.w - m.px(24.0));
+            scene.draw_text_line(&l, Point::new(r.x + m.px(12.0), r.y + row_h - m.px(8.0)), m.px(18.0));
+        }
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        self.painted.queued.push(json!({"key": key, "tag": tag, "text": q.text, "note": note, "rect": rj(r), "edit": rj(ed), "send": rj(sn), "remove": rj(rm)}));
+        h + m.px(6.0)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn paint_activity(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, bottom: f32, turn: TurnId, _now: Duration) -> f32 {
         let th = &wb.theme;
@@ -1923,7 +2190,7 @@ impl ChatView {
         icons::draw(scene, if self.activity_open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(head.x + m.px(4.0), head.y + m.px(4.0), m.px(16.0), m.px(16.0)), th.icon_fg);
         let observed = entries.iter().filter(|e| e.provenance != Provenance::Claimed).count();
         let flags = audit.flags.len() + audit.notes.len();
-        let label = format!("ACTIVITY  {} steps \u{00b7} {observed} observed{}", entries.len(), if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
+        let label = format!("Activity  {} steps \u{00b7} {observed} observed{}", entries.len(), if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
         let l = fit(cx, &label, m.ui_small, th.sidebar_title_fg, head.w - m.px(30.0));
         scene.draw_text_line(&l, Point::new(head.x + m.px(22.0), head.y), head.h);
         if !self.activity_open {
@@ -1987,11 +2254,14 @@ impl ChatView {
     fn paint_transcript(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, tr: Rect, now: Duration) {
         let th = wb.theme.clone();
         let m = wb.m;
-        let pad = m.px(14.0);
+        let pad = m.px(16.0);
         let gap = m.px(6.0);
+        let item_gap = m.px(16.0);
         let cw = tr.w - pad * 2.0;
+        // the user's bubble: at most 75 % of the transcript's width
+        let bubble_max = (tr.w * 0.75).round().min(cw);
         let sel = wb.agent.selected.clone();
-        let name = wb.agent.display_name(&sel);
+        let name = wb.agent.display_name(&chat_agent(wb));
         // the live chat, else a past chat opened from the history (not running yet: it
         // resumes with the next message)
         let shown = wb.agent.current().map(|(_, rt, sid)| (Some(rt), sid.to_string())).or_else(|| super::history::restored_for(wb, &sel).map(|r| (None, r.id.clone())));
@@ -1999,7 +2269,21 @@ impl ChatView {
             super::history::maybe_reopen(wb);
             // no chat yet (the agent starts with the first message): the introduction, the
             // message on its way, and what happened to earlier attempts
-            let mut y = tr.y + m.px(4.0);
+            let mut y = tr.y + m.px(18.0);
+            // the empty chat: the agent's square and an invitation above the introduction
+            {
+                let av = m.px(18.0);
+                scene.fill_rounded(Rect::new(tr.x + pad, y + m.px(2.0), av, av), m.px(6.0), th.participants[3]);
+                let l = fit(cx, &format!("Ask {name} anything"), m.px(16.0), th.text_strong, cw - av - m.px(10.0));
+                let l = if l.width() < cw - av - m.px(10.0) { cx.text().shape(&format!("Ask {name} anything"), crate::workbench::UI_SEMIBOLD, m.px(16.0), th.text_strong) } else { l };
+                scene.draw_text_line(&l, Point::new(tr.x + pad + av + m.px(10.0), y), m.px(22.0));
+                y += m.px(26.0);
+            }
+            if let Some(purpose) = wb.agent.choice.clone().filter(|p| *p == super::ChoicePurpose::NewChat)
+                && super::available_agents(wb).len() > 1
+            {
+                y += self.paint_choice(wb, scene, cx, Point::new(tr.x + pad, y), cw, &purpose);
+            }
             y += self.paint_intro(wb, scene, cx, Point::new(tr.x + pad, y), cw, tr, true);
             let extras = wb.agent.extras.get(&super::extras_key(&sel, &format!("~{sel}"))).cloned().unwrap_or_default();
             // the newest few (older attempts scroll out of this short list)
@@ -2122,16 +2406,16 @@ impl ChatView {
                 Row::Item(i) => match &sess.transcript[*i] {
                     TranscriptItem::User(t) => {
                         prev_agent = false;
-                        let l = self.md(cx, wb, (sid.clone(), *i), t, cw - m.px(16.0), th.fg, true);
+                        let l = self.md(cx, wb, (sid.clone(), *i), t, bubble_max - m.px(28.0), th.fg, true);
                         laid.insert(ri, l.clone());
-                        Self::md_height(&l, gap, code_pad) + m.px(46.0)
+                        Self::md_height(&l, gap, code_pad) + m.px(20.0) + item_gap
                     }
                     TranscriptItem::Agent { text, .. } => {
-                        let l = self.md(cx, wb, (sid.clone(), *i), text, cw, th.fg, false);
+                        let l = self.md(cx, wb, (sid.clone(), *i), text, cw, th.editor_fg, false);
                         laid.insert(ri, l.clone());
-                        let head = if prev_agent { 0.0 } else { header_for.insert(ri); m.px(26.0) };
+                        let head = if prev_agent { 0.0 } else { header_for.insert(ri); m.px(28.0) };
                         prev_agent = true;
-                        Self::md_height(&l, gap, code_pad) + head + gap
+                        Self::md_height(&l, gap, code_pad) + head + m.px(10.0)
                     }
                     TranscriptItem::Thought { text, .. } => {
                         if self.expanded_thoughts.contains(i) {
@@ -2145,7 +2429,7 @@ impl ChatView {
                     TranscriptItem::Tool(id) => {
                         let mut h = m.px(24.0);
                         if self.expanded_tools.contains(id) {
-                            h += tool_detail_lines(sess.tool_calls.get(id)).len().min(24) as f32 * m.px(17.0) + m.px(8.0);
+                            h += tool_detail_lines(sess.tool_calls.get(id)).len().min(24) as f32 * m.px(18.0) + m.px(20.0);
                         }
                         h
                     }
@@ -2168,7 +2452,7 @@ impl ChatView {
             };
             heights.push(h);
         }
-        let total: f32 = heights.iter().sum::<f32>() + m.px(12.0);
+        let total: f32 = heights.iter().sum::<f32>() + m.px(36.0);
         self.content_h = total;
         // How much of the session's text is not laid out yet (measurements, dump-state).
         let behind: usize = sess
@@ -2190,7 +2474,7 @@ impl ChatView {
             self.scroll = max;
         }
         self.scroll = self.scroll.clamp(0.0, max);
-        let mut y = tr.y + m.px(4.0) - self.scroll;
+        let mut y = tr.y + m.px(18.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
         let mut newly_shown: Vec<CardId> = Vec::new();
@@ -2235,22 +2519,28 @@ impl ChatView {
                     }
                     Row::Item(i) => match &sess.transcript[*i] {
                         TranscriptItem::User(_) => {
-                            let hl = shape_bold(cx, "You", m.ui, th.fg);
-                            scene.draw_text_line(&hl, Point::new(x, y + m.px(8.0)), m.px(22.0));
-                            let bubble = Rect::new(x, y + m.px(32.0), cw, h - m.px(38.0));
-                            scene.fill_rounded(bubble, 4.0, th.input_bg.lerp(th.sidebar_bg, 0.3));
+                            // right-aligned, radius 14 14 4 14, `ferrum.surface.chip`
                             if let Some(l) = laid.get(&ri) {
-                                Self::paint_md(scene, wb, l, x + m.px(8.0), bubble.y + m.px(6.0), cw - m.px(16.0), gap, code_pad, tr);
+                                let tw = l.blocks().map(|(b, _)| b.width).fold(0.0f32, f32::max);
+                                let bw = (tw + m.px(28.0)).ceil().clamp(m.px(40.0), bubble_max);
+                                let bubble = Rect::new(x + cw - bw, y, bw, h - item_gap);
+                                let r14 = m.px(14.0);
+                                scene.fill_rounded(bubble, r14, th.surface_chip);
+                                scene.fill_rounded(Rect::new(bubble.right() - r14, bubble.bottom() - r14, r14, r14), m.px(4.0), th.surface_chip);
+                                Self::paint_md(scene, wb, l, bubble.x + m.px(14.0), bubble.y + m.px(10.0), bw - m.px(28.0), gap, code_pad, tr);
                             }
                         }
                         TranscriptItem::Agent { text, .. } => {
                             let mut yy = y;
                             if header_for.contains(&ri) {
-                                let hl = shape_bold(cx, &name, m.ui, th.fg);
-                                scene.draw_text_line(&hl, Point::new(x, yy + m.px(2.0)), m.px(22.0));
-                                let cr = Rect::new(tr.right() - pad - m.px(20.0), yy + m.px(3.0), m.px(18.0), m.px(18.0));
+                                // an 18 px square in the agent's colour (Brass), its name
+                                let av = m.px(18.0);
+                                scene.fill_rounded(Rect::new(x, yy, av, av), m.px(6.0), th.participants[3]);
+                                let hl = shape(cx, &name, m.px(12.0), th.desc_fg);
+                                scene.draw_text_line(&hl, Point::new(x + av + m.px(8.0), yy), av);
+                                let cr = Rect::new(tr.right() - pad - m.px(22.0), yy - m.px(2.0), m.px(22.0), m.px(22.0));
                                 self.icon_act(scene, wb, cr, Act::Copy(text.clone()), false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::OpenFile, r, c));
-                                yy += m.px(26.0);
+                                yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {
                                 Self::paint_md(scene, wb, l, x, yy, cw, gap, code_pad, tr);
@@ -2390,45 +2680,71 @@ impl ChatView {
         }
     }
 
+    /// A tool row: `ui.label` muted text: the status glyph (✓ Moss, ✕
+    /// Clay, a static Brass dot while running), the title, its location as a link, then the
+    /// diff totals `+2` Moss `−3` Clay. Enter / click expands the details.
     fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: &ferrum_agent::protocol::ToolCallFields) {
         let th = &wb.theme;
         let m = wb.m;
-        let row = Rect::new(r.x, r.y, r.w, m.px(22.0));
+        let fs = m.px(12.0);
+        let row = Rect::new(r.x, r.y, r.w, m.px(24.0));
         let k = self.push(row, Act::ToggleTool(id.to_string()));
         if self.is_hot(k) {
-            scene.fill_rounded(row, 3.0, th.list_hover_bg);
+            scene.fill_rounded(row, m.px(6.0), th.list_hover_bg);
         }
         if self.is_focus(k) {
-            scene.border(row, 1.0, 3.0, th.focus_border);
+            scene.border(row, 1.0, m.px(6.0), th.focus_border);
         }
         let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
-        kind_glyph(scene, Rect::new(row.x + m.px(2.0), row.y + m.px(4.0), m.px(14.0), m.px(14.0)), tc.kind.as_ref(), th.icon_fg);
+        status_glyph(scene, Rect::new(row.x + m.px(2.0), row.y + m.px(5.0), m.px(14.0), m.px(14.0)), s, th);
         let title = ferrum_agent::policy::reveal(tc.title.as_deref().unwrap_or("Tool"));
         let loc = tc.locations.as_ref().and_then(|l| l.first()).cloned();
         let loc_text = loc.as_ref().map(|l| format!("{}{}", rel(wb, &l.path), l.line.map(|n| format!(":{n}")).unwrap_or_default()));
-        let status_w = m.px(18.0);
-        let avail = row.w - m.px(22.0) - status_w;
-        let lw = loc_text.as_ref().map(|t| shape(cx, t, m.ui_small, th.desc_fg).width().min(avail * 0.45)).unwrap_or(0.0);
-        let tl = fit(cx, &title, m.ui_small + 1.0, th.fg, avail - lw - m.px(8.0));
-        scene.draw_text_line(&tl, Point::new(row.x + m.px(22.0), row.y), row.h);
+        // the diff totals of the call's own diff content
+        let (mut add, mut del) = (0usize, 0usize);
+        for c in tc.content.iter().flatten() {
+            if let ToolContent::Diff { old_text, new_text, .. } = c {
+                for (_, k) in diff_lines(old_text.as_deref().unwrap_or(""), new_text, 2000) {
+                    match k {
+                        '+' => add += 1,
+                        '-' => del += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let totals: Vec<Arc<ShapedLine>> = if add + del > 0 { vec![shape(cx, &format!("+{add}"), fs, th.state_success), shape(cx, &format!("\u{2212}{del}"), fs, th.state_danger)] } else { Vec::new() };
+        let totals_w: f32 = totals.iter().map(|l| l.width() + m.px(6.0)).sum();
+        let tx = row.x + m.px(22.0);
+        let avail = (row.right() - tx - totals_w - m.px(4.0)).max(m.px(20.0));
+        let lw = loc_text.as_ref().map(|t| shape(cx, t, fs, th.link_fg).width().min(avail * 0.45)).unwrap_or(0.0);
+        let tl = fit(cx, &title, fs, th.desc_fg, avail - lw - m.px(6.0));
+        scene.draw_text_line(&tl, Point::new(tx, row.y), row.h);
+        let mut ex = tx + tl.width() + m.px(6.0);
         let loc = loc.filter(|l| self.link_allowed(wb, &l.path));
         if let (Some(t), Some(l)) = (loc_text, loc) {
             let link_c = th.link_fg;
-            let ll = fit(cx, &t, m.ui_small, link_c, lw);
-            let lr = Rect::new(row.x + m.px(26.0) + tl.width(), row.y, ll.width(), row.h);
+            let ll = fit(cx, &t, fs, link_c, lw);
+            let lr = Rect::new(ex, row.y, ll.width(), row.h);
             let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));
             if self.is_hot(kk) || self.is_focus(kk) {
                 scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(5.0), lr.w, 1.0), link_c);
             }
             scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+            ex = lr.right() + m.px(6.0);
         }
-        status_glyph(scene, Rect::new(row.right() - status_w, row.y + m.px(4.0), m.px(14.0), m.px(14.0)), s, th);
+        for l in &totals {
+            scene.draw_text_line(l, Point::new(ex, row.y), row.h);
+            ex += l.width() + m.px(6.0);
+        }
         if self.expanded_tools.contains(id) {
             let lines = tool_detail_lines(Some(tc));
-            let code = (m.editor_font - 1.5).max(8.0);
-            let mut y = row.bottom() + m.px(4.0);
-            let box_r = Rect::new(r.x + m.px(20.0), row.bottom() + m.px(2.0), r.w - m.px(20.0), r.h - row.h - m.px(4.0));
-            scene.fill_rounded(box_r, 3.0, th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+            let code = m.px(12.0);
+            let lh = m.px(18.0);
+            let box_r = Rect::new(r.x + m.px(20.0), row.bottom() + m.px(4.0), r.w - m.px(20.0), r.h - row.h - m.px(8.0));
+            scene.fill_rounded(box_r, m.px(8.0), th.editor_bg);
+            scene.push_clip(box_r);
+            let mut y = box_r.y + m.px(6.0);
             for (t, kind) in lines.iter().take(24) {
                 let (bg, fg) = match kind {
                     '+' => (th.git_added.fade(0.18), th.editor_fg),
@@ -2437,17 +2753,21 @@ impl ChatView {
                     _ => (Color::TRANSPARENT, th.editor_fg),
                 };
                 if bg.a > 0.0 {
-                    scene.fill_rect(Rect::new(box_r.x, y, box_r.w, m.px(17.0)), bg);
+                    scene.fill_rect(Rect::new(box_r.x, y, box_r.w, lh), bg);
                 }
                 let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(fg))]);
-                scene.push_clip(box_r);
-                scene.draw_text_line(&l, Point::new(box_r.x + m.px(6.0), y), m.px(17.0));
-                scene.pop_clip();
-                y += m.px(17.0);
+                scene.draw_text_line(&l, Point::new(box_r.x + m.px(10.0), y), lh);
+                y += lh;
             }
+            scene.pop_clip();
         }
     }
-
+    /// The permission card: radius 12, `ferrum.surface.card`, 1 px
+    /// `ferrum.attention.border` while it waits, padding 14, 12 px between rows: a Brass dot
+    /// and the question; what Ferrum checked and what the agent reports; the options in
+    /// `card_options()` order, every allow option secondary and Deny a ghost button (no
+    /// primary colour: nothing nudges towards allowing); the notes. The input guard and the
+    /// deliberate-move rule are unchanged. [`card_height`] mirrors this layout.
     fn paint_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &super::Card, now: Duration) {
         if !c.prompt.questions.is_empty() {
             return self.paint_question_card(wb, scene, cx, r, c, now);
@@ -2455,43 +2775,45 @@ impl ChatView {
         let th = &wb.theme;
         let m = wb.m;
         let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
-        let accent = if c.prompt.dangerous { th.error_icon } else { th.warning_icon };
-        scene.fill_rounded(card, 4.0, th.widget_bg);
-        scene.border(card, 1.0, 4.0, if c.answer.is_none() { accent } else { th.widget_border });
-        let inner = card.w - m.px(20.0);
-        let mut y = card.y + m.px(8.0);
-        let x = card.x + m.px(10.0);
-        let t = shape_bold(cx, &ferrum_agent::policy::reveal(&c.prompt.title), m.ui, th.fg);
-        scene.draw_text_line(&t, Point::new(x, y), m.px(22.0));
-        y += m.px(26.0);
+        let rad = m.px(12.0);
+        let waiting = c.answer.is_none();
+        scene.fill_rounded(card, rad, th.surface_card);
+        scene.border(card, 1.0, rad, if !waiting { th.panel_outline } else if c.prompt.dangerous { th.state_danger.fade(0.7) } else { th.attention_border });
+        let p = m.px(14.0);
+        let inner = card.w - p * 2.0;
+        let x = card.x + p;
+        let mut y = card.y + p;
+        let dot = m.px(8.0);
+        let dot_c = if !waiting { th.icon_subtle } else if c.prompt.dangerous { th.state_danger } else { th.state_warning };
+        scene.fill_rounded(Rect::new(x, y + m.px(6.0), dot, dot), dot * 0.5, dot_c);
+        let t = view_kit::ellipsize(cx, &ferrum_agent::policy::reveal(&c.prompt.title), crate::workbench::UI_SEMIBOLD, m.ui, inner - dot - m.px(8.0), th.text_strong);
+        scene.draw_text_line(&t, Point::new(x + dot + m.px(8.0), y), m.px(20.0));
+        y += m.px(20.0);
         if let Some(a) = &c.answer {
-            let l = fit(cx, &format!("Answered: {a}"), m.ui_small + 1.0, th.desc_fg, inner);
-            scene.draw_text_line(&l, Point::new(x, y), m.px(22.0));
+            y += m.px(8.0);
+            let l = fit(cx, &format!("Answered: {a}"), m.px(12.0), th.desc_fg, inner);
+            scene.draw_text_line(&l, Point::new(x, y), m.px(20.0));
             self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a}));
             return;
         }
+        y += m.px(12.0);
         let name = wb.agent.display_name(&c.conn);
         let items = card_items(wb, c, &name);
         for item in items.iter() {
             match item {
                 CardItem::Text(text, kind) => {
-                    let (col, bold) = match kind {
-                        TextKind::Head => (th.fg, true),
-                        TextKind::Fact => (if text.contains("Dangerous") || text.contains("OUTSIDE") { th.error_fg } else { th.fg }, false),
-                        TextKind::Claim => (th.desc_fg, false),
-                        TextKind::Note => (th.desc_fg, false),
-                    };
+                    let (col, bold) = card_text_style(th, text, *kind);
                     let l = card_text_laid(cx, wb, text, col, bold, inner);
                     markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
                     y += l.height + m.px(2.0);
                 }
                 CardItem::Diff(lines) => {
-                    let code = (m.editor_font - 1.5).max(8.0);
                     // card_items bounded the lines (and said what it left out)
-                    let dh = lines.len() as f32 * m.px(17.0) + m.px(6.0);
+                    let lh = m.px(18.0);
+                    let dh = lines.len() as f32 * lh + m.px(16.0);
                     let dr = Rect::new(x, y + m.px(2.0), inner, dh);
-                    scene.fill_rounded(dr, 3.0, th.editor_bg);
-                    let mut yy = dr.y + m.px(3.0);
+                    scene.fill_rounded(dr, m.px(8.0), th.editor_bg);
+                    let mut yy = dr.y + m.px(8.0);
                     scene.push_clip(dr);
                     for (t, k) in lines.iter() {
                         let bg = match k {
@@ -2500,75 +2822,82 @@ impl ChatView {
                             _ => Color::TRANSPARENT,
                         };
                         if bg.a > 0.0 {
-                            scene.fill_rect(Rect::new(dr.x, yy, dr.w, m.px(17.0)), bg);
+                            scene.fill_rect(Rect::new(dr.x, yy, dr.w, lh), bg);
                         }
-                        let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(th.editor_fg))]);
-                        scene.draw_text_line(&l, Point::new(dr.x + m.px(6.0), yy), m.px(17.0));
-                        yy += m.px(17.0);
+                        let l = cx.text().shape_line(t, FontId::MONO, m.px(12.0), &[(0..t.len(), TextStyle::color(th.fg))]);
+                        scene.draw_text_line(&l, Point::new(dr.x + m.px(10.0), yy), lh);
+                        yy += lh;
                     }
                     scene.pop_clip();
-                    y += dh + m.px(6.0);
+                    y += dh + m.px(8.0);
                 }
                 CardItem::More(text, expanded) => {
-                    let st = markdown::Style { th, m: &m, fg: if *expanded { th.fg } else { th.error_fg }, default_lang: None };
-                    let l = markdown::layout(cx, &markdown::plain(text), &st, inner);
+                    let l = card_text_laid(cx, wb, text, if *expanded { th.fg } else { th.error_fg }, false, inner);
                     markdown::paint(scene, &l, Point::new(x, y), 0.0, card);
-                    y += l.height + m.px(2.0);
+                    y += l.height + m.px(4.0);
                     let label = if *expanded { "Show Less" } else { "Show All" };
-                    let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+                    let w = shape(cx, label, m.ui, th.fg).width() + m.px(28.0);
                     let cid = super::card_id(wb, &c.conn, c.prompt.id);
-                    self.button(scene, cx, wb, Rect::new(x, y, w.min(inner), m.px(24.0)), label, Act::ExpandCard(cid), false, true);
-                    y += m.px(28.0);
+                    self.button(scene, cx, wb, Rect::new(x, y, w.min(inner), m.px(28.0)), label, Act::ExpandCard(cid), Btn::Secondary, true);
+                    y += m.px(28.0) + m.px(8.0);
                 }
             }
         }
-        y += m.px(4.0);
+        y += m.px(10.0);
         let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
         let opts = card_options(&c.prompt, &name);
+        let (bh, bgap) = (m.px(32.0), m.px(8.0));
         let mut bx = x;
-        let bh = m.px(26.0);
         let mut by = y;
-        let labels: Vec<String> = opts.iter().map(|o| o.0.clone()).collect();
+        let cid = super::card_id(wb, &c.conn, c.prompt.id);
+        let mut shown: Vec<Value> = Vec::new();
         for (label, choice, _) in opts {
-            let w = shape(cx, &label, m.ui, th.fg).width() + m.px(18.0);
+            let w = shape(cx, &label, m.ui, th.fg).width() + m.px(28.0);
             if bx + w > x + inner && bx > x {
                 bx = x;
-                by += bh + m.px(4.0);
+                by += bh + bgap;
             }
             let br = Rect::new(bx, by, w.min(inner), bh);
-            let primary = choice == Choice::Deny;
-            self.button(scene, cx, wb, br, &label, Act::Card(super::card_id(wb, &c.conn, c.prompt.id), choice), primary, !guarded);
-            bx += w + m.px(6.0);
+            let deny = matches!(choice, Choice::Deny | Choice::Agent { kind: PermissionKind::RejectOnce | PermissionKind::RejectAlways, .. });
+            self.button(scene, cx, wb, br, &label, Act::Card(cid, choice), if deny { Btn::Ghost } else { Btn::Secondary }, !guarded);
+            shown.push(json!({"label": label, "primary": false, "ghost": deny, "rect": [br.x, br.y, br.w, br.h]}));
+            bx += w + bgap;
         }
-        let mut labels = labels;
         let cmodes = super::modes::card_modes(wb, c);
         for cm in &cmodes {
             let label = cm.label();
-            let w = shape(cx, label, m.ui, th.fg).width() + m.px(18.0);
+            let w = shape(cx, label, m.ui, th.fg).width() + m.px(28.0);
             if bx + w > x + inner && bx > x {
                 bx = x;
-                by += bh + m.px(4.0);
+                by += bh + bgap;
             }
             let br = Rect::new(bx, by, w.min(inner), bh);
-            self.button(scene, cx, wb, br, label, Act::CardMode(super::card_id(wb, &c.conn, c.prompt.id), *cm), false, !guarded);
-            bx += w + m.px(6.0);
-            labels.push(label.to_string());
+            self.button(scene, cx, wb, br, label, Act::CardMode(cid, *cm), Btn::Secondary, !guarded);
+            shown.push(json!({"label": label, "primary": false, "ghost": false, "rect": [br.x, br.y, br.w, br.h]}));
+            bx += w + bgap;
         }
-        let mut ny = by + bh + m.px(4.0);
-        if labels.iter().any(|l| l.starts_with("Always")) {
-            let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.ui_small, th.desc_fg, inner);
-            scene.draw_text_line(&l, Point::new(x, ny), m.px(18.0));
-            ny += m.px(18.0);
+        let mut ny = by + bh + m.px(12.0);
+        if shown.iter().any(|o| o["label"].as_str().is_some_and(|l| l.starts_with("Always"))) {
+            let l = fit(cx, &format!("\u{201c}Always\u{201d} is remembered and scoped by {name} itself, not by Ferrum."), m.px(12.0), th.desc_fg, inner);
+            scene.draw_text_line(&l, Point::new(x, ny), m.px(16.0));
+            ny += m.px(20.0);
         }
         if let Some(note) = super::modes::card_note(&cmodes) {
-            let st = markdown::Style { th, m: &m, fg: th.desc_fg, default_lang: None };
-            let l = markdown::layout(cx, &markdown::plain(&note), &st, inner);
+            let l = card_text_laid(cx, wb, &note, th.desc_fg, false, inner);
             markdown::paint(scene, &l, Point::new(x, ny), 0.0, card);
         }
-        self.shown_cards.push(json!({"id": c.prompt.id.0, "options": labels, "guarded": guarded}));
+        self.shown_cards.push(json!({"id": c.prompt.id.0, "options": shown, "guarded": guarded, "rect": [card.x, card.y, card.w, card.h]}));
     }
 }
 
+/// A card text's colour and weight.
+fn card_text_style(th: &crate::theme::UiTheme, text: &str, kind: TextKind) -> (Color, bool) {
+    match kind {
+        TextKind::Head => (th.text_strong, true),
+        TextKind::Fact => (if text.contains("Dangerous") || text.contains("OUTSIDE") { th.error_fg } else { th.fg }, false),
+        TextKind::Claim | TextKind::Note => (th.desc_fg, false),
+    }
+}
 /// What a card shows, in order (also its height).
 #[derive(Clone)]
 enum CardItem {
@@ -2806,45 +3135,54 @@ pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
     c.prompt.diff.clone()
 }
 
+/// The height [`ChatView::paint_card`] uses (the same layout, row by row).
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     if !c.prompt.questions.is_empty() {
         return ask::height(cx, wb, c, cw);
     }
     let m = wb.m;
+    let th = &wb.theme;
+    // outer 4 + padding 14 + the question row 20
+    let top = m.px(4.0) + m.px(14.0) + m.px(20.0);
     if c.answer.is_some() {
-        return m.px(68.0);
+        return top + m.px(8.0) + m.px(20.0) + m.px(14.0) + m.px(4.0);
     }
-    let inner = cw - m.px(20.0);
-    let mut h = m.px(8.0) + m.px(26.0);
-    let ui_h = (m.ui * 1.5).round();
-    let st = markdown::Style { th: &wb.theme, m: &m, fg: wb.theme.fg, default_lang: None };
+    let inner = cw - m.px(28.0);
+    let mut h = top + m.px(12.0);
     let name = wb.agent.display_name(&c.conn);
-    let _ = &st;
     for item in card_items(wb, c, &name).iter() {
         match item {
-            CardItem::Text(t, _) => h += card_text_laid(cx, wb, t, wb.theme.fg, false, inner).height.max(ui_h) + m.px(2.0),
-            CardItem::Diff(lines) => h += lines.len() as f32 * m.px(17.0) + m.px(14.0),
-            CardItem::More(t, _) => h += card_text_laid(cx, wb, t, wb.theme.fg, false, inner).height.max(ui_h) + m.px(2.0) + m.px(28.0),
+            CardItem::Text(t, kind) => {
+                let (col, bold) = card_text_style(th, t, *kind);
+                h += card_text_laid(cx, wb, t, col, bold, inner).height + m.px(2.0);
+            }
+            CardItem::Diff(lines) => h += lines.len() as f32 * m.px(18.0) + m.px(16.0) + m.px(8.0),
+            CardItem::More(t, expanded) => h += card_text_laid(cx, wb, t, if *expanded { th.fg } else { th.error_fg }, false, inner).height + m.px(4.0) + m.px(28.0) + m.px(8.0),
         }
     }
+    h += m.px(10.0);
     // the option rows, wrapped like the paint does
     let mut rows = 1.0;
     let mut bx = 0.0;
     let cmodes = super::modes::card_modes(wb, c);
-    let labels = card_options(&c.prompt, &name).into_iter().map(|o| o.0).chain(cmodes.iter().map(|m| m.label().to_string()));
-    for label in labels {
-        let w = cx.text().shape(&label, FontId::UI, m.ui, wb.theme.fg).width() + m.px(18.0);
+    let labels: Vec<String> = card_options(&c.prompt, &name).into_iter().map(|o| o.0).chain(cmodes.iter().map(|m| m.label().to_string())).collect();
+    for label in &labels {
+        let w = cx.text().shape(label, FontId::UI, m.ui, th.fg).width() + m.px(28.0);
         if bx + w > inner && bx > 0.0 {
             rows += 1.0;
             bx = 0.0;
         }
-        bx += w + m.px(6.0);
+        bx += w + m.px(8.0);
     }
-    let always = card_options(&c.prompt, &name).iter().any(|o| o.0.starts_with("Always"));
-    let note = super::modes::card_note(&cmodes).map(|n| markdown::layout(cx, &markdown::plain(&n), &st, inner).height + m.px(4.0)).unwrap_or(0.0);
-    h + m.px(4.0) + rows * m.px(30.0) + m.px(12.0) + if always { m.px(22.0) } else { 0.0 } + note
+    h += rows * m.px(32.0) + (rows - 1.0) * m.px(8.0) + m.px(12.0);
+    if labels.iter().any(|l| l.starts_with("Always")) {
+        h += m.px(20.0);
+    }
+    if let Some(n) = super::modes::card_note(&cmodes) {
+        h += card_text_laid(cx, wb, &n, th.desc_fg, false, inner).height;
+    }
+    h + m.px(14.0) + m.px(4.0)
 }
-
 /// Expanded tool row content: diff lines ('+', '-', ' '), command, output, text.
 fn tool_detail_lines(tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> Vec<(String, char)> {
     let Some(tc) = tc else { return vec![] };
@@ -3015,9 +3353,56 @@ pub fn pick_agent(wb: &mut Workbench, _cx: &mut Cx) {
             QuickItem { label: e.display_name.clone(), description: st.into(), detail: e.quirks.notes.first().cloned().unwrap_or_default(), id: e.id.clone(), ..Default::default() }
         })
         .collect();
-    crate::quick_input::open_pick(wb, "Select an agent", items, |wb, _cx, it| {
+    // the agent is fixed per chat: choosing one opens a new chat with it (the old chat
+    // stays in the history)
+    crate::quick_input::open_pick(wb, "Start a chat with", items, |wb, cx, it| {
+        wb.agent.last_choice = Some(it.id.clone());
+        wb.agent.choice = None;
         wb.agent.selected = it.id.clone();
+        super::new_chat_for_selected(wb, cx);
         wb.agent.chat_dirty = true;
+    });
+}
+
+/// The agent of the chat on screen: the live chat's connection, a chat restored from the
+/// history (it carries its agent), else the agent the next message starts. Every status
+/// line, placeholder and header of the chat names this one.
+pub fn chat_agent(wb: &Workbench) -> String {
+    if let Some((c, _, _)) = wb.agent.current() {
+        return c.id.clone();
+    }
+    if let Some(r) = wb.agent.history.restored.as_ref() {
+        return r.agent.clone();
+    }
+    wb.agent.selected.clone()
+}
+
+/// The status line of the message on its way, naming the agent that message goes to (the
+/// chat's own agent), never the one another chat uses.
+pub fn pending_status(wb: &Workbench) -> Option<String> {
+    let sel = wb.agent.selected.clone();
+    let (_, phase) = wb.agent.send.pending_for(&sel)?;
+    let agent = wb.agent.send.message.as_ref().map(|m| m.agent.clone()).unwrap_or_else(|| chat_agent(wb));
+    let name = wb.agent.display_name(&agent);
+    Some(match phase {
+        super::send::Phase::Gating => "Checking this folder's configuration\u{2026}".to_string(),
+        super::send::Phase::Starting => format!("Starting {name}\u{2026}"),
+        _ => "Sending\u{2026}".to_string(),
+    })
+}
+
+/// A select config option of the chat's session other than mode and model (effort and the
+/// like): pick a value; the bridge sets it (`session/set_config_option`).
+pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
+    let Some((_, rt, sid)) = wb.agent.current() else { return };
+    let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == oid).cloned()) else { return };
+    let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
+    let sid = sid.to_string();
+    let title = format!("Select {}", ferrum_agent::policy::reveal(&o.name));
+    crate::quick_input::open_pick(wb, &title, items, move |wb, _cx, it| {
+        let id = wb.agent.selected.clone();
+        let v = it.id.clone();
+        super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &o.id, &v));
     });
 }
 
@@ -3145,6 +3530,21 @@ pub fn learn_more(wb: &mut Workbench, cx: &mut Cx) {
     wb.open_doc(cx, id, OpenOptions { preview: false, focus: true, ..Default::default() });
     wb.agent.learn_more_opened += 1;
     cx.request_redraw();
+}
+
+/// dump-state `/chat`: the chat as last painted (header, gauge, composer, queued messages,
+/// cards) and the container's active view.
+pub fn dump_chat(wb: &Workbench) -> Value {
+    let mut v = wb.agent.view_state.get("forge").cloned().unwrap_or_else(|| json!({}));
+    if let Some(o) = v.as_object_mut() {
+        o.insert("view".into(), json!(if wb.aux.visible { wb.aux.active_id() } else { None }));
+        o.insert("agent".into(), json!(chat_agent(wb)));
+        o.insert("pendingStatus".into(), json!(pending_status(wb)));
+        o.insert("available".into(), json!(super::available_agents(wb)));
+        o.insert("lastChoice".into(), json!(wb.agent.last_choice));
+        o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
+    }
+    v
 }
 
 pub fn dump_view(wb: &Workbench) -> Value {
