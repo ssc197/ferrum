@@ -186,6 +186,17 @@ pub fn register(r: &mut CommandRegistry) {
         .hidden(),
     );
     r.register(
+        Command::new("ferrum.collab.test.dropGuest", "Collaboration Test Drop Guest", |wb, _cx, a| {
+            if super::test_mode()
+                && wb.start.test_mode
+                && let Some(id) = a.get("participant").and_then(Value::as_u64)
+            {
+                session::test_drop(wb, id as u8);
+            }
+        })
+        .hidden(),
+    );
+    r.register(
         Command::new("ferrum.collab.test.signal", "Collaboration Test Signal", |wb, _cx, a| {
             if !(super::test_mode() && wb.start.test_mode) {
                 return;

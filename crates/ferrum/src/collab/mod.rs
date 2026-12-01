@@ -49,6 +49,8 @@ pub struct Counters {
     pub joined: u64,
     pub left: u64,
     pub disconnected: u64,
+    /// Guests back with their resume token, without a new approval.
+    pub rejoined: u64,
     pub rejected: u64,
     pub refused_paths: u64,
     pub ended: u64,
@@ -199,7 +201,7 @@ pub fn dump(wb: &Workbench) -> Value {
     };
     let e = &c.events;
     v["events"] = json!({
-        "joined": e.joined, "left": e.left, "disconnected": e.disconnected, "rejected": e.rejected,
+        "joined": e.joined, "left": e.left, "disconnected": e.disconnected, "rejoined": e.rejoined, "rejected": e.rejected,
         "refusedPaths": e.refused_paths, "ended": e.ended,
     });
     v["popover"] = json!(c.ui.popover);

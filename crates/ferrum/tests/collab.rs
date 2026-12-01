@@ -1662,3 +1662,101 @@ fn presence_idle_energy() {
     assert_eq!(g1["collab"]["presence"]["follow"]["id"], 0, "the guest still follows the host");
     assert!(!sels(&remote_of(&g1, 0)["sels"]).is_empty(), "the host's caret is on the guest's screen");
 }
+
+// ------------------------------------------------------------------------------------ remote hosts
+
+/// The host drops the guest's link
+/// (`ferrum.collab.test.dropGuest`); the guest's banner offers Rejoin; within the window its
+/// resume token admits it again WITHOUT a join card, as the same participant, and its
+/// document resumes without a snapshot (no reset) and stays editable. Dropped again and
+/// rejoining after the window (lowered to 1.5 s by `FERRUM_TEST_COLLAB_RESUME_MS`), the
+/// host is asked again; the guest comes back as a new participant and its document is
+/// reloaded from the host.
+#[test]
+fn rejoin_within_and_after_window() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let mid = e.root.join("host-mid.json");
+    let mut h = host_env(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             {}wait-for 20000 /active/text contains \"BEFORE\"\n\
+             cmd ferrum.collab.test.dropGuest {{\"participant\": 1}}\nwait-for 30000 /collab/events/disconnected >= 1\n\
+             wait-for 60000 /collab/events/rejoined >= 1\nwait-for 5000 /notifications contains \"Guest rejoined the collaboration session.\"\n\
+             wait-for 30000 /active/text contains \"AFTER\"\ndump-state {}\n{}\
+             cmd ferrum.collab.test.dropGuest {{\"participant\": 1}}\nwait-for 30000 /collab/events/disconnected >= 2\n\
+             wait-for 60000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n{GUEST_GONE}",
+            wait_mark("guestTyped"),
+            mid.display(),
+            mark("hostSawAfter"),
+        ),
+        None,
+        &[("FERRUM_TEST_COLLAB_RESUME_MS", "1500")],
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nkey ctrl+end\ntype BEFORE\n{}\
+             wait-for 30000 /collab/phase == \"disconnected\"\nwait-for 5000 /notifications contains \"Disconnected from the collaboration session.\"\n\
+             cmd ferrum.collab.rejoin\nwait-for 30000 /collab/phase == \"connected\"\nwait-for 20000 /collab/docs/0/phase == \"Live\"\nwait-for 10000 /active/readOnly == null\n\
+             key ctrl+end\ntype AFTER\ndump-state {}\n{}\
+             wait-for 30000 /collab/phase == \"disconnected\"\nwait 2500\ncmd ferrum.collab.rejoin\nwait 500\n\
+             wait-for 60000 /collab/phase == \"connected\"\nwait-for 30000 /collab/you == 2\nwait-for 30000 /collab/docs/0/phase == \"Live\"\n\
+             wait-for 20000 /active/text contains \"BEFOREAFTER\"\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestTyped"),
+            e.root.join("guest-mid.json").display(),
+            wait_mark("hostSawAfter"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let hm = read_json(&mid);
+    assert_eq!(hm["collab"]["events"]["joined"], 1, "the rejoin is not a new join: {}", hm["collab"]["events"]);
+    assert_eq!(hm["collab"]["events"]["rejoined"], 1);
+    assert_eq!(hm["collab"]["participants"][1]["id"], 1, "the same participant");
+    assert_eq!(hm["collab"]["participants"][1]["name"], "Guest");
+    let gm = read_json(&e.root.join("guest-mid.json"));
+    assert_eq!(gm["collab"]["you"], 1);
+    assert_eq!(gm["collab"]["docs"][0]["resets"], 0, "resumed without a snapshot: {}", gm["collab"]["docs"]);
+    assert_eq!(hr.state["collab"]["events"]["joined"], 2, "after the window: a new approval");
+}
+
+/// A participant the host removed while it was disconnected presents its token:
+/// `Rejected { removed }`, no join card, and the guest is told.
+#[test]
+fn removed_participant_token_refused() {
+    let e = env();
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}{}cmd ferrum.collab.test.dropGuest {{\"participant\": 1}}\nwait-for 30000 /collab/events/disconnected >= 1\n\
+             cmd ferrum.collab.remove {{\"participant\": 1}}\nwait-for 5000 /collab/departed == []\n{}\
+             {}assert-state /collab/pending []\nassert-state /collab/events/rejoined 0\n",
+            wait_mark("guestJoined"),
+            mark("removed"),
+            wait_mark("guestRefused"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 30000 /collab/phase == \"disconnected\"\n{}cmd ferrum.collab.rejoin\n\
+             wait-for 30000 /collab/phase == \"failed\"\nwait-for 5000 /notifications contains \"The host removed you from the collaboration session.\"\n{}",
+            mark("guestJoined"),
+            wait_mark("removed"),
+            mark("guestRefused"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    assert_eq!(hr.state["collab"]["events"]["joined"], 1);
+}

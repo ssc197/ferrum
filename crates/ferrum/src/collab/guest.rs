@@ -15,8 +15,9 @@ use crate::notify::{Level, ToastAction};
 use crate::workbench::Workbench;
 use crossbeam_channel::Receiver;
 use ferrum_collab::invite::{HostAddr, Invite};
-use ferrum_collab::net::admit::JoinRequest;
+use ferrum_collab::net::admit::{JoinRequest, ResumeToken};
 use ferrum_collab::net::dialer::{Join, JoinConfig, JoinError, JoinEvent};
+use ferrum_collab::net::ssh::SshRoute;
 use ferrum_gfx::Cx;
 use ferrum_remote::{CollabChannel, Connection, Msg, RemotePath, msg_types as msg};
 use serde_json::{Value, json};
@@ -70,6 +71,19 @@ pub struct GuestSession {
     /// The name this guest asked to join with.
     pub name: String,
     pub error: Option<String>,
+    /// The host's resume token from the last admission (single use; never dumped or
+    /// logged): a rejoin within the host's window needs no new approval.
+    resume: Option<ResumeToken>,
+    /// This attempt is a rejoin of a window that was connected (its documents stay).
+    rejoining: bool,
+    /// The rejoin came back as the same participant: documents resume (`DocResume`)
+    /// instead of loading again.
+    pub resumed: bool,
+    /// Join through `ssh -W` to this destination
+    pub ssh: Option<String>,
+    /// The ssh sign-in in the terminal ran for this attempt (a second "needs the user" is a
+    /// failure, as for an SSH remote).
+    signed_in: bool,
 }
 
 impl GuestSession {
@@ -90,20 +104,35 @@ fn session_hex(inv: &Invite) -> String {
 /// `ferrum.collab.join` / `--join <link>`. A window with a folder or unsaved documents
 /// joins in a new window; an empty window joins in place.
 pub fn start_join(wb: &mut Workbench, cx: &mut Cx, link: &str) {
-    let invite = match Invite::parse(link) {
+    start_join_via(wb, cx, link, None)
+}
+
+/// `ferrum.collab.joinSsh`: the same, through `ssh -W` to `dest`. The link's
+/// own `ssh` field does the same without asking.
+pub fn start_join_via(wb: &mut Workbench, cx: &mut Cx, link: &str, ssh: Option<&str>) {
+    let mut invite = match Invite::parse(link) {
         Ok(i) => i,
         Err(e) => {
             wb.notify(Level::Error, &e.to_string());
             return;
         }
     };
+    if let Some(d) = ssh {
+        if !ferrum_remote::launcher::valid_ssh_destination(d) {
+            wb.notify(Level::Error, &format!("'{d}' is not a host name Ferrum passes to ssh."));
+            return;
+        }
+        invite.ssh = Some(d.to_string());
+    }
     if wb.collab.host.is_some() {
         wb.notify(Level::Info, "Stop your collaboration session before joining another one.");
         return;
     }
     let busy = wb.workspace.is_some() || wb.docs.iter().any(|d| d.is_dirty()) || wb.collab.guest.is_some();
     if busy {
-        new_window(wb, link);
+        // (A link with its own `ssh` field carries the route; `joinSsh`'s answer is put into
+        // the link the new window gets.)
+        new_window(wb, &invite.to_link());
         return;
     }
     join_here(wb, cx, invite);
@@ -138,6 +167,7 @@ fn join_here(wb: &mut Workbench, cx: &mut Cx, invite: Invite) {
     wb.switch_host_now(cx, HostTarget::Remote(authority, folder));
     let name = super::user_name(wb);
     let shown = invite.name.clone();
+    let ssh = invite.ssh.clone();
     wb.collab.guest = Some(Box::new(GuestSession {
         invite,
         phase: Phase::Joining,
@@ -151,6 +181,11 @@ fn join_here(wb: &mut Workbench, cx: &mut Cx, invite: Invite) {
         session: None,
         name,
         error: None,
+        resume: None,
+        rejoining: false,
+        resumed: false,
+        ssh,
+        signed_in: false,
     }));
     begin(wb);
     wb.toasts.push_keyed(TOAST_PROGRESS, Level::Info, &format!("Joining collaboration session '{shown}'…"), vec![ToastAction::new("Cancel", "ferrum.collab.leave", Value::Null)], true);
@@ -199,10 +234,25 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
             min_compat: ferrum_remote::version::MIN_COMPATIBLE,
             version: env!("CARGO_PKG_VERSION").into(),
             name: g.name.clone(),
-            resume: None,
+            // Single use: a token is presented once, whatever the answer.
+            resume: if g.rejoining { g.resume.take() } else { None },
         };
         let cfg = JoinConfig { addrs, session: g.invite.session, secret: g.invite.secret.clone(), request, connect_timeout: Duration::from_secs(5), bind: None };
-        g.join = Some(Join::start(cfg, waker.clone()));
+        match g.ssh.clone() {
+            Some(dest) => match SshRoute::new(&dest, g.invite.port) {
+                Ok(route) => {
+                    log::info!("collab: joining through ssh to {dest}");
+                    g.join = Some(Join::start_ssh(cfg, route, waker.clone()));
+                }
+                Err(e) => {
+                    failed(wb, e);
+                    super::update_status(wb);
+                    cx.request_redraw();
+                    return true;
+                }
+            },
+            None => g.join = Some(Join::start(cfg, waker.clone())),
+        }
     }
     let events = g.join.as_ref().map(Join::poll).unwrap_or_default();
     for ev in events {
@@ -218,6 +268,14 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
             JoinEvent::Accepted(j) => {
                 let Some(g) = wb.collab.guest.as_mut() else { break };
                 g.join = None;
+                g.resume = Some(j.resume);
+                g.resumed = g.rejoining && j.participant == g.you;
+                if g.rejoining && !g.resumed {
+                    // Admitted again by the host's approval: a new participant (its old
+                    // self leaves the roster without a "left" notice).
+                    let old = g.you;
+                    g.participants.retain(|p| p.id != old);
+                }
                 g.you = j.participant;
                 g.host_name = ferrum_collab::presence::sanitize_name(&j.host_name, 64);
                 let label = format!("Collaboration: {}", g.host_name);
@@ -234,6 +292,7 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     Err(e) => failed(wb, format!("Could not start the connection: {e}")),
                 }
             }
+            JoinEvent::Failed(JoinError::SshSignIn(why)) => sign_in(wb, cx, why),
             JoinEvent::Failed(e) => {
                 let text = e.to_string();
                 if e == JoinError::Cancelled {
@@ -250,6 +309,50 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
     changed
 }
 
+/// ssh needs the user: the same sign-in in
+/// the integrated terminal as an SSH remote's; when it ends well the join starts again
+/// through the control master it left ([`signed_in`]).
+fn sign_in(wb: &mut Workbench, cx: &mut Cx, why: String) {
+    let Some(g) = wb.collab.guest.as_mut() else { return };
+    g.join = None;
+    let (Some(dest), false) = (g.ssh.clone(), g.signed_in) else {
+        let dest = g.ssh.clone().unwrap_or_default();
+        return failed(wb, format!("ssh still needs interaction after signing in to {dest} ({why}); set up key authentication, then Retry."));
+    };
+    let cmd = SshRoute::new(&dest, g.invite.port).and_then(|r| r.sign_in_command());
+    let (program, args) = match cmd {
+        Ok(c) => c,
+        Err(e) => return failed(wb, e),
+    };
+    if let Some(r) = wb.host.remote_mut() {
+        r.phase = HostPhase::SigningIn(why.clone());
+    }
+    log::info!("collab: ssh to {dest} needs the user ({why}): signing in in the terminal");
+    crate::host::connect::start_sign_in(wb, cx, &format!("SSH: {dest}"), program, args, &why);
+    super::update_status(wb);
+}
+
+/// The terminal sign-in ended (from `host::connect::task_exited`): join again (through the
+/// control master it left), or fail.
+pub fn signed_in(wb: &mut Workbench, code: Option<i32>) {
+    let Some(g) = wb.collab.guest.as_mut() else { return };
+    if code == Some(0) {
+        g.signed_in = true;
+        if let Some(r) = wb.host.remote_mut() {
+            r.phase = HostPhase::Connecting;
+        }
+        log::info!("collab: ssh sign-in done; joining again");
+        begin(wb);
+    } else {
+        let why = match code {
+            Some(c) => format!("the ssh sign-in in the terminal ended with code {c}"),
+            None => "the ssh sign-in terminal was closed".into(),
+        };
+        failed(wb, why);
+    }
+    super::update_status(wb);
+}
+
 fn failed(wb: &mut Workbench, text: String) {
     log::info!("collab: joining failed: {text}");
     if let Some(g) = wb.collab.guest.as_mut() {
@@ -261,7 +364,7 @@ fn failed(wb: &mut Workbench, text: String) {
         r.phase = HostPhase::Failed(text.clone());
     }
     wb.toasts.dismiss_key(TOAST_PROGRESS);
-    let rejected = text == "The host did not accept your request to join.";
+    let rejected = text == "The host did not accept your request to join." || text == "The host removed you from the collaboration session.";
     let mut actions = Vec::new();
     if !rejected {
         actions.push(ToastAction::new("Retry", "ferrum.collab.retryJoin", Value::Null));
@@ -278,6 +381,9 @@ pub fn retry(wb: &mut Workbench, cx: &mut Cx) {
     if !matches!(g.phase, Phase::Failed | Phase::Disconnected) {
         return;
     }
+    if g.phase == Phase::Disconnected && g.resume.is_some() {
+        return rejoin(wb, cx);
+    }
     let link = g.invite.to_link();
     wb.toasts.dismiss_key(TOAST_FAILED);
     wb.toasts.dismiss_key(TOAST_BANNER);
@@ -288,18 +394,47 @@ pub fn retry(wb: &mut Workbench, cx: &mut Cx) {
     }
 }
 
+/// `ferrum.collab.rejoin` after a disconnect: dial again presenting the
+/// resume token. The window, its tabs and its documents stay; within the host's window the
+/// host lets it in without asking and the documents resume where they were.
+fn rejoin(wb: &mut Workbench, cx: &mut Cx) {
+    wb.toasts.dismiss_key(TOAST_FAILED);
+    wb.toasts.dismiss_key(TOAST_BANNER);
+    let Some(g) = wb.collab.guest.as_mut() else { return };
+    g.rejoining = true;
+    g.resumed = false;
+    g.security_code = None;
+    let shown = g.invite.name.clone();
+    log::info!("collab: rejoining the session");
+    begin(wb);
+    wb.toasts.push_keyed(TOAST_PROGRESS, Level::Info, &format!("Rejoining collaboration session '{shown}'…"), vec![ToastAction::new("Cancel", "ferrum.collab.leave", Value::Null)], true);
+    super::update_status(wb);
+    cx.request_redraw();
+}
+
 /// The connection's `Welcome` arrived (from `host::connected`): the collaboration channels
-/// open, documents come through them.
+/// open, documents come through them. After a rejoin the window's documents are attached to
+/// the new channel: resumed (`DocResume`, their unconfirmed ops with it) when the host took
+/// the token, loaded again otherwise.
 pub fn connected(wb: &mut Workbench, conn: &Connection, ident: crate::docs::RemoteIdent) {
     let waker = wb.waker.clone();
     if !conn.server_has(ferrum_remote::version::CAP_COLLAB) {
         log::warn!("collab: the host does not announce the collaboration capability");
     }
-    let docs = super::docs::CollabBackend::new(CollabChannel::open_docs(conn, waker.clone()));
-    wb.docs.attach_collab(docs, ident);
+    let chan = CollabChannel::open_docs(conn, waker.clone());
+    let resumed = wb.collab.guest.as_ref().is_some_and(|g| g.resumed);
+    if wb.docs.collab.is_some() {
+        wb.docs.collab_reattach(chan, resumed, ident);
+    } else {
+        wb.docs.attach_collab(super::docs::CollabBackend::new(chan), ident);
+    }
     if let Some(g) = wb.collab.guest.as_mut() {
         g.session = Some(CollabChannel::open_session(conn, waker));
         g.phase = Phase::Connected;
+        if g.rejoining {
+            g.rejoining = false;
+            log::info!("collab: rejoined the session as participant {}{}", g.you, if g.resumed { " (resumed)" } else { "" });
+        }
     }
     wb.toasts.dismiss_key(TOAST_PROGRESS);
     super::update_status(wb);

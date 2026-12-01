@@ -97,6 +97,8 @@ pub struct Guest {
     strikes: u32,
     /// It said `Leave` (a close that follows is not a disconnect).
     left: bool,
+    /// The host removed it, or it broke the protocol: no resume.
+    final_end: bool,
     /// The last "tried to open an excluded file" notice (at most one a minute).
     excluded_notice: Option<Instant>,
 }
@@ -128,6 +130,20 @@ impl Guest {
     }
 }
 
+/// A guest whose connection broke (not a leave, not a removal): its resume token admits it
+/// again without approval within the listener's resume window. Its
+/// document subscriptions stay, detached, so its unconfirmed ops travel with its
+/// `DocResume`; they are dropped once the window has passed (checked at the end of a turn,
+/// no timer).
+#[derive(Clone, Debug)]
+pub struct Departed {
+    pub id: u8,
+    pub name: String,
+    pub color: u8,
+    pub read_only: bool,
+    pub at: Instant,
+}
+
 /// A document at least one guest has open (or asked for, while it loads).
 pub struct SharedDoc {
     pub wire: u32,
@@ -157,6 +173,10 @@ pub struct HostSession {
     pub read_only: bool,
     pub host_name: String,
     pub guests: BTreeMap<u8, Guest>,
+    /// Disconnected guests that may still rejoin with their token.
+    pub departed: BTreeMap<u8, Departed>,
+    /// The listener's resume window (its departed are dropped after it, plus a margin).
+    resume_window: Duration,
     pub pending: Vec<Pending>,
     pub docs: Vec<SharedDoc>,
     next_wire: u32,
@@ -181,9 +201,12 @@ impl HostSession {
         (1u8..8).find(|c| self.color_free(*c)).unwrap_or(7)
     }
 
-    /// No guest, join request or agent has colour `c`.
+    /// No guest, join request, agent or guest that may rejoin has colour `c`.
     pub fn color_free(&self, c: u8) -> bool {
-        !self.guests.values().any(|g| g.color == c) && !self.pending.iter().any(|p| p.color == c) && self.agent.as_ref().is_none_or(|a| a.color != c)
+        !self.guests.values().any(|g| g.color == c)
+            && !self.pending.iter().any(|p| p.color == c)
+            && self.agent.as_ref().is_none_or(|a| a.color != c)
+            && !self.departed.values().any(|d| d.color == c)
     }
 
     /// The virtual path of a host file guests may open (inside the folder, not excluded).
@@ -275,6 +298,12 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         limits.max_participants = n.max(2);
     }
     limits.max_channels_per_guest = MAX_CHANNELS;
+    if super::test_mode()
+        && let Some(ms) = std::env::var("FERRUM_TEST_COLLAB_RESUME_MS").ok().and_then(|v| v.parse::<u64>().ok())
+    {
+        limits.resume_window = Duration::from_millis(ms);
+    }
+    let resume_window = limits.resume_window;
     let session = SessionId::generate();
     let secret = Secret::generate();
     let cfg = HostConfig { bind: SocketAddr::new(bind_ip, port), session, secret: secret.clone(), host_name: host_name.clone(), limits, clock: Arc::new(SystemClock::new()) };
@@ -336,6 +365,8 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         read_only,
         host_name,
         guests: BTreeMap::new(),
+        departed: BTreeMap::new(),
+        resume_window,
         pending: Vec::new(),
         docs: Vec::new(),
         next_wire: 1,
@@ -402,13 +433,13 @@ pub fn end(wb: &mut Workbench, reason: u8) {
     for p in &h.pending {
         wb.toasts.dismiss_key(&format!("{TOAST_JOIN}.{}", p.ticket));
     }
-    // Every shared buffer stops being shared; background documents nobody edited go.
-    let guest_ids: Vec<u8> = h.guests.keys().copied().collect();
+    // Every shared buffer stops being shared (also for guests that could still have
+    // rejoined); background documents nobody edited go.
     for sd in h.docs.drain(..) {
         let mut hd = sd.hd;
         if let Some(d) = wb.docs.get_mut(sd.doc) {
-            for g in &guest_ids {
-                hd.close(&mut d.buffer, *g);
+            for g in hd.guests() {
+                hd.close(&mut d.buffer, g);
             }
             if d.buffer.is_shared() {
                 d.buffer.collab_end();
@@ -609,15 +640,51 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
         gw.close("cannot start a thread");
         return;
     }
-    let read_only = a.ticket.and_then(|t| h.decisions.remove(&t)).unwrap_or(h.read_only);
-    log::info!("collab: {} joined as participant {} from {}{}", name, a.participant, a.peer, if read_only { " (read-only)" } else { "" });
+    // A resume token admitted it: the participant it was, with its name, colour and
+    // role; its documents resume through `DocResume`.
+    let back = if a.resumed { h.departed.remove(&a.participant) } else { None };
+    let (name, color, read_only) = match &back {
+        Some(d) => (d.name.clone(), d.color, d.read_only),
+        None => (name, color, a.ticket.and_then(|t| h.decisions.remove(&t)).unwrap_or(h.read_only)),
+    };
+    log::info!(
+        "collab: {} {} as participant {} from {}{}",
+        name,
+        if a.resumed { "rejoined" } else { "joined" },
+        a.participant,
+        a.peer,
+        if read_only { " (read-only)" } else { "" }
+    );
     h.guests.insert(
         a.participant,
-        Guest { id: a.participant, name: name.clone(), color, read_only, peer: a.peer, joined_at: Instant::now(), gw, out: tx, queued, inbox: VecDeque::new(), strikes: 0, left: false, excluded_notice: None },
+        Guest {
+            id: a.participant,
+            name: name.clone(),
+            color,
+            read_only,
+            peer: a.peer,
+            joined_at: Instant::now(),
+            gw,
+            out: tx,
+            queued,
+            inbox: VecDeque::new(),
+            strikes: 0,
+            left: false,
+            final_end: false,
+            excluded_notice: None,
+        },
     );
+    for sd in &mut h.docs {
+        sd.hd.set_readonly(a.participant, read_only);
+    }
     h.broadcast_roster();
     if let Some(t) = a.ticket {
         wb.toasts.dismiss_key(&format!("{TOAST_JOIN}.{t}"));
+    }
+    if a.resumed {
+        wb.collab.events.rejoined += 1;
+        wb.notify(Level::Info, &format!("{name} rejoined the collaboration session."));
+        return;
     }
     wb.collab.events.joined += 1;
     let text = if read_only { format!("{name} joined the collaboration session as read-only.") } else { format!("{name} joined the collaboration session.") };
@@ -647,6 +714,7 @@ fn strike(wb: &mut Workbench, id: u8, what: &str) {
         if let Some(l) = &h.listener {
             l.revoke_resume(id);
         }
+        g.final_end = true;
         g.gw.close("protocol error");
     }
 }
@@ -939,6 +1007,9 @@ pub fn flush(wb: &mut Workbench) {
         doc_events(wb, doc, ev);
     }
     check_outboxes(wb);
+    if wb.collab.host.as_ref().is_some_and(|h| !h.departed.is_empty()) {
+        expire_departed(wb);
+    }
 }
 
 /// No guest has the document any more: a background document nobody edited is closed.
@@ -958,13 +1029,23 @@ fn guest_gone(wb: &mut Workbench, id: u8, why: &str) {
     h.saves.retain(|s| s.1 != id);
     let _ = g.out.send(Out::Close);
     if let Some(l) = &h.listener {
-        l.participant_left(id, false);
+        l.participant_left(id, g.final_end);
+    }
+    // A broken connection may come back with its resume token: its subscriptions
+    // stay, detached; a leave, a removal or a protocol error ends them.
+    let may_rejoin = !g.left && !g.final_end;
+    if may_rejoin {
+        h.departed.insert(id, Departed { id, name: g.name.clone(), color: g.color, read_only: g.read_only, at: Instant::now() });
     }
     let mut unshared = Vec::new();
     for sd in &mut h.docs {
         sd.waiting.retain(|w| w.0 != id);
         if let Some(d) = wb.docs.get_mut(sd.doc) {
-            sd.hd.close(&mut d.buffer, id);
+            if may_rejoin {
+                sd.hd.detach(id);
+            } else {
+                sd.hd.close(&mut d.buffer, id);
+            }
             if sd.hd.guests().is_empty() {
                 unshared.push(sd.doc);
             }
@@ -991,11 +1072,66 @@ fn guest_gone(wb: &mut Workbench, id: u8, why: &str) {
 /// `ferrum.collab.remove`: the guest is told and disconnected; its token is refused.
 pub fn remove(wb: &mut Workbench, id: u8) {
     let Some(h) = wb.collab.host.as_mut() else { return };
-    let Some(g) = h.guests.get(&id) else { return };
+    if let Some(d) = h.departed.get(&id).cloned() {
+        // Disconnected and not back yet: its token is refused from now on.
+        if let Some(l) = &h.listener {
+            l.participant_left(id, true);
+        }
+        forget_departed(wb, id);
+        log::info!("collab: {} removed while disconnected", d.name);
+        wb.notify(Level::Info, &format!("{} was removed from the collaboration session.", d.name));
+        super::update_status(wb);
+        return;
+    }
+    let Some(g) = h.guests.get_mut(&id) else { return };
+    g.final_end = true;
     g.send(CollabChannel::Session, Msg::SessionEnded(msg::SessionEnded { reason: 2 }));
     let _ = g.out.send(Out::Close);
     if let Some(l) = &h.listener {
         l.participant_left(id, true);
+    }
+}
+
+/// A guest that could have rejoined will not: its detached subscriptions end.
+fn forget_departed(wb: &mut Workbench, id: u8) {
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    if h.departed.remove(&id).is_none() {
+        return;
+    }
+    let mut unshared = Vec::new();
+    for sd in &mut h.docs {
+        if let Some(d) = wb.docs.get_mut(sd.doc) {
+            sd.hd.close(&mut d.buffer, id);
+            if sd.hd.guests().is_empty() {
+                unshared.push(sd.doc);
+            }
+        }
+        let _ = sd.hd.take_events();
+    }
+    for doc in unshared {
+        close_unshared(wb, doc);
+    }
+}
+
+/// Departed guests whose resume window has passed (with a margin: the listener decides on
+/// the token, and its decision may already be on the way) are forgotten. Checked at the
+/// end of a turn: no timer.
+fn expire_departed(wb: &mut Workbench) {
+    let Some(h) = wb.collab.host.as_ref() else { return };
+    let limit = h.resume_window + Duration::from_secs(30);
+    let old: Vec<u8> = h.departed.values().filter(|d| d.at.elapsed() > limit).map(|d| d.id).collect();
+    for id in old {
+        log::info!("collab: participant {id} did not rejoin in time");
+        forget_departed(wb, id);
+    }
+}
+
+/// `ferrum.collab.test.dropGuest` (scripted tests): the guest's link breaks as if the
+/// network had dropped it.
+pub fn test_drop(wb: &mut Workbench, id: u8) {
+    if let Some(g) = wb.collab.host.as_ref().and_then(|h| h.guests.get(&id)) {
+        log::info!("collab: test: dropping participant {id}'s connection");
+        g.gw.close("connection dropped (test)");
     }
 }
 
@@ -1026,6 +1162,7 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
         "folder": h.root_name,
         "hostName": h.host_name,
         "participants": parts,
+        "departed": h.departed.values().map(|d| json!({"id": d.id, "name": d.name})).collect::<Vec<_>>(),
         "agents": agents,
         "pending": h.pending.iter().map(|p| json!({"ticket": p.ticket, "name": p.name, "peer": p.peer.ip().to_string(), "code": code_text(p.code), "message": p.message(), "color": p.color})).collect::<Vec<_>>(),
         "docs": h.docs.iter().map(|sd| {

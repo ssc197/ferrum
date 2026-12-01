@@ -7,7 +7,7 @@
 //!  admission              admit: JoinRequest / JoinReply inside the encrypted stream
 //!  handshake              noise: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s, psk from the link
 //!  preamble               "FERRUMCB" + u16 version + SessionId, clear
-//!  stream                 TCP
+//!  stream                 TCP, or the stdio of `ssh -W` ([`ssh`])
 //! ```
 //!
 //! [`listener::Listener`] is the host's side: one `collab-accept` thread blocked in
@@ -26,6 +26,7 @@ pub mod limits;
 pub mod listener;
 pub mod noise;
 pub mod record;
+pub mod ssh;
 
 use std::net::TcpStream;
 use std::time::Duration;

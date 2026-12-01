@@ -160,6 +160,43 @@ impl CollabBackend {
         }
     }
 
+    /// A rejoin: the new connection's documents channel. `resumed`: the
+    /// host took the resume token (the same participant): every document sends `DocResume`
+    /// with the ops the host has not confirmed and continues where it was (or, when it
+    /// cannot, is resynchronised by the host). Otherwise the host admitted a new
+    /// participant: every document is opened again and reloads from a snapshot, showing its
+    /// last text meanwhile.
+    pub fn reattach(&mut self, chan: CollabChannel, resumed: bool, docs: &mut HashMap<DocId, Document>) {
+        self.chan = chan;
+        self.detached = false;
+        self.saves.clear();
+        let mut ids: Vec<DocId> = self.docs.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if resumed {
+                let (Some(d), Some(gd)) = (docs.get_mut(&id), self.docs.get_mut(&id)) else { continue };
+                with_buffer(d, gd, GuestDoc::resume);
+                for m in gd.take_out() {
+                    self.chan.send(m);
+                }
+                continue;
+            }
+            let Some(path) = self.docs.get(&id).map(|g| g.path().clone()) else { continue };
+            let rid = self.request_id();
+            let (gd, m) = GuestDoc::open(rid, path, Limits::default());
+            if let Some(d) = docs.get_mut(&id)
+                && d.is_ready()
+            {
+                let b = &d.buffer;
+                let len = b.len_bytes();
+                self.reloading.insert(id, ((len, b.offset_to_point(len), b.offset_to_lsp(len)), 0, b.undo_depth() > 0));
+                d.read_only = Some(LOADING.into());
+            }
+            self.docs.insert(id, gd);
+            self.chan.send(m);
+        }
+    }
+
     /// Can this guest edit the document now (live, and its role is read-write)?
     pub fn editable(&self, id: DocId) -> bool {
         !self.detached && self.docs.get(&id).is_some_and(|gd| gd.is_live() && !gd.readonly())

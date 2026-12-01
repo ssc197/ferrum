@@ -2524,6 +2524,14 @@ impl DocStore {
         self.remote_ident = Some(ident);
     }
 
+    /// A collaboration guest rejoined: its documents continue on the new channel.
+    pub fn collab_reattach(&mut self, chan: ferrum_remote::CollabChannel, resumed: bool, ident: RemoteIdent) {
+        if let Some(c) = self.collab.as_mut() {
+            c.reattach(chan, resumed, &mut self.docs);
+        }
+        self.remote_ident = Some(ident);
+    }
+
     /// The collaboration guest's documents as dump-state shows them.
     pub fn collab_dump(&self) -> serde_json::Value {
         self.collab.as_ref().map_or(serde_json::Value::Null, |c| c.dump(&self.docs))

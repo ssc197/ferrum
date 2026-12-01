@@ -3,10 +3,15 @@
 //! without a deadline. One `collab-join` thread per attempt; events through a queue and a
 //! [`Waker`]. [`Join::cancel`] (or dropping the `Join` before it finished) closes the
 //! socket, which the host sees as a withdrawn request.
+//!
+//! the stream is TCP ([`Join::start`]) or the stdio of `ssh -W` ([`Join::start_ssh`],
+//! `super::ssh`); everything from the preamble up is the same. Over ssh the handshake has no
+//! socket timeout: ssh's own `ConnectTimeout` bounds the connect, and cancelling ends ssh.
 
 use super::admit::{self, JoinReply, JoinRequest, RejectReason, ResumeToken};
 use super::noise::{self, HandshakeError};
-use super::record::{SecureReader, SecureWriter};
+use super::record::{Closer, SecureReader, SecureWriter};
+use super::ssh::{SshRoute, Tunnel};
 use crate::Waker;
 use crate::keys::{Secret, SessionId};
 use std::collections::VecDeque;
@@ -37,15 +42,20 @@ pub struct JoinConfig {
     pub bind: Option<IpAddr>,
 }
 
+/// The decrypted stream's halves, whatever carries it (TCP, or ssh's stdio).
+pub type BoxRead = Box<dyn io::Read + Send>;
+pub type BoxWrite = Box<dyn io::Write + Send>;
+
 /// Admitted: start the link (`ferrum_remote::Connection::over_stream`) on the halves.
 pub struct Joined {
     pub participant: u8,
     pub resume: ResumeToken,
     pub host_name: String,
     pub security_code: u32,
+    /// The host's address (through ssh: `127.0.0.1:<port>` on the ssh destination).
     pub peer: SocketAddr,
-    pub reader: SecureReader<TcpStream>,
-    pub writer: SecureWriter<TcpStream>,
+    pub reader: SecureReader<BoxRead>,
+    pub writer: SecureWriter<BoxWrite>,
 }
 
 impl fmt::Debug for Joined {
@@ -71,6 +81,11 @@ pub enum JoinError {
     /// The host closed the connection after the handshake without an answer.
     Closed,
     Cancelled,
+    /// Through ssh: ssh needs the user (host key, password, 2FA): sign in in the terminal,
+    /// then join again (the detail is ssh's message).
+    SshSignIn(String),
+    /// Through ssh: ssh failed (resolve, refused, the forward refused...): ssh's message.
+    Ssh(String),
 }
 
 impl fmt::Display for JoinError {
@@ -93,6 +108,8 @@ impl fmt::Display for JoinError {
             JoinError::Protocol(m) => write!(f, "The host's answer was not understood ({m})."),
             JoinError::Closed => f.write_str("The host closed the connection."),
             JoinError::Cancelled => f.write_str("Joining was cancelled."),
+            JoinError::SshSignIn(why) => write!(f, "ssh needs you to sign in ({why})."),
+            JoinError::Ssh(why) => write!(f, "Could not reach the host of this collaboration session through ssh: {why}"),
         }
     }
 }
@@ -109,8 +126,9 @@ pub enum JoinEvent {
 
 struct Inner {
     events: Mutex<VecDeque<JoinEvent>>,
-    /// The socket while the attempt runs (cleared when it is handed over).
-    sock: Mutex<Option<TcpStream>>,
+    /// Closes the attempt's stream while it runs (cleared when it is handed over): the
+    /// socket's shutdown, or ending ssh.
+    sock: Mutex<Option<Closer>>,
     cancelled: AtomicBool,
     done: AtomicBool,
     waker: Waker,
@@ -132,8 +150,23 @@ pub struct Join {
     inner: Arc<Inner>,
 }
 
+/// Where an attempt connects.
+enum Route {
+    Tcp,
+    Ssh(SshRoute),
+}
+
 impl Join {
     pub fn start(cfg: JoinConfig, waker: Waker) -> Join {
+        Self::start_route(cfg, Route::Tcp, waker)
+    }
+
+    /// Join through `ssh -W`: `cfg.addrs` is not used.
+    pub fn start_ssh(cfg: JoinConfig, route: SshRoute, waker: Waker) -> Join {
+        Self::start_route(cfg, Route::Ssh(route), waker)
+    }
+
+    fn start_route(cfg: JoinConfig, route: Route, waker: Waker) -> Join {
         let inner = Arc::new(Inner {
             events: Mutex::new(VecDeque::new()),
             sock: Mutex::new(None),
@@ -143,7 +176,10 @@ impl Join {
         });
         let i2 = inner.clone();
         let spawned = std::thread::Builder::new().name("collab-join".into()).spawn(move || {
-            let out = run(&i2, &cfg);
+            let out = match &route {
+                Route::Tcp => run(&i2, &cfg),
+                Route::Ssh(r) => run_ssh(&i2, &cfg, r),
+            };
             i2.done.store(true, Ordering::SeqCst);
             match out {
                 Ok(j) => i2.push(JoinEvent::Accepted(Box::new(j))),
@@ -169,8 +205,8 @@ impl Join {
     /// `Failed(Cancelled)`. No effect once it finished.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
-        if let Some(s) = lock(&self.inner.sock).as_ref() {
-            let _ = s.shutdown(Shutdown::Both);
+        if let Some(close) = lock(&self.inner.sock).as_ref() {
+            close();
         }
     }
 }
@@ -225,7 +261,10 @@ fn run(inner: &Inner, cfg: &JoinConfig) -> Result<Joined, JoinError> {
     }
     let Some((s, peer)) = found else { return Err(JoinError::Unreachable(last)) };
     let to_io = |e: io::Error| JoinError::Protocol(e.to_string());
-    *lock(&inner.sock) = Some(s.try_clone().map_err(to_io)?);
+    let sock = s.try_clone().map_err(to_io)?;
+    *lock(&inner.sock) = Some(Arc::new(move || {
+        let _ = sock.shutdown(Shutdown::Both);
+    }));
     if inner.cancelled.load(Ordering::SeqCst) {
         return Err(JoinError::Cancelled);
     }
@@ -236,7 +275,15 @@ fn run(inner: &Inner, cfg: &JoinConfig) -> Result<Joined, JoinError> {
     inner.push(JoinEvent::Connected { peer, security_code: code });
     // The host decides without a deadline; cancelling closes the socket.
     s.set_read_timeout(None).and_then(|_| s.set_write_timeout(None)).map_err(to_io)?;
-    let (mut r, mut w) = super::secure_halves(s, est.transport).map_err(to_io)?;
+    let closer = super::socket_closer(&s).map_err(to_io)?;
+    let rs = s.try_clone().map_err(to_io)?;
+    let r = SecureReader::new(Box::new(rs) as BoxRead, est.transport.clone(), Some(closer.clone()));
+    let w = SecureWriter::new(Box::new(s) as BoxWrite, est.transport, Some(closer));
+    admit(inner, cfg, peer, code, r, w)
+}
+
+/// The `JoinRequest` and the host's answer, on the secure stream.
+fn admit(inner: &Inner, cfg: &JoinConfig, peer: SocketAddr, code: u32, mut r: SecureReader<BoxRead>, mut w: SecureWriter<BoxWrite>) -> Result<Joined, JoinError> {
     admit::write_message(&mut w, &cfg.request.encode()).map_err(|_| JoinError::Closed)?;
     let body = admit::read_message(&mut r).map_err(|e| match e.kind() {
         io::ErrorKind::InvalidData => JoinError::Protocol(e.to_string()),
@@ -253,5 +300,56 @@ fn run(inner: &Inner, cfg: &JoinConfig) -> Result<Joined, JoinError> {
             Ok(Joined { participant, resume, host_name, security_code: code, peer, reader: r, writer: w })
         }
         JoinReply::Rejected { reason } => Err(JoinError::Rejected(reason)),
+    }
+}
+
+/// Through `ssh -W`: ssh's stdio is the stream. A failure before admission is
+/// explained by how ssh ended (its exit code 255 and stderr: sign-in needed, or its message).
+fn run_ssh(inner: &Inner, cfg: &JoinConfig, route: &SshRoute) -> Result<Joined, JoinError> {
+    if inner.cancelled.load(Ordering::SeqCst) {
+        return Err(JoinError::Cancelled);
+    }
+    let peer = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), route.port);
+    let (tunnel, mut duplex) = Tunnel::spawn(route).map_err(|e| JoinError::Ssh(format!("ssh: {e}")))?;
+    *lock(&inner.sock) = Some(tunnel.interrupt());
+    // A failure while ssh is the stream: ssh's own reason wins over what the bytes said.
+    let explain = |tunnel: Tunnel, e: JoinError| -> JoinError {
+        if inner.cancelled.load(Ordering::SeqCst) {
+            return JoinError::Cancelled;
+        }
+        match tunnel.outcome() {
+            Some((Some(255), err)) => match ferrum_remote::launcher::classify_ssh_failure(&err) {
+                ferrum_remote::launcher::SshFailure::NeedsUser(why) => JoinError::SshSignIn(why),
+                ferrum_remote::launcher::SshFailure::Other(why) => JoinError::Ssh(why),
+            },
+            Some((code, err)) if !err.trim().is_empty() && matches!(e, JoinError::LinkInvalid | JoinError::Closed | JoinError::Protocol(_)) && code != Some(0) => {
+                JoinError::Ssh(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string())
+            }
+            _ => e,
+        }
+    };
+    if inner.cancelled.load(Ordering::SeqCst) {
+        drop(explain(tunnel, JoinError::Cancelled));
+        return Err(JoinError::Cancelled);
+    }
+    let est = match noise::initiate(&mut duplex, &cfg.session, &cfg.secret) {
+        Ok(e) => e,
+        Err(e) => return Err(explain(tunnel, handshake_error(e))),
+    };
+    let code = est.security_code;
+    inner.push(JoinEvent::Connected { peer, security_code: code });
+    let killer = tunnel.killer();
+    let super::ssh::Duplex { r, w } = duplex;
+    let r: BoxRead = Box::new(r);
+    let w: BoxWrite = Box::new(w);
+    let r = SecureReader::new(r, est.transport.clone(), Some(killer.clone()));
+    let w = SecureWriter::new(w, est.transport, Some(killer));
+    match admit(inner, cfg, peer, code, r, w) {
+        Ok(j) => {
+            // From now on ssh lives as long as the link (the writer's closer ends it).
+            drop(tunnel);
+            Ok(j)
+        }
+        Err(e) => Err(explain(tunnel, e)),
     }
 }
