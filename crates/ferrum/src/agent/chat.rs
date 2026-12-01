@@ -787,7 +787,9 @@ impl SidebarView for ChatView {
         // ---- header: Chat / Review / History, then the eye while
         // following, `+` and `···`; 44 px with the divider at its bottom
         let header = super::review::header_rect(&m, rect);
-        let rect = super::review::below_header(&m, rect);
+        // Agent Mode: the header spans the panel; the transcript and the composer sit in a
+        // centred column. The IDE paints as before.
+        let rect = crate::agent_mode::layout::column(wb, super::review::below_header(&m, rect));
         self.painted = Painted { header, ..Default::default() };
         self.queued_tips.clear();
         let tabs = super::review::header_tabs(wb, cx, header);
@@ -3712,6 +3714,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("notAdded".into(), json!(super::added::not_added(wb)));
         o.insert("lastChoice".into(), json!(wb.agent.last_choice));
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
+        o.insert("placement".into(), crate::agent_mode::layout::placement(wb));
     }
     v
 }

@@ -286,6 +286,11 @@ pub fn take_terminals(wb: &mut Workbench) -> Vec<crate::host::term::HostTerminal
     with_view(wb, |v, _| v.tabs.drain(..).map(|t| t.term).collect()).unwrap_or_default()
 }
 
+/// Terminals with a shell (Agent Mode's title bar and dump-state: they keep running hidden).
+pub fn running_count(wb: &mut Workbench) -> usize {
+    with_view(wb, |v, _| v.tabs.len()).unwrap_or(0)
+}
+
 /// Hang up every shell and wait briefly for each to be reaped (sequential; tests and tools).
 pub fn shutdown_all(wb: &mut Workbench) {
     for term in take_terminals(wb) {

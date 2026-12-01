@@ -702,6 +702,15 @@ pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
 
 /// Gutter state for scripted tests (`dump-state` → `/scm`): per open document its hunks,
 /// the buffer version they were computed for and whether that is the current version.
+/// Agent Mode: the gutter worker thread ends (its HEAD cache goes with it) and the
+/// documents' gutters are forgotten (recomputed when an editor shows them again).
+pub fn stop_gutter(wb: &mut Workbench) {
+    if let Some(sh) = crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared()) {
+        let mut sh = sh.borrow_mut();
+        sh.jobs.stop_gutter();
+    }
+}
+
 pub fn dump(wb: &mut Workbench) -> Value {
     let Some(sh) = crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared()) else {
         return Value::Null;

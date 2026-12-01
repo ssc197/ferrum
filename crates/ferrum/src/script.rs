@@ -1000,6 +1000,16 @@ impl Runner {
     }
 
     fn dump(&mut self) -> Value {
+        // The script's own state dumps (every `wait-for` poll builds one) are test-harness
+        // CPU, not the window's: `/process/harnessCpuMs` lets a measurement leave them out.
+        let c0 = ferrum_platform::process::thread_cpu_ns().unwrap_or(0);
+        let v = self.dump_inner();
+        let c1 = ferrum_platform::process::thread_cpu_ns().unwrap_or(0);
+        crate::agent_mode::HARNESS_CPU_NS.fetch_add(c1.saturating_sub(c0), std::sync::atomic::Ordering::Relaxed);
+        v
+    }
+
+    fn dump_inner(&mut self) -> Value {
         let ctx = self.wb.context();
         let mut v = self.wb.dump_state();
         if let Some(o) = v.as_object_mut() {
@@ -1527,10 +1537,21 @@ impl Workbench {
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        // Agent Mode
+        out["mode"] = Value::from(self.mode.name());
+        out["agentMode"] = crate::agent_mode::dump(self);
         let (project, scratch) = crate::agent_mode::scratch::dump(self);
         out["agentMode"]["project"] = project;
         out["agentMode"]["scratch"] = scratch;
         out["chat"] = crate::agent::chat::dump_chat(self);
+        out["process"] = crate::agent_mode::dump_process(self);
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            let col = crate::agent_mode::layout::column(self, self.layout.aux_content);
+            out["layout"]["nav"] = rect_json(Rect::ZERO);
+            out["layout"]["centre"] = rect_json(self.layout.aux);
+            out["layout"]["pane"] = rect_json(Rect::ZERO);
+            out["layout"]["column"] = rect_json(col);
+        }
         out["titleBar"] = json!({
             "commandCenter": {
                 "visible": self.title_paint.command_center.is_some(),
@@ -1542,7 +1563,7 @@ impl Workbench {
             "back": self.nav_button_dump(0),
             "forward": self.nav_button_dump(1),
             "controls": self.title_controls().iter().map(|(r, h)| json!({
-                "id": match h { Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "id": match h { Hit::TitleOpenInEditor => "openInEditor", Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),

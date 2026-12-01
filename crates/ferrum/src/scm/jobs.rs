@@ -75,6 +75,9 @@ pub struct Jobs {
     /// Documents the gutter worker holds HEAD state for (dump-state `/scm/gutterWorkerDocs`;
     /// drops when documents close).
     pub worker_docs: Arc<std::sync::atomic::AtomicUsize>,
+    /// The gutter worker's ends until its first request: the thread starts then (a window
+    /// that never shows a diff gutter, Agent Mode included, has no gutter thread).
+    idle_worker: std::sync::Mutex<Option<(Receiver<GutterMsg>, Sender<GutterRes>)>>,
 }
 
 impl Jobs {
@@ -82,11 +85,8 @@ impl Jobs {
         let (tx, rx) = unbounded();
         let (gtx, greq_rx) = unbounded();
         let (gres_tx, grx) = unbounded();
-        let w = waker.clone();
         let worker_docs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let wd = worker_docs.clone();
-        let _ = std::thread::Builder::new().name("ferrum-gutter".into()).spawn(move || gutter_worker(greq_rx, gres_tx, w, wd));
-        Jobs { tx, rx, gtx, grx, waker, in_flight: 0, worker_docs }
+        Jobs { tx, rx, gtx, grx, waker, in_flight: 0, worker_docs, idle_worker: std::sync::Mutex::new(Some((greq_rx, gres_tx))) }
     }
 
     pub fn spawn(&mut self, name: &str, f: impl FnOnce() -> JobResult + Send + 'static) {
@@ -103,7 +103,25 @@ impl Jobs {
         }
     }
 
+    /// End the gutter worker (Agent Mode: no editor shows a gutter); the next request
+    /// starts a new one.
+    pub fn stop_gutter(&mut self) {
+        let (gtx, greq_rx) = unbounded();
+        let (gres_tx, grx) = unbounded();
+        // dropping the old sender ends the worker's receive loop
+        self.gtx = gtx;
+        self.grx = grx;
+        self.worker_docs.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut g) = self.idle_worker.lock() {
+            *g = Some((greq_rx, gres_tx));
+        }
+    }
+
     pub fn request_gutter(&self, req: GutterReq) {
+        if let Some((greq_rx, gres_tx)) = self.idle_worker.lock().ok().and_then(|mut g| g.take()) {
+            let (w, wd) = (self.waker.clone(), self.worker_docs.clone());
+            let _ = std::thread::Builder::new().name("ferrum-gutter".into()).spawn(move || gutter_worker(greq_rx, gres_tx, w, wd));
+        }
         let _ = self.gtx.send(GutterMsg::Req(req));
     }
 

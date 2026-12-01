@@ -1148,6 +1148,10 @@ pub fn toggle_chat(wb: &mut Workbench, cx: &mut Cx) {
 /// Hide the Secondary Side Bar (the chat's own close button, "Hide Chat"). Nothing that
 /// waits there is answered: cards stay pending and badge the title bar's Chat button.
 pub fn hide_chat(wb: &mut Workbench, cx: &mut Cx) {
+    // Agent Mode: the chat is the window.
+    if wb.mode == crate::agent_mode::WindowMode::Agent {
+        return;
+    }
     wb.aux.visible = false;
     if wb.focus == crate::workbench::Focus::Aux {
         wb.focus_editor(cx);
@@ -2351,6 +2355,9 @@ fn register_commands(wb: &mut Workbench) {
     let c = &mut wb.commands;
     c.register(
         Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
+            if wb.mode == crate::agent_mode::WindowMode::Agent {
+                return;
+            }
             wb.aux.visible = !wb.aux.visible;
             if wb.aux.visible {
                 wb.focus_aux(cx);

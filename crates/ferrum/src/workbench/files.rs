@@ -241,7 +241,11 @@ impl Workbench {
             self.notify(Level::Error, &format!("'{}' is not a folder", root.display()));
             return;
         }
-        if self.workspace.is_some() {
+        // Agent Mode opens the folder light: dormant services, the
+        // user settings layer only, no session restore, no tabs closed (none are on screen;
+        // dirty documents of the previous folder stay with their journal).
+        let agent = self.mode == crate::agent_mode::WindowMode::Agent;
+        if self.workspace.is_some() && !agent {
             if self.docs.iter().any(|d| d.is_dirty()) {
                 // Never force-close a dirty buffer: back to the prompt.
                 self.close_all_then(cx, AfterCloseAll::OpenFolder(root, restore));
@@ -261,19 +265,29 @@ impl Workbench {
         // (a scratch folder of Agent Mode: never trusted, never prompted; agents allowed)
         self.trust = crate::trust::TrustState::of_local_folder(&root);
         let trusted = self.trust.trusted;
-        self.settings = crate::trust::load_settings(Some(&root), trusted);
+        // Agent Mode loads no workspace settings layer until Open in Editor.
+        self.settings = if agent { crate::trust::load_settings(None, true) } else { crate::trust::load_settings(Some(&root), trusted) };
         // No watcher yet (it could not be created): try again for this folder.
         self.try_start_watcher();
         if let Some(w) = &self.watcher {
             self.settings.watch(w);
         }
-        let ws = make_workspace(&root, &self.waker, self.watcher.as_ref(), &self.settings, trusted);
+        let ws = if agent {
+            super::Workspace::dormant(crate::host::HostPath::Local(root.clone()), 0)
+        } else {
+            make_workspace(&root, &self.waker, self.watcher.as_ref(), &self.settings, trusted)
+        };
         self.workspace = Some(ws);
         self.store.state.add_recent_folder(&root);
         self.apply_settings(cx);
-        self.load_ui_state_workspace();
-        if restore {
-            self.restore_session(cx);
+        if agent {
+            crate::agent_mode::light::opened(self);
+        } else {
+            self.load_ui_state_workspace();
+            if restore {
+                self.restore_session(cx);
+            }
+            self.am.restored.insert(crate::host::HostPath::Local(root.clone()));
         }
         let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.set_window_title(cx, Some(&title));
@@ -375,7 +389,8 @@ impl Workbench {
         if let Some(w) = &self.watcher {
             self.settings.watch(w);
         }
-        let ws = super::make_remote_workspace(&conn, generation, &root, &self.waker, &self.settings, trusted);
+        let agent = self.mode == crate::agent_mode::WindowMode::Agent;
+        let ws = if agent { super::Workspace::dormant(host_root.clone(), generation) } else { super::make_remote_workspace(&conn, generation, &root, &self.waker, &self.settings, trusted) };
         self.workspace = Some(ws);
         // Restore the explorer after a reconnect (each folder once its parent is listed).
         let expanded = self.host.remote_mut().map(|r| std::mem::take(&mut r.restore_expanded)).unwrap_or_default();
@@ -387,11 +402,16 @@ impl Workbench {
             self.store.state.add_recent_remote_folder(&key);
             self.store.save_in_background();
         }
-        crate::host::request_settings(self);
+        if !agent {
+            crate::host::request_settings(self);
+        }
         self.apply_settings(cx);
-        if !reopen && !self.host.is_collab() {
+        if agent {
+            crate::agent_mode::light::opened(self);
+        } else if !reopen && !self.host.is_collab() {
             self.load_ui_state_workspace();
             self.restore_remote_session(cx);
+            self.am.restored.insert(host_root.clone());
         }
         let title = root.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "/".into());
         self.set_window_title(cx, Some(&title));
@@ -2827,7 +2847,9 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
 
     /// Persist open tabs / layout for the current workspace.
     pub fn save_session(&mut self) {
-        if self.host.is_collab() {
+        // Agent Mode shows no tabs and no explorer: the IDE's session of the folder was
+        // saved on the switch to Agent Mode and is not overwritten.
+        if self.host.is_collab() || self.mode == crate::agent_mode::WindowMode::Agent {
             return;
         }
         let folds_before = self.store.state.folds.clone();
@@ -2974,7 +2996,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         }
     }
 
-    fn restore_session(&mut self, cx: &mut Cx) {
+    pub(crate) fn restore_session(&mut self, cx: &mut Cx) {
         let Some(root) = self.workspace.as_ref().and_then(|w| w.local_root()) else { return };
         let Some(ws) = self.store.state.workspace(&root).cloned() else { return };
         for d in &ws.expanded_dirs {

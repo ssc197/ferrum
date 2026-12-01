@@ -687,6 +687,9 @@ fn remote_missing(code: u16) -> bool {
 }
 
 pub struct DocStore {
+    /// Per-document tree-sitter (`ferrum-syntax`, one thread and a full parse each). Off in
+    /// Agent Mode: the language is recorded, no parse is spawned.
+    syntax_enabled: bool,
     docs: HashMap<DocId, Document>,
     by_path: HashMap<PathBuf, DocId>,
     by_virtual: HashMap<String, DocId>,
@@ -945,6 +948,7 @@ impl DocStore {
         let (load_tx, load_rx) = unbounded();
         let (save_tx, save_rx) = unbounded();
         DocStore {
+            syntax_enabled: true,
             docs: HashMap::new(),
             by_path: HashMap::new(),
             by_virtual: HashMap::new(),
@@ -1625,11 +1629,12 @@ impl DocStore {
 
     pub fn set_language(&mut self, id: DocId, lang: &'static Language) {
         let waker = self.waker.clone();
+        let enabled = self.syntax_enabled;
         let Some(d) = self.docs.get_mut(&id) else { return };
         d.language = lang;
         d.edit_config = edit_config(lang);
         d.hl = HighlightCache::default();
-        if d.large || !lang.has_grammar() {
+        if d.large || !lang.has_grammar() || !enabled {
             d.syntax = None;
             return;
         }
@@ -1639,6 +1644,36 @@ impl DocStore {
             Some(s) => s.set_language(lang, rope, v),
             None => d.syntax = Some(SyntaxHandle::spawn(lang, rope, v, waker)),
         }
+    }
+
+    pub fn syntax_enabled(&self) -> bool {
+        self.syntax_enabled
+    }
+
+    /// Turn per-document syntax on or off. Off: every syntax handle is dropped (its thread
+    /// ends). On: each document with a grammar gets its parse again (today's behaviour on
+    /// a load).
+    pub fn set_syntax_enabled(&mut self, on: bool) {
+        if self.syntax_enabled == on {
+            return;
+        }
+        self.syntax_enabled = on;
+        if on {
+            let langs: Vec<(DocId, &'static Language)> = self.docs.iter().filter(|(_, d)| d.is_ready() && d.language.has_grammar()).map(|(id, d)| (*id, d.language)).collect();
+            for (id, lang) in langs {
+                self.set_language(id, lang);
+            }
+        } else {
+            for d in self.docs.values_mut() {
+                d.syntax = None;
+                d.hl = HighlightCache::default();
+            }
+        }
+    }
+
+    /// Documents with a live syntax handle (dump-state `/agentMode/services`).
+    pub fn syntax_handles(&self) -> usize {
+        self.docs.values().filter(|d| d.syntax.is_some()).count()
     }
 
     /// Notify the store about edits applied to a document's buffer.

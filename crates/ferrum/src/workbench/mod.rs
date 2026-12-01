@@ -14,7 +14,7 @@ pub mod welcome;
 pub mod pane;
 
 pub use edit::{EditError, UndoGroup};
-pub use files::{OpenOptions, SaveKind};
+pub use files::{OpenOptions, SaveKind, parse_path_arg};
 
 use crate::commands::CommandRegistry;
 use crate::docs::bus::{DocBus, DocEvent, EditOrigin};
@@ -432,6 +432,36 @@ impl Workspace {
     pub fn local_root(&self) -> Option<PathBuf> {
         self.root.as_local().map(Path::to_path_buf)
     }
+
+    /// The folder `root` with dormant services (Agent Mode): no
+    /// thread, no watch, no process; every query answers empty.
+    pub fn dormant(root: crate::host::HostPath, generation: u64) -> Workspace {
+        use crate::host::services::{HostFinder, HostGit, HostTree};
+        Workspace {
+            root,
+            tree: HostTree::Dormant,
+            finder: HostFinder::Dormant,
+            git: HostGit::Dormant,
+            branch: None,
+            remote_watcher: None,
+            generation,
+            tree_cfg: None,
+            pending_expand: Vec::new(),
+        }
+    }
+
+    /// Every service is the dormant variant.
+    pub fn is_dormant(&self) -> bool {
+        self.tree.is_dormant() && self.finder.is_dormant() && self.git.is_dormant()
+    }
+
+    /// Back to the dormant variants: the live services are dropped here (their threads
+    /// end and their watches are released as on a folder switch).
+    pub fn go_dormant(&mut self) {
+        let generation = self.generation;
+        let root = self.root.clone();
+        *self = Workspace::dormant(root, generation);
+    }
 }
 
 /// Interactive chrome regions recorded during paint.
@@ -442,6 +472,8 @@ pub enum Hit {
     CommandCenter,
     /// The title bar's Chat button (toggles the chat).
     TitleChat,
+    /// Agent Mode's title bar: "Open in editor".
+    TitleOpenInEditor,
     /// The title bar's Share button.
     TitleShare,
     /// The title bar's avatar stack.
@@ -563,6 +595,8 @@ pub struct StartOptions {
     pub unattended: bool,
     /// The model test: the workbench runs on simulated effects (see [`ModelMode`]).
     pub model: Option<ModelMode>,
+    /// `--agent` / `--ide`: this window's mode; `None`: the IDE.
+    pub mode: Option<crate::agent_mode::WindowMode>,
 }
 
 /// The workbench of the model test (`tests/lane_model.rs`): the REAL workbench, document
@@ -744,6 +778,11 @@ pub struct Workbench {
     pub watch_unavailable_told: bool,
     /// Fold ranges of the documents and their worker (`folding.rs`).
     pub folding: folding::Folding,
+    /// The window's mode: the IDE, or Agent Mode (the chat only,
+    /// dormant workspace services).
+    pub mode: crate::agent_mode::WindowMode,
+    /// Agent Mode's own state (`crate::agent_mode`).
+    pub am: crate::agent_mode::State,
 }
 
 impl Workbench {
@@ -886,6 +925,8 @@ impl Workbench {
             agent: Default::default(),
             watch_unavailable_told: false,
             folding: Default::default(),
+            mode: start.mode.unwrap_or_default(),
+            am: Default::default(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -899,13 +940,18 @@ impl Workbench {
             wb.try_start_watcher();
         }
         wb.register_builtin_views();
+        crate::agent_mode::register(&mut wb);
         wb.apply_settings(cx);
         wb.load_ui_state_global();
-        wb.open_start_paths(cx);
-        // Leftover journals of an earlier session (a crash): found off the UI thread.
-        if wb.start.model.is_none() {
-            let w = wb.waker.clone();
-            wb.journal.start_scan(w);
+        if wb.mode == crate::agent_mode::WindowMode::Agent {
+            crate::agent_mode::start(&mut wb, cx);
+        } else {
+            wb.open_start_paths(cx);
+        }
+        // Leftover journals of an earlier session (a crash): found off the UI thread. In
+        // Agent Mode deferred to the first Open in Editor
+        if wb.mode == crate::agent_mode::WindowMode::Ide {
+            crate::agent_mode::start_journal_scan(&mut wb);
         }
         wb.update_builtin_status();
         wb
@@ -1255,6 +1301,7 @@ impl Workbench {
     pub fn context(&self) -> ContextKeys {
         let mut k = ContextKeys::new();
         k.set("isLinux", true);
+        k.set(crate::agent_mode::CONTEXT_KEY, self.mode == crate::agent_mode::WindowMode::Agent);
         let in_quick = self.quick.is_some();
         let blocked = in_quick || self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some();
         k.set("inQuickOpen", in_quick);
@@ -1539,6 +1586,7 @@ impl Workbench {
         // status text, tabs) catches the rest. Background noise (log lines nobody is
         // looking at, progress with unchanged text, identical git state, parses of hidden
         // documents) costs no frame.
+        let mut pt = crate::agent_mode::PhaseTimer::new();
         let sig_before = self.visible_signature();
         let mut redraw = false;
         // Fold ranges computed on the folding worker.
@@ -1554,7 +1602,9 @@ impl Workbench {
         if let Some(w) = &self.watcher {
             let events = w.poll();
             if !events.is_empty() {
-                crate::lsp::fs_events(self, &events);
+                if self.mode == crate::agent_mode::WindowMode::Ide {
+                    crate::lsp::fs_events(self, &events);
+                }
                 // Agent turns: note which changes may be the agent's (before the reloads).
                 crate::agent::attribution::fs_events(self, &events);
                 crate::agent::customize::fs_events(self, &events);
@@ -1579,6 +1629,7 @@ impl Workbench {
                 redraw |= self.doc_fs_events(&events);
             }
         }
+        pt.mark("wake:watcher");
         if let Some(ws) = self.workspace.as_mut() {
             if ws.tree.poll() {
                 redraw = true;
@@ -1653,10 +1704,12 @@ impl Workbench {
         // File operations of the script executor that finished.
         redraw |= self.drain_script_ops();
         // Documents: loads, saves, external changes.
+        pt.mark("wake:misc1");
         for ev in self.docs.poll() {
             redraw = true;
             self.handle_doc_event(ev, cx);
         }
+        pt.mark("wake:docs");
         // The documents' operation lanes: whatever reached the head is prepared / started
         // (a save's participants, a rename whose lanes are ready). Event-driven: nothing
         // here runs unless a lane exists.
@@ -1707,6 +1760,7 @@ impl Workbench {
                 redraw = true;
             }
         }
+        pt.mark("wake:misc2");
         // Views and extensions.
         for i in 0..self.sidebar.views.len() {
             if let Some(r) = views::with_sidebar(self, i, |v, wb| v.on_wake(wb, cx)) {
@@ -1718,8 +1772,10 @@ impl Workbench {
                 redraw |= r;
             }
         }
+        pt.mark("wake:views");
         // AI agents (reports itself whether anything visible changed).
         redraw |= crate::agent::on_wake(self, cx);
+        pt.mark("wake:agent");
         for i in 0..self.aux.views.len() {
             let v = views::with_aux(self, i, |v, wb| v.on_wake(wb, cx));
             redraw |= v.unwrap_or(false);
@@ -1730,14 +1786,18 @@ impl Workbench {
         }
         exts.append(&mut self.extensions);
         self.extensions = exts;
+        pt.mark("wake:exts");
         self.flush_doc_events();
+        pt.mark("wake:docEvents");
         // Edits applied during this wake (format, rename, search replace, reload) get the
         // same bookkeeping an input event would trigger (autosave / LSP flags), without
         // being mistaken for typing.
         self.after_wake(cx);
+        pt.mark("wake:after");
         if redraw || self.visible_signature() != sig_before {
             cx.request_redraw();
         }
+        pt.mark("wake:sig");
     }
 
     /// Cheap fingerprint of chrome that background work can change without telling anyone

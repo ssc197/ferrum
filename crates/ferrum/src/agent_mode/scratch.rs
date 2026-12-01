@@ -134,6 +134,9 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx) -> Result<(), String> {
     // in it): keep it across the folder open, which resets the agent state.
     let avail = wb.agent.avail.clone();
     let unsupported = wb.agent.unsupported.clone();
+    // In Agent Mode this is the light open (`open_folder_now`'s Agent Mode branch: dormant
+    // services, user settings only); trust comes from `TrustState::of_local_folder` either
+    // way, so the scratch state applies.
     wb.open_folder(cx, &folder, false);
     if wb.workspace.as_ref().and_then(|w| w.local_root()).is_none_or(|r| !ferrum_platform::paths::eq(&r, &folder)) || !wb.trust.scratch {
         return Err(format!("The scratch folder {} could not be opened.", crate::pathfmt::path(&folder)));

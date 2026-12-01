@@ -51,6 +51,16 @@ impl Workbench {
     }
 
     pub fn compute_layout(&mut self) {
+        if self.mode == crate::agent_mode::WindowMode::Agent {
+            // The chat is the window: every other region is empty.
+            self.layout = crate::agent_mode::layout::compute(self);
+            for g in &mut self.groups {
+                g.rect = Rect::ZERO;
+                g.strip = Rect::ZERO;
+                g.body = Rect::ZERO;
+            }
+            return;
+        }
         let m = self.m;
         let gap = self.gap();
         let full = Rect::new(0.0, 0.0, self.size.w, self.size.h);
@@ -185,6 +195,7 @@ impl Workbench {
     }
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx) {
+        let _pg = crate::agent_mode::PhaseGuard::new("paint");
         let t0 = std::time::Instant::now();
         // thread CPU of the paint and of its regions (measurements: bench-type-busy)
         let cpu = ferrum_platform::process::thread_cpu_ns;
@@ -207,8 +218,13 @@ impl Workbench {
         let l = self.layout.clone();
         let radius = m.px(PANEL_RADIUS);
 
-        self.paint_title_bar(scene, cx, &th);
-        self.paint_activity_bar(scene, &th);
+        let agent = self.mode == crate::agent_mode::WindowMode::Agent;
+        if agent {
+            self.paint_agent_title_bar(scene, cx, &th);
+        } else {
+            self.paint_title_bar(scene, cx, &th);
+            self.paint_activity_bar(scene, &th);
+        }
 
         // ---- side bar
         if l.sidebar.w > 0.0 {
@@ -243,7 +259,9 @@ impl Workbench {
         }
         let exts = std::mem::take(&mut self.extensions);
         super::welcome::begin_frame(self);
-        for gi in 0..self.groups.len() {
+        // Agent Mode: no editor on screen (no layout, rasterisation or minimap of a tab).
+        let painted_groups = if agent { 0 } else { self.groups.len() };
+        for gi in 0..painted_groups {
             let focused_group = gi == self.active_group;
             let g_rect = self.groups[gi].rect;
             crate::view_kit::panel(scene, g_rect, th.editor_bg);
@@ -309,13 +327,15 @@ impl Workbench {
             }
         }
         // Editor groups are separate panels (no `editorGroup.border` line between them).
-        for g in &self.groups {
+        for g in self.groups.iter().take(painted_groups) {
             crate::view_kit::panel_finish(scene, g.rect, radius, th.frame_bg, th.panel_outline);
         }
         crate::collab::follow::paint_outline(self, scene);
         self.extensions = exts;
         let ce1 = cpu();
-        self.paint_overlays(scene, cx);
+        if !agent {
+            self.paint_overlays(scene, cx);
+        }
 
         // ---- panel
         if l.panel.h > 0.0 {
@@ -343,7 +363,9 @@ impl Workbench {
         // On the frame: no fill, no top border.
         // The left group starts at the side bar's left edge + 2 (EDGE + 2 without a side bar).
         let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
-        self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
+        if !agent {
+            self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
+        }
         super::chrome_focus::paint_ring(self, scene);
 
         // ---- sash highlight
@@ -385,7 +407,7 @@ impl Workbench {
 
         // ---- popups
         let full = Rect::new(0.0, 0.0, self.size.w, self.size.h);
-        let toast_area = Rect::new(0.0, 0.0, self.size.w, l.status.y);
+        let toast_area = Rect::new(0.0, 0.0, self.size.w, if agent { self.size.h - self.gap() } else { l.status.y });
         self.toasts.paint(scene, cx, toast_area, &th, &m);
         if let Some((_, menu)) = self.menu_open.as_mut() {
             menu.paint(scene, cx, full, &th, &m);

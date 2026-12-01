@@ -270,6 +270,14 @@ impl Workbench {
                 }
                 Hit::TitleShare => return Some(Target::new(r, "Collaboration session".to_string(), Place::Below)),
                 Hit::TitleAvatars => return Some(Target::new(r, crate::collab::ui::avatars_tooltip(self), Place::Below)),
+                Hit::TitleOpenInEditor => {
+                    let mut t = self.tip_with_key("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR);
+                    let n = crate::agent_mode::unsaved_count(self);
+                    if n > 0 {
+                        t.push_str(&format!("\n{n} unsaved file{} in the editor", if n == 1 { "" } else { "s" }));
+                    }
+                    return Some(Target::new(r, t, Place::Below));
+                }
                 Hit::TitleChat => {
                     let n = crate::agent::attention_count(self);
                     let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");
