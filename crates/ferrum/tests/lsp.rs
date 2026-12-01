@@ -1305,6 +1305,34 @@ fn ctrl_click_when_the_server_finds_nothing() {
     assert_eq!(code, 0, "{err}\n{}", st["status"]);
 }
 
+/// End to end with the real rust-analyzer (when installed; slow, so ignored by default):
+/// Ctrl+click on a call into another file jumps to its definition, Ctrl+click on `mod`
+/// opens the module, and Back returns each time.
+/// `cargo test -p ferrum --test lsp -- --ignored real_rust_analyzer`
+#[test]
+#[ignore]
+fn real_rust_analyzer_ctrl_click() {
+    let Some(ra) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("rust-analyzer")).find(|f| f.is_file())) else {
+        eprintln!("rust-analyzer not installed: skipped");
+        return;
+    };
+    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": ra.to_string_lossy(), "args": [] } } }));
+    std::fs::write(e.ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(e.ws.join("src/util.rs"), "pub fn helper() {\n    println!(\"hi\");\n}\n").unwrap();
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "mod util;\n\nfn main() {\n    util::helper();\n}\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 13);
+    let (mx, my) = point_of(&e, &f, 1, 6);
+    // rust-analyzer answers once it has loaded the crate: retry the click until it does
+    let script = format!(
+        "settle\nwait-for 60000 /lsp/servers/0/status == \"Ready\"\nwait 8000\nctrlclick {x} {y}\nwait-for 60000 /active/path contains \"util.rs\"\nassert-state /active/cursors/0/line 1\nassert-state /active/cursors/0/col 8\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"main.rs\"\nassert-state /active/cursors/0/line 4\n\
+         ctrlclick {mx} {my}\nwait-for 20000 /active/path contains \"util.rs\"\nkey ctrl+alt+-\nwait-for 3000 /active/path contains \"main.rs\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
 /// Restricted Mode says that language servers are off (and the server-less fallback
 /// still works); a missing server's notice names the install command.
 #[test]
