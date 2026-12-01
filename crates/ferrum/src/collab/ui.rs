@@ -48,10 +48,11 @@ pub fn initials(name: &str) -> String {
 }
 
 /// The text colour on a participant colour: the colour's own dark tint
-/// or white on a dark colour.
+/// or white, whichever contrasts more
 pub fn on_color(c: Color) -> Color {
-    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if lum > 0.35 { Color { r: c.r * 0.11, g: c.g * 0.11, b: c.b * 0.11, a: 1.0 } } else { Color::rgb(0xffffff) }
+    let tint = Color { r: c.r * 0.11, g: c.g * 0.11, b: c.b * 0.11, a: 1.0 };
+    let white = Color::rgb(0xffffff);
+    if crate::theme::contrast(tint, c) >= crate::theme::contrast(white, c) { tint } else { white }
 }
 
 /// A circle with initials.

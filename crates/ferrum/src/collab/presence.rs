@@ -545,7 +545,8 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::super::ui::on_color;
-    use crate::theme::{Theme, UiTheme, contrast};
+    use crate::theme::{UiTheme, contrast};
+    use ferrum_syntax::Theme;
     use ferrum_collab::presence::{FLAG_NAME_CHARS, sanitize_name};
 
     /// The flag text (and avatar initials) on every participant colour of every
