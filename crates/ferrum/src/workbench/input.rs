@@ -959,6 +959,16 @@ impl Workbench {
                         cx.request_redraw();
                         return;
                     }
+                    Some(Hit::TitleNav(i)) => {
+                        // Disabled (nothing in that direction): the click does nothing.
+                        self.tooltip_hide(cx, true);
+                        if crate::lsp::nav::can_navigate(self, i == 0) {
+                            let cmd = if i == 0 { "workbench.action.navigateBack" } else { "workbench.action.navigateForward" };
+                            self.run_command(cx, cmd, &Value::Null);
+                        }
+                        cx.request_redraw();
+                        return;
+                    }
                     Some(Hit::TitleShare) => {
                         self.tooltip_hide(cx, true);
                         crate::collab::ui::share_clicked(self, cx);
