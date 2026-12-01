@@ -307,6 +307,13 @@ pub fn dump_process(wb: &Workbench) -> Value {
             .unwrap_or(0);
         json!({
             "rssKb": field("VmRSS:"),
+            // memory breakdown (the memory investigation): peak, heap/stack vs mapped files
+            // (binary, fonts) vs shared memory, and the address space reserved
+            "hwmKb": field("VmHWM:"),
+            "rssAnonKb": field("RssAnon:"),
+            "rssFileKb": field("RssFile:"),
+            "rssShmemKb": field("RssShmem:"),
+            "vmSizeKb": field("VmSize:"),
             "threads": names.len(),
             "threadNames": names,
             "children": children(),
