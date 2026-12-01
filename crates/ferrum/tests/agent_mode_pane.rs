@@ -387,3 +387,45 @@ fn at_lists_files_from_the_review_snapshot_not_the_finder() {
     assert!(c["agent"]["view"].to_string().contains("zebra.md") || c["chat"].to_string().contains("zebra.md"), "attached: {}", c["chat"]);
     assert!(Path::new(&e.ws).exists());
 }
+
+/// Screenshots (run on request): `FERRUM_SHOTS=<dir> cargo test -p ferrum --test
+/// agent_mode_pane -- --ignored screenshots`: the empty state, a transcript with the change
+/// card and the pane on a file, the narrow window, the handoff pane.
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-agent-mode-a4".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |n: &str| format!("shot {}\n", dir.join(format!("{n}.png")).display());
+    let render = |e: &Env, script: &str, size: &str| {
+        let sp = e.root.join("script.txt");
+        std::fs::write(&sp, script).unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--size").arg(size).arg("--screenshot").arg(dir.join("unused.png")).arg("--script").arg(&sp).arg("--agent").arg(&e.ws);
+        cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("HOME", e.root.join("home"))
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        let o = common::output(&mut cmd);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+    let e = setup(json!([three_files()]));
+    let s = format!(
+        "settle\n{OPEN}settle\nwait 200\nsettle\n{}{SUBMIT}{}cmd ferrum.agentMode.openChanges {{\"file\": \"{}\"}}\nsettle\nwait 200\nsettle\n{}resize 820 760\nsettle\n{}",
+        shot("agent-mode-empty"),
+        turn_reviewed(0, 3),
+        p(&e.ws.join("src/b.rs")),
+        shot("agent-mode-card-and-pane"),
+        shot("agent-mode-pane-narrow")
+    );
+    render(&e, &s, "1440x900");
+    let e = claude_env();
+    let s = format!(
+        "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"rename it\"}}\n{}\
+         cmd workbench.action.chat.handoff\nwait-for 20000 /agent/handoff/stage == \"review\"\nsettle\nwait 200\nsettle\n{}",
+        turn_done(0),
+        shot("agent-mode-handoff-pane")
+    );
+    render(&e, &s, "1440x900");
+}

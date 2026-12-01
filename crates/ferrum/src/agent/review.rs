@@ -685,6 +685,8 @@ impl ReviewView {
     fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, x: f32, y: f32, label: &str, a: Act, primary: bool) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
+        // the side pane holds no Ember element
+        let primary = primary && !self.pane;
         let l = cx.text().shape(label, FontId::UI, m.ui, if primary { th.button_fg } else { th.button_secondary_fg });
         let r = Rect::new(x, y, l.width() + m.px(16.0), m.px(24.0));
         let i = self.push(r, a);
