@@ -746,7 +746,7 @@ fn definition_fallback(wb: &mut Workbench, fb: Fallback) {
         return;
     };
     let word = fb.word.clone();
-    let here_row = wb.docs.get(fb.doc).map(|d| d.buffer.row_of(fb.off) as u32);
+    let here_row = wb.docs.get(fb.doc).map(|d| d.buffer.row_of(fb.off));
     spawn_click(wb, move || {
         let mut defs = search_definitions(&root, lang, &word);
         defs.retain(|(p, l, _)| !(local_path(p) == here && Some(*l) == here_row));

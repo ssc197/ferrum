@@ -516,12 +516,7 @@ fn resolve_js(pr: &dyn Probe, spec: &str, file: &str, root: &str) -> Option<Stri
 fn py_module(pr: &dyn Probe, base: &str, module: &str) -> Option<String> {
     let rel = module.replace('.', "/");
     let p = if rel.is_empty() { base.to_string() } else { join(base, &rel) };
-    for c in [format!("{p}.py"), format!("{p}.pyi"), format!("{p}/__init__.py"), format!("{p}/__init__.pyi")] {
-        if pr.is_file(&c) {
-            return Some(c);
-        }
-    }
-    None
+    [format!("{p}.py"), format!("{p}.pyi"), format!("{p}/__init__.py"), format!("{p}/__init__.pyi")].into_iter().find(|c| pr.is_file(c))
 }
 
 fn resolve_py(pr: &dyn Probe, level: u32, module: &str, name: Option<&str>, file: &str, root: &str) -> Option<String> {
