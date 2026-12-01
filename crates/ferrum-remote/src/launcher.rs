@@ -199,6 +199,65 @@ pub fn ssh_args(dest: &str, control: Option<&Path>, mode: SshMode, remote: Optio
     a
 }
 
+/// The options every connection of a collaboration transport shares with the launcher's
+/// no configured remote command or tty, the connect timeout, and
+/// never a prompt.
+fn collab_options(a: &mut Vec<OsString>) {
+    for o in ["RemoteCommand=none", "RequestTTY=no", "ConnectTimeout=30", "BatchMode=yes"] {
+        a.push("-o".into());
+        a.push(o.into());
+    }
+}
+
+/// A collaboration guest's stream through ssh: `ssh <options> -W
+/// 127.0.0.1:<port> -- <dest>`, whose stdin / stdout are the stream to the host's listener
+/// on `dest`'s loopback. `mode` is [`SshMode::Batch`] (never prompts; reuses the control
+/// master the terminal sign-in left, as the bootstrap does). The destination follows `--`.
+pub fn ssh_stdio_args(dest: &str, control: Option<&Path>, mode: SshMode, port: u16) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    collab_options(&mut a);
+    if let Some(cp) = control {
+        a.push("-o".into());
+        a.push(format!("ControlPath={}", cp.display()).into());
+        a.push("-o".into());
+        a.push(if mode == SshMode::Batch { "ControlMaster=no".into() } else { "ControlMaster=auto".into() });
+    }
+    a.push("-W".into());
+    a.push(format!("127.0.0.1:{port}").into());
+    a.push("--".into());
+    a.push(dest.into());
+    a
+}
+
+/// The host's meeting point on a server both sides reach: `ssh
+/// <options> -o ExitOnForwardFailure=yes -N -R 127.0.0.1:0:127.0.0.1:<port> -- <dest>`, a
+/// remote forward from a port the server allocates on its loopback to the host's listener.
+/// The allocated port is read from ssh's stderr ([`parse_allocated_port`]).
+pub fn ssh_reverse_args(dest: &str, port: u16) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    collab_options(&mut a);
+    a.push("-o".into());
+    a.push("ExitOnForwardFailure=yes".into());
+    a.push("-N".into());
+    a.push("-R".into());
+    a.push(format!("127.0.0.1:0:127.0.0.1:{port}").into());
+    a.push("--".into());
+    a.push(dest.into());
+    a
+}
+
+/// ssh's "Allocated port <n> for remote forward to 127.0.0.1:<port>" line: `n`, when the
+/// line is about the forward to `port`.
+pub fn parse_allocated_port(line: &str, port: u16) -> Option<u16> {
+    let rest = line.trim().strip_prefix("Allocated port ")?;
+    let (n, to) = rest.split_once(' ')?;
+    let target = to.strip_prefix("for remote forward to ")?;
+    if target.trim() != format!("127.0.0.1:{port}") && target.trim() != format!("localhost:{port}") {
+        return None;
+    }
+    n.parse::<u16>().ok().filter(|n| *n != 0)
+}
+
 /// `ssh` for one destination.
 #[derive(Clone, Debug)]
 pub struct SshLauncher {
@@ -603,6 +662,31 @@ mod tests {
         let dash = a.iter().position(|x| x == "--").unwrap();
         assert_eq!(&a[dash..], ["--", "box", "'/home/u/.ferrum-server/0.1.0-abc/ferrum-server' '--stdio'"]);
         assert_eq!(remote_command(&["sh", "-c", "echo \"$1\"", "sh", "a'b"]), r#"'sh' '-c' 'echo "$1"' 'sh' 'a'\''b'"#);
+    }
+
+    #[test]
+    fn ssh_collab_argv() {
+        let cp = PathBuf::from("/run/user/1/ferrum-ssh/%C");
+        let a = strs(&ssh_stdio_args("me@box", Some(&cp), SshMode::Batch, 40123));
+        assert_eq!(
+            a,
+            [
+                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ControlPath=/run/user/1/ferrum-ssh/%C", "-o",
+                "ControlMaster=no", "-W", "127.0.0.1:40123", "--", "me@box"
+            ]
+        );
+        let a = strs(&ssh_reverse_args("box", 40123));
+        assert_eq!(
+            a,
+            [
+                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-N", "-R",
+                "127.0.0.1:0:127.0.0.1:40123", "--", "box"
+            ]
+        );
+        assert_eq!(parse_allocated_port("Allocated port 41234 for remote forward to 127.0.0.1:40123\r\n", 40123), Some(41234));
+        assert_eq!(parse_allocated_port("Allocated port 41234 for remote forward to 127.0.0.1:9", 40123), None);
+        assert_eq!(parse_allocated_port("Warning: Permanently added 'box' to the list of known hosts.", 40123), None);
+        assert_eq!(parse_allocated_port("Allocated port 0 for remote forward to 127.0.0.1:40123", 40123), None);
     }
 
     #[test]
