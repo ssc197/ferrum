@@ -59,6 +59,24 @@ struct Env {
     link_file: PathBuf,
     /// Where the host's window is (a remote window shares its folder too).
     kind: HostKind,
+    _turn: Turn,
+}
+
+/// The scenarios that assert typing latency run alone: with the remote-host scenarios this binary
+/// starts enough processes at once to make a p95 bound measure the machine's load.
+static TURNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[allow(dead_code)] // held for its drop
+enum Turn {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Alone(std::sync::RwLockWriteGuard<'static, ()>),
+}
+
+/// [`env`] for a scenario that measures latency: no other scenario of this binary runs
+/// meanwhile.
+fn env_alone() -> Env {
+    let turn = Turn::Alone(TURNS.write().unwrap_or_else(|e| e.into_inner()));
+    env_with(turn)
 }
 
 /// The host's window: local, or a remote window over the test server, the fake ssh or the
@@ -127,6 +145,10 @@ fn n() -> u64 {
 /// host's user settings (name "Sam", and a fake agent that edits through the buffers) and
 /// the guest's (name "Guest").
 fn env() -> Env {
+    env_with(Turn::Shared(TURNS.read().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn env_with(turn: Turn) -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let ws = root.join("work").join("proj");
@@ -163,7 +185,7 @@ fn env() -> Env {
     .unwrap();
     std::fs::write(guest_cfg.join("settings.json"), json!({"ferrum.collab.userName": "Guest"}).to_string()).unwrap();
     let link_file = root.join("link.txt");
-    Env { _dir: dir, root, ws, host_cfg, guest_cfg, link_file, kind: HostKind::Local }
+    Env { _dir: dir, root, ws, host_cfg, guest_cfg, link_file, kind: HostKind::Local, _turn: turn }
 }
 
 /// [`env`] with the host's window on `kind` (its folder trusted under that host's key).
@@ -1203,7 +1225,7 @@ impl RawGuest {
 /// in flight then are lost and counted, and everything else arrived.
 #[test]
 fn flooding_guest() {
-    let e = env();
+    let e = env_alone();
     let notes = p(&e.ws.join("notes.txt"));
     let mut h = host(
         &e,
@@ -1295,7 +1317,7 @@ fn flooding_guest() {
 /// by `FERRUM_TEST_COLLAB_OUTBOX`); the host never waits for it.
 #[test]
 fn slow_guest_is_disconnected() {
-    let e = env();
+    let e = env_alone();
     let notes = p(&e.ws.join("notes.txt"));
     let big = "slow ".repeat(52_000); // 260 KB per paste
     let mut script = format!(
@@ -1319,6 +1341,7 @@ fn slow_guest_is_disconnected() {
     drop(raw);
     check(&hr, "host");
     assert!(hr.err.contains("connection too slow"), "{}", tail(&hr.err));
+    eprintln!("slow guest: host typing p95 {} ms after the disconnect", hr.state["benchType"]["p95_ms"]);
     assert!(hr.state["benchType"]["p95_ms"].as_f64().unwrap() < 50.0, "{}", hr.state["benchType"]);
 }
 
