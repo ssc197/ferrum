@@ -304,7 +304,10 @@ impl Workbench {
             match g.hit(pos) {
                 Some(crate::tabs::TabHit::Tab(i)) => {
                     let r = g.tab_rect(i)?.intersect(&g.strip);
-                    let doc = self.docs.get(g.tabs.get(i)?.view.doc)?;
+                    let t = g.tabs.get(i)?;
+                    let Some(doc) = t.doc().and_then(|d| self.docs.get(d)) else {
+                        return Some(Target::new(r, t.title(&self.docs), Place::Below));
+                    };
                     return Some(Target::new(r, doc.tab_tooltip(), Place::Below));
                 }
                 Some(crate::tabs::TabHit::Close(i)) => {

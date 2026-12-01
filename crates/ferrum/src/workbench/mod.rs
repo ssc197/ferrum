@@ -9,6 +9,8 @@ mod input;
 pub mod paint;
 pub mod views;
 pub mod breadcrumbs;
+pub mod welcome;
+pub mod pane;
 
 pub use edit::{EditError, UndoGroup};
 pub use files::{OpenOptions, SaveKind};
@@ -430,6 +432,8 @@ pub enum Hit {
     Status(usize),
     ToastClose(u64),
     WelcomeAction(usize),
+    /// An item of the full welcome page (`welcome::WelcomeState::items` index).
+    Welcome(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -657,6 +661,8 @@ pub struct Workbench {
     pub title_paint: TitlePaint,
     /// Breadcrumb segments as last painted: (group, rect, segment).
     pub breadcrumbs: Vec<(usize, Rect, breadcrumbs::Segment)>,
+    /// The welcome page of empty editor groups.
+    pub welcome: welcome::WelcomeState,
     /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
     pub redraws: u64,
     pub wakes: u64,
@@ -816,6 +822,7 @@ impl Workbench {
             window_theme_dark: None,
             title_paint: TitlePaint::default(),
             breadcrumbs: Vec::new(),
+            welcome: Default::default(),
             redraws: 0,
             wakes: 0,
             syntax_seen: Default::default(),
@@ -916,8 +923,8 @@ impl Workbench {
             crate::commands::Command::new("workbench.test.minimapBudget", "Minimap Budget (test)", |wb, _, a| {
                 let us = a.get("us").and_then(Value::as_u64).unwrap_or(6000);
                 for g in &mut wb.groups {
-                    for t in &mut g.tabs {
-                        t.view.minimap.budget = Some(Duration::from_micros(us));
+                    for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                        tv.minimap.budget = Some(Duration::from_micros(us));
                     }
                 }
             })
@@ -1248,6 +1255,12 @@ impl Workbench {
             }
         } else {
             k.set("inputFocus", in_quick);
+            // A pane tab (the Settings editor) adds its own keys.
+            if let Some(g) = self.groups.get(self.active_group)
+                && let Some(crate::tabs::Tab { content: crate::tabs::TabContent::Pane { pane: Some(p), .. }, .. }) = g.active_tab()
+            {
+                p.context_keys(!blocked && self.focus == Focus::Editor, &mut k);
+            }
         }
         for v in self.sidebar.views.iter().flatten() {
             v.global_context_keys(&mut k);
@@ -1419,9 +1432,9 @@ impl Workbench {
                 let now = Instant::now();
                 let mut again = false;
                 for g in &mut self.groups {
-                    for t in &mut g.tabs {
-                        if t.view.scroll.is_animating() {
-                            again |= t.view.scroll.tick(now);
+                    for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                        if tv.scroll.is_animating() {
+                            again |= tv.scroll.tick(now);
                         }
                     }
                 }
@@ -1459,7 +1472,7 @@ impl Workbench {
         let animating = self
             .groups
             .iter()
-            .any(|g| g.tabs.iter().any(|t| t.view.scroll.is_animating()));
+            .any(|g| g.tabs.iter().filter_map(|t| t.view()).any(|v| v.scroll.is_animating()));
         if animating {
             self.timers.request(cx, ferrum_gfx::ui::SmoothScroll::FRAME, TIMER_SCROLL);
         }
@@ -1701,7 +1714,8 @@ impl Workbench {
             g.tabs.len().hash(&mut h);
             g.active.hash(&mut h);
             for t in &g.tabs {
-                t.view.doc.hash(&mut h);
+                t.doc().hash(&mut h);
+                t.pane_kind().hash(&mut h);
                 t.preview.hash(&mut h);
             }
         }

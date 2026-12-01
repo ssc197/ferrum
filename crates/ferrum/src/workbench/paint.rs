@@ -3,7 +3,7 @@
 use super::{Focus, Hit, UI_SEMIBOLD, WbDrag, Workbench};
 use crate::editor::{PaintInput, paint_editor};
 use crate::icons::{self, Icon};
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -42,17 +42,6 @@ pub const ACTIVITY_W: f32 = 44.0;
 /// Minimum widths of the side bar and the secondary side bar.
 pub const SIDEBAR_MIN: f32 = 170.0;
 pub const AUX_MIN: f32 = 320.0;
-
-/// Welcome page shortcuts: (label, command).
-pub const WELCOME: &[(&str, &str)] = &[
-    ("Show All Commands", "workbench.action.showCommands"),
-    ("Go to File", "workbench.action.quickOpen"),
-    ("Open Folder", "workbench.action.files.openFolder"),
-    ("New File", "workbench.action.files.newUntitledFile"),
-    ("Toggle Terminal", "workbench.action.terminal.toggleTerminal"),
-    ("Open Settings", "workbench.action.openSettingsJson"),
-];
-
 
 impl Workbench {
     /// The gap between floating panels and at the window's edges:
@@ -251,12 +240,13 @@ impl Workbench {
             }
         }
         let exts = std::mem::take(&mut self.extensions);
+        super::welcome::begin_frame(self);
         for gi in 0..self.groups.len() {
             let focused_group = gi == self.active_group;
             let g_rect = self.groups[gi].rect;
             crate::view_kit::panel(scene, g_rect, th.editor_bg);
             if self.groups[gi].tabs.is_empty() {
-                self.paint_welcome(scene, cx, g_rect);
+                self.paint_welcome(scene, cx, gi, g_rect);
                 continue;
             }
             {
@@ -264,6 +254,17 @@ impl Workbench {
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
+            // A pane tab (the Settings editor) paints itself below the tab strip.
+            if self.groups[gi].active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+                let (strip, gr) = (self.groups[gi].strip, self.groups[gi].rect);
+                let body = Rect::new(gr.x, strip.bottom(), gr.w, (gr.bottom() - strip.bottom()).max(0.0));
+                let focused = focused_group && self.focus == Focus::Editor && self.window_focused && self.quick.is_none() && self.modal.is_none();
+                let ti = self.groups[gi].active;
+                scene.push_clip(body);
+                super::pane::with_pane(self, gi, ti, |p, wb| p.paint(wb, scene, cx, body, focused));
+                scene.pop_clip();
+                continue;
+            }
             if super::breadcrumbs::shown(self, gi) {
                 let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
                 let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
@@ -276,8 +277,7 @@ impl Workbench {
                 && self.quick.is_none()
                 && self.modal.is_none();
             let g = &mut self.groups[gi];
-            let Some(tab) = g.active_tab_mut() else { continue };
-            let view = &mut tab.view;
+            let Some(view) = g.active_view_mut() else { continue };
             let caret_focus = editor_focused && view.find.focus == crate::editor::find::FindFocus::None;
             if let Some(doc) = self.docs.get_mut(view.doc) {
                 let inp = PaintInput {
@@ -684,57 +684,6 @@ impl Workbench {
             (None, None) if self.host.is_remote() => format!("[{}] - Ferrum", self.host.label()),
             (None, None) => "Ferrum".into(),
         }
-    }
-
-    fn paint_welcome(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect) {
-        let th = &self.theme;
-        let m = self.m;
-        scene.fill_rect(r, th.editor_bg);
-        let big = cx.text().shape_line(
-            "Ferrum",
-            FontId::UI,
-            m.px(44.0),
-            &[(0..6, TextStyle::color(th.fg.fade(0.22)).bold())],
-        );
-        let row_h = m.px(30.0);
-        let block_h = big.height() + m.px(30.0) + WELCOME.len() as f32 * row_h;
-        let mut y = r.y + ((r.h - block_h) * 0.45).max(m.px(20.0));
-        scene.push_clip(r);
-        scene.draw_text_line(&big, Point::new(r.x + (r.w - big.width()) * 0.5, y), big.height());
-        y += big.height() + m.px(30.0);
-        let cx_mid = r.x + r.w * 0.5;
-        for (i, (label, cmd)) in WELCOME.iter().enumerate() {
-            let lab = cx.text().shape(label, FontId::UI, m.ui, th.desc_fg);
-            let rr = Rect::new(cx_mid - m.px(170.0), y, m.px(340.0), row_h);
-            scene.draw_text_line(&lab, Point::new(cx_mid - m.px(10.0) - lab.width(), y), row_h);
-            if let Some(kb) = self.keymap.label_for(cmd) {
-                let mut x = cx_mid + m.px(10.0);
-                for (pi, part) in kb.split(' ').enumerate() {
-                    if pi > 0 {
-                        x += m.px(6.0);
-                    }
-                    for key in part.split('+') {
-                        let kl = cx.text().shape(key, FontId::UI, m.ui_small, th.keybinding_fg);
-                        let cw = kl.width() + m.px(10.0);
-                        let cap = Rect::new(x, y + m.px(5.0), cw, row_h - m.px(10.0));
-                        scene.rect(
-                            cap,
-                            ferrum_gfx::RectStyle {
-                                fill: th.keybinding_bg,
-                                border_color: th.keybinding_border,
-                                border_width: 1.0,
-                                radius: 3.0,
-                            },
-                        );
-                        scene.draw_text_line(&kl, Point::new(cap.x + m.px(5.0), cap.y), cap.h);
-                        x = cap.right() + m.px(3.0);
-                    }
-                }
-            }
-            self.hits.push(rr, Hit::WelcomeAction(i));
-            y += row_h;
-        }
-        scene.pop_clip();
     }
 
     fn paint_panel(&mut self, scene: &mut Scene, cx: &mut Cx, l: &Layout) {

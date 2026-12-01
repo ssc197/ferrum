@@ -33,7 +33,7 @@ fn with_explorer(wb: &mut Workbench, f: impl FnOnce(&mut Explorer, &mut Workbenc
     with_sidebar_of::<Explorer, _>(wb, explorer::ID, f);
 }
 
-fn open_settings_file(wb: &mut Workbench, cx: &mut Cx, path: PathBuf, template: &str) {
+pub(crate) fn open_settings_file(wb: &mut Workbench, cx: &mut Cx, path: PathBuf, template: &str) {
     if !path.exists() {
         if let Some(p) = path.parent() {
             let _ = std::fs::create_dir_all(p);
@@ -122,46 +122,89 @@ fn indentation_picker(wb: &mut Workbench) {
     });
 }
 
-fn recent_picker(wb: &mut Workbench) {
-    let mut items: Vec<QuickItem> = wb
+/// A folder of the recent list: what the Open Recent picker and the welcome page
+/// show. Local folders first, then remote ones, each newest first
+/// (the state keeps the two lists apart, with no time to merge them by).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentEntry {
+    /// The folder's name.
+    pub name: String,
+    /// The folder that holds it (`/work` for `/work/alpha`).
+    pub parent: String,
+    /// The picker's description: the path, with the remote host in brackets.
+    pub description: String,
+    /// "WSL", "SSH" or "Container" for a remote folder.
+    pub tag: Option<&'static str>,
+    /// What [`open_recent`] takes.
+    pub id: String,
+}
+
+/// The tag of a remote key's authority (`wsl+Ubuntu` -> "WSL").
+fn remote_tag(auth: &str) -> &'static str {
+    match auth.split_once('+').map(|x| x.0) {
+        Some("ssh-remote") => "SSH",
+        Some("attached-container") => "Container",
+        _ => "WSL",
+    }
+}
+
+pub fn recent_entries(wb: &Workbench) -> Vec<RecentEntry> {
+    let mut out: Vec<RecentEntry> = wb
         .store
         .state
         .recent_folders
         .iter()
-        .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        .map(|p| RecentEntry {
+            name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            parent: p.parent().map(|q| q.to_string_lossy().into_owned()).unwrap_or_default(),
             description: p.to_string_lossy().into_owned(),
+            tag: None,
             id: p.to_string_lossy().into_owned(),
-            icon: Some(crate::icons::Icon::Files),
-            ..Default::default()
         })
         .collect();
     // Remote folders: "proj  ~/proj [WSL: Ubuntu]" (VS Code's recent list).
     for k in &wb.store.state.recent_remote_folders {
         let Some((auth, path)) = crate::trust::split_remote_key(k) else { continue };
         let label = crate::host::Authority::label_of_prefix(auth);
-        let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
-        items.push(QuickItem {
-            label: name,
-            description: format!("{path} [{label}]"),
-            id: format!("\u{0}{k}"),
-            icon: Some(crate::icons::Icon::Remote),
-            ..Default::default()
-        });
+        let trimmed = path.trim_end_matches('/');
+        let name = trimmed.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
+        let parent = match trimmed.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(i) => trimmed[..i].to_string(),
+            None => String::new(),
+        };
+        out.push(RecentEntry { name, parent, description: format!("{path} [{label}]"), tag: Some(remote_tag(auth)), id: format!("\u{0}{k}") });
     }
-    quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| {
-        if let Some(k) = it.id.strip_prefix('\u{0}') {
-            if let Some((auth, path)) = crate::trust::split_remote_key(k)
-                && let Some(a) = crate::host::Authority::parse(auth)
-                && let Some(p) = crate::host::launch::percent_decoded_path(path)
-            {
-                wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
-            }
-            return;
+    out
+}
+
+/// Open a [`RecentEntry`] by its id, as the picker does.
+pub fn open_recent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    if let Some(k) = id.strip_prefix('\u{0}') {
+        if let Some((auth, path)) = crate::trust::split_remote_key(k)
+            && let Some(a) = crate::host::Authority::parse(auth)
+            && let Some(p) = crate::host::launch::percent_decoded_path(path)
+        {
+            wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
         }
-        let p = PathBuf::from(&it.id);
-        wb.open_folder(cx, &p, true);
-    });
+        return;
+    }
+    let p = PathBuf::from(id);
+    wb.open_folder(cx, &p, true);
+}
+
+fn recent_picker(wb: &mut Workbench) {
+    let items: Vec<QuickItem> = recent_entries(wb)
+        .into_iter()
+        .map(|e| QuickItem {
+            label: e.name,
+            description: e.description,
+            icon: Some(if e.tag.is_some() { crate::icons::Icon::Remote } else { crate::icons::Icon::Files }),
+            id: e.id,
+            ..Default::default()
+        })
+        .collect();
+    quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| open_recent(wb, cx, &it.id));
 }
 
 fn copy_path(wb: &mut Workbench, cx: &mut Cx, a: &Value, relative: bool) {
@@ -259,7 +302,7 @@ pub fn register(r: &mut CommandRegistry) {
             d.views += 1;
         }
         let g = wb.active_group;
-        wb.groups[g].add(crate::tabs::Tab { view: crate::editor::EditorView::new(vid, id), preview: false }, |_| false);
+        wb.groups[g].add(crate::tabs::Tab::new(crate::editor::EditorView::new(vid, id), false), |_| false);
         wb.focus = Focus::Editor;
         wb.reset_blink(cx);
     }));
@@ -314,8 +357,8 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.closeAllEditors", "Close All Editors", "View", |wb, cx, _| wb.close_all(cx, false)));
     r.register(c("workbench.action.closeOtherEditors", "Close Other Editors in Group", "View", |wb, cx, _| {
         let g = &wb.groups[wb.active_group];
-        let keep = g.active_view().map(|v| v.id);
-        let ids: Vec<_> = g.tabs.iter().map(|t| t.view.id).filter(|id| Some(*id) != keep).collect();
+        let keep = g.active_tab().map(|t| t.id());
+        let ids: Vec<_> = g.tabs.iter().map(|t| t.id()).filter(|id| Some(*id) != keep).collect();
         for id in ids {
             wb.close_view(cx, id, false);
         }
@@ -324,8 +367,8 @@ pub fn register(r: &mut CommandRegistry) {
         let ids: Vec<_> = wb.groups[wb.active_group]
             .tabs
             .iter()
-            .filter(|t| !wb.docs.get(t.view.doc).is_some_and(|d| d.is_dirty()))
-            .map(|t| t.view.id)
+            .filter(|t| !t.doc().and_then(|d| wb.docs.get(d)).is_some_and(|d| d.is_dirty()))
+            .map(|t| t.id())
             .collect();
         for id in ids {
             wb.close_view(cx, id, false);
@@ -412,9 +455,8 @@ pub fn register(r: &mut CommandRegistry) {
         let p = wb.settings.user_path().to_path_buf();
         open_settings_file(wb, cx, p, "{\n    \n}\n");
     }));
-    r.register(c("workbench.action.openSettings", "Open Settings", "Preferences", |wb, cx, _| {
-        wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
-    }));
+    // `workbench.action.openSettings` and the Settings editor's commands: `settings_ui`.
+    crate::settings_ui::register(r);
     r.register(c("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)", "Preferences", |wb, cx, _| {
         let p = crate::workbench::keybindings_path();
         open_settings_file(wb, cx, p, "// Place your key bindings in this file to override the defaults\n[\n]\n");

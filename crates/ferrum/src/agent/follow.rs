@@ -164,7 +164,7 @@ fn current_turn(wb: &Workbench) -> Option<(String, TurnId, bool)> {
 
 pub fn is_agent_group(wb: &Workbench, gi: usize) -> bool {
     let v = &wb.agent.follow.views;
-    !v.is_empty() && wb.groups.get(gi).is_some_and(|g| g.tabs.iter().any(|t| v.contains(&t.view.id)))
+    !v.is_empty() && wb.groups.get(gi).is_some_and(|g| g.tabs.iter().any(|t| v.contains(&t.id())))
 }
 
 pub fn agent_group(wb: &Workbench) -> Option<usize> {
@@ -345,21 +345,20 @@ fn show_in_side_group(wb: &mut Workbench, _cx: &mut Cx, t: &FollowTarget) {
             if wb.agent.follow.views.len() > 64 {
                 wb.agent.follow.views.drain(..32);
                 // keep the ones still showing
-                let live: Vec<ViewId> = wb.groups[gi].tabs.iter().map(|t| t.view.id).collect();
+                let live: Vec<ViewId> = wb.groups[gi].tabs.iter().map(|t| t.id()).collect();
                 wb.agent.follow.views.extend(live);
             }
             let docs = &wb.docs;
-            let replaceable = |tb: &Tab| tb.preview && !docs.get(tb.view.doc).is_some_and(|d| d.is_dirty() && d.views <= 1);
-            let (i, replaced) = wb.groups[gi].add(Tab { view, preview: true }, replaceable);
-            if let Some(old) = replaced {
-                wb.release_view(old.view);
+            let replaceable = |tb: &Tab| tb.preview && !tb.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.is_dirty() && d.views <= 1);
+            let (i, replaced) = wb.groups[gi].add(Tab::new(view, true), replaceable);
+            if let Some(old) = replaced.and_then(Tab::into_view) {
+                wb.release_view(old);
             }
             i
         }
     };
     let m = wb.m;
-    if let Some(tab) = wb.groups[gi].tabs.get_mut(idx) {
-        let v = &mut tab.view;
+    if let Some(v) = wb.groups[gi].tabs.get_mut(idx).and_then(|t| t.view_mut()) {
         match wb.docs.get(doc).filter(|d| d.is_ready()) {
             Some(d) => {
                 let off = d.buffer.line_start((line - 1).min(d.buffer.max_row()));
@@ -387,7 +386,7 @@ pub fn refresh_decor(wb: &mut Workbench) -> bool {
     if before.active != after.active || before.loc != after.loc || before.unread != after.unread || before.inline_range != after.inline_range {
         return true;
     }
-    let shown: Vec<PathBuf> = wb.groups.iter().flat_map(|g| g.tabs.iter()).filter_map(|t| wb.docs.get(t.view.doc).and_then(super::hostfs::doc_path)).collect();
+    let shown: Vec<PathBuf> = wb.groups.iter().flat_map(|g| g.tabs.iter()).filter_map(|t| t.doc().and_then(|d| wb.docs.get(d)).and_then(super::hostfs::doc_path)).collect();
     let changed = |p: &PathBuf| before.files.get(p) != after.files.get(p);
     if shown.iter().any(changed) {
         return true;
@@ -572,7 +571,7 @@ pub fn paint_group_chrome(wb: &mut Workbench, gi: usize, scene: &mut Scene, cx: 
     let d = decor.borrow();
     if !d.files.is_empty() {
         for (i, t) in wb.groups[gi].tabs.iter().enumerate() {
-            let Some(path) = wb.docs.get(t.view.doc).and_then(super::hostfs::doc_path) else { continue };
+            let Some(path) = t.doc().and_then(|d| wb.docs.get(d)).and_then(super::hostfs::doc_path) else { continue };
             let Some(f) = d.files.get(&path) else { continue };
             let Some(r) = wb.groups[gi].tab_rect(i) else { continue };
             let (writing, n) = if f.edits > 0 || f.writing_now { (true, f.edits) } else { (false, f.reads + f.claimed_reads) };

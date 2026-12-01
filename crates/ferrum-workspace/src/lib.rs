@@ -15,6 +15,7 @@ pub mod git;
 pub mod safe_read;
 pub mod search;
 pub mod settings;
+pub mod settings_schema;
 pub mod state;
 pub mod tree;
 pub mod util;

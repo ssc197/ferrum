@@ -1298,10 +1298,11 @@ impl Workbench {
                 g.tabs.iter().enumerate().map(move |(ti, t)| (gi, ti, g.active == ti, t))
             })
             .map(|(gi, _ti, act, t)| {
-                let d = self.docs.get(t.view.doc);
+                let d = t.doc().and_then(|d| self.docs.get(d));
                 json!({
+                    "kind": t.kind_name(),
                     "group": gi,
-                    "title": d.map(|d| d.title()),
+                    "title": d.map(|d| d.title()).or_else(|| t.pane_kind().map(|_| t.title(&self.docs))),
                     "path": d.and_then(|d| d.host_path().map(|p| p.display())),
                     "dirty": d.is_some_and(|d| d.shows_dirty()),
                     "deleted": d.is_some_and(|d| d.deleted_on_disk),
@@ -1456,7 +1457,7 @@ impl Workbench {
             "scm": crate::scm::dump(self),
             "quitRequested": self.quit_requested,
             "redraws": self.redraws,
-            "drag": self.drag.is_some() || self.groups.iter().any(|g| g.tabs.iter().any(|t| t.view.drag.is_some())),
+            "drag": self.drag.is_some() || self.groups.iter().any(|g| g.tabs.iter().filter_map(|t| t.view()).any(|v| v.drag.is_some())),
             "autoscrollTimer": self.timers.list.iter().any(|t| t.1 == TIMER_AUTOSCROLL),
             "blink": { "armed": self.timers.list.iter().any(|t| t.1 == crate::workbench::TIMER_BLINK), "on": self.blink.on },
             "wakes": self.wakes,
@@ -1495,6 +1496,8 @@ impl Workbench {
             })).collect::<Vec<_>>(),
             "chatBadge": crate::agent::attention_count(self),
         });
+        out["welcome"] = crate::workbench::welcome::dump(self);
+        out["settingsEditor"] = crate::settings_ui::dump(self);
         out["auxVisible"] = Value::from(self.aux.visible);
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);

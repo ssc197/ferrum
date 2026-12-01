@@ -12,7 +12,7 @@
 //! in scripted test mode.
 
 mod editor_cmds;
-mod workbench_cmds;
+pub mod workbench_cmds;
 
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;

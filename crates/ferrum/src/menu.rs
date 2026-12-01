@@ -68,6 +68,7 @@ pub fn menubar() -> Vec<MenuDef> {
                 it("Save All", "workbench.action.files.saveAll"),
                 SEP,
                 it("Auto Save", "workbench.action.toggleAutoSave"),
+                it("Preferences: Settings", "workbench.action.openSettings"),
                 it("Preferences: Settings (JSON)", "workbench.action.openSettingsJson"),
                 it("Preferences: Keyboard Shortcuts (JSON)", "workbench.action.openGlobalKeybindingsFile"),
                 it("Preferences: Color Theme", "workbench.action.selectTheme"),

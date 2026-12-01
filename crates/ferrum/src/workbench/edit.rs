@@ -10,6 +10,7 @@
 //! * [`Workbench::publish`] / [`Workbench::flush_doc_events`] — lifecycle events for every
 //!   [`DocSubscriber`], delivered in order no matter who holds `extensions`.
 
+use crate::tabs::{Tab, TabContent};
 use super::Workbench;
 use crate::docs::DocId;
 use crate::docs::bus::{DocChange, DocEvent, DocSubscriber, EditOrigin};
@@ -173,22 +174,23 @@ impl Workbench {
         let unpreview = !matches!(origin, EditOrigin::Reload | EditOrigin::Virtual | EditOrigin::Remote);
         for g in &mut self.groups {
             for t in &mut g.tabs {
-                if t.view.doc != doc_id {
+                let Tab { content: TabContent::Editor(tv), preview } = t else { continue };
+                if tv.doc != doc_id {
                     continue;
                 }
-                if Some(t.view.id) != view {
+                if Some(tv.id) != view {
                     if origin == EditOrigin::Remote {
-                        t.view.sels.map_through_remote(edits);
+                        tv.sels.map_through_remote(edits);
                     } else {
-                        t.view.sels.map_through(edits);
+                        tv.sels.map_through(edits);
                     }
-                    t.view.sels.clip(&doc.buffer);
+                    tv.sels.clip(&doc.buffer);
                 }
-                t.view.on_edits(&doc.buffer, edits);
-                t.view.find.invalidate();
-                t.view.bracket_cache = None;
+                tv.on_edits(&doc.buffer, edits);
+                tv.find.invalidate();
+                tv.bracket_cache = None;
                 if unpreview {
-                    t.preview = false;
+                    *preview = false;
                 }
             }
         }
@@ -277,8 +279,7 @@ impl Workbench {
             .groups
             .iter()
             .flat_map(|g| g.tabs.iter())
-            .filter(|t| t.view.doc == doc)
-            .map(|t| (t.view.id, t.view.sels.clone(), t.view.scroll, t.view.scroll_x, t.preview))
+            .filter_map(|t| t.view().filter(|v| v.doc == doc).map(|v| (v.id, v.sels.clone(), v.scroll, v.scroll_x, t.preview)))
             .collect();
         let d = self.docs.get_mut(doc)?;
         let cp = d.buffer.begin_atomic();
@@ -332,11 +333,12 @@ impl Workbench {
         self.autosave_pending = autosave;
         for g in &mut self.groups {
             for t in &mut g.tabs {
-                if let Some((_, sels, scroll, sx, preview)) = snap.views.iter().find(|v| v.0 == t.view.id) {
-                    t.view.sels = sels.clone();
-                    t.view.scroll = *scroll;
-                    t.view.scroll_x = *sx;
-                    t.preview = *preview;
+                let Tab { content: TabContent::Editor(tv), preview: tp } = t else { continue };
+                if let Some((_, sels, scroll, sx, preview)) = snap.views.iter().find(|v| v.0 == tv.id) {
+                    tv.sels = sels.clone();
+                    tv.scroll = *scroll;
+                    tv.scroll_x = *sx;
+                    *tp = *preview;
                 }
             }
         }
