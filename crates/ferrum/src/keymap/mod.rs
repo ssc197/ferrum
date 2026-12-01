@@ -386,6 +386,10 @@ mod self_check {
         ("ctrl+pageup", &["workbench.action.previousEditor", "workbench.action.terminal.focusPrevious"], "terminal entry wins under terminalFocus"),
         ("ctrl+pagedown", &["workbench.action.nextEditor", "workbench.action.terminal.focusNext"], "terminal entry wins under terminalFocus"),
         ("ctrl+i", &["editor.action.triggerSuggest", "inlineChat.start"], "VS Code: with a chat provider Ctrl+I starts inline chat (the later entry wins); Ctrl+Space still triggers suggestions"),
+        ("ctrl+n", &["workbench.action.files.newUntitledFile", "ferrum.agentMode.newChat"], "Agent Mode has no editor: its entry comes later and wins under ferrumAgentMode"),
+        ("ctrl+shift+n", &["workbench.action.newWindow", "ferrum.agentMode.newChatNoProject"], "Agent Mode's entry comes later and wins under ferrumAgentMode"),
+        ("ctrl+tab", &["workbench.action.openNextRecentlyUsedEditorInGroup", "ferrum.agentMode.nextChat"], "Agent Mode has no tabs: its entry wins under ferrumAgentMode"),
+        ("ctrl+shift+tab", &["workbench.action.openPreviousRecentlyUsedEditorInGroup", "ferrum.agentMode.previousChat"], "Agent Mode has no tabs: its entry wins under ferrumAgentMode"),
     ];
 
     fn atoms(w: &When, out: &mut BTreeSet<String>) {
