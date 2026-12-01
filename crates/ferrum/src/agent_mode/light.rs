@@ -77,6 +77,7 @@ pub fn sleep(wb: &mut Workbench, cx: &mut Cx) {
     wb.apply_settings(cx);
     wb.docs.set_syntax_enabled(false);
     wb.folding.stop_worker();
+    crate::scm::stop_gutter(wb);
     // Clean file documents without a view that the agent service does not keep.
     let unused: Vec<crate::docs::DocId> = wb
         .docs

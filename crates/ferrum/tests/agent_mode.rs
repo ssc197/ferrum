@@ -73,7 +73,7 @@ fn lsp_messages(e: &Env) -> usize {
 
 /// A turn that writes the five Rust files on disk, announced (as Claude Code does).
 fn edit_turn() -> Value {
-    let mut steps: Vec<Value> = (0..5).map(|i| json!({"write_disk": {"path": format!("$ROOT/src/m{i}.rs"), "content": format!("pub fn f{i}() {{\n    let x = {i};\n}}\n")}})).collect();
+    let mut steps: Vec<Value> = (0..5).map(|i| json!({"write_disk": {"path": format!("$ROOT/src/m{i}.rs"), "content": format!("pub fn f{i}() {{\n    let x = {i};\n}}\n"), "delay_ms": 400}})).collect();
     steps.push(json!({"sleep_ms": 600}));
     steps.push(json!({"text": "I edited five files."}));
     json!([steps])
@@ -145,10 +145,11 @@ fn ide_mode_on_the_same_folder_starts_the_services_it_always_did() {
 
 #[test]
 fn a_turn_that_edits_rust_files_starts_no_syntax_thread_and_no_server_in_agent_mode() {
-    for mode in ["--agent", "--ide"] {
+    let modes = std::env::var("AM_MODES").unwrap_or_else(|_| "--agent,--ide".into());
+    for mode in modes.split(',') {
         let e = setup(edit_turn());
         let s = format!(
-            "settle\n{OPEN}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\ncmd agent.reviewLastTurn\nwait 300\nsettle\n{}",
+            "settle\n{OPEN}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\nwait-for 20000 /agent/attribution/records >= 5\ncmd agent.reviewLastTurn\nwait 300\nsettle\n{}",
             turn_done(0),
             dump(&e, "a.json")
         );
@@ -207,7 +208,7 @@ fn open_in_editor_during_a_streaming_turn_keeps_the_session_and_back_releases_th
     }
     let t = ide["agent"]["conns"][0]["transcript"].to_string();
     assert!(t.contains("working") && t.contains("finished"), "the turn finished in the IDE with its whole transcript: {t}");
-    assert_eq!(ide["agent"]["conns"][0]["turns"][0]["stop"], "Some(EndTurn)", "{}", ide["agent"]["conns"][0]["turns"][0]);
+    assert_eq!(ide["agent"]["conns"][0]["turns"][0]["stop"], "EndTurn", "{}", ide["agent"]["conns"][0]["turns"][0]);
     let s = &ide["agentMode"]["services"];
     assert_eq!(s["tree"], "live");
     assert_eq!(s["finder"], "live");

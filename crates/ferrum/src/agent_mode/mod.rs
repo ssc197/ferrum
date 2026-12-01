@@ -91,6 +91,8 @@ pub fn register(wb: &mut Workbench) {
 /// Editor); a remote folder connects as usual and opens light; without either the chat
 /// shows the existing "Open a folder" state. Nothing else is restored.
 pub fn start(wb: &mut Workbench, cx: &mut Cx) {
+    // No per-document tree-sitter in Agent Mode.
+    wb.docs.set_syntax_enabled(false);
     if let Some(r) = wb.start.remote.clone() {
         wb.switch_host_now(cx, crate::host::ui::HostTarget::Remote(r.authority, r.folder));
     } else {
