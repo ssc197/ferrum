@@ -601,10 +601,18 @@ impl Workbench {
         let enabled = self.settings.value("window.commandCenter").as_bool().unwrap_or(true);
         self.title_paint.command_center = None;
         self.title_paint.title_text = false;
+        self.title_paint.nav = None;
         if enabled && free >= m.px(220.0) {
-            let w = free.min(m.px(420.0)).round();
+            // Back / Forward left of the centre, when there is room for both at its minimum.
+            let nav_w = m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0);
+            let nav = self.title_nav_shown() && free >= m.px(220.0) + nav_w;
+            let reserve = if nav { nav_w } else { 0.0 };
+            let w = (free - reserve).min(m.px(420.0)).round();
             let h = m.px(26.0);
-            let x = ((t.x + (t.w - w) * 0.5).max(free_l).min(free_r - w)).round();
+            let x = ((t.x + (t.w - w) * 0.5).max(free_l + reserve).min(free_r - w)).round();
+            if nav {
+                self.paint_title_nav(scene, th, x - m.px(6.0));
+            }
             let r = Rect::new(x, (t.y + (t.h - h) * 0.5).round(), w, h);
             let hovered = self.hover == Some(Hit::CommandCenter);
             scene.rect(

@@ -186,6 +186,7 @@ impl Workbench {
     }
 
     fn after_event(&mut self, cx: &mut Cx) {
+        crate::lsp::nav::observe(self);
         crate::lsp::after_event(self, cx);
         // Shared documents send what this turn changed.
         crate::collab::end_of_turn(self, cx);

@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use ferrum_lsp::Requests as _;
-use super::state::{GotoKind, NavEntry, Pending};
+use super::state::{GotoKind, NavEntry, NavHistory, NavSeen, Pending};
 use crate::docs::DocId;
 use crate::notify::Level;
 use crate::quick_input::{QuickHooks, QuickItem, open_pick};
@@ -19,6 +19,13 @@ use serde_json::Value;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------- history
+//
+// VS Code's editor navigation history: a location is recorded when the active editor
+// changes (opening a file from anywhere, a tab click, another editor group, closing the
+// active tab), before every explicit jump (go to definition, Quick Open, go to line, the
+// Problems panel), and when the caret moves more than 10 lines at once without an edit
+// (Ctrl+End, a click far away). Typing and moving a line at a time are not recorded. An
+// entry keeps its file path, so Back to a closed file reopens it.
 
 fn current_location(wb: &Workbench) -> Option<NavEntry> {
     let (d, v) = wb.active_doc_view()?;
@@ -30,11 +37,54 @@ fn current_location(wb: &Workbench) -> Option<NavEntry> {
     let head = v.sels.primary().head;
     let row = b.row_of(head);
     let col = b.slice(b.line_start(row)..head).chars().count() as u32 + 1;
-    Some(NavEntry { path, line: row + 1, col })
+    Some(NavEntry { path, line: row + 1, col, group: wb.active_group })
+}
+
+fn seen_now(wb: &Workbench) -> Option<NavSeen> {
+    let entry = current_location(wb)?;
+    let (d, v) = wb.active_doc_view()?;
+    Some(NavSeen { view: v.id, version: d.buffer.version(), entry })
+}
+
+fn push(nav: &mut NavHistory, loc: NavEntry) {
+    if nav.back.last() != Some(&loc) {
+        nav.back.push(loc);
+        if nav.back.len() > 50 {
+            nav.back.remove(0);
+        }
+    }
+    nav.forward.clear();
+}
+
+/// Lines the caret may move at once without being recorded (VS Code's 10).
+const NEAR_LINES: u32 = 10;
+
+/// Record the jumps that did not go through [`before_jump`]: another editor became active
+/// (a tab click, a group focus, a closed tab), or the caret moved more than 10 lines in one
+/// step that did not edit. Called after every event, and before every explicit jump.
+pub fn observe(wb: &mut Workbench) {
+    // A picker previews locations (Go to Symbol, Go to Line); only what it lands on counts,
+    // and its accept goes through `before_jump`.
+    if wb.quick.is_some() {
+        return;
+    }
+    let now = seen_now(wb);
+    let Ok(mut s) = wb.lsp.0.try_borrow_mut() else { return };
+    let nav = &mut s.nav;
+    let prev = std::mem::replace(&mut nav.seen, now.clone());
+    if std::mem::take(&mut nav.resync) || nav.suppress {
+        return;
+    }
+    let (Some(p), Some(n)) = (prev, now) else { return };
+    let far = p.view == n.view && p.version == n.version && p.entry.line.abs_diff(n.entry.line) > NEAR_LINES;
+    if p.view != n.view || far {
+        push(nav, p.entry);
+    }
 }
 
 /// Record the current location before a jump (hook in `open_file` / `goto_line_col`).
 pub fn before_jump(wb: &mut Workbench) {
+    observe(wb);
     let Ok(s) = wb.lsp.0.try_borrow_mut() else { return };
     if s.nav.suppress {
         return;
@@ -42,23 +92,31 @@ pub fn before_jump(wb: &mut Workbench) {
     drop(s);
     let Some(loc) = current_location(wb) else { return };
     let Ok(mut s) = wb.lsp.0.try_borrow_mut() else { return };
-    if s.nav.back.last() != Some(&loc) {
-        s.nav.back.push(loc);
-        if s.nav.back.len() > 50 {
-            s.nav.back.remove(0);
-        }
-    }
-    s.nav.forward.clear();
+    push(&mut s.nav, loc);
+    s.nav.resync = true;
 }
 
 fn go_to_entry(wb: &mut Workbench, cx: &mut Cx, e: &NavEntry) {
+    let group = (e.group < wb.groups.len()).then_some(e.group);
     wb.lsp.0.borrow_mut().nav.suppress = true;
-    wb.open_host_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), ..Default::default() });
-    wb.lsp.0.borrow_mut().nav.suppress = false;
+    wb.open_host_file(cx, &e.path, OpenOptions { goto: Some((e.line, e.col)), group, ..Default::default() });
+    let mut s = wb.lsp.0.borrow_mut();
+    s.nav.suppress = false;
+    s.nav.resync = true;
+}
+
+/// Whether Back (`back`) or Forward has somewhere to go: an entry other than where the
+/// caret is. Read at paint time by the title bar's buttons.
+pub fn can_navigate(wb: &Workbench, back: bool) -> bool {
+    let cur = current_location(wb);
+    let Ok(s) = wb.lsp.0.try_borrow() else { return false };
+    let stack = if back { &s.nav.back } else { &s.nav.forward };
+    stack.iter().any(|e| Some(e) != cur.as_ref())
 }
 
 /// `workbench.action.navigateBack` / `navigateForward`.
 pub fn navigate(wb: &mut Workbench, cx: &mut Cx, back: bool) {
+    observe(wb);
     let cur = current_location(wb);
     let target = {
         let mut s = wb.lsp.0.borrow_mut();

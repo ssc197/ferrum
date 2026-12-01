@@ -211,6 +211,16 @@ pub struct NavEntry {
     pub path: HostPath,
     pub line: u32,
     pub col: u32,
+    /// The editor group it was in (Back returns to that group while it exists).
+    pub group: usize,
+}
+
+/// Where the caret was at the end of the last event (`nav::observe`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavSeen {
+    pub view: u64,
+    pub version: u64,
+    pub entry: NavEntry,
 }
 
 #[derive(Default, Debug)]
@@ -218,6 +228,9 @@ pub struct NavHistory {
     pub back: Vec<NavEntry>,
     pub forward: Vec<NavEntry>,
     pub suppress: bool,
+    pub seen: Option<NavSeen>,
+    /// A jump was just recorded explicitly: the next observation only re-reads the caret.
+    pub resync: bool,
 }
 
 /// A save waiting for `formatOnSave` edits (bounded wait).
