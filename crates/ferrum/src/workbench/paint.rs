@@ -195,6 +195,7 @@ impl Workbench {
     }
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx) {
+        let _pg = crate::agent_mode::PhaseGuard::new("paint");
         let t0 = std::time::Instant::now();
         // thread CPU of the paint and of its regions (measurements: bench-type-busy)
         let cpu = ferrum_platform::process::thread_cpu_ns;

@@ -1000,6 +1000,16 @@ impl Runner {
     }
 
     fn dump(&mut self) -> Value {
+        // The script's own state dumps (every `wait-for` poll builds one) are test-harness
+        // CPU, not the window's: `/process/harnessCpuMs` lets a measurement leave them out.
+        let c0 = ferrum_platform::process::thread_cpu_ns().unwrap_or(0);
+        let v = self.dump_inner();
+        let c1 = ferrum_platform::process::thread_cpu_ns().unwrap_or(0);
+        crate::agent_mode::HARNESS_CPU_NS.fetch_add(c1.saturating_sub(c0), std::sync::atomic::Ordering::Relaxed);
+        v
+    }
+
+    fn dump_inner(&mut self) -> Value {
         let ctx = self.wb.context();
         let mut v = self.wb.dump_state();
         if let Some(o) = v.as_object_mut() {

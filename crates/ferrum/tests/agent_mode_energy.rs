@@ -105,7 +105,10 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
         assert_eq!(code, 0, "{mode}: {out}");
         let (a, b) = (state(&e, "before.json"), state(&e, "after.json"));
         assert!(b["agent"]["conns"][0]["stats"]["in"].as_u64().unwrap() > 5000, "{mode}: the flood happened");
-        let cpu = n(&b, "/process/cpuMs") - n(&a, "/process/cpuMs");
+        // the script driver's own state dumps (each wait-for poll) are not the window's cost
+        let harness = n(&b, "/process/harnessCpuMs") - n(&a, "/process/harnessCpuMs");
+        eprintln!("{mode}: script dumps {harness} ms of UI-thread CPU (left out)");
+        let cpu = (n(&b, "/process/cpuMs") - n(&a, "/process/cpuMs")).saturating_sub(harness);
         let rss = n(&b, "/process/rssKb");
         eprintln!(
             "{mode}: UI process CPU during the turn {cpu} ms, chat frames {}, RSS after {:.1} MB, threads after {} {:?}, children {:?}",
@@ -115,6 +118,12 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
             b["process"]["threadNames"],
             b["process"]["children"]
         );
+        eprintln!("{mode}: thread CPU after {}", b["process"]["threadCpuMs"]);
+        let phases: Vec<String> = b["process"]["uiPhasesUs"]
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| format!("{k}={}ms", (v.as_u64().unwrap_or(0) - a["process"]["uiPhasesUs"][k].as_u64().unwrap_or(0)) / 1000)).collect())
+            .unwrap_or_default();
+        eprintln!("{mode}: UI phases during the turn {}", phases.join(" "));
         results.push((cpu, rss));
     }
     let ((ide_cpu, ide_rss), (agent_cpu, agent_rss)) = (results[0], results[1]);

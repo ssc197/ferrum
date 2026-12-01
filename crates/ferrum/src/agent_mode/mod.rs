@@ -286,11 +286,21 @@ pub fn dump_process(wb: &Workbench) -> Value {
             .map(|d| d.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).map(|s| s.trim_end().to_string()).collect())
             .unwrap_or_default();
         names.sort();
-        // utime + stime (fields 14 and 15 of /proc/self/stat, in clock ticks of 10 ms)
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-        let after = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
-        let f: Vec<&str> = after.split_whitespace().collect();
-        let ticks = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        // utime + stime (fields 14 and 15 of a stat file, in clock ticks of 10 ms)
+        let ticks_of = |stat: &str| {
+            let after = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+            let f: Vec<&str> = after.split_whitespace().collect();
+            f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        };
+        let ticks = ticks_of(&std::fs::read_to_string("/proc/self/stat").unwrap_or_default());
+        // CPU of the live threads by name (threads that ended are only in `cpuMs`)
+        let mut thread_cpu = serde_json::Map::new();
+        for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+            let name = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim_end().to_string();
+            let t = ticks_of(&std::fs::read_to_string(e.path().join("stat")).unwrap_or_default()) * 10;
+            let prev = thread_cpu.get(&name).and_then(Value::as_u64).unwrap_or(0);
+            thread_cpu.insert(name, json!(prev + t));
+        }
         let inotify = std::fs::read_dir("/proc/self/fd")
             .map(|d| d.flatten().filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().contains("inotify"))).count())
             .unwrap_or(0);
@@ -300,8 +310,11 @@ pub fn dump_process(wb: &Workbench) -> Value {
             "threadNames": names,
             "children": children(),
             "cpuMs": ticks * 10,
+            "threadCpuMs": thread_cpu,
             "inotify": inotify,
             "watches": wb.watcher.as_ref().map(|w| w.watch_count()),
+            "uiPhasesUs": phases(),
+            "harnessCpuMs": HARNESS_CPU_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -309,6 +322,50 @@ pub fn dump_process(wb: &Workbench) -> Value {
         let _ = wb;
         Value::Null
     }
+}
+
+/// UI-thread CPU spent building the script driver's state dumps (`script.rs`).
+pub static HARNESS_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static PHASES: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> = Default::default();
+}
+
+/// Cumulative UI-thread wall time by phase (dump-state `/process/uiPhasesUs`): each `mark`
+/// charges the time since the previous mark to its name.
+pub struct PhaseTimer(std::time::Instant);
+
+impl PhaseTimer {
+    pub fn new() -> PhaseTimer {
+        PhaseTimer(std::time::Instant::now())
+    }
+
+    pub fn mark(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        let us = now.duration_since(self.0).as_micros() as u64;
+        self.0 = now;
+        PHASES.with(|p| *p.borrow_mut().entry(name).or_default() += us);
+    }
+}
+
+/// Charges the time until it drops to `name` (see `PhaseTimer`).
+pub struct PhaseGuard(&'static str, PhaseTimer);
+
+impl PhaseGuard {
+    pub fn new(name: &'static str) -> PhaseGuard {
+        PhaseGuard(name, PhaseTimer::new())
+    }
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        self.1.mark(self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn phases() -> Value {
+    PHASES.with(|p| json!(p.borrow().clone()))
 }
 
 /// The names of this process's direct children (`/proc/<pid>/stat` with our pid as the

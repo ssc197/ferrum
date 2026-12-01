@@ -1582,6 +1582,7 @@ impl Workbench {
         // status text, tabs) catches the rest. Background noise (log lines nobody is
         // looking at, progress with unchanged text, identical git state, parses of hidden
         // documents) costs no frame.
+        let mut pt = crate::agent_mode::PhaseTimer::new();
         let sig_before = self.visible_signature();
         let mut redraw = false;
         // Fold ranges computed on the folding worker.
@@ -1624,6 +1625,7 @@ impl Workbench {
                 redraw |= self.doc_fs_events(&events);
             }
         }
+        pt.mark("wake:watcher");
         if let Some(ws) = self.workspace.as_mut() {
             if ws.tree.poll() {
                 redraw = true;
@@ -1698,10 +1700,12 @@ impl Workbench {
         // File operations of the script executor that finished.
         redraw |= self.drain_script_ops();
         // Documents: loads, saves, external changes.
+        pt.mark("wake:misc1");
         for ev in self.docs.poll() {
             redraw = true;
             self.handle_doc_event(ev, cx);
         }
+        pt.mark("wake:docs");
         // The documents' operation lanes: whatever reached the head is prepared / started
         // (a save's participants, a rename whose lanes are ready). Event-driven: nothing
         // here runs unless a lane exists.
@@ -1752,6 +1756,7 @@ impl Workbench {
                 redraw = true;
             }
         }
+        pt.mark("wake:misc2");
         // Views and extensions.
         for i in 0..self.sidebar.views.len() {
             if let Some(r) = views::with_sidebar(self, i, |v, wb| v.on_wake(wb, cx)) {
@@ -1763,8 +1768,10 @@ impl Workbench {
                 redraw |= r;
             }
         }
+        pt.mark("wake:views");
         // AI agents (reports itself whether anything visible changed).
         redraw |= crate::agent::on_wake(self, cx);
+        pt.mark("wake:agent");
         for i in 0..self.aux.views.len() {
             let v = views::with_aux(self, i, |v, wb| v.on_wake(wb, cx));
             redraw |= v.unwrap_or(false);
@@ -1775,14 +1782,18 @@ impl Workbench {
         }
         exts.append(&mut self.extensions);
         self.extensions = exts;
+        pt.mark("wake:exts");
         self.flush_doc_events();
+        pt.mark("wake:docEvents");
         // Edits applied during this wake (format, rename, search replace, reload) get the
         // same bookkeeping an input event would trigger (autosave / LSP flags), without
         // being mistaken for typing.
         self.after_wake(cx);
+        pt.mark("wake:after");
         if redraw || self.visible_signature() != sig_before {
             cx.request_redraw();
         }
+        pt.mark("wake:sig");
     }
 
     /// Cheap fingerprint of chrome that background work can change without telling anyone
