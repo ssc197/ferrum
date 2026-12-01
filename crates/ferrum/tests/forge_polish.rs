@@ -346,27 +346,50 @@ fn screenshots() {
         ("welcome", "settle\ncmd workbench.action.closeAllEditors\nsettle"),
         ("quick-open", "settle\nkey ctrl+p\ntype ma\nsettle"),
         ("command-palette", "settle\nkey ctrl+shift+p\ntype view\nsettle"),
-        ("menu", "settle\nkey alt+f\nsettle"),
+        ("menu", "settle\nclick 60 19\nsettle"),
         ("context-menu", "settle\nrclick 700 120\nsettle"),
         ("notification", "settle\ncmd workbench.test.notify {\"level\": \"warning\", \"message\": \"The language server for Rust stopped after it used more memory than ferrum.languageServer.memoryLimitMB allows. Ferrum restarts it the next time you open a Rust file, or you can restart it now.\", \"actions\": [\"Restart\", \"Settings\"]}\nsettle"),
         ("dialog", "settle\ncmd workbench.action.files.newUntitledFile\ntype draft\nsettle\ncmd workbench.action.closeActiveEditor\nsettle"),
         ("title-focus", "settle\nkey f6\nkey f6\nsettle"),
     ];
+    // `folder`: open the project (else an empty window: the full welcome page)
+    let shoot = |e: &Env, shot: &Path, script: &str, args: &[&str], folder: bool| {
+        let sp = e.root.join("shot.txt");
+        std::fs::write(&sp, format!("{script}\nshot {}\n", shot.display())).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--screenshot").arg(e.root.join("ignored.png")).arg("--size").arg("1440x900").args(args).arg("--script").arg(&sp);
+        if folder {
+            cmd.arg(&e.ws).arg(e.ws.join("src/main.rs"));
+        }
+        cmd.env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.cfg.join("state")).env("HOME", e.root.join("home")).env("FERRUM_LOG", "warn");
+        let out = common::output(&mut cmd);
+        if !out.status.success() {
+            eprintln!("{}: skipped: {}", shot.display(), String::from_utf8_lossy(&out.stderr));
+        }
+    };
     for (theme, slug) in [("Ferrum Forge", "forge"), ("Ferrum Light", "light"), ("Ferrum Oxide", "oxide"), ("Ferrum Dark", "dark")] {
         let e = env(Some(json!({ "workbench.colorTheme": theme })));
         let d = dir.join(slug);
         std::fs::create_dir_all(&d).unwrap();
         for (name, script) in surfaces {
-            let shot = d.join(format!("{name}.png"));
-            let sp = e.root.join("shot.txt");
-            std::fs::write(&sp, format!("{script}\nshot {}\n", shot.display())).unwrap();
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
-            cmd.arg("--screenshot").arg(e.root.join("ignored.png")).arg("--size").arg("1440x900").arg("--script").arg(&sp).arg(&e.ws).arg(e.ws.join("src/main.rs"));
-            cmd.env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.cfg.join("state")).env("HOME", e.root.join("home")).env("FERRUM_LOG", "warn");
-            let out = common::output(&mut cmd);
-            if !out.status.success() {
-                eprintln!("{slug}/{name}: skipped: {}", String::from_utf8_lossy(&out.stderr));
-            }
+            shoot(&e, &d.join(format!("{name}.png")), script, &[], true);
         }
+        let e = env(Some(json!({ "workbench.colorTheme": theme })));
+        shoot(&e, &d.join("welcome-full.png"), "settle", &[], false);
+    }
+    // clipping at other zoom levels and scale factors, in Forge
+    for (slug, settings, args) in [
+        ("zoom-minus-1", json!({ "window.zoomLevel": -1 }), vec![]),
+        ("zoom-plus-2", json!({ "window.zoomLevel": 2 }), vec![]),
+        ("scale-1.5", json!({}), vec!["--scale", "1.5"]),
+    ] {
+        let e = env(Some(settings.clone()));
+        let d = dir.join(slug);
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, script) in surfaces.iter().filter(|(n, _)| ["editor", "terminal", "chat", "settings", "quick-open", "notification", "dialog", "title-focus"].contains(n)) {
+            shoot(&e, &d.join(format!("{name}.png")), script, &args, true);
+        }
+        let e = env(Some(settings));
+        shoot(&e, &d.join("welcome-full.png"), "settle", &args, false);
     }
 }

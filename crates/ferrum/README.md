@@ -36,6 +36,9 @@ latency to stderr), `FERRUM_EXIT_AFTER=<secs>` (quit after N seconds; for measur
 | `dialogs/` | File > Open Folder / Open File / Save As through the system dialog service (`ferrum_platform::dialog`), start folder, answer validation and routing, Save As double-confirmation rule; `simple.rs` is the built-in dialog (fallback, or `files.simpleDialog.enable`) |
 | `explorer.rs`, `output.rs`, `tabs.rs`, `statusbar.rs`, `menu.rs`, `modal.rs`, `notify.rs` | the respective UI parts |
 | `tooltip.rs` | Hover tooltips (see "Tooltips") |
+| `workbench/welcome.rs`, `workbench/breadcrumbs.rs`, `workbench/pane.rs`, `settings_ui/` | Welcome page; breadcrumbs row; non-editor tabs (`EditorPane`) and the Settings editor |
+| `workbench/chrome_focus.rs` | Keyboard focus for the title bar, activity bar and status bar (F6 / Shift+F6) |
+| `terminal/powerline.rs` | Powerline separators drawn to fill the cell |
 | `script.rs` | scripted headless mode (screenshots, `dump-state`, assertions) |
 
 ## Seams
@@ -990,7 +993,11 @@ the lifecycle work: `/trust`, `/modalQueue`, `/pendingQuit`, `/quitRequested`, `
 one run per op; `authorBytes`: bytes per author), `/lsp/docs/N/{version,synced}`,
 `/history/{lastRevert,outputTail,openHolds}`, `/toasts` (key, level, message, sticky, button labels), `/statusRects`,
 `/lsp/limits` (the applied default and per-language limits), `/lsp/servers/N/limits`,
-`/lsp/supervision/{usageReads,badges,sampler}`. Extra steps: `click-toast <button label>` (a real click on a
+`/lsp/supervision/{usageReads,badges,sampler}`, `/panelHeader` (the bottom panel's text tabs and
+underline), `/chromeFocus` (`part`, `item`, `items`, `ring`: keyboard focus in the title bar,
+activity bar or status bar). `dump-painted out.json` writes what one paint draws (texts with
+size and colour, rects with fill, border and radius, shadows with their clips) without
+rasterising; `tests/forge_polish.rs` audits sentence case and the one-rust rule with it. Extra steps: `click-toast <button label>` (a real click on a
 toast button), `hover-status <status item id>` (mouse onto that item: opens its tooltip), `advance-lsp-clock <secs>`
 (with `FERRUM_LSP_SIM_CLOCK=1`: the language-server supervisors run on a simulated clock that moves only
 with this step, so hours of idle cost microseconds; it is not a command, so it is not a frame;
