@@ -834,7 +834,7 @@ impl TerminalView {
             let hdr = Rect::new(lr.x, lr.y, lr.w, row_h);
             let nb = Rect::new(hdr.right() - ib - m.px(6.0), hdr.y + (row_h - ib) * 0.5, ib, ib);
             if mouse.is_some_and(|p| nb.contains(p)) {
-                scene.fill_rounded(nb, 3.0, th.status_hover_bg);
+                scene.fill_rounded(nb, m.px(6.0), th.status_hover_bg);
             }
             draw_plus(scene, nb.inset(m.px(5.0)), th.icon_fg);
             self.geo.hits.push((nb, UiHit::New));
@@ -867,7 +867,7 @@ impl TerminalView {
                 let kb = Rect::new(r.right() - ib - m.px(6.0), r.y + (row_h - ib) * 0.5, ib, ib);
                 if hovered || i == self.active {
                     if mouse.is_some_and(|p| kb.contains(p)) {
-                        scene.fill_rounded(kb, 3.0, th.status_hover_bg);
+                        scene.fill_rounded(kb, m.px(6.0), th.status_hover_bg);
                     }
                     draw_trash(scene, kb.inset(m.px(4.0)), fg);
                 }
@@ -880,7 +880,7 @@ impl TerminalView {
             let y = rect.y + m.px(4.0);
             for (k, hit) in [UiHit::New, UiHit::KillActive].into_iter().enumerate() {
                 let r = Rect::new(x + k as f32 * (ib + m.px(4.0)), y, ib, ib);
-                scene.fill_rounded(r, 3.0, if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
+                scene.fill_rounded(r, m.px(6.0), if mouse.is_some_and(|p| r.contains(p)) { th.status_hover_bg } else { th.panel_bg.with_alpha(0.85) });
                 if hit == UiHit::New {
                     draw_plus(scene, r.inset(m.px(5.0)), th.icon_fg);
                 } else {

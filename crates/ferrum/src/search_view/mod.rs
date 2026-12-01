@@ -1388,7 +1388,7 @@ impl SidebarView for SearchView {
             let hv = self.hover == Some(hit);
             let active = hit == Hit::Details && self.details_open;
             if active {
-                scene.fill_rounded(b, 3.0, th.input_option_active_bg);
+                scene.fill_rounded(b, m.px(4.0), th.input_option_active_bg);
             }
             view_kit::icon_button(scene, &th, b, hv, |sc, r, c| match draw {
                 0 => icons::draw(sc, Icon::Ellipsis, r.inset(-r.w * 0.1), c),

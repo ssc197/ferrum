@@ -396,7 +396,7 @@ impl FindWidget {
         let tr = Rect::new(r.x + 2.0, r.y + 2.0, toggle_w, h - 4.0);
         self.hits.push(tr, FindHit::ToggleReplace);
         if self.hover == Some(FindHit::ToggleReplace) {
-            scene.fill_rounded(tr, 3.0, theme.status_hover_bg);
+            scene.fill_rounded(tr, m.px(4.0), theme.status_hover_bg);
         }
         icons::draw(
             scene,
@@ -463,7 +463,7 @@ impl FindWidget {
                     },
                 );
             } else if self.hover == Some(hit) {
-                scene.fill_rounded(b, 3.0, theme.status_hover_bg);
+                scene.fill_rounded(b, m.px(4.0), theme.status_hover_bg);
             }
             let l = cx.text().shape(txt, FontId::UI, m.ui_small + 1.0, theme.widget_fg);
             scene.draw_text_line(&l, Point::new(b.x + (b.w - l.width()) * 0.5, b.y), b.h);
@@ -485,7 +485,7 @@ impl FindWidget {
         ] {
             let b = Rect::new(bx, r.y + (row_h - btn) * 0.5, btn, btn);
             if self.hover == Some(hit) {
-                scene.fill_rounded(b, 3.0, theme.status_hover_bg);
+                scene.fill_rounded(b, m.px(4.0), theme.status_hover_bg);
             }
             let disabled = matches!(hit, FindHit::Prev | FindHit::Next) && self.matches.is_empty();
             let c = if disabled { theme.icon_fg.fade(0.4) } else { theme.icon_fg };
@@ -505,7 +505,7 @@ impl FindWidget {
             ] {
                 let b = Rect::new(bx, rr.y + (ih - btn) * 0.5, btn, btn);
                 if self.hover == Some(hit) {
-                    scene.fill_rounded(b, 3.0, theme.status_hover_bg);
+                    scene.fill_rounded(b, m.px(4.0), theme.status_hover_bg);
                 }
                 icons::draw(scene, icon, b.inset(m.px(4.0)), theme.icon_fg);
                 self.hits.push(b, hit);

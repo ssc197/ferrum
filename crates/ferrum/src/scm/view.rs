@@ -632,7 +632,7 @@ impl SidebarView for ScmView {
         if let Some((label, icon, _, enabled)) = action {
             let hov = self.hover == Some(Hit::Action);
             let bg = if hov && enabled { th.button_hover_bg } else { th.button_bg };
-            scene.fill_rounded(btn_r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+            scene.fill_rounded(btn_r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
             let fg = if enabled { th.button_fg } else { th.button_fg.fade(0.6) };
             let l = cx.text().shape(&label, FontId::UI, m.ui, fg);
             let gw = m.px(14.0);
@@ -645,7 +645,7 @@ impl SidebarView for ScmView {
             let hov = self.hover == Some(Hit::Commit);
             let enabled = n_staged > 0 || !self.groups[Section::Changes.idx()].is_empty();
             let bg = if hov && enabled { th.button_hover_bg } else { th.button_bg };
-            scene.fill_rounded(btn_r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+            scene.fill_rounded(btn_r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
             let label = "Commit";
             let fg = if enabled { th.button_fg } else { th.button_fg.fade(0.6) };
             let l = cx.text().shape(label, FontId::UI, m.ui, fg);

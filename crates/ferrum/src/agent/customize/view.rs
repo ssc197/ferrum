@@ -558,16 +558,17 @@ impl SidebarView for CustomView {
         let show_label = format!("{} \u{25be}", wb.agent.custom.show.name());
         let sl = cx.text().shape(&show_label, FontId::UI, m.ui_small, th.desc_fg);
         let show_w = sl.width() + m.px(12.0);
-        let fr = Rect::new(rect.x + pad, y, rect.w - pad * 3.0 - show_w, m.px(24.0));
+        // right to left: the "..." button, the Show picker, then the field (which never runs
+        // under the picker)
+        let mb = Rect::new(rect.right() - pad - m.px(22.0), y + m.px(1.0), m.px(22.0), m.px(22.0));
+        let sr = Rect::new(mb.x - m.px(4.0) - show_w, y, show_w, m.px(24.0));
+        let fr = Rect::new(rect.x + pad, y, (sr.x - m.px(4.0) - rect.x - pad).max(0.0), m.px(24.0));
         self.filter.paint(scene, cx, fr);
         self.hits.push((fr, Hit::Field(Field::Filter)));
-        let fr = Rect::new(fr.x, fr.y, fr.w - m.px(26.0), fr.h);
-        let mb = Rect::new(rect.right() - pad - m.px(22.0), y + m.px(1.0), m.px(22.0), m.px(22.0));
         view_kit::icon_button(scene, &th, mb, self.hover == Some(Hit::MoreActions), |sc, r, c| icons::draw(sc, Icon::Ellipsis, r, c));
         self.hits.push((mb, Hit::MoreActions));
-        let sr = Rect::new(fr.right() + pad, y, show_w, m.px(24.0));
         if self.hover == Some(Hit::ShowPick) {
-            scene.fill_rounded(sr, 3.0, th.list_hover_bg);
+            scene.fill_rounded(sr, m.px(6.0), th.list_hover_bg);
         }
         scene.draw_text_line(&sl, Point::new(sr.x + m.px(6.0), sr.y), sr.h);
         self.hits.push((sr, Hit::ShowPick));
@@ -611,8 +612,8 @@ impl SidebarView for CustomView {
             let lines = wrap(cx, text, m.ui_small, rect.w - pad * 3.0);
             let bh = lines.len() as f32 * m.px(16.0) + m.px(40.0);
             let br = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, bh);
-            scene.fill_rounded(br, 3.0, th.get("inputValidation.warningBackground", th.tag_warning_bg));
-            scene.border(br, 1.0, 3.0, th.warning_icon);
+            scene.fill_rounded(br, m.px(4.0), th.get("inputValidation.warningBackground", th.tag_warning_bg));
+            scene.border(br, 1.0, m.px(4.0), th.warning_icon);
             for (i, l) in lines.iter().enumerate() {
                 let s = cx.text().shape(l, FontId::UI, m.ui_small, th.fg);
                 scene.draw_text_line(&s, Point::new(br.x + m.px(8.0), br.y + m.px(4.0) + i as f32 * m.px(16.0)), m.px(16.0));
@@ -778,7 +779,7 @@ impl SidebarView for CustomView {
                         let l = cx.text().shape(label, FontId::UI, m.ui_small, th.button_fg);
                         let b = Rect::new(right - l.width() - m.px(12.0), yy + m.px(3.0), l.width() + m.px(12.0), row_h - m.px(6.0));
                         let bg = th.get("extensionButton.prominentBackground", th.button_bg);
-                        scene.fill_rounded(b, 2.0, if self.hover == Some(Hit::RowAct(vi, Act::Update)) { bg.fade(0.85) } else { bg });
+                        scene.fill_rounded(b, m.px(8.0), if self.hover == Some(Hit::RowAct(vi, Act::Update)) { bg.fade(0.85) } else { bg });
                         scene.draw_text_line(&l, Point::new(b.x + m.px(6.0), b.y), b.h);
                         self.hits.push((b, Hit::RowAct(vi, Act::Update)));
                         right = b.x - m.px(6.0);
@@ -1182,8 +1183,8 @@ impl CustomView {
         let ag = format!("{} \u{25be}", f.agent.name());
         let s = cx.text().shape(&ag, FontId::UI, m.ui, th.fg);
         let ar = Rect::new(x0 + label_w, y, s.width() + m.px(16.0), lh);
-        scene.fill_rounded(ar, 2.0, if self.hover == Some(Hit::FormAgent) { th.list_hover_bg } else { th.input_bg });
-        scene.border(ar, 1.0, 2.0, th.input_border);
+        scene.fill_rounded(ar, m.px(6.0), if self.hover == Some(Hit::FormAgent) { th.list_hover_bg } else { th.input_bg });
+        scene.border(ar, 1.0, m.px(6.0), th.input_border);
         scene.draw_text_line(&s, Point::new(ar.x + m.px(8.0), ar.y), lh);
         self.hits.push((ar, Hit::FormAgent));
         let tr = cx.text().shape(&format!("transport: {}", f.def.transport()), FontId::UI, m.ui_small, th.desc_fg);
@@ -1292,7 +1293,7 @@ fn paint_switch(scene: &mut Scene, th: &crate::theme::UiTheme, r: Rect, on: bool
 fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &crate::workbench::Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = th.button_secondary_bg;
     let bg = if hover && enabled { th.button_secondary_hover_bg } else { bg };
-    scene.fill_rounded(r, 2.0, if enabled { bg } else { bg.fade(0.5) });
+    scene.fill_rounded(r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
     let fg = th.button_secondary_fg;
     let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { fg } else { fg.fade(0.6) });
     scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);

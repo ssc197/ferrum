@@ -529,7 +529,7 @@ impl EditorOverlay for InlineOverlay {
             let dlh = m.px(17.0);
             let code = (m.editor_font - 1.5).max(8.0);
             let dr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, u.diff.len().min(14) as f32 * dlh + m.px(4.0));
-            scene.fill_rounded(dr, 3.0, th.editor_bg);
+            scene.fill_rounded(dr, m.px(8.0), th.editor_bg);
             let mut yy = dr.y + m.px(2.0);
             scene.push_clip(dr);
             let lang = u.lang;
@@ -555,9 +555,9 @@ impl EditorOverlay for InlineOverlay {
             let primary = b == Btn::Accept;
             let l = cx.text().shape(label, FontId::UI, m.ui, if primary { th.button_fg } else { th.button_secondary_fg });
             let r = Rect::new(x, y, l.width() + m.px(16.0), m.px(24.0));
-            scene.fill_rounded(r, 2.0, if primary { th.button_bg } else { th.button_secondary_bg });
+            scene.fill_rounded(r, m.px(8.0), if primary { th.button_bg } else { th.button_secondary_bg });
             if u.focus == b {
-                scene.border(r.inset(-1.0), 1.0, 3.0, th.focus_border);
+                scene.border(r.inset(-1.0), 1.0, m.px(9.0), th.focus_border);
             }
             scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y), r.h);
             u.rects.push((r, b));
