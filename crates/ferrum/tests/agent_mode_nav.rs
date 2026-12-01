@@ -103,6 +103,7 @@ fn fixture(e: &Env) {
     std::fs::create_dir_all(e.root.join("state")).unwrap();
     std::fs::write(e.root.join("state/chat-history.json"), ix.to_string()).unwrap();
     session(e, &e.ws, A, "fix the parser", Duration::from_secs(60));
+    session(e, &e.ws, B, "write the docs", Duration::from_secs(day as u64));
     session(e, &other(e), C, "rename the module", Duration::from_secs(3 * day as u64));
 }
 
@@ -377,6 +378,11 @@ fn switching_while_a_turn_runs_asks_and_each_answer_does_what_it_says() {
     for (answer, keys) in [("cancel", ""), ("window", "key shift+tab\n"), ("stop", "key shift+tab\nkey shift+tab\n")] {
         let e = env(true, "generic", json!([[{"text": "working"}, {"sleep_ms": 30000}, {"text": "never"}]]));
         fixture(&e);
+        // no open chat to show again: the chat is the fake agent's
+        let ix = e.root.join("state/chat-history.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&ix).unwrap()).unwrap();
+        v["open"] = json!({});
+        std::fs::write(&ix, v.to_string()).unwrap();
         let s0 = format!("{OPEN}{SETTLE}{}", dump(&e, "0.json"));
         ok(&e, &s0, &[&p(&e.ws)]);
         let c = row_ptr(&state(&e, "0.json"), "Rename the module");

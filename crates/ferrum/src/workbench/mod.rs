@@ -1362,7 +1362,8 @@ impl Workbench {
             v.global_context_keys(&mut k);
         }
         if !blocked {
-            let sf = self.focus == Focus::Sidebar;
+            // (Agent Mode: the side bar's place is the navigation; the Explorer's keys never apply)
+            let sf = self.focus == Focus::Sidebar && self.mode == crate::agent_mode::WindowMode::Ide;
             if let Some(Some(v)) = self.sidebar.views.get(self.sidebar.active)
                 && self.sidebar.visible
             {
