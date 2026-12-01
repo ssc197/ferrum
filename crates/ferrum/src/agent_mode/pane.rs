@@ -515,11 +515,13 @@ pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
 
 /// A click in the task sheet's header (its close cross). True when taken.
 pub fn sheet_pointer(wb: &mut Workbench, pos: Point, cx: &mut Cx) -> bool {
-    if wb.am.pane.sheet.is_none() || !wb.am.pane.sheet_close.contains(pos) {
+    let Some(tag) = wb.am.pane.sheet.as_ref().map(|s| s.tag.clone()) else { return false };
+    if !wb.am.pane.sheet_close.contains(pos) {
         return false;
     }
-    // counts as ended, as a closed terminal tab does
-    wb.run_command(cx, "workbench.action.terminal.kill", &Value::Null);
+    // counts as ended, as a closed terminal tab does (directly: the terminal commands are
+    // not Agent Mode's)
+    crate::terminal::close_task(wb, cx, &tag);
     true
 }
 

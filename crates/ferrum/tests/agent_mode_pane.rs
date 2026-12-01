@@ -163,7 +163,7 @@ fn the_card_lists_the_files_and_a_row_opens_the_pane_never_a_tab() {
 fn changes_toggles_the_pane_and_a_narrow_window_lets_it_replace_the_centre() {
     let e = setup(json!([three_files()]));
     let s = format!(
-        "settle\n{OPEN}{SUBMIT}{}cmd ferrum.agentMode.toggleChanges\nsettle\n{}click-at /chat/agentHeader/changes/rect\nsettle\n{}\
+        "settle\n{OPEN}{SUBMIT}{}key ctrl+shift+r\nsettle\n{}click-at /chat/agentHeader/changes/rect\nsettle\n{}\
          resize 800 700\nsettle\ncmd ferrum.agentMode.toggleChanges\nsettle\n{}click-at /agentMode/pane/back\nsettle\n{}",
         turn_reviewed(0, 3),
         dump(&e, "on.json"),
