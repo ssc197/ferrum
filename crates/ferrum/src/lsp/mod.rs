@@ -1156,6 +1156,7 @@ pub fn dump_state(wb: &Workbench) -> Value {
         "codeActions": s.code_actions.iter().filter_map(|a| a.get("title").and_then(Value::as_str)).collect::<Vec<_>>(),
         "lightbulb": s.lightbulb.map(|(_, row, _)| row + 1),
         "openedUrl": s.opened_url,
+        "clickRequests": s.click_requests,
         "link": s.link.as_ref().and_then(|(d, r)| wb.docs.get(*d).map(|doc| doc.buffer.slice(r.clone()).into_owned())),
         "nav": { "back": s.nav.back.len(), "forward": s.nav.forward.len() },
         "pendingSaves": s.pending_saves.len(),

@@ -618,13 +618,13 @@ pub struct Fallback {
     pub target: Option<Target>,
 }
 
-/// The answer of a worker started by a Ctrl+click.
+/// The answer of a worker started by a Ctrl+click (`requests`: remote round trips made).
 pub enum Found {
     /// An import / path resolved to (file, 1-based line), or not (the word's definition
     /// is searched next).
-    Link(Option<(HostPath, Option<u32>)>, Fallback),
+    Link(Option<(HostPath, Option<u32>)>, Fallback, usize),
     /// Definitions of the word in the folder: (path, 0-based line, 0-based UTF-16 column).
-    Defs(String, Vec<(HostPath, u32, u32)>),
+    Defs(String, Vec<(HostPath, u32, u32)>, usize),
 }
 
 pub fn ctrl_click(wb: &mut Workbench, cx: &mut Cx, fb: Fallback) {
@@ -654,6 +654,7 @@ pub fn ctrl_click(wb: &mut Workbench, cx: &mut Cx, fb: Fallback) {
     fallback(wb, cx, fb);
 }
 
+/// A link opens on this machine, also in a remote window (the platform's opener).
 fn open_url(wb: &mut Workbench, url: &str) {
     wb.lsp.0.borrow_mut().opened_url = Some(url.to_string());
     if !wb.commands.test_mode && !crate::terminal::input::open_uri(url) {
@@ -674,10 +675,45 @@ fn no_definition(wb: &mut Workbench, word: &str) {
     status_message(wb, &format!("No definition found for '{word}'"));
 }
 
-fn local_path(p: &HostPath) -> Option<String> {
+/// A path as the resolver spells it (`/`-separated), local or remote.
+fn probe_path(p: &HostPath) -> String {
     match p {
-        HostPath::Local(p) => Some(p.to_string_lossy().replace('\\', "/")),
-        HostPath::Remote(_) => None,
+        HostPath::Local(p) => p.to_string_lossy().replace('\\', "/"),
+        HostPath::Remote(r) => r.display().into_owned(),
+    }
+}
+
+/// Where the resolver and the search look: the local disk, or the remote host through
+/// `PathProbe` (`None`: a remote host that cannot answer it, an older server, or no
+/// connection).
+#[derive(Clone)]
+enum ProbeHost {
+    Local,
+    Remote(ferrum_remote::conn::Connection),
+}
+
+impl ProbeHost {
+    fn of(wb: &Workbench) -> Option<ProbeHost> {
+        if !wb.host.is_remote() {
+            return Some(ProbeHost::Local);
+        }
+        let c = wb.host.conn()?;
+        c.server_has(ferrum_remote_proto::version::CAP_PATH_PROBE).then(|| ProbeHost::Remote(c.clone()))
+    }
+
+    /// Runs on the worker thread.
+    fn probe(&self) -> Box<dyn links::Probe> {
+        match self {
+            ProbeHost::Local => Box::new(links::LocalProbe),
+            ProbeHost::Remote(c) => Box::new(links::RemoteProbe::new(c.clone())),
+        }
+    }
+
+    fn host_path(&self, s: String) -> Option<HostPath> {
+        match self {
+            ProbeHost::Local => Some(HostPath::Local(std::path::PathBuf::from(s))),
+            ProbeHost::Remote(_) => ferrum_remote_proto::RemotePath::parse(&s).ok().map(HostPath::Remote),
+        }
     }
 }
 
@@ -696,24 +732,19 @@ fn spawn_click(wb: &Workbench, job: impl FnOnce() -> Found + Send + 'static) {
 
 /// The server found nothing (or there is none): the import / path, then definitions.
 pub fn fallback(wb: &mut Workbench, _cx: &mut Cx, fb: Fallback) {
-    let file = wb.docs.get(fb.doc).and_then(|d| d.host_path()).and_then(|p| local_path(&p));
-    let root = wb.workspace.as_ref().and_then(|w| local_path(&w.root));
-    if let (Some(t), Some(file)) = (fb.target.clone(), file) {
+    let file = wb.docs.get(fb.doc).and_then(|d| d.host_path()).map(|p| probe_path(&p));
+    let root = wb.workspace.as_ref().map(|w| probe_path(&w.root));
+    if let (Some(t), Some(file), Some(host)) = (fb.target.clone(), file, ProbeHost::of(wb)) {
         let root = root.unwrap_or_else(|| links::parent(&file));
         spawn_click(wb, move || {
-            let r = links::resolve(&links::LocalProbe, &t, &file, &root).map(|(f, l)| (HostPath::Local(std::path::PathBuf::from(f)), l));
-            Found::Link(r, fb)
+            let pr = host.probe();
+            let r = links::resolve(pr.as_ref(), &t, &file, &root).and_then(|(f, l)| host.host_path(f).map(|p| (p, l)));
+            Found::Link(r, fb, pr.requests())
         });
         return;
     }
     definition_fallback(wb, fb);
 }
-
-/// Bounds of the folder-wide definition search.
-const SEARCH_FILES: usize = 5000;
-const SEARCH_BYTES: u64 = 1 << 20;
-const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(2);
-const SEARCH_RESULTS: usize = 50;
 
 fn definition_fallback(wb: &mut Workbench, fb: Fallback) {
     if fb.word.is_empty() || !fb.word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') {
@@ -729,7 +760,7 @@ fn definition_fallback(wb: &mut Workbench, fb: Fallback) {
     let lang = d.language;
     if d.buffer.len_bytes() <= 2 << 20 {
         let text = d.buffer.text();
-        let defs = links::definitions_in(lang, &text, &fb.word, SEARCH_RESULTS);
+        let defs = links::definitions_in(lang, &text, &fb.word, links::SEARCH_RESULTS);
         if let Some(r) = defs.iter().find(|r| !(r.start <= fb.off && fb.off <= r.end)).cloned() {
             before_jump(wb);
             wb.with_active(|v, d, m| {
@@ -739,66 +770,23 @@ fn definition_fallback(wb: &mut Workbench, fb: Fallback) {
             return;
         }
     }
-    // the folder (local folders: a remote one is searched by its language server)
-    let here = wb.docs.get(fb.doc).and_then(|d| d.host_path()).and_then(|p| local_path(&p));
-    let Some(root) = wb.workspace.as_ref().and_then(|w| local_path(&w.root)) else {
+    // the folder, on this machine or on the remote host
+    let here = wb.docs.get(fb.doc).and_then(|d| d.host_path()).map(|p| probe_path(&p));
+    let (Some(root), Some(host)) = (wb.workspace.as_ref().map(|w| probe_path(&w.root)), ProbeHost::of(wb)) else {
         no_definition(wb, &fb.word);
         return;
     };
     let word = fb.word.clone();
     let here_row = wb.docs.get(fb.doc).map(|d| d.buffer.row_of(fb.off));
     spawn_click(wb, move || {
-        let mut defs = search_definitions(&root, lang, &word);
-        defs.retain(|(p, l, _)| !(local_path(p) == here && Some(*l) == here_row));
-        Found::Defs(word, defs)
+        let pr = host.probe();
+        let defs = links::search_definitions(pr.as_ref(), &root, lang, &word)
+            .into_iter()
+            .filter(|(p, l, _)| !(Some(p) == here.as_ref() && Some(*l) == here_row))
+            .filter_map(|(p, l, c)| host.host_path(p).map(|p| (p, l, c)))
+            .collect();
+        Found::Defs(word, defs, pr.requests())
     });
-}
-
-/// Definitions of `word` in the files of `root` written in `lang` (or its JS / TS family),
-/// bounded by [`SEARCH_FILES`], [`SEARCH_BYTES`], [`SEARCH_TIME`], [`SEARCH_RESULTS`].
-fn search_definitions(root: &str, lang: &'static ferrum_syntax::Language, word: &str) -> Vec<(HostPath, u32, u32)> {
-    let reg = ferrum_syntax::LanguageRegistry::builtin();
-    let family = |id: &str| if links::is_js(id) { "js".to_string() } else { id.to_string() };
-    let want = family(lang.id);
-    let t0 = std::time::Instant::now();
-    let mut out = Vec::new();
-    let mut files = 0;
-    let mut stack = vec![std::path::PathBuf::from(root)];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            if files >= SEARCH_FILES || out.len() >= SEARCH_RESULTS || t0.elapsed() > SEARCH_TIME {
-                return out;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                if !name.starts_with('.') && !matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "out" | "__pycache__" | "venv" | "site-packages") {
-                    stack.push(e.path());
-                }
-                continue;
-            }
-            let path = e.path();
-            let Some(l) = reg.by_path(&path) else { continue };
-            if family(l.id) != want || e.metadata().map_or(true, |m| m.len() > SEARCH_BYTES) {
-                continue;
-            }
-            files += 1;
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            if !text.contains(word) {
-                continue;
-            }
-            for r in links::definitions_in(l, &text, word, SEARCH_RESULTS) {
-                let line = text[..r.start].matches('\n').count() as u32;
-                let ls = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
-                let col = text[ls..r.start].encode_utf16().count() as u32;
-                out.push((HostPath::Local(path.clone()), line, col));
-            }
-        }
-    }
-    out
 }
 
 /// A Ctrl+click worker answered (from `lsp::wake`).
@@ -806,12 +794,16 @@ pub fn drain_clicks(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let found = wb.lsp.0.borrow().click_rx.as_ref().and_then(|r| r.try_recv().ok());
     let Some(found) = found else { return false };
     wb.lsp.0.borrow_mut().click_rx = None;
+    let n = match &found {
+        Found::Link(_, _, n) | Found::Defs(_, _, n) => *n,
+    };
+    wb.lsp.0.borrow_mut().click_requests += n;
     match found {
-        Found::Link(Some((path, line)), _) => {
+        Found::Link(Some((path, line)), _, _) => {
             wb.open_host_file(cx, &path, OpenOptions { goto: line.map(|l| (l, 1)), ..Default::default() });
         }
-        Found::Link(None, fb) => definition_fallback(wb, fb),
-        Found::Defs(word, defs) => match defs.len() {
+        Found::Link(None, fb, _) => definition_fallback(wb, fb),
+        Found::Defs(word, defs, _) => match defs.len() {
             0 => no_definition(wb, &word),
             1 => jump(wb, cx, &defs[0].0, Position::new(defs[0].1, defs[0].2)),
             n => {

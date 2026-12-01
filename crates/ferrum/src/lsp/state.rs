@@ -322,6 +322,8 @@ pub struct LspState {
     pub click_fallback: Option<super::nav::Fallback>,
     pub click_rx: Option<crossbeam_channel::Receiver<super::nav::Found>>,
     pub opened_url: Option<String>,
+    /// Remote round trips of Ctrl+click workers (dump-state `clickRequests`).
+    pub click_requests: usize,
     /// The caret when "No definition found" was shown: the next caret move clears it.
     pub status_msg: Option<Option<(DocId, usize, u64)>>,
     pub told_restricted: bool,

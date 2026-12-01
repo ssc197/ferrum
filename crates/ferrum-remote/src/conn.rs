@@ -233,6 +233,7 @@ impl Conn {
                     Msg::PathInfo(p) => Some(p.id),
                     Msg::SettingsLayer(s) => Some(s.id),
                     Msg::Done(d) => Some(d.id),
+                    Msg::PathProbed(a) => Some(a.id),
                     Msg::Error(e) => Some(e.id),
                     _ => None,
                 };
@@ -708,6 +709,19 @@ impl Connection {
     /// Link byte counters (sent, received).
     pub fn traffic(&self) -> (u64, u64) {
         self.link().map_or((0, 0), |l| (l.bytes_sent(), l.bytes_received()))
+    }
+
+    /// One `PathProbe` round trip (protocol 14): blocking, so never on the UI thread.
+    /// `None`: the server does not answer it (no `path-probe`, an error, a timeout).
+    pub fn path_probe_blocking(&self, paths: Vec<ferrum_remote_proto::RemotePath>, read: Vec<ferrum_remote_proto::RemotePath>, contains: &str, list: Vec<ferrum_remote_proto::RemotePath>, timeout: Duration) -> Option<msg::PathProbed> {
+        if !self.server_has(ferrum_remote_proto::version::CAP_PATH_PROBE) {
+            return None;
+        }
+        let id = self.next_id();
+        match self.call_blocking(id, Msg::PathProbe(msg::PathProbe { id, paths, read, contains: contains.to_string(), list }), timeout) {
+            Msg::PathProbed(a) if a.id == id => Some(a),
+            _ => None,
+        }
     }
 
     /// Whether the connected server lists capability `cap` in its `Welcome`

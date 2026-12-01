@@ -254,14 +254,92 @@ pub fn definitions_in(lang: &'static Language, text: &str, name: &str, limit: us
     st.definitions_named(text, name, DEFINITION_KINDS, limit).into_iter().map(|(_, r)| r).collect()
 }
 
+// ------------------------------------------------------------------------------ search
+
+/// Bounds of the folder-wide definition search.
+pub const SEARCH_FILES: usize = 5000;
+pub const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+pub const SEARCH_RESULTS: usize = 50;
+
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "target" | "dist" | "build" | "out" | "__pycache__" | "venv" | "site-packages")
+}
+
+/// Definitions of `word` in the files under `root` written in `lang` (or its JS / TS
+/// family): (path, 0-based line, 0-based UTF-16 column). Breadth first, directories and
+/// files in batches (one round trip each on a remote host), only files containing `word`
+/// are read and parsed; bounded by [`SEARCH_FILES`], [`SEARCH_TIME`], [`SEARCH_RESULTS`]
+/// and the probe's own limit.
+pub fn search_definitions(pr: &dyn Probe, root: &str, lang: &'static Language, word: &str) -> Vec<(String, u32, u32)> {
+    let reg = ferrum_syntax::LanguageRegistry::builtin();
+    let family = |id: &str| if is_js(id) { "js".to_string() } else { id.to_string() };
+    let want = family(lang.id);
+    let t0 = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut seen = 0;
+    let mut frontier = vec![root.to_string()];
+    while !frontier.is_empty() && t0.elapsed() < SEARCH_TIME && seen < SEARCH_FILES {
+        let lists = pr.list_many(&frontier);
+        frontier.clear();
+        let mut files = Vec::new();
+        for (path, dir) in lists.into_iter().flatten() {
+            let name = path.rsplit('/').next().unwrap_or("").to_string();
+            if dir {
+                if !skip_dir(&name) {
+                    frontier.push(path);
+                }
+            } else if reg.by_path(std::path::Path::new(&name)).is_some_and(|l| family(l.id) == want) && seen < SEARCH_FILES {
+                seen += 1;
+                files.push(path);
+            }
+        }
+        for chunk in files.chunks(128) {
+            if t0.elapsed() > SEARCH_TIME {
+                return out;
+            }
+            for (path, text) in chunk.iter().zip(pr.read_containing(chunk, word)) {
+                let (Some(text), Some(l)) = (text, reg.by_path(std::path::Path::new(path))) else { continue };
+                for r in definitions_in(l, &text, word, SEARCH_RESULTS) {
+                    let line = text[..r.start].matches('\n').count() as u32;
+                    let ls = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
+                    let col = text[ls..r.start].encode_utf16().count() as u32;
+                    out.push((path.clone(), line, col));
+                    if out.len() >= SEARCH_RESULTS {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------------------------ resolve
 
-/// The file system the resolver looks at (`/`-separated paths).
+/// The file system the resolver and the definition search look at (`/`-separated paths).
+/// The batch methods let a remote host answer many questions in one round trip.
 pub trait Probe {
     fn is_file(&self, p: &str) -> bool;
     fn is_dir(&self, p: &str) -> bool;
     fn read(&self, p: &str) -> Option<String>;
-    fn list(&self, p: &str) -> Vec<String>;
+    /// The entries of a directory: (path, is a directory).
+    fn list(&self, p: &str) -> Vec<(String, bool)>;
+    /// The first of `cands` that is a file.
+    fn first_file(&self, cands: &[String]) -> Option<String> {
+        cands.iter().find(|c| self.is_file(c)).cloned()
+    }
+    /// [`Probe::list`] of each of `dirs`.
+    fn list_many(&self, dirs: &[String]) -> Vec<Vec<(String, bool)>> {
+        dirs.iter().map(|d| self.list(d)).collect()
+    }
+    /// The text of each of `paths` that contains `needle` (small files only).
+    fn read_containing(&self, paths: &[String], needle: &str) -> Vec<Option<String>> {
+        paths.iter().map(|p| self.read(p).filter(|t| t.contains(needle))).collect()
+    }
+    /// Round trips made (a remote host's; 0 for the local disk).
+    fn requests(&self) -> usize {
+        0
+    }
 }
 
 /// The local disk.
@@ -281,10 +359,104 @@ impl Probe for LocalProbe {
         }
         std::fs::read_to_string(p).ok()
     }
-    fn list(&self, p: &str) -> Vec<String> {
-        std::fs::read_dir(p)
-            .map(|it| it.flatten().take(500).map(|e| join(p, &e.file_name().to_string_lossy())).collect())
-            .unwrap_or_default()
+    fn list(&self, p: &str) -> Vec<(String, bool)> {
+        let Ok(rd) = std::fs::read_dir(p) else { return Vec::new() };
+        let mut v: Vec<(String, bool)> = rd.flatten().take(1000).map(|e| (join(p, &e.file_name().to_string_lossy()), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
+        v.sort();
+        v
+    }
+}
+
+/// A remote host through `PathProbe` (protocol 14): one round trip per batch, at most
+/// [`RemoteProbe::MAX_REQUESTS`] per Ctrl+click, answers cached. Runs on a worker thread.
+pub struct RemoteProbe {
+    conn: ferrum_remote::conn::Connection,
+    kinds: std::cell::RefCell<std::collections::HashMap<String, u8>>,
+    texts: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+    requests: std::cell::Cell<usize>,
+}
+
+impl RemoteProbe {
+    pub const MAX_REQUESTS: usize = 48;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub fn new(conn: ferrum_remote::conn::Connection) -> RemoteProbe {
+        RemoteProbe { conn, kinds: Default::default(), texts: Default::default(), requests: Default::default() }
+    }
+
+    fn rp(p: &str) -> Option<ferrum_remote_proto::RemotePath> {
+        ferrum_remote_proto::RemotePath::parse(p).ok()
+    }
+
+    fn ask(&self, paths: &[String], read: &[String], contains: &str, list: &[String]) -> Option<ferrum_remote_proto::msg::PathProbed> {
+        if self.requests.get() >= Self::MAX_REQUESTS {
+            return None;
+        }
+        self.requests.set(self.requests.get() + 1);
+        let conv = |v: &[String]| v.iter().filter_map(|p| Self::rp(p)).collect::<Vec<_>>();
+        self.conn.path_probe_blocking(conv(paths), conv(read), contains, conv(list), Self::TIMEOUT)
+    }
+
+    fn kinds_of(&self, paths: &[String]) -> Vec<u8> {
+        let missing: Vec<String> = paths.iter().filter(|p| !self.kinds.borrow().contains_key(*p)).cloned().collect();
+        for chunk in missing.chunks(256) {
+            let Some(a) = self.ask(chunk, &[], "", &[]) else { break };
+            let mut k = self.kinds.borrow_mut();
+            for (p, kind) in chunk.iter().zip(a.kinds) {
+                k.insert(p.clone(), kind);
+            }
+        }
+        let k = self.kinds.borrow();
+        paths.iter().map(|p| k.get(p).copied().unwrap_or(0)).collect()
+    }
+}
+
+impl Probe for RemoteProbe {
+    fn is_file(&self, p: &str) -> bool {
+        self.kinds_of(&[p.to_string()])[0] == 1
+    }
+    fn is_dir(&self, p: &str) -> bool {
+        self.kinds_of(&[p.to_string()])[0] == 2
+    }
+    fn read(&self, p: &str) -> Option<String> {
+        if let Some(t) = self.texts.borrow().get(p) {
+            return t.clone();
+        }
+        let t = self.ask(&[], &[p.to_string()], "", &[]).and_then(|a| a.texts.into_iter().next().flatten());
+        self.texts.borrow_mut().insert(p.to_string(), t.clone());
+        t
+    }
+    fn list(&self, p: &str) -> Vec<(String, bool)> {
+        self.list_many(&[p.to_string()]).into_iter().next().unwrap_or_default()
+    }
+    fn first_file(&self, cands: &[String]) -> Option<String> {
+        let kinds = self.kinds_of(cands);
+        cands.iter().zip(kinds).find(|(_, k)| *k == 1).map(|(c, _)| c.clone())
+    }
+    fn list_many(&self, dirs: &[String]) -> Vec<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for chunk in dirs.chunks(64) {
+            let lists = self.ask(&[], &[], "", chunk).map(|a| a.lists).unwrap_or_default();
+            for (i, d) in chunk.iter().enumerate() {
+                let names = lists.get(i).cloned().unwrap_or_default();
+                out.push(names.into_iter().map(|n| match n.strip_suffix('/') {
+                    Some(dn) => (join(d, dn), true),
+                    None => (join(d, &n), false),
+                }).collect());
+            }
+        }
+        out
+    }
+    fn read_containing(&self, paths: &[String], needle: &str) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for chunk in paths.chunks(128) {
+            let texts = self.ask(&[], chunk, needle, &[]).map(|a| a.texts).unwrap_or_default();
+            out.extend((0..chunk.len()).map(|i| texts.get(i).cloned().flatten()));
+        }
+        out
+    }
+    fn requests(&self) -> usize {
+        self.requests.get()
     }
 }
 
@@ -333,31 +505,16 @@ fn ancestors(file: &str, root: &str) -> Vec<String> {
 const JS_EXTS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".json"];
 
 fn js_file_like(pr: &dyn Probe, p: &str) -> Option<String> {
-    if pr.is_file(p) {
-        return Some(p.to_string());
-    }
-    // TypeScript's `./x.js` that names `x.ts`
+    // in order: the path itself, TypeScript's `./x.js` that names `x.ts`, extensions, index
+    let mut cands = vec![p.to_string()];
     for (js, ts) in [(".js", ".ts"), (".js", ".tsx"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")] {
         if let Some(stem) = p.strip_suffix(js) {
-            let c = format!("{stem}{ts}");
-            if pr.is_file(&c) {
-                return Some(c);
-            }
+            cands.push(format!("{stem}{ts}"));
         }
     }
-    for e in JS_EXTS {
-        let c = format!("{p}{e}");
-        if pr.is_file(&c) {
-            return Some(c);
-        }
-    }
-    for e in JS_EXTS {
-        let c = format!("{p}/index{e}");
-        if pr.is_file(&c) {
-            return Some(c);
-        }
-    }
-    None
+    cands.extend(JS_EXTS.iter().map(|e| format!("{p}{e}")));
+    cands.extend(JS_EXTS.iter().map(|e| format!("{p}/index{e}")));
+    pr.first_file(&cands)
 }
 
 fn read_json(pr: &dyn Probe, p: &str) -> Option<serde_json::Value> {
@@ -445,7 +602,7 @@ fn workspace_package(pr: &dyn Probe, root: &str, name: &str) -> Option<String> {
     }
     for g in globs.iter().filter(|g| !g.starts_with('!')) {
         let dirs: Vec<String> = match g.strip_suffix("/*").or_else(|| g.strip_suffix("/**")) {
-            Some(base) => pr.list(&join(root, base)),
+            Some(base) => pr.list(&join(root, base)).into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect(),
             None => vec![join(root, g)],
         };
         for d in dirs {
@@ -516,7 +673,7 @@ fn resolve_js(pr: &dyn Probe, spec: &str, file: &str, root: &str) -> Option<Stri
 fn py_module(pr: &dyn Probe, base: &str, module: &str) -> Option<String> {
     let rel = module.replace('.', "/");
     let p = if rel.is_empty() { base.to_string() } else { join(base, &rel) };
-    [format!("{p}.py"), format!("{p}.pyi"), format!("{p}/__init__.py"), format!("{p}/__init__.pyi")].into_iter().find(|c| pr.is_file(c))
+    pr.first_file(&[format!("{p}.py"), format!("{p}.pyi"), format!("{p}/__init__.py"), format!("{p}/__init__.pyi")])
 }
 
 fn resolve_py(pr: &dyn Probe, level: u32, module: &str, name: Option<&str>, file: &str, root: &str) -> Option<String> {
@@ -564,12 +721,7 @@ fn rust_mod_dir(file: &str) -> String {
 }
 
 fn rust_child(pr: &dyn Probe, dir: &str, seg: &str) -> Option<String> {
-    let a = join(dir, &format!("{seg}.rs"));
-    if pr.is_file(&a) {
-        return Some(a);
-    }
-    let b = join(dir, &format!("{seg}/mod.rs"));
-    pr.is_file(&b).then_some(b)
+    pr.first_file(&[join(dir, &format!("{seg}.rs")), join(dir, &format!("{seg}/mod.rs"))])
 }
 
 fn resolve_rust_use(pr: &dyn Probe, segs: &[String], file: &str, root: &str) -> Option<String> {
@@ -624,7 +776,7 @@ pub fn resolve(pr: &dyn Probe, target: &Target, file: &str, root: &str) -> Optio
         Target::RustUse(segs) => resolve_rust_use(pr, segs, file, root)?,
         Target::Path(p, line) => {
             let cands = if p.starts_with('/') { vec![p.clone(), join(root, p)] } else { vec![join(&parent(file), p), join(root, p)] };
-            let f = cands.into_iter().find(|c| pr.is_file(c))?;
+            let f = pr.first_file(&cands)?;
             return Some((f, *line));
         }
     };
@@ -650,9 +802,9 @@ mod tests {
         fn read(&self, p: &str) -> Option<String> {
             self.0.get(p).cloned()
         }
-        fn list(&self, p: &str) -> Vec<String> {
+        fn list(&self, p: &str) -> Vec<(String, bool)> {
             let pre = format!("{p}/");
-            let mut v: Vec<String> = self.0.keys().filter_map(|k| k.strip_prefix(&pre).map(|r| format!("{pre}{}", r.split('/').next().unwrap_or("")))).collect();
+            let mut v: Vec<(String, bool)> = self.0.keys().filter_map(|k| k.strip_prefix(&pre).map(|r| (format!("{pre}{}", r.split('/').next().unwrap_or("")), r.contains('/')))).collect();
             v.dedup();
             v
         }
@@ -778,6 +930,20 @@ mod tests {
         let py = lang("python");
         let t = "def run():\n    pass\nclass Job:\n    def run(self):\n        pass\nrun()\n";
         assert_eq!(definitions_in(py, t, "run", 10).len(), 2);
+    }
+
+    #[test]
+    fn the_folder_search_finds_definitions_and_skips_dependencies() {
+        let fs = mem(&[
+            ("/w/a.py", "def shared():\n    pass\n"),
+            ("/w/pkg/b.py", "x = 1\n\ndef shared():\n    pass\n"),
+            ("/w/node_modules/c.py", "def shared(): pass\n"),
+            ("/w/pkg/c.ts", "function shared() {}\n"),
+            ("/w/pkg/d.py", "shared()\n"),
+        ]);
+        let mut d = search_definitions(&fs, "/w", lang("python"), "shared");
+        d.sort();
+        assert_eq!(d, vec![("/w/a.py".to_string(), 0, 4), ("/w/pkg/b.py".to_string(), 2, 4)]);
     }
 
     #[test]
