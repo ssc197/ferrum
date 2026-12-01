@@ -424,3 +424,29 @@ fn hostile_host_messages_never_break_a_guest() {
     }
     let _ = (GuestEvent::Loaded, HostEvent::Unshared);
 }
+
+/// A host cannot make a guest hold more than the host's own largest
+/// document (1 GiB): a larger announced snapshot ends the document instead of loading it.
+#[test]
+fn a_snapshot_larger_than_a_gib_is_refused() {
+    let (mut gd, open) = GuestDoc::open(9, path(), Limits::default());
+    let Msg::DocOpen(o) = open else { panic!("{open:?}") };
+    gd.on_message(Msg::DocOpened(msg::DocOpened { id: o.id, doc: DOC, generation: 1, canonical: path(), size: 1 << 40 }));
+    assert_eq!(gd.phase(), sync::GuestPhase::Closed);
+    assert!(gd.take_events().iter().any(|e| matches!(e, GuestEvent::OpenFailed { .. })));
+    // The same through a reset of a live document.
+    let mut host = Buffer::from_str("text\n");
+    let mut hd = HostDoc::new(DOC, Limits::default());
+    hd.open(1, 9, path(), false);
+    hd.flush(&mut host);
+    let (mut gd, _) = GuestDoc::open(9, path(), Limits::default());
+    for o in hd.take_out() {
+        match o {
+            HostOut::Msg(_, m) => gd.on_message(m),
+            HostOut::Snapshot(_, s) => s.messages().into_iter().for_each(|m| gd.on_message(m)),
+        }
+    }
+    assert!(gd.is_live());
+    gd.on_message(Msg::DocReset(msg::DocReset { doc: DOC, generation: 50, reason: ResyncReason::Requested as u8, size: 1 << 40 }));
+    assert_eq!(gd.phase(), sync::GuestPhase::Closed);
+}

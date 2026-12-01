@@ -121,6 +121,7 @@ struct AddrState {
     window_start: Duration,
     failures: u32,
     rejections: u32,
+    withdrawals: u32,
 }
 
 /// Why a connection was refused at accept.
@@ -163,38 +164,40 @@ impl Gate {
         if self.unadmitted >= self.limits.max_unadmitted {
             return Err(Refusal::TooManyUnadmitted);
         }
-        if !self.addrs.contains_key(&ip) && self.addrs.len() >= self.limits.max_tracked_addrs {
-            self.forget_idle(now);
-            if self.addrs.len() >= self.limits.max_tracked_addrs {
-                return Err(Refusal::TooManyAddrs);
+        if let Some(k) = key(ip) {
+            if !self.addrs.contains_key(&k) && self.addrs.len() >= self.limits.max_tracked_addrs {
+                self.forget_idle(now);
+                if self.addrs.len() >= self.limits.max_tracked_addrs {
+                    return Err(Refusal::TooManyAddrs);
+                }
             }
+            let window = self.limits.failure_window;
+            let a = self.addrs.entry(k).or_default();
+            if a.failures >= self.limits.max_failures_per_window && now.saturating_sub(a.window_start) < window {
+                return Err(Refusal::TooManyFailures);
+            }
+            if a.unadmitted >= self.limits.max_unadmitted_per_addr {
+                return Err(Refusal::TooManyFromAddr);
+            }
+            a.unadmitted += 1;
+            let per = a.unadmitted;
+            self.stats.max_unadmitted_per_addr_seen = self.stats.max_unadmitted_per_addr_seen.max(per);
         }
-        let window = self.limits.failure_window;
-        let a = self.addrs.entry(ip).or_default();
-        if a.failures >= self.limits.max_failures_per_window && now.saturating_sub(a.window_start) < window {
-            return Err(Refusal::TooManyFailures);
-        }
-        if a.unadmitted >= self.limits.max_unadmitted_per_addr {
-            return Err(Refusal::TooManyFromAddr);
-        }
-        a.unadmitted += 1;
-        let per = a.unadmitted;
         self.unadmitted += 1;
         self.stats.unadmitted = self.unadmitted;
         self.stats.max_unadmitted_seen = self.stats.max_unadmitted_seen.max(self.unadmitted);
-        self.stats.max_unadmitted_per_addr_seen = self.stats.max_unadmitted_per_addr_seen.max(per);
         Ok(())
     }
 
     /// Drop entries that hold nothing worth remembering.
     fn forget_idle(&mut self, now: Duration) {
         let window = self.limits.failure_window;
-        self.addrs.retain(|_, a| a.unadmitted > 0 || a.rejections > 0 || (a.failures > 0 && now.saturating_sub(a.window_start) < window));
+        self.addrs.retain(|_, a| a.unadmitted > 0 || a.rejections > 0 || a.withdrawals > 0 || (a.failures > 0 && now.saturating_sub(a.window_start) < window));
     }
 
     /// The connection from `ip` was admitted or closed: give its slot back.
     pub(crate) fn close(&mut self, ip: IpAddr) {
-        if let Some(a) = self.addrs.get_mut(&ip) {
+        if let Some(a) = key(ip).and_then(|k| self.addrs.get_mut(&k)) {
             a.unadmitted = a.unadmitted.saturating_sub(1);
         }
         self.unadmitted = self.unadmitted.saturating_sub(1);
@@ -203,8 +206,9 @@ impl Gate {
 
     pub(crate) fn failed(&mut self, ip: IpAddr, now: Duration) {
         self.stats.handshake_failures += 1;
-        let open = self.addrs.get(&ip).is_some_and(|a| self.window_open(a, now));
-        let a = self.addrs.entry(ip).or_default();
+        let Some(k) = key(ip) else { return };
+        let open = self.addrs.get(&k).is_some_and(|a| self.window_open(a, now));
+        let a = self.addrs.entry(k).or_default();
         if open {
             a.failures += 1;
         } else {
@@ -214,12 +218,46 @@ impl Gate {
     }
 
     pub(crate) fn rejected(&mut self, ip: IpAddr) {
-        self.addrs.entry(ip).or_default().rejections += 1;
+        if let Some(k) = key(ip) {
+            self.addrs.entry(k).or_default().rejections += 1;
+        }
     }
 
-    /// The host rejected this address often enough: drop its requests unseen.
+    /// A request the host was shown was withdrawn by the guest.
+    pub(crate) fn withdrawn(&mut self, ip: IpAddr) {
+        if let Some(k) = key(ip) {
+            self.addrs.entry(k).or_default().withdrawals += 1;
+        }
+    }
+
+    /// The host rejected this address often enough, or it withdrew too many requests the
+    /// host was shown: drop its requests unseen.
     pub(crate) fn silenced(&self, ip: IpAddr) -> bool {
-        self.addrs.get(&ip).is_some_and(|a| a.rejections >= self.limits.max_rejections_per_addr)
+        key(ip).and_then(|k| self.addrs.get(&k)).is_some_and(|a| a.rejections >= self.limits.max_rejections_per_addr || a.withdrawals >= MAX_WITHDRAWALS_PER_ADDR)
+    }
+}
+
+/// Requests the host was shown and the guest withdrew, per address, before the address is
+/// silenced like one the host rejected 3 times (a link holder flashing join cards).
+pub const MAX_WITHDRAWALS_PER_ADDR: u32 = 5;
+
+/// What the per-address bounds count a peer as: an IPv6 address by
+/// its /64 (one host usually owns a whole /64), the loopback address not at all: every
+/// guest that arrives through ssh (`-W` from the host's sshd, the `-R` meeting point) or a
+/// local proxy comes from 127.0.0.1 / ::1, so it is not one peer; the total bounds still
+/// hold for it.
+fn key(ip: IpAddr) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST => None,
+        IpAddr::V4(v4) => Some(IpAddr::V4(v4)),
+        IpAddr::V6(v6) if v6.is_loopback() => None,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => key(IpAddr::V4(v4)),
+            None => {
+                let s = v6.segments();
+                Some(IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)))
+            }
+        },
     }
 }
 
@@ -283,6 +321,73 @@ mod tests {
             g.close(ip(n));
         }
         assert!(g.open(ip(4), t).is_ok(), "idle entries are forgotten");
+    }
+
+    /// An IPv6 /64 is one address for the gate (rotating the low 64 bits
+    /// gets around nothing).
+    #[test]
+    fn an_ipv6_slash_64_is_one_address() {
+        let mut g = Gate::new(Limits::default());
+        let v6 = |n: u16| IpAddr::from([0x2001, 0xdb8, 1, 2, 0, 0, 0, n]);
+        let t = Duration::ZERO;
+        assert!(g.open(v6(1), t).is_ok());
+        assert!(g.open(v6(2), t).is_ok());
+        assert_eq!(g.open(v6(3), t), Err(Refusal::TooManyFromAddr));
+        g.close(v6(1));
+        g.close(v6(2));
+        for n in 10..15 {
+            assert!(g.open(v6(n), t).is_ok());
+            g.failed(v6(n), t);
+            g.close(v6(n));
+        }
+        assert_eq!(g.open(v6(99), t), Err(Refusal::TooManyFailures));
+        for n in 20..23 {
+            g.rejected(v6(n));
+        }
+        assert!(g.silenced(v6(100)));
+        assert!(!g.silenced(IpAddr::from([0x2001, 0xdb8, 1, 3, 0, 0, 0, 1])), "another /64");
+    }
+
+    /// Requests the guest withdrew after the host saw them count, so a link
+    /// holder cannot flash join cards without end.
+    #[test]
+    fn withdrawn_requests_silence_too() {
+        let mut g = Gate::new(Limits::default());
+        for _ in 0..4 {
+            g.withdrawn(ip(1));
+        }
+        assert!(!g.silenced(ip(1)));
+        g.withdrawn(ip(1));
+        assert!(g.silenced(ip(1)));
+    }
+
+    /// Every guest that comes through ssh (`-W` from the host's sshd, or the
+    /// `-R` meeting point) arrives from 127.0.0.1: the loopback address is not one peer, so
+    /// the per-address limits do not apply to it (the total ones do).
+    #[test]
+    fn loopback_is_not_one_peer() {
+        let mut g = Gate::new(Limits::default());
+        let t = Duration::ZERO;
+        for lo in [IpAddr::from([127, 0, 0, 1]), IpAddr::from(std::net::Ipv6Addr::LOCALHOST)] {
+            for _ in 0..6 {
+                assert!(g.open(lo, t).is_ok());
+                g.failed(lo, t);
+                g.close(lo);
+                g.rejected(lo);
+                g.withdrawn(lo);
+            }
+            assert!(g.open(lo, t).is_ok());
+            assert!(g.open(lo, t).is_ok());
+            assert!(g.open(lo, t).is_ok(), "more than 2 at once");
+            assert!(!g.silenced(lo));
+            for _ in 0..3 {
+                g.close(lo);
+            }
+        }
+        for _ in 0..8 {
+            assert!(g.open(IpAddr::from([127, 0, 0, 1]), t).is_ok());
+        }
+        assert_eq!(g.open(IpAddr::from([127, 0, 0, 1]), t), Err(Refusal::TooManyUnadmitted), "the total still holds");
     }
 
     #[test]

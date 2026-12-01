@@ -6,6 +6,7 @@
 use super::guest::Phase as GuestPhase;
 use super::session::{Pending, code_text};
 use crate::icons::{self, Icon};
+use crate::menu::MenuEntry;
 use crate::notify::JoinCard;
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, UI_MEDIUM, UI_SEMIBOLD, Workbench};
@@ -500,6 +501,7 @@ struct Row {
     color: u8,
     detail: String,
     following: bool,
+    read_only: bool,
 }
 
 /// buffer.rs`, "not in a shared file"; "· following" on the followed row.
@@ -523,7 +525,7 @@ fn rows(wb: &Workbench) -> Vec<Row> {
             if following == Some(p.id) {
                 detail.push_str(" · following");
             }
-            Row { id: p.id, name: p.name, you: p.you, agent: p.agent, color: p.color, detail, following: following == Some(p.id) }
+            Row { id: p.id, name: p.name, you: p.you, agent: p.agent, color: p.color, detail, following: following == Some(p.id), read_only: p.role == ferrum_remote::msg_types::RoleW::ReadOnly }
         })
         .collect()
 }
@@ -534,6 +536,8 @@ pub struct SessionView {
     row_rects: Vec<Rect>,
     /// The rows' Follow / Stop buttons: (participant, rect).
     follow_rects: Vec<(u8, Rect)>,
+    /// Per row: (participant, you, agent, read-only).
+    row_ids: Vec<(u8, bool, bool, bool)>,
 }
 
 impl crate::workbench::views::SidebarView for SessionView {
@@ -574,6 +578,7 @@ impl crate::workbench::views::SidebarView for SessionView {
         }
         self.row_rects.clear();
         self.follow_rects.clear();
+        self.row_ids.clear();
         for r in rows(wb) {
             let rr = Rect::new(rect.x + pad, y, rect.w - pad * 2.0, m.px(34.0));
             let pc = color(&th, r.color);
@@ -601,6 +606,7 @@ impl crate::workbench::views::SidebarView for SessionView {
             let d = crate::view_kit::ellipsize(cx, &r.detail, FontId::UI, m.px(11.0), (right - tx).max(0.0), th.text_subtle);
             scene.draw_text_line(&d, Point::new(tx, rr.y + m.px(18.0)), m.px(14.0));
             self.row_rects.push(rr);
+            self.row_ids.push((r.id, r.you, r.agent, r.read_only));
             y += rr.h + m.px(12.0);
         }
         // Leave (guest) / End (host) at the bottom.
@@ -624,6 +630,32 @@ impl crate::workbench::views::SidebarView for SessionView {
             }
             return true;
         }
+        // A click on another participant's row follows
+        // them (Live Share's view); the host's right click offers the role and Remove
+        if let Event::MouseDown { pos, button, .. } = ev
+            && let Some(i) = self.row_rects.iter().position(|r| r.contains(*pos))
+            && let Some(&(id, you, agent, read_only)) = self.row_ids.get(i)
+            && !you
+        {
+            match button {
+                MouseButton::Left => {
+                    if wb.collab.presence.follow.as_ref().is_none_or(|f| f.id != id) {
+                        super::follow::start(wb, cx, id, false);
+                    }
+                    cx.request_redraw();
+                    return true;
+                }
+                MouseButton::Right if wb.collab.host.is_some() && !agent => {
+                    let a = serde_json::json!({ "participant": id });
+                    let role = if read_only { MenuEntry::with_args("Make Read-Write", "ferrum.collab.makeReadWrite", a.clone()) } else { MenuEntry::with_args("Make Read-Only", "ferrum.collab.makeReadOnly", a.clone()) };
+                    let entries = vec![MenuEntry::with_args("Follow", "ferrum.collab.follow", a.clone()), MenuEntry::Separator, role, MenuEntry::with_args("Remove", "ferrum.collab.remove", a)];
+                    wb.open_context_menu(*pos, entries);
+                    cx.request_redraw();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if let Event::MouseDown { pos, button: MouseButton::Left, .. } = ev
             && self.button.contains(*pos)
         {
@@ -635,7 +667,7 @@ impl crate::workbench::views::SidebarView for SessionView {
     }
 
     fn dump_state(&self) -> Value {
-        serde_json::json!({ "rows": self.row_rects.len(), "button": crate::script::rect_json(self.button), "follow": self.follow_rects.iter().map(|(id, r)| serde_json::json!({"id": id, "rect": crate::script::rect_json(*r)})).collect::<Vec<_>>() })
+        serde_json::json!({ "rows": self.row_rects.len(), "rowRects": self.row_rects.iter().zip(&self.row_ids).map(|(r, (id, ..))| serde_json::json!({"id": id, "rect": crate::script::rect_json(*r)})).collect::<Vec<_>>(), "button": crate::script::rect_json(self.button), "follow": self.follow_rects.iter().map(|(id, r)| serde_json::json!({"id": id, "rect": crate::script::rect_json(*r)})).collect::<Vec<_>>() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

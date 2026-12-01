@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The most of ssh's stderr kept (its diagnostics, for the failure message).
 const STDERR_MAX: usize = 64 * 1024;
+/// Options of the terminal sign-in before the launcher's own: nothing is forwarded.
+/// ssh's `ConnectTimeout` (30 s, `launcher::ssh_stdio_args`) plus the handshake's 5 s.
+pub const SSH_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const SIGN_IN_OPTIONS: [&str; 6] = ["-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes"];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,6 +43,9 @@ pub struct SshRoute {
     pub program: PathBuf,
     /// Everything after the program.
     pub args: Vec<OsString>,
+    /// From the start of ssh to the host's answer to the handshake (ssh's own `ConnectTimeout`
+    /// plus 5 s): past it ssh is ended and the attempt fails.
+    pub handshake_timeout: std::time::Duration,
 }
 
 impl SshRoute {
@@ -52,7 +59,7 @@ impl SshRoute {
         let control = launcher::control_path();
         let mut args = prog.pre.clone();
         args.extend(launcher::ssh_stdio_args(dest, control.as_deref(), SshMode::Batch, port));
-        Ok(SshRoute { dest: dest.to_string(), port, program: prog.exec, args })
+        Ok(SshRoute { dest: dest.to_string(), port, program: prog.exec, args, handshake_timeout: SSH_HANDSHAKE_TIMEOUT })
     }
 
     /// The terminal sign-in's command (program, arguments): the same destination without
@@ -62,6 +69,9 @@ impl SshRoute {
         let control = launcher::control_path();
         let msg = format!("echo 'Ferrum: signed in to {}. This terminal closes by itself.'", self.dest);
         let mut args: Vec<String> = prog.pre.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        // First on the command line, so they win over the user's ssh config: the sign-in
+        // forwards nothing to a destination a link named.
+        args.extend(SIGN_IN_OPTIONS.iter().map(|s| s.to_string()));
         args.extend(launcher::ssh_args(&self.dest, control.as_deref(), SshMode::Interactive, Some(&msg)).iter().map(|a| a.to_string_lossy().into_owned()));
         Ok((prog.exec.display().to_string(), args))
     }

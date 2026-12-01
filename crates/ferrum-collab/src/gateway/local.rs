@@ -19,7 +19,8 @@ use ferrum_remote_proto::wire::Bytes;
 use ferrum_workspace::search::SearchEvent;
 use ferrum_workspace::{FileFinder, FsEvent, FsEventKind, Search, SearchHandle, SearchQuery, Watcher};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -180,18 +181,24 @@ impl Service for TreeSvc {
 // ---- watcher ------------------------------------------------------------------------------
 
 const WATCH_BATCH: usize = 4096;
+/// Paths one watcher channel watches at most (a guest's explorer watches the folders it
+/// shows).
+pub(crate) const MAX_WATCHES: usize = 1024;
+/// Events of one `FinderApply` taken.
+const MAX_APPLY: usize = 4096;
 
 struct WatchSvc {
     w: Watcher,
     order: Vec<RemotePath>,
     kinds: HashMap<RemotePath, FsEventKind>,
+    watched: HashSet<(PathBuf, bool)>,
 }
 
 impl WatchSvc {
     fn open(cx: &Cx, o: msg::OpenWatcher) -> Result<WatchSvc, (u16, String)> {
         let d = Duration::from_millis(o.debounce_ms.clamp(10, 5000) as u64);
         let w = Watcher::with_debounce(cx.waker.clone(), d).map_err(|e| (code::IO, e.to_string()))?;
-        Ok(WatchSvc { w, order: Vec::new(), kinds: HashMap::new() })
+        Ok(WatchSvc { w, order: Vec::new(), kinds: HashMap::new(), watched: HashSet::new() })
     }
 }
 
@@ -200,6 +207,17 @@ impl Service for WatchSvc {
         if let Msg::Watch(w) = m {
             // A path the guest may not see is silently not watched (no oracle).
             let Some(p) = cx.real(&w.path) else { return };
+            let key = (p.clone(), w.target == 0);
+            if w.on {
+                // Only paths that exist, at most MAX_WATCHES per channel
+                // (each watch the OS refuses was retried at every later `Watch`).
+                if self.watched.contains(&key) || !p.exists() || self.watched.len() >= MAX_WATCHES {
+                    return;
+                }
+                self.watched.insert(key);
+            } else if !self.watched.remove(&key) {
+                return;
+            }
             match (w.target, w.on) {
                 (0, true) => self.w.watch_dir(&p),
                 (0, false) => self.w.unwatch_dir(&p),
@@ -249,11 +267,17 @@ impl Service for FinderSvc {
             Msg::FinderQuery(q) => self.f.set_query(&q.query),
             Msg::FinderRefresh(_) => self.f.refresh(),
             Msg::FinderApply(a) => {
-                // Only this finder's own index changes; paths through steps 1 to 3.
+                // Only this finder's own index changes. A removal only drops entries (steps
+                // 1 to 3); anything else may make the finder walk the path, so it takes all
+                // four steps: a link out of the root is never walked.
                 let evs: Vec<FsEvent> = a
                     .events
                     .iter()
-                    .filter_map(|e| cx.jail().admit(&e.path).ok().map(|ad| FsEvent { path: ad.real, kind: fs_event_kind(e.kind) }))
+                    .take(MAX_APPLY)
+                    .filter_map(|e| {
+                        let path = if e.kind == FsKind::Removed { cx.jail().admit(&e.path).ok()?.real } else { cx.real(&e.path)? };
+                        Some(FsEvent { path, kind: fs_event_kind(e.kind) })
+                    })
                     .collect();
                 if !evs.is_empty() {
                     self.f.apply_events(&evs);
@@ -316,7 +340,11 @@ impl SearchSvc {
             exclude_globs: q.exclude_globs.clone(),
             max_results: usize::try_from(q.max_results).unwrap_or(usize::MAX).min(1_000_000),
         };
-        Ok(SearchSvc { h: Search::start(root, query, cx.waker.clone()), out: Outbox::default(), files: 0, matches: 0 })
+        // Excluded files are never entered or read, whatever the guest's include globs say
+        // (before, a match in `.env` showed in `SearchDone.truncated`).
+        let jail = cx.sh.cfg.jail.clone();
+        let deny: ferrum_workspace::search::EntryFilter = Arc::new(move |p: &std::path::Path| jail.hides(p));
+        Ok(SearchSvc { h: Search::start_filtered(root, query, Some(deny), cx.waker.clone()), out: Outbox::default(), files: 0, matches: 0 })
     }
 }
 

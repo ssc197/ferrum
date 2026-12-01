@@ -106,17 +106,20 @@ pub struct Jail {
     root_name: String,
     rules: Rules,
     excludes: GlobSet,
+    patterns: Vec<String>,
 }
 
 impl Jail {
     /// `root`: the shared folder (absolute); `root_name`: the name guests see; `excludes`:
     /// the globs of `ferrum.collab.excludeFiles` (relative to the root, `/` separators).
-    /// A pattern ending in `/**` also excludes the directory itself.
+    /// A pattern ending in `/**` also excludes the directory itself. Exclusions ignore case
+    /// on every host: a Linux folder may be on a case-insensitive mount
+    /// (WSL's `/mnt/c`, casefold, vfat, CIFS) where `.ENV` opens `.env`.
     pub fn new(root: PathBuf, root_name: &str, excludes: &[String], rules: Rules) -> Result<Jail, String> {
         let mut b = GlobSetBuilder::new();
         for p in excludes {
             let mut add = |pat: &str| -> Result<(), String> {
-                let g = GlobBuilder::new(pat).literal_separator(true).case_insensitive(rules.windows).build().map_err(|e| format!("exclusion '{p}': {e}"))?;
+                let g = GlobBuilder::new(pat).literal_separator(true).case_insensitive(true).build().map_err(|e| format!("exclusion '{p}': {e}"))?;
                 b.add(g);
                 Ok(())
             };
@@ -125,8 +128,19 @@ impl Jail {
                 add(dir)?;
             }
         }
-        let excludes = b.build().map_err(|e| e.to_string())?;
-        Ok(Jail { root, root_name: root_name.to_string(), rules, excludes })
+        let set = b.build().map_err(|e| e.to_string())?;
+        Ok(Jail { root, root_name: root_name.to_string(), rules, excludes: set, patterns: excludes.to_vec() })
+    }
+
+    /// The exclusion globs as given (the relay hands them to the server's search).
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    /// Must a guest's walk (search) skip this real path? Excluded, outside the root, or a
+    /// name a guest could not send back.
+    pub fn hides(&self, real: &Path) -> bool {
+        self.to_virtual(real).is_none()
     }
 
     pub fn virtual_root(&self) -> RemotePath {

@@ -38,6 +38,12 @@
 //! `undo_on_each_side_touches_only_its_own_edits`, `host_crash_keeps_guest_edits`,
 //! `guest_crash_loses_nothing_on_host`, `guest_save_writes_on_host`, `guest_role_changes`,
 //! `flooding_guest` and `slow_guest_is_disconnected` (raw clients), `large_file` (64 MiB).
+//! Hardening: `url_handler_shows_the_join_prompt_first`, `leave_then_resume_needs_a_new_approval`,
+//! `focus_requests_are_rate_limited`, `a_links_ssh_destination_asks_before_signing_in`,
+//! `eight_invalid_messages_disconnect`, `session_details_view`, `waiting_states_cost_no_wakes`,
+//! `remote_host_idle_session_does_not_wake`, `remote_host_relays_watcher_events`,
+//! `remote_host_agent_turn_reaches_the_guest`. dump-state `/sessionView` is the Session view's
+//! state (`rows`, `rowRects`, `follow`, `button`) wherever it is; script `rclick-at`.
 #![cfg(unix)]
 
 mod common;
@@ -374,7 +380,7 @@ fn join_browse_and_watch() {
              cmd ferrum.collab.test.mark {{\"guestSawHost\": true}}\n\
              wait-for 120000 /active/text contains \"agent was here\"\n\
              type x\nwait-for 5000 /notifications contains \"Cannot edit in a read-only collaboration session.\"\n\
-             key ctrl+shift+h\ntype needle\nwait-state 10000 /sidebarViews/1/state/status \"done\"\n\
+             key ctrl+shift+h\nwait-for 5000 /notifications contains \"Replace in files is only available to the host.\"\ncmd workbench.action.chat.open\nwait-for 5000 /notifications contains \"Agents run on the host.\"\ncmd workbench.action.editor.changeEOL\nwait-for 5000 /notifications contains \"Only the host can change this.\"\nkey ctrl+shift+f\ntype needle\nwait-state 10000 /sidebarViews/1/state/status \"done\"\n\
              dump-state {}\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             e.root.join("guest-mid.json").display()
         ),
@@ -569,7 +575,7 @@ fn excluded_and_escaping_paths_on(kind: HostKind) {
     let inbox = Arc::new(Inbox(Mutex::new(Vec::new())));
     let link = Link::start(joined.reader, joined.writer, inbox.clone(), LinkOptions::default()).unwrap();
     let rp = |s: &str| RemotePath::parse(s).unwrap();
-    let hostile = ["/proj/.env", "/proj/.git/config", "/proj/out/secret.txt", "/proj/../outside/secret.txt", "/proj/src/../../outside/secret.txt", "/outside/secret.txt", "/proj/", "/etc/passwd"];
+    let hostile = ["/proj/.env", "/proj/.ENV", "/proj/.git/config", "/proj/out/secret.txt", "/proj/../outside/secret.txt", "/proj/src/../../outside/secret.txt", "/outside/secret.txt", "/proj/", "/etc/passwd"];
     for (i, path) in hostile.iter().enumerate() {
         link.send(CONTROL, &m::PathQuery { id: 100 + i as u64, path: rp(path), canonicalize: true }.into());
     }
@@ -593,6 +599,21 @@ fn excluded_and_escaping_paths_on(kind: HostKind) {
             Msg::PathInfo(i) => panic!("answered {i:?}"),
             Msg::DocOpened(o) => panic!("opened {o:?}"),
             _ => {}
+        }
+    }
+    // A search that names only excluded files reads none of them: nothing
+    // found and nothing truncated, whatever their content (`max_results` 0 made the first
+    // match anywhere set `truncated`).
+    let q = m::SearchQueryW { pattern: ".".into(), regex: true, case_sensitive: false, whole_word: false, include_globs: vec!["**/.env".into(), ".env".into(), "**/.git/**".into()], exclude_globs: vec![], max_results: 0 };
+    link.send(9, &m::OpenSearch { root: rp("/proj"), query: q }.into());
+    wait(&|v| v.iter().any(|(c, x)| *c == 9 && matches!(x, Msg::SearchDone(_) | Msg::SearchFailed(_))));
+    for (c, x) in inbox.0.lock().unwrap().iter() {
+        if *c == 9 {
+            match x {
+                Msg::SearchDone(d) => assert!(!d.truncated && d.files_with_matches == 0, "an excluded file was searched: {d:?}"),
+                Msg::SearchFiles(f) => panic!("found {f:?}"),
+                _ => {}
+            }
         }
     }
     let all = format!("{:?}", inbox.0.lock().unwrap());
@@ -661,7 +682,18 @@ fn walk(d: &Path) -> Vec<PathBuf> {
 /// Both processes idle with a shared document open: no wake, no redraw, no link byte for 4 s.
 #[test]
 fn idle_shared_session_does_not_wake() {
-    let e = env();
+    idle_shared_session_does_not_wake_on(HostKind::Local);
+}
+
+/// The same with the host's window on a remote (its folder
+/// relayed through its server): nothing wakes either side while idle.
+#[test]
+fn remote_host_idle_session_does_not_wake() {
+    idle_shared_session_does_not_wake_on(HostKind::Test);
+}
+
+fn idle_shared_session_does_not_wake_on(kind: HostKind) {
+    let e = env_on(kind);
     let probe = |name: &str| format!("dump-state {}\n", e.root.join(name).display());
     let mut h = host(
         &e,
@@ -690,7 +722,7 @@ fn idle_shared_session_does_not_wake() {
     let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
     for (who, a, b) in [("host", read("h0.json"), read("h1.json")), ("guest", read("g0.json"), read("g1.json"))] {
         print_idle_changes(who, &a, &b);
-        assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
+        assert_eq!(a["wakes"], b["wakes"], "{kind:?} {who}: wakes while idle");
         assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
         assert_eq!(a["collab"]["linkBytes"], b["collab"]["linkBytes"], "{who}: link bytes while idle");
     }
@@ -1131,9 +1163,12 @@ fn guest_role_changes() {
 
 /// A raw guest built on `ferrum-collab` (not the app): joins, is accepted, and drives one
 /// document with the headless `GuestDoc` machine.
+#[allow(dead_code)] // `participant` / `resume`: read by some scenarios only
 struct RawGuest {
     link: ferrum_remote_proto::Link,
     inbox: std::sync::Arc<RawInbox>,
+    participant: u8,
+    resume: [u8; 32],
 }
 
 struct RawInbox {
@@ -1155,35 +1190,47 @@ impl ferrum_remote_proto::Handler for RawInbox {
 /// The raw guest's documents channel.
 const RAW_DOCS: u32 = 5;
 
-fn raw_join(l: &str, name: &str) -> RawGuest {
+/// The raw guest's session channel.
+const RAW_SESSION: u32 = 7;
+
+/// Dial the link as `name` (presenting `resume` when given) and wait for the host's answer.
+fn raw_dial(l: &str, name: &str, resume: Option<[u8; 32]>) -> Result<ferrum_collab::net::dialer::Joined, String> {
     use ferrum_collab::invite::Invite;
     use ferrum_collab::net::admit::JoinRequest;
     use ferrum_collab::net::dialer::{Join, JoinConfig, JoinEvent};
     use std::sync::Arc;
     let inv = Invite::parse(l).unwrap();
     let addrs = vec![std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), inv.port)];
-    let req = JoinRequest { proto: ferrum_remote_proto::version::PROTOCOL_VERSION, min_compat: ferrum_remote_proto::version::MIN_COMPATIBLE, version: "raw".into(), name: name.into(), resume: None };
+    let req = JoinRequest { proto: ferrum_remote_proto::version::PROTOCOL_VERSION, min_compat: ferrum_remote_proto::version::MIN_COMPATIBLE, version: "raw".into(), name: name.into(), resume };
     let j = Join::start(JoinConfig { addrs, session: inv.session, secret: inv.secret.clone(), request: req, connect_timeout: Duration::from_secs(5), bind: None }, Arc::new(|| {}));
     let deadline = Instant::now() + Duration::from_secs(60);
-    let joined = loop {
-        let mut got = None;
+    loop {
         for ev in j.poll() {
             match ev {
-                JoinEvent::Accepted(x) => got = Some(x),
-                JoinEvent::Failed(e) => panic!("join failed: {e}"),
+                JoinEvent::Accepted(x) => return Ok(*x),
+                JoinEvent::Failed(e) => return Err(e.to_string()),
                 JoinEvent::Connected { .. } => {}
             }
         }
-        if let Some(x) = got {
-            break x;
+        if Instant::now() > deadline {
+            return Err("no answer".into());
         }
-        assert!(Instant::now() < deadline, "not admitted");
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+fn raw_start(joined: ferrum_collab::net::dialer::Joined) -> RawGuest {
+    use std::sync::Arc;
+    let (participant, resume) = (joined.participant, joined.resume);
     let inbox = Arc::new(RawInbox { msgs: std::sync::Mutex::new(Vec::new()), stalled: std::sync::atomic::AtomicBool::new(false) });
     let link = ferrum_remote_proto::Link::start(joined.reader, joined.writer, inbox.clone(), ferrum_remote_proto::LinkOptions::default()).unwrap();
     link.send(RAW_DOCS, &ferrum_remote_proto::msg::OpenCollabDocs {}.into());
-    RawGuest { link, inbox }
+    link.send(RAW_SESSION, &ferrum_remote_proto::msg::OpenCollabSession {}.into());
+    RawGuest { link, inbox, participant, resume }
+}
+
+fn raw_join(l: &str, name: &str) -> RawGuest {
+    raw_start(raw_dial(l, name, None).unwrap_or_else(|e| panic!("join failed: {e}")))
 }
 
 impl RawGuest {
@@ -1338,9 +1385,16 @@ fn slow_guest_is_disconnected() {
     std::fs::create_dir_all(e.root.join("marks")).unwrap();
     std::fs::write(e.root.join("marks/stalled"), "true").unwrap();
     let hr = h.finish();
+    // The guest is told why (its session channel still has room while its documents
+    // channel is stuck), not only disconnected.
+    let notices: Vec<String> = raw.inbox.msgs.lock().unwrap().iter().filter_map(|(c, m)| match m {
+        ferrum_remote_proto::msg::Msg::Notice(n) if *c == RAW_SESSION => Some(n.text.clone()),
+        _ => None,
+    }).collect();
     drop(raw);
     check(&hr, "host");
     assert!(hr.err.contains("connection too slow"), "{}", tail(&hr.err));
+    assert!(notices.iter().any(|t| t.contains("connection is too slow")), "the guest was told: {notices:?}");
     eprintln!("slow guest: host typing p95 {} ms after the disconnect", hr.state["benchType"]["p95_ms"]);
     assert!(hr.state["benchType"]["p95_ms"].as_f64().unwrap() < 50.0, "{}", hr.state["benchType"]);
 }
@@ -2070,7 +2124,7 @@ fn share_remote_folder(kind: HostKind) {
             "{JOINED}cmd workbench.action.quickOpen\ntype notes\nwait-for 20000 /quickInput/items contains \"notes.txt\"\nkey enter\n\
              wait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /active/text contains \"HOSTTYPED\"\nwait-for 20000 /active/readOnly == null\n\
              key ctrl+end\ntype GUESTTYPED\nwait-for 10000 /active/dirty == true\nkey ctrl+s\n{}wait-for 20000 /active/dirty == false\n\
-             key ctrl+shift+h\ntype needle\nwait-state 20000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n\
+             key ctrl+shift+f\ntype needle\nwait-state 20000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n\
              cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             wait_mark("hostSaved"),
             gmid.display(),
@@ -2170,7 +2224,7 @@ fn host_remote_killed_mid_session() {
         &l,
         &format!(
             "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\n{}{}\
-             wait-for 30000 /active/text contains \"WHILEDOWN\"\nkey ctrl+shift+h\ntype needle\nwait-for 20000 /sidebarViews/1/state/summary contains \"not connected\"\ndump-state {}\n{}{}\
+             wait-for 30000 /active/text contains \"WHILEDOWN\"\nkey ctrl+shift+f\ntype needle\nwait-for 20000 /sidebarViews/1/state/summary contains \"not connected\"\ndump-state {}\n{}{}\
              key escape\ncmd workbench.action.findInFiles\nkey ctrl+a\ntype needle2\nkey ctrl+a\ntype needle\nwait-state 30000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n{}\
              cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             mark("guestOpened"),
@@ -2192,4 +2246,300 @@ fn host_remote_killed_mid_session() {
     let search = d["sidebarViews"][1]["state"].to_string();
     assert!(search.contains("The host is not connected to WSL: Ubuntu."), "{search}");
     assert!(d["active"]["text"].as_str().unwrap().contains("WHILEDOWN"), "the shared document kept working");
+}
+
+/// register) opens the join prompt prefilled with the link and joins nothing by itself: the
+/// host sees no request until the user presses Enter. A command line with an injected
+/// argument after the URL is ignored whole (the window says so and joins nothing).
+#[test]
+fn url_handler_shows_the_join_prompt_first() {
+    let e = env();
+    let mut h = host(&e, &format!("{}assert-state /collab/pending []\n{}wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\n{GUEST_GONE}", wait_mark("prompted"), mark("checked")));
+    let l = link(&e, &mut h);
+    let g = ferrum(
+        &e,
+        &e.guest_cfg,
+        "guest-home",
+        &format!(
+            "wait-for 60000 /quickInput/message == \"Enter the collaboration session link\"\nassert-state /quickInput/text \"<redacted>\"\nwait 500\nassert-state /collab/role \"none\"\n{}{}key enter\n{JOINED}cmd ferrum.collab.leave\nwait-for 30000 /collab/role == \"none\"",
+            mark("prompted"),
+            wait_mark("checked"),
+        ),
+        &["--open-url".into(), l.clone()],
+        None,
+        &[],
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    assert!(!gr.err.contains("k="), "the link never reaches the log");
+    // A command line with an argument after the URL (text that broke out of the registered
+    // command's quotes) drops every argument, `--script` included, so it is covered by the
+    // unit tests of `collab::url` rather than here (it would open a real window).
+}
+
+/// A guest that said `Leave` cannot come back with its resume token.
+/// Otherwise a read-only guest could leave and resume at once: admitted without a join card,
+/// read-write (the session's default) and under the new request's name. The host is
+/// asked again (a card under the new name), and the host's answer decides.
+#[test]
+fn leave_then_resume_needs_a_new_approval() {
+    let e = env();
+    let mut h = host(
+        &e,
+        "wait-for 30000 /collab/pending/0/name == \"Mallory\"\ncmd ferrum.collab.accept {\"readOnly\": true}\nwait-for 30000 /collab/participants >= 2\n\
+         wait-for 30000 /collab/participants <= 1\nwait-for 30000 /collab/pending/0/name == \"Host\"\ncmd ferrum.collab.reject\nwait-for 10000 /collab/events/rejected >= 1\n\
+         assert-state /collab/events/rejoined 0\nwait 300\n",
+    );
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Mallory");
+    let token = raw.resume;
+    raw.link.send_blocking(RAW_SESSION, &ferrum_remote_proto::msg::Leave {}.into());
+    std::thread::sleep(Duration::from_millis(300));
+    raw.link.close("left");
+    drop(raw);
+    let again = raw_dial(&l, "Host", Some(token));
+    let hr = h.finish();
+    check(&hr, "host");
+    let err = again.expect_err("a guest that left must not be admitted again without the host");
+    assert!(err.contains("did not accept"), "{err}");
+}
+
+/// A guest repeating Focus Participants cannot take the host's view:
+/// the host acts on one request every 5 s per guest, so its Stop Following holds while the
+/// guest keeps asking.
+#[test]
+fn focus_requests_are_rate_limited() {
+    let e = env();
+    let mut h = host(
+        &e,
+        &format!(
+            "wait-for 30000 /collab/pending/0/name == \"Pushy\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+             wait-for 30000 /collab/presence/follow != null\ncmd ferrum.collab.stopFollowing\nwait 1500\nassert-state /collab/presence/follow null\n{}wait-for 30000 /collab/participants <= 1\n",
+            mark("checked")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Pushy");
+    let t = Instant::now();
+    while !e.root.join("marks/checked").exists() {
+        assert!(h.running() && t.elapsed() < Duration::from_secs(60), "{}", tail(&std::fs::read_to_string(&h.err).unwrap_or_default()));
+        raw.link.send(RAW_SESSION, &ferrum_remote_proto::msg::FocusRequest {}.into());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    raw.link.close("done");
+    drop(raw);
+    let hr = h.finish();
+    check(&hr, "host");
+}
+
+/// A destination only the link names (`ssh=`) never gets an
+/// interactive sign-in by itself: the guest is asked first ("Sign in only if you expected
+/// this host"), and the sign-in forwards nothing (no agent, no X11, no forwardings).
+#[test]
+fn a_links_ssh_destination_asks_before_signing_in() {
+    let e = env();
+    host_settings(&e, json!({"ferrum.collab.listen": "loopback"}));
+    let f = fakes(&e);
+    let mut h = host(&e, &format!("{ACCEPT}{GUEST_GONE}"));
+    let l = format!("{}&ssh=devbox", link(&e, &mut h));
+    let marker = e.root.join("signed-in");
+    let mut envs = f.envs(&e);
+    envs.push(("FAKE_SSH_NEED_SIGNIN".into(), p(&marker)));
+    let g = ferrum(
+        &e,
+        &e.guest_cfg,
+        "guest-home",
+        &format!(
+            "cmd ferrum.collab.join {{\"link\": {}}}\nwait-for 30000 /notifications contains \"Sign in only if you expected this host\"\nwait 500\n\
+             cmd ferrum.collab.test.mark {{\"asked\": true}}\ncmd ferrum.collab.sshSignIn\nwait-for 30000 /remote/state == \"signingIn\"\n\
+             wait-term 10000 password:\ntype secret\\n\n{JOINED}cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            js(&l)
+        ),
+        &[],
+        None,
+        &as_refs(&envs),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let lines = remote_fakes::log_lines(&f.log);
+    let interactive: Vec<&String> = lines.iter().filter(|x| !x.contains("[BatchMode=yes]")).collect();
+    assert_eq!(interactive.len(), 1, "one interactive ssh, after the user agreed: {lines:#?}");
+    for o in ["[ForwardAgent=no]", "[ForwardX11=no]", "[ClearAllForwardings=yes]"] {
+        assert!(interactive[0].contains(o), "{o}: {}", interactive[0]);
+    }
+    assert!(lines.iter().filter(|x| x.contains("[-W]")).all(|x| x.contains("[ForwardAgent=no]") && x.contains("[ForwardX11=no]")), "{lines:#?}");
+}
+
+/// left the counting to the app): a raw guest that sends host-to-guest messages on its
+/// collaboration channels is disconnected at the eighth ("protocol error"), and its resume
+/// token is revoked: coming back needs a new approval.
+#[test]
+fn eight_invalid_messages_disconnect() {
+    let e = env();
+    let mut h = host(
+        &e,
+        "wait-for 30000 /collab/pending/0/name == \"Noisy\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+         wait-for 30000 /collab/participants <= 1\nwait-for 30000 /collab/pending/0/name == \"Noisy\"\ncmd ferrum.collab.reject\nwait-for 10000 /collab/events/rejected >= 1\nassert-state /collab/events/rejoined 0\nwait 300\n",
+    );
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Noisy");
+    let token = raw.resume;
+    use ferrum_remote_proto::msg as m;
+    for i in 0..7u64 {
+        raw.link.send_blocking(RAW_DOCS, &m::DocSaveDone { id: i, ok: true, message: String::new() }.into());
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!raw.link.is_closed(), "seven are tolerated");
+    raw.link.send_blocking(RAW_SESSION, &m::Roster { you: 1, host_name: "x".into(), folder_name: "x".into(), read_only_session: false, participants: vec![] }.into());
+    let t = Instant::now();
+    while !raw.link.is_closed() {
+        assert!(t.elapsed() < Duration::from_secs(20), "not disconnected at the eighth");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(raw);
+    let again = raw_dial(&l, "Noisy", Some(token));
+    let hr = h.finish();
+    check(&hr, "host");
+    assert!(hr.err.contains("protocol error") || hr.err.contains("8 of 8"), "{}", tail(&hr.err));
+    assert!(again.err().is_some_and(|e| e.contains("did not accept")), "the token was revoked: the host was asked again");
+}
+
+/// With the host's
+/// window on a remote, a file created in the shared folder on the server appears in the
+/// guest's explorer (the relayed watcher), and an excluded one does not.
+#[test]
+fn remote_host_relays_watcher_events() {
+    let e = env_on(HostKind::Test);
+    let mut h = host(&e, &format!("wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\n{GUEST_GONE}"));
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 30000 /remote/tree contains \"fresh-on-server.txt\"\nassert-state /collab/role \"guest\"\ndump-state {}\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestJoined"),
+            e.root.join("g-watch.json").display()
+        ),
+    );
+    await_mark(&e, "guestJoined", &mut [&mut h, &mut g]);
+    std::fs::write(e.ws.join(".env.fresh"), "SECRET=1\n").unwrap();
+    std::fs::write(e.ws.join("fresh-on-server.txt"), "new\n").unwrap();
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let rows = read_json(&e.root.join("g-watch.json"))["remote"]["tree"].to_string();
+    assert!(!rows.contains(".env.fresh"), "{rows}");
+}
+
+/// An agent turn on a host whose window is a remote
+/// edits the shared document through the host's buffers, and the guest sees it live.
+#[test]
+fn remote_host_agent_turn_reaches_the_guest() {
+    let e = env_on(HostKind::Test);
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 60000 /collab/marks/guestOpened == true\n\
+             cmd workbench.action.chat.open\nwait-for 60000 /agent/availKind/fake == \"ready\"\n\
+             cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 120000 /agent/conns/0/turns/0/running == false\n\
+             wait-for 10000 /active/text contains \"agent was here\"\n{GUEST_GONE}"
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\n{}\
+             wait-for 120000 /active/text contains \"agent was here\"\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestOpened")
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
+/// One row per
+/// participant with its colour and where it is; a click on a row follows that participant;
+/// the host's right click offers Follow, the role and Remove, and they act.
+#[test]
+fn session_details_view() {
+    let e = env();
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}{}cmd ferrum.collab.showParticipants\nsettle\nwait-for 10000 /sessionView/rows >= 2\n\
+             click-at /sessionView/rowRects/1/rect\nwait-for 10000 /collab/presence/follow/name == \"Guest\"\ncmd ferrum.collab.stopFollowing\n\
+             rclick-at /sessionView/rowRects/1/rect\nwait-for 5000 /contextMenu contains \"Make Read-Only\"\nassert-state /contextMenu [\"Follow\", \"Make Read-Only\", \"Remove\"]\nkey escape\n\
+             cmd ferrum.collab.makeReadOnly {{\"participant\": 1}}\nwait-for 10000 /collab/participants/1/role == \"readOnly\"\n\
+             rclick-at /sessionView/rowRects/1/rect\nwait-for 5000 /contextMenu contains \"Make Read-Write\"\nkey escape\n{}{GUEST_GONE}",
+            wait_mark("guestJoined"),
+            mark("hostDone")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(&e, &l, &format!("{JOINED}{}{}cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"", mark("guestJoined"), wait_mark("hostDone")));
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
+/// guest whose connection broke (the "Disconnected" banner with Rejoin, no retry by itself)
+/// and a host showing a join card nobody has answered: no wake and no redraw on either side
+/// while idle.
+#[test]
+fn waiting_states_cost_no_wakes() {
+    let e = env();
+    let probe = |name: &str| format!("dump-state {}\n", e.root.join(name).display());
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}wait-for 60000 /collab/marks/joined == true\ncmd ferrum.collab.test.dropGuest {{\"participant\": 1}}\nwait-for 30000 /collab/participants <= 1\ncmd notifications.clearAll\n{}\
+             wait-for 60000 /collab/pending/0/name == \"Second\"\nblur\nsettle\nwait 500\n{}wait 3000\n{}{}{}\
+             cmd ferrum.collab.reject\nwait-for 10000 /collab/events/rejected >= 1\nwait 300\n",
+            mark("dropped"),
+            probe("h0.json"),
+            probe("h1.json"),
+            mark("hostIdleDone"),
+            wait_mark("guestIdleDone"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd ferrum.collab.test.mark {{\"joined\": true}}\nwait-for 30000 /collab/phase == \"disconnected\"\ncmd notifications.clearAll\nblur\nsettle\nwait 500\n{}wait 3000\n{}{}{}",
+            probe("g0.json"),
+            probe("g1.json"),
+            mark("guestIdleDone"),
+            wait_mark("hostIdleDone"),
+        ),
+    );
+    await_mark(&e, "dropped", &mut [&mut h, &mut g]);
+    std::fs::create_dir_all(e.root.join("second-cfg")).unwrap();
+    std::fs::write(e.root.join("second-cfg/settings.json"), json!({"ferrum.collab.userName": "Second"}).to_string()).unwrap();
+    let second = ferrum(&e, &e.root.join("second-cfg"), "guest-home", "cmd ferrum.collab.test.mark {\"secondStarted\": true}\nwait-for 120000 /collab/phase == \"failed\"", &["--join".into(), l.clone()], None, &[]);
+    std::fs::create_dir_all(e.root.join("second-cfg")).unwrap();
+    let gr = g.finish();
+    let hr = h.finish();
+    let _ = second.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(e.root.join(n)).unwrap()).unwrap() };
+    for (who, a, b) in [("host with a join card", read("h0.json"), read("h1.json")), ("disconnected guest", read("g0.json"), read("g1.json"))] {
+        print_idle_changes(who, &a, &b);
+        assert_eq!(a["wakes"], b["wakes"], "{who}: wakes while idle");
+        assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
+    }
 }

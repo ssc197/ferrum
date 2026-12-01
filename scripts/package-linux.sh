@@ -70,6 +70,22 @@ StartupWMClass=ferrum
 Keywords=editor;code;programming;
 EOF
 
+# The ferrum:// URL handler (collaboration invite links): a hidden entry
+# for x-scheme-handler/ferrum. %u is one argument and comes last; Ferrum validates the link
+# strictly and only shows the join prompt (nothing joins by itself).
+cat > "$STAGE/ferrum-url-handler.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Ferrum - URL Handler
+Comment=Open Ferrum collaboration links
+Exec=ferrum --open-url %u
+Icon=ferrum
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/ferrum;
+StartupWMClass=ferrum
+EOF
+
 # Icons: the committed files generated from crates/ferrum/src/brand.rs
 # (`cargo run -p ferrum --example gen_icons`): one PNG per hicolor size and the scalable SVG.
 ICONS="$STAGE/icons"
@@ -99,7 +115,7 @@ EOF
 TARNAME="ferrum-$VERSION-x86_64"
 T="$WORK/$TARNAME"
 mkdir -p "$T"
-cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/README.txt" "$T/"
+cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/ferrum-url-handler.desktop" "$STAGE/README.txt" "$T/"
 cp -r "$ICONS" "$T/icons"
 cp "$REPO/packaging/guides/INSTALL.md" "$T/INSTALL.md"
 # The licences of the fonts compiled into the binary travel with it: OFL-1.1 (Inter,
@@ -118,7 +134,7 @@ ICONS="$PREFIX/share/icons/hicolor"
 SHARE="$PREFIX/share/ferrum"
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
+  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-url-handler.desktop"
   for d in "$HERE"/icons/*; do
     [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.svg"
   done
@@ -142,10 +158,14 @@ done
 # ~/.local/bin is not on PATH.
 sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum.desktop" > "$APPS/ferrum.desktop"
 chmod 644 "$APPS/ferrum.desktop"
+# ferrum:// links (collaboration invites) open Ferrum's join prompt.
+sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum-url-handler.desktop" > "$APPS/ferrum-url-handler.desktop"
+chmod 644 "$APPS/ferrum-url-handler.desktop"
+command -v xdg-mime >/dev/null 2>&1 && xdg-mime default ferrum-url-handler.desktop x-scheme-handler/ferrum 2>/dev/null || true
 # a small uninstaller that needs no unpacked archive
 cat > "$SHARE/uninstall.sh" <<UN
 #!/bin/sh
-rm -f "$BIN/ferrum" "$APPS/ferrum.desktop"
+rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-url-handler.desktop"
 for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
 rm -f "$ICONS/scalable/apps/ferrum.svg"
 rm -rf "$SHARE"
@@ -182,6 +202,7 @@ mkdir -p "$D/DEBIAN" "$D/usr/lib/ferrum" "$D/usr/bin" "$D/usr/share/applications
 install -m 755 "$STAGE/ferrum" "$D/usr/lib/ferrum/ferrum"
 ln -s ../lib/ferrum/ferrum "$D/usr/bin/ferrum"
 install -m 644 "$STAGE/ferrum.desktop" "$D/usr/share/applications/ferrum.desktop"
+install -m 644 "$STAGE/ferrum-url-handler.desktop" "$D/usr/share/applications/ferrum-url-handler.desktop"
 for s in "$ICONS"/*; do
   mkdir -p "$D/usr/share/icons/hicolor/$(basename "$s")/apps"
   for f in "$s"/ferrum.png "$s"/ferrum.svg; do

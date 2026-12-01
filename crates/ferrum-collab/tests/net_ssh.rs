@@ -27,7 +27,7 @@ fn cfg(session: SessionId, secret: Secret) -> JoinConfig {
 }
 
 fn route(program: &str, script: &str, port: u16) -> SshRoute {
-    SshRoute { dest: "devbox".into(), port, program: PathBuf::from(program), args: vec!["-c".into(), script.into()] }
+    SshRoute { dest: "devbox".into(), port, program: PathBuf::from(program), args: vec!["-c".into(), script.into()], handshake_timeout: Duration::from_secs(20) }
 }
 
 fn outcome(j: &Join) -> Result<u32, JoinError> {
@@ -102,4 +102,20 @@ fn a_join_through_a_child_s_stdio() {
     let code = outcome(&j).expect("admitted through the child's stdio");
     assert_eq!(code, host_code, "the security codes match");
     l.stop();
+}
+
+/// Over ssh the guest's handshake has a deadline too. A route whose
+/// far end never answers (here a child that reads and says nothing, as `ssh -W` to a port
+/// that accepts and stays silent) ends the attempt, and ssh with it, at the deadline.
+#[test]
+fn a_silent_host_through_ssh_times_out() {
+    let mut r = route("/bin/sh", "cat >/dev/null; sleep 30", 4000);
+    r.handshake_timeout = Duration::from_millis(600);
+    let t = Instant::now();
+    let j = Join::start_ssh(cfg(SessionId::generate(), Secret::generate()), r, Arc::new(|| {}));
+    match outcome(&j) {
+        Err(e) => assert!(e.to_string().contains("did not answer"), "{e}"),
+        Ok(_) => panic!("admitted"),
+    }
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }

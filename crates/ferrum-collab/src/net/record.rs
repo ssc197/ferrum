@@ -57,6 +57,15 @@ impl<R: Read> SecureReader<R> {
         }
     }
 
+    /// A reader that continues another's stream after its first `records` records (the
+    /// host's admission reads the request on a handle of its own, with the handshake's
+    /// deadline; the link reads on a handle that never had a timeout).
+    pub fn continuing(inner: R, transport: Arc<StatelessTransportState>, closer: Option<Closer>, records: u64) -> SecureReader<R> {
+        let mut r = SecureReader::new(inner, transport, closer);
+        r.nonce = records;
+        r
+    }
+
     /// Records opened so far.
     pub fn records(&self) -> u64 {
         self.nonce

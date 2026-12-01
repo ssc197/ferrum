@@ -355,41 +355,58 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         lock(&sh.st).gate.failed(ip, now);
         let _ = s.shutdown(Shutdown::Both);
     };
-    let t = Some(sh.limits.handshake_timeout);
-    if let Err(e) = super::tune(&s).and_then(|_| s.set_read_timeout(t)).and_then(|_| s.set_write_timeout(t)) {
+    if let Err(e) = super::tune(&s) {
         failed(&e);
         return;
     }
-    let est = match noise::respond(&mut &s, &sh.session, &sh.secret) {
+    // One deadline for the preamble, the handshake and the request together
+    // a socket timeout restarts with every byte, so a peer that trickled bytes held a slot
+    // for minutes). The deadline is enforced on handles of their own (`hs`, `rq`), cloned
+    // before any timeout was set, so the handles the link keeps (`rs`, `stream`) never had
+    // one: a Windows handle keeps its own, and a leftover one ended every session after 5 s.
+    let clones = (s.try_clone(), s.try_clone(), s.try_clone(), s.try_clone(), s.try_clone());
+    let (Ok(ctl), Ok(hs), Ok(rq), Ok(rs), Ok(stream)) = clones else {
+        failed(&"cannot clone the socket");
+        return;
+    };
+    let until = Arc::new(Mutex::new(Some(std::time::Instant::now() + sh.limits.handshake_timeout)));
+    if let Err(e) = hs.set_write_timeout(Some(sh.limits.handshake_timeout)) {
+        failed(&e);
+        return;
+    }
+    let est = match noise::respond(&mut super::DeadlineStream::new(hs, until.clone()), &sh.session, &sh.secret) {
         Ok(e) => e,
         Err(e) => {
             failed(&e);
             return;
         }
     };
-    let (Ok(ctl), Ok(stream)) = (s.try_clone(), s.try_clone()) else {
-        failed(&"cannot clone the socket");
-        return;
-    };
-    let (mut r, mut w) = match super::secure_halves(stream, est.transport) {
-        Ok(x) => x,
-        Err(e) => {
-            failed(&e);
-            return;
-        }
-    };
-    let req = match admit::read_message(&mut r).and_then(|b| JoinRequest::decode(&b).map_err(std::io::Error::other)) {
+    let mut first = SecureReader::new(super::DeadlineStream::new(rq, until), est.transport.clone(), None);
+    let req = match admit::read_message(&mut first).and_then(|b| JoinRequest::decode(&b).map_err(std::io::Error::other)) {
         Ok(q) => q,
         Err(e) => {
             failed(&e);
             return;
         }
     };
-    if ctl.set_read_timeout(None).and_then(|_| ctl.set_write_timeout(None)).is_err() {
+    // (Where the timeouts are per socket, Linux, the deadline's are cleared for all handles.)
+    if rs.set_read_timeout(None).and_then(|_| stream.set_write_timeout(None)).is_err() {
         return;
     }
+    let (r, mut w) = match super::socket_closer(&stream) {
+        Ok(closer) => (
+            SecureReader::continuing(rs, est.transport.clone(), Some(closer.clone()), first.records()),
+            SecureWriter::new(stream, est.transport, Some(closer)),
+        ),
+        Err(e) => {
+            failed(&e);
+            return;
+        }
+    };
+    drop(first);
     let code = est.security_code;
-    log::info!("collab: join request from {peer} ({:?}, version {})", req.name, req.version);
+    // `{:?}` for both: a request's text never writes lines of its own into the log.
+    log::info!("collab: join request from {peer} ({:?}, version {:?})", req.name, req.version);
 
     let own = (ferrum_remote_proto::version::PROTOCOL_VERSION, ferrum_remote_proto::version::MIN_COMPATIBLE);
     if let Err(e) = ferrum_remote_proto::version::check(own, (req.proto, req.min_compat)) {
@@ -481,6 +498,7 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         st.shown -= 1;
         if matches!(verdict, Verdict::Withdrawn) {
             sh.push(&mut st, HostEvent::JoinWithdrawn { ticket });
+            st.gate.withdrawn(ip);
         }
     }
     sh.show_more(&mut st);

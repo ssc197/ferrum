@@ -203,7 +203,8 @@ pub fn ssh_args(dest: &str, control: Option<&Path>, mode: SshMode, remote: Optio
 /// no configured remote command or tty, the connect timeout, and
 /// never a prompt.
 fn collab_options(a: &mut Vec<OsString>) {
-    for o in ["RemoteCommand=none", "RequestTTY=no", "ConnectTimeout=30", "BatchMode=yes"] {
+    // No agent or X11 forwarding to whatever a link names.
+    for o in ["RemoteCommand=none", "RequestTTY=no", "ConnectTimeout=30", "BatchMode=yes", "ForwardAgent=no", "ForwardX11=no"] {
         a.push("-o".into());
         a.push(o.into());
     }
@@ -671,7 +672,7 @@ mod tests {
         assert_eq!(
             a,
             [
-                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ControlPath=/run/user/1/ferrum-ssh/%C", "-o",
+                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ControlPath=/run/user/1/ferrum-ssh/%C", "-o",
                 "ControlMaster=no", "-W", "127.0.0.1:40123", "--", "me@box"
             ]
         );
@@ -679,7 +680,7 @@ mod tests {
         assert_eq!(
             a,
             [
-                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-N", "-R",
+                "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ConnectTimeout=30", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ExitOnForwardFailure=yes", "-N", "-R",
                 "127.0.0.1:0:127.0.0.1:40123", "--", "box"
             ]
         );

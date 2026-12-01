@@ -146,6 +146,28 @@ fn refusal(r: RelayRefusal) -> (u16, String) {
     }
 }
 
+/// The jail's exclusions as the server's search globs: each ASCII letter as `[xX]` (the
+/// server's globs compare with case; the jail's do not), and a pattern ending in `/**`
+/// also as the directory itself. A pattern with its own `[` class is kept as given.
+pub(crate) fn server_excludes(patterns: &[String]) -> Vec<String> {
+    let fold = |p: &str| -> String {
+        if p.contains('[') {
+            return p.to_string();
+        }
+        p.chars()
+            .map(|c| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for p in patterns {
+        out.push(fold(p));
+        if let Some(dir) = p.strip_suffix("/**") {
+            out.push(fold(dir));
+        }
+    }
+    out
+}
+
 /// A directory the guest names, checked by the server.
 fn dir_of(share: &RelayShare, jail: &Jail, v: &RemotePath) -> Result<RemotePath, (u16, String)> {
     match share.resolve(jail, v) {
@@ -170,13 +192,18 @@ pub(crate) fn open(cx: &Cx, share: &Arc<RelayShare>, m: Msg) -> OpenResult {
         }
         Msg::OpenSearch(o) => {
             let root = dir_of(share, jail, &o.root)?;
-            (Kind::Search, Msg::OpenSearch(msg::OpenSearch { root, query: o.query }))
+            // The host's exclusions go to the server's walk, after the guest's own globs (the
+            // last matching glob wins), spelled without case: an excluded file is never
+            // read, whatever the guest's include globs say.
+            let mut query = o.query;
+            query.exclude_globs.extend(server_excludes(jail.patterns()));
+            (Kind::Search, Msg::OpenSearch(msg::OpenSearch { root, query }))
         }
         _ => return Err((code::UNSUPPORTED, "not available to collaboration guests".into())),
     };
     let Some(conn) = share.conn() else { return Err((code::DISCONNECTED, share.offline_text())) };
     let chan = RelayChannel::open(&conn, open, cx.waker.clone(), None);
-    Ok(Box::new(RelaySvc { share: share.clone(), kind, chan, out: Outbox::default(), files: 0, matches: 0, ended: None }))
+    Ok(Box::new(RelaySvc { share: share.clone(), kind, chan, out: Outbox::default(), files: 0, matches: 0, ended: None, watched: Default::default() }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,12 +223,23 @@ struct RelaySvc {
     files: u64,
     matches: u64,
     ended: Option<(u16, String)>,
+    /// The guest's watched paths (watcher channels).
+    watched: std::collections::HashSet<RemotePath>,
 }
 
 impl RelaySvc {
-    /// Guest-to-server paths of fs events (steps 1 to 3; refused ones dropped).
+    /// Guest-to-server paths of fs events for the server's finder: a removal through steps
+    /// 1 to 3 (it only drops entries); anything else may make the finder walk the path, so
+    /// the server checks it (step 4): a link out of the root is never walked
+    /// Refused ones are dropped.
     fn events_in(&self, jail: &Jail, evs: Vec<FsEventW>) -> Vec<FsEventW> {
-        evs.into_iter().filter_map(|e| self.share.remote_of(jail, &e.path).ok().map(|(p, _)| FsEventW { path: p, kind: e.kind })).collect()
+        evs.into_iter()
+            .take(256)
+            .filter_map(|e| {
+                let path = if e.kind == msg::FsKind::Removed { self.share.remote_of(jail, &e.path).ok()?.0 } else { self.share.resolve(jail, &e.path).ok()?.0 };
+                Some(FsEventW { path, kind: e.kind })
+            })
+            .collect()
     }
 
     /// Server-to-guest paths of fs events (filtered, rewritten).
@@ -296,9 +334,19 @@ impl Service for RelaySvc {
                 cx.error(f.id, code::REFUSED, "Guests cannot change files and folders in this version.");
                 None
             }
+            // At most MAX_WATCHES paths per channel.
+            (Kind::Watcher, Msg::Watch(w)) if w.on && !self.watched.contains(&w.path) && self.watched.len() >= super::local::MAX_WATCHES => None,
+            (Kind::Watcher, Msg::Watch(w)) if !w.on && !self.watched.contains(&w.path) => None,
             (Kind::Watcher, Msg::Watch(w)) => match self.share.resolve(jail, &w.path) {
                 // A path the guest may not see is silently not watched (no oracle).
-                Ok((path, _)) => Some(Msg::Watch(msg::Watch { target: w.target, on: w.on, path })),
+                Ok((path, _)) => {
+                    if w.on {
+                        self.watched.insert(w.path.clone());
+                    } else {
+                        self.watched.remove(&w.path);
+                    }
+                    Some(Msg::Watch(msg::Watch { target: w.target, on: w.on, path }))
+                }
                 Err(_) => None,
             },
             (Kind::Finder, Msg::FinderQuery(q)) => Some(Msg::FinderQuery(q)),
@@ -354,5 +402,16 @@ impl Service for RelaySvc {
 
     fn ended(&self) -> Option<(u16, String)> {
         self.ended.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn server_excludes_ignore_case_and_cover_the_directory() {
+        let got = super::server_excludes(&["**/.env".into(), "**/.git/**".into(), "a[bc]".into()]);
+        assert_eq!(got, vec!["**/.[eE][nN][vV]", "**/.[gG][iI][tT]/**", "**/.[gG][iI][tT]", "a[bc]"]);
+        let set = globset::GlobBuilder::new(&got[0]).literal_separator(true).build().unwrap().compile_matcher();
+        assert!(set.is_match("x/.ENV") && set.is_match(".env") && !set.is_match(".envx"));
     }
 }

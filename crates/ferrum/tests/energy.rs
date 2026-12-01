@@ -223,3 +223,25 @@ fn a_save_costs_no_git_content_reads_for_other_documents() {
     assert!(ra >= 4, "initial gutters read HEAD once per file: {a}");
     assert!(rb - ra <= 1, "a save re-read HEAD content for {} files", rb - ra);
 }
+
+/// A window that hosts a session nobody has joined
+/// yet (the listener waiting in `accept`) costs no wake and no redraw while idle, also
+/// across a long wait.
+#[test]
+fn an_idle_hosted_session_with_nobody_joined_costs_nothing() {
+    let e = env(true, json!({}));
+    std::fs::write(e.ws.join("a.txt"), "hello\n").unwrap();
+    let link = e.root.join("link.txt");
+    let s = format!(
+        "settle\ncmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 10000 /collab/role == \"host\"\ncmd notifications.clearAll\nblur\nsettle\nwait 300\n{}wait 3000\n{}",
+        link.display().to_string().replace('\\', "\\\\"),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, err) = run_with(&e, &s, &[&p(&e.ws)], &[("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{err}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["collab"]["role"], "host");
+    assert_eq!(a["wakes"], b["wakes"], "wakes while hosting idle: {} -> {}", a["wakes"], b["wakes"]);
+    assert_eq!(a["redraws"], b["redraws"], "redraws while hosting idle: {} -> {}", a["redraws"], b["redraws"]);
+}

@@ -133,7 +133,12 @@ fn default_exclusions() {
     // Case: a Windows host's file system ignores case, so do its exclusions.
     assert_eq!(jail(WINDOWS).admit(&vp("/proj/.GIT/config")), Err(Refusal::Excluded));
     assert_eq!(jail(WINDOWS).admit(&vp("/proj/.Env")), Err(Refusal::Excluded));
-    assert!(jail(LINUX).admit(&vp("/proj/.GIT/config")).is_ok());
+    // A Linux host's folder may sit on a case-insensitive mount (WSL's
+    // /mnt/c, ext4 casefold, vfat, CIFS) where `.ENV` opens `.env` and `realpath` keeps the
+    // caller's spelling: exclusions ignore case on every host.
+    for p in ["/proj/.GIT/config", "/proj/.ENV", "/proj/ID_RSA", "/proj/server.PEM", "/proj/.SSH/known_hosts", "/proj/Secrets.yaml"] {
+        assert_eq!(jail(LINUX).admit(&vp(p)), Err(Refusal::Excluded), "{p}");
+    }
     // A user's own list replaces the default.
     let j = Jail::new(root(), "proj", &["**/build/**".into(), "*.log".into()], LINUX).unwrap();
     assert_eq!(j.admit(&vp("/proj/build")), Err(Refusal::Excluded));
@@ -213,7 +218,10 @@ fn rewriting_filters_what_a_guest_must_not_see() {
     assert_eq!(j.to_virtual(Path::new("/home/me/projX/a")), None);
     assert_eq!(j.to_virtual(Path::new("/home/me")), None);
     assert_eq!(j.to_virtual(&root().join(".env")), None);
-    assert_eq!(j.to_virtual(&root().join("a\\b")), None, "a name a guest could not send back");
+    // (A `\` is a name character only where the platform path keeps it: not on Windows.)
+    if cfg!(unix) {
+        assert_eq!(j.to_virtual(&root().join("a\\b")), None, "a name a guest could not send back");
+    }
     // Listing entries.
     assert!(j.visible("src", "main.rs"));
     assert!(!j.visible("src", ".git"));
@@ -233,7 +241,10 @@ fn every_accepted_path_maps_under_the_root() {
         x
     };
     let mut accepted = 0;
-    for rules in [LINUX, WINDOWS] {
+    // (On a Windows host the Linux rules serve only remote folders, whose paths are never
+    // `PathBuf`s: the real-path checks below are for the host's own rules there.)
+    let all: &[Rules] = if cfg!(windows) { &[WINDOWS] } else { &[LINUX, WINDOWS] };
+    for &rules in all {
         let j = jail(rules);
         for _ in 0..100_000 {
             let mut b = b"/proj".to_vec();

@@ -84,6 +84,11 @@ pub struct GuestSession {
     /// The ssh sign-in in the terminal ran for this attempt (a second "needs the user" is a
     /// failure, as for an SSH remote).
     signed_in: bool,
+    /// The user named the ssh destination here (`joinSsh`) or agreed to sign in to the one
+    /// a link named: no prompt before the terminal sign-in.
+    pub ssh_trusted: bool,
+    /// A sign-in waiting for that agreement (ssh's reason).
+    sign_in_pending: Option<String>,
 }
 
 impl GuestSession {
@@ -136,6 +141,19 @@ pub fn start_join_via(wb: &mut Workbench, cx: &mut Cx, link: &str, ssh: Option<&
         return;
     }
     join_here(wb, cx, invite);
+    if ssh.is_some()
+        && let Some(g) = wb.collab.guest.as_mut()
+    {
+        g.ssh_trusted = true;
+    }
+}
+
+/// The new window that joins: `--join -`, the link written to its stdin, never on its
+/// command line, which other users of the machine can read.
+pub fn join_command(exe: std::path::PathBuf) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--join").arg("-").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd
 }
 
 fn new_window(wb: &mut Workbench, link: &str) {
@@ -147,11 +165,16 @@ fn new_window(wb: &mut Workbench, link: &str) {
         Ok(e) => e,
         Err(e) => return wb.notify(Level::Error, &format!("Could not open a new window: {e}")),
     };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--join").arg(link).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut cmd = join_command(exe);
     match ferrum_platform::process::spawn_detached(&mut cmd) {
         Ok(mut child) => {
+            let stdin = child.stdin.take();
+            let link = format!("{link}\n");
             let _ = std::thread::Builder::new().name("new-window-reap".into()).spawn(move || {
+                if let Some(mut s) = stdin {
+                    use std::io::Write;
+                    let _ = s.write_all(link.as_bytes());
+                }
                 let _ = child.wait();
             });
         }
@@ -186,6 +209,8 @@ fn join_here(wb: &mut Workbench, cx: &mut Cx, invite: Invite) {
         resumed: false,
         ssh,
         signed_in: false,
+        ssh_trusted: false,
+        sign_in_pending: None,
     }));
     begin(wb);
     wb.toasts.push_keyed(TOAST_PROGRESS, Level::Info, &format!("Joining collaboration session '{shown}'…"), vec![ToastAction::new("Cancel", "ferrum.collab.leave", Value::Null)], true);
@@ -315,6 +340,23 @@ pub fn poll_join(wb: &mut Workbench, cx: &mut Cx) -> bool {
 fn sign_in(wb: &mut Workbench, cx: &mut Cx, why: String) {
     let Some(g) = wb.collab.guest.as_mut() else { return };
     g.join = None;
+    // A destination only the link named: ask before ssh may prompt for a password or a key
+    // there (a hostile link's server could otherwise phish a password, and
+    // its banner text decides that a sign-in is needed).
+    if !g.ssh_trusted && !g.signed_in {
+        let dest = g.ssh.clone().unwrap_or_default();
+        g.sign_in_pending = Some(why);
+        let text = format!("The link joins through ssh to '{dest}', and ssh needs you to sign in there. Sign in only if you expected this host.");
+        wb.toasts.push_keyed(
+            TOAST_PROGRESS,
+            Level::Warning,
+            &text,
+            vec![ToastAction::new("Sign In", "ferrum.collab.sshSignIn", Value::Null), ToastAction::new("Cancel", "ferrum.collab.leave", Value::Null)],
+            true,
+        );
+        super::update_status(wb);
+        return;
+    }
     let (Some(dest), false) = (g.ssh.clone(), g.signed_in) else {
         let dest = g.ssh.clone().unwrap_or_default();
         return failed(wb, format!("ssh still needs interaction after signing in to {dest} ({why}); set up key authentication, then Retry."));
@@ -330,6 +372,14 @@ fn sign_in(wb: &mut Workbench, cx: &mut Cx, why: String) {
     log::info!("collab: ssh to {dest} needs the user ({why}): signing in in the terminal");
     crate::host::connect::start_sign_in(wb, cx, &format!("SSH: {dest}"), program, args, &why);
     super::update_status(wb);
+}
+
+/// `ferrum.collab.sshSignIn`: the user agreed to sign in to the destination the link named.
+pub fn confirm_sign_in(wb: &mut Workbench, cx: &mut Cx) {
+    let Some(g) = wb.collab.guest.as_mut() else { return };
+    let Some(why) = g.sign_in_pending.take() else { return };
+    g.ssh_trusted = true;
+    sign_in(wb, cx, why);
 }
 
 /// The terminal sign-in ended (from `host::connect::task_exited`): join again (through the

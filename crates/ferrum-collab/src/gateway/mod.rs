@@ -106,8 +106,21 @@ pub(crate) enum Ev {
     Stop,
 }
 
+/// A guest's finders at most (each holds its own index of the folder).
+pub const MAX_FINDERS: usize = 2;
+/// A guest's watcher channels at most (each holds its own OS watcher).
+pub const MAX_WATCHERS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Svc {
+    Tree,
+    Watcher,
+    Finder,
+    Search,
+}
+
 enum Kind {
-    Worker(Sender<Ev>),
+    Worker(Sender<Ev>, Svc),
     Collab(CollabChannel),
 }
 
@@ -255,19 +268,25 @@ impl Gateway {
     /// Send on a collaboration channel (false: the guest has not opened it, or the link is
     /// gone). Never blocks.
     pub fn send(&self, ch: CollabChannel, m: &Msg) -> bool {
-        match lock(&self.sh.collab).get(&ch).copied() {
+        match self.chan_of(ch) {
             Some(id) => self.link.send(id, m),
             None => false,
         }
     }
 
     /// Like [`Gateway::send`], but waits while the channel's queue is full (worker threads
-    /// only: the snapshot streamer).
+    /// only: the snapshot streamer). The channel map is not held while it waits (it
+    /// was, and a guest that stopped reading froze every other call, the UI thread's too).
     pub fn send_blocking(&self, ch: CollabChannel, m: &Msg) -> bool {
-        match lock(&self.sh.collab).get(&ch).copied() {
+        match self.chan_of(ch) {
             Some(id) => self.link.send_blocking(id, m),
             None => false,
         }
+    }
+
+    /// The link channel of a collaboration channel (the lock ends here).
+    fn chan_of(&self, ch: CollabChannel) -> Option<u32> {
+        lock(&self.sh.collab).get(&ch).copied()
     }
 
     /// The app integrated a documents-channel message of `size` bytes: its credit goes back
@@ -278,7 +297,7 @@ impl Gateway {
         }
         // (Every size handed out was added: the subtraction cannot pass zero.)
         self.sh.pending.fetch_sub(size as u64, Ordering::SeqCst);
-        if let Some(id) = lock(&self.sh.collab).get(&ch).copied() {
+        if let Some(id) = self.chan_of(ch) {
             self.link.consumed(id, size);
         }
     }
@@ -335,7 +354,7 @@ impl Handler for GwHandler {
         }
         let mut chans = lock(&sh.chans);
         match chans.get(&chan) {
-            Some(Kind::Worker(tx)) => {
+            Some(Kind::Worker(tx, _)) => {
                 if tx.send(Ev::Msg(m, size)).is_err() {
                     link.consumed(chan, size);
                 }
@@ -402,8 +421,34 @@ impl Handler for GwHandler {
                 sh.push(GatewayEvent::Opened(c));
             }
             Msg::OpenTree(_) | Msg::OpenWatcher(_) | Msg::OpenFinder(_) | Msg::OpenSearch(_) => {
+                // Per-guest service bounds: one search running (a
+                // new one ends the old), at most MAX_FINDERS finders and MAX_WATCHERS
+                // watchers (each has its own index or OS watcher).
+                let svc = match m {
+                    Msg::OpenTree(_) => Svc::Tree,
+                    Msg::OpenWatcher(_) => Svc::Watcher,
+                    Msg::OpenFinder(_) => Svc::Finder,
+                    _ => Svc::Search,
+                };
+                let count = chans.values().filter(|k| matches!(k, Kind::Worker(_, s) if *s == svc)).count();
+                let max = match svc {
+                    Svc::Finder => MAX_FINDERS,
+                    Svc::Watcher => MAX_WATCHERS,
+                    _ => usize::MAX,
+                };
+                if count >= max {
+                    drop(chans);
+                    return refuse(code::BUSY, "too many channels of this kind");
+                }
+                if svc == Svc::Search {
+                    for k in chans.values() {
+                        if let Kind::Worker(old, Svc::Search) = k {
+                            let _ = old.send(Ev::Stop);
+                        }
+                    }
+                }
                 let (tx, rx) = unbounded();
-                chans.insert(chan, Kind::Worker(tx.clone()));
+                chans.insert(chan, Kind::Worker(tx.clone(), svc));
                 drop(chans);
                 let (sh2, link2) = (sh.clone(), link.clone());
                 let spawned = std::thread::Builder::new().name("collab-gw-chan".into()).spawn(move || worker(sh2, link2, chan, m, tx, rx));
@@ -430,7 +475,7 @@ impl Handler for GwHandler {
         let workers: Vec<Sender<Ev>> = lock(&sh.chans)
             .drain()
             .filter_map(|(_, k)| match k {
-                Kind::Worker(tx) => Some(tx),
+                Kind::Worker(tx, _) => Some(tx),
                 Kind::Collab(_) => None,
             })
             .collect();

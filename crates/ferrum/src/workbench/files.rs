@@ -154,6 +154,14 @@ impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
         // `--join <link>`: an empty window joins the session in place.
+        // `--open-url <ferrum://...>`: the join prompt with the link (never a join by itself).
+        if let Some(u) = self.start.open_url.take() {
+            match u {
+                crate::collab::url::UrlArg::Join(link) => crate::collab::commands::prompt_join_with(self, cx, Some(link)),
+                crate::collab::url::UrlArg::Refused(why) => self.notify(crate::notify::Level::Error, why),
+            }
+            return;
+        }
         if let Some(link) = self.start.join.take() {
             crate::collab::guest::start_join(self, cx, &link);
             return;

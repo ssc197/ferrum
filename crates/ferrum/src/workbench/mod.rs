@@ -551,6 +551,9 @@ pub struct StartOptions {
     pub remote: Option<crate::host::launch::RemoteArg>,
     /// `--join <link>`: join a collaboration session.
     pub join: Option<String>,
+    /// `--open-url <ferrum://...>`: the join prompt prefilled
+    /// with the link, or the reason it was refused. Never joins by itself.
+    pub open_url: Option<crate::collab::url::UrlArg>,
     /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
     /// script, `FERRUM_EXIT_AFTER` (crash recovery: see `journal::Journal::for_run`).
     pub unattended: bool,
@@ -1219,6 +1222,13 @@ impl Workbench {
         if from == crate::commands::Provenance::External && !crate::commands::externally_allowed(id) {
             log::warn!("refused externally requested command {id}");
             return false;
+        }
+        if self.collab.guest.is_some()
+            && let Some(why) = crate::collab::guest_refusal(id)
+        {
+            self.notify(Level::Info, why);
+            // (Handled: refused with its message.)
+            return true;
         }
         let Some(c) = self.commands.get(id) else {
             log::warn!("command not found: {id}");

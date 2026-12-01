@@ -22,11 +22,15 @@ use std::time::{Duration, Instant};
 struct Inbox {
     msgs: Mutex<Vec<(u32, Msg)>>,
     cv: Condvar,
+    /// Grant no credit (a guest that stops reading).
+    stall: std::sync::atomic::AtomicBool,
 }
 
 impl Handler for Inbox {
     fn message(&self, link: &Link, chan: u32, msg: Msg, size: u32) {
-        link.consumed(chan, size);
+        if !self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+            link.consumed(chan, size);
+        }
         self.msgs.lock().unwrap().push((chan, msg));
         self.cv.notify_all();
     }
@@ -118,7 +122,7 @@ fn env() -> Env {
         w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }))
     .unwrap();
-    let inbox = Arc::new(Inbox { msgs: Mutex::new(Vec::new()), cv: Condvar::new() });
+    let inbox = Arc::new(Inbox { msgs: Mutex::new(Vec::new()), cv: Condvar::new(), stall: std::sync::atomic::AtomicBool::new(false) });
     let link = Link::start(c.try_clone().unwrap(), c.try_clone().unwrap(), inbox.clone(), LinkOptions::default()).unwrap();
     Env { _dir: dir, root, outside, gw, client: Client { link, inbox, sock: c }, woke }
 }
@@ -348,11 +352,12 @@ fn collaboration_channels_reach_the_app_and_the_end_is_reported() {
 #[test]
 fn at_most_sixteen_channels() {
     let e = env();
+    // (Trees: watchers, finders and searches per guest below 16.)
     for i in 0..MAX_CHANNELS as u32 {
-        e.client.send(1000 + i, m::OpenWatcher { debounce_ms: 50 });
+        e.client.send(1000 + i, m::OpenTree { root: rp("/proj"), excludes: vec![], use_trash: true });
         e.client.wait(1000 + i, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
     }
-    e.client.send(2000, m::OpenWatcher { debounce_ms: 50 });
+    e.client.send(2000, m::OpenTree { root: rp("/proj"), excludes: vec![], use_trash: true });
     assert_eq!(e.client.channel_error(2000).code, code::BUSY);
 }
 
@@ -375,4 +380,154 @@ fn watcher_events_are_virtual_and_filtered() {
     std::thread::sleep(Duration::from_millis(300));
     let all = format!("{ev:?} {:?}", e.client.inbox.msgs.lock().unwrap());
     assert!(!all.contains(".env.local") && !all.contains("new.txt"), "{all}");
+}
+
+fn search_q(pattern: &str, include: &[&str], max_results: u64) -> m::SearchQueryW {
+    m::SearchQueryW { pattern: pattern.into(), regex: true, case_sensitive: true, whole_word: false, include_globs: include.iter().map(|s| s.to_string()).collect(), exclude_globs: vec![], max_results }
+}
+
+fn search_done(e: &Env, chan: u32, q: m::SearchQueryW) -> m::SearchDone {
+    e.client.send(chan, m::OpenSearch { root: rp("/proj"), query: q });
+    e.client.wait(chan, "SearchDone", |x| match x {
+        Msg::SearchDone(d) => Some(d.clone()),
+        _ => None,
+    })
+}
+
+/// An excluded file is never opened by a guest's search, whatever its
+/// include globs say. Before, `**/.env` searched `.env` and `SearchDone.truncated` with
+/// `max_results` 0 told whether its content matched: a guest read it one probe at a time.
+#[test]
+fn search_never_reads_excluded_files() {
+    let e = env();
+    let yes = search_done(&e, 31, search_q("^TOKEN=n", &["**/.env", ".env", "**/*.pem"], 0));
+    let no = search_done(&e, 33, search_q("^TOKEN=z", &["**/.env", ".env", "**/*.pem"], 0));
+    assert_eq!(yes, no, "the answer must not depend on an excluded file's content");
+    assert!(!yes.truncated && yes.files_with_matches == 0, "{yes:?}");
+    // The same through a link inside the root that points at it.
+    let l = search_done(&e, 35, search_q("TOKEN", &["env-link"], 0));
+    assert!(!l.truncated && l.files_with_matches == 0, "{l:?}");
+}
+
+/// `FinderApply` cannot make the finder walk a link out of the root.
+#[test]
+fn finder_apply_does_not_follow_links_out_of_the_root() {
+    let e = env();
+    std::fs::create_dir_all(e.outside.join("sub")).unwrap();
+    std::fs::write(e.outside.join("sub/hostonly-name.txt"), "x").unwrap();
+    let f = 41;
+    e.client.send(f, m::OpenFinder { root: rp("/proj"), limit: 100, server_events: false });
+    e.client.send(f, m::FinderQuery { query: "hostonly".into() });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = e.client.wait(f, "FinderResults", |x| match x {
+            Msg::FinderResults(r) => Some(r.clone()),
+            _ => None,
+        });
+        if !r.indexing {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    e.client.send(f, m::FinderApply { events: vec![m::FsEventW { path: rp("/proj/out/sub"), kind: m::FsKind::Created }, m::FsEventW { path: rp("/proj/out"), kind: m::FsKind::Created }] });
+    e.client.send(f, m::FinderQuery { query: "hostonly-name".into() });
+    std::thread::sleep(Duration::from_millis(800));
+    e.client.send(f, m::FinderQuery { query: "hostonly-name.txt".into() });
+    std::thread::sleep(Duration::from_millis(500));
+    let found: Vec<String> = e
+        .client
+        .inbox
+        .msgs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, x)| match x {
+            Msg::FinderResults(r) => Some(r.matches.iter().map(|m| m.path.display().into_owned()).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!found.iter().any(|p| p.contains("hostonly")), "a file outside the root reached the guest: {found:?}");
+}
+
+/// Watches are bounded per channel, and a path that does not exist is not
+/// watched: 20 000 `Watch`es of missing directories cost the host nothing lasting, and a
+/// real watch afterwards still reports at once.
+#[test]
+fn watches_are_bounded() {
+    let e = env();
+    let w = 43;
+    e.client.send(w, m::OpenWatcher { debounce_ms: 20 });
+    for i in 0..20_000 {
+        e.client.send(w, m::Watch { target: 0, on: true, path: rp(&format!("/proj/missing/d{i}")) });
+    }
+    e.client.send(w, m::Watch { target: 0, on: true, path: rp("/proj/src") });
+    // Once the worker took them all (a ping on the same channel order is not available, so
+    // write until the event comes), the real watch reports.
+    let t = Instant::now();
+    let mut i = 0;
+    loop {
+        std::fs::write(e.root.join(format!("src/late{i}.rs")), "x").unwrap();
+        i += 1;
+        std::thread::sleep(Duration::from_millis(200));
+        let got = e.client.inbox.msgs.lock().unwrap().iter().any(|(c, x)| *c == w && matches!(x, Msg::FsEvents(f) if f.events.iter().any(|v| v.path.display().contains("/proj/src/late"))));
+        if got {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "no event after {:?}", t.elapsed());
+    }
+}
+
+/// and watchers bounded per guest): a second search ends the first; a third finder and a
+/// fifth watcher are refused.
+#[test]
+fn per_guest_service_bounds() {
+    let e = env();
+    e.client.send(51, m::OpenSearch { root: rp("/proj"), query: search_q("needle", &[], 1000) });
+    e.client.wait(51, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    e.client.send(53, m::OpenSearch { root: rp("/proj"), query: search_q("needle", &[], 1000) });
+    e.client.wait(51, "Closed (replaced)", |x| matches!(x, Msg::Closed(_)).then_some(()));
+    e.client.wait(53, "SearchDone", |x| matches!(x, Msg::SearchDone(_)).then_some(()));
+    for c in [61, 63] {
+        e.client.send(c, m::OpenFinder { root: rp("/proj"), limit: 10, server_events: false });
+        e.client.wait(c, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    }
+    e.client.send(65, m::OpenFinder { root: rp("/proj"), limit: 10, server_events: false });
+    assert_eq!(e.client.channel_error(65).code, code::BUSY);
+    for c in [71, 73, 75, 77] {
+        e.client.send(c, m::OpenWatcher { debounce_ms: 50 });
+        e.client.wait(c, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    }
+    e.client.send(79, m::OpenWatcher { debounce_ms: 50 });
+    assert_eq!(e.client.channel_error(79).code, code::BUSY);
+}
+
+/// its documents channel leaves the host's sender thread waiting in `send_blocking`; that
+/// wait must not hold the gateway's channel map, or every other call (the UI thread's
+/// `consumed` and `send`, the link reader's handling of the guest's messages) waits too
+/// and the host's window freezes.
+#[test]
+fn a_stuck_documents_channel_blocks_nothing_else() {
+    let e = env();
+    e.client.send(21, m::OpenCollabSession {});
+    e.client.send(23, m::OpenCollabDocs {});
+    e.client.wait(21, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    e.client.wait(23, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    e.client.inbox.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    let chunk = Msg::DocSnap(m::DocSnap { doc: 1, generation: 1, data: "x".repeat(256 << 10) });
+    std::thread::scope(|s| {
+        let gw = &e.gw;
+        let stuck = s.spawn(move || {
+            // Until the window is full and the call waits (it ends when the link closes).
+            while gw.send_blocking(CollabChannel::Docs, &chunk) {}
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!stuck.is_finished(), "the documents channel is stuck");
+        let t = Instant::now();
+        assert!(e.gw.send(CollabChannel::Session, &Msg::Notice(m::Notice { code: 1, text: "still here".into() })));
+        e.gw.consumed(CollabChannel::Docs, 1);
+        assert!(e.gw.has(CollabChannel::Session));
+        assert!(t.elapsed() < Duration::from_millis(200), "blocked for {:?}", t.elapsed());
+        e.gw.close("done");
+    });
 }

@@ -50,6 +50,16 @@
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
       </Component>
+      <!-- The ferrum:// URL handler (collaboration invite links). Ferrum
+           validates the link strictly and only shows the join prompt: nothing joins by itself.
+           "%1" is the last argument after - -open-url; anything that breaks out of the quotes
+           adds arguments, and then Ferrum ignores the whole command line. -->
+      <Component Id="UrlHandler" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a06" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum" Value="URL:Ferrum collaboration link" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum\DefaultIcon" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot;,0" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\ferrum\shell\open\command" Value="&quot;[INSTALLFOLDER]ferrum.exe&quot; --open-url &quot;%1&quot;" Type="string" />
+      </Component>
       <Component Id="StartMenu" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a02" Directory="ProgramMenuFolder">
         <Shortcut Id="FerrumShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />

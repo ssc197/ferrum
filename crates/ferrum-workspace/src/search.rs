@@ -274,6 +274,13 @@ pub struct Search;
 impl Search {
     /// Start a background search. Invalid patterns yield `SearchEvent::Error`.
     pub fn start(root: PathBuf, query: SearchQuery, waker: Waker) -> SearchHandle {
+        Search::start_filtered(root, query, None, waker)
+    }
+
+    /// [`Search::start`] where `deny` says which entries are never entered or read
+    /// An entry it denies
+    /// is skipped before it is opened, whatever the query's include globs say.
+    pub fn start_filtered(root: PathBuf, query: SearchQuery, deny: Option<EntryFilter>, waker: Waker) -> SearchHandle {
         let (tx, rx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = SearchHandle { rx, cancel: cancel.clone(), finished: false };
@@ -281,7 +288,7 @@ impl Search {
         let tx2 = tx.clone();
         let w2 = waker.clone();
         let spawned = std::thread::Builder::new().name("ferrum-search".into()).spawn(move || {
-            run_search(root, query, tx, c2, waker);
+            run_search(root, query, deny, tx, c2, waker);
         });
         if let Err(e) = spawned {
             let _ = tx2.send(SearchEvent::Error(e.to_string()));
@@ -319,7 +326,10 @@ impl Drop for Batcher {
     }
 }
 
-fn run_search(root: PathBuf, q: SearchQuery, tx: Sender<SearchEvent>, cancel: Arc<AtomicBool>, waker: Waker) {
+/// Says whether a walked path must be skipped (see [`Search::start_filtered`]).
+pub type EntryFilter = Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>;
+
+fn run_search(root: PathBuf, q: SearchQuery, deny: Option<EntryFilter>, tx: Sender<SearchEvent>, cancel: Arc<AtomicBool>, waker: Waker) {
     let fail = |msg: String| {
         let _ = tx.send(SearchEvent::Error(msg));
         waker();
@@ -331,7 +341,7 @@ fn run_search(root: PathBuf, q: SearchQuery, tx: Sender<SearchEvent>, cancel: Ar
     let mut wb = WalkBuilder::new(&root);
     wb.hidden(false)
         .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git" && crate::safe_read::ignore_entry_ok(e))
+        .filter_entry(move |e| e.file_name() != ".git" && crate::safe_read::ignore_entry_ok(e) && !deny.as_ref().is_some_and(|d| d(e.path())))
         .threads(std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4));
     crate::safe_read::guard_walk(&mut wb, &root, &root);
     if !q.include_globs.is_empty() || !q.exclude_globs.is_empty() {

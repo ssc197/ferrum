@@ -540,6 +540,11 @@ impl Runner {
                 let r = self.rect_at(rest)?;
                 self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Left, 1, Modifiers::NONE);
             }
+            "rclick-at" => {
+                // rclick-at <json-pointer>: the same with the right button.
+                let r = self.rect_at(rest)?;
+                self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Right, 1, Modifiers::NONE);
+            }
             "move-to" => {
                 // move-to <json-pointer>: the pointer to the centre of that rect.
                 let r = self.rect_at(rest)?;
@@ -1343,7 +1348,8 @@ impl Workbench {
         let quick = self.quick.as_ref().map(|q| {
             json!({
                 "mode": q.mode.name(),
-                "text": q.text(),
+                // An invite link in the box (the join prompt) is a secret.
+                "text": if q.text().contains("ferrum://") && q.text().contains("k=") { "<redacted>".to_string() } else { q.text().to_string() },
                 "message": q.message,
                 "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
@@ -1533,6 +1539,17 @@ impl Workbench {
         out["welcome"] = crate::workbench::welcome::dump(self);
         out["settingsEditor"] = crate::settings_ui::dump(self);
         out["auxVisible"] = Value::from(self.aux.visible);
+        // The collaboration Session view's state wherever it is (side bar for the host, the
+        // secondary side bar for a guest).
+        let session_view = out["sidebarViews"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(aux_views.iter())
+            .find(|v| v["id"] == crate::collab::ui::VIEW_ID)
+            .map(|v| v["state"].clone())
+            .unwrap_or(Value::Null);
+        out["sessionView"] = session_view;
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);
         out["folding"] = self.folding_dump();

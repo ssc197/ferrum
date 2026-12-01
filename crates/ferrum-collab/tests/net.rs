@@ -384,14 +384,15 @@ fn wrong_session_id_gets_no_answer() {
     let mut hs = noise::initiator(&sid, &h.secret).unwrap();
     let mut msg1 = [0u8; 128];
     let n = hs.write_message(&[], &mut msg1).unwrap();
-    s.write_all(&noise::preamble(&sid)).unwrap();
-    s.write_all(&(n as u16).to_le_bytes()).unwrap();
-    s.write_all(&msg1[..n]).unwrap();
+    // (Windows: the host may have closed already, and the writes fail.)
+    let _ = s.write_all(&noise::preamble(&sid));
+    let _ = s.write_all(&(n as u16).to_le_bytes());
+    let _ = s.write_all(&msg1[..n]);
     assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
     // A preamble of another protocol or wire version: the same silence.
     for bad in [b"FERRUMRP\x01\x00".to_vec(), [&b"FERRUMCB"[..], &[2, 0], &h.session.0[..]].concat()] {
         let mut s = TcpStream::connect(h.l.local_addr()).unwrap();
-        s.write_all(&bad).unwrap();
+        let _ = s.write_all(&bad);
         assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
     }
 }
@@ -886,6 +887,31 @@ fn handshake_timeout_closes_a_silent_peer() {
     assert_eq!(Limits::default().handshake_timeout, Duration::from_secs(5));
 }
 
+/// The handshake time is one deadline, not a timeout per read: a peer that
+/// sends its preamble a byte at a time (each byte well inside the timeout) is closed when
+/// the deadline passes, and that counts as a failure.
+#[test]
+fn a_trickling_peer_is_closed_at_the_handshake_deadline() {
+    let h = host_with(Limits { handshake_timeout: Duration::from_millis(400), ..Limits::default() });
+    let mut s = TcpStream::connect(h.l.local_addr()).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let pre = noise::preamble(&h.session);
+    let trickle = std::thread::spawn(move || {
+        for b in pre {
+            if w.write_all(&[b]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+    let t = Instant::now();
+    assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
+    let took = t.elapsed();
+    let _ = trickle.join();
+    assert!(took < Duration::from_millis(1500), "held for {took:?} (the preamble alone takes 3.9 s)");
+    assert_eq!(h.l.stats().handshake_failures, 1);
+}
+
 // ---------------------------------------------------------------------------------------
 // Security codes and a man in the middle.
 
@@ -1077,4 +1103,23 @@ fn throughput_100_mib() {
     let took = t.elapsed();
     eprintln!("100 MiB through the secure link in {took:?} ({:.0} MiB/s)", 100.0 / took.as_secs_f64());
     assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
+/// An admitted link must outlive the handshake's timeout. A
+/// Windows socket handle keeps its own read timeout, so a timeout left on the handle the
+/// link reads from ended every session after 5 s idle ("os error 10060").
+#[test]
+fn an_admitted_link_outlives_the_handshake_timeout() {
+    let h = host_with(Limits { handshake_timeout: Duration::from_millis(300), ..Limits::default() });
+    let mut q = HostQ::new();
+    let (a, g) = admit_one(&h, &mut q, "Patient");
+    let echo = Echo::new();
+    let _hl = Link::start(a.reader, a.writer, echo.clone(), h.l.limits().link_options()).unwrap();
+    let pongs = Arc::new(Pongs { got: Mutex::new(Vec::new()), closed: Mutex::new(None) });
+    let gl = Link::start(g.reader, g.writer, pongs.clone(), LinkOptions::default()).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(gl.send(3, &Msg::Ping(m::Ping { id: 7, payload: ferrum_remote_proto::wire::Bytes(vec![1; 10]) })));
+    wait("a pong after the idle time", Duration::from_secs(10), || (pongs.got.lock().unwrap().len() == 1).then_some(()));
+    assert!(echo.reason().is_none(), "the host's link ended: {:?}", echo.reason());
+    gl.close("done");
 }
