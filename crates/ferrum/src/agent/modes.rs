@@ -45,6 +45,7 @@ pub fn setting_to_id(agent: &str, value: &str) -> Option<&'static str> {
         ("claude-code", "auto-edit" | "acceptEdits") => Some("acceptEdits"),
         ("claude-code", "auto") => Some(CLAUDE_AUTO),
         ("claude-code", "plan") => Some("plan"),
+        ("codex", "manual") => Some(ferrum_agent::bridge::codex::Mode::Ask.id()),
         ("codex", "read-only" | "ask" | "auto-edit" | "auto-sandboxed") => ferrum_agent::bridge::codex::Mode::parse(value).map(|m| m.id()),
         _ => None,
     }
@@ -253,7 +254,7 @@ pub fn acts_without_asking(wb: &Workbench, agent: &str, mode: &str) -> bool {
 
 /// The confirmation's message and detail (also and the tests).
 pub const AUTO_MESSAGE: &str = "Use Claude Code's auto mode?";
-pub const AUTO_DETAIL: &str = "In Auto, Claude Code's own safety check decides: what it judges safe runs WITHOUT asking you (edits and commands included). What it does not judge safe still asks you here with a card, or is refused by Claude Code. Ferrum does not make that judgement and cannot tell in advance what will run.\n\nReview still lists every change in this folder and lets you revert it; Stop interrupts Claude Code at any time. Commands that already ran cannot be undone.\n\nUse Auto only in folders you trust. Ferrum remembers this answer (user setting ferrum.agent.autoModeAccepted); you can switch back to Ask in the mode picker at any time.";
+pub const AUTO_DETAIL: &str = "In Auto, Claude Code's own safety check decides: what it judges safe runs WITHOUT asking you (edits and commands included). What it does not judge safe still asks you here with a card, or is refused by Claude Code. Ferrum does not make that judgement and cannot tell in advance what will run.\n\nReview still lists every change in this folder and lets you revert it; Stop interrupts Claude Code at any time. Commands that already ran cannot be undone.\n\nUse Auto only in folders you trust. Ferrum remembers this answer (user setting ferrum.agent.autoModeAccepted); you can switch back to Manual in the mode picker at any time.";
 pub const AUTO_BUTTONS: [&str; 2] = ["Use Auto Mode", "Cancel"];
 
 /// Run `then` once the user has accepted Auto: at once when accepted before, else after the
@@ -334,7 +335,7 @@ pub fn pick_folder_default(wb: &mut Workbench, _cx: &mut Cx) {
     }
     let current = folder_mode(wb, &agent);
     let user = wb.agent.settings.default_mode(&agent).or_else(|| wb.agent.settings.mode_for(&agent)).unwrap_or_else(|| ask_id(&agent).unwrap_or("").to_string());
-    let user_name = modes.iter().find(|(i, _)| *i == user).map(|(_, n)| *n).unwrap_or("Ask");
+    let user_name = modes.iter().find(|(i, _)| *i == user).map(|(_, n)| *n).unwrap_or("Manual");
     let mut items = vec![QuickItem {
         label: "Use My Default".into(),
         description: format!("{user_name} (user setting)"),
@@ -467,5 +468,22 @@ pub fn answer_with_mode(wb: &mut Workbench, cx: &mut Cx, id: CardId, cm: CardMod
         confirm_auto(wb, apply, cx);
     } else {
         apply(wb, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The asking mode is "Manual": the old setting value `ask`,
+    /// the new word `manual` and the ids all mean the same mode, for both agents.
+    #[test]
+    fn manual_and_ask_are_the_same_mode() {
+        for v in ["ask", "manual", "default"] {
+            assert_eq!(super::setting_to_id("claude-code", v), Some("default"), "{v}");
+        }
+        for v in ["ask", "manual"] {
+            assert_eq!(super::setting_to_id("codex", v), Some("ask"), "{v}");
+        }
+        assert_eq!(ferrum_agent::bridge::claude::launch::Mode::parse("default").map(|m| m.name()), Some("Manual"));
+        assert_eq!(ferrum_agent::bridge::codex::Mode::parse("ask").map(|m| m.name()), Some("Manual"));
     }
 }

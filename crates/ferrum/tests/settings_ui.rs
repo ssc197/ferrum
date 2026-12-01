@@ -276,6 +276,21 @@ fn an_enum_menu_sets_the_value() {
     assert_eq!(v["files.autoSave"], "afterDelay", "{v}");
 }
 
+/// The asking mode is called Manual; the setting's value stays
+/// `ask`, so existing settings keep working and older builds still read what is written.
+#[test]
+fn the_asking_mode_is_shown_as_manual_and_stored_as_ask() {
+    let e = env(Some(r#"{"ferrum.agent.claude.defaultMode": "plan"}"#));
+    let k = "ferrum.agent.claude.defaultMode";
+    run(&e, &format!("settle\nkey ctrl+,\ntype @id:{k}\nsettle\nclick-at /settingsEditor/controls/{k}\nsettle\nassert-state /contextMenu/0 \"Manual\"\nassert-state /contextMenu/1 \"Auto-edit\"\nclick-at /popupMenu/rows/0\nsettle"));
+    let v: Value = serde_json::from_str(&user_file(&e)).unwrap();
+    assert_eq!(v[k], "ask", "{v}");
+    let k = "ferrum.agent.codex.defaultMode";
+    run(&e, &format!("settle\nkey ctrl+,\ntype @id:{k}\nsettle\nclick-at /settingsEditor/controls/{k}\nsettle\nassert-state /contextMenu/0 \"Read-only\"\nassert-state /contextMenu/1 \"Manual\"\nclick-at /popupMenu/rows/1\nsettle"));
+    let v: Value = serde_json::from_str(&user_file(&e)).unwrap();
+    assert_eq!(v[k], "ask", "{v}");
+}
+
 #[test]
 fn a_theme_card_changes_the_theme() {
     let e = env(None);

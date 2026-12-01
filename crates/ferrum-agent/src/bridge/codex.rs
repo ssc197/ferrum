@@ -95,7 +95,8 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::ReadOnly => "Read-only",
-            Mode::Ask => "Ask",
+            // shown as "Manual"; the id stays `ask`
+            Mode::Ask => "Manual",
             Mode::AutoEdit => "Auto-edit",
             Mode::AutoSandboxed => "Auto (sandboxed)",
         }

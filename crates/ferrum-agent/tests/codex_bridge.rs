@@ -508,7 +508,7 @@ fn slash_usage_reads_the_account_rate_limits_and_status_is_local() {
     assert!(c.contains("plus") && c.contains("7% used") && c.contains("40% used") && c.contains("5-hour window"), "{c}");
     assert!(native_log(&h).iter().any(|v| v["method"] == "account/rateLimits/read"));
     let st = command(&mut h, &sid, "status").expect("status").to_string();
-    assert!(st.contains("0.145.0") && st.contains("Ask") && st.contains(&sid), "{st}");
+    assert!(st.contains("0.145.0") && st.contains("Manual") && st.contains(&sid), "{st}");
     assert!(command(&mut h, &sid, "doctor").is_err());
     assert!(h.rt.turns().is_empty(), "no turn");
     assert!(!native_log(&h).iter().any(|v| v["method"] == "turn/start"));
@@ -631,7 +631,7 @@ fn slash_review_never_runs_under_a_looser_policy_than_the_mode() {
     h.until("mode", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::ModeChanged { .. }));
     h.rt.prompt(&sid, "/review").unwrap();
     match h.turn_end() {
-        RuntimeEvent::TurnEnded { error: Some(e), .. } => assert!(e.contains("Ask"), "{e}"),
+        RuntimeEvent::TurnEnded { error: Some(e), .. } => assert!(e.contains("Manual"), "{e}"),
         other => panic!("refused expected: {other:?}"),
     }
     assert!(!native_log(&h).iter().any(|v| v["method"] == "review/start"));

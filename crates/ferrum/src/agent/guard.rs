@@ -3,7 +3,7 @@
 //! * **Project agent configuration**: before EVERY start of an
 //!   agent process in a folder (first start, restart after an exit or a crash, after a
 //!   mode / transport change, inline sessions), `ferrum_agent::project_config::scan_with`
-//!   runs on a background thread (bounded in entries, bytes and time); when the folder has
+//!   runs on a background thread (bounded in entries and bytes); when the folder has
 //!   configuration a blocking dialog summarises what it would do, and what the agent about
 //!   to start does with it ("Cancel" is the default, "Start Agent" needs a deliberate
 //!   move). The decision is remembered per folder for exactly that content (a SHA-256 key)

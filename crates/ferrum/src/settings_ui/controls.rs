@@ -351,7 +351,7 @@ fn paint_row(ed: &mut SettingsEditor, wb: &Workbench, scene: &mut Scene, cx: &mu
         Kind::Enum(_) => {
             let c = Rect::new(cx0, (cy - m.px(16.0)).round(), cwid, m.px(32.0));
             scene.rect(c, RectStyle { fill: th.input_bg, border_color: th.input_border, border_width: 1.0, radius: m.px(8.0) });
-            let t = crate::view_kit::ellipsize(cx, value.as_str().unwrap_or(""), FontId::UI, m.ui, c.w - m.px(36.0), th.input_fg);
+            let t = crate::view_kit::ellipsize(cx, def.display_value(value.as_str().unwrap_or("")), FontId::UI, m.ui, c.w - m.px(36.0), th.input_fg);
             scene.draw_text_line(&t, Point::new(c.x + m.px(10.0), c.y), c.h);
             let ch = m.px(14.0);
             icons::draw(scene, Icon::ChevronDown, Rect::new(c.right() - m.px(10.0) - ch, (c.y + (c.h - ch) * 0.5).round(), ch, ch), th.desc_fg);

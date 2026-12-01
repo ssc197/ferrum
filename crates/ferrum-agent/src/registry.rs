@@ -185,8 +185,8 @@ pub fn claude_code_native() -> AgentEntry {
             uses_client_terminal: false,
             asks_before_tools: true,
             notes: vec![
-                "Ferrum runs Claude Code (your own `claude`, with your own sign-in). Claude Code edits files and runs commands itself; in mode Ask it asks before edits and commands, except what your own Claude Code user settings pre-approve.".into(),
-                "Modes offered: Ask, Auto-edit (edits without asking), Auto (Claude Code's auto mode, after a one-time confirmation), Plan (read-only). Bypass permissions is not offered.".into(),
+                "Ferrum runs Claude Code (your own `claude`, with your own sign-in). Claude Code edits files and runs commands itself; in mode Manual it asks before edits and commands, except what your own Claude Code user settings pre-approve.".into(),
+                "Modes offered: Manual, Auto-edit (edits without asking), Auto (Claude Code's auto mode, after a one-time confirmation), Plan (read-only). Bypass permissions is not offered.".into(),
                 "The folder's .claude/settings*.json and .mcp.json, and hooks, are not loaded unless you set `ferrum.agent.claude.projectSettings` to true in your user settings.".into(),
             ],
         },
@@ -346,7 +346,7 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
             how("disabled tools", "`--disallowedTools <names>`"),
             LimitMapping {
                 limit: "restrictive mode",
-                mapped: Some("every session starts in `--permission-mode manual` (Ask); inline edits are switched to `plan`; `auto` only when the user chose Auto (its spawn request says so); `bypassPermissions` / `dontAsk` are never passed".into()),
+                mapped: Some("every session starts in `--permission-mode manual` (Manual); inline edits are switched to `plan`; `auto` only when the user chose Auto (its spawn request says so); `bypassPermissions` / `dontAsk` are never passed".into()),
                 why: "launch argument + the control request set_permission_mode (verified live with claude 2.1.329)".into(),
             },
         ];

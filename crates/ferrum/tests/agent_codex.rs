@@ -34,7 +34,7 @@ fn codex_runs_through_the_built_in_bridge() {
     let conn = &a["agent"]["conns"][0];
     assert!(conn["transcript"].to_string().contains("Hello from the bridge"), "{conn}");
     assert_eq!(conn["mode"], "ask", "the asking mode: {conn}");
-    assert!(a["agent"]["caps"]["codex"].as_str().unwrap().contains("mode Ask"), "{}", a["agent"]["caps"]);
+    assert!(a["agent"]["caps"]["codex"].as_str().unwrap().contains("mode Manual"), "{}", a["agent"]["caps"]);
 }
 
 #[test]

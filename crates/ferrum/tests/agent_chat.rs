@@ -293,7 +293,7 @@ fn first_run_panel_explains_missing_and_signed_out_agents() {
     assert!(acts.contains("SignIn(") && acts.contains("SignedIn(") && acts.contains("Back"), "sign-in actions: {acts}");
     assert_eq!(ag["welcome"]["rows"][1]["state"], "Not installed", "{}", ag["welcome"]);
     assert_eq!(a["focus"], "aux", "ctrl+alt+i opens and focuses the chat");
-    assert!(ag["caps"]["codex"].as_str().unwrap().contains("mode Ask"), "{}", ag["caps"]);
+    assert!(ag["caps"]["codex"].as_str().unwrap().contains("mode Manual"), "{}", ag["caps"]);
     assert_eq!(ag["conns"], json!([]), "nothing starts without an installed, signed-in agent");
     assert!(ag["extras"].to_string().contains("not signed in"), "sending explains: {}", ag["extras"]);
 }

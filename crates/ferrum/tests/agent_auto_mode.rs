@@ -1,5 +1,5 @@
 //! Permission modes chosen by the user: the mode picker with
-//! descriptions (Claude Code: Ask, Auto-edit, Auto, Plan; Codex: Read-only, Ask, Auto-edit,
+//! descriptions (Claude Code: Manual, Auto-edit, Auto, Plan; Codex: Read-only, Manual, Auto-edit,
 //! Auto (sandboxed)), the one-time Auto confirmation, the default-mode settings (user layer
 //! only) and the per-folder override (user state), the permission card's mode buttons, the
 //! unattended detection under the new rule "no prompt in a mode the user did not choose",
@@ -77,7 +77,7 @@ fn picker_lists_the_modes_and_auto_asks_once() {
     );
     ok(&e, &s, &[]);
     let q = &state(&e, "pick.json")["quickInput"];
-    assert_eq!(q["items"], json!(["Ask", "Auto-edit", "Auto", "Plan"]), "{q}");
+    assert_eq!(q["items"], json!(["Manual", "Auto-edit", "Auto", "Plan"]), "{q}");
     assert_eq!(q["ids"], json!(["default", "acceptEdits", "auto", "plan"]), "{q}");
     let d: Vec<String> = q["descriptions"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
     assert_eq!(d[0], "Asks before every edit and every command.");
@@ -277,7 +277,7 @@ fn codex_picker_and_the_policy_of_each_turn() {
     );
     ok(&e, &s, &[]);
     let q = &state(&e, "pick.json")["quickInput"];
-    assert_eq!(q["items"], json!(["Read-only", "Ask", "Auto-edit", "Auto (sandboxed)"]), "{q}");
+    assert_eq!(q["items"], json!(["Read-only", "Manual", "Auto-edit", "Auto (sandboxed)"]), "{q}");
     assert!(q["descriptions"][3].as_str().unwrap().starts_with("Never asks: edits the workspace and runs commands inside the sandbox (no network)"), "{q}");
     let a = state(&e, "a.json");
     assert!(a["modal"].is_null(), "no Auto dialog for Codex's sandboxed mode");

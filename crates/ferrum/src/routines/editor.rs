@@ -118,7 +118,7 @@ fn field(wb: &mut Workbench, mut d: Draft, id: &str) {
         }
         "mode" => {
             let items = unattended_modes(d.r.agent).iter().map(|m| item(m.0, m.1.into(), m.2.into())).collect();
-            open_pick(wb, "Mode (Ask cannot run unattended: nobody would answer it; requests beyond the mode are denied)", items, move |wb, _cx, it| {
+            open_pick(wb, "Mode (Manual cannot run unattended: nobody would answer it; requests beyond the mode are denied)", items, move |wb, _cx, it| {
                 d.r.mode = it.id.clone();
                 form(wb, d);
             });

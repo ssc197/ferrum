@@ -278,7 +278,7 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     if matches!(job.stage, Stage::Notes { .. } | Stage::Mode { .. }) {
         f.mode = wb.agent.handoff_prev_mode.clone().or(f.mode);
     }
-    // the mode as the picker names it ("Ask (default)")
+    // the mode as the picker names it ("Manual (default)")
     if let Some(m) = f.mode.clone()
         && let Some((_, name)) = s.mode_names.iter().find(|(id, _)| *id == m)
         && *name != m

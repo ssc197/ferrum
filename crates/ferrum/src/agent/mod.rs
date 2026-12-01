@@ -1458,14 +1458,14 @@ pub fn intro(wb: &Workbench, id: &str) -> String {
     };
     let native_codex = id == "codex" && e.is_some_and(|e| matches!(e.kind, registry::AgentKind::Native { .. }));
     match (id, mode.as_deref()) {
-        ("claude-code", Some("default") | None) => "Claude Code \u{00b7} Ask mode \u{2014} it asks before editing files or running commands.".into(),
+        ("claude-code", Some("default") | None) => "Claude Code \u{00b7} Manual mode \u{2014} it asks before editing files or running commands.".into(),
         ("claude-code", Some("plan")) => "Claude Code \u{00b7} Plan mode \u{2014} it reads and plans, and changes nothing.".into(),
         ("claude-code", Some("auto")) => "Claude Code \u{00b7} Auto mode \u{2014} its own safety check lets what it judges safe run WITHOUT asking you; the rest still asks. Stop interrupts it.".into(),
         ("claude-code", Some(m)) => format!("Claude Code \u{00b7} {} mode \u{2014} it may act WITHOUT asking you. Only Stop interrupts it.", shown(m)),
         ("codex", Some("read-only")) if native_codex => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands, and asks before anything else.".into(),
         ("codex", Some("auto-sandboxed")) if native_codex => "Codex \u{00b7} Auto (sandboxed) \u{2014} it never asks: it edits and runs commands inside its workspace sandbox (no network). Stop interrupts it.".into(),
         ("codex", Some("auto-edit")) if native_codex => "Codex \u{00b7} Auto-edit mode \u{2014} it edits files and runs sandboxed commands WITHOUT asking you.".into(),
-        ("codex", _) if native_codex => "Codex \u{00b7} Ask mode \u{2014} it asks before editing files or running commands that could change something.".into(),
+        ("codex", _) if native_codex => "Codex \u{00b7} Manual mode \u{2014} it asks before editing files or running commands that could change something.".into(),
         ("codex", Some("read-only") | None) => "Codex \u{00b7} Read-only mode \u{2014} it reads and runs read-only commands without asking, and cannot edit.".into(),
         ("codex", Some(m)) => format!("Codex \u{00b7} {} mode \u{2014} it edits and runs commands WITHOUT asking you. Only Stop interrupts it.", shown(m)),
         _ => format!("{name} \u{2014} it works on the files itself."),
@@ -1496,7 +1496,7 @@ pub fn caps(wb: &Workbench, id: &str) -> Caps {
             writes_mediated: false,
             gated: true,
             can_edit: true,
-            summary: "Claude Code (mode Ask) asks before edits and commands, except what its settings pre-approve (yours; this project's only when `ferrum.agent.claude.projectSettings` is on or the fallback adapter is used): Ferrum shows each request it receives and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes in this folder and attributes them to the turn).".into(),
+            summary: "Claude Code (mode Manual) asks before edits and commands, except what its settings pre-approve (yours; this project's only when `ferrum.agent.claude.projectSettings` is on or the fallback adapter is used): Ferrum shows each request it receives and can hold it (Pause / Step). It reads and searches files itself (what it reports is shown as claimed) and writes files itself (Ferrum observes the writes in this folder and attributes them to the turn).".into(),
         },
         ("claude-code", Some("plan")) => Caps {
             reads_observed: false,
@@ -1572,7 +1572,7 @@ fn codex_bridge_caps(mode: Option<&str>) -> Caps {
             writes_mediated: false,
             gated: true,
             can_edit: true,
-            summary: "Codex is in mode Ask: it asks before every edit and every command it does not know to be read-only (each request shows its diff or command; Ferrum can hold it). Approved commands run in its workspace sandbox without network. Ferrum never offers full access.".into(),
+            summary: "Codex is in mode Manual: it asks before every edit and every command it does not know to be read-only (each request shows its diff or command; Ferrum can hold it). Approved commands run in its workspace sandbox without network. Ferrum never offers full access.".into(),
         },
     }
 }

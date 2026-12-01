@@ -324,7 +324,7 @@ impl SettingsEditor {
                 let entries = choices
                     .iter()
                     .map(|(val, _)| crate::menu::MenuEntry::Item {
-                        label: (*val).to_string(),
+                        label: def.display_value(val).to_string(),
                         command: "settings.action.setValue".into(),
                         args: json!({ "key": def.key, "value": val, "scope": self.scope.name() }),
                         key: None,

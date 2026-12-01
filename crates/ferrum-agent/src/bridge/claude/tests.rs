@@ -116,7 +116,7 @@ fn initialize_and_session_new() {
     let modes: Vec<&str> = r["modes"]["availableModes"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert_eq!(modes, ["default", "acceptEdits", "plan"]);
     let names: Vec<&str> = r["modes"]["availableModes"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["Ask", "Auto-edit", "Plan"]);
+    assert_eq!(names, ["Manual", "Auto-edit", "Plan"]);
     assert_eq!(r["configOptions"][0]["id"], "model");
     assert_eq!(r["configOptions"][0]["options"][1]["value"], "haiku");
     let all = serde_json::to_string(&values(&out)).unwrap();

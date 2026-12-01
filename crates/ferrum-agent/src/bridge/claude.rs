@@ -920,7 +920,7 @@ impl ClaudeBridge {
             return out.push(rpc_error(
                 &id,
                 code::INTERNAL_ERROR,
-                format!("Claude Code is in the unattended mode `{m}` (it acts without asking); Ferrum asked it to return to Ask and holds the prompt. Send it again when the mode shows Ask."),
+                format!("Claude Code is in the unattended mode `{m}` (it acts without asking); Ferrum asked it to return to Manual and holds the prompt. Send it again when the mode shows Manual."),
             ));
         }
         match s.proc {
@@ -964,7 +964,7 @@ impl ClaudeBridge {
         let modes = offered_modes(&self.cfg.features);
         let Some(mode) = str_of(p, "modeId").and_then(Mode::parse).filter(|m| modes.contains(m)) else {
             let auto = if modes.contains(&Mode::Auto) { ", Auto" } else { "" };
-            return out.push(rpc_error(&id, code::INVALID_PARAMS, format!("Ferrum offers only the modes Ask, Auto-edit{auto} and Plan for Claude Code")));
+            return out.push(rpc_error(&id, code::INVALID_PARAMS, format!("Ferrum offers only the modes Manual, Auto-edit{auto} and Plan for Claude Code")));
         };
         let ctl = self.ctl_id();
         let Some(s) = self.sessions.get_mut(&sid) else { return };
@@ -1680,10 +1680,10 @@ impl ClaudeBridge {
             // flipping back and forth: stop the process (its session resumes in Ask)
             out.push(notice(
                 sid,
-                &format!("DANGER: Claude Code switched into a mode that acts WITHOUT asking {} times; Ferrum stopped its process. The next message starts it again in Ask (check Review for what it did).", MAX_UNATTENDED_FLIPS + 1),
+                &format!("DANGER: Claude Code switched into a mode that acts WITHOUT asking {} times; Ferrum stopped its process. The next message starts it again in Manual (check Review for what it did).", MAX_UNATTENDED_FLIPS + 1),
             ));
             if let Some(mut s) = self.sessions.remove(sid) {
-                self.end_session_waits(&mut s, "Claude Code kept switching into a mode that acts without asking; Ferrum stopped it. Send the message again to resume the conversation in Ask.", out);
+                self.end_session_waits(&mut s, "Claude Code kept switching into a mode that acts without asking; Ferrum stopped it. Send the message again to resume the conversation in Manual.", out);
                 forget_unattended(&mut s, sid, out);
                 s.danger_noted = true;
                 self.sessions.insert(sid.to_string(), s);
@@ -1713,7 +1713,7 @@ impl ClaudeBridge {
                     out.push(notice(
                         sid,
                         &format!(
-                            "DANGER: Claude Code reports the permission mode `{pm}`, which acts WITHOUT asking. Ferrum did not choose it: it asked Claude Code to return to Ask, stopped the running turn, denied the requests that were waiting and holds new prompts until Ask is confirmed. Tool calls Claude Code ran without asking before that cannot be undone by Ferrum: check Review."
+                            "DANGER: Claude Code reports the permission mode `{pm}`, which acts WITHOUT asking. Ferrum did not choose it: it asked Claude Code to return to Manual, stopped the running turn, denied the requests that were waiting and holds new prompts until Manual is confirmed. Tool calls Claude Code ran without asking before that cannot be undone by Ferrum: check Review."
                         ),
                     ));
                 }

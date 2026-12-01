@@ -72,7 +72,7 @@ pub fn update(wb: &mut Workbench, _cx: &mut Cx) {
             {
                 it.background = Some(wb.theme.status_warning_bg);
                 it.color = Some(wb.theme.status_warning_fg);
-                it.tooltip = format!("{} This mode acts without asking you about some actions; the mode picker in the chat switches back to Ask.", it.tooltip);
+                it.tooltip = format!("{} This mode acts without asking you about some actions; the mode picker in the chat switches back to Manual.", it.tooltip);
             }
             wb.status.set(it);
         }

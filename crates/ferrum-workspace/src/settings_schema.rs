@@ -93,10 +93,13 @@ pub struct SettingDef {
     pub scope: Scope,
     /// Listed under "Commonly used".
     pub common: bool,
+    /// What an enum value is called in the Settings editor, where it differs from the value
+    /// (the value is what is stored: old settings keep working).
+    pub labels: &'static [(&'static str, &'static str)],
 }
 
 const fn d(key: &'static str, category: Category, description: &'static str, kind: Kind) -> SettingDef {
-    SettingDef { key, category, title: "", description, kind, scope: Scope::Both, common: false }
+    SettingDef { key, category, title: "", description, kind, scope: Scope::Both, common: false, labels: &[] }
 }
 
 impl SettingDef {
@@ -111,6 +114,16 @@ impl SettingDef {
     const fn user_only(mut self) -> SettingDef {
         self.scope = Scope::UserOnly;
         self
+    }
+    const fn labeled(mut self, labels: &'static [(&'static str, &'static str)]) -> SettingDef {
+        self.labels = labels;
+        self
+    }
+
+    /// The name the Settings editor shows for the enum value `v` (the value itself unless
+    /// it has a label).
+    pub fn display_value<'a>(&self, v: &'a str) -> &'a str {
+        self.labels.iter().find(|(k, _)| *k == v).map(|(_, l)| *l).unwrap_or(v)
     }
 
     /// The title shown: the override, else derived from the key as VS Code does
@@ -281,16 +294,18 @@ pub static SCHEMA: &[SettingDef] = &[
         "ferrum.agent.claude.defaultMode",
         Agents,
         "The mode new Claude Code chats start in.",
-        Enum(&[("ask", "Ask before edits and commands."), ("auto-edit", "Edit without asking."), ("auto", "Auto."), ("plan", "Plan only.")]),
+        Enum(&[("ask", "Manual: asks before edits and commands."), ("auto-edit", "Edit without asking."), ("auto", "Auto."), ("plan", "Plan only.")]),
     )
-    .user_only(),
+    .user_only()
+    .labeled(&[("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto", "Auto"), ("plan", "Plan")]),
     d(
         "ferrum.agent.codex.defaultMode",
         Agents,
         "The mode new Codex chats start in.",
-        Enum(&[("read-only", "Read only."), ("ask", "Ask before edits and commands."), ("auto-edit", "Edit without asking."), ("auto-sandboxed", "Auto, in the sandbox.")]),
+        Enum(&[("read-only", "Read only."), ("ask", "Manual: asks before edits and commands."), ("auto-edit", "Edit without asking."), ("auto-sandboxed", "Auto, in the sandbox.")]),
     )
-    .user_only(),
+    .user_only()
+    .labeled(&[("read-only", "Read-only"), ("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto-sandboxed", "Auto (sandboxed)")]),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),
     // ---- Collaboration (user settings only)

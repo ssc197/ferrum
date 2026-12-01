@@ -464,8 +464,8 @@ mod tests {
     #[test]
     fn claude_status_card_leaves_the_account_out() {
         let r = json!({"sections": [{"title": "Session", "rows": [{"label": "Version", "value": "2.1.333"}, {"label": "Email", "value": "me@example.com"}, {"label": "Organization", "value": "Org"}]}]});
-        let j = claude_status_card(&r, &[("Mode", "Ask".into())]).to_json().to_string();
-        assert!(j.contains("2.1.333") && j.contains("Ask"), "{j}");
+        let j = claude_status_card(&r, &[("Mode", "Manual".into())]).to_json().to_string();
+        assert!(j.contains("2.1.333") && j.contains("Manual"), "{j}");
         assert!(!j.contains("example.com") && !j.contains("\"Org\""), "{j}");
     }
 

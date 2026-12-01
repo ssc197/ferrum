@@ -775,8 +775,8 @@ fn d_the_chat_intro_is_two_plain_lines_with_learn_more() {
     assert_eq!(code, 0, "{out}");
     let c = state(&e, "chat.json");
     let intro = &c["agent"]["intro"];
-    assert_eq!(intro["claude-code"], "Claude Code \u{00b7} Ask mode \u{2014} it asks before editing files or running commands.");
-    assert_eq!(intro["codex"], "Codex \u{00b7} Ask mode \u{2014} it asks before editing files or running commands that could change something.");
+    assert_eq!(intro["claude-code"], "Claude Code \u{00b7} Manual mode \u{2014} it asks before editing files or running commands.");
+    assert_eq!(intro["codex"], "Codex \u{00b7} Manual mode \u{2014} it asks before editing files or running commands that could change something.");
     assert_eq!(intro["fake"], "Fake Agent \u{2014} it works on the files itself.");
     for (_, line) in intro.as_object().unwrap() {
         let l = line.as_str().unwrap();
@@ -796,7 +796,7 @@ fn d_the_chat_intro_is_two_plain_lines_with_learn_more() {
         "denying relies on the agent honouring the answer",
         "Ferrum stores no key.",
         "What you type and attach, plus whatever the agent reads, goes to the agent's provider.",
-        "Claude Code (mode Ask) asks before edits and commands, except what its settings pre-approve",
+        "Claude Code (mode Manual) asks before edits and commands, except what its settings pre-approve",
         "ferrum.agent.claude.projectSettings",
         "Chat: Choose Agent...",
     ] {
