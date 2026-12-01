@@ -249,7 +249,7 @@ pub struct ChatView {
     empty_choice_h: f32,
     /// Agent Mode: the change card's files per (conn, turn), with the documents' versions
     /// they were computed from.
-    change_cache: HashMap<(String, u64), (u64, std::rc::Rc<Vec<centre::ChangeRow>>)>,
+    change_cache: HashMap<(String, u64), (u64, centre::Rows)>,
 }
 
 /// The Forge chat's painted parts (dump-state `/chat`).

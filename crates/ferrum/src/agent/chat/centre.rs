@@ -21,6 +21,9 @@ pub const HEADING: &str = "What are we working on?";
 /// The composer's placeholder in Agent Mode.
 pub const PLACEHOLDER: &str = "Ask anything \u{b7} @ files \u{b7} / commands \u{b7} paste images";
 
+/// The change card's files of one turn.
+pub type Rows = Rc<Vec<ChangeRow>>;
+
 /// One file of the change card.
 #[derive(Clone, Debug)]
 pub struct ChangeRow {
@@ -281,7 +284,7 @@ impl ChatView {
 
     /// The change card's files of `turn` (from the documents' op logs: the text before the
     /// turn and now), cached until a document of the turn changes.
-    pub(super) fn change_rows(&mut self, wb: &Workbench, conn: &str, turn: TurnId) -> Rc<Vec<ChangeRow>> {
+    pub(super) fn change_rows(&mut self, wb: &Workbench, conn: &str, turn: TurnId) -> Rows {
         let Some(rt) = wb.agent.rt(conn) else { return Rc::default() };
         let Some(t) = rt.turn(turn) else { return Rc::default() };
         let mut sig: u64 = turn.0;

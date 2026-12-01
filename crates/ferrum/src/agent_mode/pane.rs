@@ -269,6 +269,7 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, b: Btn) {
 
 // ---------------------------------------------------------------------------- paint
 
+#[allow(clippy::too_many_arguments)]
 fn header_button(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, r: Rect, label: &str, hot: bool, focused: bool, primary: bool) {
     let th = &wb.theme;
     let m = wb.m;

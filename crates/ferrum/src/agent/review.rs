@@ -629,6 +629,9 @@ enum Act {
     ExtRevert(String),
 }
 
+/// Syntax colours of one hunk side: per line, the style runs.
+type HunkColours = std::rc::Rc<Vec<Vec<(std::ops::Range<usize>, TextStyle)>>>;
+
 #[derive(Default)]
 pub struct ReviewView {
     acts: Vec<(Rect, Act)>,
@@ -647,7 +650,7 @@ pub struct ReviewView {
     reveal: Option<PathBuf>,
     /// Syntax colours per hunk side (hunk key, new side), computed within the chat frame's
     /// layout budget; a hunk not highlighted yet is painted plain and repainted once.
-    hl: std::collections::HashMap<(u64, bool), std::rc::Rc<Vec<Vec<(std::ops::Range<usize>, TextStyle)>>>>,
+    hl: std::collections::HashMap<(u64, bool), HunkColours>,
     /// The last paint: hunks painted, of them highlighted, waiting for colours.
     pub painted_hunks: usize,
     pub painted_highlighted: usize,
