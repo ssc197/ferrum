@@ -1,6 +1,6 @@
 //! Settings search: case-insensitive over key, title, description and
-//! enum values; every whitespace-separated word must match; ranked key match > title match
-//! > description match. `@modified` lists the modified settings of the scope, `@id:<key>`
+//! enum values; every whitespace-separated word must match; a key match ranks above a
+//! title match, which ranks above a description match. `@modified` lists the modified settings of the scope, `@id:<key>`
 //! one setting. It runs over the static schema on the UI thread: no index, no timer.
 
 use ferrum_workspace::settings_schema::SettingDef;

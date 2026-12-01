@@ -455,10 +455,8 @@ impl Workbench {
                 let docs = &self.docs;
                 let replaceable = |t: &Tab| t.preview && !t.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.is_dirty() && d.views <= 1);
                 let (_, replaced) = self.groups[gi].add(Tab::new(view, opts.preview), replaceable);
-                if let Some(old) = replaced {
-                    if let Some(v) = old.into_view() {
-                        self.release_view(v);
-                    }
+                if let Some(v) = replaced.and_then(Tab::into_view) {
+                    self.release_view(v);
                 }
                 vid
             }
@@ -466,10 +464,9 @@ impl Workbench {
         if existing.is_some()
             && let Some(pos) = opts.goto
             && let Some(i) = self.groups[gi].index_of_view(vid)
+            && let Some(v) = self.groups[gi].tabs[i].view_mut()
         {
-            if let Some(v) = self.groups[gi].tabs[i].view_mut() {
-                v.goto_on_load = Some(pos);
-            }
+            v.goto_on_load = Some(pos);
         }
         self.apply_pending_view_state(doc_id);
         self.active_group = gi;

@@ -120,6 +120,7 @@ fn layout_key(ed: &SettingsEditor, wb: &Workbench, cw: f32) -> u64 {
 }
 
 /// A small tag: `ui.small` on `bg`, radius 4, padding 1 6. Returns its width.
+#[allow(clippy::too_many_arguments)]
 fn tag(scene: &mut Scene, cx: &mut Cx, m: &Metrics, x: f32, cy: f32, text: &str, fg: Color, bg: Color) -> f32 {
     let l = cx.text().shape(text, UI_MEDIUM, m.px(11.0), fg);
     let h = m.px(16.0);

@@ -10,7 +10,8 @@ use ferrum_gfx::{Cx, FontId, Point, Rect, Scene, TextStyle};
 
 /// What a tab shows: a text editor, or a pane (the Settings editor).
 pub enum TabContent {
-    Editor(EditorView),
+    /// Boxed: an editor view is large and panes are rare.
+    Editor(Box<EditorView>),
     Pane {
         /// The tab's id in the group's most-recently-used list.
         id: ViewId,
@@ -31,7 +32,7 @@ pub struct Tab {
 impl Tab {
     /// A text editor tab.
     pub fn new(view: EditorView, preview: bool) -> Tab {
-        Tab { content: TabContent::Editor(view), preview }
+        Tab { content: TabContent::Editor(Box::new(view)), preview }
     }
 
     /// A pane tab (never preview).
@@ -55,7 +56,7 @@ impl Tab {
     }
     pub fn into_view(self) -> Option<EditorView> {
         match self.content {
-            TabContent::Editor(v) => Some(v),
+            TabContent::Editor(v) => Some(*v),
             TabContent::Pane { .. } => None,
         }
     }

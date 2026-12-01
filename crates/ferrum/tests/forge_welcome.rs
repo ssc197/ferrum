@@ -192,7 +192,7 @@ fn the_agent_card_opens_the_chat() {
 fn more_opens_the_recent_picker() {
     let e = env(None);
     let st = run_empty(&e, "settle\nclick-at /welcome/more\nsettle");
-    assert_eq!(st["quickInput"]["mode"].is_null(), false, "{st}");
+    assert!(!st["quickInput"]["mode"].is_null(), "{st}");
     assert!(strs(&st["quickInput"]["items"]).contains(&"alpha".to_string()), "{}", st["quickInput"]);
 }
 

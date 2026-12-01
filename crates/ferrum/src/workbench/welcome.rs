@@ -177,6 +177,7 @@ fn pill(scene: &mut Scene, cx: &mut Cx, m: &super::Metrics, right: f32, cy: f32,
 }
 
 /// A small tag ("WSL", "SSH"): `ui.small` on its tinted background, radius 4, padding 1 6.
+#[allow(clippy::too_many_arguments)]
 fn tag(scene: &mut Scene, cx: &mut Cx, m: &super::Metrics, x: f32, cy: f32, text: &str, fg: Color, bg: Color) -> f32 {
     let l = cx.text().shape(text, UI_MEDIUM, m.px(11.0), fg);
     let h = m.px(16.0);
