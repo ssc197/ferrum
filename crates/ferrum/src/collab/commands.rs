@@ -54,7 +54,7 @@ pub fn register(r: &mut CommandRegistry) {
         .category(CAT),
     );
     r.register(
-        Command::new("ferrum.collab.copyLinkSsh", "Invite Others through SSH (Copy Link)", |wb, cx, a| session::copy_link_ssh(wb, cx, a))
+        Command::new("ferrum.collab.copyLinkSsh", "Invite Others through SSH (Copy Link)", session::copy_link_ssh)
         .category(CAT),
     );
     r.register(Command::new("ferrum.collab.end", "Stop Collaboration Session", |wb, _cx, _| session::request_end(wb)).category(CAT));

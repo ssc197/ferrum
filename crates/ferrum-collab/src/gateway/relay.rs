@@ -210,7 +210,7 @@ impl RelaySvc {
     }
 
     /// One server message for the guest (`None`: nothing to send).
-    fn to_guest(&mut self, jail: &Jail, m: Msg) -> Option<Msg> {
+    fn for_guest(&mut self, jail: &Jail, m: Msg) -> Option<Msg> {
         Some(match m {
             Msg::Opened(_) => return None,
             Msg::Listing(l) => {
@@ -339,7 +339,7 @@ impl Service for RelaySvc {
                 break;
             }
             for m in msgs {
-                if let Some(g) = self.to_guest(jail, m) {
+                if let Some(g) = self.for_guest(jail, m) {
                     self.out.push(g);
                 }
             }
