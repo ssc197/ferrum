@@ -52,6 +52,7 @@ pub mod replay;
 pub mod review;
 pub mod routines;
 pub mod runtime;
+pub mod scratch;
 pub mod sha256;
 pub mod slash;
 pub mod transport;
