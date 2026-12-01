@@ -956,3 +956,26 @@ impl SettingsEditor {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ferrum_workspace::settings_schema::{SCHEMA, Scope};
+
+    /// The schema's user-only settings are exactly the ones Ferrum reads from the user layer
+    /// only (`trust::USER_ONLY_KEYS`, the agent settings): the Workspace scope hides them,
+    /// as writing them to `.vscode/settings.json` would do nothing.
+    #[test]
+    fn user_only_matches_what_is_read_from_the_user_layer_only() {
+        let user_only = |k: &str| crate::trust::USER_ONLY_KEYS.iter().any(|p| k.starts_with(p)) || k.starts_with("ferrum.agent.");
+        for d in SCHEMA {
+            assert_eq!(d.scope == Scope::UserOnly, user_only(d.key), "{}", d.key);
+        }
+    }
+
+    #[test]
+    fn agent_settings_listed_are_agent_keys() {
+        for d in SCHEMA.iter().filter(|d| d.key.starts_with("ferrum.agent.")) {
+            assert!(crate::agent::settings::KEYS.iter().any(|k| d.key == *k || d.key.starts_with(&format!("{k}."))), "{} is not an agent setting", d.key);
+        }
+    }
+}
