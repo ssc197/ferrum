@@ -69,7 +69,7 @@ pub struct Admitted {
     pub peer: SocketAddr,
     pub security_code: u32,
     pub resumed: bool,
-    pub reader: SecureReader<TcpStream>,
+    pub reader: SecureReader<super::DeadlineStream>,
     pub writer: SecureWriter<TcpStream>,
 }
 
@@ -360,18 +360,26 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         failed(&e);
         return;
     }
-    let est = match noise::respond(&mut &s, &sh.session, &sh.secret) {
+    // One deadline for the preamble, the handshake and the request together.
+    let until = Arc::new(Mutex::new(Some(std::time::Instant::now() + sh.limits.handshake_timeout)));
+    let (Ok(ctl), Ok(hs), Ok(stream)) = (s.try_clone(), s.try_clone(), s.try_clone()) else {
+        failed(&"cannot clone the socket");
+        return;
+    };
+    let est = match noise::respond(&mut super::DeadlineStream::new(hs, until.clone()), &sh.session, &sh.secret) {
         Ok(e) => e,
         Err(e) => {
             failed(&e);
             return;
         }
     };
-    let (Ok(ctl), Ok(stream)) = (s.try_clone(), s.try_clone()) else {
-        failed(&"cannot clone the socket");
-        return;
-    };
-    let (mut r, mut w) = match super::secure_halves(stream, est.transport) {
+    let (mut r, mut w) = match super::socket_closer(&stream).and_then(|closer| {
+        let rs = stream.try_clone()?;
+        Ok((
+            SecureReader::new(super::DeadlineStream::new(rs, until.clone()), est.transport.clone(), Some(closer.clone())),
+            SecureWriter::new(stream, est.transport, Some(closer)),
+        ))
+    }) {
         Ok(x) => x,
         Err(e) => {
             failed(&e);
@@ -385,11 +393,13 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
             return;
         }
     };
+    *until.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if ctl.set_read_timeout(None).and_then(|_| ctl.set_write_timeout(None)).is_err() {
         return;
     }
     let code = est.security_code;
-    log::info!("collab: join request from {peer} ({:?}, version {})", req.name, req.version);
+    // `{:?}` for both: a request's text never writes lines of its own into the log.
+    log::info!("collab: join request from {peer} ({:?}, version {:?})", req.name, req.version);
 
     let own = (ferrum_remote_proto::version::PROTOCOL_VERSION, ferrum_remote_proto::version::MIN_COMPATIBLE);
     if let Err(e) = ferrum_remote_proto::version::check(own, (req.proto, req.min_compat)) {
@@ -481,6 +491,7 @@ fn admit_one(sh: &Arc<Shared>, s: TcpStream, peer: SocketAddr, ip: IpAddr) {
         st.shown -= 1;
         if matches!(verdict, Verdict::Withdrawn) {
             sh.push(&mut st, HostEvent::JoinWithdrawn { ticket });
+            st.gate.withdrawn(ip);
         }
     }
     sh.show_more(&mut st);
@@ -528,7 +539,7 @@ fn finish_admission(
     peer: SocketAddr,
     security_code: u32,
     resumed: bool,
-    reader: SecureReader<TcpStream>,
+    reader: SecureReader<super::DeadlineStream>,
     writer: SecureWriter<TcpStream>,
 ) {
     let now = sh.now();

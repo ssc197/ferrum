@@ -57,12 +57,40 @@ pub(crate) fn socket_closer(s: &TcpStream) -> std::io::Result<record::Closer> {
     }))
 }
 
-/// The secure halves of an established TCP connection.
-pub(crate) fn secure_halves(
+/// The host's socket during admission: reads end at an absolute deadline (the handshake
+/// time"), not after each read's own timeout, so a peer that trickles a byte at a time
+/// (or empty records) cannot hold an admission slot past it. The deadline
+/// is cleared once the request has been read; then the socket blocks as any other.
+pub struct DeadlineStream {
     s: TcpStream,
-    transport: std::sync::Arc<snow::StatelessTransportState>,
-) -> std::io::Result<(record::SecureReader<TcpStream>, record::SecureWriter<TcpStream>)> {
-    let closer = socket_closer(&s)?;
-    let r = s.try_clone()?;
-    Ok((record::SecureReader::new(r, transport.clone(), Some(closer.clone())), record::SecureWriter::new(s, transport, Some(closer))))
+    until: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl DeadlineStream {
+    pub(crate) fn new(s: TcpStream, until: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>) -> DeadlineStream {
+        DeadlineStream { s, until }
+    }
+}
+
+impl std::io::Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let until = *self.until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = until {
+            let left = t.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake time is over"));
+            }
+            self.s.set_read_timeout(Some(left))?;
+        }
+        std::io::Read::read(&mut self.s, buf)
+    }
+}
+
+impl std::io::Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut self.s, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.s)
+    }
 }

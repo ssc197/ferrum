@@ -886,6 +886,31 @@ fn handshake_timeout_closes_a_silent_peer() {
     assert_eq!(Limits::default().handshake_timeout, Duration::from_secs(5));
 }
 
+/// The handshake time is one deadline, not a timeout per read: a peer that
+/// sends its preamble a byte at a time (each byte well inside the timeout) is closed when
+/// the deadline passes, and that counts as a failure.
+#[test]
+fn a_trickling_peer_is_closed_at_the_handshake_deadline() {
+    let h = host_with(Limits { handshake_timeout: Duration::from_millis(400), ..Limits::default() });
+    let mut s = TcpStream::connect(h.l.local_addr()).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let pre = noise::preamble(&h.session);
+    let trickle = std::thread::spawn(move || {
+        for b in pre {
+            if w.write_all(&[b]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+    let t = Instant::now();
+    assert_eq!(read_to_close(&mut s), Vec::<u8>::new());
+    let took = t.elapsed();
+    let _ = trickle.join();
+    assert!(took < Duration::from_millis(1500), "held for {took:?} (the preamble alone takes 3.9 s)");
+    assert_eq!(h.l.stats().handshake_failures, 1);
+}
+
 // ---------------------------------------------------------------------------------------
 // Security codes and a man in the middle.
 
