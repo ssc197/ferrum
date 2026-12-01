@@ -26,6 +26,7 @@
 
 pub mod agent;
 pub mod bootstrap;
+pub mod collab;
 pub mod conn;
 pub mod docs;
 pub mod finder;
@@ -38,6 +39,7 @@ pub mod term;
 pub mod tree;
 pub mod watch;
 
+pub use collab::CollabChannel;
 pub use agent::{ChildControl, ChildReader, ChildWriter, RemoteAgentHost, RemoteChild, RemoteProgram, SpawnRefused};
 pub use conn::{ConnEvent, ConnState, Connection, ServerInfo, SpawnSpec, wsl_args};
 pub use docs::{DiskStamp, DocEvent, RemoteDocs, RemoteResourceOp, ResourceApplied, SaveFailure, SaveGate};

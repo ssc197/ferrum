@@ -833,10 +833,12 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "ferrum-agent",
+ "ferrum-collab",
  "ferrum-gfx",
  "ferrum-lsp",
  "ferrum-platform",
  "ferrum-remote",
+ "ferrum-remote-proto",
  "ferrum-syntax",
  "ferrum-term",
  "ferrum-text",
@@ -875,11 +877,14 @@ dependencies = [
  "ferrum-remote",
  "ferrum-remote-proto",
  "ferrum-text",
+ "ferrum-workspace",
  "getrandom 0.3.4",
  "globset",
+ "ignore",
  "log",
  "snow",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

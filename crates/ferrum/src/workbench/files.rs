@@ -149,6 +149,11 @@ pub fn recovered_copies_detail(names: &[String]) -> String {
 impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
+        // `--join <link>`: an empty window joins the session in place.
+        if let Some(link) = self.start.join.take() {
+            crate::collab::guest::start_join(self, cx, &link);
+            return;
+        }
         if let Some(r) = self.start.remote.clone() {
             self.switch_host_now(cx, crate::host::ui::HostTarget::Remote(r.authority, r.folder));
             return;
@@ -231,6 +236,7 @@ impl Workbench {
                 return;
             }
             self.save_session();
+            crate::collab::window_closing(self);
             self.force_close_all(cx);
         }
         // Servers of the previous folder (or of loose files) never outlive a folder switch:
@@ -288,6 +294,8 @@ impl Workbench {
         if self.workspace.is_some() {
             self.save_session();
         }
+        // The session of this window ends with its folder.
+        crate::collab::window_closing(self);
         self.force_close_all(cx);
         crate::lsp::stop_all(self, "host switched");
         crate::agent::stop_all(self, "host switched");
@@ -299,6 +307,7 @@ impl Workbench {
         crate::host::shutdown(&mut self.host);
         self.docs.detach_remote("the window left the remote host");
         self.docs.remote_ident = None;
+        self.docs.collab = None;
         self.toasts.dismiss_key(crate::host::ui::TOAST_DISCONNECTED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_FAILED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_MNT);
@@ -361,13 +370,14 @@ impl Workbench {
         if let Some(ws) = self.workspace.as_mut() {
             ws.pending_expand = expanded.into_iter().map(crate::host::HostPath::Remote).collect();
         }
-        if let Some(key) = self.host.remote().map(|r| r.key_of(&root)) {
+        // A guest writes no recent-folder entry and no session.
+        if let Some(key) = self.host.remote().filter(|r| !r.is_collab()).map(|r| r.key_of(&root)) {
             self.store.state.add_recent_remote_folder(&key);
             self.store.save_in_background();
         }
         crate::host::request_settings(self);
         self.apply_settings(cx);
-        if !reopen {
+        if !reopen && !self.host.is_collab() {
             self.load_ui_state_workspace();
             self.restore_remote_session(cx);
         }
@@ -2640,6 +2650,8 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
     /// going on its own detached reaper thread. Returns how long it waited.
     pub fn shutdown_services(&mut self) -> Duration {
         let t0 = Instant::now();
+        // A collaboration session ends with the window (guests are told).
+        crate::collab::window_closing(self);
         // Never waits: the dialog thread is detached and its helper / window is closed.
         crate::dialogs::cancel_open(self);
         let terms = crate::terminal::take_terminals(self);
@@ -2746,6 +2758,9 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
 
     /// Persist open tabs / layout for the current workspace.
     pub fn save_session(&mut self) {
+        if self.host.is_collab() {
+            return;
+        }
         let folds_before = self.store.state.folds.clone();
         self.save_folds();
         if self.workspace.as_ref().is_some_and(|w| w.root.is_remote()) {

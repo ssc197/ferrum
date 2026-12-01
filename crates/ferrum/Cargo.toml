@@ -26,6 +26,9 @@ dirs = "7"
 ferrum-platform = { path = "../ferrum-platform" }
 ferrum-remote = { path = "../ferrum-remote" }
 ferrum-agent = { path = "../ferrum-agent" }
+# Collaboration: sessions, the gateway, the guest's transport.
+ferrum-collab = { path = "../ferrum-collab" }
+ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 
 [features]
 # Embed the static Linux `ferrum-server` (built by scripts/build-server.sh) so the Windows

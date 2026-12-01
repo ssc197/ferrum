@@ -3,7 +3,7 @@
 use crate::icons::{self, Icon};
 use crate::theme::UiTheme;
 use crate::workbench::Metrics;
-use ferrum_gfx::{Cx, FontId, Point, Rect, RectStyle, Scene};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, RectStyle, Scene};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +41,31 @@ pub struct Toast {
     /// A notice that sums up many per-item ones ("300 files have unsaved changes…"): kept
     /// in view while per-item notices come and go ([`Notifications::push_summary`]).
     pub summary: bool,
+    /// Drawn as a person's request card (a collaboration join
+    /// request). The message stays the accessible name and the dump-state text.
+    pub card: Option<Box<JoinCard>>,
+}
+
+/// The join request card's content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinCard {
+    /// "Ravi wants to join".
+    pub title: String,
+    pub initials: String,
+    /// The colour the participant will get.
+    pub color: Color,
+    /// "from 100.91.4.22 · Tailscale".
+    pub from: String,
+    /// "Security code — check it matches Ravi's".
+    pub code_label: String,
+    /// "482 917".
+    pub code: String,
+}
+
+/// The card's height (padding 18, a 36 px avatar row, the code block, the buttons; 14 px
+/// between rows).
+fn card_h(m: &Metrics) -> f32 {
+    m.px(18.0) + m.px(36.0) + m.px(14.0) + m.px(46.0) + m.px(14.0) + m.px(34.0) + m.px(18.0)
 }
 
 /// Where one toast is drawn / hit-tested (pure function of the toast set, the area and the
@@ -100,6 +125,7 @@ impl Notifications {
             actions: Vec::new(),
             sticky: false,
             summary: false,
+            card: None,
         });
         self.evict();
         self.next
@@ -156,6 +182,7 @@ impl Notifications {
             actions,
             sticky,
             summary,
+            card: None,
         });
         self.evict();
         self.next
@@ -257,6 +284,29 @@ impl Notifications {
         let mut y = area.bottom() - m.px(10.0);
         let mut out = Vec::new();
         for t in self.list.iter().rev() {
+            if t.card.is_some() {
+                // second, the last is a ghost button sized to its label).
+                let cw = m.px(400.0).min(area.w - m.px(20.0));
+                let h = card_h(m);
+                y -= h;
+                let r = Rect::new(area.right() - cw - m.px(10.0), y, cw, h);
+                let close = Rect::new(r.right() - m.px(30.0), r.y + m.px(8.0), m.px(22.0), m.px(22.0));
+                let by = r.bottom() - m.px(18.0) - m.px(34.0);
+                let inner = cw - m.px(36.0);
+                let n = t.actions.len();
+                let ghost = m.px(72.0);
+                let grow = if n > 1 { (inner - ghost - m.px(8.0) * (n as f32 - 1.0)) / (n as f32 - 1.0) } else { inner };
+                let mut bx = r.x + m.px(18.0);
+                let mut buttons = Vec::new();
+                for i in 0..n {
+                    let bw = if i + 1 == n && n > 1 { ghost } else { grow };
+                    buttons.push((Rect::new(bx, by, bw, m.px(34.0)), i));
+                    bx += bw + m.px(8.0);
+                }
+                out.push(ToastBox { id: t.id, rect: r, close, buttons });
+                y -= m.px(8.0);
+                continue;
+            }
             let h = m.px(46.0) + if t.actions.is_empty() { 0.0 } else { m.px(32.0) };
             y -= h;
             let r = Rect::new(area.right() - w - m.px(10.0), y, w, h);
@@ -283,6 +333,10 @@ impl Notifications {
         scene.push_layer();
         for b in &boxes {
             let Some(t) = self.list.iter().find(|t| t.id == b.id) else { continue };
+            if let Some(card) = &t.card {
+                paint_card(scene, cx, b, t, card, th, m);
+                continue;
+            }
             let r = b.rect;
             let h = m.px(46.0);
             scene.shadow_rounded(r.translate(Point::new(0.0, 2.0)), 4.0, m.px(10.0), th.shadow);
@@ -324,6 +378,49 @@ impl Notifications {
             }
         }
         scene.pop_layer();
+    }
+}
+
+/// The join request card: attention border, elevation 2, the avatar and the
+/// request, the security code block, the buttons (primary, secondary, ghost).
+fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, th: &UiTheme, m: &Metrics) {
+    let r = b.rect;
+    let pad = m.px(18.0);
+    scene.shadow_rounded(r.inset(m.px(4.0)).translate(Point::new(0.0, m.px(18.0))), 0.0, m.px(48.0), th.shadow);
+    scene.rect(r, RectStyle { fill: th.surface_raised, border_color: th.attention_border, border_width: 1.0, radius: m.px(14.0) });
+    let a = Rect::new(r.x + pad, r.y + pad, m.px(36.0), m.px(36.0));
+    crate::collab::ui::avatar(scene, cx, a, card.color, &card.initials, m.px(14.0));
+    let tx = a.right() + m.px(12.0);
+    let tw = b.close.x - tx - m.px(6.0);
+    let title = crate::view_kit::ellipsize(cx, &card.title, crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
+    scene.draw_text_line(&title, Point::new(tx, a.y), m.px(20.0));
+    let from = crate::view_kit::ellipsize(cx, &card.from, FontId::UI, m.px(12.0), tw, th.desc_fg);
+    scene.draw_text_line(&from, Point::new(tx, a.y + m.px(20.0)), m.px(16.0));
+    icons::draw(scene, Icon::Close, b.close.inset(m.px(5.0)), th.icon_subtle);
+    // The code block: radius 10, padding 10 12, the code right-aligned in the mono face.
+    let blk = Rect::new(r.x + pad, a.bottom() + m.px(14.0), r.w - pad * 2.0, m.px(46.0));
+    scene.fill_rounded(blk, m.px(10.0), th.editor_bg);
+    let code = cx.text().shape(&card.code, FontId::MONO, m.px(18.0), th.text_strong);
+    scene.draw_text_line(&code, Point::new(blk.right() - m.px(12.0) - code.width(), blk.y), blk.h);
+    let lw = blk.w - m.px(36.0) - code.width();
+    let label = crate::view_kit::ellipsize(cx, &card.code_label, FontId::UI, m.px(12.0), lw, th.desc_fg);
+    scene.draw_text_line(&label, Point::new(blk.x + m.px(12.0), blk.y), blk.h);
+    let n = b.buttons.len();
+    for (i, (br, ai)) in b.buttons.iter().enumerate() {
+        let Some(act) = t.actions.get(*ai) else { continue };
+        let (bg, fg) = if i == 0 {
+            (Some(th.button_bg), th.button_fg)
+        } else if i + 1 == n && n > 1 {
+            (None, th.desc_fg)
+        } else {
+            (Some(th.button_secondary_bg), th.button_secondary_fg)
+        };
+        if let Some(bg) = bg {
+            scene.fill_rounded(*br, m.px(8.0), bg);
+        }
+        let font = if i == 0 { crate::workbench::UI_MEDIUM } else { FontId::UI };
+        let l = cx.text().shape(&act.label, font, m.ui, fg);
+        scene.draw_text_line(&l, Point::new((br.x + (br.w - l.width()) * 0.5).round(), br.y), br.h);
     }
 }
 

@@ -14,6 +14,7 @@ pub mod keys;
 pub mod net;
 pub mod presence;
 pub mod sync;
+pub mod gateway;
 
 /// Called from background threads after they enqueue something (the same shape as
 /// `ferrum_remote::Waker`).

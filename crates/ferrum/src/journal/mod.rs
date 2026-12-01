@@ -933,7 +933,7 @@ impl Journal {
     /// A document finished loading (or is new): its journal will start from this text.
     pub fn loaded(&mut self, docs: &mut DocStore, id: DocId) {
         let Some(d) = docs.get_mut(id) else { return };
-        if d.is_virtual() || self.docs.get(&id).is_some_and(|j| j.seg.is_some()) {
+        if d.is_virtual() || d.collab || self.docs.get(&id).is_some_and(|j| j.seg.is_some()) {
             return; // (a restored document: its journal already runs)
         }
         // Everything up to here is the base (nothing to journal: drop the pull cursor's
@@ -996,7 +996,10 @@ impl Journal {
             }
             return true;
         };
-        if d.is_virtual() {
+        // Collaboration guest documents: the host's text is never persisted on the guest
+        //.
+        if d.is_virtual() || d.collab {
+            let _ = d.buffer.take_committed().count();
             return true;
         }
         if !cfg.enabled {
