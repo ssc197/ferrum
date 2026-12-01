@@ -1104,3 +1104,22 @@ fn throughput_100_mib() {
     eprintln!("100 MiB through the secure link in {took:?} ({:.0} MiB/s)", 100.0 / took.as_secs_f64());
     assert!(took < Duration::from_secs(30), "{took:?}");
 }
+
+/// An admitted link must outlive the handshake's timeout. A
+/// Windows socket handle keeps its own read timeout, so a timeout left on the handle the
+/// link reads from ended every session after 5 s idle ("os error 10060").
+#[test]
+fn an_admitted_link_outlives_the_handshake_timeout() {
+    let h = host_with(Limits { handshake_timeout: Duration::from_millis(300), ..Limits::default() });
+    let mut q = HostQ::new();
+    let (a, g) = admit_one(&h, &mut q, "Patient");
+    let echo = Echo::new();
+    let _hl = Link::start(a.reader, a.writer, echo.clone(), h.l.limits().link_options()).unwrap();
+    let pongs = Arc::new(Pongs { got: Mutex::new(Vec::new()), closed: Mutex::new(None) });
+    let gl = Link::start(g.reader, g.writer, pongs.clone(), LinkOptions::default()).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(gl.send(3, &Msg::Ping(m::Ping { id: 7, payload: ferrum_remote_proto::wire::Bytes(vec![1; 10]) })));
+    wait("a pong after the idle time", Duration::from_secs(10), || (pongs.got.lock().unwrap().len() == 1).then_some(()));
+    assert!(echo.reason().is_none(), "the host's link ended: {:?}", echo.reason());
+    gl.close("done");
+}
