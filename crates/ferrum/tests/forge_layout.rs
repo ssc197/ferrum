@@ -184,13 +184,13 @@ fn without_the_command_centre_the_title_text_is_shown() {
     let (code, out, st) = run_sized(&e, "640x600", "settle", None);
     assert_eq!(code, 0, "{out}");
     assert_eq!(st["titleBar"]["commandCenter"]["visible"], false, "{}", st["titleBar"]);
-    // between 220 and 420 it shrinks
+    // between 220 and 420 free it shrinks (Back / Forward keep their 54 px left of it)
     let (code, out, st) = run_sized(&e, "900x600", "settle", None);
     assert_eq!(code, 0, "{out}");
     let c = &st["titleBar"]["commandCenter"];
     assert_eq!(c["visible"], true, "{c}");
     let w = rect(&c["rect"])[2];
-    assert!((220.0..420.0).contains(&w), "{c}");
+    assert!((166.0..420.0).contains(&w), "{c}");
 }
 
 /// Back / Forward (VS Code's `workbench.action.navigateBack` / `navigateForward` buttons):

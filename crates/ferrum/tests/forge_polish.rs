@@ -272,7 +272,7 @@ fn back_and_forward_take_part_in_the_title_bar_focus_cycle() {
     assert_eq!(st["chromeFocus"]["item"], "back", "{}", st["chromeFocus"]);
     let ring = rect(&st["chromeFocus"]["ring"]);
     let b = rect(&st["titleBar"]["back"]["rect"]);
-    assert_eq!(ring, [b[0] - 2.0, b[1] - 2.0, b[2] + 4.0, b[3] + 4.0], "the ring is 2 px outside: {}", st["chromeFocus"]);
+    assert_eq!(ring, [b[0] - 4.0, b[1] - 4.0, b[2] + 8.0, b[3] + 8.0], "the ring is 2 px outside, 2 px wide: {}", st["chromeFocus"]);
     // Enter goes back (and leaves the title bar), as a click would
     let st = run(&e, &format!("{jump}\nkey f6\nkey f6\nkey left\nkey enter\nsettle"), None);
     assert_eq!(st["active"]["cursors"][0]["line"], 1, "{}", st["active"]);
