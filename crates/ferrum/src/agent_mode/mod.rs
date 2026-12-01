@@ -335,6 +335,12 @@ thread_local! {
 /// charges the time since the previous mark to its name.
 pub struct PhaseTimer(std::time::Instant);
 
+impl Default for PhaseTimer {
+    fn default() -> PhaseTimer {
+        PhaseTimer::new()
+    }
+}
+
 impl PhaseTimer {
     pub fn new() -> PhaseTimer {
         PhaseTimer(std::time::Instant::now())
