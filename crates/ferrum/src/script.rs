@@ -1525,6 +1525,7 @@ impl Workbench {
             })).collect::<Vec<_>>(),
             "chatBadge": crate::agent::attention_count(self),
         });
+        out["chromeFocus"] = crate::workbench::chrome_focus::dump(self);
         out["panelHeader"] = json!({
             "tabs": self.panel_paint.tabs.iter().map(|(r, t, a)| json!({ "title": t, "rect": rect_json(*r), "active": a, "weight": if *a { 600 } else { 400 } })).collect::<Vec<_>>(),
             "underline": self.panel_paint.underline.map(rect_json),

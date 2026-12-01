@@ -344,6 +344,7 @@ impl Workbench {
         // The left group starts at the side bar's left edge + 2 (EDGE + 2 without a side bar).
         let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
         self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
+        super::chrome_focus::paint_ring(self, scene);
 
         // ---- sash highlight
         let sash_hit = match self.drag {

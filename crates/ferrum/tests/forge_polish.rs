@@ -188,65 +188,85 @@ fn rust_is_rare_in_the_main_window() {
     }
 }
 
+/// F6 twice from the editor (status bar, then title bar): the command centre.
+const TO_TITLE: &str = "settle\nkey f6\nkey f6\nsettle";
+
 #[test]
 fn cycles_the_parts_and_the_command_centre_takes_enter() {
     let e = env(None);
-    // F6 from the editor: the title bar, on the command centre, with a focus ring
+    // The cycle: title bar → activity bar → side bar → editor → (panel,
+    // secondary side bar when shown) → status bar → title bar. From the editor: the status bar.
     let st = run(&e, "settle\nkey f6\nsettle", None);
+    assert_eq!(st["chromeFocus"]["part"], "statusBar", "{}", st["chromeFocus"]);
+    let ring = rect(&st["chromeFocus"]["ring"]);
+    assert!(ring[1] + ring[3] <= 900.0, "the status item's ring fits in the window: {ring:?}");
+    // then the title bar, on the command centre, with a focus ring
+    let st = run(&e, TO_TITLE, None);
     assert_eq!(st["chromeFocus"]["part"], "titleBar", "{}", st["chromeFocus"]);
     assert_eq!(st["chromeFocus"]["item"], "commandCenter", "{}", st["chromeFocus"]);
     assert!(st["chromeFocus"]["ring"].is_array(), "{}", st["chromeFocus"]);
     // Enter runs Quick Open (as a click would) and leaves the title bar
-    let st = run(&e, "settle\nkey f6\nsettle\nkey enter\nsettle", None);
-    assert!(!st["quick"].is_null(), "Quick Open is open: {}", st["quick"]);
+    let st = run(&e, &format!("{TO_TITLE}\nkey enter\nsettle"), None);
+    assert!(!st["quickInput"].is_null(), "Quick Open is open: {}", st["quickInput"]);
     assert!(st["chromeFocus"]["part"].is_null(), "{}", st["chromeFocus"]);
     // Space too
-    let st = run(&e, "settle\nkey f6\nsettle\nkey space\nsettle", None);
-    assert!(!st["quick"].is_null(), "Quick Open is open: {}", st["quick"]);
-    // Right moves along the title bar to the Chat button; Left from the command centre to
+    let st = run(&e, &format!("{TO_TITLE}\nkey space\nsettle"), None);
+    assert!(!st["quickInput"].is_null(), "Quick Open is open: {}", st["quickInput"]);
+    // Right moves along the title bar to the Share button; Left from the command centre to
     // the last menu title
-    let st = run(&e, "settle\nkey f6\nkey right\nsettle", None);
-    assert_eq!(st["chromeFocus"]["item"], "chat", "{}", st["chromeFocus"]);
-    let st = run(&e, "settle\nkey f6\nkey left\nsettle", None);
+    let st = run(&e, &format!("{TO_TITLE}\nkey right\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "share", "{}", st["chromeFocus"]);
+    let st = run(&e, &format!("{TO_TITLE}\nkey left\nsettle"), None);
     assert_eq!(st["chromeFocus"]["item"], "menu:Help", "{}", st["chromeFocus"]);
+    // typing does not reach the editor while the title bar has the focus
+    let st = run(&e, &format!("{TO_TITLE}\ntype zz\nsettle"), None);
+    assert!(!st["active"]["text"].to_string().contains("zz"), "{}", st["active"]);
     // Escape returns to the editor
-    let st = run(&e, "settle\nkey f6\nkey escape\nsettle", None);
+    let st = run(&e, &format!("{TO_TITLE}\nkey escape\nsettle"), None);
     assert!(st["chromeFocus"]["part"].is_null());
     assert_eq!(st["focus"], "editor");
-    // The cycle: title bar → activity bar → side bar → editor → status bar → title bar
-    let st = run(&e, "settle\nkey f6\nkey f6\nsettle", None);
+    // a click clears the keyboard focus (the ring is for the keyboard only)
+    let st = run(&e, &format!("{TO_TITLE}\nclick 700 400\nsettle"), None);
+    assert!(st["chromeFocus"]["part"].is_null());
+    // the rest of the cycle
+    let st = run(&e, &format!("{TO_TITLE}\nkey f6\nsettle"), None);
     assert_eq!(st["chromeFocus"]["part"], "activityBar", "{}", st["chromeFocus"]);
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey f6\nsettle", None);
+    let st = run(&e, &format!("{TO_TITLE}\nkey f6\nkey f6\nsettle"), None);
     assert!(st["chromeFocus"]["part"].is_null());
     assert_eq!(st["focus"], "sidebar");
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey f6\nkey f6\nsettle", None);
+    let st = run(&e, &format!("{TO_TITLE}\nkey f6\nkey f6\nkey f6\nsettle"), None);
     assert_eq!(st["focus"], "editor");
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey f6\nkey f6\nkey f6\nsettle", None);
-    assert_eq!(st["chromeFocus"]["part"], "statusBar", "{}", st["chromeFocus"]);
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey f6\nkey f6\nkey f6\nkey f6\nsettle", None);
-    assert_eq!(st["chromeFocus"]["part"], "titleBar", "{}", st["chromeFocus"]);
-    // Shift+F6 goes back: editor → side bar
+    assert!(st["chromeFocus"]["part"].is_null());
+    // Shift+F6 goes back: editor → side bar; status bar → editor
     let st = run(&e, "settle\nkey shift+f6\nsettle", None);
     assert_eq!(st["focus"], "sidebar");
-    // The activity bar: Down moves, Enter activates the view (Search)
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey down\nkey down\nsettle", None);
+    let st = run(&e, "settle\nkey f6\nkey shift+f6\nsettle", None);
+    assert!(st["chromeFocus"]["part"].is_null());
+    assert_eq!(st["focus"], "editor");
+    // The activity bar: Down moves, Enter activates the view
+    let st = run(&e, &format!("{TO_TITLE}\nkey f6\nkey down\nkey down\nsettle"), None);
     assert_eq!(st["chromeFocus"]["item"], "activity:2", "{}", st["chromeFocus"]);
-    let st = run(&e, "settle\nkey f6\nkey f6\nkey down\nkey down\nkey enter\nsettle", None);
+    let st = run(&e, &format!("{TO_TITLE}\nkey f6\nkey down\nkey down\nkey enter\nsettle"), None);
     let id = st["activityBar"]["buttons"][2]["id"].clone();
     assert_eq!(st["activityBar"]["buttons"][2]["active"], true, "{id} shown");
+    // with the panel shown it is a stop between the editor and the status bar (a fresh
+    // folder: the window state keeps the panel open for the next start)
+    let e = env(None);
+    let st = run(&e, "settle\ncmd workbench.action.output.toggleOutput\nsettle\ncmd workbench.action.focusFirstEditorGroup\nsettle\nkey f6\nsettle", None);
+    assert_eq!(st["focus"], "panel", "{}", st["chromeFocus"]);
 }
 
 #[test]
 fn the_title_bar_focus_ring_is_drawn_in_focus_border() {
     let e = env(None);
-    let st = run(&e, "settle\nkey f6\nsettle", None);
+    let st = run(&e, TO_TITLE, None);
     let ring = rect(&st["chromeFocus"]["ring"]);
     let cc = rect(&st["titleBar"]["commandCenter"]["rect"]);
     // 2 px outside the control
     assert_eq!((ring[0], ring[1], ring[2], ring[3]), (cc[0] - 4.0, cc[1] - 4.0, cc[2] + 8.0, cc[3] + 8.0));
     let (x, y) = (cc[0] + cc[2] / 2.0, cc[1] - 3.0);
     let shot = e.root.join("f.png");
-    run(&e, &format!("settle\nkey f6\nsettle\nassert-pixel {x} {y} #E07B4C"), Some(&shot));
+    run(&e, &format!("{TO_TITLE}\nassert-pixel {x} {y} #E07B4C"), Some(&shot));
 }
 
 #[test]
@@ -297,7 +317,7 @@ fn screenshots() {
         ("context-menu", "settle\nrclick 700 120\nsettle"),
         ("notification", "settle\ncmd workbench.test.notify {\"level\": \"warning\", \"message\": \"The language server for Rust stopped after it used more memory than ferrum.languageServer.memoryLimitMB allows. Ferrum restarts it the next time you open a Rust file, or you can restart it now.\", \"actions\": [\"Restart\", \"Settings\"]}\nsettle"),
         ("dialog", "settle\ncmd workbench.action.files.newUntitledFile\ntype draft\nsettle\ncmd workbench.action.closeActiveEditor\nsettle"),
-        ("title-focus", "settle\nkey f6\nsettle"),
+        ("title-focus", "settle\nkey f6\nkey f6\nsettle"),
     ];
     for (theme, slug) in [("Ferrum Forge", "forge"), ("Ferrum Light", "light"), ("Ferrum Oxide", "oxide"), ("Ferrum Dark", "dark")] {
         let e = env(Some(json!({ "workbench.colorTheme": theme })));

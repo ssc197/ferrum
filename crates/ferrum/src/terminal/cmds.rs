@@ -207,6 +207,8 @@ pub const DEFAULT_COMMANDS_TO_SKIP_SHELL: &[&str] = &[
     "workbench.actions.view.problems",
     "workbench.action.output.toggleOutput",
     "workbench.action.focusSideBar",
+    "workbench.action.focusNextPart",
+    "workbench.action.focusPreviousPart",
     "workbench.action.focusFirstEditorGroup",
     "workbench.action.focusSecondEditorGroup",
     "workbench.action.focusThirdEditorGroup",

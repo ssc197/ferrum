@@ -392,6 +392,10 @@ impl Workbench {
         if self.toasts.focused.is_some() && self.toast_key(ev, cx) {
             return;
         }
+        // 3c. The title bar, activity bar or status bar with the keyboard focus.
+        if self.chrome_focus.is_some() && super::chrome_focus::key(self, ev, cx) {
+            return;
+        }
         // 4. Keys.
         match ev {
             Event::KeyDown { key, mods, text, .. } => {
@@ -420,6 +424,9 @@ impl Workbench {
                     }
                     Resolution::Command(c, args) => {
                         self.chord.clear();
+                        if !matches!(c.as_str(), "workbench.action.focusNextPart" | "workbench.action.focusPreviousPart") {
+                            self.chrome_focus = None;
+                        }
                         self.run_command(cx, &c, &args);
                     }
                     Resolution::ChordFailed => {
@@ -802,7 +809,16 @@ impl Workbench {
         }
     }
 
+    /// The mouse path (keyboard activation of a chrome item clicks its centre).
+    pub(super) fn mouse_event(&mut self, ev: &Event, cx: &mut Cx) {
+        self.handle_mouse(ev, cx);
+    }
+
     fn handle_mouse(&mut self, ev: &Event, cx: &mut Cx) {
+        if matches!(ev, Event::MouseDown { .. }) {
+            // the focus ring is for keyboard focus only
+            self.chrome_focus = None;
+        }
         if crate::lsp::mouse_event(self, ev, cx) {
             return;
         }

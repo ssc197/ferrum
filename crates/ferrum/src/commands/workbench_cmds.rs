@@ -432,6 +432,10 @@ pub fn register(r: &mut CommandRegistry) {
             wb.focus_editor(cx);
         }
     }));
+    // F6 / Shift+F6: title bar, activity bar, side bar, editor, panel,
+    // secondary side bar, status bar.
+    r.register(c("workbench.action.focusNextPart", "Focus Next Part", "View", |wb, cx, _| crate::workbench::chrome_focus::cycle(wb, cx, true)));
+    r.register(c("workbench.action.focusPreviousPart", "Focus Previous Part", "View", |wb, cx, _| crate::workbench::chrome_focus::cycle(wb, cx, false)));
     r.register(c("workbench.action.togglePanel", "Toggle Panel Visibility", "View", |wb, cx, _| {
         wb.panel.visible = !wb.panel.visible;
         if wb.panel.visible {

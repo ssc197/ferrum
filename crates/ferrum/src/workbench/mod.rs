@@ -9,6 +9,7 @@ mod input;
 pub mod paint;
 pub mod views;
 pub mod breadcrumbs;
+pub mod chrome_focus;
 pub mod welcome;
 pub mod pane;
 

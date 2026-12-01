@@ -6,6 +6,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+shift+p", "workbench.action.showCommands", ""),
     ("f1", "workbench.action.showCommands", ""),
     ("ctrl+p", "workbench.action.quickOpen", ""),
+    ("f6", "workbench.action.focusNextPart", ""),
+    ("shift+f6", "workbench.action.focusPreviousPart", ""),
     ("ctrl+e", "workbench.action.quickOpen", ""),
     ("ctrl+g", "workbench.action.gotoLine", ""),
     ("ctrl+n", "workbench.action.files.newUntitledFile", ""),
