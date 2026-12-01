@@ -806,13 +806,17 @@ pub fn paint_editor(
                 let fw = t.width() + m.px(10.0);
                 let below = Some(l.vrow) == first_vrow;
                 let fy = if below { top + h } else { top - fh + m.px(2.0) };
-                let fr = Rect::new(x, fy, fw, fh);
+                // At the right edge of the text area the flag moves left to stay whole.
+                let fx = x.min((text.right() - fw).round()).max(text.x);
+                let fr = Rect::new(fx, fy, fw, fh);
                 let rad = m.px(4.0);
                 scene.fill_rounded(fr, rad, rc.color);
                 // Square where it meets the caret (radius 4 4 4 0; hanging below: 0 4 4 4).
-                let sq = if below { Rect::new(x, fy, rad, rad) } else { Rect::new(x, fy + fh - rad, rad, rad) };
-                scene.fill_rect(sq, rc.color);
-                scene.draw_text_line(&t, Point::new(x + m.px(5.0), fy), fh);
+                if fx == x {
+                    let sq = if below { Rect::new(x, fy, rad, rad) } else { Rect::new(x, fy + fh - rad, rad, rad) };
+                    scene.fill_rect(sq, rc.color);
+                }
+                scene.draw_text_line(&t, Point::new(fx + m.px(5.0), fy), fh);
             }
         }
     }

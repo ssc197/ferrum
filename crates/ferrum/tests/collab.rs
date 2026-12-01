@@ -1542,6 +1542,64 @@ fn agent_presence_in_session() {
     assert_eq!(r["path"], "/proj/notes.txt", "the guest sees where the agent is");
 }
 
+/// Screenshots of following (`FERRUM_COLLAB_SHOTS=<dir>`, ignored like `screenshots`): the guest
+/// following the host (follow bar, outline, the host's caret and name flag, tab dots, the
+/// avatar stack, the status item), the guest's Session view with Follow buttons, Follow to
+/// the Side, and the host with the guest's caret.
+#[test]
+#[ignore]
+fn follow_screenshots() {
+    let Some(dir) = std::env::var_os("FERRUM_COLLAB_SHOTS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ferrum_platform::paths::canonicalize(&dir).unwrap();
+    let e = env();
+    let long = long_file(&e);
+    let shot = |n: &str| format!("shot {}\n", dir.join(n).display());
+    let mut h = host_with(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{long}\", \"line\": 60}}\nwait-for 10000 /active/text contains \"line 060\"\nkey shift+end\n{}{}\
+             key down\nkey down\nkey end\nsettle\n{}{}cmd notifications.clearAll\ncmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 10000 /active/text contains \"a needle\"\n\
+             wait-for 30000 /collab/presence/remote/0/flag == true\nsettle\n{}cmd workbench.test.open {{\"path\": \"{long}\", \"line\": 60}}\nsettle\n{}{GUEST_GONE}",
+            mark("hostAt60"),
+            wait_mark("guestShot1"),
+            mark("hostMoved"),
+            wait_mark("guestInNotes"),
+            p(&e.ws.join("notes.txt")),
+            shot("m6-host-guest-caret.png"),
+            mark("hostShot"),
+        ),
+        Some(&dir.join("m6-host-final.png")),
+    );
+    let l = link(&e, &mut h);
+    let g = guest_with(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}{}wait-for 30000 /active/path contains \"long.rs\"\nwait-for 30000 /collab/presence/follow/inSync == true\ncmd notifications.clearAll\n\
+             wait-for 10000 /collab/presence/remote/0/flag == true\nsettle\n{}{}{}wait-for 10000 /collab/presence/remote/0/flag == true\nsettle\n{}\
+             cmd ferrum.collab.showParticipants\nsettle\n{}\
+             cmd ferrum.collab.stopFollowing\ncmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\nkey ctrl+end\ntype hello\n{}{}\
+             cmd ferrum.collab.followToSide {{\"participant\": 0}}\nwait-for 30000 /editorGroups/1/tabs contains \"long.rs\"\nwait-for 30000 /collab/presence/follow/inSync == true\nsettle\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            wait_mark("hostAt60"),
+            shot("m6-guest-following.png"),
+            mark("guestShot1"),
+            wait_mark("hostMoved"),
+            shot("m6-guest-flag-moved.png"),
+            shot("m6-guest-participants.png"),
+            mark("guestInNotes"),
+            wait_mark("hostShot"),
+            shot("m6-guest-follow-side.png"),
+        ),
+        Some(&dir.join("m6-guest-final.png")),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
 /// With both carets on screen and the guest following the
 /// host, nothing is sent, nothing wakes and nothing repaints while nobody does anything; the
 /// name-flag timer is not armed when idle.
