@@ -54,6 +54,9 @@ const MAX_OUTBOX: u64 = 32 << 20;
 const TURN_BUDGET: Duration = Duration::from_millis(4);
 /// A guest's Focus Participants requests acted on at most this often.
 const FOCUS_EVERY: Duration = Duration::from_secs(5);
+/// `Notice` code and text of a guest disconnected for a full outbox.
+pub const NOTICE_TOO_SLOW: u16 = 1;
+pub const TOO_SLOW_TEXT: &str = "The host disconnected you: your connection is too slow for this session.";
 pub const TOAST_JOIN: &str = "collab.join";
 pub const TOAST_STARTED: &str = "collab.started";
 
@@ -113,6 +116,8 @@ pub struct Guest {
     excluded_notice: Option<Instant>,
     /// Its last Focus Participants request that was acted on.
     focus_at: Option<Instant>,
+    /// Disconnected for a full outbox (being closed after its notice).
+    too_slow: bool,
 }
 
 /// About what a message costs in the outbox (exact for ops and snapshot data).
@@ -885,6 +890,7 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
             final_end: false,
             excluded_notice: None,
             focus_at: None,
+            too_slow: false,
         },
     );
     for sd in &mut h.docs {
@@ -1098,10 +1104,25 @@ fn check_outboxes(wb: &mut Workbench) {
     let max = h.outbox_max;
     for g in h.guests.values_mut() {
         let q = g.queued.load(Ordering::SeqCst);
-        if q > max && !g.gw.is_closed() {
+        if q > max && !g.gw.is_closed() && !g.too_slow {
             log::warn!("collab: {} disconnected: connection too slow ({q} bytes waiting)", g.name);
             if let Some(l) = &h.listener {
                 l.participant_left(g.id, false);
+            }
+            // The guest is told why: on its session channel, past the sender thread's
+            // queue, which may still have room while the documents channel is stuck.
+            // A short wait for it to leave, on a thread (the UI never waits).
+            let gw = g.gw.clone();
+            let spawned = std::thread::Builder::new().name("collab-too-slow".into()).spawn(move || {
+                let notice = Msg::Notice(msg::Notice { code: NOTICE_TOO_SLOW, text: TOO_SLOW_TEXT.into() });
+                if gw.send(CollabChannel::Session, &notice) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                gw.close("connection too slow");
+            });
+            if spawned.is_ok() {
+                g.too_slow = true;
+                continue;
             }
             g.gw.close("connection too slow");
         }

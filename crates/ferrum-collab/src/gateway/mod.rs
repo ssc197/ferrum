@@ -268,19 +268,25 @@ impl Gateway {
     /// Send on a collaboration channel (false: the guest has not opened it, or the link is
     /// gone). Never blocks.
     pub fn send(&self, ch: CollabChannel, m: &Msg) -> bool {
-        match lock(&self.sh.collab).get(&ch).copied() {
+        match self.chan_of(ch) {
             Some(id) => self.link.send(id, m),
             None => false,
         }
     }
 
     /// Like [`Gateway::send`], but waits while the channel's queue is full (worker threads
-    /// only: the snapshot streamer).
+    /// only: the snapshot streamer). The channel map is not held while it waits (it
+    /// was, and a guest that stopped reading froze every other call, the UI thread's too).
     pub fn send_blocking(&self, ch: CollabChannel, m: &Msg) -> bool {
-        match lock(&self.sh.collab).get(&ch).copied() {
+        match self.chan_of(ch) {
             Some(id) => self.link.send_blocking(id, m),
             None => false,
         }
+    }
+
+    /// The link channel of a collaboration channel (the lock ends here).
+    fn chan_of(&self, ch: CollabChannel) -> Option<u32> {
+        lock(&self.sh.collab).get(&ch).copied()
     }
 
     /// The app integrated a documents-channel message of `size` bytes: its credit goes back
@@ -291,7 +297,7 @@ impl Gateway {
         }
         // (Every size handed out was added: the subtraction cannot pass zero.)
         self.sh.pending.fetch_sub(size as u64, Ordering::SeqCst);
-        if let Some(id) = lock(&self.sh.collab).get(&ch).copied() {
+        if let Some(id) = self.chan_of(ch) {
             self.link.consumed(id, size);
         }
     }

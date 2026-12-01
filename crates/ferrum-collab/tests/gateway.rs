@@ -22,11 +22,15 @@ use std::time::{Duration, Instant};
 struct Inbox {
     msgs: Mutex<Vec<(u32, Msg)>>,
     cv: Condvar,
+    /// Grant no credit (a guest that stops reading).
+    stall: std::sync::atomic::AtomicBool,
 }
 
 impl Handler for Inbox {
     fn message(&self, link: &Link, chan: u32, msg: Msg, size: u32) {
-        link.consumed(chan, size);
+        if !self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+            link.consumed(chan, size);
+        }
         self.msgs.lock().unwrap().push((chan, msg));
         self.cv.notify_all();
     }
@@ -118,7 +122,7 @@ fn env() -> Env {
         w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }))
     .unwrap();
-    let inbox = Arc::new(Inbox { msgs: Mutex::new(Vec::new()), cv: Condvar::new() });
+    let inbox = Arc::new(Inbox { msgs: Mutex::new(Vec::new()), cv: Condvar::new(), stall: std::sync::atomic::AtomicBool::new(false) });
     let link = Link::start(c.try_clone().unwrap(), c.try_clone().unwrap(), inbox.clone(), LinkOptions::default()).unwrap();
     Env { _dir: dir, root, outside, gw, client: Client { link, inbox, sock: c }, woke }
 }
@@ -496,4 +500,34 @@ fn per_guest_service_bounds() {
     }
     e.client.send(79, m::OpenWatcher { debounce_ms: 50 });
     assert_eq!(e.client.channel_error(79).code, code::BUSY);
+}
+
+/// its documents channel leaves the host's sender thread waiting in `send_blocking`; that
+/// wait must not hold the gateway's channel map, or every other call (the UI thread's
+/// `consumed` and `send`, the link reader's handling of the guest's messages) waits too
+/// and the host's window freezes.
+#[test]
+fn a_stuck_documents_channel_blocks_nothing_else() {
+    let e = env();
+    e.client.send(21, m::OpenCollabSession {});
+    e.client.send(23, m::OpenCollabDocs {});
+    e.client.wait(21, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    e.client.wait(23, "Opened", |x| matches!(x, Msg::Opened(_)).then_some(()));
+    e.client.inbox.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    let chunk = Msg::DocSnap(m::DocSnap { doc: 1, generation: 1, data: "x".repeat(256 << 10) });
+    std::thread::scope(|s| {
+        let gw = &e.gw;
+        let stuck = s.spawn(move || {
+            // Until the window is full and the call waits (it ends when the link closes).
+            while gw.send_blocking(CollabChannel::Docs, &chunk) {}
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!stuck.is_finished(), "the documents channel is stuck");
+        let t = Instant::now();
+        assert!(e.gw.send(CollabChannel::Session, &Msg::Notice(m::Notice { code: 1, text: "still here".into() })));
+        e.gw.consumed(CollabChannel::Docs, 1);
+        assert!(e.gw.has(CollabChannel::Session));
+        assert!(t.elapsed() < Duration::from_millis(200), "blocked for {:?}", t.elapsed());
+        e.gw.close("done");
+    });
 }

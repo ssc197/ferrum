@@ -1368,9 +1368,16 @@ fn slow_guest_is_disconnected() {
     std::fs::create_dir_all(e.root.join("marks")).unwrap();
     std::fs::write(e.root.join("marks/stalled"), "true").unwrap();
     let hr = h.finish();
+    // The guest is told why (its session channel still has room while its documents
+    // channel is stuck), not only disconnected.
+    let notices: Vec<String> = raw.inbox.msgs.lock().unwrap().iter().filter_map(|(c, m)| match m {
+        ferrum_remote_proto::msg::Msg::Notice(n) if *c == RAW_SESSION => Some(n.text.clone()),
+        _ => None,
+    }).collect();
     drop(raw);
     check(&hr, "host");
     assert!(hr.err.contains("connection too slow"), "{}", tail(&hr.err));
+    assert!(notices.iter().any(|t| t.contains("connection is too slow")), "the guest was told: {notices:?}");
     eprintln!("slow guest: host typing p95 {} ms after the disconnect", hr.state["benchType"]["p95_ms"]);
     assert!(hr.state["benchType"]["p95_ms"].as_f64().unwrap() < 50.0, "{}", hr.state["benchType"]);
 }
@@ -2348,4 +2355,38 @@ fn a_links_ssh_destination_asks_before_signing_in() {
         assert!(interactive[0].contains(o), "{o}: {}", interactive[0]);
     }
     assert!(lines.iter().filter(|x| x.contains("[-W]")).all(|x| x.contains("[ForwardAgent=no]") && x.contains("[ForwardX11=no]")), "{lines:#?}");
+}
+
+/// left the counting to the app): a raw guest that sends host-to-guest messages on its
+/// collaboration channels is disconnected at the eighth ("protocol error"), and its resume
+/// token is revoked: coming back needs a new approval.
+#[test]
+fn eight_invalid_messages_disconnect() {
+    let e = env();
+    let mut h = host(
+        &e,
+        "wait-for 30000 /collab/pending/0/name == \"Noisy\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+         wait-for 30000 /collab/participants <= 1\nwait-for 30000 /collab/pending/0/name == \"Noisy\"\ncmd ferrum.collab.reject\nwait-for 10000 /collab/events/rejected >= 1\nassert-state /collab/events/rejoined 0\nwait 300\n",
+    );
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Noisy");
+    let token = raw.resume;
+    use ferrum_remote_proto::msg as m;
+    for i in 0..7u64 {
+        raw.link.send_blocking(RAW_DOCS, &m::DocSaveDone { id: i, ok: true, message: String::new() }.into());
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!raw.link.is_closed(), "seven are tolerated");
+    raw.link.send_blocking(RAW_SESSION, &m::Roster { you: 1, host_name: "x".into(), folder_name: "x".into(), read_only_session: false, participants: vec![] }.into());
+    let t = Instant::now();
+    while !raw.link.is_closed() {
+        assert!(t.elapsed() < Duration::from_secs(20), "not disconnected at the eighth");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(raw);
+    let again = raw_dial(&l, "Noisy", Some(token));
+    let hr = h.finish();
+    check(&hr, "host");
+    assert!(hr.err.contains("protocol error") || hr.err.contains("8 of 8"), "{}", tail(&hr.err));
+    assert!(again.err().is_some_and(|e| e.contains("did not accept")), "the token was revoked: the host was asked again");
 }
