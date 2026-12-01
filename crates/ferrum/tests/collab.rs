@@ -374,7 +374,7 @@ fn join_browse_and_watch() {
              cmd ferrum.collab.test.mark {{\"guestSawHost\": true}}\n\
              wait-for 120000 /active/text contains \"agent was here\"\n\
              type x\nwait-for 5000 /notifications contains \"Cannot edit in a read-only collaboration session.\"\n\
-             key ctrl+shift+h\ntype needle\nwait-state 10000 /sidebarViews/1/state/status \"done\"\n\
+             key ctrl+shift+h\nwait-for 5000 /notifications contains \"Replace in files is only available to the host.\"\ncmd workbench.action.chat.open\nwait-for 5000 /notifications contains \"Agents run on the host.\"\ncmd workbench.action.editor.changeEOL\nwait-for 5000 /notifications contains \"Only the host can change this.\"\nkey ctrl+shift+f\ntype needle\nwait-state 10000 /sidebarViews/1/state/status \"done\"\n\
              dump-state {}\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             e.root.join("guest-mid.json").display()
         ),
@@ -2118,7 +2118,7 @@ fn share_remote_folder(kind: HostKind) {
             "{JOINED}cmd workbench.action.quickOpen\ntype notes\nwait-for 20000 /quickInput/items contains \"notes.txt\"\nkey enter\n\
              wait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /active/text contains \"HOSTTYPED\"\nwait-for 20000 /active/readOnly == null\n\
              key ctrl+end\ntype GUESTTYPED\nwait-for 10000 /active/dirty == true\nkey ctrl+s\n{}wait-for 20000 /active/dirty == false\n\
-             key ctrl+shift+h\ntype needle\nwait-state 20000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n\
+             key ctrl+shift+f\ntype needle\nwait-state 20000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n\
              cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             wait_mark("hostSaved"),
             gmid.display(),
@@ -2218,7 +2218,7 @@ fn host_remote_killed_mid_session() {
         &l,
         &format!(
             "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\n{}{}\
-             wait-for 30000 /active/text contains \"WHILEDOWN\"\nkey ctrl+shift+h\ntype needle\nwait-for 20000 /sidebarViews/1/state/summary contains \"not connected\"\ndump-state {}\n{}{}\
+             wait-for 30000 /active/text contains \"WHILEDOWN\"\nkey ctrl+shift+f\ntype needle\nwait-for 20000 /sidebarViews/1/state/summary contains \"not connected\"\ndump-state {}\n{}{}\
              key escape\ncmd workbench.action.findInFiles\nkey ctrl+a\ntype needle2\nkey ctrl+a\ntype needle\nwait-state 30000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n{}\
              cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             mark("guestOpened"),
@@ -2456,6 +2456,32 @@ fn remote_host_agent_turn_reaches_the_guest() {
             mark("guestOpened")
         ),
     );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
+/// One row per
+/// participant with its colour and where it is; a click on a row follows that participant;
+/// the host's right click offers Follow, the role and Remove, and they act.
+#[test]
+fn session_details_view() {
+    let e = env();
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}{}cmd ferrum.collab.showParticipants\nsettle\nwait-for 10000 /sessionView/rows >= 2\n\
+             click-at /sessionView/rowRects/1/rect\nwait-for 10000 /collab/presence/follow/name == \"Guest\"\ncmd ferrum.collab.stopFollowing\n\
+             rclick-at /sessionView/rowRects/1/rect\nwait-for 5000 /contextMenu contains \"Make Read-Only\"\nassert-state /contextMenu [\"Follow\", \"Make Read-Only\", \"Remove\"]\nkey escape\n\
+             cmd ferrum.collab.makeReadOnly {{\"participant\": 1}}\nwait-for 10000 /collab/participants/1/role == \"readOnly\"\n\
+             rclick-at /sessionView/rowRects/1/rect\nwait-for 5000 /contextMenu contains \"Make Read-Write\"\nkey escape\n{}{GUEST_GONE}",
+            wait_mark("guestJoined"),
+            mark("hostDone")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(&e, &l, &format!("{JOINED}{}{}cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"", mark("guestJoined"), wait_mark("hostDone")));
     let gr = g.finish();
     let hr = h.finish();
     check(&gr, "guest");

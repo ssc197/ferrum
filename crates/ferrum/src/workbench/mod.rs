@@ -1223,6 +1223,13 @@ impl Workbench {
             log::warn!("refused externally requested command {id}");
             return false;
         }
+        if self.collab.guest.is_some()
+            && let Some(why) = crate::collab::guest_refusal(id)
+        {
+            self.notify(Level::Info, why);
+            // (Handled: refused with its message.)
+            return true;
+        }
         let Some(c) = self.commands.get(id) else {
             log::warn!("command not found: {id}");
             self.notify(Level::Warning, &format!("command '{id}' not found"));

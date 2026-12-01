@@ -69,6 +69,16 @@ pub fn setting(wb: &Workbench, key: &str) -> Value {
     ferrum_workspace::settings::lookup(wb.settings.user_layer(), key).unwrap_or(Value::Null)
 }
 
+/// (Save As, Revert and the explorer's file operations refuse where they run).
+pub fn guest_refusal(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "workbench.action.editor.changeEOL" | "workbench.action.editor.changeEncoding" | "workbench.action.editor.reopenWithEncoding" => "Only the host can change this.",
+        "workbench.action.replaceInFiles" => "Replace in files is only available to the host.",
+        _ if id.starts_with("workbench.action.chat.") || id.starts_with("ferrum.agent.") => "Agents run on the host. You can watch what they do.",
+        _ => return None,
+    })
+}
+
 /// The name the other participants see: `ferrum.collab.userName`, else git's `user.name`
 /// (from `~/.gitconfig`), else the OS user name.
 pub fn user_name(wb: &Workbench) -> String {
