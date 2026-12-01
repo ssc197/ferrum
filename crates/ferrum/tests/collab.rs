@@ -437,7 +437,7 @@ fn excluded_and_escaping_paths() {
     }
 
     let e = env();
-    let mut h = host(&e, "wait-for 30000 /collab/pending/0/name == \"Raw\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\nwait-for 60000 /collab/events/refusedPaths >= 4\nwait 500\n");
+    let mut h = host(&e, "wait-for 30000 /collab/pending/0/name == \"Raw\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\nwait-for 60000 /collab/events/refusedPaths >= 4\nwait 500\n");
     let l = link(&e, &mut h);
     let inv = Invite::parse(&l).unwrap();
     let addrs = vec![std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), inv.port)];
