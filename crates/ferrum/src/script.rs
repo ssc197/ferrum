@@ -1310,6 +1310,7 @@ impl Workbench {
                 "undoNode": b.current_undo_node().0,
                 "undoBranches": b.undo_branches().iter().map(|br| json!({ "node": br.node.0, "preview": br.preview, "marked": br.marked })).collect::<Vec<_>>(),
                 "loaded": d.is_ready(),
+                "hl": { "live": d.syntax.is_some(), "parked": d.syntax_parked, "lines": d.highlighted_lines() },
                 "cursors": cursors,
                 "selections": selections,
                 "scrollTop": v.scroll.value(),

@@ -303,6 +303,7 @@ pub fn services(wb: &mut Workbench) -> Value {
         "lspServers": crate::lsp::server_count(wb),
         "syntax": wb.docs.syntax_enabled(),
         "syntaxThreads": wb.docs.syntax_handles(),
+        "syntaxParked": wb.docs.syntax_parked(),
         "journalScan": wb.am.journal_scanned,
         "workspaceSettings": settings_layer,
         "terminals": terminals,
@@ -340,6 +341,13 @@ pub fn dump_process(wb: &Workbench) -> Value {
             .unwrap_or(0);
         json!({
             "rssKb": field("VmRSS:"),
+            // memory breakdown (the memory investigation): peak, heap/stack vs mapped files
+            // (binary, fonts) vs shared memory, and the address space reserved
+            "hwmKb": field("VmHWM:"),
+            "rssAnonKb": field("RssAnon:"),
+            "rssFileKb": field("RssFile:"),
+            "rssShmemKb": field("RssShmem:"),
+            "vmSizeKb": field("VmSize:"),
             "threads": names.len(),
             "threadNames": names,
             "children": children(),

@@ -103,6 +103,9 @@ pub struct Document {
     pub buffer: Buffer,
     pub language: &'static Language,
     pub syntax: Option<SyntaxHandle>,
+    /// The syntax handle was released while the document was not shown (its tree and
+    /// thread freed, [`DocStore::park_syntax`]); painting the document brings it back.
+    pub syntax_parked: bool,
     pub load: LoadState,
     /// Why the document is read-only, if it is.
     pub read_only: Option<String>,
@@ -265,6 +268,11 @@ impl Document {
     /// Generation of the highlight cache (changes when a new parse replaced the spans).
     pub fn hl_generation(&self) -> u64 {
         self.hl.generation
+    }
+
+    /// Cached lines that have at least one highlight span (tests).
+    pub fn highlighted_lines(&self) -> usize {
+        self.hl.lines.values().filter(|s| !s.is_empty()).count()
     }
 
     /// Cached highlight spans for `row`.
@@ -1037,6 +1045,7 @@ impl DocStore {
                 buffer,
                 language,
                 syntax: None,
+                syntax_parked: false,
                 load,
                 read_only: None,
                 untitled: None,
@@ -1634,6 +1643,7 @@ impl DocStore {
         d.language = lang;
         d.edit_config = edit_config(lang);
         d.hl = HighlightCache::default();
+        d.syntax_parked = false;
         if d.large || !lang.has_grammar() || !enabled {
             d.syntax = None;
             return;
@@ -1666,9 +1676,43 @@ impl DocStore {
         } else {
             for d in self.docs.values_mut() {
                 d.syntax = None;
+                d.syntax_parked = false;
                 d.hl = HighlightCache::default();
             }
         }
+    }
+
+    /// Release the syntax handle (tree, parser thread) of every document `keep` rejects: a
+    /// tree costs ~40x its text (tree-sitter keeps ~120 B per node), and only the shown
+    /// rows of a shown document are ever highlighted from it. The cached spans stay and
+    /// paint until the document is shown again and reparsed ([`DocStore::unpark_syntax`]).
+    pub fn park_syntax(&mut self, keep: impl Fn(DocId) -> bool) {
+        for d in self.docs.values_mut() {
+            if d.syntax.is_some() && !keep(d.id) {
+                d.syntax = None;
+                d.syntax_parked = true;
+                // the next tree's spans replace the cache once it matches the text
+                d.hl.generation = u64::MAX;
+            }
+        }
+    }
+
+    /// Parse a parked document again (it is shown); its cached spans paint meanwhile.
+    pub fn unpark_syntax(&mut self, id: DocId) {
+        let (waker, enabled) = (self.waker.clone(), self.syntax_enabled);
+        let Some(d) = self.docs.get_mut(&id) else { return };
+        if !d.syntax_parked {
+            return;
+        }
+        d.syntax_parked = false;
+        if enabled && !d.large && d.language.has_grammar() {
+            d.syntax = Some(SyntaxHandle::spawn(d.language, d.buffer.rope().clone(), d.buffer.version(), waker));
+        }
+    }
+
+    /// Parked documents (dump-state `/agentMode/services`).
+    pub fn syntax_parked(&self) -> usize {
+        self.docs.values().filter(|d| d.syntax_parked).count()
     }
 
     /// Documents with a live syntax handle (dump-state `/agentMode/services`).

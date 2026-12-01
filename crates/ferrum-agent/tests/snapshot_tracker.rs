@@ -47,7 +47,7 @@ fn kinds(root: &Path, d: &[Diff]) -> BTreeSet<(String, Change, bool)> {
 
 /// The entries without the directories' own times (they change with their entries; the
 /// comparison ignores them too).
-fn files_of(m: &Manifest) -> BTreeSet<(PathBuf, u64, i128, i128, u64, u32, char)> {
+fn files_of(m: &Manifest) -> BTreeSet<(PathBuf, u64, i64, i64, u64, u32, char)> {
     m.entries.iter().map(|(p, s)| if s.kind == 'd' { (p.clone(), 0, 0, 0, s.ino, s.mode, 'd') } else { (p.clone(), s.len, s.mtime_ns, s.ctime_ns, s.ino, s.mode, s.kind) }).collect()
 }
 

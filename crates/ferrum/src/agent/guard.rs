@@ -1146,8 +1146,21 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
                 (None, None)
             }
         };
+        let before = match &job {
+            Job::After(c, t) => wb.agent.scans.before.remove(&(c.clone(), *t)),
+            Job::Before => None,
+        };
+        let had_before = before.is_some();
+        if before.as_ref().is_some_and(|b| b.local.is_some()) {
+            // The turn's before-snapshot (a whole folder's entries, tens of MB on a large
+            // folder) is freed off the UI thread and its pages given back.
+            let _ = std::thread::Builder::new().name("ferrum-agent-free".into()).spawn(move || {
+                drop(before);
+                ferrum_platform::process::trim_heap();
+            });
+        }
         if let Job::After(c, t) = job
-            && wb.agent.scans.before.remove(&(c.clone(), t)).is_some()
+            && had_before
             && let Some(d) = diff
         {
             wb.agent.scans.results.insert((c, t), d);
