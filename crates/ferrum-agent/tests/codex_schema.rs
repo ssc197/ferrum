@@ -165,6 +165,7 @@ fn every_request_the_bridge_sends_is_schema_valid() {
                 "turn/start" => "TurnStartParams.json",
                 "turn/interrupt" => "TurnInterruptParams.json",
                 "skills/list" => "SkillsListParams.json",
+                "model/list" => "ModelListParams.json",
                 "initialized" => continue, // a notification without params
                 other => panic!("an unchecked method: {other}"),
             };

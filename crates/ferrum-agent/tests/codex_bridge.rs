@@ -642,3 +642,32 @@ fn slash_review_never_runs_under_a_looser_policy_than_the_mode() {
     h.turn_end();
     assert!(native_log(&h).iter().any(|v| v["method"] == "review/start"));
 }
+
+/// `/model` for Codex: the bridge offers Codex's models (`model/list`, hidden ones left out)
+/// as the session's model option; a choice is sent with the next `turn/start` (`model`),
+/// an unknown value is refused.
+#[test]
+fn slash_model_codex_models_are_a_config_option_applied_from_the_next_turn() {
+    let mut h = start(json!({"models": [
+        {"id": "gpt-test", "model": "gpt-test", "displayName": "GPT Test", "description": "d", "hidden": false, "isDefault": true},
+        {"id": "gpt-mini", "model": "gpt-mini", "displayName": "GPT Mini", "description": "d", "hidden": false, "isDefault": false},
+        {"id": "internal", "model": "internal", "displayName": "Hidden", "description": "d", "hidden": true, "isDefault": false}
+    ], "turns": [[{"text": "a"}], [{"text": "b"}]]}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "1").unwrap();
+    h.turn_end();
+    let opt = h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "model").cloned().expect("a model option");
+    let vals: Vec<&str> = opt.values.iter().map(|(v, _)| v.as_str()).collect();
+    assert_eq!(vals, ["gpt-test", "gpt-mini"]);
+    assert_eq!(opt.current.as_deref(), Some("gpt-test"));
+    h.rt.set_config_option(&sid, "model", "gpt-mini");
+    h.rt.prompt(&sid, "2").unwrap();
+    h.turn_end();
+    let turns: Vec<Value> = native_log(&h).into_iter().filter(|v| v["method"] == "turn/start").collect();
+    assert!(turns[0]["params"].get("model").is_none(), "no model until one is chosen");
+    assert_eq!(turns[1]["params"]["model"], "gpt-mini");
+    assert_eq!(h.rt.session(&sid).unwrap().config_options.iter().find(|o| o.id == "model").and_then(|o| o.current.clone()).as_deref(), Some("gpt-mini"));
+    h.rt.set_config_option(&sid, "model", "internal");
+    let n = h.until("refused", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::Notice(_)));
+    assert!(matches!(n, RuntimeEvent::Notice(_)));
+}

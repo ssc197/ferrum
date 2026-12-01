@@ -156,6 +156,8 @@ enum NativePending {
     Usage { acp_id: Value },
     /// The session's skills (`skills/list`), reported as its slash commands.
     Skills { session: String },
+    /// Codex's models (`model/list`): the session's model option (`/model`).
+    Models { session: String },
     /// `/compact` (`thread/compact/start`) and `/review` (`review/start`): the turn they run.
     CommandTurn { session: String, method: &'static str },
     /// `_ferrum/history` (chat history): `op` list / read / delete for `folder`.
@@ -224,6 +226,12 @@ struct Session {
     /// A `/...` prompt that came before the skills were known: (id, params), sent when
     /// they are.
     held: Option<(Value, Value)>,
+    /// Codex's models (`model/list`, not hidden): (id, display name).
+    models: Vec<(String, String)>,
+    /// The thread's model (`thread/start` answer), then the user's choice.
+    model: Option<String>,
+    /// The user chose `model`: it goes with every `turn/start` from now on.
+    model_chosen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +466,21 @@ impl CodexBridge {
             }
             "session/prompt" => self.prompt(id, &params),
             crate::slash::COMMAND_METHOD => self.command(id, &params),
+            // `/model` and the model picker: Codex's models (`model/list`); the choice goes
+            // with the next `turn/start`
+            "session/set_config_option" => {
+                let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                let Some(s) = self.sessions.get_mut(sid) else {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::RESOURCE_NOT_FOUND, "unknown session"))];
+                };
+                let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+                if params.get("configId").and_then(Value::as_str) != Some("model") || !s.models.iter().any(|m| m.0 == value) {
+                    return vec![BridgeOut::ToClient(error_response(&id, codes::INVALID_PARAMS, "Codex does not offer that model"))];
+                }
+                s.model = Some(value.to_string());
+                s.model_chosen = true;
+                vec![BridgeOut::ToClient(response(&id, json!({ "configOptions": model_options(s) })))]
+            }
             crate::bridge::STEER_METHOD => self.steer(id, &params),
             _ => vec![BridgeOut::ToClient(error_response(&id, codes::METHOD_NOT_FOUND, &format!("not supported by the Codex bridge: {method}")))],
         }
@@ -558,12 +581,15 @@ impl CodexBridge {
                     v.extend(input.drain(1..));
                     input = v;
                 }
-                let p = json!({
+                let mut p = json!({
                     "threadId": sid,
                     "input": input,
                     "approvalPolicy": mode.approval_policy(),
                     "sandboxPolicy": mode.sandbox_policy(),
                 });
+                if let Some(m) = s.model.as_ref().filter(|_| s.model_chosen) {
+                    p["model"] = json!(m);
+                }
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.applied = mode;
                 }
@@ -805,9 +831,10 @@ impl CodexBridge {
                         }
                         let tid = tid.to_string();
                         let skills_cwd = cwd.to_string_lossy().to_string();
+                        let thread_model = r.get("model").and_then(Value::as_str).filter(|m| !m.is_empty() && m.len() <= 200).map(str::to_string);
                         self.sessions.insert(
                             tid.clone(),
-                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None },
+                            Session { cwd, mode: Mode::Ask, next_mode: None, turn: None, noted: HashSet::new(), applied: Mode::Ask, project_skills, skills: Vec::new(), skills_known: false, held: None, models: Vec::new(), model: thread_model, model_chosen: false },
                         );
                         let modes: Vec<Value> = MODES.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "description": m.description() })).collect();
                         out.push(BridgeOut::ToClient(response(
@@ -819,6 +846,7 @@ impl CodexBridge {
                         }
                         // its skills are the chat's `/` commands (no model call)
                         out.push(self.native_request("skills/list", json!({ "cwds": [skills_cwd] }), NativePending::Skills { session: tid.clone() }));
+                        out.push(self.native_request("model/list", json!({}), NativePending::Models { session: tid.clone() }));
                     }
                     None => out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, "Codex answered thread/start without the thread id"))),
                 },
@@ -846,6 +874,36 @@ impl CodexBridge {
                     out.extend(self.prompt(id, &params));
                 }
             }
+            NativePending::Models { session } => match result {
+                Ok(r) => {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        s.models = r
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .take(100)
+                                    .filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true))
+                                    .filter_map(|m| {
+                                        let id = m.get("model").or_else(|| m.get("id")).and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 200)?;
+                                        Some((id.to_string(), short(m.get("displayName").and_then(Value::as_str).unwrap_or(id), 200)))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if s.model.as_ref().is_none_or(|m| !s.models.iter().any(|x| x.0 == *m))
+                            && let Some(d) = r.get("data").and_then(Value::as_array).and_then(|a| a.iter().find(|m| m.get("isDefault").and_then(Value::as_bool) == Some(true)))
+                            && let Some(id) = d.get("model").or_else(|| d.get("id")).and_then(Value::as_str)
+                            && s.models.iter().any(|x| x.0 == id)
+                        {
+                            s.model = Some(id.to_string());
+                        }
+                        let opts = model_options(s);
+                        out.push(BridgeOut::ToClient(session_update(&session, json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))));
+                    }
+                }
+                Err(e) => log::debug!("codex: model/list failed: {}", err_msg(&e)),
+            },
             NativePending::CommandTurn { session, method } => match result {
                 Ok(r) => {
                     let tid = r.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str).map(str::to_string);
@@ -2018,4 +2076,13 @@ mod tests;
 /// `session/new` / `session/resume` `_meta.ferrum.projectSkills` (the app's folder switch).
 fn project_skills_of(params: &Value) -> bool {
     params.pointer("/_meta/ferrum/projectSkills").and_then(Value::as_bool) == Some(true)
+}
+
+/// The session's model option (ACP `configOptions`), empty while Codex listed none.
+fn model_options(s: &Session) -> Value {
+    if s.models.is_empty() {
+        return json!([]);
+    }
+    let opts: Vec<Value> = s.models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect();
+    json!([{ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": s.model.clone().unwrap_or_default(), "options": opts }])
 }

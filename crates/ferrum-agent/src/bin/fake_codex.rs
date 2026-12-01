@@ -318,6 +318,11 @@ pub fn main() {
                     "credits": { "hasCredits": false, "unlimited": false, "balance": null }, "planType": "plus" }, "rateLimitsByLimitId": null }));
                 f.send(&json!({ "id": id, "result": r }));
             }
+            // `/model`: the script's `"models"` (Model rows of ModelListResponse)
+            "model/list" => {
+                let data = script.get("models").cloned().unwrap_or(json!([]));
+                f.send(&json!({ "id": id, "result": { "data": data, "nextCursor": null } }));
+            }
             // the session's commands: the script's `"skills"` (SkillMetadata rows)
             "skills/list" => {
                 let cwd = m.pointer("/params/cwds/0").cloned().unwrap_or(Value::Null);
