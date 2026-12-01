@@ -260,19 +260,5 @@ fn worker(
         std::thread::sleep(Duration::from_millis(2));
     }
     drop(shared);
-    trim_heap();
-}
-
-/// Return free heap pages of every malloc arena to the OS (glibc; a no-op elsewhere).
-fn trim_heap() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
-        }
-        // SAFETY: glibc's malloc_trim takes no pointers and may be called from any thread.
-        unsafe {
-            malloc_trim(0);
-        }
-    }
+    ferrum_platform::process::trim_heap();
 }

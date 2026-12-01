@@ -36,6 +36,23 @@ pub fn thread_cpu_ns() -> Option<u64> {
     }
 }
 
+/// Return the free pages of every malloc arena to the OS (glibc; a no-op elsewhere).
+/// glibc shrinks a thread's arena only from its top, so memory freed in bulk (a dropped
+/// syntax tree, a folder snapshot) otherwise stays resident. Costs a few ms on a large heap:
+/// call it off the UI thread, after a bulk free.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        // SAFETY: glibc's malloc_trim takes no pointers and may be called from any thread.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 /// Spawn-time hardening (see the module docs).
 pub fn harden(cmd: &mut Command) {
     #[cfg(windows)]
