@@ -407,3 +407,23 @@ fn journal_of_a_shared_buffer_recovers_its_text() {
     assert_eq!(r.status, RecoveryStatus::Exact, "{:?}", r.status);
     assert_eq!(r.text.as_deref(), Some(t.as_str()));
 }
+
+/// 4 MiB in the log itself, so every replica's graph has the same run boundaries as the
+/// wire ops (no op of another replica can then name a unit inside a split run), and the
+/// guest integrates them with an undo that still removes the whole paste.
+#[test]
+fn a_big_paste_in_a_shared_buffer_is_sealed_at_4_mib() {
+    let mut h = shared_host();
+    let mut g = guest_from(&mut h);
+    let paste: String = "é123456789".repeat((9 << 20) / 11);
+    let end = g.len_bytes();
+    g.edit(&[(end..end, paste.clone())]);
+    let ops = g.collab_take_local();
+    assert_eq!(ops.len(), 3, "{:?}", ops.iter().map(|o| o.text().len()).collect::<Vec<_>>());
+    assert!(ops.iter().all(|o| o.text().len() <= 4 << 20));
+    assert_eq!(ops.iter().map(|o| o.text().len()).sum::<usize>(), paste.len());
+    h.apply_remote(&ops).unwrap();
+    assert_eq!(h.text(), g.text());
+    g.undo();
+    assert_eq!(g.text(), BASE);
+}

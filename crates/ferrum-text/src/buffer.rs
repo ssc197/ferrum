@@ -24,6 +24,9 @@ use crate::oplog::{
 use crate::save::{SaveError, SaveOptions};
 use crate::selection::SelectionSet;
 
+/// Largest local run of a shared buffer (bytes of text): the largest wire op.
+const COLLAB_RUN_MAX: usize = 4 << 20;
+
 /// A position as (row, byte column). Both zero based.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Point {
@@ -1314,6 +1317,25 @@ impl Buffer {
             let n = text.chars().count() as u64;
             self.rope.insert(cs as usize, text);
             match log {
+                Some((lg, _, ins, now)) if attr.is_none() && ins.kind == OriginKind::Edit && self.merger.is_some() && text.len() > COLLAB_RUN_MAX => {
+                    // A shared buffer seals local runs at 4 MiB: every replica's
+                    // graph then has the run boundaries of the wire ops.
+                    let (mut at, mut rest) = (cs, text);
+                    while !rest.is_empty() {
+                        let mut cut = rest.len().min(COLLAB_RUN_MAX);
+                        while !rest.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        let (piece, tail) = rest.split_at(cut);
+                        let k = piece.chars().count() as u64;
+                        self.log.seal();
+                        let (run, unit) = self.log.push_insert(at, k, piece, &lg.ctx, lg.group, lg.node, ins, None, now);
+                        self.attr.insert(at, &mut std::iter::once(Seg { run, unit, chars: k }));
+                        at += k;
+                        rest = tail;
+                    }
+                    self.log.seal();
+                }
                 Some((lg, _, ins, now)) => {
                     let (run, unit) = self.log.push_insert(cs, n, text, &lg.ctx, lg.group, lg.node, ins, attr, now);
                     match attr {
