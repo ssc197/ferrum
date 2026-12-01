@@ -767,13 +767,12 @@ impl Modal {
         // The Learn more block: `ui.label` lines (16 px), at most 10 shown, its own scroll.
         let (more_lh, more_pad) = (m.px(16.0), m.px(8.0));
         let more_w = text_w - more_pad * 2.0 - m.px(6.0);
-        if self.expanded {
-            if let Some(text) = &self.learn_more
-                && self.more_wrap.as_ref().is_none_or(|c| c.0 != more_w as u32)
-            {
-                let lines = wrap_detail(text, more_w, |t| cx.text().shape(t, FontId::UI, m.px(12.0), th.desc_fg).width());
-                self.more_wrap = Some((more_w as u32, lines));
-            }
+        if self.expanded
+            && let Some(text) = &self.learn_more
+            && self.more_wrap.as_ref().is_none_or(|c| c.0 != more_w as u32)
+        {
+            let lines = wrap_detail(text, more_w, |t| cx.text().shape(t, FontId::UI, m.px(12.0), th.desc_fg).width());
+            self.more_wrap = Some((more_w as u32, lines));
         }
         let more_total = self.more_wrap.as_ref().map_or(0, |c| c.1.len());
         self.more_visible = if self.expanded { more_total.min(10) } else { 0 };

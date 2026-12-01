@@ -433,6 +433,20 @@ impl Scene {
     }
 }
 
+/// The four clip strips of [`Scene::ring_shadow`] (above, below, left, right): the area the
+/// shadow of `shadow` (blur `blur`) can reach, minus `popup.inset(radius)`.
+pub fn ring_strips(popup: Rect, radius: f32, shadow: Rect, blur: f32) -> [Rect; 4] {
+    let inner = popup.inset(radius.min(popup.w * 0.5).min(popup.h * 0.5).max(0.0));
+    let ext = shadow.inset(-blur.max(0.0) * 1.5 - 1.0).union(&popup);
+    let h = |a: f32, b: f32| (b - a).max(0.0);
+    [
+        Rect::new(ext.x, ext.y, ext.w, h(ext.y, inner.y)),
+        Rect::new(ext.x, inner.bottom(), ext.w, h(inner.bottom(), ext.bottom())),
+        Rect::new(ext.x, inner.y, h(ext.x, inner.x), inner.h),
+        Rect::new(inner.right(), inner.y, h(inner.right(), ext.right()), inner.h),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,18 +490,4 @@ mod tests {
         assert_eq!(s.current_clip(), Rect::INFINITE);
         assert_eq!(s.scale_factor(), 2.0);
     }
-}
-
-/// The four clip strips of [`Scene::ring_shadow`] (above, below, left, right): the area the
-/// shadow of `shadow` (blur `blur`) can reach, minus `popup.inset(radius)`.
-pub fn ring_strips(popup: Rect, radius: f32, shadow: Rect, blur: f32) -> [Rect; 4] {
-    let inner = popup.inset(radius.min(popup.w * 0.5).min(popup.h * 0.5).max(0.0));
-    let ext = shadow.inset(-blur.max(0.0) * 1.5 - 1.0).union(&popup);
-    let h = |a: f32, b: f32| (b - a).max(0.0);
-    [
-        Rect::new(ext.x, ext.y, ext.w, h(ext.y, inner.y)),
-        Rect::new(ext.x, inner.bottom(), ext.w, h(inner.bottom(), ext.bottom())),
-        Rect::new(ext.x, inner.y, h(ext.x, inner.x), inner.h),
-        Rect::new(inner.right(), inner.y, h(inner.right(), ext.right()), inner.h),
-    ]
 }
