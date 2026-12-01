@@ -170,5 +170,7 @@ fn names_are_sanitised() {
     assert_eq!(sanitize_name("a\u{202e}b\u{2066}c\u{0007}d\n", 32), "abcd");
     assert_eq!(sanitize_name(&"x".repeat(100), 32).chars().count(), 32);
     assert_eq!(sanitize_name("日本語の名前", 3), "日本語");
+    // Zero-width and format characters, line and paragraph separators.
+    assert_eq!(sanitize_name("A\u{200B}l\u{200C}i\u{200D}c\u{2060}e\u{FEFF}\u{2028}x\u{2029}\u{00AD}", 32), "Alicex");
     assert_eq!(sanitize_name("\u{200f}\u{061c}\u{200e}", 64), "");
 }

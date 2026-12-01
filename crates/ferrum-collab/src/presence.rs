@@ -80,7 +80,12 @@ pub fn nowhere() -> PresenceW {
 /// A name as shown: control and bidirectional-control characters removed, at most `max`
 /// chars. Names are claims typed by guests.
 pub fn sanitize_name(s: &str, max: usize) -> String {
-    let bidi = |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    // Bidirectional controls, and invisible format characters and line /
+    // paragraph separators.
+    let bidi = |c: char| {
+        matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+    };
     s.chars().filter(|&c| !c.is_control() && !bidi(c)).take(max).collect()
 }
 

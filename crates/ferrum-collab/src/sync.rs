@@ -43,6 +43,10 @@ pub const MAX_OPS_MSG: usize = 8 << 20;
 pub const MAX_OP_TEXT: usize = 4 << 20;
 /// Documents up to this size get a hash in every `DocCheck`.
 pub const CHECK_HASH_MAX: usize = 1 << 20;
+/// The largest snapshot a guest takes: the host refuses files over 1 GiB itself, so
+/// a larger one is a hostile host's.
+pub const MAX_SNAPSHOT: u64 = 1 << 30;
+const TOO_LARGE_TEXT: &str = "The host announced a file larger than 1 GiB.";
 
 /// Why a guest's document was resynchronised (`DocReset.reason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1180,7 +1184,11 @@ impl GuestDoc {
         }
         match m {
             Msg::DocOpened(o) => {
-                if o.id == self.open_id && self.phase == GuestPhase::Opening {
+                if o.id == self.open_id && self.phase == GuestPhase::Opening && o.size > MAX_SNAPSHOT {
+                    // More than any host loads: never held.
+                    self.phase = GuestPhase::Closed;
+                    self.events.push(GuestEvent::OpenFailed { kind: msg::code::TOO_LARGE, message: TOO_LARGE_TEXT.into() });
+                } else if o.id == self.open_id && self.phase == GuestPhase::Opening {
                     self.doc = Some(o.doc);
                     self.generation = o.generation;
                     self.size = o.size;
@@ -1286,6 +1294,11 @@ impl GuestDoc {
                 self.eol = s.eol;
                 self.encoding = s.encoding;
                 self.events.push(GuestEvent::StateChanged);
+            }
+            Msg::DocReset(r) if r.size > MAX_SNAPSHOT => {
+                self.phase = GuestPhase::Closed;
+                self.buf = None;
+                self.events.push(GuestEvent::Closed { reason: 0 });
             }
             Msg::DocReset(r) if r.generation > self.generation || (r.generation != self.generation && self.phase == GuestPhase::AwaitReset) => {
                 self.take_local();
