@@ -482,6 +482,12 @@ impl Workbench {
                     self.find_input_event(ev, cx);
                     return;
                 }
+                // The welcome page of an empty group.
+                if self.groups.get(self.active_group).is_some_and(|g| g.tabs.is_empty()) {
+                    let mods = if let Event::KeyDown { mods, .. } = ev { *mods } else { ferrum_gfx::Modifiers::NONE };
+                    super::welcome::key(self, cx, *key, mods);
+                    return;
+                }
                 if let Some(t) = text
                     && !t.is_empty()
                 {
@@ -980,9 +986,17 @@ impl Workbench {
                     }
                     Some(Hit::Status(_)) | Some(Hit::ToastClose(_)) | Some(Hit::SidebarAction(_)) => {}
                     Some(Hit::WelcomeAction(i)) => {
-                        if let Some((_, cmd)) = super::paint::WELCOME.get(i) {
+                        if let Some((_, cmd)) = super::welcome::COMPACT.get(i) {
                             self.run_command(cx, cmd, &Value::Null);
                         }
+                        return;
+                    }
+                    Some(Hit::Welcome(n)) => {
+                        self.set_focus(Focus::Editor, cx);
+                        if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos)) {
+                            self.active_group = gi;
+                        }
+                        super::welcome::clicked(self, cx, n);
                         return;
                     }
                     None => {}
@@ -1092,6 +1106,13 @@ impl Workbench {
                     && crate::agent::follow::is_agent_group(self, gi)
                 {
                     crate::agent::follow::user_interacted(self);
+                }
+                if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos) && g.tabs.is_empty())
+                    && self.welcome.painted == Some(true)
+                    && self.welcome.group == gi
+                {
+                    super::welcome::scroll(self, cx, delta.y);
+                    return;
                 }
                 for g in &mut self.groups {
                     if g.strip.contains(pos) {

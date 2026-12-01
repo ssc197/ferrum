@@ -122,46 +122,89 @@ fn indentation_picker(wb: &mut Workbench) {
     });
 }
 
-fn recent_picker(wb: &mut Workbench) {
-    let mut items: Vec<QuickItem> = wb
+/// A folder of the recent list: what the Open Recent picker and the welcome page
+/// show. Local folders first, then remote ones, each newest first
+/// (the state keeps the two lists apart, with no time to merge them by).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentEntry {
+    /// The folder's name.
+    pub name: String,
+    /// The folder that holds it (`/work` for `/work/alpha`).
+    pub parent: String,
+    /// The picker's description: the path, with the remote host in brackets.
+    pub description: String,
+    /// "WSL", "SSH" or "Container" for a remote folder.
+    pub tag: Option<&'static str>,
+    /// What [`open_recent`] takes.
+    pub id: String,
+}
+
+/// The tag of a remote key's authority (`wsl+Ubuntu` -> "WSL").
+fn remote_tag(auth: &str) -> &'static str {
+    match auth.split_once('+').map(|x| x.0) {
+        Some("ssh-remote") => "SSH",
+        Some("attached-container") => "Container",
+        _ => "WSL",
+    }
+}
+
+pub fn recent_entries(wb: &Workbench) -> Vec<RecentEntry> {
+    let mut out: Vec<RecentEntry> = wb
         .store
         .state
         .recent_folders
         .iter()
-        .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        .map(|p| RecentEntry {
+            name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            parent: p.parent().map(|q| q.to_string_lossy().into_owned()).unwrap_or_default(),
             description: p.to_string_lossy().into_owned(),
+            tag: None,
             id: p.to_string_lossy().into_owned(),
-            icon: Some(crate::icons::Icon::Files),
-            ..Default::default()
         })
         .collect();
     // Remote folders: "proj  ~/proj [WSL: Ubuntu]" (VS Code's recent list).
     for k in &wb.store.state.recent_remote_folders {
         let Some((auth, path)) = crate::trust::split_remote_key(k) else { continue };
         let label = crate::host::Authority::label_of_prefix(auth);
-        let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
-        items.push(QuickItem {
-            label: name,
-            description: format!("{path} [{label}]"),
-            id: format!("\u{0}{k}"),
-            icon: Some(crate::icons::Icon::Remote),
-            ..Default::default()
-        });
+        let trimmed = path.trim_end_matches('/');
+        let name = trimmed.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
+        let parent = match trimmed.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(i) => trimmed[..i].to_string(),
+            None => String::new(),
+        };
+        out.push(RecentEntry { name, parent, description: format!("{path} [{label}]"), tag: Some(remote_tag(auth)), id: format!("\u{0}{k}") });
     }
-    quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| {
-        if let Some(k) = it.id.strip_prefix('\u{0}') {
-            if let Some((auth, path)) = crate::trust::split_remote_key(k)
-                && let Some(a) = crate::host::Authority::parse(auth)
-                && let Some(p) = crate::host::launch::percent_decoded_path(path)
-            {
-                wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
-            }
-            return;
+    out
+}
+
+/// Open a [`RecentEntry`] by its id, as the picker does.
+pub fn open_recent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    if let Some(k) = id.strip_prefix('\u{0}') {
+        if let Some((auth, path)) = crate::trust::split_remote_key(k)
+            && let Some(a) = crate::host::Authority::parse(auth)
+            && let Some(p) = crate::host::launch::percent_decoded_path(path)
+        {
+            wb.switch_host(cx, crate::host::ui::HostTarget::Remote(a, Some(p)));
         }
-        let p = PathBuf::from(&it.id);
-        wb.open_folder(cx, &p, true);
-    });
+        return;
+    }
+    let p = PathBuf::from(id);
+    wb.open_folder(cx, &p, true);
+}
+
+fn recent_picker(wb: &mut Workbench) {
+    let items: Vec<QuickItem> = recent_entries(wb)
+        .into_iter()
+        .map(|e| QuickItem {
+            label: e.name,
+            description: e.description,
+            icon: Some(if e.tag.is_some() { crate::icons::Icon::Remote } else { crate::icons::Icon::Files }),
+            id: e.id,
+            ..Default::default()
+        })
+        .collect();
+    quick_input::open_pick(wb, "Select a folder to open", items, |wb, cx, it| open_recent(wb, cx, &it.id));
 }
 
 fn copy_path(wb: &mut Workbench, cx: &mut Cx, a: &Value, relative: bool) {

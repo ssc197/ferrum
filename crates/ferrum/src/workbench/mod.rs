@@ -9,6 +9,7 @@ mod input;
 pub mod paint;
 pub mod views;
 pub mod breadcrumbs;
+pub mod welcome;
 
 pub use edit::{EditError, UndoGroup};
 pub use files::{OpenOptions, SaveKind};
@@ -430,6 +431,8 @@ pub enum Hit {
     Status(usize),
     ToastClose(u64),
     WelcomeAction(usize),
+    /// An item of the full welcome page (`welcome::WelcomeState::items` index).
+    Welcome(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -657,6 +660,8 @@ pub struct Workbench {
     pub title_paint: TitlePaint,
     /// Breadcrumb segments as last painted: (group, rect, segment).
     pub breadcrumbs: Vec<(usize, Rect, breadcrumbs::Segment)>,
+    /// The welcome page of empty editor groups.
+    pub welcome: welcome::WelcomeState,
     /// Frames requested by background wakes / wakes handled (dump-state `/redraws`, `/wakes`).
     pub redraws: u64,
     pub wakes: u64,
@@ -816,6 +821,7 @@ impl Workbench {
             window_theme_dark: None,
             title_paint: TitlePaint::default(),
             breadcrumbs: Vec::new(),
+            welcome: Default::default(),
             redraws: 0,
             wakes: 0,
             syntax_seen: Default::default(),
