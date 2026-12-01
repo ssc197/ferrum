@@ -652,7 +652,7 @@ fn typing(prefix: &str, n: usize, pause: u64) -> (String, Vec<String>) {
     let words: Vec<String> = (0..n).map(|i| format!("{prefix}{i:02}word ")).collect();
     let mut s = String::new();
     for w in &words {
-        s.push_str(&format!("type {w}\nwait {pause}\n"));
+        s.push_str(&format!("type {}\nkey space\nwait {pause}\n", w.trim_end()));
     }
     (s, words)
 }
@@ -795,7 +795,7 @@ fn undo_on_each_side_touches_only_its_own_edits() {
         &format!(
             "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}\
              key ctrl+end\ntype HOSTONE\n{}{}\
-             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  HOSTTWO\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\nkey space\ntype HOSTTWO\n{}{}\
              wait-for 30000 /active/text == {}\n\
              key ctrl+z\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\nwait-for 30000 /active/text == {}\n{}{}\
              wait-for 30000 /active/text == {}\nwait 300\n{GUEST_GONE}",
@@ -818,8 +818,8 @@ fn undo_on_each_side_touches_only_its_own_edits() {
         &l,
         &format!(
             "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n{}{}\
-             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  GUESTONE\n{}{}\
-             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  GUESTTWO\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\nkey space\ntype GUESTONE\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\nkey space\ntype GUESTTWO\n{}{}\
              wait-for 30000 /active/text == {}\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\n\
              wait-for 30000 /active/text == {}\n{}wait 300\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
             mark("guestOpen"),
@@ -905,7 +905,7 @@ fn guest_crash_loses_nothing_on_host() {
         &l,
         &format!(
             "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n\
-             key ctrl+end\ntype GUESTFIRST\nwait 50\ntype  GUESTLAST\nwait 120000"
+             key ctrl+end\ntype GUESTFIRST\nwait 50\nkey space\ntype GUESTLAST\nwait 120000"
         ),
     );
     await_mark(&e, "hostSaw", &mut [&mut h, &mut g]);
@@ -1080,7 +1080,10 @@ impl RawGuest {
 /// A raw read-write guest sends ops as fast as the link
 /// lets it (16 MiB in 2 000 `DocOps`) into the document the host types in. The host's
 /// typing latency stays low (p95 under 50 ms: the 4 ms integration budget per turn and the
-/// 4 MiB input bound), the bounds hold, and everything converges.
+/// 4 MiB input bound), the bounds hold, and everything converges. 16 MiB typed concurrently
+/// with the host leaves no stable version for a floor, so the host restarts the document's
+/// graph at 3/4 of `GRAPH_MAX` and resynchronises the guest: its changes
+/// in flight then are lost and counted, and everything else arrived.
 #[test]
 fn flooding_guest() {
     let e = env();
@@ -1107,8 +1110,13 @@ fn flooding_guest() {
     let t0 = Instant::now();
     let mut sent = 0usize;
     while sent < 2000 || !e.root.join("marks/hostBenchDone").exists() {
-        assert!(t0.elapsed() < Duration::from_secs(240), "flood stuck");
+        assert!(t0.elapsed() < Duration::from_secs(120), "flood stuck at {sent} op(s), {:?} {:?}", gd.phase(), gd.stats());
         raw.pump(&mut gd);
+        if !gd.is_live() {
+            // Resynchronised: the fresh snapshot is on its way.
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         if sent < 2000 {
             let b = gd.buffer_mut().expect("live");
             let end = b.len_bytes();
@@ -1127,7 +1135,14 @@ fn flooding_guest() {
         raw.pump(&mut gd);
         std::thread::sleep(Duration::from_millis(5));
     }
-    raw.pump(&mut gd);
+    let flood = read_json(&e.root.join("host-flood.json"));
+    let host_bytes = flood["active"]["bytes"].as_u64().unwrap() as usize;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gd.is_live() || gd.buffer().unwrap().len_bytes() != host_bytes {
+        assert!(Instant::now() < deadline, "the raw guest never caught up: {} of {host_bytes}", gd.buffer().map_or(0, |b| b.len_bytes()));
+        raw.pump(&mut gd);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let st = gd.stats().clone();
     let text = gd.buffer().unwrap().text();
     raw.link.close("done");
@@ -1135,17 +1150,16 @@ fn flooding_guest() {
     let hr = h.finish();
     check(&hr, "host");
     let bench = read_json(&e.root.join("host-bench.json"))["benchType"].clone();
-    let flood = read_json(&e.root.join("host-flood.json"));
-    eprintln!("flood: {sent} ops in {flood_secs:.2} s; host typing {bench}");
+    eprintln!("flood: {sent} ops in {flood_secs:.2} s, {} resync(s), {} op(s) lost; host typing {bench}", st.resets, st.lost_changes);
     let p95 = bench["p95_ms"].as_f64().unwrap();
     assert!(p95 < 50.0, "host typing p95 {p95} ms while flooded: {bench}");
     assert_eq!(st.convergence_failures, 0, "{st:?}");
-    assert_eq!(st.resets, 0, "the flooding guest was never resynchronised: {st:?}");
+    assert!(st.resets <= 2, "{st:?}");
     let doc = &flood["collab"]["docs"][0];
     assert!(doc["maxOpsMsg"].as_u64().unwrap() <= 8 << 20, "{doc}");
     let peak = flood["collab"]["participants"][1]["peakPending"].as_u64().unwrap();
     assert!(peak <= 12 << 20, "pending input per guest bounded (4 MiB window + one message): {peak}");
-    assert!(text.matches("flood ").count() == 2000 * 1365, "every op arrived");
+    assert_eq!(text.matches("flood ").count(), (2000 - st.lost_changes as usize) * 1365, "every op not lost to a resync arrived");
     assert_eq!(flood["active"]["bytes"].as_u64().unwrap() as usize, text.len(), "the host has the same text");
 }
 

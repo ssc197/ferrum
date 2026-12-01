@@ -121,7 +121,8 @@ impl Guest {
     }
 
     fn send_snapshot(&self, s: Snapshot) {
-        let n = s.size() + 64 * 1024;
+        // A snapshot is a rope clone (shared with the buffer): only its tail of ops counts.
+        let n = 64 * 1024 + s.tail.iter().map(|b| b.0.len() as u64).sum::<u64>();
         self.queued.fetch_add(n, Ordering::SeqCst);
         let _ = self.out.send(Out::Snapshot(s, n));
     }
@@ -925,6 +926,7 @@ fn close_unshared(wb: &mut Workbench, doc: DocId) {
 fn guest_gone(wb: &mut Workbench, id: u8, why: &str) {
     let Some(h) = wb.collab.host.as_mut() else { return };
     let Some(g) = h.guests.remove(&id) else { return };
+    h.saves.retain(|s| s.1 != id);
     let _ = g.out.send(Out::Close);
     if let Some(l) = &h.listener {
         l.participant_left(id, false);

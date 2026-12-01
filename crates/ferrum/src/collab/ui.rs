@@ -246,21 +246,27 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
                 cy -= m.px(6.0);
             }
             cy += m.px(16.0);
-            // Divider, then "Guests can edit".
+            // Divider, then "Guests can edit": on = a read-write session.
+            let can_edit = !h.read_only;
             let div = Rect::new(x + pad, cy, inner, 1.0);
             let t1 = cx.text().shape("Guests can edit", FontId::UI, m.ui, th.text_strong);
             let t2 = cx.text().shape(".git, .env and keys stay hidden", FontId::UI, small, th.desc_fg);
             let sw = Rect::new(x + pad + inner - m.px(40.0), cy + m.px(12.0) + m.px(8.0), m.px(40.0), m.px(22.0));
-            hits.push(("ferrum.collab.makeReadWrite", sw));
+            hits.push(("ferrum.collab.toggleGuestsCanEdit", sw));
             let thc = th.clone();
             let ty = cy + m.px(12.0);
             ops.push(Box::new(move |s, _| {
                 s.fill_rect(div, thc.panel_divider);
                 s.draw_text_line(&t1, Point::new(x + pad, ty), m.px(20.0));
                 s.draw_text_line(&t2, Point::new(x + pad, ty + m.px(20.0)), m.px(18.0));
-                s.rect(sw, RectStyle { fill: thc.switch_off_bg, border_color: thc.switch_off_border, border_width: 1.0, radius: sw.h * 0.5 });
                 let k = m.px(16.0);
-                s.fill_rounded(Rect::new(sw.x + m.px(3.0), sw.y + (sw.h - k) * 0.5, k, k), k * 0.5, thc.switch_off_knob);
+                if can_edit {
+                    s.fill_rounded(sw, sw.h * 0.5, thc.switch_on_bg);
+                    s.fill_rounded(Rect::new(sw.right() - m.px(3.0) - k, sw.y + (sw.h - k) * 0.5, k, k), k * 0.5, thc.switch_on_knob);
+                } else {
+                    s.rect(sw, RectStyle { fill: thc.switch_off_bg, border_color: thc.switch_off_border, border_width: 1.0, radius: sw.h * 0.5 });
+                    s.fill_rounded(Rect::new(sw.x + m.px(3.0), sw.y + (sw.h - k) * 0.5, k, k), k * 0.5, thc.switch_off_knob);
+                }
             }));
             cy += m.px(12.0) + m.px(38.0) + m.px(16.0);
             // End session.
@@ -337,7 +343,7 @@ pub fn popover_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
 }
 
 fn activate(wb: &mut Workbench, cx: &mut Cx, cmd: &str) {
-    let keep = matches!(cmd, "ferrum.collab.copyLink" | "ferrum.collab.makeReadWrite" | "ferrum.collab.start" | "ferrum.collab.startReadOnly");
+    let keep = matches!(cmd, "ferrum.collab.copyLink" | "ferrum.collab.toggleGuestsCanEdit" | "ferrum.collab.start" | "ferrum.collab.startReadOnly");
     if !keep {
         toggle_popover(wb, cx, false);
     }
