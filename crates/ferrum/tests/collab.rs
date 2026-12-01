@@ -219,8 +219,10 @@ fn guest_with(e: &Env, link: &str, script: &str, render: Option<&Path>) -> Proc 
     ferrum(e, &e.guest_cfg, "guest-home", script, &["--join".into(), link.into()], render, &[])
 }
 
-/// The host script's part that accepts the first request.
+/// The host script's part that accepts the first request (Accept: read-write).
 const ACCEPT: &str = "wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n";
+/// The same with Accept read-only.
+const ACCEPT_RO: &str = "wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept {\"readOnly\": true}\nwait-for 30000 /collab/participants >= 2\n";
 /// The guest script's part that waits for the folder.
 const JOINED: &str = "wait-for 30000 /collab/phase == \"connected\"\nwait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nwait-for 20000 /remote/tree contains \"src/\"\n";
 /// The host waits for the guest to be gone.
@@ -240,7 +242,7 @@ fn join_browse_and_watch() {
     let mut h = host(
         &e,
         &format!(
-            "wait-for 30000 /collab/pending/0/name == \"Guest\"\ndump-state {}\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+            "wait-for 30000 /collab/pending/0/name == \"Guest\"\ndump-state {}\ncmd ferrum.collab.accept {{\"readOnly\": true}}\nwait-for 30000 /collab/participants >= 2\n\
              cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\n\
              wait-for 30000 /collab/docs/0/guests >= 1\nkey ctrl+end\ntype HOSTTYPED\n\
              wait-for 30000 /collab/marks/guestSawHost == true\n\
@@ -385,7 +387,7 @@ fn guest_killed() {
 #[test]
 fn host_killed() {
     let e = env();
-    let mut h = host(&e, &format!("{ACCEPT}wait 120000"));
+    let mut h = host(&e, &format!("{ACCEPT_RO}wait 120000"));
     let l = link(&e, &mut h);
     let hpid = h.pid();
     let g = guest(
@@ -635,4 +637,597 @@ fn screenshots() {
     let hr = h.finish();
     check(&gr, "guest");
     check(&hr, "host");
+}
+
+// ------------------------------------------------------------------ editing together
+
+/// A dump written by a script (`dump-state <path>`).
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+/// `n` words `<p>00word `, `<p>01word `, ... typed one `type` line each, with a short pause
+/// between them (the pause lets the other side's ops arrive while this side types).
+fn typing(prefix: &str, n: usize, pause: u64) -> (String, Vec<String>) {
+    let words: Vec<String> = (0..n).map(|i| format!("{prefix}{i:02}word ")).collect();
+    let mut s = String::new();
+    for w in &words {
+        s.push_str(&format!("type {w}\nwait {pause}\n"));
+    }
+    (s, words)
+}
+
+fn undo_all(n: usize) -> String {
+    "key ctrl+z\n".repeat(n)
+}
+
+fn mark(k: &str) -> String {
+    format!("cmd ferrum.collab.test.mark {{\"{k}\": true}}\n")
+}
+
+fn wait_mark(k: &str) -> String {
+    format!("wait-for 120000 /collab/marks/{k} == true\n")
+}
+
+fn js(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+/// Wait until a file the scripts mark exists (or fail with the process's log).
+fn await_mark(e: &Env, k: &str, procs: &mut [&mut Proc]) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !e.root.join("marks").join(k).exists() {
+        for pr in procs.iter_mut() {
+            assert!(pr.running(), "a process ended before mark {k}:\n{}", tail(&std::fs::read_to_string(&pr.err).unwrap_or_default()));
+        }
+        assert!(Instant::now() < deadline, "no mark {k}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The text with only the guest's words: what is left of the converged text once every
+/// host word is gone. The guest typed `g*` at the end of the file and `G*` at the start of
+/// its second line.
+fn guest_only_text(original: &str, g1: &[String], g2: &[String]) -> String {
+    let (first, rest) = original.split_once('\n').unwrap();
+    format!("{first}\n{}{rest}{}", g2.concat(), g1.concat())
+}
+
+/// Both sides type 500 keys at once, at the same
+/// position (the end of the file) and at different ones (the start of the file / its
+/// second line); both texts end equal, no convergence failure, words whole; then each side's
+/// undo removes only its own text (the host's first, then the guest's: the original comes
+/// back on both).
+#[test]
+fn concurrent_typing_converges() {
+    let e = env();
+    let original = std::fs::read_to_string(e.ws.join("notes.txt")).unwrap();
+    let notes = p(&e.ws.join("notes.txt"));
+    let (h1, hw1) = typing("h", 25, 3);
+    let (h2, hw2) = typing("H", 25, 3);
+    let (g1, gw1) = typing("g", 25, 3);
+    let (g2, gw2) = typing("G", 25, 3);
+    let d = |n: &str| e.root.join(n);
+    let guest_only = guest_only_text(&original, &gw1, &gw2);
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}{}\
+             key ctrl+end\n{h1}key ctrl+home\n{h2}{}{}\
+             wait-for 60000 /active/text contains \"{}\"\nwait-for 60000 /active/text contains \"{}\"\nwait 500\ndump-state {}\n{}{}\
+             {}wait-for 60000 /active/text == {}\nwait 300\ndump-state {}\n{}{}\
+             wait-for 60000 /active/text == {}\nwait 300\ndump-state {}\n{GUEST_GONE}",
+            wait_mark("guestReady"),
+            mark("hostReady"),
+            mark("hostTyped"),
+            wait_mark("guestTyped"),
+            gw1.last().unwrap(),
+            gw2.last().unwrap(),
+            d("host-conv.json").display(),
+            mark("hostConverged"),
+            wait_mark("guestConverged"),
+            undo_all(150),
+            js(&guest_only),
+            d("host-undone.json").display(),
+            mark("hostUndone"),
+            wait_mark("guestUndone"),
+            js(&original),
+            d("host-final.json").display(),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n{}{}\
+             key ctrl+end\n{g1}key ctrl+home\nkey down\n{g2}{}{}\
+             wait-for 60000 /active/text contains \"{}\"\nwait-for 60000 /active/text contains \"{}\"\nwait 500\ndump-state {}\n{}{}\
+             {}wait-for 60000 /active/text == {}\nwait 300\n{}wait-for 60000 /active/text == {}\nwait 300\ndump-state {}\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestReady"),
+            wait_mark("hostReady"),
+            mark("guestTyped"),
+            wait_mark("hostTyped"),
+            hw1.last().unwrap(),
+            hw2.last().unwrap(),
+            d("guest-conv.json").display(),
+            mark("guestConverged"),
+            wait_mark("hostConverged"),
+            wait_mark("hostUndone"),
+            // The host's undo reached the guest: only the guest's words are left.
+            js(&guest_only),
+            undo_all(150),
+            js(&original),
+            d("guest-undone.json").display(),
+            mark("guestUndone"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let hc = read_json(&d("host-conv.json"));
+    let gc = read_json(&d("guest-conv.json"));
+    let ht = hc["active"]["text"].as_str().unwrap();
+    let gt = gc["active"]["text"].as_str().unwrap();
+    assert_eq!(ht, gt, "the texts converged");
+    for w in hw1.iter().chain(&hw2).chain(&gw1).chain(&gw2) {
+        assert_eq!(ht.matches(w.as_str()).count(), 1, "{w:?} whole, once, in {ht:?}");
+    }
+    let typed: usize = [&hw1, &hw2, &gw1, &gw2].iter().map(|v| v.iter().map(String::len).sum::<usize>()).sum();
+    assert_eq!(ht.len(), original.len() + typed);
+    assert_eq!(hc["collab"]["convergenceFailures"], 0);
+    assert_eq!(gc["collab"]["convergenceFailures"], 0);
+    assert_eq!(read_json(&d("host-undone.json"))["active"]["text"].as_str().unwrap(), guest_only, "the host's undo kept the guest's text");
+    assert_eq!(read_json(&d("guest-undone.json"))["active"]["text"].as_str().unwrap(), original);
+    assert_eq!(read_json(&d("host-final.json"))["active"]["text"].as_str().unwrap(), original);
+}
+
+/// removes exactly its own edits and never the other's, on both sides.
+#[test]
+fn undo_on_each_side_touches_only_its_own_edits() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let t = |s: &str| js(&format!("a needle\nb\n{s}"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}\
+             key ctrl+end\ntype HOSTONE\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  HOSTTWO\n{}{}\
+             wait-for 30000 /active/text == {}\n\
+             key ctrl+z\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\nwait-for 30000 /active/text == {}\n{}{}\
+             wait-for 30000 /active/text == {}\nwait 300\n{GUEST_GONE}",
+            wait_mark("guestOpen"),
+            mark("hostOne"),
+            wait_mark("guestOne"),
+            t("HOSTONE GUESTONE"),
+            mark("hostTwo"),
+            wait_mark("guestTwo"),
+            t("HOSTONE GUESTONE HOSTTWO GUESTTWO"),
+            t(" GUESTONE GUESTTWO"),
+            mark("hostUndid"),
+            wait_mark("guestUndid"),
+            t(""),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  GUESTONE\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+end\ntype  GUESTTWO\n{}{}\
+             wait-for 30000 /active/text == {}\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\nkey ctrl+z\n\
+             wait-for 30000 /active/text == {}\n{}wait 300\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestOpen"),
+            wait_mark("hostOne"),
+            t("HOSTONE"),
+            mark("guestOne"),
+            wait_mark("hostTwo"),
+            t("HOSTONE GUESTONE HOSTTWO"),
+            mark("guestTwo"),
+            wait_mark("hostUndid"),
+            t(" GUESTONE GUESTTWO"),
+            t(""),
+            mark("guestUndid"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
+/// The guest types, the host's journal has it,
+/// the host is killed; the restarted host restores the guest's text from its journal.
+#[test]
+fn host_crash_keeps_guest_edits() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 30000 /active/text contains \"GUESTCRASH\"\nwait-for 10000 /active/dirty == true\nwait 1500\nwait-for 10000 /journal/pending == 0\nwait-for 10000 /journal/segments >= 1\n{}wait 120000",
+            mark("hostJournaled")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        "wait-for 30000 /collab/phase == \"connected\"\nwait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\n\
+         cmd workbench.test.open {\"path\": \"/proj/notes.txt\"}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n\
+         key ctrl+end\ntype GUESTCRASH\nwait-for 120000 /collab/phase == \"disconnected\"\nwait 200",
+    );
+    await_mark(&e, "hostJournaled", &mut [&mut h, &mut g]);
+    h.kill();
+    let gr = g.finish();
+    check(&gr, "guest");
+    assert!(!std::fs::read_to_string(e.ws.join("notes.txt")).unwrap().contains("GUESTCRASH"), "nothing was saved");
+    // The host comes back: the journal restores the guest's text into the document.
+    let h2 = ferrum(
+        &e,
+        &e.host_cfg,
+        "host-home",
+        &format!("settle\ncmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 20000 /journal/restored >= 1\nwait-for 20000 /active/text contains \"GUESTCRASH\"\nwait 300"),
+        &[p(&e.ws)],
+        None,
+        &[],
+    );
+    let r = h2.finish();
+    assert_eq!(r.code, 0, "restarted host:\n{}", tail(&r.err));
+    assert_eq!(r.state["active"]["text"].as_str().unwrap(), "a needle\nb\nGUESTCRASH", "{}", r.state["active"]);
+    assert_eq!(r.state["active"]["dirty"], true);
+}
+
+/// The guest types and is killed; the
+/// host keeps the text (dirty, unsaved) and saves it.
+#[test]
+fn guest_crash_loses_nothing_on_host() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 30000 /active/text contains \"GUESTLAST\"\n{}{GUEST_GONE}wait 300\nassert-state /active/text \"a needle\\nb\\nGUESTFIRST GUESTLAST\"\nassert-state /active/dirty true\n\
+             key ctrl+s\nwait-for 10000 /active/dirty == false\n",
+            mark("hostSaw")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let mut g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n\
+             key ctrl+end\ntype GUESTFIRST\nwait 50\ntype  GUESTLAST\nwait 120000"
+        ),
+    );
+    await_mark(&e, "hostSaw", &mut [&mut h, &mut g]);
+    g.kill();
+    let hr = h.finish();
+    check(&hr, "host");
+    assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb\nGUESTFIRST GUESTLAST");
+}
+
+/// the host's word; a file the host cannot write gives the guest the host's failure text.
+#[test]
+fn guest_save_writes_on_host() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let ro = e.ws.join("src/main.rs");
+    let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o444);
+    std::fs::set_permissions(&ro, perm).unwrap();
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 30000 /active/text contains \"SAVEDBYGUEST\"\nwait-for 30000 /active/dirty == false\n{}{GUEST_GONE}",
+            mark("hostSaved")
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n\
+             wait-for 10000 /active/dirty == false\nkey ctrl+end\ntype SAVEDBYGUEST\nwait-for 10000 /active/dirty == true\nkey ctrl+s\n{}wait-for 20000 /active/dirty == false\n\
+             cmd workbench.test.open {{\"path\": \"/proj/src/main.rs\"}}\nwait-for 20000 /active/text contains \"needle one\"\nwait-for 20000 /active/readOnly == null\nkey ctrl+end\ntype x\nkey ctrl+s\n\
+             wait-for 20000 /notifications contains \"The host could not save 'main.rs'\"\nwait-for 10000 /active/dirty == true\n\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            wait_mark("hostSaved"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    assert_eq!(std::fs::read_to_string(e.ws.join("notes.txt")).unwrap(), "a needle\nb\nSAVEDBYGUEST");
+    assert!(!std::fs::read_to_string(&ro).unwrap().contains('x'));
+}
+
+/// Roles: a read-write guest edits; the host makes it read-only (its
+/// edits are refused, the status says so), then read-write again.
+#[test]
+fn guest_role_changes() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}assert-state /collab/participants/1/role \"readWrite\"\ncmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 30000 /active/text contains \"RWONE\"\ncmd ferrum.collab.makeReadOnly {{\"participant\": 1}}\nwait-for 5000 /collab/participants/1/role == \"readOnly\"\n{}\
+             {}cmd ferrum.collab.makeReadWrite {{\"participant\": 1}}\n{}wait-for 30000 /active/text contains \"RWTWO\"\nassert-state /active/text \"a needle\\nb\\nRWONERWTWO\"\n{GUEST_GONE}",
+            mark("madeRo"),
+            wait_mark("guestRefused"),
+            mark("madeRw"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}assert-state /collab/readOnly false\ncmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 20000 /active/readOnly == null\n\
+             key ctrl+end\ntype RWONE\n{}wait-for 10000 /collab/readOnly == true\nwait-for 10000 /active/readOnly != null\nwait-for 10000 /statusById/status.collab contains \"(Read-Only)\"\n\
+             type ROTYPED\nwait-for 5000 /notifications contains \"Cannot edit in a read-only collaboration session.\"\n{}{}\
+             wait-for 10000 /active/readOnly == null\nkey ctrl+end\ntype RWTWO\nwait 1000\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            wait_mark("madeRo"),
+            mark("guestRefused"),
+            wait_mark("madeRw"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+}
+
+/// A raw guest built on `ferrum-collab` (not the app): joins, is accepted, and drives one
+/// document with the headless `GuestDoc` machine.
+struct RawGuest {
+    link: ferrum_remote_proto::Link,
+    inbox: std::sync::Arc<RawInbox>,
+}
+
+struct RawInbox {
+    msgs: std::sync::Mutex<Vec<(u32, ferrum_remote_proto::msg::Msg)>>,
+    /// Stop granting credit (a guest that does not read).
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+impl ferrum_remote_proto::Handler for RawInbox {
+    fn message(&self, link: &ferrum_remote_proto::Link, chan: u32, msg: ferrum_remote_proto::msg::Msg, size: u32) {
+        if !self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+            link.consumed(chan, size);
+        }
+        self.msgs.lock().unwrap().push((chan, msg));
+    }
+    fn closed(&self, _: &str) {}
+}
+
+/// The raw guest's documents channel.
+const RAW_DOCS: u32 = 5;
+
+fn raw_join(l: &str, name: &str) -> RawGuest {
+    use ferrum_collab::invite::Invite;
+    use ferrum_collab::net::admit::JoinRequest;
+    use ferrum_collab::net::dialer::{Join, JoinConfig, JoinEvent};
+    use std::sync::Arc;
+    let inv = Invite::parse(l).unwrap();
+    let addrs = vec![std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), inv.port)];
+    let req = JoinRequest { proto: ferrum_remote_proto::version::PROTOCOL_VERSION, min_compat: ferrum_remote_proto::version::MIN_COMPATIBLE, version: "raw".into(), name: name.into(), resume: None };
+    let j = Join::start(JoinConfig { addrs, session: inv.session, secret: inv.secret.clone(), request: req, connect_timeout: Duration::from_secs(5), bind: None }, Arc::new(|| {}));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let joined = loop {
+        let mut got = None;
+        for ev in j.poll() {
+            match ev {
+                JoinEvent::Accepted(x) => got = Some(x),
+                JoinEvent::Failed(e) => panic!("join failed: {e}"),
+                JoinEvent::Connected { .. } => {}
+            }
+        }
+        if let Some(x) = got {
+            break x;
+        }
+        assert!(Instant::now() < deadline, "not admitted");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let inbox = Arc::new(RawInbox { msgs: std::sync::Mutex::new(Vec::new()), stalled: std::sync::atomic::AtomicBool::new(false) });
+    let link = ferrum_remote_proto::Link::start(joined.reader, joined.writer, inbox.clone(), ferrum_remote_proto::LinkOptions::default()).unwrap();
+    link.send(RAW_DOCS, &ferrum_remote_proto::msg::OpenCollabDocs {}.into());
+    RawGuest { link, inbox }
+}
+
+impl RawGuest {
+    /// Open `path` and wait for the snapshot.
+    fn open(&self, path: &str) -> ferrum_collab::sync::GuestDoc {
+        let rp = ferrum_remote_proto::RemotePath::parse(path).unwrap();
+        let (mut gd, m) = ferrum_collab::sync::GuestDoc::open(1, rp, Default::default());
+        self.link.send(RAW_DOCS, &m);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !gd.is_live() {
+            self.pump(&mut gd);
+            assert!(Instant::now() < deadline, "the document never loaded: {:?}", gd.phase());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gd
+    }
+
+    /// Hand what arrived to the machine; send what it has to say.
+    fn pump(&self, gd: &mut ferrum_collab::sync::GuestDoc) {
+        let msgs: Vec<_> = std::mem::take(&mut *self.inbox.msgs.lock().unwrap());
+        for (ch, m) in msgs {
+            if ch == RAW_DOCS {
+                gd.on_message(m);
+            }
+        }
+        gd.flush();
+        for m in gd.take_out() {
+            self.link.send_blocking(RAW_DOCS, &m);
+        }
+    }
+}
+
+/// A raw read-write guest sends ops as fast as the link
+/// lets it (16 MiB in 2 000 `DocOps`) into the document the host types in. The host's
+/// typing latency stays low (p95 under 50 ms: the 4 ms integration budget per turn and the
+/// 4 MiB input bound), the bounds hold, and everything converges.
+#[test]
+fn flooding_guest() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "wait-for 30000 /collab/pending/0/name == \"Flood\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+             cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             wait-for 60000 /collab/marks/flooding == true\nkey ctrl+home\nbench-type-busy 300 5\ndump-state {}\n{}\
+             wait-for 120000 /collab/marks/floodDone == true\nwait 1000\ndump-state {}\n{}wait-for 60000 /collab/participants <= 1\n",
+            e.root.join("host-bench.json").display(),
+            mark("hostBenchDone"),
+            e.root.join("host-flood.json").display(),
+            mark("hostChecked"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Flood");
+    let mut gd = raw.open("/proj/notes.txt");
+    std::fs::create_dir_all(e.root.join("marks")).unwrap();
+    std::fs::write(e.root.join("marks/flooding"), "true").unwrap();
+    let chunk = "flood ".repeat(1365) + "\n"; // 8 KiB per op
+    let t0 = Instant::now();
+    let mut sent = 0usize;
+    while sent < 2000 || !e.root.join("marks/hostBenchDone").exists() {
+        assert!(t0.elapsed() < Duration::from_secs(240), "flood stuck");
+        raw.pump(&mut gd);
+        if sent < 2000 {
+            let b = gd.buffer_mut().expect("live");
+            let end = b.len_bytes();
+            b.edit(&[(end..end, chunk.clone())]);
+            sent += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let flood_secs = t0.elapsed().as_secs_f64();
+    std::fs::write(e.root.join("marks/floodDone"), "true").unwrap();
+    // Settle: everything integrated on both sides; the last check compared.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !e.root.join("marks/hostChecked").exists() {
+        assert!(Instant::now() < deadline && h.running(), "the host never finished");
+        raw.pump(&mut gd);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    raw.pump(&mut gd);
+    let st = gd.stats().clone();
+    let text = gd.buffer().unwrap().text();
+    raw.link.close("done");
+    drop(raw);
+    let hr = h.finish();
+    check(&hr, "host");
+    let bench = read_json(&e.root.join("host-bench.json"))["benchType"].clone();
+    let flood = read_json(&e.root.join("host-flood.json"));
+    eprintln!("flood: {sent} ops in {flood_secs:.2} s; host typing {bench}");
+    let p95 = bench["p95_ms"].as_f64().unwrap();
+    assert!(p95 < 50.0, "host typing p95 {p95} ms while flooded: {bench}");
+    assert_eq!(st.convergence_failures, 0, "{st:?}");
+    assert_eq!(st.resets, 0, "the flooding guest was never resynchronised: {st:?}");
+    let doc = &flood["collab"]["docs"][0];
+    assert!(doc["maxOpsMsg"].as_u64().unwrap() <= 8 << 20, "{doc}");
+    let peak = flood["collab"]["participants"][1]["peakPending"].as_u64().unwrap();
+    assert!(peak <= 12 << 20, "pending input per guest bounded (4 MiB window + one message): {peak}");
+    assert!(text.matches("flood ").count() == 2000 * 1365, "every op arrived");
+    assert_eq!(flood["active"]["bytes"].as_u64().unwrap() as usize, text.len(), "the host has the same text");
+}
+
+/// A guest that stops reading is
+/// disconnected once its outbox passes the bound ("connection too slow"; lowered to 2 MiB
+/// by `FERRUM_TEST_COLLAB_OUTBOX`); the host never waits for it.
+#[test]
+fn slow_guest_is_disconnected() {
+    let e = env();
+    let notes = p(&e.ws.join("notes.txt"));
+    let big = "slow ".repeat(52_000); // 260 KB per paste
+    let mut script = format!(
+        "wait-for 30000 /collab/pending/0/name == \"Slow\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
+         cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+         wait-for 60000 /collab/marks/stalled == true\n"
+    );
+    for _ in 0..40 {
+        script.push_str(&format!("text {big}\nwait 20\n"));
+    }
+    script.push_str("wait-for 30000 /collab/participants <= 1\nwait-for 5000 /collab/events/disconnected >= 1\nbench-type-busy 50 5\n");
+    let mut h = host_env(&e, &script, None, &[("FERRUM_TEST_COLLAB_OUTBOX", "2097152")]);
+    let l = link(&e, &mut h);
+    let raw = raw_join(&l, "Slow");
+    let mut gd = raw.open("/proj/notes.txt");
+    raw.inbox.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    raw.pump(&mut gd);
+    std::fs::create_dir_all(e.root.join("marks")).unwrap();
+    std::fs::write(e.root.join("marks/stalled"), "true").unwrap();
+    let hr = h.finish();
+    drop(raw);
+    check(&hr, "host");
+    assert!(hr.err.contains("connection too slow"), "{}", tail(&hr.err));
+    assert!(hr.state["benchType"]["p95_ms"].as_f64().unwrap() < 50.0, "{}", hr.state["benchType"]);
+}
+
+/// A 64 MiB file: the guest joins and loads it (with progress),
+/// both sides edit at both ends, and a resync loads it again with progress.
+#[test]
+fn large_file() {
+    let e = env();
+    let line = "0123456789 the quick brown fox jumps over the lazy dog 0123456789\n"; // 66 bytes
+    let n = (64usize << 20) / line.len() + 1;
+    std::fs::write(e.ws.join("big.log"), line.repeat(n)).unwrap();
+    let size = line.len() * n;
+    let big = p(&e.ws.join("big.log"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{big}\"}}\nwait-for 60000 /active/bytes == {size}\nwait-for 120000 /collab/docs/0/guests >= 1\n\
+             {}key ctrl+home\ntype HOSTSTART\nkey ctrl+end\ntype HOSTEND\n{}\
+             wait-for 120000 /active/head contains \"GUESTSTART\"\nwait-for 120000 /active/tail contains \"GUESTEND\"\n{}\
+             {}{GUEST_GONE}",
+            wait_mark("guestLoaded"),
+            mark("hostEdited"),
+            mark("hostSaw"),
+            wait_mark("guestResynced"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/big.log\"}}\nwait-for 120000 /active/bytes == {size}\n{}{}\
+             wait-for 60000 /active/head contains \"HOSTSTART\"\nwait-for 60000 /active/tail contains \"HOSTEND\"\nwait-for 20000 /active/readOnly == null\n\
+             key ctrl+home\ntype GUESTSTART\nkey ctrl+end\ntype GUESTEND\n{}\
+             cmd ferrum.collab.test.resync\nwait-for 120000 /collab/docs/0/resets >= 1\nwait-for 120000 /collab/docs/0/phase == \"Live\"\n\
+             wait-for 60000 /active/head contains \"GUESTSTARTHOSTSTART\"\nwait-for 60000 /active/tail contains \"HOSTENDGUESTEND\"\nwait 300\ndump-state {}\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestLoaded"),
+            wait_mark("hostEdited"),
+            wait_mark("hostSaw"),
+            e.root.join("guest-big.json").display(),
+            mark("guestResynced"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let s = read_json(&e.root.join("guest-big.json"));
+    assert_eq!(s["active"]["bytes"].as_u64().unwrap() as usize, size + "HOSTSTARTHOSTENDGUESTSTARTGUESTEND".len());
+    let progress = s["collab"]["docs"][0]["progressShown"].as_u64().unwrap();
+    assert!(progress >= 2, "the load and the resync showed progress: {}", s["collab"]["docs"]);
 }
