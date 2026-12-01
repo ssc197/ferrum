@@ -38,6 +38,12 @@
 //! `undo_on_each_side_touches_only_its_own_edits`, `host_crash_keeps_guest_edits`,
 //! `guest_crash_loses_nothing_on_host`, `guest_save_writes_on_host`, `guest_role_changes`,
 //! `flooding_guest` and `slow_guest_is_disconnected` (raw clients), `large_file` (64 MiB).
+//! Hardening: `url_handler_shows_the_join_prompt_first`, `leave_then_resume_needs_a_new_approval`,
+//! `focus_requests_are_rate_limited`, `a_links_ssh_destination_asks_before_signing_in`,
+//! `eight_invalid_messages_disconnect`, `session_details_view`, `waiting_states_cost_no_wakes`,
+//! `remote_host_idle_session_does_not_wake`, `remote_host_relays_watcher_events`,
+//! `remote_host_agent_turn_reaches_the_guest`. dump-state `/sessionView` is the Session view's
+//! state (`rows`, `rowRects`, `follow`, `button`) wherever it is; script `rclick-at`.
 #![cfg(unix)]
 
 mod common;
