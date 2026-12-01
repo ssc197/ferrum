@@ -22,6 +22,12 @@
 //!   guest); host `docs[]` also `maxOpsMsg`, `integratedOps`, `resyncs`; guest `docs[]` also
 //!   `dirty` (the host's word), `resets`, `lostChanges`, `checksCompared`, `progressShown`;
 //!   `/active` also `bytes`, and `head` / `tail` (200 chars) for documents over 64 KiB.
+//! * Host `departed` (`[{id, name}]`, disconnected guests that may rejoin with their
+//!   token), `events/rejoined`, `relay` (`{root, connected}` when the host's window is a
+//!   remote; `null` otherwise), `sshLink` (`{destination, link: "<redacted>"}` once
+//!   `copyLinkSsh` made one), `forward` (`{destination, pid}` of the `ssh -R` meeting point).
+//!   Test hooks (`FERRUM_TEST_COLLAB=1` only): `ferrum.collab.test.dropGuest
+//!   {"participant": n}`, `FERRUM_TEST_COLLAB_RESUME_MS` (the resume window).
 //!
 //! Scenarios: `join_browse_and_watch` (explorer, Ctrl+P, search, the host's typing and an
 //! agent turn seen live, the guest's edit refused, leave), `reject_and_full`,

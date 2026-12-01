@@ -7,6 +7,8 @@
 //! headless models: [`sync`] (the per-document sync state machines of host and guest,
 //! messages in and messages out, no threads, no IO), [`presence`] (clamp, replace,
 //! re-publish, caret mapping), [`jail`] (virtual paths, exclusions; the link check behind a
+//! trait) and [`invite`] (the invite link), the [`gateway`] and the gateway's relay to a
+//! remote window's server (`gateway::relay`) and the ssh transport (`net::ssh`).
 
 pub mod invite;
 pub mod jail;
