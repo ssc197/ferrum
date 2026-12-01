@@ -153,6 +153,8 @@ pub fn default_settings() -> Value {
         },
         "search.useIgnoreFiles": true,
         "workbench.colorTheme": "Ferrum Forge",
+        // What an empty window shows: "welcomePage" | "none".
+        "workbench.startupEditor": "welcomePage",
         // Row and bar heights of the chrome: "compact" | "comfortable" | "spacious".
         "ferrum.density": "comfortable",
         // The title bar's search box (VS Code's command center) and the editor's

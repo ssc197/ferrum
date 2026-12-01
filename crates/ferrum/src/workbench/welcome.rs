@@ -187,13 +187,27 @@ fn tag(scene: &mut Scene, cx: &mut Cx, m: &super::Metrics, x: f32, cy: f32, text
     w
 }
 
-/// The agents' pills: (label, text colour, background).
+/// Has detection run for this window? It never runs without a folder (a probe runs the
+/// agent's CLI, which reads configuration: `agent::ensure_detect`), so the full page, which
+/// is shown without a folder, usually has nothing detected; then the card names the
+/// agents and says what to do, and claims no state.
+fn detected(wb: &Workbench) -> bool {
+    use crate::agent::Avail;
+    wb.agent.avail.values().any(|a| !matches!(a, Avail::Unknown | Avail::Detecting))
+}
+
+/// The agents' pills: (agent, label, text colour, background).
 fn agent_pills(wb: &Workbench, th: &UiTheme) -> Vec<(String, String, Color, Color)> {
     use crate::agent::welcome::RowState;
+    if matches!(crate::agent::unavailable(wb), Some(crate::agent::Unavailable::Off)) {
+        return Vec::new();
+    }
+    let known = detected(wb);
     crate::agent::welcome::rows(wb)
         .into_iter()
         .map(|r| {
             let (label, fg, bg) = match r.state {
+                _ if !known => (r.name.clone(), th.desc_fg, th.surface_chip),
                 RowState::Ready => (format!("{} ready", r.name), th.state_success, th.tag_success_bg),
                 RowState::Checking => ("Checking\u{2026}".to_string(), th.desc_fg, th.surface_chip),
                 RowState::SignInNeeded => (format!("{}: sign-in needed", r.name), th.desc_fg, th.surface_chip),
@@ -208,19 +222,21 @@ fn agent_pills(wb: &Workbench, th: &UiTheme) -> Vec<(String, String, Color, Colo
 /// The agent card's line, from detection.
 fn agent_line(wb: &Workbench) -> String {
     use crate::agent::welcome::RowState;
-    if let Some(why) = crate::agent::unavailable_reason(wb) {
-        return why;
-    }
     let rows = crate::agent::welcome::rows(wb);
     let key = wb.keymap.label_for("workbench.action.chat.open").map(|k| k.replace('+', " ")).unwrap_or_else(|| "Ctrl Alt I".into());
     let ready: Vec<&str> = rows.iter().filter(|r| r.state == RowState::Ready).map(|r| r.name.as_str()).collect();
     let all: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     let join = |v: &[&str]| match v {
-        [] => String::new(),
+        [] => "Agents".to_string(),
         [a] => a.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
     let then = if wb.workspace.is_some() { format!("Press {key} to start a chat.") } else { format!("Open a folder, then press {key} to start a chat.") };
+    match crate::agent::unavailable(wb) {
+        Some(crate::agent::Unavailable::NoFolder) if !detected(wb) => return format!("{} work in the folder you open. {then}", join(&all)),
+        Some(crate::agent::Unavailable::NoFolder) | None => {}
+        Some(_) => return crate::agent::unavailable_reason(wb).unwrap_or_default(),
+    }
     if !ready.is_empty() {
         let verb = if ready.len() == 1 { "is" } else { "are" };
         format!("{} {verb} ready. {then}", join(&ready))
@@ -243,8 +259,6 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
         let hour = if wb.start.test_mode { 20 } else { local_hour() };
         wb.welcome.greeting = Some(greeting_for_hour(hour).to_string());
     }
-    // The agent card is built from detection (as the chat's welcome does when painted).
-    crate::agent::ensure_detect(wb, false);
     let recent: Vec<RecentEntry> = recent_entries(wb).into_iter().take(MAX_RECENT).collect();
     let focused = if wb.welcome.key_focus { wb.welcome.focused } else { None };
     let hover = wb.hover;
@@ -265,7 +279,8 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     let px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
     scene.image(logo, &crate::brand::image(crate::brand::Mark::Full, px));
     let greet = cx.text().shape(wb.welcome.greeting.as_deref().unwrap_or("Welcome"), UI_SEMIBOLD, m.px(34.0), th.text_strong);
-    let sub = cx.text().shape("Pick up where you left off, or start something new.", FontId::UI, m.px(15.0), th.desc_fg);
+    let text_room = (left + col_w - logo.right() - m.px(20.0)).max(0.0);
+    let sub = crate::view_kit::ellipsize(cx, "Pick up where you left off, or start something new.", FontId::UI, m.px(15.0), text_room, th.desc_fg);
     let gh = m.px(40.0);
     let sh = m.px(20.0);
     let ty = (y + (logo.h - gh - sh) * 0.5).round();
@@ -319,7 +334,7 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     // Recent.
     let (rx, rtop) = if narrow { (left, start_col.bottom() + m.px(32.0)) } else { (left + cw + m.px(72.0), start_top) };
     heading(scene, cx, "Recent", rx, rtop);
-    let more_l = cx.text().shape("More\u{2026}", FontId::UI, m.px(12.0), if is_hover(usize::MAX) { th.get("textLink.activeForeground", th.link_fg) } else { th.link_fg });
+    let more_l = cx.text().shape("More\u{2026}", FontId::UI, m.px(12.0), th.link_fg);
     let mut ry = rtop + head_h + m.px(12.0);
     let mut recent_items = Vec::new();
     if recent.is_empty() {
@@ -376,23 +391,38 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     let recent_col = Rect::new(rx, rtop, cw, (ry - row_gap - rtop).max(head_h));
     y = start_col.bottom().max(recent_col.bottom()) + m.px(48.0);
 
-    // 3. The agent card: one click target, opens the chat.
+    // 3. The agent card: one click target, opens the chat. The pills sit at the right, or
+    // under the text when that would leave the line less than 260 px.
     let pad_v = m.px(22.0);
-    let card = Rect::new(left, y, col_w, pad_v * 2.0 + m.px(44.0));
+    let pills = agent_pills(wb, &th);
+    let pill_ws: Vec<f32> = pills.iter().map(|(_, l, _, _)| cx.text().shape(l, FontId::UI, m.px(12.0), th.desc_fg).width().ceil() + m.px(20.0)).collect();
+    let pills_w: f32 = pill_ws.iter().map(|w| w + m.px(8.0)).sum();
+    let ic = m.px(28.0);
+    let tx = left + m.px(24.0) + ic + m.px(20.0);
+    let pills_below = !pills.is_empty() && left + col_w - m.px(24.0) - pills_w - m.px(16.0) - tx < m.px(260.0);
+    let extra = if pills_below { m.px(36.0) } else { 0.0 };
+    let card = Rect::new(left, y, col_w, pad_v * 2.0 + m.px(44.0) + extra);
     let n_agent = items.len();
     let card_bg = if is_hover(n_agent) { th.tab_active_bg } else { th.surface_raised };
     scene.rect(card, ferrum_gfx::RectStyle { fill: card_bg, border_color: th.input_border, border_width: 1.0, radius: m.px(14.0) });
-    let ic = m.px(28.0);
-    let cy = card.y + card.h * 0.5;
-    icons::draw(scene, Icon::Chat, Rect::new(card.x + m.px(24.0), (cy - ic * 0.5).round(), ic, ic), th.link_fg);
+    let text_cy = card.y + pad_v + m.px(22.0);
+    icons::draw(scene, Icon::Chat, Rect::new(card.x + m.px(24.0), (text_cy - ic * 0.5).round(), ic, ic), th.link_fg);
     let mut right = card.right() - m.px(24.0);
-    for (_, label, fg, bg) in agent_pills(wb, &th).iter().rev() {
-        let w = pill(scene, cx, &m, right, cy, label, *fg, *bg);
-        right -= w + m.px(8.0);
+    if pills_below {
+        let mut x = tx;
+        let cy = card.bottom() - pad_v - m.px(12.0);
+        for ((_, label, fg, bg), w) in pills.iter().zip(&pill_ws) {
+            pill(scene, cx, &m, x + w, cy, label, *fg, *bg);
+            x += w + m.px(8.0);
+        }
+    } else {
+        for (_, label, fg, bg) in pills.iter().rev() {
+            let w = pill(scene, cx, &m, right, text_cy, label, *fg, *bg);
+            right -= w + m.px(8.0);
+        }
     }
-    let tx = card.x + m.px(24.0) + ic + m.px(20.0);
     let text_w = (right - m.px(16.0) - tx).max(0.0);
-    let title = cx.text().shape("Work with an agent", UI_SEMIBOLD, m.px(15.0), th.text_strong);
+    let title = crate::view_kit::ellipsize(cx, "Work with an agent", UI_SEMIBOLD, m.px(15.0), text_w, th.text_strong);
     let line = crate::view_kit::ellipsize(cx, &agent_line(wb), FontId::UI, m.ui, text_w, th.desc_fg);
     scene.draw_text_line(&title, Point::new(tx, card.y + pad_v), m.px(22.0));
     scene.draw_text_line(&line, Point::new(tx, card.y + pad_v + m.px(22.0)), m.px(22.0));
