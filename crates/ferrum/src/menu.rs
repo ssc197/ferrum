@@ -182,6 +182,8 @@ pub struct PopupMenu {
     rows: Vec<(Rect, usize)>,
     /// Resolved keybinding labels (same order as `entries`).
     pub keys: Vec<Option<String>>,
+    /// Entries drawn with a check mark (a toggle that is on).
+    pub checked: Vec<usize>,
 }
 
 impl PopupMenu {
@@ -193,6 +195,7 @@ impl PopupMenu {
             rect: Rect::ZERO,
             rows: Vec::new(),
             keys,
+            checked: Vec::new(),
         }
     }
 
@@ -294,6 +297,13 @@ impl PopupMenu {
                             let kx = r.right() - pad_x * 0.6 - k.width();
                             scene.draw_text_color(k, Point::new(kx, yy + k.baseline_in(row_h)), fg.fade(0.8));
                         }
+                    }
+                    if self.checked.contains(&i) {
+                        let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
+                        let s = m.px(12.0);
+                        let c = Rect::new(r.x + (pad_x - s) * 0.5, yy + (row_h - s) * 0.5, s, s);
+                        scene.line(Point::new(c.x + s * 0.1, c.y + s * 0.55), Point::new(c.x + s * 0.4, c.y + s * 0.82), 1.5, fg);
+                        scene.line(Point::new(c.x + s * 0.4, c.y + s * 0.82), Point::new(c.x + s * 0.92, c.y + s * 0.2), 1.5, fg);
                     }
                     self.rows.push((rr, i));
                     yy += row_h;
