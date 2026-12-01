@@ -188,6 +188,13 @@ mod tests {
             "ferrum.mode.openInEditor",
             "ferrum.mode.chooseStartup",
             "ferrum.agentMode.search",
+            // The side pane and the reverts that save
+            "ferrum.agentMode.toggleChanges",
+            "ferrum.agentMode.closePane",
+            "ferrum.agentMode.openChanges",
+            "ferrum.agentMode.revealProject",
+            "agent.revertFile",
+            "agent.revertHunk",
         ] {
             assert!(flagged_by_default(id), "{id} must be flagged");
         }
