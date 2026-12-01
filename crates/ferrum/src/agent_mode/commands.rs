@@ -25,6 +25,9 @@ const IDS: &[&str] = &[
     "workbench.action.toggleSidebarVisibility",
     "workbench.action.focusNextPart",
     "workbench.action.focusPreviousPart",
+    // ctrl+0: the side bar's place is the nav; the chat is the centre
+    "workbench.action.focusSideBar",
+    "workbench.action.focusAuxiliaryBar",
     "workbench.action.files.openFolder",
     "workbench.action.openGlobalKeybindingsFile",
     "workbench.action.showAboutDialog",
