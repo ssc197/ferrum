@@ -173,7 +173,7 @@ pub fn dump(wb: &Workbench) -> (Value, Value) {
         "pending": wb.agent.scratch.pending,
         "created": wb.agent.scratch.created,
         "root": root_display(),
-        "unavailable": root().err(),
+        "unavailable": self::root().err(),
     });
     (project, scratch)
 }
