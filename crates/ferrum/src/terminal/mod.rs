@@ -23,7 +23,7 @@
 mod boxdraw;
 mod cmds;
 mod grid;
-mod input;
+pub(crate) mod input;
 mod powerline;
 
 pub use input::open_uri as open_external;

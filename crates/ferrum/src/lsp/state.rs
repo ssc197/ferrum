@@ -316,6 +316,15 @@ pub struct LspState {
     pub fs_watcher: Option<ferrum_workspace::Watcher>,
     pub watched_dirs: HashSet<PathBuf>,
     pub link: Option<(DocId, Range<usize>)>,
+    /// Ctrl+click (`nav::ctrl_click`): what to try when the server finds no definition, the
+    /// answer of a resolver / search running on a worker, the last URL opened (dump-state),
+    /// whether the status bar shows "No definition found", Restricted Mode told once.
+    pub click_fallback: Option<super::nav::Fallback>,
+    pub click_rx: Option<crossbeam_channel::Receiver<super::nav::Found>>,
+    pub opened_url: Option<String>,
+    /// The caret when "No definition found" was shown: the next caret move clears it.
+    pub status_msg: Option<Option<(DocId, usize, u64)>>,
+    pub told_restricted: bool,
     pub perf: Perf,
     pub log: Vec<String>,
     pub reconcile_needed: bool,
