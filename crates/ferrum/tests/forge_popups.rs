@@ -28,6 +28,8 @@ fn env(trusted: bool) -> Env {
     let cfg = root.join("cfg");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
+    // No real language server (its own notices would join the toasts).
+    std::fs::write(cfg.join("settings.json"), json!({ "ferrum.lsp.enabled": false }).to_string()).unwrap();
     std::fs::write(ws.join("src/main.rs"), MAIN).unwrap();
     std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"proj\"\n").unwrap();
     for i in 0..20 {
@@ -123,7 +125,7 @@ fn quick_input_box_is_600_wide_centred_at_the_top_with_28_px_rows() {
 #[test]
 fn quick_open_rows_follow_the_density() {
     let e = env(true);
-    std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.density": "compact" }).to_string()).unwrap();
+    std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.density": "compact", "ferrum.lsp.enabled": false }).to_string()).unwrap();
     let st = run(&e, "settle\ncmd workbench.action.quickOpen\nsettle");
     let rows = st["quickInput"]["rows"].as_array().unwrap();
     assert!(rows.len() >= 2, "{}", st["quickInput"]);
@@ -310,8 +312,13 @@ fn screenshots() {
     let dir = PathBuf::from(std::env::var("FERRUM_SHOTS").expect("FERRUM_SHOTS"));
     std::fs::create_dir_all(&dir).unwrap();
     let e = env(true);
+    // A shot whose script fails is reported and skipped (the "before" set has no
+    // Show more / Learn more to click).
     let shot = |name: &str, script: &str, e: &Env| {
-        run_with(e, script, Some(&dir.join(format!("d4-{name}.png"))), false);
+        let path = dir.join(format!("d4-{name}.png"));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_with(e, script, Some(&path), false))).is_err() {
+            eprintln!("shot {name} failed");
+        }
     };
     shot("command-palette", "settle\ncmd workbench.action.showCommands\ntype tog\nkey down\nsettle", &e);
     shot("quick-open", "settle\ncmd workbench.action.quickOpen\ntype fil\nsettle", &e);
