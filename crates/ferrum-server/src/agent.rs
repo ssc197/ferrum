@@ -139,7 +139,7 @@ fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 fn stamp_w(s: &manifest::Stamp) -> AgentStampW {
-    AgentStampW { len: s.len, mtime_ns: s.mtime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ctime_ns: s.ctime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ino: s.ino, mode: s.mode, kind: s.kind as u8, dev: 0, born_ns: 0 }
+    AgentStampW { len: s.len, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns, ino: s.ino, mode: s.mode, kind: s.kind as u8, dev: 0, born_ns: 0 }
 }
 
 /// [`stamp_w`] of `p` with its device and creation time (a folder's identity

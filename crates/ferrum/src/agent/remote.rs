@@ -79,7 +79,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn stamp_in(s: &AgentStampW) -> Stamp {
-    Stamp { len: s.len, mtime_ns: s.mtime_ns as i128, ctime_ns: s.ctime_ns as i128, ino: s.ino, mode: s.mode, kind: s.kind as char }
+    Stamp { len: s.len, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns, ino: s.ino, mode: s.mode, kind: s.kind as char }
 }
 
 fn program_w(p: &ProgramRef) -> AgentProgramW {

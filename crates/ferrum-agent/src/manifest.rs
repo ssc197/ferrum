@@ -28,10 +28,12 @@ use ferrum_platform::treewatch::{Changes, TreeWatch};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub len: u64,
-    pub mtime_ns: i128,
+    /// Nanoseconds since the epoch (`i64`, as the remote wire format carries it: until 2262;
+    /// with `i128` times a stamp took 64 bytes instead of 40, in every entry of a snapshot).
+    pub mtime_ns: i64,
     /// Status change time: changes with every write, chmod, rename or link count change,
     /// and cannot be set back by the writer.
-    pub ctime_ns: i128,
+    pub ctime_ns: i64,
     pub ino: u64,
     /// Permission bits and file type (Unix `st_mode`; 0 elsewhere).
     pub mode: u32,
@@ -92,7 +94,7 @@ const MAX_CONFIGS: usize = 256;
 
 /// The stamp of one `lstat` result.
 pub fn stamp(m: &std::fs::Metadata) -> Stamp {
-    let ns = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128);
+    let ns = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
     let ft = m.file_type();
     let kind = if ft.is_symlink() {
         'l'
@@ -106,7 +108,7 @@ pub fn stamp(m: &std::fs::Metadata) -> Stamp {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Stamp { len: if kind == 'd' { 0 } else { m.len() }, mtime_ns: ns(m.modified()), ctime_ns: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128, ino: m.ino(), mode: m.mode(), kind }
+        Stamp { len: if kind == 'd' { 0 } else { m.len() }, mtime_ns: ns(m.modified()), ctime_ns: m.ctime().saturating_mul(1_000_000_000).saturating_add(m.ctime_nsec()), ino: m.ino(), mode: m.mode(), kind }
     }
     #[cfg(not(unix))]
     {
