@@ -314,10 +314,16 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
     if let Some((kinds, n)) = group(Use::May) {
         bullets.push((format!("May still be read: {kinds} ({})", files(n)), Tone::Normal));
     }
-    let unchecked = cfg.failures.len() + usize::from(cfg.walk_stopped.is_some());
-    if unchecked > 0 {
+    // what could not be checked, NAMED (the first; Show Details lists every one): always one
+    // of the three lines, whatever else the dialog says
+    let unchecked: Vec<&str> = cfg.failures.iter().map(String::as_str).chain(cfg.walk_stopped.as_deref()).collect();
+    let unchecked_line = match unchecked.as_slice() {
+        [] => None,
+        [one] => Some(format!("Could not check: {one}")),
+        [first, rest @ ..] => Some(format!("Could not check {} items: {first}, and {} more (Show Details)", rest.len() + 1, rest.len())),
+    };
+    if !unchecked.is_empty() {
         bullets.truncate(2);
-        bullets.push((format!("Could not check: {unchecked} item{}", if unchecked == 1 { "" } else { "s" }), Tone::Warning));
     } else if bullets.len() < 3
         && let Some((kinds, n)) = group(Use::OtherAgent)
     {
@@ -338,6 +344,10 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
         };
         bullets.insert(0, (line, Tone::Warning));
         bullets.truncate(3);
+    }
+    if let Some(l) = unchecked_line {
+        bullets.truncate(2);
+        bullets.push((l, Tone::Warning));
     }
     let closed = cfg.key.is_none();
     let footer = if closed { "Ferrum will ask again next time because some items could not be checked." } else { "Ferrum asks again only if these files change." };
@@ -1229,4 +1239,49 @@ pub fn unannounced(wb: &Workbench, conn: &str, turn: TurnId) -> Option<(Vec<Unan
         .map(|d| Unannounced { path: d.path.clone(), change: d.change.as_str(), dangerous: d.dangerous, saved: saved(d) })
         .collect();
     Some((v, *truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_agent::project_config::{Finding, Kind};
+
+    fn found(file: &str, kind: Kind) -> Finding {
+        Finding { file: file.into(), kind, outside: false, lines: vec!["present".into()] }
+    }
+
+    /// With "Load this project's skills" on, the line
+    /// about the project's settings was put first and the "Could not check" line was cut
+    /// off; the dialog said only that "some items could not be checked". Whatever else it
+    /// shows, the dialog's short form names what it could not check.
+    #[test]
+    fn the_dialog_names_what_it_could_not_check() {
+        let big = ".claude/skills/big.md is too big to check (2048 KiB; Ferrum reads at most 1024 KiB)";
+        let cfg = ProjectConfig {
+            findings: vec![
+                found(".claude/settings.json", Kind::ClaudeSettings),
+                found("CLAUDE.md", Kind::ClaudeInstructions),
+                found(".claude/skills", Kind::ClaudeItems),
+                found(".mcp.json", Kind::ClaudeMcp),
+                found(".claude/settings.local.json", Kind::ClaudeLocalSettings),
+                found("AGENTS.md", Kind::AgentsInstructions),
+            ],
+            failures: vec![big.into()],
+            settings_effects: vec!["enabledPlugins".into()],
+            ..Default::default()
+        };
+        for family in [Family::ClaudeBridgeProject, Family::ClaudeBridge { limits: true }, Family::ClaudeBridge { limits: false }, Family::CodexBridge] {
+            let (_, s) = gate_summary("Claude Code", family, &cfg, Some(true));
+            let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(b.len() <= 3, "{family:?}: {b:?}");
+            assert!(b.contains(&format!("Could not check: {big}").as_str()), "{family:?}: {b:?}");
+            assert_eq!(s.footer, "Ferrum will ask again next time because some items could not be checked.");
+        }
+        // several: the first is named, the count says how many more (Show Details lists them)
+        let mut two = cfg.clone();
+        two.failures.push("x could not be read (Access is denied.)".into());
+        let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &two, Some(true));
+        let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(b.contains(&format!("Could not check 2 items: {big}, and 1 more (Show Details)").as_str()), "{b:?}");
+    }
 }

@@ -587,7 +587,7 @@ fn c_a_scan_that_fails_closed_asks_once_per_decision_and_never_sticks() {
     assert_eq!(code, 0, "{out}");
     let m = &state(&e, "m.json")["modal"];
     let bullets = m["summary"]["bullets"].to_string();
-    assert!(bullets.contains("{\"text\":\"Could not check: 1 item\",\"tone\":\"warning\"}"), "{bullets}");
+    assert!(bullets.contains("{\"text\":\"Could not check: .claude/settings.local.json is a link leading outside this folder (an agent may still follow it)\",\"tone\":\"warning\"}"), "{bullets}");
     assert_eq!(m["summary"]["footer"], "Ferrum will ask again next time because some items could not be checked.");
     assert!(details(m).contains("link leading outside this folder") && details(m).contains("[Not checked]"), "{}", details(m));
     assert!(m["summary"]["bullets"].as_array().unwrap().len() <= 3);
