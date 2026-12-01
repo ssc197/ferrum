@@ -1205,6 +1205,126 @@ fn ctrl_hover_link_and_ctrl_click_definition() {
     assert_eq!(code, 0, "{err}\n{}", serde_json::to_string_pretty(&st["lsp"]).unwrap_or_default());
 }
 
+// ------------------------------------------- Ctrl+click without (or past) a language server
+
+/// The window point of (1-based line, 1-based column + 0.5) in `file` opened in `e.ws`.
+fn point_of(e: &Env, file: &Path, line: u32, col: u32) -> (f64, f64) {
+    let (code, err, st) = run(e, "settle", &[&p(&e.ws), &p(file)]);
+    assert_eq!(code, 0, "{err}");
+    let d = &st["active"]["display"];
+    let (tx, ty) = (d["text"][0].as_f64().unwrap(), d["text"][1].as_f64().unwrap());
+    let (lh, adv) = (d["lineH"].as_f64().unwrap(), d["adv"].as_f64().unwrap());
+    (tx + (col as f64 - 0.5) * adv, ty + (line as f64 - 0.5) * lh)
+}
+
+/// A workspace whose only configured server is the fake Rust one: TypeScript, Python,
+/// JSON and Markdown files have none.
+fn click_env() -> Env {
+    env(json!({}))
+}
+
+/// Ctrl+hover underlines an import specifier and Ctrl+click opens the imported file (no
+/// server: Ferrum's own resolver); Back returns.
+#[test]
+fn ctrl_click_on_an_import_opens_the_file_without_a_server() {
+    let e = click_env();
+    std::fs::write(e.ws.join("src/util.ts"), "export function util() {}\n").unwrap();
+    let f = e.ws.join("src/app.ts");
+    std::fs::write(&f, "import { util } from './util';\nutil();\n").unwrap();
+    // `./util` is columns 23-28 of line 1
+    let (x, y) = point_of(&e, &f, 1, 25);
+    let script = format!(
+        "settle\nctrlmove {x} {y}\nassert-state /lsp/link \"'./util'\"\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"util.ts\"\n\
+         key ctrl+alt+-\nwait-for 3000 /active/path contains \"app.ts\""
+    );
+    let (code, err, st) = run(&e, &script, &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+/// Python: `from .models import User` opens models.py; a path in package.json and in a
+/// Markdown link open the file they name.
+#[test]
+fn ctrl_click_on_python_imports_and_paths_in_json_and_markdown() {
+    let e = click_env();
+    std::fs::create_dir_all(e.ws.join("app")).unwrap();
+    std::fs::write(e.ws.join("app/models.py"), "class User:\n    pass\n").unwrap();
+    let f = e.ws.join("app/views.py");
+    std::fs::write(&f, "from .models import User\n").unwrap();
+    let (x, y) = point_of(&e, &f, 1, 9);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"models.py\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    std::fs::write(e.ws.join("src/index.js"), "module.exports = 1;\n").unwrap();
+    let pj = e.ws.join("package.json");
+    std::fs::write(&pj, "{\n  \"main\": \"./src/index.js\"\n}\n").unwrap();
+    let (x, y) = point_of(&e, &pj, 2, 16);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"index.js\""), &[&p(&e.ws), &p(&pj)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let md = e.ws.join("README.md");
+    std::fs::write(&md, "See [models](app/models.py) and https://example.com/docs.\n").unwrap();
+    let (x, y) = point_of(&e, &md, 1, 17);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /active/path contains \"models.py\""), &[&p(&e.ws), &p(&md)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    // a URL goes to the browser (recorded instead in scripted runs)
+    let (x, y) = point_of(&e, &md, 1, 40);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nsettle\nassert-state /lsp/openedUrl \"https://example.com/docs\""), &[&p(&e.ws), &p(&md)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+}
+
+/// No server: Ctrl+click on a call jumps to the definition in the same file; one defined
+/// in two other files offers both in a picker; none says so in the status bar.
+#[test]
+fn ctrl_click_without_a_server_falls_back_to_definitions() {
+    let e = click_env();
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "def helper():\n    pass\n\nhelper()\nshared()\nnowhere()\n").unwrap();
+    std::fs::write(e.ws.join("a.py"), "def shared():\n    pass\n").unwrap();
+    std::fs::write(e.ws.join("b.py"), "x = 1\n\ndef shared():\n    pass\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nassert-state /active/cursors/0/col 5\nkey ctrl+alt+-\nassert-state /active/cursors/0/line 4"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let (x, y) = point_of(&e, &f, 5, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /quickInput/items/1 != null\nassert-state /quickInput/items/2 null\nkey enter\nwait-for 3000 /active/path contains \".py\"\nsettle"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["quickInput"]);
+    assert!(st["active"]["path"].as_str().is_some_and(|s| s.ends_with("a.py") || s.ends_with("b.py")), "{}", st["active"]["path"]);
+    let (x, y) = point_of(&e, &f, 6, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 5000 /status contains \"No definition found for 'nowhere'\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["status"]);
+}
+
+/// A server that answers no definition: the same-file fallback, then the status message.
+#[test]
+fn ctrl_click_when_the_server_finds_nothing() {
+    let e = env(json!({ "responses": { "textDocument/definition": { "result": [] } } }));
+    let f = e.ws.join("src/main.rs");
+    std::fs::write(&f, "fn local() {}\nfn main() {\n    local();\n    missing();\n}\n").unwrap();
+    let (x, y) = point_of(&e, &f, 3, 6);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nassert-state /active/cursors/0/col 4"), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
+    let (x, y) = point_of(&e, &f, 4, 6);
+    let (code, err, st) = run(&e, &format!("settle\n{READY}\nctrlclick {x} {y}\nwait-for 5000 /status contains \"No definition found for 'missing'\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["status"]);
+}
+
+/// Restricted Mode says that language servers are off (and the server-less fallback
+/// still works); a missing server's notice names the install command.
+#[test]
+fn ctrl_click_in_restricted_mode_and_missing_server_notice() {
+    let e = click_env();
+    record_trust(&e.cfg, &e.ws, false);
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "def helper():\n    pass\n\nhelper()\n").unwrap();
+    let (x, y) = point_of(&e, &f, 4, 3);
+    let (code, err, st) = run(&e, &format!("settle\nctrlclick {x} {y}\nwait-for 3000 /active/cursors/0/line == 1\nwait-for 3000 /toasts contains \"Restricted Mode\""), &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
+    let e = env_with(json!({}), json!({ "ferrum.lsp.servers": { "rust": { "command": FAKE, "args": [] }, "python": { "command": "pyright-langserver", "args": ["--stdio"] } } }));
+    let f = e.ws.join("main.py");
+    std::fs::write(&f, "x = 1\n").unwrap();
+    let (code, err, st) = run(&e, "settle\nwait-for 10000 /toasts contains \"pyright\"\nsettle", &[&p(&e.ws), &p(&f)]);
+    assert_eq!(code, 0, "{err}\n{}", st["toasts"]);
+    let msg = st["toasts"].to_string();
+    assert!(msg.contains("npm install -g pyright"), "{msg}");
+}
+
 /// `$/progress` shows in the status bar item; `window/logMessage` lands in the log.
 #[test]
 fn progress_in_status_bar_and_log_messages() {
