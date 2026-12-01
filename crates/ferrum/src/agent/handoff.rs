@@ -284,7 +284,7 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     // the git service is dormant in Agent Mode: the branch from `.git/HEAD` (no `git`
     // process)
     if f.branch.is_none() && !super::hostfs::folder_is_remote(wb) {
-        f.branch = head_branch(&root);
+        f.branch = super::hostfs::git_head_branch(wb, &root);
     }
     // the mode the USER had (the notes request switched the chat to the read-only one)
     if matches!(job.stage, Stage::Notes { .. } | Stage::Mode { .. }) {
@@ -316,30 +316,8 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     (doc, diff)
 }
 
-/// The branch named by `<root>/.git/HEAD` (at most 256 bytes read): `ref: refs/heads/<name>`
-/// gives the name; a `.git` file with `gitdir:` is followed once; anything else: none.
-pub fn head_branch(root: &Path) -> Option<String> {
-    fn read_small(p: &Path) -> Option<String> {
-        use std::io::Read;
-        let mut buf = [0u8; 256];
-        let n = std::fs::File::open(p).ok()?.read(&mut buf).ok()?;
-        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
-    }
-    let dot = root.join(".git");
-    let git_dir = if dot.is_dir() {
-        dot
-    } else {
-        let t = read_small(&dot)?;
-        let d = PathBuf::from(t.trim().strip_prefix("gitdir:")?.trim());
-        if d.is_absolute() { d } else { root.join(d) }
-    };
-    let head = read_small(&git_dir.join("HEAD"))?;
-    let name = head.trim().strip_prefix("ref: refs/heads/")?.trim();
-    (!name.is_empty() && !name.contains(['\n', '\0'])).then(|| name.to_string())
-}
-
 /// The document as it is now: the open buffer (edited or not), else the file.
-fn current_text(wb: &Workbench, path: &Path) -> Option<String> {
+pub(crate) fn current_text(wb: &Workbench, path: &Path) -> Option<String> {
     let norm = crate::docs::normalize_path(path);
     match wb.docs.iter().find(|d| d.buffer.path().map(crate::docs::normalize_path).as_deref() == Some(norm.as_path())) {
         Some(d) => Some(d.buffer.text()),

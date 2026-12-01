@@ -1816,7 +1816,7 @@ impl ChatView {
             }
             // Agent Mode: the handoff document in the side pane
             Act::OpenHandoff(p) if centre::is_agent(wb) => {
-                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                let text = super::handoff::current_text(wb, &p).unwrap_or_default();
                 crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: None });
             }
             Act::OpenHandoff(p) => {
