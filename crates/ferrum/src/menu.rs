@@ -3,7 +3,7 @@
 
 use crate::theme::UiTheme;
 use crate::workbench::Metrics;
-use ferrum_gfx::{Cx, FontId, Point, Rect, RectStyle, Scene};
+use ferrum_gfx::{Cx, FontId, Point, Rect, Scene};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +172,9 @@ pub fn menubar() -> Vec<MenuDef> {
     ]
 }
 
+/// The corner radius of popup menus, at zoom 1.
+const MENU_RADIUS: f32 = 10.0;
+
 /// An open popup menu (dropdown or context menu).
 pub struct PopupMenu {
     pub entries: Vec<MenuEntry>,
@@ -222,11 +225,16 @@ impl PopupMenu {
         self.selected.and_then(|i| self.entries.get(i))
     }
 
+    /// Radius 10, padding 6, rows of `menu_row_h` (radius 6, padding
+    /// 0 10), the keybinding at the right in `ferrum.text.subtle`, separators 1 px with 4 px
+    /// above and below, elevation 1. A menu with checked entries keeps a 16 px check column.
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         self.rows.clear();
-        let row_h = m.px(26.0);
+        let row_h = m.menu_row_h;
         let sep_h = m.px(9.0);
-        let pad_x = m.px(26.0);
+        let pad = m.px(6.0);
+        let row_pad = m.px(10.0);
+        let check_w = if self.checked.is_empty() { 0.0 } else { m.px(16.0) + m.px(6.0) };
         let fs = m.ui;
         let mut label_w: f32 = 0.0;
         let mut key_w: f32 = 0.0;
@@ -235,9 +243,7 @@ impl PopupMenu {
             if let MenuEntry::Item { label, .. } = e {
                 let l = cx.text().shape(label, FontId::UI, fs, th.menu_fg);
                 label_w = label_w.max(l.width());
-                let k = self.keys.get(i).cloned().flatten().map(|k| {
-                    cx.text().shape(&k, FontId::UI, fs, th.menu_fg.fade(0.75))
-                });
+                let k = self.keys.get(i).cloned().flatten().map(|k| cx.text().shape(&k, FontId::UI, m.px(12.0), th.text_subtle));
                 if let Some(k) = &k {
                     key_w = key_w.max(k.width());
                 }
@@ -246,13 +252,9 @@ impl PopupMenu {
                 shaped.push(None);
             }
         }
-        let w = (pad_x + label_w + m.px(40.0) + key_w + pad_x * 0.6).max(m.px(220.0));
-        let h: f32 = self
-            .entries
-            .iter()
-            .map(|e| if e.is_item() { row_h } else { sep_h })
-            .sum::<f32>()
-            + m.px(8.0);
+        let gap = if key_w > 0.0 { m.px(32.0) } else { 0.0 };
+        let w = (pad * 2.0 + row_pad * 2.0 + check_w + label_w + gap + key_w).ceil().max(m.px(200.0));
+        let h: f32 = self.entries.iter().map(|e| if e.is_item() { row_h } else { sep_h }).sum::<f32>() + pad * 2.0;
         let mut x = self.origin.x;
         let mut y = self.origin.y;
         if x + w > area.right() {
@@ -261,47 +263,34 @@ impl PopupMenu {
         if y + h > area.bottom() {
             y = (area.bottom() - h).max(area.y);
         }
-        let r = Rect::new(x, y, w, h);
+        let r = Rect::new(x.round(), y.round(), w, h);
         self.rect = r;
         scene.push_layer();
-        scene.shadow_rounded(r.translate(Point::new(0.0, 2.0)), 5.0, m.px(10.0), th.shadow);
-        scene.rect(
-            r,
-            RectStyle {
-                fill: th.menu_bg,
-                border_color: th.menu_border,
-                border_width: 1.0,
-                radius: 5.0,
-            },
-        );
-        let mut yy = r.y + m.px(4.0);
+        crate::view_kit::popup_box(scene, th, m, r, MENU_RADIUS * m.zoom, th.menu_bg, th.menu_border, 1);
+        let mut yy = r.y + pad;
         for (i, e) in self.entries.iter().enumerate() {
             match e {
                 MenuEntry::Separator => {
-                    scene.fill_rect(
-                        Rect::new(r.x + m.px(10.0), yy + sep_h * 0.5, r.w - m.px(20.0), 1.0),
-                        th.menu_separator,
-                    );
+                    scene.fill_rect(Rect::new(r.x + pad + row_pad, yy + m.px(4.0), r.w - (pad + row_pad) * 2.0, 1.0), th.menu_separator);
                     yy += sep_h;
                 }
                 MenuEntry::Item { .. } => {
-                    let rr = Rect::new(r.x + m.px(4.0), yy, r.w - m.px(8.0), row_h);
+                    let rr = Rect::new(r.x + pad, yy, r.w - pad * 2.0, row_h);
                     let sel = self.selected == Some(i);
                     if sel {
-                        scene.fill_rounded(rr, 3.0, th.menu_sel_bg);
+                        scene.fill_rounded(rr, m.px(6.0), th.menu_sel_bg);
                     }
+                    let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
                     if let Some(Some((l, k))) = shaped.get(i) {
-                        let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
-                        scene.draw_text_color(l, Point::new(r.x + pad_x, yy + l.baseline_in(row_h)), fg);
+                        scene.draw_text_color(l, Point::new(rr.x + row_pad + check_w, yy + l.baseline_in(row_h)), fg);
                         if let Some(k) = k {
-                            let kx = r.right() - pad_x * 0.6 - k.width();
-                            scene.draw_text_color(k, Point::new(kx, yy + k.baseline_in(row_h)), fg.fade(0.8));
+                            let kx = rr.right() - row_pad - k.width();
+                            scene.draw_text_color(k, Point::new(kx.round(), yy + k.baseline_in(row_h)), th.text_subtle);
                         }
                     }
                     if self.checked.contains(&i) {
-                        let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
                         let s = m.px(12.0);
-                        let c = Rect::new(r.x + (pad_x - s) * 0.5, yy + (row_h - s) * 0.5, s, s);
+                        let c = Rect::new(rr.x + row_pad + (m.px(16.0) - s) * 0.5, yy + (row_h - s) * 0.5, s, s);
                         scene.line(Point::new(c.x + s * 0.1, c.y + s * 0.55), Point::new(c.x + s * 0.4, c.y + s * 0.82), 1.5, fg);
                         scene.line(Point::new(c.x + s * 0.4, c.y + s * 0.82), Point::new(c.x + s * 0.92, c.y + s * 0.2), 1.5, fg);
                     }
@@ -311,5 +300,15 @@ impl PopupMenu {
             }
         }
         scene.pop_layer();
+    }
+
+    /// Painted rects for scripted tests: the box, its corner radius and each item row.
+    pub fn dump(&self, m: &Metrics) -> serde_json::Value {
+        let j = |r: Rect| serde_json::json!([r.x, r.y, r.w, r.h]);
+        serde_json::json!({
+            "rect": j(self.rect),
+            "radius": MENU_RADIUS * m.zoom,
+            "rows": self.rows.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>(),
+        })
     }
 }

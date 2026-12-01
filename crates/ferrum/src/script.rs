@@ -1403,6 +1403,8 @@ impl Workbench {
                 _ => None,
             }).collect::<Vec<_>>()),
             "contextMenuSelected": self.context_menu.as_ref().and_then(|m| m.selected),
+            // The open popup menu (a context menu, else a menu bar dropdown): its rects.
+            "popupMenu": self.context_menu.as_ref().or(self.menu_open.as_ref().map(|(_, m)| m)).map(|pm| pm.dump(&self.m)),
             "menuOpen": self.menu_open.as_ref().map(|(i, _)| self.menu_titles[*i]),
             "sidebarVisible": self.sidebar.visible,
             "sidebarActive": self.sidebar.active_id(),

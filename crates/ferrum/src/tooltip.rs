@@ -18,12 +18,11 @@
 //!
 //! A tooltip never takes focus or input; it is painted on a top layer.
 //!
-//! Colours: `editorHoverWidget.background`, `editorHoverWidget.foreground`,
-//! `editorHoverWidget.border` (the keys VS Code's workbench hover uses), shadow
-//! `widget.shadow`.
+//! Look: `ferrum.surface.raised` with a 1 px `ferrum.popup.border`,
+//! radius 8, padding 6 10, `ui.label` text in `foreground`, elevation 1.
 
 use crate::workbench::{Hit, Workbench};
-use ferrum_gfx::{Cx, FontId, Point, Rect, RectStyle, Scene, TextStyle};
+use ferrum_gfx::{Cx, FontId, Point, Rect, Scene, TextStyle};
 use std::time::Duration;
 
 /// Where the tooltip sits relative to the item it describes (the first choice; it flips
@@ -166,17 +165,19 @@ impl Workbench {
         let m = self.m;
         let win = Rect::new(0.0, 0.0, self.size.w, self.size.h);
         let margin = m.px(4.0);
-        let pad_x = m.px(8.0);
-        let pad_y = m.px(4.0);
+        // Padding 6 10, `ui.label` (12 / 16).
+        let pad_x = m.px(10.0);
+        let pad_y = m.px(6.0);
+        let fs = m.px(12.0);
         let max_w = m.px(500.0).min(win.w - margin * 2.0).max(m.px(40.0));
-        let lines = wrap(cx, &t.text, m.ui, max_w - pad_x * 2.0 - 2.0);
-        let line_h = m.px(19.0);
+        let lines = wrap(cx, &t.text, fs, max_w - pad_x * 2.0);
+        let line_h = m.px(16.0);
         let mut text_w: f32 = 0.0;
         for l in &lines {
-            text_w = text_w.max(cx.text().shape(l, FontId::UI, m.ui, ferrum_gfx::Color::WHITE).width());
+            text_w = text_w.max(cx.text().shape(l, FontId::UI, fs, ferrum_gfx::Color::WHITE).width());
         }
-        let w = (text_w + pad_x * 2.0 + 2.0).ceil().min(win.w - margin * 2.0);
-        let h = (lines.len() as f32 * line_h + pad_y * 2.0 + 2.0).ceil();
+        let w = (text_w + pad_x * 2.0).ceil().min(win.w - margin * 2.0);
+        let h = (lines.len() as f32 * line_h + pad_y * 2.0).ceil();
         let gap = m.px(2.0);
         let a = t.anchor;
         let fits_y = |y: f32| y >= margin && y + h <= win.h - margin;
@@ -204,12 +205,13 @@ impl Workbench {
         let th = &self.theme;
         let m = &self.m;
         scene.push_layer();
-        scene.shadow_rounded(s.rect.translate(Point::new(0.0, 2.0)), 4.0, m.px(8.0), th.shadow);
-        scene.rect(s.rect, RectStyle { fill: th.hover_bg, border_color: th.hover_border, border_width: 1.0, radius: 4.0 });
-        let line_h = m.px(19.0);
+        // Radius 8, `ferrum.surface.raised`, a 1 px popup border, elevation 1.
+        crate::view_kit::popup_box(scene, th, m, s.rect, m.px(8.0), th.surface_raised, th.popup_border, 1);
+        let line_h = m.px(16.0);
+        let fs = m.px(12.0);
         for (i, l) in s.lines.iter().enumerate() {
-            let shaped = cx.text().shape_line(l, FontId::UI, m.ui, &[(0..l.len(), TextStyle::color(th.hover_fg))]);
-            scene.draw_text_line(&shaped, Point::new(s.rect.x + m.px(8.0) + 1.0, s.rect.y + 1.0 + m.px(4.0) + i as f32 * line_h), line_h);
+            let shaped = cx.text().shape_line(l, FontId::UI, fs, &[(0..l.len(), TextStyle::color(th.fg))]);
+            scene.draw_text_line(&shaped, Point::new(s.rect.x + m.px(10.0), s.rect.y + m.px(6.0) + i as f32 * line_h), line_h);
         }
         scene.pop_layer();
     }
