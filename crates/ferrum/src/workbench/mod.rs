@@ -10,6 +10,7 @@ pub mod paint;
 pub mod views;
 pub mod breadcrumbs;
 pub mod welcome;
+pub mod pane;
 
 pub use edit::{EditError, UndoGroup};
 pub use files::{OpenOptions, SaveKind};
@@ -922,8 +923,8 @@ impl Workbench {
             crate::commands::Command::new("workbench.test.minimapBudget", "Minimap Budget (test)", |wb, _, a| {
                 let us = a.get("us").and_then(Value::as_u64).unwrap_or(6000);
                 for g in &mut wb.groups {
-                    for t in &mut g.tabs {
-                        t.view.minimap.budget = Some(Duration::from_micros(us));
+                    for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                        tv.minimap.budget = Some(Duration::from_micros(us));
                     }
                 }
             })
@@ -1425,9 +1426,9 @@ impl Workbench {
                 let now = Instant::now();
                 let mut again = false;
                 for g in &mut self.groups {
-                    for t in &mut g.tabs {
-                        if t.view.scroll.is_animating() {
-                            again |= t.view.scroll.tick(now);
+                    for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                        if tv.scroll.is_animating() {
+                            again |= tv.scroll.tick(now);
                         }
                     }
                 }
@@ -1465,7 +1466,7 @@ impl Workbench {
         let animating = self
             .groups
             .iter()
-            .any(|g| g.tabs.iter().any(|t| t.view.scroll.is_animating()));
+            .any(|g| g.tabs.iter().filter_map(|t| t.view()).any(|v| v.scroll.is_animating()));
         if animating {
             self.timers.request(cx, ferrum_gfx::ui::SmoothScroll::FRAME, TIMER_SCROLL);
         }
@@ -1707,7 +1708,8 @@ impl Workbench {
             g.tabs.len().hash(&mut h);
             g.active.hash(&mut h);
             for t in &g.tabs {
-                t.view.doc.hash(&mut h);
+                t.doc().hash(&mut h);
+                t.pane_kind().hash(&mut h);
                 t.preview.hash(&mut h);
             }
         }

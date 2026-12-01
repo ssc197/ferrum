@@ -193,9 +193,9 @@ impl Workbench {
         let ranges = e.ranges.clone();
         let buf = &d.buffer;
         for g in &mut self.groups {
-            for t in &mut g.tabs {
-                if t.view.doc == doc && t.view.folds.match_ranges(&ranges) {
-                    t.view.folds_changed(buf);
+            for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                if tv.doc == doc && tv.folds.match_ranges(&ranges) {
+                    tv.folds_changed(buf);
                 }
             }
         }
@@ -394,8 +394,8 @@ impl Workbench {
     pub fn save_folds(&mut self) {
         let mut out: Vec<(String, Option<ferrum_workspace::state::FoldMemo>)> = Vec::new();
         for g in &self.groups {
-            for t in &g.tabs {
-                if let Some(m) = self.fold_memo(&t.view) {
+            for tv in g.tabs.iter().filter_map(|t| t.view()) {
+                if let Some(m) = self.fold_memo(tv) {
                     out.push(m);
                 }
             }
@@ -440,11 +440,11 @@ impl Workbench {
         let lines = d.buffer.len_lines() as u32;
         let mut any = false;
         for g in &mut self.groups {
-            for t in &mut g.tabs {
-                if t.view.doc == doc && t.view.folds.is_empty() {
-                    t.view.folds.collapsed = memo.folds.iter().copied().filter(|f| f.1 < lines && f.0 < f.1).collect();
-                    t.view.folds.collapsed.sort_unstable();
-                    t.view.folds_changed(&d.buffer);
+            for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                if tv.doc == doc && tv.folds.is_empty() {
+                    tv.folds.collapsed = memo.folds.iter().copied().filter(|f| f.1 < lines && f.0 < f.1).collect();
+                    tv.folds.collapsed.sort_unstable();
+                    tv.folds_changed(&d.buffer);
                     any = true;
                 }
             }

@@ -237,6 +237,17 @@ impl Workbench {
                 g.paint_strip(scene, cx, &self.docs, &th, &m, focused_group && self.focus == Focus::Editor);
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
+            // A pane tab (the Settings editor) paints itself below the tab strip.
+            if self.groups[gi].active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+                let (strip, gr) = (self.groups[gi].strip, self.groups[gi].rect);
+                let body = Rect::new(gr.x, strip.bottom(), gr.w, (gr.bottom() - strip.bottom()).max(0.0));
+                let focused = focused_group && self.focus == Focus::Editor && self.window_focused && self.quick.is_none() && self.modal.is_none();
+                let ti = self.groups[gi].active;
+                scene.push_clip(body);
+                super::pane::with_pane(self, gi, ti, |p, wb| p.paint(wb, scene, cx, body, focused));
+                scene.pop_clip();
+                continue;
+            }
             if super::breadcrumbs::shown(self, gi) {
                 let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
                 let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
@@ -249,8 +260,7 @@ impl Workbench {
                 && self.quick.is_none()
                 && self.modal.is_none();
             let g = &mut self.groups[gi];
-            let Some(tab) = g.active_tab_mut() else { continue };
-            let view = &mut tab.view;
+            let Some(view) = g.active_view_mut() else { continue };
             let caret_focus = editor_focused && view.find.focus == crate::editor::find::FindFocus::None;
             if let Some(doc) = self.docs.get_mut(view.doc) {
                 let inp = PaintInput {

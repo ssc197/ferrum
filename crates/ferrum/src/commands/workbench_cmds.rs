@@ -302,7 +302,7 @@ pub fn register(r: &mut CommandRegistry) {
             d.views += 1;
         }
         let g = wb.active_group;
-        wb.groups[g].add(crate::tabs::Tab { view: crate::editor::EditorView::new(vid, id), preview: false }, |_| false);
+        wb.groups[g].add(crate::tabs::Tab::new(crate::editor::EditorView::new(vid, id), false), |_| false);
         wb.focus = Focus::Editor;
         wb.reset_blink(cx);
     }));
@@ -357,8 +357,8 @@ pub fn register(r: &mut CommandRegistry) {
     r.register(c("workbench.action.closeAllEditors", "Close All Editors", "View", |wb, cx, _| wb.close_all(cx, false)));
     r.register(c("workbench.action.closeOtherEditors", "Close Other Editors in Group", "View", |wb, cx, _| {
         let g = &wb.groups[wb.active_group];
-        let keep = g.active_view().map(|v| v.id);
-        let ids: Vec<_> = g.tabs.iter().map(|t| t.view.id).filter(|id| Some(*id) != keep).collect();
+        let keep = g.active_tab().map(|t| t.id());
+        let ids: Vec<_> = g.tabs.iter().map(|t| t.id()).filter(|id| Some(*id) != keep).collect();
         for id in ids {
             wb.close_view(cx, id, false);
         }
@@ -367,8 +367,8 @@ pub fn register(r: &mut CommandRegistry) {
         let ids: Vec<_> = wb.groups[wb.active_group]
             .tabs
             .iter()
-            .filter(|t| !wb.docs.get(t.view.doc).is_some_and(|d| d.is_dirty()))
-            .map(|t| t.view.id)
+            .filter(|t| !t.doc().and_then(|d| wb.docs.get(d)).is_some_and(|d| d.is_dirty()))
+            .map(|t| t.id())
             .collect();
         for id in ids {
             wb.close_view(cx, id, false);

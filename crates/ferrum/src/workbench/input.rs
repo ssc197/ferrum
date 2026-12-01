@@ -171,11 +171,11 @@ impl Workbench {
     pub fn clear_drag(&mut self, cx: &mut Cx) {
         self.drag = None;
         for g in &mut self.groups {
-            for t in &mut g.tabs {
-                t.view.drag = None;
-                t.view.drag_pos = None;
-                t.view.vbar.mouse_up();
-                t.view.hbar.mouse_up();
+            for tv in g.tabs.iter_mut().filter_map(|t| t.view_mut()) {
+                tv.drag = None;
+                tv.drag_pos = None;
+                tv.vbar.mouse_up();
+                tv.hbar.mouse_up();
             }
         }
         self.timers.cancel(cx, TIMER_AUTOSCROLL);
@@ -302,7 +302,7 @@ impl Workbench {
     /// Any drag in progress (workbench sash / tab drag or an editor selection / scrollbar drag).
     pub fn any_drag(&self) -> bool {
         self.drag.is_some()
-            || self.groups.iter().any(|g| g.tabs.iter().any(|t| t.view.drag.is_some() || t.view.drag_pos.is_some()))
+            || self.groups.iter().any(|g| g.tabs.iter().filter_map(|t| t.view()).any(|v| v.drag.is_some() || v.drag_pos.is_some()))
     }
 
     /// A dialog / menu / quick input took input: it gets the mouse-up that would end a drag,
@@ -1177,7 +1177,7 @@ impl Workbench {
     fn tab_clicked(&mut self, gi: usize, th: TabHit, button: MouseButton, pos: Point, clicks: u32, cx: &mut Cx) {
         match (th, button) {
             (TabHit::Tab(i), MouseButton::Middle) | (TabHit::Close(i), MouseButton::Left) => {
-                if let Some(v) = self.groups[gi].tabs.get(i).map(|t| t.view.id) {
+                if let Some(v) = self.groups[gi].tabs.get(i).map(|t| t.id()) {
                     self.close_view(cx, v, false);
                 }
             }

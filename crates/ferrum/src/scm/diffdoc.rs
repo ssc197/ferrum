@@ -76,7 +76,9 @@ pub fn open_diff(wb: &mut Workbench, cx: &mut Cx, shared: &Shared, path: &HostPa
     if let Some(r) = first
         && let Some(i) = wb.groups[wb.active_group].index_of_doc(id)
     {
-        wb.groups[wb.active_group].tabs[i].view.goto_on_load = Some((r.saturating_sub(3) + 1, 1));
+        if let Some(v) = wb.groups[wb.active_group].tabs[i].view_mut() {
+            v.goto_on_load = Some((r.saturating_sub(3) + 1, 1));
+        }
         wb.apply_pending_view_state(id);
     }
 }
