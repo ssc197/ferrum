@@ -108,14 +108,16 @@ fn agent_flag_opens_a_chat_only_window_with_dormant_services() {
     assert_eq!(a["workspace"], p(&e.ws));
     assert_eq!(git_runs(&e), 0, "no git process was started");
     assert_eq!(lsp_messages(&e), 0, "no language server was started");
-    // the chat is the window: no activity bar, editor, panel or status bar on screen
+    // the chat is the window: no activity bar, editor, panel or status bar on screen; the
+    // side bar's place is the navigation
     let l = &a["layout"];
-    for k in ["activity", "sidebar", "editor", "panel", "status"] {
+    for k in ["activity", "editor", "panel", "status"] {
         assert!(l[k].as_array().unwrap().iter().all(|v| v.as_f64() == Some(0.0)) || l[k][2] == 0.0, "{k} is empty: {}", l[k]);
     }
+    assert_eq!(l["sidebar"], l["nav"], "the side bar's rect is the nav");
     let aux = l["aux"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
-    assert_eq!(aux[0], 8.0, "the centre starts at the edge gap: {aux:?}");
-    assert!(aux[2] > 1200.0, "the centre spans the window: {aux:?}");
+    assert_eq!(aux[0], 296.0, "the centre starts after the nav (8 + 280 + 8): {aux:?}");
+    assert!(aux[2] > 900.0, "the centre spans the rest of the window: {aux:?}");
     assert_eq!(a["auxVisible"], true);
     assert_eq!(a["chat"]["placement"]["header"], "tabs", "{}", a["chat"]["placement"]);
     assert!(a["chat"]["placement"]["columnW"].as_f64().unwrap() <= 760.0, "{}", a["chat"]["placement"]);
