@@ -801,11 +801,12 @@ fn opened_folder_under_a_trusted_parent_still_prompts() {
     std::fs::write(ws.join(".vscode/settings.json"), evil.to_string()).unwrap();
     std::fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
     write_trust(&e, &[&parent], &[]);
-    let (code, err, st) = run(&e, &format!("settle\nassert-state /modal/message \"Do you trust the authors of the files in this folder?\"\nassert-state /trust {{\"trusted\":false,\"decided\":false}}\n{RESTRICTED}\nsettle"), &[&p(&ws), &p(&ws.join("main.rs"))]);
+    let (code, err, st) = run(&e, &format!("settle\nassert-state /modal/message \"Do you trust the authors of the files in this folder?\"\nassert-state /trust {{\"trusted\":false,\"decided\":false}}\n{RESTRICTED}\nadvance 500\nclick-at /modal/learnMoreRect\nsettle"), &[&p(&ws), &p(&ws.join("main.rs"))]);
     assert_eq!(code, 0, "{err}\n{}", st["lsp"]);
     assert_eq!(st["lsp"]["servers"], json!([]));
     assert!(!marker.exists(), "the workspace server command ran under a trusted parent");
-    assert!(st["modal"]["detail"].as_str().unwrap().contains("a parent folder you trusted does not trust it"));
+    let more = st["modal"]["moreLines"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    assert!(more.contains("a parent folder you trusted does not trust it"), "{more}");
 }
 
 /// A server root that CONTAINS a folder recorded untrusted is refused, and the

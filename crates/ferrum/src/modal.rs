@@ -31,9 +31,15 @@
 //!   is discarded (the dialog consumes every event).
 //! * Painting: the FOCUSED button carries the filled primary style and a 2 px focus ring;
 //!   every other button (the default included, once focus left it) is secondary.
+//!
+//! Look: a 45 % scrim; the box 440 wide (560 with Learn more
+//! expanded; the summary form keeps 640 / 720), radius 14, `ferrum.surface.raised`, a 1 px
+//! popup border, elevation 2, padding 20; the title in `ui.heading` (a 16 px level icon
+//! before it for warnings and errors), the body in `ui.body` 8 px below; buttons 20 px
+//! below the body, right-aligned, 34 high, radius 8.
 
 use crate::theme::UiTheme;
-use crate::workbench::{Metrics, Workbench};
+use crate::workbench::{Metrics, UI_MEDIUM, UI_SEMIBOLD, Workbench};
 use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, RectStyle, Scene};
 use std::time::Duration;
 
@@ -84,6 +90,25 @@ pub struct Modal {
     /// What the dialog is (so its owner can withdraw it when there is nothing left to
     /// decide, e.g. the agent project-configuration dialog after Stop).
     pub tag: Option<&'static str>,
+    /// The long text behind a "Learn more" link under the body (the trust dialog): the
+    /// link expands the dialog in place to show it in a scrollable block, and collapses it
+    /// again. It sits in the Tab order like the summary's "Show Details" disclosure.
+    pub learn_more: Option<String>,
+    /// Safety notes shown under the body without expanding, each on its own line with a
+    /// warning icon.
+    pub notes: Vec<String>,
+    /// "Learn more" is expanded.
+    pub expanded: bool,
+    /// A 16 px level icon before the title (warnings and errors).
+    pub level: Option<crate::notify::Level>,
+    /// The Learn more text wrapped for its block width, the block's first shown line, how
+    /// many it shows, and its rect.
+    more_wrap: Option<(u32, Vec<String>)>,
+    more_scroll: usize,
+    more_visible: usize,
+    more_rect: Rect,
+    learn_rect: Rect,
+    rect: Rect,
 }
 
 /// How a line of a structured dialog body is coloured.
@@ -238,7 +263,52 @@ impl Modal {
             hover: None,
             summary: None,
             tag: None,
+            learn_more: None,
+            notes: Vec::new(),
+            expanded: false,
+            level: None,
+            more_wrap: None,
+            more_scroll: 0,
+            more_visible: 0,
+            more_rect: Rect::ZERO,
+            learn_rect: Rect::ZERO,
+            rect: Rect::ZERO,
         }
+    }
+
+    /// A "Learn more" link under the body that shows `text` in place.
+    pub fn with_learn_more(mut self, text: impl Into<String>) -> Modal {
+        self.learn_more = Some(text.into());
+        self
+    }
+
+    /// Safety notes shown under the body, each with a warning icon.
+    pub fn with_notes(mut self, notes: Vec<String>) -> Modal {
+        self.notes = notes;
+        self
+    }
+
+    /// A 16 px level icon before the title.
+    pub fn with_level(mut self, level: crate::notify::Level) -> Modal {
+        self.level = Some(level);
+        self
+    }
+
+    /// The painted box `[x, y, w, h]`, the Learn more link's rect and the Learn more lines
+    /// shown now (for scripted tests).
+    pub fn dump_layout(&self) -> serde_json::Value {
+        let j = |r: Rect| serde_json::json!([r.x, r.y, r.w, r.h]);
+        let shown: Vec<String> = match (&self.more_wrap, self.expanded) {
+            (Some((_, l)), true) => l.iter().skip(self.more_scroll).take(self.more_visible).cloned().collect(),
+            _ => Vec::new(),
+        };
+        serde_json::json!({
+            "rect": j(self.rect),
+            "learnMoreRect": self.learn_more.as_ref().map(|_| j(self.learn_rect)),
+            "moreLines": shown,
+            "moreScroll": self.more_scroll,
+            "moreTotal": self.more_wrap.as_ref().filter(|_| self.expanded).map_or(0, |w| w.1.len()),
+        })
     }
 
     pub fn with_tag(mut self, tag: &'static str) -> Modal {
@@ -254,9 +324,10 @@ impl Modal {
         self
     }
 
-    /// The focus slot of the "Show Details" disclosure (one past the buttons), if any.
+    /// The focus slot of the "Show Details" disclosure or the "Learn more" link (one past
+    /// the buttons), if any.
     pub fn toggle_slot(&self) -> Option<usize> {
-        self.summary.as_ref().map(|_| self.buttons.len())
+        (self.summary.is_some() || self.learn_more.is_some()).then_some(self.buttons.len())
     }
 
     /// The Tab order: the buttons by index, the disclosure right before the cancel button.
@@ -276,8 +347,19 @@ impl Modal {
         if let Some(s) = self.summary.as_mut() {
             s.expanded = !s.expanded;
             s.scroll = 0;
+        } else if self.learn_more.is_some() {
+            self.expanded = !self.expanded;
+            self.more_scroll = 0;
         }
         self.became_front(now);
+    }
+
+    fn more_max_scroll(&self) -> usize {
+        self.more_wrap.as_ref().map_or(0, |w| w.1.len()).saturating_sub(self.more_visible.max(1))
+    }
+
+    fn more_scroll_by(&mut self, lines: i64) {
+        self.more_scroll = (self.more_scroll as i64 + lines).clamp(0, self.more_max_scroll() as i64) as usize;
     }
 
     /// Declare button `i` safe (not destructive): Enter may activate it without a focus move.
@@ -423,6 +505,17 @@ impl Modal {
                     self.selected = to;
                 }
                 // The details list scrolls with the keyboard wherever the focus is.
+                Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End if self.expanded => {
+                    let page = self.more_visible.saturating_sub(1).max(1) as i64;
+                    match key {
+                        Key::Up => self.more_scroll_by(-1),
+                        Key::Down => self.more_scroll_by(1),
+                        Key::PageUp => self.more_scroll_by(-page),
+                        Key::PageDown => self.more_scroll_by(page),
+                        Key::Home => self.more_scroll = 0,
+                        _ => self.more_scroll = self.more_max_scroll(),
+                    }
+                }
                 Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End => {
                     if let Some(s) = self.summary.as_mut().filter(|s| s.expanded) {
                         let page = s.visible.saturating_sub(1).max(1) as i64;
@@ -457,6 +550,10 @@ impl Modal {
                     return ModalOutcome::Chosen(i);
                 }
             }
+            Event::Scroll { delta, pos, .. } if self.expanded && self.more_rect.contains(*pos) => {
+                let lines = (delta.y / 16.0).round() as i64;
+                self.more_scroll_by(if lines == 0 { delta.y.signum() as i64 } else { lines });
+            }
             Event::Scroll { delta, pos, .. } => {
                 if let Some(s) = self.summary.as_mut().filter(|s| s.expanded && s.list_rect.contains(*pos)) {
                     let lines = (delta.y / 20.0).round() as i64;
@@ -484,10 +581,12 @@ impl Modal {
     fn paint_summary(&mut self, scene: &mut Scene, cx: &mut Cx, area: Rect, th: &UiTheme, m: &Metrics) {
         let Some(mut sum) = self.summary.take() else { return };
         let w = m.px(if sum.expanded { 720.0 } else { 640.0 }).min(area.w - m.px(40.0));
-        let text_w = w - m.px(64.0) - m.px(24.0);
+        let pad = m.px(20.0);
+        let text_w = w - pad * 2.0;
         let lh = m.px(20.0);
-        let msg_lh = m.px(24.0);
-        let msg_lines = wrap_detail(&self.message, text_w, |t| cx.text().shape(t, FontId::UI, m.ui + 1.0, th.fg).width());
+        let msg_lh = m.px(22.0);
+        let icon_in = m.px(16.0) + m.px(8.0);
+        let msg_lines = wrap_detail(&self.message, text_w - icon_in, |t| cx.text().shape(t, UI_SEMIBOLD, m.px(16.0), th.text_strong).width());
         let bullet_in = m.px(14.0);
         let bullets: Vec<(Vec<String>, Tone)> =
             sum.bullets.iter().map(|(t, tone)| (wrap_detail(t, text_w - bullet_in, |x| cx.text().shape(x, FontId::UI, m.ui, th.fg).width()), *tone)).collect();
@@ -512,11 +611,11 @@ impl Modal {
             }
             sum.wrapped = Some((inner_w as u32, lines));
         }
-        let head_h = m.px(18.0) + msg_lh * msg_lines.len().max(1) as f32 + m.px(6.0);
+        let head_h = pad + msg_lh * msg_lines.len().max(1) as f32 + m.px(8.0);
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
         let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
-        let bh = m.px(28.0);
-        let buttons_h = m.px(18.0) + bh + m.px(16.0);
+        let bh = m.px(34.0);
+        let buttons_h = pad + bh + pad;
         let fixed = head_h + bullets_h + footer_h + buttons_h;
         let total_lines = sum.wrapped.as_ref().map_or(0, |c| c.1.len());
         let visible = if sum.expanded {
@@ -530,19 +629,19 @@ impl Modal {
         let list_h = if sum.expanded { m.px(12.0) + list_pad * 2.0 + row_h * visible as f32 } else { 0.0 };
         let h = fixed + list_h;
         let y = (area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0))).min((area.bottom() - h - m.px(20.0)).max(area.y + m.px(8.0)));
-        let r = Rect::new(area.x + (area.w - w) * 0.5, y, w, h);
-        scene.shadow_rounded(r.translate(Point::new(0.0, 4.0)), 6.0, m.px(18.0), th.shadow);
-        scene.rect(r, RectStyle { fill: th.widget_bg, border_color: th.widget_border, border_width: 1.0, radius: 6.0 });
-        let is = m.px(28.0);
-        crate::icons::draw(scene, crate::icons::Icon::Warning, Rect::new(r.x + m.px(20.0), r.y + m.px(20.0), is, is), th.warning_icon);
-        let tx = r.x + m.px(64.0);
-        let mut yy = r.y + m.px(18.0);
+        let r = Rect::new((area.x + (area.w - w) * 0.5).round(), y.round(), w, h);
+        self.rect = r;
+        crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.surface_raised, th.popup_border, 2);
+        let is = m.px(16.0);
+        let tx = r.x + pad;
+        let mut yy = r.y + pad;
+        crate::icons::draw(scene, crate::icons::Icon::Warning, Rect::new(tx, yy + (msg_lh - is) * 0.5, is, is), th.warning_icon);
         for l in &msg_lines {
-            let sl = cx.text().shape(l, FontId::UI, m.ui + 1.0, th.fg);
-            scene.draw_text_line(&sl, Point::new(tx, yy), msg_lh);
+            let sl = cx.text().shape(l, UI_SEMIBOLD, m.px(16.0), th.text_strong);
+            scene.draw_text_line(&sl, Point::new(tx + icon_in, yy), msg_lh);
             yy += msg_lh;
         }
-        yy += m.px(6.0);
+        yy += m.px(8.0);
         for (lines, tone) in &bullets {
             let col = tone.color(th);
             let dot = m.px(4.0);
@@ -568,7 +667,7 @@ impl Modal {
         if sum.expanded {
             let lr = Rect::new(tx, yy + m.px(12.0), list_w, list_pad * 2.0 + row_h * visible as f32);
             sum.list_rect = lr;
-            scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.widget_border, border_width: 1.0, radius: 3.0 });
+            scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.popup_border, border_width: 1.0, radius: m.px(8.0) });
             scene.push_clip(lr.inset(1.0));
             if let Some((_, lines)) = &sum.wrapped {
                 let mut ly = lr.y + list_pad;
@@ -598,62 +697,47 @@ impl Modal {
             }
         }
         // buttons: the disclosure at the left, the choices at the right
-        let by = r.bottom() - bh - m.px(16.0);
+        let by = r.bottom() - bh - pad;
         let slot = self.buttons.len();
         let tl = cx.text().shape(sum.toggle_label(), FontId::UI, m.ui, th.button_secondary_fg);
-        let tb = Rect::new(tx, by, tl.width() + m.px(28.0), bh);
-        let focused = self.selected == slot;
-        if focused {
-            scene.rect(
-                Rect::new(tb.x - m.px(3.0), tb.y - m.px(3.0), tb.w + m.px(6.0), tb.h + m.px(6.0)),
-                RectStyle { fill: ferrum_gfx::Color::TRANSPARENT, border_color: th.focus_border, border_width: m.px(2.0), radius: 5.0 },
-            );
+        let tb = Rect::new(tx, by, (tl.width() + m.px(32.0)).ceil(), bh);
+        if self.selected == slot {
+            crate::view_kit::focus_ring(scene, th, m, tb, m.px(8.0));
         }
-        let bg = if self.hover == Some(slot) { th.button_secondary_bg.lerp(ferrum_gfx::Color::WHITE, 0.08) } else { th.button_secondary_bg };
-        scene.rect(tb, RectStyle { fill: bg, border_color: th.widget_border, border_width: 1.0, radius: 3.0 });
-        scene.draw_text_line(&tl, Point::new(tb.x + (tb.w - tl.width()) * 0.5, tb.y), tb.h);
+        let bg = if self.hover == Some(slot) { th.button_secondary_hover_bg } else { th.button_secondary_bg };
+        scene.fill_rounded(tb, m.px(8.0), bg);
+        scene.draw_text_line(&tl, Point::new((tb.x + (tb.w - tl.width()) * 0.5).round(), tb.y), tb.h);
         self.hits.push((tb, slot));
         sum.toggle_rect = tb;
         self.summary = Some(sum);
         self.paint_buttons(scene, cx, r, th, m);
     }
 
+    /// The buttons: right-aligned 20 px in, 20 px above the box's
+    /// bottom, 8 px apart, 34 high, radius 8, padding 0 16, at least 80 wide. The FOCUSED
+    /// button carries the primary fill and the focus ring; every other one is secondary, so
+    /// the style always shows what Enter would do.
     fn paint_buttons(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect, th: &UiTheme, m: &Metrics) {
-        let bh = m.px(28.0);
-        let mut bx = r.right() - m.px(16.0);
-        let by = r.bottom() - bh - m.px(16.0);
+        let bh = m.px(34.0);
+        let mut bx = r.right() - m.px(20.0);
+        let by = r.bottom() - bh - m.px(20.0);
         for i in (0..self.buttons.len()).rev() {
-            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, th.button_fg);
-            let bw = (l.width() + m.px(28.0)).max(m.px(80.0));
+            let focused = i == self.selected;
+            let (bg, hover_bg, fg) = if focused {
+                (th.button_bg, th.button_hover_bg, th.button_fg)
+            } else {
+                (th.button_secondary_bg, th.button_secondary_hover_bg, th.button_secondary_fg)
+            };
+            let font = if focused { UI_MEDIUM } else { FontId::UI };
+            let l = cx.text().shape(&self.buttons[i], font, m.ui, fg);
+            let bw = (l.width() + m.px(32.0)).max(m.px(80.0)).ceil();
             bx -= bw;
             let b = Rect::new(bx, by, bw, bh);
-            // The FOCUSED button carries the primary (filled) style and a focus ring; every
-            // other button is secondary, so the style always shows what Enter would do.
-            let focused = i == self.selected;
-            let (bg, fg) = if focused {
-                (th.button_bg, th.button_fg)
-            } else {
-                (th.button_secondary_bg, th.button_secondary_fg)
-            };
-            let bg = if self.hover == Some(i) { bg.lerp(ferrum_gfx::Color::WHITE, 0.08) } else { bg };
             if focused {
-                // 2 px ring, 2 px outside the button.
-                scene.rect(
-                    Rect::new(b.x - m.px(3.0), b.y - m.px(3.0), b.w + m.px(6.0), b.h + m.px(6.0)),
-                    RectStyle { fill: ferrum_gfx::Color::TRANSPARENT, border_color: th.focus_border, border_width: m.px(2.0), radius: 5.0 },
-                );
+                crate::view_kit::focus_ring(scene, th, m, b, m.px(8.0));
             }
-            scene.rect(
-                b,
-                RectStyle {
-                    fill: bg,
-                    border_color: if focused { th.button_fg.fade(0.6) } else { th.widget_border },
-                    border_width: 1.0,
-                    radius: 3.0,
-                },
-            );
-            let l = cx.text().shape(&self.buttons[i], FontId::UI, m.ui, fg);
-            scene.draw_text_line(&l, Point::new(b.x + (b.w - l.width()) * 0.5, b.y), b.h);
+            scene.fill_rounded(b, m.px(8.0), if self.hover == Some(i) { hover_bg } else { bg });
+            scene.draw_text_line(&l, Point::new((b.x + (b.w - l.width()) * 0.5).round(), b.y), b.h);
             self.hits.push((b, i));
             bx -= m.px(8.0);
         }
@@ -668,49 +752,133 @@ impl Modal {
             scene.pop_layer();
             return;
         }
-        let w = m.px(520.0).min(area.w - m.px(40.0));
-        let msg = cx.text().shape(&self.message, FontId::UI, m.ui + 1.0, th.fg);
-        // Word-wrap the detail to the text column.
-        let text_w = w - m.px(64.0) - m.px(16.0);
-        let lines = wrap_detail(&self.detail, text_w, |t| cx.text().shape(t, FontId::UI, m.ui, th.desc_fg).width());
+        let pad = m.px(20.0);
+        let wide = self.expanded && self.learn_more.is_some();
+        let w = m.px(if wide { 560.0 } else { 440.0 }).min(area.w - m.px(40.0));
+        let text_w = w - pad * 2.0;
+        let icon_in = if self.level.is_some() { m.px(16.0) + m.px(8.0) } else { 0.0 };
+        let (title_fs, title_lh) = (m.px(16.0), m.px(22.0));
         let lh = m.px(20.0);
-        let h = m.px(130.0) + lh * lines.len().saturating_sub(1) as f32;
-        let r = Rect::new(
-            area.x + (area.w - w) * 0.5,
-            area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0)),
-            w,
-            h,
-        );
-        scene.shadow_rounded(r.translate(Point::new(0.0, 4.0)), 6.0, m.px(18.0), th.shadow);
-        scene.rect(
-            r,
-            RectStyle {
-                fill: th.widget_bg,
-                border_color: th.widget_border,
-                border_width: 1.0,
-                radius: 6.0,
-            },
-        );
-        // Warning glyph.
-        let is = m.px(28.0);
-        crate::icons::draw(
-            scene,
-            crate::icons::Icon::Warning,
-            Rect::new(r.x + m.px(20.0), r.y + m.px(22.0), is, is),
-            th.warning_icon,
-        );
-        let tx = r.x + m.px(64.0);
-        scene.push_clip(Rect::new(tx, r.y, r.right() - tx - m.px(12.0), r.h));
-        scene.draw_text_line(&msg, Point::new(tx, r.y + m.px(18.0)), m.px(24.0));
-        for (i, l) in lines.iter().enumerate() {
-            let det = cx.text().shape(l, FontId::UI, m.ui, th.desc_fg);
-            scene.draw_text_line(&det, Point::new(tx, r.y + m.px(46.0) + lh * i as f32), lh);
+        let title = wrap_detail(&self.message, text_w - icon_in, |t| cx.text().shape(t, UI_SEMIBOLD, title_fs, th.text_strong).width());
+        let body = wrap_detail(&self.detail, text_w, |t| cx.text().shape(t, FontId::UI, m.ui, th.desc_fg).width());
+        let note_in = m.px(14.0) + m.px(8.0);
+        let notes: Vec<Vec<String>> =
+            self.notes.iter().map(|n| wrap_detail(n, text_w - note_in, |t| cx.text().shape(t, FontId::UI, m.ui, th.fg).width())).collect();
+        // The Learn more block: `ui.label` lines (16 px), at most 10 shown, its own scroll.
+        let (more_lh, more_pad) = (m.px(16.0), m.px(8.0));
+        let more_w = text_w - more_pad * 2.0 - m.px(6.0);
+        if self.expanded {
+            if let Some(text) = &self.learn_more
+                && self.more_wrap.as_ref().is_none_or(|c| c.0 != more_w as u32)
+            {
+                let lines = wrap_detail(text, more_w, |t| cx.text().shape(t, FontId::UI, m.px(12.0), th.desc_fg).width());
+                self.more_wrap = Some((more_w as u32, lines));
+            }
+        }
+        let more_total = self.more_wrap.as_ref().map_or(0, |c| c.1.len());
+        self.more_visible = if self.expanded { more_total.min(10) } else { 0 };
+        self.more_scroll = self.more_scroll.min(self.more_max_scroll());
+        let mut h = pad + title_lh * title.len().max(1) as f32;
+        if !body.is_empty() {
+            h += m.px(8.0) + lh * body.len() as f32;
+        }
+        if !notes.is_empty() {
+            h += m.px(8.0) + lh * notes.iter().map(|n| n.len().max(1)).sum::<usize>() as f32;
+        }
+        if self.learn_more.is_some() {
+            h += m.px(8.0) + lh;
+            if self.expanded {
+                h += m.px(8.0) + more_lh * self.more_visible as f32 + more_pad * 2.0;
+            }
+        }
+        h += m.px(20.0) + m.px(34.0) + pad;
+        // Top at 30 % of the height (centred there), never above 40 px.
+        let y = area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0));
+        let r = Rect::new((area.x + (area.w - w) * 0.5).round(), y.round(), w, h);
+        self.rect = r;
+        crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.surface_raised, th.popup_border, 2);
+        let tx = r.x + pad;
+        let mut yy = r.y + pad;
+        if let Some(level) = self.level {
+            let (icon, c) = match level {
+                crate::notify::Level::Error => (crate::icons::Icon::Error, th.error_icon),
+                crate::notify::Level::Warning => (crate::icons::Icon::Warning, th.warning_icon),
+                crate::notify::Level::Info => (crate::icons::Icon::Info, th.info_icon),
+            };
+            let is = m.px(16.0);
+            crate::icons::draw(scene, icon, Rect::new(tx, yy + (title_lh - is) * 0.5, is, is), c);
+        }
+        scene.push_clip(Rect::new(tx, r.y, text_w, r.h));
+        for l in &title {
+            let sl = cx.text().shape(l, UI_SEMIBOLD, title_fs, th.text_strong);
+            scene.draw_text_line(&sl, Point::new(tx + icon_in, yy), title_lh);
+            yy += title_lh;
+        }
+        if !body.is_empty() {
+            yy += m.px(8.0);
+            for l in &body {
+                let sl = cx.text().shape(l, FontId::UI, m.ui, th.desc_fg);
+                scene.draw_text_line(&sl, Point::new(tx, yy), lh);
+                yy += lh;
+            }
+        }
+        if !notes.is_empty() {
+            yy += m.px(8.0);
+            let is = m.px(14.0);
+            for lines in &notes {
+                crate::icons::draw(scene, crate::icons::Icon::Warning, Rect::new(tx, yy + (lh - is) * 0.5, is, is), th.warning_icon);
+                for l in lines {
+                    let sl = cx.text().shape(l, FontId::UI, m.ui, th.fg);
+                    scene.draw_text_line(&sl, Point::new(tx + note_in, yy), lh);
+                    yy += lh;
+                }
+            }
         }
         scene.pop_clip();
+        self.learn_rect = Rect::ZERO;
+        self.more_rect = Rect::ZERO;
+        if self.learn_more.is_some() {
+            yy += m.px(8.0);
+            let slot = self.buttons.len();
+            let hot = self.hover == Some(slot);
+            let ll = cx.text().shape(LEARN_MORE, FontId::UI, m.ui, if hot { th.get("textLink.activeForeground", th.link_fg) } else { th.link_fg });
+            let lr = Rect::new(tx, yy, ll.width().ceil(), lh);
+            scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+            if self.selected == slot {
+                crate::view_kit::focus_ring(scene, th, m, lr.inset_xy(-m.px(2.0), 0.0), m.px(4.0));
+            }
+            self.learn_rect = lr;
+            self.hits.push((lr, slot));
+            yy += lh;
+            if self.expanded {
+                yy += m.px(8.0);
+                let br = Rect::new(tx, yy, text_w, more_lh * self.more_visible as f32 + more_pad * 2.0);
+                self.more_rect = br;
+                scene.rect(br, RectStyle { fill: th.editor_bg, border_color: th.popup_border, border_width: 1.0, radius: m.px(8.0) });
+                scene.push_clip(br.inset(1.0));
+                if let Some((_, lines)) = &self.more_wrap {
+                    for (k, l) in lines.iter().skip(self.more_scroll).take(self.more_visible).enumerate() {
+                        let sl = cx.text().shape(l, FontId::UI, m.px(12.0), th.desc_fg);
+                        scene.draw_text_line(&sl, Point::new(br.x + more_pad, br.y + more_pad + more_lh * k as f32), more_lh);
+                    }
+                }
+                scene.pop_clip();
+                let max = self.more_max_scroll();
+                if max > 0 {
+                    let track = Rect::new(br.right() - m.px(7.0), br.y + m.px(4.0), m.px(4.0), br.h - m.px(8.0));
+                    let th_h = (track.h * self.more_visible as f32 / more_total.max(1) as f32).max(m.px(16.0));
+                    let ty = track.y + (track.h - th_h) * (self.more_scroll as f32 / max as f32);
+                    scene.fill_rounded(Rect::new(track.x, ty, track.w, th_h), track.w * 0.5, th.get("scrollbarSlider.background", th.desc_fg.fade(0.45)));
+                }
+            }
+        }
         self.paint_buttons(scene, cx, r, th, m);
         scene.pop_layer();
     }
 }
+
+/// The link of [`Modal::learn_more`].
+const LEARN_MORE: &str = "Learn more";
 
 pub use crate::view_kit::wrap_detail;
 

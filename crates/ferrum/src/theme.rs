@@ -218,7 +218,7 @@ pub struct UiTheme {
     pub link_fg: Color,
     /// `button.secondaryHoverBackground`.
     pub button_secondary_hover_bg: Color,
-    /// The dialog scrim: `widget.shadow` at 30 % (one opaque-free `fill_rect`).
+    /// The dialog scrim: `widget.shadow` at 45 % (one `fill_rect`).
     pub scrim: Color,
     /// `ferrum.fileMark.<group>` in `FILE_MARK_GROUPS` order (resolved once).
     pub file_marks: [Color; 11],
@@ -319,7 +319,7 @@ impl UiTheme {
             status_remote_fg: c("statusBarItem.remoteForeground", 0xffffffff, 0xffffffff),
             link_fg: c("textLink.foreground", 0x3794ffff, 0x006ab1ff),
             button_secondary_hover_bg: col(&t, "button.secondaryHoverBackground", secondary_bg.to_u8_hex()),
-            scrim: c("widget.shadow", 0x00000066, 0x00000029).with_alpha(0.3),
+            scrim: c("widget.shadow", 0x00000066, 0x00000029).with_alpha(0.45),
             name: t.name.clone(),
             dark,
             fg,

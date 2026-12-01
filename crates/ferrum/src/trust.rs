@@ -1117,20 +1117,11 @@ fn trust_modal(root: &Path) -> Modal {
     let r2 = root.to_path_buf();
     // "Don't Trust" (the cancel button) is the default; "Trust Folder" is irreversible: it
     // needs a click, or a deliberate focus move + Enter after the input guard (`modal.rs`).
-    let mut detail = format!(
-        "'{name}' may contain code or settings that run programs. In Restricted Mode no language server is started, \
-         Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
-         file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
-         folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
-         from a source you know. Coding agents started here may also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools; Ferrum shows what it found before each start of an agent."
-    );
-    for extra in broad_folder_note(root).into_iter().chain(weak_identity_note(root).map(str::to_string)) {
-        detail.push('\n');
-        detail.push_str(&extra);
-    }
+    // notes always visible.
+    let notes: Vec<String> = broad_folder_note(root).into_iter().chain(weak_identity_note(root).map(str::to_string)).collect();
     Modal::new(
         "Do you trust the authors of the files in this folder?",
-        &detail,
+        &trust_sentence(&format!("'{name}'")),
         &["Trust Folder", "Don't Trust"],
         1,
         move |wb, cx, c| {
@@ -1144,6 +1135,27 @@ fn trust_modal(root: &Path) -> Modal {
     )
     .irreversible(0)
     .for_folder(root)
+    .with_learn_more(trust_explanation(&format!("'{name}'")))
+    .with_notes(notes)
+}
+
+/// The trust dialog's body; `who` is the quoted folder name.
+fn trust_sentence(who: &str) -> String {
+    format!(
+        "Trusting {who} lets Ferrum run its language servers, Git hooks, workspace settings and agent configuration; \
+         in Restricted Mode none of these run."
+    )
+}
+
+/// The full explanation behind the trust dialog's "Learn more" (unchanged text).
+fn trust_explanation(who: &str) -> String {
+    format!(
+        "{who} may contain code or settings that run programs. In Restricted Mode no language server is started, \
+         Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
+         file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
+         folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
+         from a source you know. Coding agents started here may also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools; Ferrum shows what it found before each start of an agent."
+    )
 }
 
 /// The trust prompt for the open REMOTE folder: the same dialog as for a local folder, with
@@ -1154,19 +1166,13 @@ fn remote_trust_modal(wb: &Workbench) -> Option<Modal> {
     let r = wb.host.remote()?;
     let name = facts.canonical.file_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| facts.canonical.display().into_owned());
     let name = crate::pathfmt::middle(&crate::pathfmt::escape(&name), 60);
-    let mut detail = format!(
-        "'{name}' (in {}) may contain code or settings that run programs. In Restricted Mode no language server is started, \
-         Git hooks are disabled, and workspace settings for terminals, language servers, formatting on save and \
-         file deletion are ignored (your user settings apply). Trusting applies to this folder only: a parent \
-         folder you trusted does not trust it, and folders opened below it ask on their own. Trust only folders \
-         from a source you know. Coding agents started here may also follow the folder's own agent configuration (CLAUDE.md, .claude/, .mcp.json, AGENTS.md, .codex/), which can pre-approve actions, run hooks and start tools; Ferrum shows what it found before each start of an agent.",
-        r.label()
-    );
+    let who = format!("'{name}' (in {})", r.label());
+    let mut notes = Vec::new();
     if let Some(why) = &refusal {
-        detail.push_str(&format!("\nThis folder cannot be trusted: {why}. Open and trust the specific project folder instead."));
+        notes.push(format!("This folder cannot be trusted: {why}. Open and trust the specific project folder instead."));
     }
     if facts.ident.is_some_and(|i| i.btime.is_none()) {
-        detail.push_str("\nThis file system reports no creation time, so Ferrum cannot tell this folder from a different one later created in its place: identity checking is weaker here.");
+        notes.push("This file system reports no creation time, so Ferrum cannot tell this folder from a different one later created in its place: identity checking is weaker here.".to_string());
     }
     let id = facts.ident;
     let k2 = key.clone();
@@ -1174,7 +1180,7 @@ fn remote_trust_modal(wb: &Workbench) -> Option<Modal> {
     Some(
         Modal::new(
             "Do you trust the authors of the files in this folder?",
-            &detail,
+            &trust_sentence(&who),
             &["Trust Folder", "Don't Trust"],
             1,
             move |wb, cx, c| {
@@ -1187,7 +1193,9 @@ fn remote_trust_modal(wb: &Workbench) -> Option<Modal> {
             },
         )
         .irreversible(0)
-        .for_folder(root),
+        .for_folder(root)
+        .with_learn_more(trust_explanation(&who))
+        .with_notes(notes),
     )
 }
 
@@ -1457,6 +1465,29 @@ mod tests {
         assert_eq!(broad_folder_note_in(&dl.join("proj"), &special), None, "a subfolder is an ordinary project");
         assert!(trust_refusal(&dl).is_none(), "a warning, not a refusal");
         assert_eq!(broad_folder_note_in(&base, &special), None);
+    }
+
+    /// the safety notes on their own lines; Trust Folder stays irreversible, Don't Trust
+    /// the default.
+    #[test]
+    fn trust_prompt_is_one_sentence_with_learn_more_and_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let root = ferrum_platform::paths::canonicalize(d.path()).unwrap().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let m = trust_modal(&root);
+        assert_eq!(
+            m.detail,
+            "Trusting 'proj' lets Ferrum run its language servers, Git hooks, workspace settings and agent configuration; in Restricted Mode none of these run."
+        );
+        let more = m.learn_more.as_deref().unwrap();
+        assert!(more.starts_with("'proj' may contain code or settings that run programs."), "{more}");
+        assert!(more.contains("a parent folder you trusted does not trust it"));
+        let expected: Vec<String> = broad_folder_note(&root).into_iter().chain(weak_identity_note(&root).map(str::to_string)).collect();
+        assert_eq!(m.notes, expected);
+        assert_eq!(m.buttons, ["Trust Folder", "Don't Trust"]);
+        assert!(m.is_irreversible(0));
+        assert_eq!(m.default, 1);
+        assert_eq!(m.toggle_slot(), Some(2), "Learn more is in the Tab order");
     }
 
     #[test]
