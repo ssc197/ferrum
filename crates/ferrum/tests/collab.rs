@@ -2254,7 +2254,7 @@ fn host_remote_killed_mid_session() {
 #[test]
 fn url_handler_shows_the_join_prompt_first() {
     let e = env();
-    let mut h = host(&e, &format!("{}assert-state /collab/pending []\n{}{ACCEPT}{GUEST_GONE}", wait_mark("prompted"), mark("checked")));
+    let mut h = host(&e, &format!("{}assert-state /collab/pending []\n{}wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\n{GUEST_GONE}", wait_mark("prompted"), mark("checked")));
     let l = link(&e, &mut h);
     let g = ferrum(
         &e,
@@ -2414,7 +2414,7 @@ fn eight_invalid_messages_disconnect() {
 #[test]
 fn remote_host_relays_watcher_events() {
     let e = env_on(HostKind::Test);
-    let mut h = host(&e, &format!("{ACCEPT}{GUEST_GONE}"));
+    let mut h = host(&e, &format!("wait-for 30000 /collab/pending/0/name == \"Guest\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\n{GUEST_GONE}"));
     let l = link(&e, &mut h);
     let mut g = guest(
         &e,
