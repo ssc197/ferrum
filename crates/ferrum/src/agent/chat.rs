@@ -3547,6 +3547,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("view".into(), json!(if wb.aux.visible { wb.aux.active_id() } else { None }));
         o.insert("agent".into(), json!(chat_agent(wb)));
         o.insert("pendingStatus".into(), json!(pending_status(wb)));
+        o.insert("pendingStatusSeen".into(), json!(wb.agent.send.seen.join(" | ")));
         o.insert("available".into(), json!(super::available_agents(wb)));
         o.insert("lastChoice".into(), json!(wb.agent.last_choice));
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
