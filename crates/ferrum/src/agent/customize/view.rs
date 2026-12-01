@@ -497,7 +497,9 @@ impl SidebarView for CustomView {
         "Agent Customizations".into()
     }
     fn icon(&self) -> Icon {
-        Icon::Customize
+        // the agents' spark (the agent avatar's mark), in the agent accent: the activity bar
+        // draws it in `ferrum.activityBar.agentForeground`
+        Icon::AgentSpark
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self

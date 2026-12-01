@@ -891,6 +891,34 @@ fn progress_screenshot() {
     assert_eq!(code, 0, "{out}");
 }
 
+/// Agent Customizations is the second activity-bar entry
+/// (under the Explorer, above Search and Source Control), its tooltip names what it holds,
+/// and its badge dot shows while something there needs the user (here: an MCP server whose
+/// test failed), from state Ferrum already has.
+#[test]
+fn agent_customizations_is_second_in_the_activity_bar_with_an_attention_dot() {
+    let e = setup(true, false);
+    let s = format!(
+        "{SCANNED}settle\n{}{}wait-for 15000 /agent/customize/items/0 != null\nwait-for 20000 /activityBar/agentAttention != null\nsettle\n{}",
+        dump(&e, "idle.json"),
+        cmd("agentCustomizations.test", json!({"key": "claude:local:mcp:pg"})),
+        dump(&e, "failed.json")
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let idle = state(&e, "idle.json");
+    let ids: Vec<String> = idle["activityBar"]["buttons"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(&ids[..2], ["workbench.view.explorer", "workbench.view.agentCustomizations"], "{ids:?}");
+    let search = ids.iter().position(|i| i == "workbench.view.search").unwrap();
+    let scm = ids.iter().position(|i| i == "workbench.view.scm").unwrap();
+    assert!(search > 1 && scm > 1, "{ids:?}");
+    assert_eq!(idle["activityBar"]["agentTooltip"], "Agent Customizations \u{2014} skills, MCP, plugins, hooks, routines");
+    assert_eq!(idle["activityBar"]["buttons"][1]["badge"], false, "nothing needs the user yet");
+    let failed = state(&e, "failed.json");
+    assert_eq!(failed["activityBar"]["buttons"][1]["badge"], true, "{}", failed["activityBar"]);
+    assert!(failed["activityBar"]["agentAttention"].as_str().unwrap_or("").contains("MCP server test failed"), "{}", failed["activityBar"]);
+}
+
 /// With 50+ skills toggling is hard. The filter matches
 /// name, description and source (user / project / plugin), every section header says
 /// "12 of 57" while filtering, `/` focuses the filter, and "Turn Off All Shown" turns off

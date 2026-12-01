@@ -44,6 +44,10 @@ pub enum Icon {
     Remote,
     /// Agent Customizations (codicon `tools`-like: a wrench beside a spark).
     Customize,
+    /// The agents' spark (the four-pointed star of the agent avatar, "✦"): the Agent
+    /// Customizations activity-bar entry. A stroke outline; at 16 px and below the points
+    /// are shorter and the stroke one device pixel, so it stays crisp.
+    AgentSpark,
     /// `+` (codicon `add`).
     Add,
     /// Codicon `sync`: two arrows chasing each other round a circle. The value is the
@@ -162,6 +166,19 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             // a spark at the upper left
             scene.line(p(-0.3, -0.38), p(-0.3, -0.16), lw, c);
             scene.line(p(-0.41, -0.27), p(-0.19, -0.27), lw, c);
+        }
+        Icon::AgentSpark => {
+            // four points on the axes joined through a waist near the centre (concave sides)
+            let (out, waist) = if s <= 16.5 { (0.40, 0.11) } else { (0.44, 0.10) };
+            let pts = [p(0.0, -out), p(waist, -waist), p(out, 0.0), p(waist, waist), p(0.0, out), p(-waist, waist), p(-out, 0.0), p(-waist, -waist)];
+            let w = if s <= 16.5 { lw.max(1.0) } else { lw * 1.1 };
+            for i in 0..pts.len() {
+                scene.line(pts[i], pts[(i + 1) % pts.len()], w, c);
+            }
+            // a small spark at the upper right (more than one agent, the "customize" note)
+            let q = |x: f32, y: f32| p(x, y);
+            scene.line(q(0.30, -0.42), q(0.30, -0.24), w * 0.85, c);
+            scene.line(q(0.21, -0.33), q(0.39, -0.33), w * 0.85, c);
         }
         Icon::Add => {
             scene.line(p(-0.3, 0.0), p(0.3, 0.0), lw, c);

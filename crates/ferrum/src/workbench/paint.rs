@@ -610,37 +610,41 @@ impl Workbench {
         let hover_fill = th.list_hover_bg;
         let active_fill = th.get("activityBar.activeBackground", th.surface_active);
         let radius = m.px(10.0);
-        let mut buttons: Vec<(Icon, bool, Option<u32>)> = Vec::new();
+        let mut buttons: Vec<(Icon, bool, Option<u32>, Option<ferrum_gfx::Color>)> = Vec::new();
+        // Agent Customizations (Ferrum's headline feature): the agent accent in every state,
+        // and the badge dot while something there needs the user
+        let agent_fg = crate::agent::customize::agent_accent(th);
         for (i, v) in self.sidebar.views.iter().enumerate() {
             let icon = v.as_ref().map(|v| v.icon()).unwrap_or(Icon::Files);
-            let badge = v.as_ref().and_then(|v| v.badge());
-            buttons.push((icon, self.sidebar.visible && self.sidebar.active == i, badge));
+            let agents = v.as_ref().is_some_and(|v| v.id() == crate::agent::customize::VIEW_ID);
+            let badge = v.as_ref().and_then(|v| v.badge()).or_else(|| (agents && crate::agent::customize::needs_attention(self).is_some()).then_some(1));
+            buttons.push((icon, self.sidebar.visible && self.sidebar.active == i, badge, agents.then_some(agent_fg)));
         }
         // Placeholders for views that are not registered (Search, Source Control).
         for (icon, id) in [(Icon::Search, "workbench.view.search"), (Icon::SourceControl, "workbench.view.scm")] {
             if self.sidebar.index_of(id).is_none() {
-                buttons.push((icon, false, None));
+                buttons.push((icon, false, None, None));
             }
         }
-        let draw = |scene: &mut Scene, r: Rect, icon: Icon, active: bool, hov: bool| {
+        let draw = |scene: &mut Scene, r: Rect, icon: Icon, active: bool, hov: bool, fg: Option<ferrum_gfx::Color>| {
             if active {
                 scene.fill_rounded(r, radius, active_fill);
             } else if hov {
                 scene.fill_rounded(r, radius, hover_fill);
             }
-            let c = if active || hov { th.activity_fg } else { th.activity_inactive_fg };
+            let c = fg.unwrap_or(if active || hov { th.activity_fg } else { th.activity_inactive_fg });
             icons::draw(scene, icon, Rect::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), c);
         };
-        for (i, (icon, active, badge)) in buttons.into_iter().enumerate() {
+        for (i, (icon, active, badge, fg)) in buttons.into_iter().enumerate() {
             let r = self.activity_button(i);
-            draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)));
+            draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)), fg);
             if badge.is_some() {
                 crate::view_kit::paint_activity_badge(scene, th, &m, r);
             }
             self.hits.push(r, Hit::Activity(i));
         }
         let gear = self.activity_manage_button();
-        draw(scene, gear, Icon::Gear, false, self.hover == Some(Hit::ActivityManage));
+        draw(scene, gear, Icon::Gear, false, self.hover == Some(Hit::ActivityManage), None);
         self.hits.push(gear, Hit::ActivityManage);
     }
 

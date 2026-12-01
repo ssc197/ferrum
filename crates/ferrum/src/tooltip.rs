@@ -241,6 +241,13 @@ impl Workbench {
             match h {
                 Hit::Activity(i) => {
                     let (title, cmd) = match self.sidebar.views.get(i).and_then(|v| v.as_ref()) {
+                        Some(v) if v.id() == crate::agent::customize::VIEW_ID => {
+                            let mut t = self.tip_with_key(crate::agent::customize::TOOLTIP, v.id());
+                            if let Some(why) = crate::agent::customize::needs_attention(self) {
+                                t.push_str(&format!("\n{why}"));
+                            }
+                            return Some(Target::new(r, t, Place::Right));
+                        }
                         Some(v) => (v.title(), v.id().to_string()),
                         None => match i - self.sidebar.views.len() {
                             0 => ("Search".to_string(), "workbench.view.search".to_string()),

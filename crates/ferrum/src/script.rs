@@ -1433,11 +1433,15 @@ impl Workbench {
             },
             "activityBar": {
                 "buttons": (0..self.activity_count()).map(|i| json!({
+                    "id": self.sidebar.ids.get(i).copied().unwrap_or(if i == self.sidebar.views.len() && self.sidebar.index_of("workbench.view.search").is_none() { "workbench.view.search" } else { "workbench.view.scm" }),
+                    "badge": self.sidebar.views.get(i).and_then(|v| v.as_ref()).is_some_and(|v| v.badge().is_some() || (v.id() == crate::agent::customize::VIEW_ID && crate::agent::customize::needs_attention(self).is_some())),
                     "rect": rect_json(self.activity_button(i)),
                     "active": self.sidebar.visible && self.sidebar.active == i && i < self.sidebar.views.len(),
                     "hover": self.hover == Some(Hit::Activity(i)),
                 })).collect::<Vec<_>>(),
                 "manage": rect_json(self.activity_manage_button()),
+                "agentTooltip": crate::agent::customize::TOOLTIP,
+                "agentAttention": crate::agent::customize::needs_attention(self),
             },
             "zoom": self.zoom_level,
             "editorFontSize": self.m.editor_font,

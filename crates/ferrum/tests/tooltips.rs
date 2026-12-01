@@ -133,7 +133,7 @@ fn untitled_tab_and_activity_status_bar_tooltips() {
     let e = env();
     let r = run(
         &e,
-        "settle\ncmd workbench.action.files.newUntitledFile\nsettle\nmove 380 47\nwait 700\ndump tab\nmove 24 54\nwait 700\ndump explorer\nmove 24 102\nwait 700\ndump search\nmove 24 150\nwait 700\ndump scm\nmove 24 754\nwait 700\ndump manage\nhover-status status.editor.selection\nwait 700\ndump goto\nhover-status status.editor.mode\nwait 700\ndump mode\nmove 1100 400\nwait 50\ndump end",
+        "settle\ncmd workbench.action.files.newUntitledFile\nsettle\nmove 380 47\nwait 700\ndump tab\nmove 24 54\nwait 700\ndump explorer\nmove 24 102\nwait 700\ndump agents\nmove 24 150\nwait 700\ndump search\nmove 24 198\nwait 700\ndump scm\nmove 24 754\nwait 700\ndump manage\nhover-status status.editor.selection\nwait 700\ndump goto\nhover-status status.editor.mode\nwait 700\ndump mode\nmove 1100 400\nwait 50\ndump end",
         &[],
         None,
         "1280x800",
@@ -141,6 +141,8 @@ fn untitled_tab_and_activity_status_bar_tooltips() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert_eq!(r.tip("tab")["shown"], "Untitled-1");
     assert_eq!(r.tip("explorer")["shown"], "Explorer (Ctrl+Shift+E)");
+    // Agent Customizations is second
+    assert_eq!(r.tip("agents")["shown"], "Agent Customizations \u{2014} skills, MCP, plugins, hooks, routines");
     assert_eq!(r.tip("search")["shown"], "Search (Ctrl+Shift+F)");
     assert_eq!(r.tip("scm")["shown"], "Source Control (Ctrl+Shift+G)");
     assert_eq!(r.tip("manage")["shown"], "Manage");

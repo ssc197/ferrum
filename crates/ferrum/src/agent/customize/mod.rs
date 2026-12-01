@@ -40,6 +40,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const VIEW_ID: &str = "workbench.view.agentCustomizations";
+/// Its slot in the activity bar: directly under the Explorer
+pub const ACTIVITY_SLOT: usize = 1;
 /// Output channel of every CLI command and test the view runs.
 pub const OUTPUT: &str = "Agent Customizations";
 /// Output channel of plugin and marketplace commands.
@@ -1424,6 +1426,42 @@ fn next_form(wb: &mut Workbench) {
     wb.agent.custom.form = next.map(|(d, q)| Form::from_draft(d, q));
 }
 
+/// The colour of the Agent Customizations activity-bar icon, active or not: the theme key
+/// `ferrum.activityBar.agentForeground`, else the agents' colour (participant 4, Brass in
+/// Forge: the agent avatar's) where it reads at least 3:1 on the frame, else the normal
+/// activity-bar foreground. Never Rust.
+pub fn agent_accent(th: &crate::theme::UiTheme) -> ferrum_gfx::Color {
+    let brass = th.participants[3];
+    let fallback = if crate::theme::contrast(brass, th.frame_bg) >= 3.0 { brass } else { th.activity_fg };
+    th.get("ferrum.activityBar.agentForeground", fallback)
+}
+
+/// The activity-bar tooltip of the view.
+pub const TOOLTIP: &str = "Agent Customizations \u{2014} skills, MCP, plugins, hooks, routines";
+
+/// What in Agent Customizations needs the user, from state Ferrum already has (nothing is
+/// polled or computed in the background): an MCP server whose test failed, a plugin with a
+/// newer version known, a routine whose last run failed. The activity bar shows its badge dot
+/// while this is `Some`; the text is the tooltip's second line.
+pub fn needs_attention(wb: &Workbench) -> Option<String> {
+    let c = &wb.agent.custom;
+    let mut why: Vec<String> = Vec::new();
+    let failed = c.tests.values().filter(|t| matches!(t, TestState::Done(o) if !o.ok)).count();
+    if failed > 0 {
+        why.push(format!("{failed} MCP server test{} failed", if failed == 1 { "" } else { "s" }));
+    }
+    let updates = c.inv.as_ref().map(|inv| inv.items.iter().filter(|i| i.section == Section::Plugins && !i.marketplace && i.extra.get("latest").and_then(Value::as_str).is_some()).count()).unwrap_or(0);
+    if updates > 0 {
+        why.push(format!("{updates} plugin update{} available", if updates == 1 { "" } else { "s" }));
+    }
+    let r = &c.routines;
+    let failed_routines = r.list.iter().filter(|x| r.runs.get(&x.id).and_then(|v| v.last()).is_some_and(|l| l.status == ferrum_agent::routines::store::RunStatus::Failed)).count();
+    if failed_routines > 0 {
+        why.push(format!("{failed_routines} routine{} failed", if failed_routines == 1 { "" } else { "s" }));
+    }
+    (!why.is_empty()).then(|| why.join(", "))
+}
+
 pub fn show_view(wb: &mut Workbench, cx: &mut Cx) {
     if let Some(i) = wb.sidebar.index_of(VIEW_ID) {
         wb.sidebar.active = i;
@@ -1725,6 +1763,16 @@ fn add_marketplace(wb: &mut Workbench, args: &Value) {
 /// Register the view and its commands.
 pub fn install(wb: &mut Workbench) {
     wb.register_sidebar_view(Box::new(view::CustomView::new()));
+    // second in the activity bar, under the Explorer (the views registered later follow it)
+    if let Some(i) = wb.sidebar.index_of(VIEW_ID)
+        && i > ACTIVITY_SLOT
+        && wb.sidebar.views.len() > ACTIVITY_SLOT
+    {
+        let v = wb.sidebar.views.remove(i);
+        let id = wb.sidebar.ids.remove(i);
+        wb.sidebar.views.insert(ACTIVITY_SLOT, v);
+        wb.sidebar.ids.insert(ACTIVITY_SLOT, id);
+    }
     crate::routines::install(wb);
     use crate::commands::Command;
     let c = &mut wb.commands;
@@ -1897,4 +1945,28 @@ pub fn dump(wb: &Workbench) -> Value {
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
         "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb),
     })
+}
+
+#[cfg(test)]
+mod accent_tests {
+    use crate::theme::{UiTheme, contrast, list_themes, load_theme};
+
+    /// The agent accent of the activity bar reads at least 3:1 on the frame in every theme
+    /// Ferrum ships (and in a theme without the key), is Brass in Forge and never Rust.
+    #[test]
+    fn the_agent_accent_reads_on_every_frame_and_is_not_rust() {
+        for e in list_themes().into_iter().filter(|e| e.path.is_none()) {
+            let th = UiTheme::new(load_theme(&e.name));
+            let c = super::agent_accent(&th);
+            let k = contrast(c, th.frame_bg);
+            assert!(k >= 3.0, "{}: {k:.2}:1", e.name);
+            assert_ne!(c.to_u8(), ferrum_gfx::Color::rgb(0xB7410E).to_u8(), "{}: never Rust", e.name);
+            assert_ne!(c.to_u8(), th.accent_mark.to_u8(), "{}: not the caret's Ember", e.name);
+        }
+        let forge = UiTheme::new(load_theme("Ferrum Forge"));
+        assert_eq!(super::agent_accent(&forge).to_u8(), ferrum_gfx::Color::rgb(0xE2B86B).to_u8(), "Brass, the agent avatar's colour");
+        // a theme without the key or the participant colours: still at least 3:1
+        let plain = UiTheme::new(ferrum_syntax::Theme::from_json_str(r##"{"name": "P", "type": "light", "colors": {"titleBar.activeBackground": "#fafafa", "activityBar.foreground": "#333333"}}"##).expect("theme"));
+        assert!(contrast(super::agent_accent(&plain), plain.frame_bg) >= 3.0);
+    }
 }
