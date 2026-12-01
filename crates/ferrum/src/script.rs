@@ -1493,6 +1493,7 @@ impl Workbench {
             "chatBadge": crate::agent::attention_count(self),
         });
         out["welcome"] = crate::workbench::welcome::dump(self);
+        out["settingsEditor"] = crate::settings_ui::dump(self);
         out["auxVisible"] = Value::from(self.aux.visible);
         out["auxViews"] = Value::from(aux_views);
         out["auxWidth"] = Value::from(self.layout.aux.w);

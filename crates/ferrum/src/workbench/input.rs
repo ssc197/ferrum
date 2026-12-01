@@ -482,6 +482,10 @@ impl Workbench {
                     self.find_input_event(ev, cx);
                     return;
                 }
+                // A pane tab (the Settings editor) takes the keys no binding claimed.
+                if self.active_pane_event(ev, cx) {
+                    return;
+                }
                 // The welcome page of an empty group.
                 if self.groups.get(self.active_group).is_some_and(|g| g.tabs.is_empty()) {
                     let mods = if let Event::KeyDown { mods, .. } = ev { *mods } else { ferrum_gfx::Modifiers::NONE };
@@ -524,7 +528,8 @@ impl Workbench {
         match self.focus {
             Focus::Editor => {
                 let find_focus = self.active_view().map(|v| v.find.focus).unwrap_or(FindFocus::None);
-                if find_focus != FindFocus::None {
+                if self.active_pane_event(ev, cx) {
+                } else if find_focus != FindFocus::None {
                     self.find_input_event(ev, cx);
                 } else if let Event::TextInput(t) = ev {
                     let t = t.clone();
@@ -875,6 +880,7 @@ impl Workbench {
                 if l.sidebar_content.contains(pos) || l.panel_content.contains(pos) || l.aux.contains(pos) {
                     self.route_to_views(ev, pos, cx);
                 }
+                self.pane_pointer_event(ev, Some(pos), cx);
                 cx.set_cursor(cursor);
             }
             Event::MouseLeave => {
@@ -1048,6 +1054,9 @@ impl Workbench {
                     self.set_focus(Focus::Editor, cx);
                     if let Some(th) = self.groups[gi].hit(pos) {
                         self.tab_clicked(gi, th, *button, pos, *click_count, cx);
+                    } else if self.groups[gi].active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+                        let (ti, r) = (self.groups[gi].active, self.groups[gi].rect);
+                        super::pane::with_pane(self, gi, ti, |p, wb| p.event(wb, ev, cx, r));
                     } else {
                         self.editor_mouse_down(gi, *button, pos, *click_count, *mods, cx);
                     }
@@ -1077,6 +1086,7 @@ impl Workbench {
                     }
                 }
                 self.timers.cancel(cx, TIMER_AUTOSCROLL);
+                self.pane_pointer_event(ev, None, cx);
                 self.route_to_views(ev, *pos, cx);
                 cx.request_redraw();
             }
@@ -1106,6 +1116,9 @@ impl Workbench {
                     && crate::agent::follow::is_agent_group(self, gi)
                 {
                     crate::agent::follow::user_interacted(self);
+                }
+                if self.pane_pointer_event(ev, Some(pos), cx) {
+                    return;
                 }
                 if let Some(gi) = self.groups.iter().position(|g| g.rect.contains(pos) && g.tabs.is_empty())
                     && self.welcome.painted == Some(true)
@@ -1139,6 +1152,38 @@ impl Workbench {
             }
             _ => {}
         }
+    }
+
+    /// Give a key / text event to the active tab of the active group when it is a pane.
+    fn active_pane_event(&mut self, ev: &Event, cx: &mut Cx) -> bool {
+        let gi = self.active_group;
+        let Some(g) = self.groups.get(gi) else { return false };
+        if !g.active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+            return false;
+        }
+        let (ti, r) = (g.active, g.rect);
+        super::pane::with_pane(self, gi, ti, |p, wb| p.event(wb, ev, cx, r)).unwrap_or(false)
+    }
+
+    /// Pointer events (move, up, wheel) for the panes on screen: the one under `pos`
+    /// (`None`: every one, for a mouse-up). True when one used it.
+    fn pane_pointer_event(&mut self, ev: &Event, pos: Option<Point>, cx: &mut Cx) -> bool {
+        let mut used = false;
+        for gi in 0..self.groups.len() {
+            let g = &self.groups[gi];
+            if !g.active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+                continue;
+            }
+            if let Some(p) = pos
+                && !g.rect.contains(p)
+                && !matches!(ev, Event::MouseMove { .. })
+            {
+                continue;
+            }
+            let (ti, r) = (g.active, g.rect);
+            used |= super::pane::with_pane(self, gi, ti, |p, wb| p.event(wb, ev, cx, r)).unwrap_or(false);
+        }
+        used
     }
 
     fn route_to_views(&mut self, ev: &Event, pos: Point, cx: &mut Cx) {

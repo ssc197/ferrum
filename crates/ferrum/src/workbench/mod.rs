@@ -1255,6 +1255,12 @@ impl Workbench {
             }
         } else {
             k.set("inputFocus", in_quick);
+            // A pane tab (the Settings editor) adds its own keys.
+            if let Some(g) = self.groups.get(self.active_group)
+                && let Some(crate::tabs::Tab { content: crate::tabs::TabContent::Pane { pane: Some(p), .. }, .. }) = g.active_tab()
+            {
+                p.context_keys(!blocked && self.focus == Focus::Editor, &mut k);
+            }
         }
         for v in self.sidebar.views.iter().flatten() {
             v.global_context_keys(&mut k);

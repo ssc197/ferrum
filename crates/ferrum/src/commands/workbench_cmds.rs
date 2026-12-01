@@ -33,7 +33,7 @@ fn with_explorer(wb: &mut Workbench, f: impl FnOnce(&mut Explorer, &mut Workbenc
     with_sidebar_of::<Explorer, _>(wb, explorer::ID, f);
 }
 
-fn open_settings_file(wb: &mut Workbench, cx: &mut Cx, path: PathBuf, template: &str) {
+pub(crate) fn open_settings_file(wb: &mut Workbench, cx: &mut Cx, path: PathBuf, template: &str) {
     if !path.exists() {
         if let Some(p) = path.parent() {
             let _ = std::fs::create_dir_all(p);
@@ -455,9 +455,8 @@ pub fn register(r: &mut CommandRegistry) {
         let p = wb.settings.user_path().to_path_buf();
         open_settings_file(wb, cx, p, "{\n    \n}\n");
     }));
-    r.register(c("workbench.action.openSettings", "Open Settings", "Preferences", |wb, cx, _| {
-        wb.run_command(cx, "workbench.action.openSettingsJson", &Value::Null);
-    }));
+    // `workbench.action.openSettings` and the Settings editor's commands: `settings_ui`.
+    crate::settings_ui::register(r);
     r.register(c("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)", "Preferences", |wb, cx, _| {
         let p = crate::workbench::keybindings_path();
         open_settings_file(wb, cx, p, "// Place your key bindings in this file to override the defaults\n[\n]\n");

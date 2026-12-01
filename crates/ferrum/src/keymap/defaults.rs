@@ -45,7 +45,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+0", "workbench.action.focusSideBar", ""),
     ("ctrl+k ctrl+t", "workbench.action.selectTheme", ""),
     ("ctrl+k m", "workbench.action.editor.changeLanguageMode", ""),
-    ("ctrl+,", "workbench.action.openSettingsJson", ""),
+    ("ctrl+,", "workbench.action.openSettings", ""),
     ("ctrl+k ctrl+s", "workbench.action.openGlobalKeybindingsFile", ""),
     ("ctrl+r", "workbench.action.openRecent", ""),
     ("ctrl+q", "workbench.action.quit", ""),
@@ -167,6 +167,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     // parameter hints, find widget, then the snippet session, then selection / cursors.
     ("escape", "leaveSnippet", "editorTextFocus && inSnippetMode"),
     // ---- find widget
+    ("ctrl+f", "settings.action.search", "inSettingsEditor"),
     ("ctrl+f", "actions.find", "editorFocus || editorIsOpen"),
     ("ctrl+h", "editor.action.startFindReplaceAction", "editorFocus || editorIsOpen"),
     ("f3", "editor.action.nextMatchFindAction", "editorFocus"),
