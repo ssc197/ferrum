@@ -35,6 +35,7 @@
 #![cfg(unix)]
 
 mod common;
+mod remote_fakes;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -1759,4 +1760,165 @@ fn removed_participant_token_refused() {
     check(&gr, "guest");
     check(&hr, "host");
     assert_eq!(hr.state["collab"]["events"]["joined"], 1);
+}
+
+/// The fake `ssh` (`tests/remote_fakes`) first on a process's PATH: its log, the "remote
+/// user's" home and the TCP pipe it runs for `-W` / `-R` (`ferrum-fake-netcat`).
+struct Fakes {
+    bin: PathBuf,
+    log: PathBuf,
+    home: PathBuf,
+}
+
+fn fakes(e: &Env) -> Fakes {
+    let bin = remote_fakes::install(&e.root.join("fakebin"));
+    let home = e.root.join("fake-remote-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(e.root.join("run")).unwrap();
+    Fakes { bin, log: e.root.join("remote.log"), home }
+}
+
+impl Fakes {
+    fn envs(&self, e: &Env) -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), format!("{}:/usr/bin:/bin", self.bin.display())),
+            ("FAKE_NETCAT".into(), env!("CARGO_BIN_EXE_ferrum-fake-netcat").into()),
+            ("FAKE_REMOTE_HOME".into(), p(&self.home)),
+            ("FAKE_REMOTE_LOG".into(), p(&self.log)),
+            ("XDG_RUNTIME_DIR".into(), p(&e.root.join("run"))),
+        ]
+    }
+}
+
+fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+}
+
+/// Merge `extra` into the host's user settings.
+fn host_settings(e: &Env, extra: Value) {
+    let f = e.host_cfg.join("settings.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    std::fs::write(f, v.to_string()).unwrap();
+}
+
+/// A link file another command wrote (`copyLinkSsh {"linkFile": ..}`).
+fn link_at(f: &Path, h: &mut Proc) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(l) = std::fs::read_to_string(f)
+            && l.ends_with('\n')
+        {
+            return l.trim().to_string();
+        }
+        assert!(h.running() && Instant::now() < deadline, "no link at {}\n{}", f.display(), tail(&std::fs::read_to_string(&h.err).unwrap_or_default()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The host listens on loopback only; the guest
+/// runs *Join Collaboration Session through SSH...* with the destination `devbox`. The first
+/// (batch) ssh needs a password, so the sign-in runs in the guest's integrated terminal
+/// (the password typed there, never on a command line); then `ssh -W 127.0.0.1:<port> --
+/// devbox` through the control master is the stream, and the session works as over TCP.
+#[test]
+fn join_through_fake_ssh() {
+    let e = env();
+    host_settings(&e, json!({"ferrum.collab.listen": "loopback"}));
+    let f = fakes(&e);
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!("{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 30000 /collab/docs/0/guests >= 1\nwait-for 30000 /active/text contains \"OVERSSH\"\n{GUEST_GONE}"),
+    );
+    let l = link(&e, &mut h);
+    assert!(!l.contains("ssh="), "{l}");
+    let port = ferrum_collab::invite::Invite::parse(&l).unwrap().port;
+    let marker = e.root.join("signed-in");
+    let mut envs = f.envs(&e);
+    envs.push(("FAKE_SSH_NEED_SIGNIN".into(), p(&marker)));
+    let g = ferrum(
+        &e,
+        &e.guest_cfg,
+        "guest-home",
+        &format!(
+            "cmd ferrum.collab.joinSsh {{\"link\": {}, \"destination\": \"devbox\"}}\nwait-for 30000 /remote/state == \"signingIn\"\nwait-for 10000 /notifications contains \"ssh needs you\"\n\
+             wait-term 10000 password:\ntype secret\\n\n\
+             {JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\nkey ctrl+end\ntype OVERSSH\n\
+             wait 1000\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            js(&l)
+        ),
+        &[],
+        None,
+        &as_refs(&envs),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    assert!(marker.exists(), "the sign-in ran");
+    let lines = remote_fakes::log_lines(&f.log);
+    let interactive: Vec<&String> = lines.iter().filter(|x| !x.contains("[BatchMode=yes]")).collect();
+    assert_eq!(interactive.len(), 1, "exactly one interactive ssh (the terminal's): {lines:#?}");
+    assert!(interactive[0].contains("[ControlMaster=auto]") && interactive[0].contains("[--] [devbox]"), "{}", interactive[0]);
+    let w = format!("[-W] [127.0.0.1:{port}] [--] [devbox]");
+    let tunnels: Vec<&String> = lines.iter().filter(|x| x.contains(&w)).collect();
+    assert_eq!(tunnels.len(), 2, "the batch attempt that needed the user, then the stream: {lines:#?}");
+    assert!(tunnels.iter().all(|x| x.contains("[BatchMode=yes]") && x.contains("[ControlMaster=no]") && x.ends_with("[--] [devbox]")), "{tunnels:#?}");
+    assert!(!lines.iter().any(|x| x.contains("secret")), "no password on a command line: {lines:#?}");
+    // The host saw a guest from its loopback (the far end of ssh's forward).
+    assert_eq!(hr.state["collab"]["onlyLoopback"], true);
+}
+
+/// The `-R` meeting point. The host invites through ssh to `devbox`, answers that
+/// it is another machine, and runs `ssh -N -R 127.0.0.1:0:127.0.0.1:<port> -- devbox`; the
+/// link names the port the fake server allocated, the guest joins through `ssh -W` to that
+/// port (the fake forwards to the host's listener), and ending the session ends that ssh.
+#[test]
+fn join_through_ssh_meeting_point() {
+    let e = env();
+    host_settings(&e, json!({"ferrum.collab.listen": "loopback", "ferrum.collab.sshDestination": "devbox"}));
+    let f = fakes(&e);
+    let ssh_file = e.root.join("ssh-link.txt");
+    let mid = e.root.join("host-forward.json");
+    let fenvs = f.envs(&e);
+    let mut h = host_env(
+        &e,
+        &format!(
+            "cmd ferrum.collab.copyLinkSsh {{\"thisMachine\": false, \"linkFile\": {}}}\nwait-for 30000 /collab/sshLink != null\ndump-state {}\n\
+             {ACCEPT}{GUEST_GONE}cmd ferrum.collab.end\nwait-for 10000 /collab/role == \"none\"\nwait 500\n",
+            js(&p(&ssh_file)),
+            mid.display()
+        ),
+        None,
+        &as_refs(&fenvs),
+    );
+    let plain = link(&e, &mut h);
+    let l = link_at(&ssh_file, &mut h);
+    let host_port = ferrum_collab::invite::Invite::parse(&plain).unwrap().port;
+    let inv = ferrum_collab::invite::Invite::parse(&l).unwrap();
+    assert_eq!(inv.ssh.as_deref(), Some("devbox"), "{l}");
+    assert_ne!(inv.port, host_port, "the server's allocated port");
+    let g = ferrum(
+        &e,
+        &e.guest_cfg,
+        "guest-home",
+        &format!("{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\""),
+        &["--join".into(), l.clone()],
+        None,
+        &as_refs(&fenvs),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let lines = remote_fakes::log_lines(&f.log);
+    let r = format!("[-N] [-R] [127.0.0.1:0:127.0.0.1:{host_port}] [--] [devbox]");
+    assert!(lines.iter().any(|x| x.contains(&r) && x.contains("[BatchMode=yes]") && x.contains("[ExitOnForwardFailure=yes]")), "{lines:#?}");
+    assert!(lines.iter().any(|x| x.contains(&format!("[-W] [127.0.0.1:{}] [--] [devbox]", inv.port))), "{lines:#?}");
+    let pid = read_json(&mid)["collab"]["forward"]["pid"].as_u64().expect("the meeting point's pid");
+    let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    assert!(st.is_empty() || st.contains("State:\tZ"), "the meeting point's ssh ended with the session: {st}");
 }

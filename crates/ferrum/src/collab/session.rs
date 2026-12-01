@@ -189,6 +189,16 @@ pub struct HostSession {
     outbox_max: u64,
     /// The running agent as a participant.
     pub agent: Option<super::presence::AgentPart>,
+    /// The invite as made at start (the SSH links are variants of it).
+    invite: Invite,
+    /// "Is <dest> this machine?", answered once per destination.
+    ssh_this_machine: HashMap<String, bool>,
+    /// The `ssh -N -R` meeting point on a server both sides reach, and where its link goes
+    /// once the port is allocated (the test link file, when asked).
+    pub forward: Option<ferrum_collab::net::ssh::ReverseForward>,
+    forward_link_file: Option<PathBuf>,
+    /// The SSH invite link: (destination, link), once made.
+    ssh_link: Option<(String, String)>,
 }
 
 impl HostSession {
@@ -341,6 +351,7 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
     let addresses: Vec<(String, String)> = ips.iter().map(|ip| (class_label(*ip).to_string(), SocketAddr::new(*ip, port).to_string())).collect();
     let invite = Invite { session, secret, port, addrs, ssh: None, name: root_name.clone() };
     let link = invite.to_link();
+    let invite_kept = invite.clone();
     let masked = mask(&link);
     cx.clipboard_set(&link);
     if let Some(f) = link_file.filter(|_| super::test_mode() && wb.start.test_mode) {
@@ -374,6 +385,11 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         decisions: HashMap::new(),
         saves: Vec::new(),
         agent: None,
+        invite: invite_kept,
+        ssh_this_machine: HashMap::new(),
+        forward: None,
+        forward_link_file: None,
+        ssh_link: None,
         outbox_max: if super::test_mode() { std::env::var("FERRUM_TEST_COLLAB_OUTBOX").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_OUTBOX) } else { MAX_OUTBOX },
     }));
     wb.collab.events = Counters::default();
@@ -398,6 +414,124 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
     }
     super::update_status(wb);
     cx.request_redraw();
+}
+
+/// `ferrum.collab.copyLinkSsh`: an invite link guests join with through `ssh
+/// -W`. `dest` is `ferrum.collab.sshDestination` (or the command's `destination`). When it
+/// is this machine (asked once per destination, or the command's `thisMachine`), the link
+/// names the listener's own port; otherwise the host opens a meeting point there, `ssh -N
+/// -R 127.0.0.1:0:127.0.0.1:<port> -- <dest>`, and the link names the port the server
+/// allocated.
+pub fn copy_link_ssh(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    let Some(h) = wb.collab.host.as_ref() else {
+        return wb.notify(Level::Info, "Start a collaboration session first.");
+    };
+    let dest = args.get("destination").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| super::setting(wb, "ferrum.collab.sshDestination").as_str().unwrap_or("").trim().to_string());
+    if dest.is_empty() {
+        return wb.notify(Level::Info, "Set ferrum.collab.sshDestination in your user settings to the SSH destination (user@host) guests reach, then invite again.");
+    }
+    if !ferrum_remote::launcher::valid_ssh_destination(&dest) {
+        return wb.notify(Level::Error, &format!("'{dest}' is not a host name Ferrum passes to ssh."));
+    }
+    let file = args.get("linkFile").and_then(Value::as_str).map(PathBuf::from).filter(|_| super::test_mode() && wb.start.test_mode);
+    let known = args.get("thisMachine").and_then(Value::as_bool).or_else(|| h.ssh_this_machine.get(&dest).copied());
+    match known {
+        Some(this) => ssh_link_for(wb, cx, dest, this, file),
+        None => {
+            let d = dest.clone();
+            let m = crate::modal::Modal::new(
+                &format!("Is {dest} this machine?"),
+                "Guests join through ssh to this destination. If it is another machine, Ferrum opens a forwarded port there for them (ssh -R).",
+                &["Yes", "No", "Cancel"],
+                2,
+                move |wb, cx, i| {
+                    if i < 2 {
+                        ssh_link_for(wb, cx, d, i == 0, file);
+                    }
+                },
+            )
+            .safe_default(0);
+            wb.show_modal(m);
+        }
+    }
+}
+
+fn ssh_link_for(wb: &mut Workbench, cx: &mut Cx, dest: String, this_machine: bool, file: Option<PathBuf>) {
+    let waker = wb.waker.clone();
+    let Some(h) = wb.collab.host.as_mut() else { return };
+    h.ssh_this_machine.insert(dest.clone(), this_machine);
+    if this_machine {
+        let mut inv = h.invite.clone();
+        inv.ssh = Some(dest.clone());
+        let link = inv.to_link();
+        h.ssh_link = Some((dest.clone(), link.clone()));
+        publish_ssh_link(wb, cx, &dest, &link, file);
+        return;
+    }
+    // A meeting point that already runs for this destination: its link.
+    if let (Some(f), Some((d, l))) = (&h.forward, &h.ssh_link)
+        && f.dest == dest
+        && *d == dest
+    {
+        let link = l.clone();
+        return publish_ssh_link(wb, cx, &dest, &link, file);
+    }
+    h.forward = None;
+    h.ssh_link = None;
+    match ferrum_collab::net::ssh::ReverseForward::start(&dest, h.port, waker) {
+        Ok(f) => {
+            h.forward = Some(f);
+            h.forward_link_file = file;
+            wb.notify(Level::Info, &format!("Opening a port for guests on {dest} through ssh…"));
+        }
+        Err(e) => wb.notify(Level::Error, &format!("Could not open a port on {dest}: {e}")),
+    }
+}
+
+fn publish_ssh_link(wb: &mut Workbench, cx: &mut Cx, dest: &str, link: &str, file: Option<PathBuf>) {
+    cx.clipboard_set(link);
+    if let Some(f) = file {
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, format!("{link}\n")).and_then(|_| std::fs::rename(&tmp, &f)).is_err() {
+            log::warn!("collab: cannot write the ssh link file");
+        }
+    }
+    wb.collab.ui.copied = true;
+    wb.notify(Level::Info, &format!("Invitation link copied to clipboard! Guests join through ssh to {dest}."));
+}
+
+/// The meeting point's events: its port goes into the SSH link; its end is reported.
+fn poll_forward(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let Some(h) = wb.collab.host.as_mut() else { return false };
+    let Some(f) = h.forward.as_ref() else { return false };
+    let evs = f.poll();
+    let dest = f.dest.clone();
+    let mut changed = false;
+    for ev in evs {
+        changed = true;
+        match ev {
+            ferrum_collab::net::ssh::ForwardEvent::Ready(port) => {
+                let Some(h) = wb.collab.host.as_mut() else { break };
+                let mut inv = h.invite.clone();
+                inv.ssh = Some(dest.clone());
+                inv.port = port;
+                let link = inv.to_link();
+                h.ssh_link = Some((dest.clone(), link.clone()));
+                let file = h.forward_link_file.take();
+                log::info!("collab: guests reach the session through {dest}, port {port}");
+                publish_ssh_link(wb, cx, &dest, &link, file);
+            }
+            ferrum_collab::net::ssh::ForwardEvent::Ended(why) => {
+                if let Some(h) = wb.collab.host.as_mut() {
+                    h.forward = None;
+                    h.ssh_link = None;
+                }
+                wb.notify(Level::Error, &format!("The port for guests on {dest} closed: {why}"));
+                break;
+            }
+        }
+    }
+    changed
 }
 
 /// The host decided on a request (`ferrum.collab.accept` / `reject`).
@@ -449,6 +583,8 @@ pub fn end(wb: &mut Workbench, reason: u8) {
             wb.docs.close(sd.doc);
         }
     }
+    // The meeting point's ssh ends with the session.
+    h.forward = None;
     if let Some(l) = h.listener.take() {
         // `stop` connects to the own port once and joins the accept thread: off the UI thread.
         let _ = std::thread::Builder::new().name("collab-stop".into()).spawn(move || l.stop());
@@ -505,9 +641,10 @@ fn sender_thread(gw: Arc<Gateway>, rx: Receiver<Out>, queued: Arc<AtomicU64>) {
 
 /// Listener events and every guest's messages.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    let Some(h) = wb.collab.host.as_mut() else { return false };
+    let mut changed = poll_forward(wb, cx);
+    let Some(h) = wb.collab.host.as_mut() else { return changed };
     let events = h.listener.as_ref().map(Listener::poll).unwrap_or_default();
-    let mut changed = !events.is_empty();
+    changed |= !events.is_empty();
     for ev in events {
         match ev {
             HostEvent::JoinRequested(t) => {
@@ -1159,6 +1296,8 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
         "addresses": h.addresses.iter().map(|(c, a)| json!({"class": c, "addr": a})).collect::<Vec<_>>(),
         "onlyLoopback": h.only_loopback,
         "port": h.port,
+        "sshLink": h.ssh_link.as_ref().map(|(d, _)| json!({"destination": d, "link": "<redacted>"})),
+        "forward": h.forward.as_ref().map(|f| json!({"destination": f.dest, "pid": f.pid()})),
         "folder": h.root_name,
         "hostName": h.host_name,
         "participants": parts,

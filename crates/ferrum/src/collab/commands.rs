@@ -34,8 +34,11 @@ pub fn register(r: &mut CommandRegistry) {
         .category(CAT),
     );
     r.register(
-        Command::new("ferrum.collab.joinSsh", "Join Collaboration Session through SSH...", |wb, _cx, _| {
-            wb.notify(Level::Info, "Joining through SSH arrives with a later update.");
+        Command::new("ferrum.collab.joinSsh", "Join Collaboration Session through SSH...", |wb, cx, a| {
+            if let (Some(l), Some(d)) = (a.get("link").and_then(Value::as_str), a.get("destination").and_then(Value::as_str)) {
+                return guest::start_join_via(wb, cx, l, Some(d));
+            }
+            prompt_join_ssh(wb, cx);
         })
         .category(CAT),
     );
@@ -51,9 +54,7 @@ pub fn register(r: &mut CommandRegistry) {
         .category(CAT),
     );
     r.register(
-        Command::new("ferrum.collab.copyLinkSsh", "Invite Others through SSH (Copy Link)", |wb, _cx, _| {
-            wb.notify(Level::Info, "Invitations through SSH arrive with a later update.");
-        })
+        Command::new("ferrum.collab.copyLinkSsh", "Invite Others through SSH (Copy Link)", |wb, cx, a| session::copy_link_ssh(wb, cx, a))
         .category(CAT),
     );
     r.register(Command::new("ferrum.collab.end", "Stop Collaboration Session", |wb, _cx, _| session::request_end(wb)).category(CAT));
@@ -259,6 +260,22 @@ fn prompt_join(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
                 log::warn!("collab: cannot store ferrum.collab.userName");
             }
             guest::start_join(wb, cx, &link);
+        });
+    });
+}
+
+/// `ferrum.collab.joinSsh` without arguments: the link, then the ssh
+/// destination of the host (prefilled from the link's `ssh` field).
+fn prompt_join_ssh(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
+    let clip = cx.clipboard_get().filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
+    quick_input::open_prompt(wb, "Enter the collaboration session link", &clip, None, |wb, _cx, link| {
+        let Ok(inv) = ferrum_collab::invite::Invite::parse(&link) else {
+            wb.notify(Level::Error, "This is not a collaboration session link.");
+            return;
+        };
+        let dest = inv.ssh.clone().unwrap_or_default();
+        quick_input::open_prompt(wb, "Enter the SSH destination of the host (user@host)", &dest, None, move |wb, cx, dest| {
+            guest::start_join_via(wb, cx, &link, Some(dest.trim()));
         });
     });
 }
