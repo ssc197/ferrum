@@ -143,6 +143,18 @@ fn index(wb: &mut Workbench) -> &mut Index {
     wb.agent.history.index.get_or_insert_with(|| Index::load(&index_path()))
 }
 
+/// Every agent of a chat in Ferrum's history (any folder): the agents a user from before the
+/// added-agents list keeps (`added::migrate_once`).
+pub fn agents_used(wb: &mut Workbench) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in &index(wb).entries {
+        if !out.contains(&e.agent) {
+            out.push(e.agent.clone());
+        }
+    }
+    out
+}
+
 /// Write the index on the writer thread (blocked on its queue when idle).
 fn save(wb: &mut Workbench) {
     let Some(ix) = wb.agent.history.index.as_ref() else { return };

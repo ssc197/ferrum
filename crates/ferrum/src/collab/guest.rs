@@ -457,14 +457,14 @@ pub fn reloaded(wb: &mut Workbench, doc: crate::docs::DocId, old: (usize, ferrum
         .groups
         .iter()
         .enumerate()
-        .flat_map(|(gi, g)| g.tabs.iter().enumerate().filter(|(_, t)| t.view.doc == doc).map(move |(ti, t)| (gi, ti, t.view.sels.clone())))
+        .flat_map(|(gi, g)| g.tabs.iter().enumerate().filter_map(move |(ti, t)| t.view().filter(|v| v.doc == doc).map(|v| (gi, ti, v.sels.clone()))))
         .collect();
     wb.notify_edit(doc, None, &[edit], crate::docs::bus::EditOrigin::Reload);
     if let Some(d) = wb.docs.get(doc) {
         for (gi, ti, sels) in kept {
-            if let Some(t) = wb.groups.get_mut(gi).and_then(|g| g.tabs.get_mut(ti)) {
-                t.view.sels = sels;
-                t.view.sels.clip(&d.buffer);
+            if let Some(v) = wb.groups.get_mut(gi).and_then(|g| g.tabs.get_mut(ti)).and_then(|t| t.view_mut()) {
+                v.sels = sels;
+                v.sels.clip(&d.buffer);
             }
         }
     }

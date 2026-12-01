@@ -3,7 +3,7 @@
 use super::{Focus, Hit, UI_SEMIBOLD, WbDrag, Workbench};
 use crate::editor::{PaintInput, paint_editor};
 use crate::icons::{self, Icon};
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -42,17 +42,6 @@ pub const ACTIVITY_W: f32 = 44.0;
 /// Minimum widths of the side bar and the secondary side bar.
 pub const SIDEBAR_MIN: f32 = 170.0;
 pub const AUX_MIN: f32 = 320.0;
-
-/// Welcome page shortcuts: (label, command).
-pub const WELCOME: &[(&str, &str)] = &[
-    ("Show All Commands", "workbench.action.showCommands"),
-    ("Go to File", "workbench.action.quickOpen"),
-    ("Open Folder", "workbench.action.files.openFolder"),
-    ("New File", "workbench.action.files.newUntitledFile"),
-    ("Toggle Terminal", "workbench.action.terminal.toggleTerminal"),
-    ("Open Settings", "workbench.action.openSettingsJson"),
-];
-
 
 impl Workbench {
     /// The gap between floating panels and at the window's edges:
@@ -164,6 +153,23 @@ impl Workbench {
         Rect::new((a.x + (a.w - b) * 0.5).round(), a.bottom() - m.px(6.0) - b, b, b)
     }
 
+    /// What activity-bar slot `slot` shows: `Ok(view index)` of the side bar, or `Err(k)`, the
+    /// k-th placeholder (Search, Source Control) after the views. The views keep their
+    /// registration order except Agent Customizations, which is second, directly under the
+    /// Explorer.
+    pub fn activity_slot_view(&self, slot: usize) -> Result<usize, usize> {
+        let n = self.sidebar.views.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        let at = crate::agent::customize::ACTIVITY_SLOT;
+        if let Some(i) = self.sidebar.index_of(crate::agent::customize::VIEW_ID)
+            && i > at
+        {
+            order.remove(i);
+            order.insert(at, i);
+        }
+        order.get(slot).copied().ok_or(slot.saturating_sub(n))
+    }
+
     /// The number of activity-bar view buttons (real views and placeholders).
     pub fn activity_count(&self) -> usize {
         let placeholders = ["workbench.view.search", "workbench.view.scm"].iter().filter(|id| self.sidebar.index_of(id).is_none()).count();
@@ -236,12 +242,13 @@ impl Workbench {
             }
         }
         let exts = std::mem::take(&mut self.extensions);
+        super::welcome::begin_frame(self);
         for gi in 0..self.groups.len() {
             let focused_group = gi == self.active_group;
             let g_rect = self.groups[gi].rect;
             crate::view_kit::panel(scene, g_rect, th.editor_bg);
             if self.groups[gi].tabs.is_empty() {
-                self.paint_welcome(scene, cx, g_rect);
+                self.paint_welcome(scene, cx, gi, g_rect);
                 continue;
             }
             {
@@ -250,6 +257,17 @@ impl Workbench {
             }
             crate::agent::follow::paint_group_chrome(self, gi, scene, cx);
             crate::collab::follow::paint_bar(self, gi, scene, cx);
+            // A pane tab (the Settings editor) paints itself below the tab strip.
+            if self.groups[gi].active_tab().is_some_and(|t| t.pane_kind().is_some()) {
+                let (strip, gr) = (self.groups[gi].strip, self.groups[gi].rect);
+                let body = Rect::new(gr.x, strip.bottom(), gr.w, (gr.bottom() - strip.bottom()).max(0.0));
+                let focused = focused_group && self.focus == Focus::Editor && self.window_focused && self.quick.is_none() && self.modal.is_none();
+                let ti = self.groups[gi].active;
+                scene.push_clip(body);
+                super::pane::with_pane(self, gi, ti, |p, wb| p.paint(wb, scene, cx, body, focused));
+                scene.pop_clip();
+                continue;
+            }
             if super::breadcrumbs::shown(self, gi) {
                 let (strip, body) = (self.groups[gi].strip, self.groups[gi].body);
                 let row = Rect::new(strip.x, strip.bottom(), strip.w, (body.y - strip.bottom()).max(0.0));
@@ -265,8 +283,7 @@ impl Workbench {
                 && self.quick.is_none()
                 && self.modal.is_none();
             let g = &mut self.groups[gi];
-            let Some(tab) = g.active_tab_mut() else { continue };
-            let view = &mut tab.view;
+            let Some(view) = g.active_view_mut() else { continue };
             let caret_focus = editor_focused && view.find.focus == crate::editor::find::FindFocus::None;
             if let Some(doc) = self.docs.get_mut(view.doc) {
                 let inp = PaintInput {
@@ -628,37 +645,42 @@ impl Workbench {
         let hover_fill = th.list_hover_bg;
         let active_fill = th.get("activityBar.activeBackground", th.surface_active);
         let radius = m.px(10.0);
-        let mut buttons: Vec<(Icon, bool, Option<u32>)> = Vec::new();
-        for (i, v) in self.sidebar.views.iter().enumerate() {
+        let mut buttons: Vec<(Icon, bool, Option<u32>, Option<ferrum_gfx::Color>)> = Vec::new();
+        // Agent Customizations (Ferrum's headline feature): the agent accent in every state,
+        // and the badge dot while something there needs the user
+        let agent_fg = crate::agent::customize::agent_accent(th);
+        for i in (0..self.sidebar.views.len()).filter_map(|s| self.activity_slot_view(s).ok()) {
+            let v = &self.sidebar.views[i];
             let icon = v.as_ref().map(|v| v.icon()).unwrap_or(Icon::Files);
-            let badge = v.as_ref().and_then(|v| v.badge());
-            buttons.push((icon, self.sidebar.visible && self.sidebar.active == i, badge));
+            let agents = v.as_ref().is_some_and(|v| v.id() == crate::agent::customize::VIEW_ID);
+            let badge = v.as_ref().and_then(|v| v.badge()).or_else(|| (agents && crate::agent::customize::needs_attention(self).is_some()).then_some(1));
+            buttons.push((icon, self.sidebar.visible && self.sidebar.active == i, badge, agents.then_some(agent_fg)));
         }
         // Placeholders for views that are not registered (Search, Source Control).
         for (icon, id) in [(Icon::Search, "workbench.view.search"), (Icon::SourceControl, "workbench.view.scm")] {
             if self.sidebar.index_of(id).is_none() {
-                buttons.push((icon, false, None));
+                buttons.push((icon, false, None, None));
             }
         }
-        let draw = |scene: &mut Scene, r: Rect, icon: Icon, active: bool, hov: bool| {
+        let draw = |scene: &mut Scene, r: Rect, icon: Icon, active: bool, hov: bool, fg: Option<ferrum_gfx::Color>| {
             if active {
                 scene.fill_rounded(r, radius, active_fill);
             } else if hov {
                 scene.fill_rounded(r, radius, hover_fill);
             }
-            let c = if active || hov { th.activity_fg } else { th.activity_inactive_fg };
+            let c = fg.unwrap_or(if active || hov { th.activity_fg } else { th.activity_inactive_fg });
             icons::draw(scene, icon, Rect::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), c);
         };
-        for (i, (icon, active, badge)) in buttons.into_iter().enumerate() {
+        for (i, (icon, active, badge, fg)) in buttons.into_iter().enumerate() {
             let r = self.activity_button(i);
-            draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)));
+            draw(scene, r, icon, active, self.hover == Some(Hit::Activity(i)), fg);
             if badge.is_some() {
                 crate::view_kit::paint_activity_badge(scene, th, &m, r);
             }
             self.hits.push(r, Hit::Activity(i));
         }
         let gear = self.activity_manage_button();
-        draw(scene, gear, Icon::Gear, false, self.hover == Some(Hit::ActivityManage));
+        draw(scene, gear, Icon::Gear, false, self.hover == Some(Hit::ActivityManage), None);
         self.hits.push(gear, Hit::ActivityManage);
     }
 
@@ -680,57 +702,6 @@ impl Workbench {
             (None, None) if self.host.is_remote() => format!("[{}] - Ferrum", self.host.label()),
             (None, None) => "Ferrum".into(),
         }
-    }
-
-    fn paint_welcome(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect) {
-        let th = &self.theme;
-        let m = self.m;
-        scene.fill_rect(r, th.editor_bg);
-        let big = cx.text().shape_line(
-            "Ferrum",
-            FontId::UI,
-            m.px(44.0),
-            &[(0..6, TextStyle::color(th.fg.fade(0.22)).bold())],
-        );
-        let row_h = m.px(30.0);
-        let block_h = big.height() + m.px(30.0) + WELCOME.len() as f32 * row_h;
-        let mut y = r.y + ((r.h - block_h) * 0.45).max(m.px(20.0));
-        scene.push_clip(r);
-        scene.draw_text_line(&big, Point::new(r.x + (r.w - big.width()) * 0.5, y), big.height());
-        y += big.height() + m.px(30.0);
-        let cx_mid = r.x + r.w * 0.5;
-        for (i, (label, cmd)) in WELCOME.iter().enumerate() {
-            let lab = cx.text().shape(label, FontId::UI, m.ui, th.desc_fg);
-            let rr = Rect::new(cx_mid - m.px(170.0), y, m.px(340.0), row_h);
-            scene.draw_text_line(&lab, Point::new(cx_mid - m.px(10.0) - lab.width(), y), row_h);
-            if let Some(kb) = self.keymap.label_for(cmd) {
-                let mut x = cx_mid + m.px(10.0);
-                for (pi, part) in kb.split(' ').enumerate() {
-                    if pi > 0 {
-                        x += m.px(6.0);
-                    }
-                    for key in part.split('+') {
-                        let kl = cx.text().shape(key, FontId::UI, m.ui_small, th.keybinding_fg);
-                        let cw = kl.width() + m.px(10.0);
-                        let cap = Rect::new(x, y + m.px(5.0), cw, row_h - m.px(10.0));
-                        scene.rect(
-                            cap,
-                            ferrum_gfx::RectStyle {
-                                fill: th.keybinding_bg,
-                                border_color: th.keybinding_border,
-                                border_width: 1.0,
-                                radius: 3.0,
-                            },
-                        );
-                        scene.draw_text_line(&kl, Point::new(cap.x + m.px(5.0), cap.y), cap.h);
-                        x = cap.right() + m.px(3.0);
-                    }
-                }
-            }
-            self.hits.push(rr, Hit::WelcomeAction(i));
-            y += row_h;
-        }
-        scene.pop_clip();
     }
 
     fn paint_panel(&mut self, scene: &mut Scene, cx: &mut Cx, l: &Layout) {

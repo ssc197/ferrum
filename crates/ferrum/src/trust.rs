@@ -153,10 +153,19 @@ pub fn identity(dir: &Path) -> Option<(u64, u64)> {
 pub fn identity_full(dir: &Path) -> Option<Identity> {
     let m = std::fs::metadata(dir).ok().filter(|m| m.is_dir())?;
     // `created()` is statx(STATX_BTIME) on Linux: an error where the filesystem has none.
-    let btime = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+    let btime = m.created().ok().filter(|_| birth_time_usable(dir)).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     // Unix: st_dev / st_ino. Windows: volume serial number / file id.
     let id = ferrum_platform::fsid::path_id(dir).ok()?;
     Some(Identity { dev: id.dev, ino: id.ino, btime })
+}
+
+/// Is the "creation time" the file system reports for `dir` a birth time? Not inside a WSL
+/// share (`\\wsl.localhost\<distro>`, `\\wsl$\<distro>`, a drive mapped to one): Windows
+/// reports the Linux directory's change time there, which moves whenever an entry of the
+/// folder is added or removed. The record then matches on the
+/// volume and the file id (the Linux inode), like a file system without birth times.
+fn birth_time_usable(dir: &Path) -> bool {
+    crate::host::launch::wsl_location(&dir.to_string_lossy()).is_none()
 }
 
 /// Do two recorded path strings name the same folder (Windows: case-insensitively)?
@@ -1538,6 +1547,21 @@ mod tests {
         assert_eq!(split_remote_key("/home/me/p"), None);
         assert_eq!(split_remote_key("C:\\x"), None);
         assert_eq!(split_remote_key("wsl+bad name:/x"), None);
+    }
+
+    /// A folder opened through `\\wsl.localhost\Ubuntu\...` as a Windows folder was
+    /// "restricted" again): through the WSL share Windows reports the Linux directory's
+    /// change time as its "creation time" (measured: 1796115794 for a folder whose Linux
+    /// birth time is 1784293378 and whose mtime/ctime is 1796115794), so it changes whenever
+    /// an entry is added to the folder. It is not a birth time there and is not recorded.
+    #[test]
+    fn a_wsl_share_reports_no_usable_birth_time() {
+        for p in [r"\\wsl.localhost\Ubuntu\home\me\proj", r"\\wsl$\Ubuntu\home\me\proj", r"\\?\UNC\wsl.localhost\Ubuntu\home\me\proj", "//wsl.localhost/Ubuntu/home/me/proj"] {
+            assert!(!birth_time_usable(Path::new(p)), "{p}");
+        }
+        for p in [r"C:\Users\me\proj", "/home/me/proj", r"\\server\share\proj"] {
+            assert!(birth_time_usable(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

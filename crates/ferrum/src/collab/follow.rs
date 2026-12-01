@@ -74,7 +74,7 @@ pub fn stop(wb: &mut Workbench) {
 /// A side group: the one showing views of a previous side follow, else a new group at the
 /// right (at most three groups).
 fn side_group(wb: &mut Workbench, views: &[ViewId]) -> Option<usize> {
-    if let Some(g) = (0..wb.groups.len()).find(|&g| !views.is_empty() && wb.groups[g].tabs.iter().any(|t| views.contains(&t.view.id))) {
+    if let Some(g) = (0..wb.groups.len()).find(|&g| !views.is_empty() && wb.groups[g].tabs.iter().any(|t| views.contains(&t.id()))) {
         return Some(g);
     }
     if wb.groups.len() >= 3 {
@@ -107,7 +107,7 @@ fn apply(wb: &mut Workbench, _cx: &mut Cx) {
     };
     // Re-scroll only when the participant's file or top line changed (its caret moving
     // alone does not move the follower's view).
-    let group_ok = |wb: &Workbench, f: &Following| f.group < wb.groups.len() && (!f.side || wb.groups[f.group].tabs.iter().any(|t| f.views.contains(&t.view.id)));
+    let group_ok = |wb: &Workbench, f: &Following| f.group < wb.groups.len() && (!f.side || wb.groups[f.group].tabs.iter().any(|t| f.views.contains(&t.id())));
     if f.applied.as_ref() == Some(&(path.clone(), top)) && group_ok(wb, f) {
         return;
     }
@@ -166,10 +166,10 @@ fn show(wb: &mut Workbench, gi: usize, doc: DocId) -> usize {
         }
     }
     let docs = &wb.docs;
-    let replaceable = |tb: &Tab| tb.preview && !docs.get(tb.view.doc).is_some_and(|d| d.is_dirty() && d.views <= 1);
-    let (i, replaced) = wb.groups[gi].add(Tab { view, preview: true }, replaceable);
-    if let Some(old) = replaced {
-        wb.release_view(old.view);
+    let replaceable = |tb: &Tab| tb.preview && !tb.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.is_dirty() && d.views <= 1);
+    let (i, replaced) = wb.groups[gi].add(Tab::new(view, true), replaceable);
+    if let Some(old) = replaced.and_then(Tab::into_view) {
+        wb.release_view(old);
     }
     i
 }
@@ -177,7 +177,7 @@ fn show(wb: &mut Workbench, gi: usize, doc: DocId) -> usize {
 fn scroll_to(wb: &mut Workbench, gi: usize, idx: usize, doc: DocId, top: u32) {
     let m = wb.m;
     let Some(tab) = wb.groups[gi].tabs.get_mut(idx) else { return };
-    let v = &mut tab.view;
+    let Some(v) = tab.view_mut() else { return };
     match wb.docs.get(doc).filter(|d| d.is_ready()) {
         Some(d) => {
             let lh = v.line_h(&m);

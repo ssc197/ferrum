@@ -228,6 +228,11 @@ pub fn mode_failed(wb: &mut Workbench, cx: &mut Cx, conn: &str, session: &str) {
     }
 }
 
+/// Where the diff's path goes in the rendered document. Printable: the renderer escapes
+/// control characters (a NUL-delimited marker came out as `\u{0000}DIFF\u{0000}` and was
+/// never replaced).
+const DIFF_PLACEHOLDER: &str = "FERRUM-HANDOFF-DIFF-PATH";
+
 /// Facts + Notes -> the document in the state folder, opened in a tab.
 fn finish(wb: &mut Workbench, cx: &mut Cx) {
     let Some(job) = wb.agent.handoff.job.clone() else { return };
@@ -237,7 +242,10 @@ fn finish(wb: &mut Workbench, cx: &mut Cx) {
     let d = dir(wb);
     let path = d.join(format!("{name}.md"));
     let diff_path = d.join(format!("{name}.diff"));
-    let text = doc.replace("\u{0}DIFF\u{0}", &diff_path.to_string_lossy());
+    // the link `[name](<path>)` the document was rendered with (`DIFF_PLACEHOLDER` as both)
+    let file = diff_path.file_name().map(|n| n.to_string_lossy().replace(['[', ']'], "_")).unwrap_or_default();
+    let full = diff_path.to_string_lossy().replace(['<', '>'], "_");
+    let text = doc.replace(&format!("[{DIFF_PLACEHOLDER}](<{DIFF_PLACEHOLDER}>)"), &format!("[{file}](<{full}>)")).replace(DIFF_PLACEHOLDER, &full);
     let wrote = write_private(&path, &text).and_then(|_| if diff.is_empty() { Ok(()) } else { write_private(&diff_path, &diff) });
     if let Err(e) = wrote {
         wb.agent.handoff.job = None;
@@ -291,7 +299,7 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
         _ => None,
     };
     let (date, time) = hf::local_time(ferrum_agent::util::now_ms());
-    let (doc, _) = hf::render(&f, notes.as_deref(), &format!("{date} {time}"), Some("\u{0}DIFF\u{0}"));
+    let (doc, _) = hf::render(&f, notes.as_deref(), &format!("{date} {time}"), Some(DIFF_PLACEHOLDER));
     let (diff, _) = hf::mask_secrets(&f.diff);
     (doc, diff)
 }

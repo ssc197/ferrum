@@ -295,8 +295,7 @@ impl CustomView {
 
     /// Rows with an inline ON / OFF switch (everything Ferrum can switch).
     fn has_switch(it: &Item) -> bool {
-        // instructions: the project's files (the folder's switch); the user's own have none
-        it.agent == Agent::Claude && !it.marketplace && (it.section != Section::Instructions || (it.scope != Scope::User && !it.name.starts_with('@')))
+        super::controls::has_switch(it)
     }
 
     /// Enable / Disable entries (VS Code's Extensions view: Enable, Enable (Workspace), ...).
@@ -498,7 +497,9 @@ impl SidebarView for CustomView {
         "Agent Customizations".into()
     }
     fn icon(&self) -> Icon {
-        Icon::Customize
+        // the agents' spark (the agent avatar's mark), in the agent accent: the activity bar
+        // draws it in `ferrum.activityBar.agentForeground`
+        Icon::AgentSpark
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -538,6 +539,9 @@ impl SidebarView for CustomView {
         }
         // Codex Cloud enabled and never listed: list once (background, no tokens)
         crate::routines::cloud_ui::on_view_shown(wb);
+        if std::mem::take(&mut wb.agent.custom.focus_filter) {
+            self.set_focus(Some(Field::Filter));
+        }
         self.sync_form(&wb.agent.custom);
         self.hits.clear();
         let m = wb.m;
@@ -683,7 +687,17 @@ impl SidebarView for CustomView {
                     let l = cx.text().shape_line(&title, FontId::UI, m.ui_small, &[(0..title.len(), sty)]);
                     scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
                     self.hits.push((rr, Hit::Header(*sec)));
-                    let bw = if *count > 0 { view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), yy + row_h * 0.5, *count) } else { 0.0 };
+                    let bw = if !wb.agent.custom.filter.trim().is_empty() {
+                        // filtering: "12 of 57"
+                        let t = format!("{count} of {}", super::section_total(wb, *sec));
+                        let l = cx.text().shape(&t, FontId::UI, m.ui_small, th.desc_fg);
+                        scene.draw_text_line(&l, Point::new(rr.right() - m.px(8.0) - l.width(), yy), row_h);
+                        l.width()
+                    } else if *count > 0 {
+                        view_kit::paint_badge(scene, cx, &th, &m, rr.right() - m.px(8.0), yy + row_h * 0.5, *count)
+                    } else {
+                        0.0
+                    };
                     if hovered && Self::header_add(*sec).is_some() {
                         let b = Rect::new(rr.right() - m.px(8.0) - bw - m.px(4.0) - btn, by, btn, btn);
                         view_kit::icon_button(scene, &th, b, self.hover == Some(Hit::HeaderAdd(*sec)), |sc, r, c| icons::draw(sc, Icon::Add, r, c));
@@ -888,6 +902,12 @@ impl SidebarView for CustomView {
             }
         }
         match ev {
+            // `/` or Ctrl+F: the filter box
+            Event::KeyDown { key, mods, .. } if (*key == Key::Char('/') && !mods.has_command_mods()) || (matches!(key, Key::Char('f') | Key::Char('F')) && mods.ctrl && !mods.alt) => {
+                self.set_focus(Some(Field::Filter));
+                cx.request_redraw();
+                true
+            }
             Event::KeyDown { key, .. } => {
                 let cur = self.order.iter().position(|h| match (h, &self.selected) {
                     (Hit::Row(i), Some(_)) => self.row_key(wb, *i) == self.selected,

@@ -17,7 +17,7 @@
 //!   dangerous; what Ferrum's own save pipeline wrote is attributed as such. Nothing runs
 //!   while no turn does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -732,6 +732,13 @@ pub struct TurnScans {
     tracker: Option<Arc<std::sync::Mutex<manifest::Tracker>>>,
     /// A walk started by typing in the chat runs (at most one).
     warming: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The last complete snapshot of this machine's folder (see [`Recent`]).
+    recent: Recent,
+    /// The before-snapshot of the pending prompt, ready without a walk (see `send_prompt`).
+    ready_before: Option<super::remote::Snap>,
+    /// Turns whose Review compares with a snapshot that may include changes made between
+    /// turns (a folder whose changes the file system does not report).
+    pub approx: BTreeSet<(String, TurnId)>,
     /// The remote host's snapshot started by typing (its slot is forgotten with the next one).
     pub(super) warmed_remote: bool,
 }
@@ -753,6 +760,7 @@ impl TurnScans {
             self.pending = None;
             self.gate = None;
             self.held = None;
+            self.ready_before = None;
         }
     }
 }
@@ -852,15 +860,21 @@ fn tracker(wb: &mut Workbench, root: &Path) -> Arc<std::sync::Mutex<manifest::Tr
         // reset with every folder switch)
         return t.clone();
     }
-    let t = Arc::new(std::sync::Mutex::new(manifest::Tracker::new(root, manifest::MAX_ENTRIES)));
+    let mut tr = manifest::Tracker::new(root, manifest::MAX_ENTRIES);
+    // tests: a file system that reports no change and walks slowly (a WSL share)
+    if let Some(ms) = std::env::var("FERRUM_TEST_UNWATCHED_WALK_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        tr = tr.unwatched_for_test(std::time::Duration::from_millis(ms));
+    }
+    let t = Arc::new(std::sync::Mutex::new(tr));
     wb.agent.scans.tracker = Some(t.clone());
+    *wb.agent.scans.recent.lock().unwrap_or_else(|e| e.into_inner()) = None;
     t
 }
 
 /// This machine's folder, now (see [`manifest::Tracker`]); with `before`, the differences
 /// from it. The nested-instruction-file check of the configuration gate looks at what the
 /// snapshot recorded anew (everything after a walk). BLOCKING.
-fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project_config::WalkCache, before: Option<super::remote::Snap>) -> SnapResult {
+fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project_config::WalkCache, before: Option<super::remote::Snap>, recent: &Recent) -> SnapResult {
     let mut t = tracker.lock().unwrap_or_else(|e| e.into_inner());
     let taken = t.snapshot();
     let m = taken.manifest;
@@ -873,7 +887,10 @@ fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project
         walks.forget(&root);
     }
     let d = before.and_then(|b| b.local).map(|b| (t.diff(&b, &m), b.truncated || m.truncated));
-    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed }, d))
+    let unwatched = t.unwatched();
+    drop(t);
+    *recent.lock().unwrap_or_else(|e| e.into_inner()) = Some((m.clone(), unwatched));
+    Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed, approx: false }, d))
 }
 
 /// The user types in the chat: when the next message's snapshot would walk the whole
@@ -902,8 +919,13 @@ pub fn warm(wb: &mut Workbench) {
     }
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     wb.agent.scans.warming = Some(flag.clone());
+    let recent = wb.agent.scans.recent.clone();
     let _ = std::thread::Builder::new().name("ferrum-agent-scan".into()).spawn(move || {
-        let _ = t.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+        let mut tr = t.lock().unwrap_or_else(|e| e.into_inner());
+        let m = tr.snapshot().manifest;
+        let unwatched = tr.unwatched();
+        drop(tr);
+        *recent.lock().unwrap_or_else(|e| e.into_inner()) = Some((m, unwatched));
         flag.store(false, std::sync::atomic::Ordering::Release);
     });
 }
@@ -929,6 +951,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     let remote = super::hostfs::remote(wb).filter(|_| super::hostfs::folder_is_remote(wb)).cloned();
     let local = remote.is_none().then(|| tracker(wb, &root));
     let walks = wb.agent.walks.clone();
+    let recent = wb.agent.scans.recent.clone();
     let (tx, rx) = unbounded();
     let waker = wb.waker.clone();
     if std::thread::Builder::new()
@@ -936,7 +959,7 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
         .spawn(move || {
             let r: SnapResult = match (remote, local) {
                 (Some(r), _) => r.snapshot(before.as_ref()),
-                (None, Some(t)) => local_snapshot(&t, &walks, before),
+                (None, Some(t)) => local_snapshot(&t, &walks, before, &recent),
                 (None, None) => Err("no folder".into()),
             };
             let _ = tx.send(r);
@@ -946,6 +969,21 @@ fn spawn_snapshot(wb: &mut Workbench, job: Job) {
     {
         wb.agent.scans.job = Some((job, rx));
     }
+}
+
+/// The last complete snapshot of this machine's folder and whether its file system reports
+/// changes (`true`: it does not, every snapshot walks the whole folder).
+pub(super) type Recent = Arc<std::sync::Mutex<Option<(Arc<manifest::Manifest>, bool)>>>;
+
+/// The last complete snapshot of this machine's folder when its file system does not report
+/// changes (see [`send_prompt`]).
+fn unwatched_recent(wb: &Workbench) -> Option<Arc<manifest::Manifest>> {
+    if super::hostfs::folder_is_remote(wb) {
+        return None;
+    }
+    let root = super::root(wb)?;
+    let r = wb.agent.scans.recent.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().filter(|(m, unwatched)| *unwatched && m.entries.keys().next().is_none_or(|p| p.starts_with(&root))).map(|(m, _)| m.clone())
 }
 
 /// Send a chat prompt once the folder's "before" snapshot exists (the snapshot runs on a
@@ -961,7 +999,22 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
     wb.agent.scans.rechecked = false;
     wb.agent.scans.held = None;
     prompt_check(wb, id);
-    if wb.agent.scans.job.is_none() {
+    if let Some(m) = unwatched_recent(wb) {
+        // A folder whose changes the file system does not report (a WSL share, a network
+        // drive): every snapshot walks the whole folder (measured on a large monorepo
+        // through `\\wsl.localhost`: 22-45 s for 179 000 entries). The message never waits
+        // for that walk: its before-snapshot is the last complete one (Review may then also
+        // list what changed between the turns, and says so). A walk of the previous turn
+        // that is still due or running overlaps this turn: that turn is approximate too.
+        if let Some((c, t, _)) = wb.agent.scans.due.first().cloned() {
+            wb.agent.scans.approx.insert((c, t));
+        }
+        if let Some((Job::After(c, t), _)) = &wb.agent.scans.job {
+            wb.agent.scans.approx.insert((c.clone(), *t));
+        }
+        wb.agent.scans.ready_before = Some(super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed: false, approx: true });
+        (wb.waker)();
+    } else if wb.agent.scans.job.is_none() {
         // an after-snapshot still due serves as this prompt's before-snapshot too
         match wb.agent.scans.due.first().cloned() {
             Some((c, t, _)) => {
@@ -1034,9 +1087,24 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
     {
         // never a prompt that may start a process for a configuration the user did not accept
         wb.agent.scans.held = None;
+        wb.agent.scans.ready_before = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
         super::push_extra(wb, &id, super::Extra::Notice("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again. Your message is sent once you choose Start Agent.".into()));
         regate(wb, &id, Some((text, blocks)));
+    }
+    // the last complete snapshot of a folder whose changes are not reported (see
+    // `send_prompt`): the prompt goes as soon as the configuration check passed
+    if wb.agent.scans.gate.is_none()
+        && wb.agent.scans.held.is_none()
+        && let Some(snap) = wb.agent.scans.ready_before.take()
+    {
+        if let Some((id, session, text, blocks)) = wb.agent.scans.pending.take()
+            && let Err(e) = super::prompt_now(wb, &id, &session, &text, blocks, Some(snap))
+        {
+            super::push_extra(wb, &id, super::Extra::Error(e));
+            super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
+        }
+        wb.agent.chat_dirty = true;
     }
     // the check ran again (see below) and passed: the prompt goes with the snapshot it held
     if wb.agent.scans.gate.is_none()
@@ -1114,6 +1182,13 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
 
 /// Record the before-snapshot of a turn that was just sent.
 pub fn note_before(wb: &mut Workbench, conn: &str, turn: TurnId, m: super::remote::Snap) {
+    if m.approx {
+        wb.agent.scans.approx.insert((conn.to_string(), turn));
+        while wb.agent.scans.approx.len() > 64 {
+            let k = wb.agent.scans.approx.iter().next().cloned().expect("key");
+            wb.agent.scans.approx.remove(&k);
+        }
+    }
     wb.agent.scans.before.insert((conn.to_string(), turn), m);
     while wb.agent.scans.before.len() > 8 {
         let k = wb.agent.scans.before.keys().next().cloned().expect("key");

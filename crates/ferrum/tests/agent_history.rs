@@ -315,6 +315,8 @@ fn a_resumed_codex_chat_names_codex_everywhere() {
     std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": "claude here"}]]}).to_string()).unwrap();
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     settings["ferrum.agent.defaultAgent"] = json!("claude-code");
+    // both agents added to Ferrum (an installed agent that is not added is never a choice)
+    settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
     std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let s = format!(
         "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\nsettle\n{}\

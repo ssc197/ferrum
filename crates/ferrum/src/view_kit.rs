@@ -314,6 +314,117 @@ pub fn focus_ring(scene: &mut Scene, th: &UiTheme, m: &Metrics, control: Rect, r
     scene.border(control.inset(-o * 2.0), o, radius + o * 2.0, th.focus_border);
 }
 
+/// A switch: 40 × 22, radius 11. On: an ivory track with the dark
+/// knob at the right; off: a dark track with an outline and the knob at the left. The knob's
+/// place is the state cue (colour is not the only one). `r` is the 40 × 22 track.
+pub fn paint_switch(scene: &mut Scene, th: &UiTheme, m: &Metrics, r: Rect, on: bool) {
+    let rad = r.h * 0.5;
+    let knob = m.px(16.0);
+    let inset = ((r.h - knob) * 0.5).round();
+    if on {
+        scene.fill_rounded(r, rad, th.switch_on_bg);
+        let k = Rect::new(r.right() - inset - knob, r.y + inset, knob, knob);
+        scene.fill_rounded(k, knob * 0.5, th.switch_on_knob);
+    } else {
+        scene.rect(r, RectStyle { fill: th.switch_off_bg, border_color: th.switch_off_border, border_width: 1.0, radius: rad });
+        let k = Rect::new(r.x + inset, r.y + inset, knob, knob);
+        scene.fill_rounded(k, knob * 0.5, th.switch_off_knob);
+    }
+}
+
+/// The width of a segmented control of `labels` (segments padding 0 14, container padding 3).
+pub fn segmented_width(cx: &mut Cx, m: &Metrics, labels: &[&str]) -> f32 {
+    let pad = m.px(3.0);
+    pad * 2.0 + labels.iter().map(|l| cx.text().shape(l, FontId::UI, m.ui, Color::BLACK).width().ceil() + m.px(28.0)).sum::<f32>()
+}
+
+/// A segmented control (the Settings scope, Density): container radius 8 in
+/// `ferrum.surface.raised`, padding 3; segments `r.h - 6` high, radius 6; the selected one
+/// filled with the selection colour in ivory, the others `descriptionForeground`
+/// (`enabled[i]` false: dimmed). Returns each segment's rect.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_segmented(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, labels: &[&str], selected: usize, enabled: &[bool]) -> Vec<Rect> {
+    scene.fill_rounded(r, m.px(8.0), th.surface_raised);
+    let pad = m.px(3.0);
+    let mut x = r.x + pad;
+    let mut out = Vec::with_capacity(labels.len());
+    for (i, l) in labels.iter().enumerate() {
+        let on = enabled.get(i).copied().unwrap_or(true);
+        let fg = if i == selected {
+            th.text_strong
+        } else if on {
+            th.desc_fg
+        } else {
+            th.desc_fg.fade(0.45)
+        };
+        let t = cx.text().shape(l, FontId::UI, m.ui, fg);
+        let w = t.width().ceil() + m.px(28.0);
+        let s = Rect::new(x, r.y + pad, w, r.h - pad * 2.0);
+        if i == selected {
+            scene.fill_rounded(s, m.px(6.0), th.list_active_bg);
+        }
+        scene.draw_text_line(&t, Point::new(s.x + m.px(14.0), s.y), s.h);
+        out.push(s);
+        x += w;
+    }
+    out
+}
+
+/// Colours of a theme card's preview (built once per theme, not per frame).
+#[derive(Clone, Debug)]
+pub struct ThemePreview {
+    pub name: String,
+    pub editor_bg: Color,
+    pub sidebar_bg: Color,
+    pub keyword: Color,
+    pub comment: Color,
+    pub string: Color,
+}
+
+impl ThemePreview {
+    pub fn of(name: &str, t: &ferrum_syntax::Theme) -> ThemePreview {
+        let c = |k: &str, d: u32| t.color(k).map(Color::from_u8).unwrap_or(Color::rgb(d));
+        let tok = |scope: &str| Color::from_u8(t.style_for_scopes(&[scope.to_string()]).fg);
+        ThemePreview {
+            name: name.to_string(),
+            editor_bg: c("editor.background", 0x1e1e1e),
+            sidebar_bg: c("sideBar.background", 0x252526),
+            keyword: tok("keyword"),
+            comment: tok("comment"),
+            string: tok("string"),
+        }
+    }
+}
+
+/// A theme card: a 72 px preview (radius 10, the theme's editor
+/// background; inside, padding 10, an 18 px strip of its side bar and three 4 px bars at
+/// 60 %, 80 %, 45 % in its keyword, comment and string colours) and the name 8 px below.
+/// The current theme has a 2 px ivory ring and an ivory name. `r` is the whole card.
+pub fn paint_theme_card(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, p: &ThemePreview, current: bool) {
+    let ph = m.px(72.0);
+    let pr = Rect::new(r.x, r.y, r.w, ph);
+    let rad = m.px(10.0);
+    scene.fill_rounded(pr, rad, p.editor_bg);
+    let pad = m.px(10.0);
+    let strip = Rect::new(pr.x + pad, pr.y + pad, m.px(18.0), pr.h - pad * 2.0);
+    scene.fill_rounded(strip, m.px(3.0), p.sidebar_bg);
+    let bx = strip.right() + m.px(8.0);
+    let bw = (pr.right() - pad - bx).max(0.0);
+    let bh = m.px(4.0);
+    for (i, (frac, col)) in [(0.6, p.keyword), (0.8, p.comment), (0.45, p.string)].into_iter().enumerate() {
+        let y = pr.y + pad + m.px(6.0) + i as f32 * m.px(12.0);
+        scene.fill_rounded(Rect::new(bx, y, (bw * frac).round(), bh), bh * 0.5, col);
+    }
+    if current {
+        scene.border(pr.inset(-m.px(2.0)), m.px(2.0), rad + m.px(2.0), th.fg);
+    } else {
+        scene.border(pr, 1.0, rad, th.input_border);
+    }
+    let fg = if current { th.fg } else { th.desc_fg };
+    let name = ellipsize(cx, &p.name, FontId::UI, m.px(12.0), r.w, fg);
+    scene.draw_text_line(&name, Point::new(r.x, pr.bottom() + m.px(8.0)), m.px(16.0));
+}
+
 /// Multi-line text area that grows with its content (commit message box).
 #[derive(Clone, Debug)]
 pub struct TextArea {

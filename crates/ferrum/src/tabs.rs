@@ -8,10 +8,106 @@ use crate::theme::UiTheme;
 use crate::workbench::Metrics;
 use ferrum_gfx::{Cx, FontId, Point, Rect, Scene, TextStyle};
 
+/// What a tab shows: a text editor, or a pane (the Settings editor).
+pub enum TabContent {
+    /// Boxed: an editor view is large and panes are rare.
+    Editor(Box<EditorView>),
+    Pane {
+        /// The tab's id in the group's most-recently-used list.
+        id: ViewId,
+        /// `EditorPane::id` ("settings"), known while the pane is taken out to run.
+        kind: &'static str,
+        title: String,
+        /// `None` while the pane runs (`pane::with_pane`).
+        pane: Option<Box<dyn crate::workbench::pane::EditorPane>>,
+    },
+}
+
 pub struct Tab {
-    pub view: EditorView,
-    /// Preview (italic) tabs are replaced by the next preview open.
+    pub content: TabContent,
+    /// Preview (italic) tabs are replaced by the next preview open (never a pane).
     pub preview: bool,
+}
+
+impl Tab {
+    /// A text editor tab.
+    pub fn new(view: EditorView, preview: bool) -> Tab {
+        Tab { content: TabContent::Editor(Box::new(view)), preview }
+    }
+
+    /// A pane tab (never preview).
+    pub fn pane(id: ViewId, pane: Box<dyn crate::workbench::pane::EditorPane>) -> Tab {
+        let (kind, title) = (pane.id(), pane.title());
+        Tab { content: TabContent::Pane { id, kind, title, pane: Some(pane) }, preview: false }
+    }
+
+    /// The text editor of an editor tab.
+    pub fn view(&self) -> Option<&EditorView> {
+        match &self.content {
+            TabContent::Editor(v) => Some(v),
+            TabContent::Pane { .. } => None,
+        }
+    }
+    pub fn view_mut(&mut self) -> Option<&mut EditorView> {
+        match &mut self.content {
+            TabContent::Editor(v) => Some(v),
+            TabContent::Pane { .. } => None,
+        }
+    }
+    pub fn into_view(self) -> Option<EditorView> {
+        match self.content {
+            TabContent::Editor(v) => Some(*v),
+            TabContent::Pane { .. } => None,
+        }
+    }
+
+    pub fn id(&self) -> ViewId {
+        match &self.content {
+            TabContent::Editor(v) => v.id,
+            TabContent::Pane { id, .. } => *id,
+        }
+    }
+
+    /// The document of an editor tab.
+    pub fn doc(&self) -> Option<crate::docs::DocId> {
+        self.view().map(|v| v.doc)
+    }
+
+    /// The pane kind of a pane tab ("settings").
+    pub fn pane_kind(&self) -> Option<&'static str> {
+        match &self.content {
+            TabContent::Pane { kind, .. } => Some(kind),
+            TabContent::Editor(_) => None,
+        }
+    }
+
+    /// "editor" or the pane kind (dump-state `/editorGroups/i/tabs/j/kind`).
+    pub fn kind_name(&self) -> &'static str {
+        self.pane_kind().unwrap_or("editor")
+    }
+
+    pub fn title(&self, docs: &DocStore) -> String {
+        match &self.content {
+            TabContent::Editor(v) => tab_title(docs, v.doc),
+            TabContent::Pane { title, .. } => title.clone(),
+        }
+    }
+
+    pub(crate) fn take_pane(&mut self) -> Option<Box<dyn crate::workbench::pane::EditorPane>> {
+        match &mut self.content {
+            TabContent::Pane { pane, .. } => pane.take(),
+            TabContent::Editor(_) => None,
+        }
+    }
+    pub(crate) fn put_pane(&mut self, p: Box<dyn crate::workbench::pane::EditorPane>) {
+        if let TabContent::Pane { pane, title, .. } = &mut self.content {
+            *title = p.title();
+            *pane = Some(p);
+        }
+    }
+    pub(crate) fn is_empty_pane_slot(&self) -> bool {
+        matches!(&self.content, TabContent::Pane { pane: None, .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,23 +171,23 @@ impl EditorGroup {
         self.tabs.get_mut(self.active)
     }
     pub fn active_view(&self) -> Option<&EditorView> {
-        self.active_tab().map(|t| &t.view)
+        self.active_tab().and_then(|t| t.view())
     }
     pub fn active_view_mut(&mut self) -> Option<&mut EditorView> {
-        self.active_tab_mut().map(|t| &mut t.view)
+        self.active_tab_mut().and_then(|t| t.view_mut())
     }
 
     pub fn index_of_view(&self, id: ViewId) -> Option<usize> {
-        self.tabs.iter().position(|t| t.view.id == id)
+        self.tabs.iter().position(|t| t.id() == id)
     }
     pub fn index_of_doc(&self, doc: crate::docs::DocId) -> Option<usize> {
-        self.tabs.iter().position(|t| t.view.doc == doc)
+        self.tabs.iter().position(|t| t.doc() == Some(doc))
     }
 
     pub fn activate(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;
-            let id = self.tabs[i].view.id;
+            let id = self.tabs[i].id();
             self.mru.retain(|v| *v != id);
             self.mru.insert(0, id);
             self.ensure_active_visible();
@@ -100,7 +196,7 @@ impl EditorGroup {
 
     /// Append a tab without activating it (an empty group shows it).
     pub fn add_inactive(&mut self, tab: Tab) {
-        let id = tab.view.id;
+        let id = tab.id();
         self.tabs.push(tab);
         if self.tabs.len() == 1 {
             self.activate(0);
@@ -119,7 +215,7 @@ impl EditorGroup {
             && let Some(p) = self.tabs.iter().position(|t| t.preview && replaceable(t))
         {
             let old = std::mem::replace(&mut self.tabs[p], tab);
-            self.mru.retain(|v| *v != old.view.id);
+            self.mru.retain(|v| *v != old.id());
             replaced = Some(old);
             p
         } else {
@@ -137,7 +233,7 @@ impl EditorGroup {
             return None;
         }
         let t = self.tabs.remove(i);
-        self.mru.retain(|v| *v != t.view.id);
+        self.mru.retain(|v| *v != t.id());
         if self.tabs.is_empty() {
             self.active = 0;
         } else {
@@ -237,7 +333,7 @@ impl EditorGroup {
         let margin = m.px(6.0);
         self.split_rect = Rect::new(strip.right() - margin - split, strip.y + ((strip.h - split) * 0.5).round(), split, split);
         let tabs_area = Rect::new(strip.x, strip.y, (self.split_rect.x - margin - strip.x).max(0.0), strip.h);
-        let titles: Vec<String> = self.tabs.iter().map(|t| tab_title(docs, t.view.doc)).collect();
+        let titles: Vec<String> = self.tabs.iter().map(|t| t.title(docs)).collect();
         let pad = m.px(12.0);
         let close_s = m.px(16.0);
         let close_gap = m.px(10.0);
@@ -259,7 +355,8 @@ impl EditorGroup {
             let label = cx.text().shape_line(title, FontId::UI, m.ui, &[(0..title.len(), st)]);
             let dup = titles.iter().filter(|o| *o == title).count() > 1;
             let desc = if dup {
-                docs.get(t.view.doc)
+                t.doc()
+                    .and_then(|d| docs.get(d))
                     .and_then(|d| d.path())
                     .and_then(|p| p.parent())
                     .and_then(|p| p.file_name())
@@ -267,7 +364,7 @@ impl EditorGroup {
             } else {
                 None
             };
-            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + self.dots_width(t.view.doc, cx, th, m) + close_gap + close_s + pad;
+            let w = pad + label.width() + desc.as_ref().map(|d| d.width() + m.px(6.0)).unwrap_or(0.0) + t.doc().map_or(0.0, |d| self.dots_width(d, cx, th, m)) + close_gap + close_s + pad;
             let w = w.max(m.px(72.0)).round();
             self.tab_rects.push(Rect::new(x.round(), tab_y, w, tab_h));
             shaped.push((label, desc));
@@ -306,10 +403,12 @@ impl EditorGroup {
                 scene.draw_text_line(d, Point::new(lx + m.px(6.0), r.y), r.h);
                 lx += m.px(6.0) + d.width();
             }
-            lx = self.paint_dots(scene, cx, th, m, t.view.doc, lx, r);
+            if let Some(d) = t.doc() {
+                lx = self.paint_dots(scene, cx, th, m, d, lx, r);
+            }
             let cr = Rect::new((lx + close_gap).round(), (r.y + (r.h - close_s) * 0.5).round(), close_s, close_s);
             self.close_rects.push(cr);
-            let dirty = docs.get(t.view.doc).is_some_and(|d| d.shows_dirty());
+            let dirty = t.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.shows_dirty());
             let close_hover = self.hover == Some(TabHit::Close(i));
             if close_hover {
                 scene.fill_rounded(cr, m.px(4.0), ferrum_gfx::Color::rgba(0xffffff14));
@@ -394,11 +493,11 @@ impl EditorGroup {
                 serde_json::json!({
                     "rect": self.tab_rects.get(i).map(|r| [r.x, r.y, r.w, r.h]),
                     "close": self.close_rects.get(i).map(|r| [r.x, r.y, r.w, r.h]),
-                    "title": tab_title(docs, t.view.doc),
+                    "title": t.title(docs),
                     "active": i == self.active,
                     "preview": t.preview,
-                    "kind": "editor",
-                    "presence": self.presence.iter().find(|p| p.0 == t.view.doc).map(|p| p.1.iter().map(|x| x.0).collect::<Vec<_>>()).unwrap_or_default(),
+                    "kind": t.kind_name(),
+                    "presence": t.doc().and_then(|d| self.presence.iter().find(|p| p.0 == d)).map(|p| p.1.iter().map(|x| x.0).collect::<Vec<_>>()).unwrap_or_default(),
                 })
             })
             .collect()

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 pub const KEYS: &[&str] = &[
     "ferrum.agent.enabled",
     "ferrum.agent.defaultAgent",
+    "ferrum.agent.addedAgents",
     "ferrum.agent.agents",
     "ferrum.agent.terminal.autoApprove",
     "ferrum.agent.sensitivePaths",

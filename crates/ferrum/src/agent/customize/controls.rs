@@ -184,6 +184,51 @@ pub fn switch(wb: &mut Workbench, it: &Item, on: bool, here: bool) {
 }
 
 /// The inline switch: flips the item (project-side items for this folder).
+/// Whether a row has the ON / OFF switch (the view draws it for these).
+pub fn has_switch(it: &Item) -> bool {
+    // instructions: the project's files (the folder's switch); the user's own have none
+    it.agent == Agent::Claude && !it.marketplace && (it.section != Section::Instructions || (it.scope != Scope::User && !it.name.starts_with('@')))
+}
+
+/// "Turn Off All Shown" / "Turn On All Shown": every item the filter shows that has its own
+/// switch and is not already that way (instructions are the folder's one switch: never in
+/// bulk), after a confirmation that lists them.
+pub fn set_shown(wb: &mut Workbench, on: bool, confirmed: bool) {
+    let ctx = launch_ctx(wb);
+    let items: Vec<Item> = super::rows(wb)
+        .into_iter()
+        .filter(|(it, _)| has_switch(it) && it.section != Section::Instructions && !wb.agent.custom.busy.contains_key(&it.key()))
+        .filter(|(it, st)| (if it.section == Section::Hooks { control::hook_on(it, &ctx) } else { st.is_on() }) != on)
+        .map(|(it, _)| it)
+        .collect();
+    let verb = if on { "on" } else { "off" };
+    if items.is_empty() {
+        wb.notify(Level::Info, &format!("Every item shown is already {verb}."));
+        return;
+    }
+    if !confirmed {
+        let n = items.len();
+        let mut names: Vec<String> = items.iter().take(30).map(|i| format!("\u{2022} {} ({}, {})", i.name, i.section.title(), i.scope.name())).collect();
+        if n > 30 {
+            names.push(format!("\u{2026} and {} more", n - 30));
+        }
+        let title = format!("Turn {verb} {n} item{} shown?", if n == 1 { "" } else { "s" });
+        let detail = format!("The filter \u{201c}{}\u{201d} shows them:\n{}\n\nEach can be turned back {} on its own.", wb.agent.custom.filter, names.join("\n"), if on { "off" } else { "on" });
+        let label = format!("Turn {} {n}", if on { "On" } else { "Off" });
+        let m = crate::modal::Modal::new(&title, &detail, &[label.as_str(), "Cancel"], 1, move |wb, _cx, choice| {
+            if choice == 0 {
+                set_shown(wb, on, true);
+            }
+        });
+        wb.show_modal(m);
+        return;
+    }
+    for it in &items {
+        toggle(wb, it);
+    }
+    out(OUTPUT, &format!("Turned {verb} {} items shown by the filter", items.len()));
+}
+
 pub fn toggle(wb: &mut Workbench, it: &Item) {
     let Some(inv) = wb.agent.custom.inv.clone() else { return };
     let st = state_of(&inv, it, &launch_ctx(wb));
@@ -648,12 +693,21 @@ pub fn title_menu(wb: &Workbench) -> Vec<crate::menu::MenuEntry> {
     use crate::menu::MenuEntry;
     let off = launch_ctx(wb).project_off;
     let mut v = vec![
+        // the agents installed but not added to Ferrum (`agent::added`)
+        MenuEntry::item("Add Agent...", "workbench.action.chat.addAgent"),
+        MenuEntry::Separator,
         MenuEntry::item("Check for Plugin Updates", "agentCustomizations.checkUpdates"),
         MenuEntry::item("Update All Plugins", "agentCustomizations.updateAll"),
         MenuEntry::Separator,
         MenuEntry::item("Add Hook...", "agentCustomizations.addHook"),
         MenuEntry::item("Turn On All User Hooks", "agentCustomizations.userHooksOn"),
     ];
+    if !wb.agent.custom.filter.trim().is_empty() {
+        let n = super::rows(wb).len();
+        v.push(MenuEntry::Separator);
+        v.push(MenuEntry::item(&format!("Turn Off All Shown ({n})..."), "agentCustomizations.turnOffShown"));
+        v.push(MenuEntry::item(&format!("Turn On All Shown ({n})..."), "agentCustomizations.turnOnShown"));
+    }
     if wb.workspace.is_some() {
         v.push(MenuEntry::Separator);
         v.push(if off { MenuEntry::item("Turn On Project Customizations", "agentCustomizations.projectOn") } else { MenuEntry::item("Turn Off All Project Customizations", "agentCustomizations.projectOff") });

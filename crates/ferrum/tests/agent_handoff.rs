@@ -103,6 +103,47 @@ fn the_threshold_notice_comes_at_a_turn_boundary_only() {
     assert!(handoff(&end)["stage"].is_null(), "nothing starts without the user");
 }
 
+/// A click on the context gauge started a handoff at once.
+/// Now a click (or Enter on the gauge) opens a popover with what is used, what a handoff is
+/// and the one button that starts it; Escape and a second click close it; nothing starts
+/// until that button.
+#[test]
+fn the_gauge_opens_a_popover_and_only_its_button_hands_off() {
+    let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "turns": [[{"text": "a"}]]}), json!({}));
+    let s = format!(
+        "{OPEN_CLAUDE}{}{}settle\nclick-at /chat/gauge/rect\nsettle\n{}key escape\nsettle\n{}click-at /chat/gauge/rect\nsettle\nclick-at /chat/gauge/rect\nsettle\n{}\
+         click-at /chat/gauge/rect\nsettle\n{}key tab\nsettle\ndump-state {}\nkey enter\nwait-for 20000 /agent/handoff/stage == \"review\"\n{}",
+        submit("one"),
+        turn_done(0),
+        dump(&e, "open.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "toggled.json"),
+        dump(&e, "again.json"),
+        p(&e.root.join("tab.json")),
+        dump(&e, "end.json")
+    );
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    let tab = state(&e, "tab.json");
+    assert_eq!(code, 0, "{out}\nafter Tab: focus {} focused {} acts {}", tab["agent"]["view"]["focus"], tab["focus"], tab["agent"]["view"]["acts"]);
+    let open = state(&e, "open.json");
+    assert!(open["chat"]["gaugePopover"].is_array(), "a click opens the popover: {}", open["chat"]);
+    assert!(handoff(&open)["stage"].is_null(), "a click on the gauge starts nothing: {}", handoff(&open));
+    let acts = open["agent"]["view"]["acts"].to_string();
+    assert!(acts.contains("GaugeHandoff") && acts.contains("GaugeClose"), "{acts}");
+    let esc = state(&e, "esc.json");
+    assert_eq!(esc["chat"]["gaugePopover"], Value::Null, "Escape closes it");
+    assert!(handoff(&esc)["stage"].is_null());
+    let toggled = state(&e, "toggled.json");
+    assert_eq!(toggled["chat"]["gaugePopover"], Value::Null, "a second click closes it");
+    assert!(handoff(&toggled)["stage"].is_null());
+    // opened by a click the focus stays on the gauge; Tab goes into the popover (its button
+    // first: Tab cycles inside it while it is open) and Enter there starts the handoff
+    let again = state(&e, "again.json");
+    assert!(again["chat"]["gaugePopover"].is_array());
+    let end = state(&e, "end.json");
+    assert_eq!(handoff(&end)["stage"], "review", "{}", handoff(&end));
+}
+
 const NOTES_400: &str = "w ";
 
 #[test]
@@ -137,6 +178,11 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /ch
     assert!(!doc.contains("ghp_abc"));
     assert!(doc.contains(&format!("Previous session: {} ", rv["agent"]["conns"][0]["session"].as_str().unwrap())), "ids are not masked: {doc}");
     assert!(doc.contains("- `a.txt` (+2 \u{2212}1)"), "{doc}");
+    // a document once read "Full diff: [\u{0000}DIFF\u{0000}](...)": the
+    // link names the diff file written next to the document
+    let diff_name = std::path::Path::new(&doc_path).with_extension("diff").file_name().unwrap().to_string_lossy().into_owned();
+    assert!(doc.contains(&format!("Full diff: [{diff_name}](<")), "{doc}");
+    assert!(!doc.contains("DIFF") && !doc.contains("u{0000}"), "{doc}");
     assert!(doc.contains("Mode: Ask (default)") && doc.contains("Agent: Claude Code"), "the user's mode, not the notes request's: {doc}");
     assert!(!doc.contains("Write handoff notes"), "the notes request is not one of the user's messages");
     // the notes request ran in Plan mode, once, at the turn boundary
@@ -167,7 +213,7 @@ type ADDED-BY-USER\ncmd workbench.action.chat.continueHandoff\nwait-for 5000 /ch
 /// written), the Claude chat becomes read-only.
 #[test]
 fn a_handoff_continues_with_another_agent() {
-    let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "notes": "Goal: rename. Next: tests.", "turns": [[{"text": "renamed"}]]}), json!({}));
+    let e = claude_env(json!({"usage": {"base": 20000, "per_turn": 30000, "window": 200000}, "notes": "Goal: rename. Next: tests.", "turns": [[{"text": "renamed"}]]}), json!({"ferrum.agent.addedAgents": ["claude-code", "codex"]}));
     let bin = e.root.join("bin");
     std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
     std::fs::write(bin.join("codex.json"), json!({"log": true, "turns": [[{"text": "Codex took over"}]]}).to_string()).unwrap();
@@ -431,4 +477,63 @@ fn screenshots() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// Codex was offered although the user never added it to
+/// Ferrum. An installed agent is a ready choice only once it is added (the first-run list,
+/// Add Agent...); a user from before the list keeps the agent they chose and every agent
+/// they had a chat with.
+#[test]
+fn an_installed_agent_is_offered_only_once_it_is_added() {
+    let e = claude_env(json!({"turns": [[{"text": "a"}]]}), json!({}));
+    let bin = e.root.join("bin");
+    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "Codex here"}]]}).to_string()).unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\ncmd workbench.action.chat.newChat\nsettle\n{}cmd workbench.action.chat.selectAgent\nwait-for 5000 /quickInput != null\n{}key escape\n\
+         cmd workbench.action.chat.addAgent\nwait-for 5000 /quickInput != null\n{}type Codex\nwait 200\nkey enter\nsettle\n{}",
+        dump(&e, "before.json"),
+        dump(&e, "select.json"),
+        dump(&e, "add.json"),
+        dump(&e, "after.json")
+    );
+    ok(&e, &s);
+    let before = state(&e, "before.json");
+    let avail = before["chat"]["available"].to_string();
+    assert!(avail.contains("claude-code") && !avail.contains("codex"), "Codex is installed but not added: {avail}");
+    assert!(!before["chat"]["choice"].to_string().contains("codex"), "{}", before["chat"]["choice"]);
+    let select = state(&e, "select.json")["quickInput"]["items"].to_string();
+    assert!(!select.contains("\"Codex\""), "never a ready choice: {select}");
+    assert!(select.contains("Add another agent"), "{select}");
+    let add = state(&e, "add.json")["quickInput"]["items"].to_string();
+    assert!(add.contains("Codex") && !add.contains("Claude Code"), "the add flow lists what is not added: {add}");
+    let after = state(&e, "after.json");
+    assert!(after["chat"]["available"].to_string().contains("codex"), "{}", after["chat"]);
+    assert_eq!(after["chat"]["agent"], "codex", "a ready agent opens a new chat with it");
+    let user: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(user["ferrum.agent.addedAgents"], json!(["claude-code", "codex"]), "the chosen agent was added on the first start, Codex by the user");
+}
+
+/// Migration: a user who chose Claude Code and had a chat with Codex (Ferrum's chat history)
+/// keeps both; Codex never used is not added.
+#[test]
+fn users_from_before_the_list_keep_the_agents_they_had_chats_with() {
+    for (with_codex_chat, want) in [(true, json!(["claude-code", "codex"])), (false, json!(["claude-code"]))] {
+        let e = claude_env(json!({"turns": []}), json!({}));
+        let bin = e.root.join("bin");
+        std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+        let st = e.root.join("state");
+        std::fs::create_dir_all(&st).unwrap();
+        if with_codex_chat {
+            let ix = json!({"version": 1, "entries": [{"folder": p(&e.ws), "agent": "codex", "id": "a321a156-8ba2-4bd5-8a04-8239d4361503", "title": "Hello", "created": 1, "updated": 2, "messages": 2}]});
+            let f = st.join("chat-history.json");
+            std::fs::write(&f, ix.to_string()).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        ok(&e, &format!("{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\nsettle\n{}", dump(&e, "m.json")));
+        let user: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(user["ferrum.agent.addedAgents"], want, "codex chat: {with_codex_chat}");
+        assert_eq!(state(&e, "m.json")["chat"]["available"].to_string().contains("codex"), with_codex_chat);
+    }
 }

@@ -435,7 +435,7 @@ pub fn refresh_tab_dots(wb: &mut Workbench) {
         }
     }
     for g in &mut wb.groups {
-        g.presence = per_doc.iter().filter(|(d, _)| g.tabs.iter().any(|t| t.view.doc == *d)).cloned().collect();
+        g.presence = per_doc.iter().filter(|(d, _)| g.tabs.iter().any(|t| t.doc() == Some(*d))).cloned().collect();
     }
 }
 

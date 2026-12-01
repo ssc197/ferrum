@@ -893,6 +893,45 @@ fn stays_alive(pids: &[u32], ms: u64) -> Vec<bool> {
     ok
 }
 
+/// A monorepo opened as `\\wsl.localhost\...` from Windows,
+/// where the file system reports no change (`ReadDirectoryChangesW` fails there: measured,
+/// error 1) so every Review snapshot walks the whole folder (measured: 22-45 s for 179 000
+/// entries), and each message waited for that walk. Now only the first message of the folder
+/// waits for one walk; every later message goes at once with the last complete snapshot,
+/// Review still lists what the agent changed, and says the turn may also list changes made
+/// between turns. (`FERRUM_TEST_UNWATCHED_WALK_MS`: a file system without change reports
+/// whose walk takes 4 s.)
+#[test]
+fn on_a_folder_without_change_reports_a_message_never_waits_for_a_walk() {
+    if remote() {
+        return;
+    }
+    let turns: Vec<Value> = (0..3).map(|i| json!([{"write_disk": {"path": format!("$ROOT/src/agent{i}.rs"), "content": "x\n", "announce": false}}, {"text": "done"}])).collect();
+    let e = env(true, "claude", Value::Array(turns));
+    for i in 0..200 {
+        std::fs::create_dir_all(e.ws.join(format!("lib/m{}", i / 20))).unwrap();
+        std::fs::write(e.ws.join(format!("lib/m{}/f{i}.rs", i / 20)), "x\n").unwrap();
+    }
+    std::fs::create_dir_all(e.ws.join("src")).unwrap();
+    // the first message waits for the one walk; the next ones are with the agent well
+    // within the 4 s a walk takes (also while the previous turn's after-walk is due or runs)
+    let mut s = format!("{OPEN}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\n", turn_done(0));
+    s.push_str(&format!("{SUBMIT}wait-for 2500 /agent/conns/0/turns/1/approx == true\n{}", turn_done(1)));
+    s.push_str(&format!("{SUBMIT}wait-for 2500 /agent/conns/0/turns/2/approx == true\n{}", turn_done(2)));
+    s.push_str("wait-for 30000 /agent/conns/0/turns/2/scanned == true\n");
+    s.push_str(&dump(&e, "end.json"));
+    let (code, out) = run_local_env(&e, &s, &[&p(&e.ws)], &[("FERRUM_TEST_UNWATCHED_WALK_MS", "4000")]);
+    assert_eq!(code, 0, "{out}");
+    let end = state(&e, "end.json");
+    assert_eq!(end["agent"]["conns"][0]["turns"][0]["approx"], false, "the first turn compares two walks");
+    for i in 0..3 {
+        let un = end["agent"]["conns"][0]["turns"][i]["unannounced"].as_array().cloned().unwrap_or_default();
+        let paths: Vec<String> = un.iter().map(|u| u["path"].as_str().unwrap_or("").to_string()).collect();
+        assert!(paths.iter().any(|p| p.ends_with(&format!("src/agent{i}.rs"))), "turn {i}: Review still lists what the agent changed: {paths:?}");
+    }
+    assert_eq!(end["agent"]["snapshots"]["watched"], false, "{}", end["agent"]["snapshots"]);
+}
+
 fn yn(alive: bool) -> &'static str {
     if alive { "alive" } else { "gone" }
 }

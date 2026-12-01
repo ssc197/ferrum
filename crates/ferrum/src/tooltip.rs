@@ -240,7 +240,16 @@ impl Workbench {
         if let Some((r, h)) = self.hits.hit_rect(pos) {
             match h {
                 Hit::Activity(i) => {
+                    let slot = i;
+                    let i = self.activity_slot_view(slot).unwrap_or_else(|k| self.sidebar.views.len() + k);
                     let (title, cmd) = match self.sidebar.views.get(i).and_then(|v| v.as_ref()) {
+                        Some(v) if v.id() == crate::agent::customize::VIEW_ID => {
+                            let mut t = self.tip_with_key(crate::agent::customize::TOOLTIP, v.id());
+                            if let Some(why) = crate::agent::customize::needs_attention(self) {
+                                t.push_str(&format!("\n{why}"));
+                            }
+                            return Some(Target::new(r, t, Place::Right));
+                        }
                         Some(v) => (v.title(), v.id().to_string()),
                         None => match i - self.sidebar.views.len() {
                             0 => ("Search".to_string(), "workbench.view.search".to_string()),
@@ -296,7 +305,10 @@ impl Workbench {
             match g.hit(pos) {
                 Some(crate::tabs::TabHit::Tab(i)) => {
                     let r = g.tab_rect(i)?.intersect(&g.strip);
-                    let doc = self.docs.get(g.tabs.get(i)?.view.doc)?;
+                    let t = g.tabs.get(i)?;
+                    let Some(doc) = t.doc().and_then(|d| self.docs.get(d)) else {
+                        return Some(Target::new(r, t.title(&self.docs), Place::Below));
+                    };
                     // The participants whose file it is.
                     let names = crate::collab::presence::tab_names(self, doc.id);
                     let tip = if names.is_empty() { doc.tab_tooltip() } else { format!("{}\n{}", doc.tab_tooltip(), names.join(", ")) };

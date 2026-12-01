@@ -146,6 +146,10 @@ pub fn recovered_copies_detail(names: &[String]) -> String {
     )
 }
 
+/// The `path` of a pane tab in the saved window state (`ferrum-pane:settings`: never a
+/// file path, which is absolute).
+const PANE_PATH_PREFIX: &str = "ferrum-pane:";
+
 impl Workbench {
     pub(super) fn open_start_paths(&mut self, cx: &mut Cx) {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
@@ -438,7 +442,7 @@ impl Workbench {
                 if !opts.preview {
                     g.tabs[i].preview = false;
                 }
-                g.tabs[i].view.id
+                g.tabs[i].id()
             }
             None => {
                 let vid = self.alloc_view_id();
@@ -449,10 +453,10 @@ impl Workbench {
                     d.views += 1;
                 }
                 let docs = &self.docs;
-                let replaceable = |t: &Tab| t.preview && !docs.get(t.view.doc).is_some_and(|d| d.is_dirty() && d.views <= 1);
-                let (_, replaced) = self.groups[gi].add(Tab { view, preview: opts.preview }, replaceable);
-                if let Some(old) = replaced {
-                    self.release_view(old.view);
+                let replaceable = |t: &Tab| t.preview && !t.doc().and_then(|d| docs.get(d)).is_some_and(|d| d.is_dirty() && d.views <= 1);
+                let (_, replaced) = self.groups[gi].add(Tab::new(view, opts.preview), replaceable);
+                if let Some(v) = replaced.and_then(Tab::into_view) {
+                    self.release_view(v);
                 }
                 vid
             }
@@ -460,8 +464,9 @@ impl Workbench {
         if existing.is_some()
             && let Some(pos) = opts.goto
             && let Some(i) = self.groups[gi].index_of_view(vid)
+            && let Some(v) = self.groups[gi].tabs[i].view_mut()
         {
-            self.groups[gi].tabs[i].view.goto_on_load = Some(pos);
+            v.goto_on_load = Some(pos);
         }
         self.apply_pending_view_state(doc_id);
         self.active_group = gi;
@@ -485,7 +490,7 @@ impl Workbench {
         if let Some(d) = self.docs.get_mut(doc_id) {
             d.views += 1;
         }
-        self.groups[gi].add_inactive(Tab { view, preview: false });
+        self.groups[gi].add_inactive(Tab::new(view, false));
         self.apply_pending_view_state(doc_id);
     }
 
@@ -505,7 +510,7 @@ impl Workbench {
         }
         for g in &mut self.groups {
             for t in &mut g.tabs {
-                let v = &mut t.view;
+                let Some(v) = t.view_mut() else { continue };
                 if v.doc != doc_id {
                     continue;
                 }
@@ -592,7 +597,14 @@ impl Workbench {
     /// Close a view; prompts for unsaved changes unless `force`.
     pub fn close_view(&mut self, cx: &mut Cx, vid: ViewId, force: bool) {
         let Some((gi, ti)) = self.find_view(vid) else { return };
-        let doc_id = self.groups[gi].tabs[ti].view.doc;
+        let Some(doc_id) = self.groups[gi].tabs[ti].doc() else {
+            // A pane (the Settings editor): never dirty, closes at once.
+            self.groups[gi].remove(ti);
+            self.collapse_empty_group(gi);
+            self.schedule_session_save(cx);
+            cx.request_redraw();
+            return;
+        };
         let (dirty, last, title) = match self.docs.get(doc_id) {
             Some(d) => (d.is_dirty(), d.views <= 1, d.title()),
             None => (false, true, String::new()),
@@ -647,21 +659,26 @@ impl Workbench {
             cx.request_redraw();
             return;
         }
-        if let Some(t) = self.groups[gi].remove(ti) {
-            self.release_view(t.view);
+        if let Some(v) = self.groups[gi].remove(ti).and_then(Tab::into_view) {
+            self.release_view(v);
         }
-        // Collapse an empty secondary group.
-        if self.groups[gi].tabs.is_empty() && self.groups.len() > 1 {
-            self.groups.remove(gi);
-            self.group_weights.remove(gi.min(self.group_weights.len() - 1));
-            self.active_group = self.active_group.min(self.groups.len() - 1);
-        }
+        self.collapse_empty_group(gi);
         self.schedule_session_save(cx);
         cx.request_redraw();
     }
 
+    /// Collapse group `gi` when it is empty and not the only one.
+    fn collapse_empty_group(&mut self, gi: usize) {
+        if self.groups.get(gi).is_some_and(|g| g.tabs.is_empty()) && self.groups.len() > 1 {
+            self.groups.remove(gi);
+            self.group_weights.remove(gi.min(self.group_weights.len() - 1));
+            self.active_group = self.active_group.min(self.groups.len() - 1);
+        }
+    }
+
     pub fn close_active(&mut self, cx: &mut Cx) {
-        if let Some(v) = self.active_view().map(|v| v.id) {
+        // The active tab, an editor or a pane.
+        if let Some(v) = self.groups.get(self.active_group).and_then(|g| g.active_tab()).map(|t| t.id()) {
             self.close_view(cx, v, false);
         }
     }
@@ -761,7 +778,7 @@ impl Workbench {
 
     /// Close every editor without asking (the user already decided).
     fn force_close_all(&mut self, cx: &mut Cx) {
-        let ids: Vec<ViewId> = self.groups.iter().flat_map(|g| g.tabs.iter().map(|t| t.view.id)).collect();
+        let ids: Vec<ViewId> = self.groups.iter().flat_map(|g| g.tabs.iter().map(|t| t.id())).collect();
         for v in ids {
             self.close_view(cx, v, true);
         }
@@ -1915,16 +1932,16 @@ impl Workbench {
     /// Close every view of `doc` without asking (its file is being replaced by another
     /// document the user chose to keep).
     pub(crate) fn close_doc_views(&mut self, doc: DocId) {
-        let vids: Vec<ViewId> = self.groups.iter().flat_map(|g| g.tabs.iter().filter(|t| t.view.doc == doc).map(|t| t.view.id)).collect();
+        let vids: Vec<ViewId> = self.groups.iter().flat_map(|g| g.tabs.iter().filter(|t| t.doc() == Some(doc)).map(|t| t.id())).collect();
         if vids.is_empty() {
             self.drop_doc(doc);
             return;
         }
         for v in vids {
             if let Some((gi, ti)) = self.find_view(v)
-                && let Some(t) = self.groups[gi].remove(ti)
+                && let Some(v) = self.groups[gi].remove(ti).and_then(Tab::into_view)
             {
-                self.release_view(t.view);
+                self.release_view(v);
             }
         }
         if self.groups.len() > 1 {
@@ -2773,7 +2790,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
             d.views += 1;
         }
         let mut g = EditorGroup::new();
-        g.add(Tab { view: v, preview: false }, |_| false);
+        g.add(Tab::new(v, false), |_| false);
         let at = self.active_group + 1;
         self.groups.insert(at, g);
         self.group_weights = vec![1.0; self.groups.len()];
@@ -2823,12 +2840,21 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let mut active = None;
         for (gi, g) in self.groups.iter().enumerate() {
             for (ti, t) in g.tabs.iter().enumerate() {
-                let Some(d) = self.docs.get(t.view.doc) else { continue };
+                if let Some(kind) = t.pane_kind() {
+                    // A pane (the Settings editor) is restored as its kind.
+                    if gi == self.active_group && ti == g.active {
+                        active = Some(tabs.len());
+                    }
+                    tabs.push(TabState { path: PathBuf::from(format!("{PANE_PATH_PREFIX}{kind}")), pinned: true, ..Default::default() });
+                    continue;
+                }
+                let Some(view) = t.view() else { continue };
+                let Some(d) = self.docs.get(view.doc) else { continue };
                 if d.is_virtual() {
                     continue;
                 }
                 let Some(p) = d.path() else { continue };
-                let head = t.view.sels.primary().head;
+                let head = view.sels.primary().head;
                 let (line, column) = if d.is_ready() {
                     let pt = d.buffer.offset_to_point(head);
                     let col = d.buffer.slice(d.buffer.line_start(pt.row)..head).chars().count() as u32;
@@ -2843,7 +2869,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
                     path: p.to_path_buf(),
                     line,
                     column,
-                    scroll_top: t.view.scroll.value(),
+                    scroll_top: view.scroll.value(),
                     pinned: !t.preview,
                 });
             }
@@ -2880,9 +2906,10 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         let mut active = None;
         for (gi, g) in self.groups.iter().enumerate() {
             for (ti, t) in g.tabs.iter().enumerate() {
-                let Some(d) = self.docs.get(t.view.doc) else { continue };
+                let Some(view) = t.view() else { continue };
+                let Some(d) = self.docs.get(view.doc) else { continue };
                 let Some(rp) = d.remote.as_ref() else { continue };
-                let head = t.view.sels.primary().head;
+                let head = view.sels.primary().head;
                 let (line, column) = if d.is_ready() {
                     let pt = d.buffer.offset_to_point(head);
                     (pt.row, d.buffer.slice(d.buffer.line_start(pt.row)..head).chars().count() as u32)
@@ -2892,7 +2919,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
                 if gi == self.active_group && ti == g.active {
                     active = Some(tabs.len());
                 }
-                tabs.push(TabState { path: PathBuf::from(r.key_of(rp)), line, column, scroll_top: t.view.scroll.value(), pinned: !t.preview });
+                tabs.push(TabState { path: PathBuf::from(r.key_of(rp)), line, column, scroll_top: view.scroll.value(), pinned: !t.preview });
             }
         }
         let expanded: Vec<PathBuf> = ws.tree.expanded_paths().into_iter().filter_map(|p| p.as_remote().map(|x| PathBuf::from(r.key_of(x)))).collect();
@@ -2951,6 +2978,13 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         }
         let mut active_vid = None;
         for (i, t) in ws.open_tabs.iter().enumerate() {
+            if t.path.to_str() == Some(&format!("{PANE_PATH_PREFIX}{}", crate::settings_ui::PANE_ID)) {
+                crate::settings_ui::open(self, cx, crate::settings_ui::schema_view::Scope::User, None);
+                if ws.active_tab == Some(i) {
+                    active_vid = super::pane::find_pane(self, crate::settings_ui::PANE_ID).map(|(gi, ti)| self.groups[gi].tabs[ti].id());
+                }
+                continue;
+            }
             if !t.path.is_file() {
                 continue;
             }

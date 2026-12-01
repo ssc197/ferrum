@@ -890,3 +890,73 @@ fn progress_screenshot() {
     let (code, out) = run_progress(&e, &s, &[("FAKE_CLAUDE_CLI_DELAY_MS", "4000")], true);
     assert_eq!(code, 0, "{out}");
 }
+
+/// Agent Customizations is the second activity-bar entry
+/// (under the Explorer, above Search and Source Control), its tooltip names what it holds,
+/// and its badge dot shows while something there needs the user (here: an MCP server whose
+/// test failed), from state Ferrum already has.
+#[test]
+fn agent_customizations_is_second_in_the_activity_bar_with_an_attention_dot() {
+    let e = setup(true, false);
+    let s = format!(
+        "{SCANNED}settle\n{}{}wait-for 15000 /agent/customize/items/0 != null\nwait-for 20000 /activityBar/agentAttention != null\nsettle\n{}",
+        dump(&e, "idle.json"),
+        cmd("agentCustomizations.test", json!({"key": "claude:local:mcp:pg"})),
+        dump(&e, "failed.json")
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let idle = state(&e, "idle.json");
+    let ids: Vec<String> = idle["activityBar"]["buttons"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(&ids[..2], ["workbench.view.explorer", "workbench.view.agentCustomizations"], "{ids:?}");
+    let search = ids.iter().position(|i| i == "workbench.view.search").unwrap();
+    let scm = ids.iter().position(|i| i == "workbench.view.scm").unwrap();
+    assert!(search > 1 && scm > 1, "{ids:?}");
+    assert_eq!(idle["activityBar"]["agentTooltip"], "Agent Customizations \u{2014} skills, MCP, plugins, hooks, routines");
+    assert_eq!(idle["activityBar"]["buttons"][1]["badge"], false, "nothing needs the user yet");
+    let failed = state(&e, "failed.json");
+    assert_eq!(failed["activityBar"]["buttons"][1]["badge"], true, "{}", failed["activityBar"]);
+    assert!(failed["activityBar"]["agentAttention"].as_str().unwrap_or("").contains("MCP server test failed"), "{}", failed["activityBar"]);
+}
+
+/// With 50+ skills toggling is hard. The filter matches
+/// name, description and source (user / project / plugin), every section header says
+/// "12 of 57" while filtering, `/` focuses the filter, and "Turn Off All Shown" turns off
+/// exactly what the filter shows after a confirmation (Cancel is the default).
+#[test]
+fn the_filter_counts_matches_by_source_and_turns_off_what_it_shows() {
+    let e = setup(true, false);
+    let home = e.root.join("home");
+    for i in 0..55 {
+        let kind = if i % 2 == 0 { "deploy" } else { "lint" };
+        w(&home.join(format!(".claude/skills/{kind}-{i}/SKILL.md")), &format!("---\nname: {kind}-{i}\ndescription: Helps with {kind} step {i}\n---\nBody\n"));
+    }
+    let s = format!(
+        "{SCANNED}settle\nkey /\ntype deploy\nsettle\n{}{}{}{}key enter\nsettle\n{}{}{}",
+        dump(&e, "deploy.json"),
+        cmd("agentCustomizations.filter", json!({"text": "project"})),
+        dump(&e, "project.json"),
+        cmd("agentCustomizations.filter", json!({"text": "lint-1"})) + &cmd("agentCustomizations.turnOffShown", json!({})) + "wait-for 5000 /modal != null\n",
+        dump(&e, "cancelled.json"),
+        cmd("agentCustomizations.turnOffShown", json!({"confirmed": true})) + "settle\n",
+        dump(&e, "off.json")
+    );
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let d = state(&e, "deploy.json");
+    assert_eq!(d["agent"]["customize"]["filter"], "deploy", "`/` focused the filter and the keys typed into it");
+    assert_eq!(d["agent"]["customize"]["counts"]["Skills"], json!([28, 57]), "{}", d["agent"]["customize"]["counts"]);
+    let p = state(&e, "project.json");
+    let names: Vec<String> = items(&p).iter().map(|i| i["key"].as_str().unwrap_or("").to_string()).collect();
+    assert!(!names.is_empty() && names.iter().all(|k| k.contains(":project:")), "by source: {names:?}");
+    let c = state(&e, "cancelled.json");
+    assert!(c["modal"].is_null(), "Enter took the default, Cancel");
+    assert!(items(&c).iter().all(|i| i["state"] != "disabled"), "nothing changed");
+    // "lint-1" matches lint-1, 11, 13, 15, 17, 19; every one of them is off now, nothing else
+    let off = state(&e, "off.json");
+    let shown = items(&off);
+    assert_eq!(shown.len(), 6, "{:?}", shown.iter().map(|i| i["key"].clone()).collect::<Vec<_>>());
+    assert!(shown.iter().all(|i| i["state"] == "disabled"), "{:?}", shown.iter().map(|i| (i["key"].clone(), i["state"].clone())).collect::<Vec<_>>());
+    let disabled = user_settings(&e)["ferrum.agent.mcp"]["disabled"].as_array().map(Vec::len).unwrap_or(0);
+    assert_eq!(disabled, 6, "{}", user_settings(&e));
+}

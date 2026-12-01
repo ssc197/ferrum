@@ -33,6 +33,13 @@ pub fn folder_is_remote(wb: &Workbench) -> bool {
     wb.workspace.as_ref().is_some_and(|w| w.root.is_remote())
 }
 
+/// This machine's folder is on a network share (a UNC path such as `\\wsl.localhost\...`
+/// or a mapped network drive): its changes are not reported, so every Review snapshot walks
+/// it (see `guard::send_prompt`).
+pub fn on_network_share(wb: &Workbench) -> bool {
+    !folder_is_remote(wb) && root(wb).is_some_and(|r| ferrum_platform::fsid::is_remote(&r))
+}
+
 /// The path rules of the folder's host.
 pub fn rules(wb: &Workbench) -> PathRules {
     if folder_is_remote(wb) { PathRules::Posix } else { PathRules::Host }

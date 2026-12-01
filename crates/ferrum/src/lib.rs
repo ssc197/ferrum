@@ -32,6 +32,7 @@ pub mod routines;
 pub mod scm;
 pub mod search_view;
 pub mod script;
+pub mod settings_ui;
 pub mod statusbar;
 pub mod tabs;
 pub mod terminal;
