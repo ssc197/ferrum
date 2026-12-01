@@ -186,6 +186,11 @@ pub fn panel_finish(scene: &mut Scene, rect: Rect, radius: f32, frame: Color, bo
 /// Elevation 1 or 2: the shadow's downward offset, blur and colour
 /// (`widget.shadow` at the level's alpha: 45 % / 55 %, light themes 18 % / 24 %).
 pub fn elevation(th: &UiTheme, m: &Metrics, level: u8) -> (f32, f32, Color) {
+    elevation_at(th, m.zoom, level)
+}
+
+/// [`elevation`] at a zoom factor (for painters without `Metrics`).
+pub fn elevation_at(th: &UiTheme, zoom: f32, level: u8) -> (f32, f32, Color) {
     let two = level >= 2;
     let a = match (th.dark, two) {
         (true, false) => 0.45,
@@ -193,16 +198,21 @@ pub fn elevation(th: &UiTheme, m: &Metrics, level: u8) -> (f32, f32, Color) {
         (false, false) => 0.18,
         (false, true) => 0.24,
     };
-    let (dy, blur) = if two { (18.0, 48.0) } else { (8.0, 24.0) };
-    (m.px(dy), m.px(blur), th.shadow.with_alpha(a))
+    let (dy, blur) = if two { (18.0f32, 48.0f32) } else { (8.0, 24.0) };
+    ((dy * zoom).round(), (blur * zoom).round(), th.shadow.with_alpha(a))
 }
 
 /// The one way popups get a shadow: a radius-0 shadow inset 4 px,
 /// clipped to the ring around `popup.inset(radius)` ([`Scene::ring_shadow`]). Call it on
 /// the popup's layer before painting the popup's own rect.
 pub fn popup_shadow(scene: &mut Scene, th: &UiTheme, m: &Metrics, popup: Rect, radius: f32, level: u8) {
-    let (dy, blur, c) = elevation(th, m, level);
-    scene.ring_shadow(popup, radius, dy, m.px(4.0), blur, c);
+    popup_shadow_at(scene, th, m.zoom, popup, radius, level);
+}
+
+/// [`popup_shadow`] at a zoom factor (for painters without `Metrics`).
+pub fn popup_shadow_at(scene: &mut Scene, th: &UiTheme, zoom: f32, popup: Rect, radius: f32, level: u8) {
+    let (dy, blur, c) = elevation_at(th, zoom, level);
+    scene.ring_shadow(popup, radius, dy, (4.0 * zoom).round(), blur, c);
 }
 
 /// A popup's box: its shadow, the rounded fill with a 1 px
@@ -210,10 +220,16 @@ pub fn popup_shadow(scene: &mut Scene, th: &UiTheme, m: &Metrics, popup: Rect, r
 /// interior's tiles start there and nothing under the popup is drawn in them.
 #[allow(clippy::too_many_arguments)]
 pub fn popup_box(scene: &mut Scene, th: &UiTheme, m: &Metrics, rect: Rect, radius: f32, fill: Color, border: Color, level: u8) {
+    popup_box_at(scene, th, m.zoom, rect, radius, fill, border, level);
+}
+
+/// [`popup_box`] at a zoom factor (for painters without `Metrics`).
+#[allow(clippy::too_many_arguments)]
+pub fn popup_box_at(scene: &mut Scene, th: &UiTheme, zoom: f32, rect: Rect, radius: f32, fill: Color, border: Color, level: u8) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
     }
-    popup_shadow(scene, th, m, rect, radius, level);
+    popup_shadow_at(scene, th, zoom, rect, radius, level);
     scene.rect(rect, RectStyle { fill, border_color: border, border_width: 1.0, radius });
     if fill.a >= 1.0 {
         let inner = rect.inset(radius.max(1.0));

@@ -855,9 +855,7 @@ impl EditorOverlay for CompletionOverlay {
         let list = Rect::new(rect.x, rect.y, list_w, rows as f32 * c.row_h + 2.0);
         c.rect = rect;
         c.list_rect = list;
-        scene.shadow_rounded(list, 3.0, 8.0, th.shadow);
-        scene.fill_rounded(list, 3.0, bg);
-        scene.border(list, 1.0, 3.0, border);
+        crate::view_kit::popup_box(scene, th, m, list, m.px(markdown::WIDGET_RADIUS), bg, border, 1);
         scene.push_clip(list.inset(1.0));
         let icon_s = m.px(16.0);
         for (k, r) in c.filtered.iter().enumerate().skip(c.top).take(MAX_ROWS) {
@@ -866,7 +864,7 @@ impl EditorOverlay for CompletionOverlay {
             let row = Rect::new(list.x + 1.0, y, list.w - 2.0, c.row_h);
             let selected = k == c.selected;
             if selected {
-                scene.fill_rect(row, sel_bg);
+                scene.fill_rounded(row.inset_xy(m.px(3.0), 0.0), m.px(6.0), sel_bg);
             }
             let glyph = symbols::completion_glyph(it.kind.map(kind_num).unwrap_or(1));
             let gc = symbols::glyph_color(glyph, dark, fg);

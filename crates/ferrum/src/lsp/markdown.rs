@@ -560,14 +560,16 @@ pub fn paint(scene: &mut Scene, laid: &Laid, origin: Point, scroll: f32, clip: R
     scene.pop_clip();
 }
 
-/// Popup frame: shadow, background, border.
+/// Popup frame of the editor widgets (hover, signature help, rename, suggest details):
+/// the Forge popup box: radius 8, a 1 px border, elevation 1.
 pub fn frame(scene: &mut Scene, r: Rect, th: &UiTheme) {
     let bg = th.get("editorHoverWidget.background", th.widget_bg);
-    let border = th.get("editorHoverWidget.border", th.widget_border);
-    scene.shadow_rounded(r, 3.0, 8.0, th.shadow);
-    scene.fill_rounded(r, 3.0, bg);
-    scene.border(r, 1.0, 3.0, border);
+    let border = th.get("editorHoverWidget.border", th.popup_border);
+    crate::view_kit::popup_box_at(scene, th, 1.0, r, WIDGET_RADIUS, bg, border, 1);
 }
+
+/// The corner radius of the editor's popup widgets.
+pub const WIDGET_RADIUS: f32 = 8.0;
 
 #[cfg(test)]
 mod tests {

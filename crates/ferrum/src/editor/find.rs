@@ -384,16 +384,8 @@ impl FindWidget {
         let h = if self.replace_visible { row_h * 2.0 - m.px(4.0) } else { row_h };
         let r = Rect::new(area.right() - w - m.px(28.0), area.y, w, h);
         self.rect = r;
-        scene.shadow(r.translate(Point::new(0.0, 2.0)), m.px(8.0), theme.shadow);
-        scene.rect(
-            r,
-            RectStyle {
-                fill: theme.widget_bg,
-                border_color: theme.widget_border,
-                border_width: 1.0,
-                radius: 4.0,
-            },
-        );
+        // The Forge popup box: radius 8, elevation 1.
+        crate::view_kit::popup_box(scene, theme, m, r, m.px(8.0), theme.widget_bg, theme.popup_border, 1);
         let style = Self::style(theme, m);
         self.input.style = style;
         self.replace.style = style;

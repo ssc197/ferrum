@@ -279,9 +279,8 @@ pub fn paint_popover(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx) {
     }
     let rect = Rect::new(x, y, w, cy + pad - y);
     scene.push_layer();
-    // Elevation 2: a square shadow inset 4 px, y +18, blur 48.
-    scene.shadow_rounded(rect.inset(m.px(4.0)).translate(Point::new(0.0, m.px(18.0))), 0.0, m.px(48.0), th.shadow);
-    scene.rect(rect, RectStyle { fill: th.surface_raised, border_color: th.popup_border, border_width: 1.0, radius: m.px(14.0) });
+    // Elevation 2: the ring-clipped square shadow.
+    crate::view_kit::popup_box(scene, &th, &m, rect, m.px(14.0), th.surface_raised, th.popup_border, 2);
     for op in ops {
         op(scene, cx);
     }
