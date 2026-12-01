@@ -39,7 +39,7 @@ pub mod term;
 pub mod tree;
 pub mod watch;
 
-pub use collab::CollabChannel;
+pub use collab::{CollabChannel, RelayChannel};
 pub use agent::{ChildControl, ChildReader, ChildWriter, RemoteAgentHost, RemoteChild, RemoteProgram, SpawnRefused};
 pub use conn::{ConnEvent, ConnState, Connection, ServerInfo, SpawnSpec, wsl_args};
 pub use docs::{DiskStamp, DocEvent, RemoteDocs, RemoteResourceOp, ResourceApplied, SaveFailure, SaveGate};

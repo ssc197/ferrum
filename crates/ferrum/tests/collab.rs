@@ -51,6 +51,64 @@ struct Env {
     host_cfg: PathBuf,
     guest_cfg: PathBuf,
     link_file: PathBuf,
+    /// Where the host's window is (a remote window shares its folder too).
+    kind: HostKind,
+}
+
+/// The host's window: local, or a remote window over the test server, the fake ssh or the
+/// fake docker (`tests/remote_fakes`; the "remote" is this machine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostKind {
+    Local,
+    Test,
+    Ssh,
+    Container,
+}
+
+/// The server binary next to the test's `ferrum` (built here once when missing).
+fn server_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(p) = std::env::var_os("FERRUM_TEST_SERVER") {
+            return PathBuf::from(p);
+        }
+        let p = PathBuf::from(env!("CARGO_BIN_EXE_ferrum")).with_file_name("ferrum-server");
+        if !p.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let st = Command::new(cargo).args(["build", "-p", "ferrum-server"]).status().expect("cargo build -p ferrum-server");
+            assert!(st.success(), "building ferrum-server failed");
+        }
+        assert!(p.is_file(), "no server binary at {}", p.display());
+        p
+    })
+    .clone()
+}
+
+/// The command line and environment of a host window of `e.kind`.
+fn host_window(e: &Env) -> (Vec<String>, Vec<(String, String)>) {
+    let remote = |auth: String| vec!["--remote".to_string(), auth, p(&e.ws)];
+    match e.kind {
+        HostKind::Local => (vec![p(&e.ws)], Vec::new()),
+        HostKind::Test => (remote("test+direct:Ubuntu".into()), vec![("FERRUM_TEST_SERVER".into(), p(&server_bin()))]),
+        HostKind::Ssh | HostKind::Container => {
+            let f = fakes(e);
+            let mut envs = f.envs(e);
+            envs.push(("FERRUM_SERVER_BIN".into(), p(&server_bin())));
+            envs.push(("SHELL".into(), "/bin/sh".into()));
+            let l = if e.kind == HostKind::Ssh { remote_fakes::Launcher::Ssh } else { remote_fakes::Launcher::Container };
+            (remote(l.authority()), envs)
+        }
+    }
+}
+
+/// The trust key prefix of the host's window.
+fn trust_prefix(kind: HostKind) -> Option<String> {
+    match kind {
+        HostKind::Local => None,
+        HostKind::Test => Some("test+Ubuntu".into()),
+        HostKind::Ssh => Some(remote_fakes::Launcher::Ssh.key_prefix()),
+        HostKind::Container => Some(remote_fakes::Launcher::Container.key_prefix()),
+    }
 }
 
 fn n() -> u64 {
@@ -99,7 +157,18 @@ fn env() -> Env {
     .unwrap();
     std::fs::write(guest_cfg.join("settings.json"), json!({"ferrum.collab.userName": "Guest"}).to_string()).unwrap();
     let link_file = root.join("link.txt");
-    Env { _dir: dir, root, ws, host_cfg, guest_cfg, link_file }
+    Env { _dir: dir, root, ws, host_cfg, guest_cfg, link_file, kind: HostKind::Local }
+}
+
+/// [`env`] with the host's window on `kind` (its folder trusted under that host's key).
+fn env_on(kind: HostKind) -> Env {
+    let mut e = env();
+    e.kind = kind;
+    if let Some(prefix) = trust_prefix(kind) {
+        let key = format!("{prefix}:{}", e.ws.display());
+        ferrum::trust::record_key_to(&e.host_cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
+    }
+    e
 }
 
 fn p(x: &Path) -> String {
@@ -200,7 +269,12 @@ fn host_with(e: &Env, script: &str, render: Option<&Path>) -> Proc {
 fn host_env(e: &Env, script: &str, render: Option<&Path>, envs: &[(&str, &str)]) -> Proc {
     let _ = std::fs::remove_file(&e.link_file);
     let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\n", e.link_file.display());
-    ferrum(e, &e.host_cfg, "host-home", &format!("settle\n{start}{script}"), &[p(&e.ws)], render, envs)
+    let (args, wenv) = host_window(e);
+    // A remote window shares once its folder is open.
+    let connect = if e.kind == HostKind::Local { "" } else { "wait-for 60000 /remote/state == \"connected\"\nwait-for 30000 /workspace != null\n" };
+    let mut all: Vec<(&str, &str)> = wenv.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    all.extend_from_slice(envs);
+    ferrum(e, &e.host_cfg, "host-home", &format!("{connect}settle\n{start}{script}"), &args, render, &all)
 }
 
 /// The invite link, once the host wrote it.
@@ -420,6 +494,10 @@ fn host_killed() {
 /// gateway; all are "not found", and the host never opens a file outside its folder.
 #[test]
 fn excluded_and_escaping_paths() {
+    excluded_and_escaping_paths_on(HostKind::Local);
+}
+
+fn excluded_and_escaping_paths_on(kind: HostKind) {
     use ferrum_collab::invite::Invite;
     use ferrum_collab::net::admit::JoinRequest;
     use ferrum_collab::net::dialer::{Join, JoinConfig, JoinEvent};
@@ -437,7 +515,7 @@ fn excluded_and_escaping_paths() {
         fn closed(&self, _: &str) {}
     }
 
-    let e = env();
+    let e = env_on(kind);
     let mut h = host(&e, "wait-for 30000 /collab/pending/0/name == \"Raw\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/events/joined >= 1\nwait-for 60000 /collab/events/refusedPaths >= 4\nwait 500\n");
     let l = link(&e, &mut h);
     let inv = Invite::parse(&l).unwrap();
@@ -716,7 +794,11 @@ fn guest_only_text(original: &str, g1: &[String], g2: &[String]) -> String {
 /// back on both).
 #[test]
 fn concurrent_typing_converges() {
-    let e = env();
+    concurrent_typing_converges_on(HostKind::Local);
+}
+
+fn concurrent_typing_converges_on(kind: HostKind) {
+    let e = env_on(kind);
     let original = std::fs::read_to_string(e.ws.join("notes.txt")).unwrap();
     let notes = p(&e.ws.join("notes.txt"));
     let (h1, hw1) = typing("h", 25, 3);
@@ -943,7 +1025,11 @@ fn guest_crash_loses_nothing_on_host() {
 /// the host's word; a file the host cannot write gives the guest the host's failure text.
 #[test]
 fn guest_save_writes_on_host() {
-    let e = env();
+    guest_save_writes_on_host_on(HostKind::Local);
+}
+
+fn guest_save_writes_on_host_on(kind: HostKind) {
+    let e = env_on(kind);
     let notes = p(&e.ws.join("notes.txt"));
     let ro = e.ws.join("src/main.rs");
     let mut perm = std::fs::metadata(&ro).unwrap().permissions();
@@ -1675,7 +1761,11 @@ fn presence_idle_energy() {
 /// reloaded from the host.
 #[test]
 fn rejoin_within_and_after_window() {
-    let e = env();
+    rejoin_within_and_after_window_on(HostKind::Local);
+}
+
+fn rejoin_within_and_after_window_on(kind: HostKind) {
+    let e = env_on(kind);
     let notes = p(&e.ws.join("notes.txt"));
     let mid = e.root.join("host-mid.json");
     let mut h = host_env(
@@ -1921,4 +2011,156 @@ fn join_through_ssh_meeting_point() {
     let pid = read_json(&mid)["collab"]["forward"]["pid"].as_u64().expect("the meeting point's pid");
     let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     assert!(st.is_empty() || st.contains("State:\tZ"), "the meeting point's ssh ended with the session: {st}");
+}
+
+
+/// The host's window is a remote (`kind`); it shares its folder. The guest's
+/// explorer, Ctrl+P and search are relayed to the host window's server (jail on the server's
+/// paths: no `.env`, no `.git`); the shared document is the host's remote document: the
+/// host's typing reaches the guest, the guest's reaches the host, and the guest's Ctrl+S is
+/// the host's two-phase save through its server (the file on disk has the text).
+fn share_remote_folder(kind: HostKind) {
+    let e = env_on(kind);
+    let notes = p(&e.ws.join("notes.txt"));
+    let hmid = e.root.join("host-mid.json");
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             key ctrl+end\ntype HOSTTYPED\nwait-for 30000 /active/text contains \"GUESTTYPED\"\nwait-for 30000 /active/dirty == false\ndump-state {}\n{}{GUEST_GONE}",
+            hmid.display(),
+            mark("hostSaved"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let gmid = e.root.join("guest-mid.json");
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.action.quickOpen\ntype notes\nwait-for 20000 /quickInput/items contains \"notes.txt\"\nkey enter\n\
+             wait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /active/text contains \"HOSTTYPED\"\nwait-for 20000 /active/readOnly == null\n\
+             key ctrl+end\ntype GUESTTYPED\nwait-for 10000 /active/dirty == true\nkey ctrl+s\n{}wait-for 20000 /active/dirty == false\n\
+             key ctrl+shift+h\ntype needle\nwait-state 20000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            wait_mark("hostSaved"),
+            gmid.display(),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let hm = read_json(&hmid);
+    assert_eq!(hm["collab"]["relay"]["root"], p(&e.ws), "{kind:?}: the host relays its remote folder: {}", hm["collab"]["relay"]);
+    assert_eq!(hm["collab"]["relay"]["connected"], true);
+    let mid = read_json(&gmid);
+    let rows = mid["remote"]["tree"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(rows.contains(&"notes.txt".into()) && rows.contains(&"src/".into()), "{kind:?}: {rows:?}");
+    assert!(!rows.iter().any(|r| r.contains(".env") || r.contains(".git")), "{kind:?}: {rows:?}");
+    let search = mid["sidebarViews"][1]["state"].to_string();
+    assert!(search.contains("notes.txt") && search.contains("main.rs"), "{kind:?}: {search}");
+    assert!(!search.contains(".env") && !search.contains("needle-secret") && !search.contains(&p(&e.root)), "{kind:?}: {search}");
+    let on_disk = std::fs::read_to_string(e.ws.join("notes.txt")).unwrap();
+    assert!(on_disk.contains("HOSTTYPED") && on_disk.contains("GUESTTYPED"), "{kind:?}: saved through the host's server: {on_disk:?}");
+    assert!(!mid.to_string().contains(&p(&e.ws)), "{kind:?}: no server path reached the guest");
+}
+
+#[test]
+fn remote_host_shares_its_folder() {
+    share_remote_folder(HostKind::Test);
+}
+
+#[test]
+fn ssh_host_shares_its_folder() {
+    share_remote_folder(HostKind::Ssh);
+}
+
+#[test]
+fn container_host_shares_its_folder() {
+    share_remote_folder(HostKind::Container);
+}
+
+/// The browsing and editing scenarios with the host in a remote window: hostile paths against the relay
+/// (links out of the folder resolved by the server), the guest's save (and the host's
+/// failure text for a read-only file) through the server, concurrent typing, rejoin.
+#[test]
+fn remote_host_excluded_and_escaping_paths() {
+    excluded_and_escaping_paths_on(HostKind::Test);
+}
+
+#[test]
+fn ssh_host_excluded_and_escaping_paths() {
+    excluded_and_escaping_paths_on(HostKind::Ssh);
+}
+
+#[test]
+fn remote_host_guest_save_writes_on_host() {
+    guest_save_writes_on_host_on(HostKind::Test);
+}
+
+#[test]
+fn container_host_guest_save_writes_on_host() {
+    guest_save_writes_on_host_on(HostKind::Container);
+}
+
+#[test]
+fn remote_host_concurrent_typing_converges() {
+    concurrent_typing_converges_on(HostKind::Test);
+}
+
+#[test]
+fn remote_host_rejoin_within_and_after_window() {
+    rejoin_within_and_after_window_on(HostKind::Test);
+}
+
+/// The host's remote is killed mid-session. The guest's search answers "The host
+/// is not connected to WSL: Ubuntu." while the shared document keeps working (it lives in
+/// the host's process); after the host reconnects, the guest's search runs again.
+#[test]
+fn host_remote_killed_mid_session() {
+    let e = env_on(HostKind::Test);
+    let notes = p(&e.ws.join("notes.txt"));
+    let mut h = host(
+        &e,
+        &format!(
+            "{ACCEPT}cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 20000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}\
+             cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nkey ctrl+end\ntype WHILEDOWN\nsettle\nwait 300\nwait-for 10000 /collab/relay/connected == false\n{}{}\
+             click-toast Reconnect\nwait-for 30000 /remote/state == \"connected\"\nwait-for 10000 /collab/relay/connected == true\n{}{}{GUEST_GONE}",
+            wait_mark("guestOpened"),
+            mark("hostDown"),
+            wait_mark("guestSawDown"),
+            mark("hostBack"),
+            wait_mark("guestSearchedAgain"),
+        ),
+    );
+    let l = link(&e, &mut h);
+    let down = e.root.join("guest-down.json");
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\n{}{}\
+             wait-for 30000 /active/text contains \"WHILEDOWN\"\nkey ctrl+shift+h\ntype needle\nwait-for 20000 /sidebarViews/1/state/summary contains \"not connected\"\ndump-state {}\n{}{}\
+             key escape\ncmd workbench.action.findInFiles\nkey ctrl+a\ntype needle2\nkey ctrl+a\ntype needle\nwait-state 30000 /sidebarViews/1/state/status \"done\"\ndump-state {}\n{}\
+             cmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"",
+            mark("guestOpened"),
+            wait_mark("hostDown"),
+            down.display(),
+            mark("guestSawDown"),
+            wait_mark("hostBack"),
+            e.root.join("guest-again.json").display(),
+            mark("guestSearchedAgain"),
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let again = read_json(&e.root.join("guest-again.json"))["sidebarViews"][1]["state"].to_string();
+    assert!(again.contains("main.rs"), "the search runs again after the host reconnected: {again}");
+    let d = read_json(&down);
+    let search = d["sidebarViews"][1]["state"].to_string();
+    assert!(search.contains("The host is not connected to WSL: Ubuntu."), "{search}");
+    assert!(d["active"]["text"].as_str().unwrap().contains("WHILEDOWN"), "the shared document kept working");
 }

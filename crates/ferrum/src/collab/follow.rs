@@ -112,8 +112,9 @@ fn apply(wb: &mut Workbench, _cx: &mut Cx) {
         return;
     }
     let doc = match wb.collab.host.as_ref() {
-        Some(h) => match h.real_path(&path) {
-            Some(real) => Some(wb.docs.by_path(&real).unwrap_or_else(|| wb.docs.open(&real))),
+        Some(h) => match h.host_path(&path) {
+            Some(crate::host::HostPath::Local(real)) => Some(wb.docs.by_path(&real).unwrap_or_else(|| wb.docs.open(&real))),
+            Some(crate::host::HostPath::Remote(r)) => Some(wb.docs.open_remote(&r)),
             None => None,
         },
         None => Some(wb.docs.open_remote(&path)),

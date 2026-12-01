@@ -127,7 +127,8 @@ pub fn share_visible(wb: &Workbench) -> bool {
     if !super::setting(wb, "ferrum.collab.showTitleButton").as_bool().unwrap_or(true) {
         return false;
     }
-    wb.collab.host.is_some() || wb.workspace.as_ref().is_some_and(|w| w.local_root().is_some())
+    // A remote window's folder can be shared too.
+    wb.collab.host.is_some() || wb.workspace.is_some()
 }
 
 /// Height 26, padding 0 12, a 14 px icon, 6 px, the label.

@@ -108,7 +108,7 @@ fn env() -> Env {
     std::os::unix::fs::symlink(root.join(".env"), root.join("env-link")).unwrap();
     let excludes: Vec<String> = DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect();
     let jail = Jail::new(root.clone(), "proj", &excludes, Rules::host()).unwrap();
-    let cfg = GatewayConfig { jail: Arc::new(jail), resolve: Arc::new(PlatformResolve), version: "test".into(), max_channels: MAX_CHANNELS };
+    let cfg = GatewayConfig { jail: Arc::new(jail), resolve: Arc::new(PlatformResolve), version: "test".into(), max_channels: MAX_CHANNELS, relay: None };
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, _) = l.accept().unwrap();

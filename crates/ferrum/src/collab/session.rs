@@ -13,12 +13,20 @@
 //! other (views, syntax, language servers, journal, autosave), within these bounds:
 //! at most 4 ms of integration per UI turn, a guest's unread input bounded by its
 //! documents channel's window, its outbox by 32 MiB.
+//!
+//! a window whose host is a remote (WSL, SSH, a container) shares its folder too. Its
+//! documents are its own remote documents (loads and two-phase saves through its server, as
+//! without a session); the folder services relay to its connection
+//! (`ferrum_collab::gateway::relay`), with the same jail on server paths; a guest's
+//! `DocOpen` is checked by the server (step 4) on a short-lived thread before the document
+//! opens.
 
 use super::Counters;
 use crate::docs::{DocId, LoadState};
 use crate::notify::{Level, ToastAction};
 use crate::workbench::Workbench;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use ferrum_collab::gateway::relay::{RelayRefusal, RelayShare};
 use ferrum_collab::gateway::{CollabChannel, Gateway, GatewayConfig, GatewayEvent, MAX_CHANNELS, PlatformResolve};
 use ferrum_collab::invite::{HostAddr, Invite};
 use ferrum_collab::jail::{DEFAULT_EXCLUDES, Jail, Refusal, Rules};
@@ -130,6 +138,10 @@ impl Guest {
     }
 }
 
+/// A relayed `DocOpen` the server checked: (guest, request id, virtual path, the server's
+/// path and kind, or why not).
+type Checked = (u8, u64, RemotePath, Result<(RemotePath, u8), RelayRefusal>);
+
 /// A guest whose connection broke (not a leave, not a removal): its resume token admits it
 /// again without approval within the listener's resume window. Its
 /// document subscriptions stay, detached, so its unconfirmed ops travel with its
@@ -170,6 +182,13 @@ pub struct HostSession {
     pub root: PathBuf,
     pub root_name: String,
     jail: Arc<Jail>,
+    /// The host's window is a remote: its folder and connection, relayed.
+    pub relay: Option<Arc<RelayShare>>,
+    /// The host connection generation the relay was given (it follows reconnects).
+    relay_seen: (u64, bool),
+    /// Guests' `DocOpen`s being checked by the server (relay): their answers.
+    checks: (Sender<Checked>, Receiver<Checked>),
+    checking: Vec<(u8, u64)>,
     pub read_only: bool,
     pub host_name: String,
     pub guests: BTreeMap<u8, Guest>,
@@ -221,15 +240,36 @@ impl HostSession {
 
     /// The virtual path of a host file guests may open (inside the folder, not excluded).
     pub fn virtual_path(&self, real: &std::path::Path) -> Option<RemotePath> {
+        if self.relay.is_some() {
+            return None;
+        }
         let v = self.jail.to_virtual(real)?;
         self.jail.admit(&v).ok()?;
         Some(v)
     }
 
-    /// The host file of a virtual path, through the whole jail (excluded and escaping
-    /// paths are `None`).
-    pub fn real_path(&self, v: &RemotePath) -> Option<PathBuf> {
-        self.jail.check(v, &PlatformResolve).ok()
+    /// The virtual path of a host document guests may open: a local file, or (a remote
+    /// window) a remote document under the shared folder.
+    pub fn virtual_of(&self, p: &crate::host::HostPath) -> Option<RemotePath> {
+        match (p, &self.relay) {
+            (crate::host::HostPath::Local(real), None) => self.virtual_path(real),
+            (crate::host::HostPath::Remote(r), Some(relay)) => {
+                let v = relay.virtual_of(&self.jail, r)?;
+                self.jail.admit(&v).ok()?;
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
+    /// The host file of a virtual path: locally through the whole jail (excluded and
+    /// escaping paths are `None`); in a remote window the server path of steps 1 to 3 (the
+    /// host opening its own file to follow a guest).
+    pub fn host_path(&self, v: &RemotePath) -> Option<crate::host::HostPath> {
+        match &self.relay {
+            None => self.jail.check(v, &PlatformResolve).ok().map(crate::host::HostPath::Local),
+            Some(r) => r.remote_of(&self.jail, v).ok().map(|(p, _)| crate::host::HostPath::Remote(p)),
+        }
     }
 
     fn roster(&self, you: u8) -> Msg {
@@ -276,21 +316,32 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         wb.notify(Level::Info, "A guest window cannot start a collaboration session.");
         return;
     }
-    let Some(root) = wb.workspace.as_ref().and_then(|w| w.local_root()).map(|p| p.to_path_buf()) else {
-        if wb.workspace.is_some() {
-            wb.notify(Level::Info, "Sharing a folder of a remote window arrives with a later update.");
-        } else {
-            wb.notify(Level::Info, "Open a folder to start a collaboration session.");
+    // The folder: local, or the folder of this remote window on its server.
+    let (root, remote_root) = match wb.workspace.as_ref().map(|w| w.root.clone()) {
+        Some(crate::host::HostPath::Local(p)) => (ferrum_platform::paths::canonicalize(&p).unwrap_or(p), None),
+        Some(crate::host::HostPath::Remote(r)) => {
+            let canonical = wb.host.remote().and_then(|h| h.facts.as_ref()).map(|f| f.canonical.clone()).unwrap_or(r);
+            (PathBuf::from(canonical.display().into_owned()), Some(canonical))
         }
-        return;
+        None => {
+            wb.notify(Level::Info, "Open a folder to start a collaboration session.");
+            return;
+        }
     };
-    let root = ferrum_platform::paths::canonicalize(&root).unwrap_or(root);
-    let root_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
+    let root_name = match &remote_root {
+        Some(r) => r.file_name().map(|n| String::from_utf8_lossy(n).into_owned()),
+        None => root.file_name().map(|n| n.to_string_lossy().into_owned()),
+    }
+    .unwrap_or_else(|| "folder".into());
     let excludes: Vec<String> = match super::setting(wb, "ferrum.collab.excludeFiles") {
         Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         _ => DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect(),
     };
-    let jail = match Jail::new(root.clone(), &root_name, &excludes, Rules::host()) {
+    // A remote folder lives on a Linux server: its rules, whatever this machine is.
+    let rules = if remote_root.is_some() { Rules { windows: false } } else { Rules::host() };
+    let relay = remote_root.map(|r| RelayShare::new(r, wb.host.conn().cloned(), &wb.host.label()));
+    let relay_seen = (wb.host.generation(), wb.host.conn().is_some());
+    let jail = match Jail::new(root.clone(), &root_name, &excludes, rules) {
         Ok(j) => Arc::new(j),
         Err(e) => {
             wb.notify(Level::Error, &format!("Could not start the collaboration session: {e}."));
@@ -373,6 +424,10 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         root,
         root_name,
         jail,
+        relay,
+        relay_seen,
+        checks: unbounded(),
+        checking: Vec::new(),
         read_only,
         host_name,
         guests: BTreeMap::new(),
@@ -715,6 +770,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     // Guests' documents messages, within the turn's budget.
     changed |= integrate(wb, cx, None, Some(Instant::now() + TURN_BUDGET));
+    // Relayed `DocOpen`s the server checked.
+    changed |= checked(wb);
     // Documents that finished loading for a waiting guest.
     changed |= serve_waiting(wb);
     flush(wb);
@@ -757,7 +814,7 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
     let Some(h) = wb.collab.host.as_mut() else { return };
     let color = h.pending.iter().find(|p| Some(p.ticket) == a.ticket).map(|p| p.color).unwrap_or_else(|| h.free_color());
     h.pending.retain(|p| Some(p.ticket) != a.ticket);
-    let cfg = GatewayConfig { jail: h.jail.clone(), resolve: Arc::new(PlatformResolve), version: env!("CARGO_PKG_VERSION").into(), max_channels: MAX_CHANNELS };
+    let cfg = GatewayConfig { jail: h.jail.clone(), resolve: Arc::new(PlatformResolve), version: env!("CARGO_PKG_VERSION").into(), max_channels: MAX_CHANNELS, relay: h.relay.clone() };
     let name = ferrum_collab::presence::sanitize_name(&a.name, 64);
     let gw = match Gateway::start(a.reader, a.writer, cfg, waker) {
         Ok(g) => Arc::new(g),
@@ -1033,25 +1090,44 @@ fn open_failed(wb: &Workbench, guest: u8, id: u64, kind: u16, message: &str) {
 /// shows it), then the subscription.
 fn open_for(wb: &mut Workbench, guest: u8, id: u64, path: RemotePath) {
     let Some(h) = wb.collab.host.as_mut() else { return };
-    let count = h.docs.iter().filter(|d| d.hd.guests().contains(&guest) || d.waiting.iter().any(|w| w.0 == guest)).count();
+    let count = h.docs.iter().filter(|d| d.hd.guests().contains(&guest) || d.waiting.iter().any(|w| w.0 == guest)).count() + h.checking.iter().filter(|c| c.0 == guest).count();
     if count >= MAX_DOCS_PER_GUEST {
         return open_failed(wb, guest, id, ferrum_remote::code::BUSY, "Too many open documents.");
     }
+    let refused = |wb: &mut Workbench, why: Refusal| {
+        wb.collab.events.refused_paths += 1;
+        log::info!("collab: participant {guest} was refused a path ({why:?})");
+        if why == Refusal::Excluded
+            && let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&guest))
+            && g.excluded_notice.is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+        {
+            g.excluded_notice = Some(Instant::now());
+            let text = format!("{} tried to open an excluded file: {}", g.name, path.display());
+            wb.toasts.push_keyed(&format!("collab.excluded.{guest}"), Level::Info, &text, Vec::new(), false);
+        }
+        open_failed(wb, guest, id, ferrum_remote::code::NOT_FOUND, "not found");
+    };
+    // A remote window: steps 1 to 3 here, step 4 by the server, off the UI thread.
+    if let Some(relay) = h.relay.clone() {
+        if let Err(why) = relay.remote_of(&h.jail, &path) {
+            return refused(wb, why);
+        }
+        h.checking.push((guest, id));
+        let (jail, tx, waker) = (h.jail.clone(), h.checks.0.clone(), wb.waker.clone());
+        let spawned = std::thread::Builder::new().name("collab-doc-check".into()).spawn(move || {
+            let r = relay.resolve(&jail, &path);
+            let _ = tx.send((guest, id, path, r));
+            waker();
+        });
+        if spawned.is_err() {
+            h.checking.retain(|c| *c != (guest, id));
+            open_failed(wb, guest, id, ferrum_remote::code::BUSY, "Too many open documents.");
+        }
+        return;
+    }
     let real = match h.jail.check(&path, &PlatformResolve) {
         Ok(p) => p,
-        Err(why) => {
-            wb.collab.events.refused_paths += 1;
-            log::info!("collab: participant {guest} was refused a path ({why:?})");
-            if why == Refusal::Excluded
-                && let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&guest))
-                && g.excluded_notice.is_none_or(|t| t.elapsed() > Duration::from_secs(60))
-            {
-                g.excluded_notice = Some(Instant::now());
-                let text = format!("{} tried to open an excluded file: {}", g.name, path.display());
-                wb.toasts.push_keyed(&format!("collab.excluded.{guest}"), Level::Info, &text, Vec::new(), false);
-            }
-            return open_failed(wb, guest, id, ferrum_remote::code::NOT_FOUND, "not found");
-        }
+        Err(why) => return refused(wb, why),
     };
     if !real.is_file() {
         wb.collab.events.refused_paths += 1;
@@ -1062,6 +1138,43 @@ fn open_for(wb: &mut Workbench, guest: u8, id: u64, path: RemotePath) {
         Some(d) => (d, false),
         None => (wb.docs.open(&real), true),
     };
+    share_doc(wb, guest, id, canonical, doc, background);
+}
+
+/// The server's answers to relayed `DocOpen`s: a file is opened as the host's remote
+/// document (or found among them) and shared.
+fn checked(wb: &mut Workbench) -> bool {
+    let Some(h) = wb.collab.host.as_mut() else { return false };
+    let answers: Vec<Checked> = h.checks.1.try_iter().collect();
+    let any = !answers.is_empty();
+    for (guest, id, path, r) in answers {
+        let Some(h) = wb.collab.host.as_mut() else { break };
+        h.checking.retain(|c| *c != (guest, id));
+        if !h.guests.contains_key(&guest) {
+            continue;
+        }
+        match r {
+            Ok((remote, 1)) => {
+                let (doc, background) = match wb.docs.by_remote(&remote) {
+                    Some(d) => (d, false),
+                    None => (wb.docs.open_remote(&remote), true),
+                };
+                share_doc(wb, guest, id, path, doc, background);
+            }
+            Ok(_) | Err(RelayRefusal::NotFound(_)) => {
+                wb.collab.events.refused_paths += 1;
+                log::info!("collab: participant {guest} was refused a path (server check)");
+                open_failed(wb, guest, id, ferrum_remote::code::NOT_FOUND, "not found");
+            }
+            Err(RelayRefusal::Offline(t)) => open_failed(wb, guest, id, ferrum_remote::code::DISCONNECTED, &t),
+        }
+    }
+    any
+}
+
+/// Subscribe `guest` to the host document `doc` (at virtual path `canonical`) once it is
+/// loaded.
+fn share_doc(wb: &mut Workbench, guest: u8, id: u64, canonical: RemotePath, doc: DocId, background: bool) {
     let Some(h) = wb.collab.host.as_mut() else { return };
     let i = match h.docs.iter().position(|d| d.doc == doc) {
         Some(i) => i,
@@ -1113,7 +1226,17 @@ pub fn serve_waiting(wb: &mut Workbench) -> bool {
 /// The end of a turn: every shared document sends what changed (snapshots, relays,
 /// states, checks, floors), in order, to each guest's sender.
 pub fn flush(wb: &mut Workbench) {
+    // A remote window's connection after a reconnect (or its loss): the relay follows.
+    let seen = (wb.host.generation(), wb.host.conn().is_some());
+    let conn = wb.host.conn().cloned();
     let Some(h) = wb.collab.host.as_mut() else { return };
+    if let Some(r) = &h.relay
+        && h.relay_seen != seen
+    {
+        h.relay_seen = seen;
+        log::info!("collab: the host's remote is {}", if seen.1 { "connected" } else { "not connected" });
+        r.set_connection(conn);
+    }
     let mut events = Vec::new();
     for sd in &mut h.docs {
         let Some(d) = wb.docs.get_mut(sd.doc) else { continue };
@@ -1296,6 +1419,7 @@ pub fn dump(wb: &Workbench, h: &HostSession) -> Value {
         "addresses": h.addresses.iter().map(|(c, a)| json!({"class": c, "addr": a})).collect::<Vec<_>>(),
         "onlyLoopback": h.only_loopback,
         "port": h.port,
+        "relay": h.relay.as_ref().map(|r| json!({"root": r.root().display(), "connected": r.conn().is_some()})),
         "sshLink": h.ssh_link.as_ref().map(|(d, _)| json!({"destination": d, "link": "<redacted>"})),
         "forward": h.forward.as_ref().map(|f| json!({"destination": f.dest, "pid": f.pid()})),
         "folder": h.root_name,

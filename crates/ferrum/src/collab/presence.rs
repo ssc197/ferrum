@@ -145,7 +145,7 @@ pub fn view_top(v: &crate::editor::EditorView, d: &crate::docs::Document, m: &cr
 /// it (host: inside the shared folder and not excluded; guest: a session document).
 pub fn virtual_path(wb: &Workbench, doc: DocId) -> Option<RemotePath> {
     if let Some(h) = &wb.collab.host {
-        return h.virtual_path(wb.docs.get(doc)?.path()?);
+        return h.virtual_of(&wb.docs.get(doc)?.host_path()?);
     }
     wb.docs.collab.as_ref()?.path_of(doc)
 }

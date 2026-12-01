@@ -15,11 +15,18 @@
 //! * any other channel is refused with `ChannelError { UNSUPPORTED }` (git, language
 //!   servers, terminals, agents, documents of the remote protocol, replace, file system).
 //!
+//! when the host's window is a remote (WSL, SSH, a container), [`GatewayConfig::relay`]
+//! names the host window's folder and connection, and the four services are [`relay`]'s:
+//! the same channels opened on that connection, the allow-listed messages relayed with the
+//! paths rewritten; a guest's `PathQuery` is answered through the server on one
+//! `collab-gw-ctl` thread.
+//!
 //! Threads block until there is work; nothing has a timer, so an idle guest costs no
 //! wakeup. Every path a guest sends is checked by [`Jail::check`]; every refusal is "not
 //! found", so a guest cannot probe the host's file system.
 
 pub mod local;
+pub mod relay;
 
 use crate::Waker;
 use crate::jail::{Jail, Resolve};
@@ -65,6 +72,8 @@ pub struct GatewayConfig {
     /// The host's Ferrum version (`Welcome.version`).
     pub version: String,
     pub max_channels: usize,
+    /// The host's window is a remote: the services relay to its connection.
+    pub relay: Option<Arc<relay::RelayShare>>,
 }
 
 /// One of the two collaboration channels.
@@ -112,6 +121,9 @@ pub(crate) struct Shared {
     /// Documents-channel bytes received and not yet consumed by the app, and their peak.
     pending: AtomicU64,
     peak: AtomicU64,
+    /// Relay mode: the control requests answered through the server (`PathQuery`), on the
+    /// `collab-gw-ctl` thread. Bounded: a guest that floods it gets `BUSY`.
+    ctl: Mutex<Option<crossbeam_channel::Sender<msg::PathQuery>>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -185,6 +197,11 @@ pub(crate) trait Service: Send {
     fn on_msg(&mut self, cx: &Cx, m: Msg);
     fn on_wake(&mut self, cx: &Cx);
     fn shutdown(&mut self, _cx: &Cx) {}
+    /// The service cannot go on (the relayed channel ended): the channel closes with this
+    /// error.
+    fn ended(&self) -> Option<(u16, String)> {
+        None
+    }
 }
 
 /// One admitted guest's link.
@@ -210,9 +227,23 @@ impl Gateway {
             closed: AtomicBool::new(false),
             pending: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            ctl: Mutex::new(None),
         });
         let max = sh.cfg.max_channels;
         let link = Link::start(reader, writer, Arc::new(GwHandler(sh.clone())), LinkOptions { preamble_scan: 0, max_channels: max + 4 })?;
+        if let Some(share) = sh.cfg.relay.clone() {
+            let (tx, rx) = crossbeam_channel::bounded::<msg::PathQuery>(64);
+            let (sh2, l2) = (sh.clone(), link.clone());
+            std::thread::Builder::new().name("collab-gw-ctl".into()).spawn(move || {
+                while let Ok(q) = rx.recv() {
+                    let m = relay::path_info(&share, &sh2.cfg.jail, q);
+                    if !l2.send(CONTROL, &m) {
+                        break;
+                    }
+                }
+            })?;
+            *lock(&sh.ctl) = Some(tx);
+        }
         Ok(Gateway { link, sh })
     }
 
@@ -394,6 +425,8 @@ impl Handler for GwHandler {
         if sh.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The control-relay thread ends with its queue.
+        lock(&sh.ctl).take();
         let workers: Vec<Sender<Ev>> = lock(&sh.chans)
             .drain()
             .filter_map(|(_, k)| match k {
@@ -460,7 +493,19 @@ fn control(sh: &Arc<Shared>, link: &Link, m: Msg) {
                 path: String::new(),
             }));
         }
-        Msg::PathQuery(q) => send(path_info(sh, q)),
+        Msg::PathQuery(q) => {
+            let ctl = lock(&sh.ctl).clone();
+            match ctl {
+                // Relay mode: the server answers step 4 (off the reader thread).
+                Some(tx) => {
+                    let id = q.id;
+                    if tx.try_send(q).is_err() {
+                        send(Msg::Error(msg::Error { id, code: code::BUSY, message: "too many requests".into() }));
+                    }
+                }
+                None => send(path_info(sh, q)),
+            }
+        }
         Msg::Cancel(_) | Msg::Pong(_) | Msg::Close(_) => {}
         other => {
             if let Some(id) = other.request_id() {
@@ -520,7 +565,10 @@ fn worker(sh: Arc<Shared>, link: Link, chan: u32, open: Msg, tx: Sender<Ev>, rx:
     }
     drop(tx);
     let cx = Cx { link: link.clone(), chan, waker, sh: sh.clone() };
-    let made = catch_unwind(AssertUnwindSafe(|| local::open(&cx, open)));
+    let made = catch_unwind(AssertUnwindSafe(|| match sh.cfg.relay.clone() {
+        Some(share) => relay::open(&cx, &share, open),
+        None => local::open(&cx, open),
+    }));
     let mut svc = match made {
         Ok(Ok(s)) => s,
         Ok(Err((c, e))) => return finish(&cx, Some((c, e)), "open failed"),
@@ -554,6 +602,12 @@ fn worker(sh: Arc<Shared>, link: Link, chan: u32, open: Msg, tx: Sender<Ev>, rx:
             log::error!("collab gateway: channel {chan}: service panicked");
             failure = Some((code::PANIC, "service panicked".to_string()));
             reason = "panic";
+            break;
+        }
+        if let Some(e) = svc.ended() {
+            log::info!("collab gateway: channel {chan}: the relayed channel ended ({})", e.1);
+            failure = Some(e);
+            reason = "the host's remote channel ended";
             break;
         }
     }

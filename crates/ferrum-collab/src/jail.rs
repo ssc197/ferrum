@@ -263,12 +263,20 @@ impl Jail {
     /// root, excluded, or a name a guest could not send back).
     pub fn to_virtual(&self, real: &Path) -> Option<RemotePath> {
         let rel = self.relative(&self.root, real)?;
+        self.to_virtual_rel(&rel)
+    }
+
+    /// The virtual path of a path relative to the root (`/` separators; `""` for the
+    /// root), or `None` when a guest must not see it (excluded, or a name a guest could not
+    /// send back). The relay of a remote host's folder rewrites the server's paths
+    /// with it.
+    pub fn to_virtual_rel(&self, rel: &str) -> Option<RemotePath> {
         if !rel.is_empty() {
             for c in rel.split('/') {
                 self.component_ok(c).ok()?;
             }
         }
-        if self.is_excluded(&rel) {
+        if self.is_excluded(rel) {
             return None;
         }
         let v = if rel.is_empty() { format!("/{}", self.root_name) } else { format!("/{}/{rel}", self.root_name) };
