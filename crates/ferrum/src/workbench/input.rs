@@ -234,10 +234,21 @@ impl Workbench {
         if self.toasts.list.is_empty() {
             return false;
         }
-        let boxes = self.toasts.layout(self.toast_area(), &self.m);
-        let Some(b) = boxes.iter().find(|b| b.rect.contains(pos)) else { return false };
+        let area = self.toast_area();
+        let m = self.m;
+        self.toasts.prepare(cx, area, &m);
+        let boxes = self.toasts.layout(area, &m);
+        let Some(b) = boxes.iter().find(|b| b.rect.contains(pos)) else {
+            self.toasts.focused = None;
+            return false;
+        };
         if b.close.contains(pos) {
             self.toasts.dismiss(b.id);
+            cx.request_redraw();
+            return true;
+        }
+        if b.show_more.is_some_and(|r| r.contains(pos)) {
+            self.toasts.toggle_expanded(b.id);
             cx.request_redraw();
             return true;
         }
@@ -249,6 +260,42 @@ impl Workbench {
                 self.run_command(cx, &a.command, &a.args);
             }
         }
+        true
+    }
+
+    /// A key while a toast has keyboard focus: Enter shows more (or less), Up / Down move
+    /// between toasts, Escape gives focus back. Any other key leaves the toasts and goes on.
+    fn toast_key(&mut self, ev: &Event, cx: &mut Cx) -> bool {
+        let Event::KeyDown { key, mods, .. } = ev else { return false };
+        if key.is_modifier() {
+            return false;
+        }
+        let Some(id) = self.toasts.focused else { return false };
+        let order = self.toasts.focusable();
+        let at = order.iter().position(|t| *t == id);
+        let plain = !mods.ctrl && !mods.alt && !mods.meta && !mods.shift;
+        match key {
+            Key::Enter if plain => {
+                self.toasts.toggle_expanded(id);
+            }
+            Key::Up if plain => {
+                if let Some(n) = at.and_then(|a| order.get(a + 1)) {
+                    self.toasts.focused = Some(*n);
+                }
+            }
+            Key::Down if plain => {
+                if let Some(n) = at.and_then(|a| a.checked_sub(1)).and_then(|a| order.get(a)) {
+                    self.toasts.focused = Some(*n);
+                }
+            }
+            Key::Escape => self.toasts.focused = None,
+            _ => {
+                self.toasts.focused = None;
+                cx.request_redraw();
+                return false;
+            }
+        }
+        cx.request_redraw();
         true
     }
 
@@ -331,6 +378,10 @@ impl Workbench {
         }
         // 3. Quick input.
         if self.quick.is_some() && self.handle_quick(ev, cx) {
+            return;
+        }
+        // 3b. Toasts with keyboard focus (`notifications.focusToasts`).
+        if self.toasts.focused.is_some() && self.toast_key(ev, cx) {
             return;
         }
         // 4. Keys.
@@ -1021,6 +1072,17 @@ impl Workbench {
                     let cmd = if delta.y < 0.0 { "workbench.action.zoomIn" } else { "workbench.action.zoomOut" };
                     self.run_command(cx, cmd, &Value::Null);
                     return;
+                }
+                // An expanded toast scrolls its own lines.
+                if !self.toasts.list.is_empty() {
+                    let hit = self.toasts.layout(self.toast_area(), &self.m).into_iter().find(|b| b.rect.contains(pos)).map(|b| b.id);
+                    if let Some(id) = hit {
+                        let lines = (delta.y / 20.0).round() as i64;
+                        if self.toasts.scroll_toast(id, if lines == 0 { delta.y.signum() as i64 } else { lines }) {
+                            cx.request_redraw();
+                        }
+                        return;
+                    }
                 }
                 if l.sidebar.contains(pos) || l.panel.contains(pos) || l.aux.contains(pos) {
                     self.route_to_views(ev, pos, cx);

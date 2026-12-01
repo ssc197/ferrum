@@ -3,7 +3,7 @@
 use crate::icons::{self, Icon};
 use crate::theme::UiTheme;
 use crate::workbench::Metrics;
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, RectStyle, Scene};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,7 +44,34 @@ pub struct Toast {
     /// Drawn as a person's request card (a collaboration join
     /// request). The message stays the accessible name and the dump-state text.
     pub card: Option<Box<JoinCard>>,
+    /// "Show more" was activated: the message shows up to [`EXPANDED_LINES`] lines (with
+    /// its own scroll) instead of [`COLLAPSED_LINES`] and the link.
+    pub expanded: bool,
+    /// First line shown while expanded (wheel over the toast).
+    pub scroll: usize,
+    /// The message wrapped to the toast's text width, and the shaped widths the layout
+    /// needs (see [`Notifications::prepare`]).
+    pub wrap: Option<ToastWrap>,
 }
+
+/// A toast's message wrapped for one text width, with the widths of its button labels and
+/// of "Show more" (cached per (message, width, labels) like `modal.rs`'s details).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToastWrap {
+    message: String,
+    width: u32,
+    labels: Vec<String>,
+    pub lines: Vec<String>,
+    pub button_w: Vec<f32>,
+    pub more_w: f32,
+}
+
+/// A message of at most this many lines is shown whole.
+pub const FULL_LINES: usize = 4;
+/// A longer one shows this many lines and "Show more" ...
+pub const COLLAPSED_LINES: usize = 3;
+/// ... which expands it to at most this many lines, with its own scroll.
+pub const EXPANDED_LINES: usize = 12;
 
 /// The join request card's content.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +104,11 @@ pub struct ToastBox {
     pub close: Rect,
     /// `(rect, index into Toast::actions)`.
     pub buttons: Vec<(Rect, usize)>,
+    /// The "Show more" link, when the message is longer than [`FULL_LINES`] and collapsed.
+    pub show_more: Option<Rect>,
+    /// The message lines' area and how many lines it shows from `Toast::scroll`.
+    pub text: Rect,
+    pub visible: usize,
 }
 
 /// The toasts in view (at most [`MAX_TOASTS`], oldest first) and the sticky ones pushed out
@@ -90,6 +122,9 @@ pub struct Notifications {
     pub hidden: Vec<Toast>,
     next: u64,
     revision: u64,
+    /// The toast with keyboard focus (`notifications.focusToasts`): Enter shows more,
+    /// Up / Down move, Escape leaves. Join cards are never focused.
+    pub focused: Option<u64>,
 }
 
 const MAX_TOASTS: usize = 4;
@@ -126,6 +161,9 @@ impl Notifications {
             sticky: false,
             summary: false,
             card: None,
+            expanded: false,
+            scroll: 0,
+            wrap: None,
         });
         self.evict();
         self.next
@@ -183,6 +221,9 @@ impl Notifications {
             sticky,
             summary,
             card: None,
+            expanded: false,
+            scroll: 0,
+            wrap: None,
         });
         self.evict();
         self.next
@@ -278,18 +319,54 @@ impl Notifications {
         self.hidden.clear();
     }
 
-    /// Positions of every toast, newest at the bottom right of `area`.
+    /// The text width of a plain toast `w` wide (padding 16, the 16 px icon and 12 px, the
+    /// close box and 8 px).
+    fn text_w(w: f32, m: &Metrics) -> f32 {
+        w - m.px(16.0) * 2.0 - m.px(16.0) - m.px(12.0) - m.px(16.0) - m.px(8.0)
+    }
+
+    fn toast_w(area: Rect, m: &Metrics) -> f32 {
+        m.px(400.0).min(area.w - m.px(28.0)).max(m.px(160.0))
+    }
+
+    /// Wrap every visible toast's message for the current width and shape its button
+    /// labels (cached; recomputed only when the message, width or labels change). Painting
+    /// calls it, and so does anything that lays toasts out with a `Cx` at hand.
+    pub fn prepare(&mut self, cx: &mut Cx, area: Rect, m: &Metrics) {
+        let tw = Self::text_w(Self::toast_w(area, m), m);
+        for t in &mut self.list {
+            if t.card.is_some() {
+                continue;
+            }
+            let labels: Vec<String> = t.actions.iter().map(|a| a.label.clone()).collect();
+            if t.wrap.as_ref().is_some_and(|w| w.message == t.message && w.width == tw as u32 && w.labels == labels) {
+                continue;
+            }
+            let mut measure = |s: &str| cx.text().shape(s, FontId::UI, m.ui, Color::WHITE).width();
+            let lines = crate::view_kit::wrap_detail(&t.message, tw, &mut measure);
+            let button_w = labels.iter().map(|l| cx.text().shape(l, FontId::UI, m.ui, Color::WHITE).width().ceil()).collect();
+            let more_w = cx.text().shape(SHOW_MORE, FontId::UI, m.ui, Color::WHITE).width().ceil();
+            t.wrap = Some(ToastWrap { message: t.message.clone(), width: tw as u32, labels, lines, button_w, more_w });
+            t.scroll = 0;
+        }
+    }
+
+    /// Positions of every toast, newest at the bottom right of `area`
+    /// 14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
+    /// last [`prepare`](Self::prepare) (one line until then).
     pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
-        let w = m.px(420.0).min(area.w - m.px(20.0));
-        let mut y = area.bottom() - m.px(10.0);
+        let w = Self::toast_w(area, m);
+        let right = area.right() - m.px(14.0);
+        let mut y = area.bottom() - m.px(14.0);
         let mut out = Vec::new();
+        let (pad_x, pad_y, lh) = (m.px(16.0), m.px(14.0), m.px(20.0));
         for t in self.list.iter().rev() {
             if t.card.is_some() {
                 // second, the last is a ghost button sized to its label).
-                let cw = m.px(400.0).min(area.w - m.px(20.0));
+                let cw = m.px(400.0).min(area.w - m.px(28.0));
                 let h = card_h(m);
                 y -= h;
-                let r = Rect::new(area.right() - cw - m.px(10.0), y, cw, h);
+                let r = Rect::new(right - cw, y, cw, h);
                 let close = Rect::new(r.right() - m.px(30.0), r.y + m.px(8.0), m.px(22.0), m.px(22.0));
                 let by = r.bottom() - m.px(18.0) - m.px(34.0);
                 let inner = cw - m.px(36.0);
@@ -303,25 +380,75 @@ impl Notifications {
                     buttons.push((Rect::new(bx, by, bw, m.px(34.0)), i));
                     bx += bw + m.px(8.0);
                 }
-                out.push(ToastBox { id: t.id, rect: r, close, buttons });
+                out.push(ToastBox { id: t.id, rect: r, close, buttons, show_more: None, text: Rect::ZERO, visible: 0 });
                 y -= m.px(8.0);
                 continue;
             }
-            let h = m.px(46.0) + if t.actions.is_empty() { 0.0 } else { m.px(32.0) };
+            let n = t.wrap.as_ref().map_or(1, |w| w.lines.len().max(1));
+            let (visible, more) = if n <= FULL_LINES {
+                (n, false)
+            } else if t.expanded {
+                (n.min(EXPANDED_LINES), false)
+            } else {
+                (COLLAPSED_LINES, true)
+            };
+            let text_h = lh * (visible + usize::from(more)) as f32;
+            let buttons_h = if t.actions.is_empty() { 0.0 } else { m.px(12.0) + m.px(30.0) };
+            let h = pad_y + text_h + buttons_h + pad_y;
             y -= h;
-            let r = Rect::new(area.right() - w - m.px(10.0), y, w, h);
-            let close = Rect::new(r.right() - m.px(30.0), r.y + (m.px(46.0) - m.px(22.0)) * 0.5, m.px(22.0), m.px(22.0));
+            let r = Rect::new(right - w, y, w, h);
+            let close = Rect::new(r.right() - pad_x - m.px(19.0), r.y + pad_y - m.px(1.0), m.px(22.0), m.px(22.0));
+            let tx = r.x + pad_x + m.px(16.0) + m.px(12.0);
+            let text = Rect::new(tx, r.y + pad_y, Self::text_w(w, m), lh * visible as f32);
+            let show_more = more.then(|| {
+                let mw = t.wrap.as_ref().map_or(m.px(70.0), |w| w.more_w);
+                Rect::new(tx, text.bottom(), mw, lh)
+            });
             let mut buttons = Vec::new();
-            let mut bx = r.x + m.px(38.0);
-            for (i, a) in t.actions.iter().enumerate() {
-                let bw = a.label.chars().count() as f32 * m.px(7.0) + m.px(22.0);
-                buttons.push((Rect::new(bx, r.y + m.px(44.0), bw, m.px(24.0)), i));
-                bx += bw + m.px(8.0);
+            let by = r.bottom() - pad_y - m.px(30.0);
+            let mut bx = r.right() - pad_x;
+            for i in (0..t.actions.len()).rev() {
+                let lw = t.wrap.as_ref().and_then(|w| w.button_w.get(i).copied()).unwrap_or(t.actions[i].label.chars().count() as f32 * m.px(7.0));
+                let bw = lw + m.px(28.0);
+                bx -= bw;
+                buttons.push((Rect::new(bx, by, bw, m.px(30.0)), i));
+                bx -= m.px(8.0);
             }
-            out.push(ToastBox { id: t.id, rect: r, close, buttons });
+            buttons.reverse();
+            out.push(ToastBox { id: t.id, rect: r, close, buttons, show_more, text, visible });
             y -= m.px(8.0);
         }
         out
+    }
+
+    /// "Show more" (or Enter on the focused toast): expand the message to at most
+    /// [`EXPANDED_LINES`] lines in place; again: collapse it. Only a message longer than
+    /// [`FULL_LINES`] lines has the link.
+    pub fn toggle_expanded(&mut self, id: u64) -> bool {
+        let Some(t) = self.list.iter_mut().find(|t| t.id == id) else { return false };
+        if t.wrap.as_ref().is_none_or(|w| w.lines.len() <= FULL_LINES) {
+            return false;
+        }
+        t.expanded = !t.expanded;
+        t.scroll = 0;
+        self.revision += 1;
+        true
+    }
+
+    /// Wheel over an expanded toast: scroll its lines.
+    pub fn scroll_toast(&mut self, id: u64, lines: i64) -> bool {
+        let Some(t) = self.list.iter_mut().find(|t| t.id == id && t.expanded) else { return false };
+        let n = t.wrap.as_ref().map_or(0, |w| w.lines.len());
+        let max = n.saturating_sub(EXPANDED_LINES) as i64;
+        let to = (t.scroll as i64 + lines).clamp(0, max) as usize;
+        let moved = to != t.scroll;
+        t.scroll = to;
+        moved
+    }
+
+    /// The toasts keyboard focus can visit, newest first (join cards never take focus).
+    pub fn focusable(&self) -> Vec<u64> {
+        self.list.iter().rev().filter(|t| t.card.is_none()).map(|t| t.id).collect()
     }
 
     /// Paint stacked toasts at the bottom right of `area` (on a top layer).
@@ -329,8 +456,13 @@ impl Notifications {
         if self.list.is_empty() {
             return;
         }
+        self.prepare(cx, area, m);
+        if self.focused.is_some_and(|f| !self.list.iter().any(|t| t.id == f)) {
+            self.focused = None;
+        }
         let boxes = self.layout(area, m);
         scene.push_layer();
+        let lh = m.px(20.0);
         for b in &boxes {
             let Some(t) = self.list.iter().find(|t| t.id == b.id) else { continue };
             if let Some(card) = &t.card {
@@ -338,47 +470,91 @@ impl Notifications {
                 continue;
             }
             let r = b.rect;
-            let h = m.px(46.0);
-            scene.shadow_rounded(r.translate(Point::new(0.0, 2.0)), 4.0, m.px(10.0), th.shadow);
-            scene.rect(
-                r,
-                RectStyle {
-                    fill: th.notification_bg,
-                    border_color: th.notification_border,
-                    border_width: 1.0,
-                    radius: 4.0,
-                },
-            );
+            // A toast that waits for an answer (actions and sticky) gets the attention border.
+            let border = if needs_answer(t) { th.attention_border } else { th.notification_border };
+            crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.notification_bg, border, 1);
+            if self.focused == Some(t.id) {
+                scene.border(r.inset(1.0), 1.0, m.px(13.0), th.focus_border);
+            }
             let (icon, c) = match t.level {
                 Level::Info => (Icon::Info, th.info_icon),
                 Level::Warning => (Icon::Warning, th.warning_icon),
                 Level::Error => (Icon::Error, th.error_icon),
             };
             let is = m.px(16.0);
-            icons::draw(scene, icon, Rect::new(r.x + m.px(12.0), r.y + (h - is) * 0.5, is, is), c);
-            let tx = r.x + m.px(38.0);
-            let maxw = b.close.x - tx - m.px(6.0);
-            let mut msg = t.message.replace('\n', " ");
-            let mut line = cx.text().shape(&msg, FontId::UI, m.ui, th.notification_fg);
-            while line.width() > maxw && msg.chars().count() > 4 {
-                let keep = msg.chars().count() * 9 / 10;
-                msg = msg.chars().take(keep.saturating_sub(1)).collect::<String>();
-                msg.push('…');
-                line = cx.text().shape(&msg, FontId::UI, m.ui, th.notification_fg);
+            icons::draw(scene, icon, Rect::new(r.x + m.px(16.0), b.text.y + (lh - is) * 0.5, is, is), c);
+            let lines: &[String] = t.wrap.as_ref().map_or(&[], |w| &w.lines);
+            scene.push_clip(Rect::new(b.text.x, b.text.y, b.text.w + m.px(4.0), b.text.h));
+            for (k, l) in lines.iter().skip(t.scroll).take(b.visible).enumerate() {
+                let sl = cx.text().shape(l, FontId::UI, m.ui, th.notification_fg);
+                scene.draw_text_line(&sl, Point::new(b.text.x, b.text.y + lh * k as f32), lh);
             }
-            scene.draw_text_line(&line, Point::new(tx, r.y), h);
-            icons::draw(scene, Icon::Close, b.close.inset(m.px(5.0)), th.icon_fg);
+            if lines.is_empty() {
+                let sl = cx.text().shape(&t.message, FontId::UI, m.ui, th.notification_fg);
+                scene.draw_text_line(&sl, Point::new(b.text.x, b.text.y), lh);
+            }
+            scene.pop_clip();
+            if let Some(sm) = b.show_more {
+                let sl = cx.text().shape(SHOW_MORE, FontId::UI, m.ui, th.link_fg);
+                scene.draw_text_line(&sl, Point::new(sm.x, sm.y), sm.h);
+            }
+            // An expanded message with more lines than fit: a thin scroll bar at its right.
+            let n = lines.len();
+            if t.expanded && n > b.visible && b.visible > 0 {
+                let track = Rect::new(b.text.right() + m.px(2.0), b.text.y, m.px(3.0), b.text.h);
+                let th_h = (track.h * b.visible as f32 / n as f32).max(m.px(16.0));
+                let max = (n - b.visible) as f32;
+                let ty = track.y + (track.h - th_h) * (t.scroll as f32 / max).min(1.0);
+                scene.fill_rounded(Rect::new(track.x, ty, track.w, th_h), track.w * 0.5, th.get("scrollbarSlider.background", th.desc_fg.fade(0.3)));
+            }
+            icons::draw(scene, Icon::Close, b.close.inset(m.px(6.0)), th.icon_subtle);
             for (i, (br, ai)) in b.buttons.iter().enumerate() {
                 let Some(a) = t.actions.get(*ai) else { continue };
                 // The first button is the primary (filled) one.
                 let (bg, fg) = if i == 0 { (th.button_bg, th.button_fg) } else { (th.button_secondary_bg, th.button_secondary_fg) };
-                scene.fill_rounded(*br, 2.0, bg);
+                scene.fill_rounded(*br, m.px(8.0), bg);
                 let l = cx.text().shape(&a.label, FontId::UI, m.ui, fg);
-                scene.draw_text_line(&l, Point::new(br.x + (br.w - l.width()) * 0.5, br.y), br.h);
+                scene.draw_text_line(&l, Point::new((br.x + (br.w - l.width()) * 0.5).round(), br.y), br.h);
             }
         }
         scene.pop_layer();
     }
+
+    /// dump-state's `/toasts`: each toast with its wrapped lines,
+    /// whether it is expanded, and its rects.
+    pub fn dump(&self, area: Rect, m: &Metrics) -> Vec<serde_json::Value> {
+        let boxes = self.layout(area, m);
+        let j = |r: Rect| serde_json::json!([r.x, r.y, r.w, r.h]);
+        self.list
+            .iter()
+            .map(|t| {
+                let b = boxes.iter().find(|b| b.id == t.id);
+                serde_json::json!({
+                    "key": t.key, "level": format!("{:?}", t.level), "message": t.message, "sticky": t.sticky,
+                    "buttons": t.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
+                    "lines": t.wrap.as_ref().map(|w| w.lines.clone()),
+                    "visibleLines": b.map(|b| b.visible),
+                    "expanded": t.expanded,
+                    "scroll": t.scroll,
+                    "attention": needs_answer(t),
+                    "focused": self.focused == Some(t.id),
+                    "rect": b.map(|b| j(b.rect)),
+                    "close": b.map(|b| j(b.close)),
+                    "showMore": b.and_then(|b| b.show_more).map(j),
+                    "buttonRects": b.map(|b| b.buttons.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>()),
+                    "buttonLabelW": t.wrap.as_ref().map(|w| w.button_w.clone()),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The link under a long message.
+const SHOW_MORE: &str = "Show more";
+
+/// A toast that waits for the user: it has buttons and stays until answered.
+fn needs_answer(t: &Toast) -> bool {
+    !t.actions.is_empty() && t.sticky
 }
 
 /// The join request card: attention border, elevation 2, the avatar and the
@@ -386,8 +562,7 @@ impl Notifications {
 fn paint_card(scene: &mut Scene, cx: &mut Cx, b: &ToastBox, t: &Toast, card: &JoinCard, th: &UiTheme, m: &Metrics) {
     let r = b.rect;
     let pad = m.px(18.0);
-    scene.shadow_rounded(r.inset(m.px(4.0)).translate(Point::new(0.0, m.px(18.0))), 0.0, m.px(48.0), th.shadow);
-    scene.rect(r, RectStyle { fill: th.surface_raised, border_color: th.attention_border, border_width: 1.0, radius: m.px(14.0) });
+    crate::view_kit::popup_box(scene, th, m, r, m.px(14.0), th.surface_raised, th.attention_border, 2);
     let a = Rect::new(r.x + pad, r.y + pad, m.px(36.0), m.px(36.0));
     crate::collab::ui::avatar(scene, cx, a, card.color, &card.initials, m.px(14.0));
     let tx = a.right() + m.px(12.0);

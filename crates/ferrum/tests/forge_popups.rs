@@ -93,7 +93,7 @@ fn notify(level: &str, message: &str, actions: &[&str], sticky: bool) -> String 
 
 const LONG: &str = "The language server for Rust stopped responding after it was restarted three times in the last \
                     five minutes, so Ferrum stopped starting it again. Check the server's output in the Output panel \
-                    for the reason, fix its configuration in your settings, then run Restart Language Server.";
+                    for the reason, fix its configuration in your user or workspace settings, then run Restart Language Server again.";
 
 // ---------------------------------------------------------------------------- quick input
 
@@ -304,6 +304,17 @@ fn dialog_box_and_buttons_follow_the_forge_sizes() {
     assert_eq!(rects[2][0] + rects[2][2], r[0] + r[2] - 20.0);
     assert_eq!(rects[1][0] + rects[1][2], rects[2][0] - 8.0);
     assert_eq!(rects[0][1] + rects[0][3], r[1] + r[3] - 20.0);
+}
+
+/// then Enter expands the toast; Escape gives the focus back.
+#[test]
+fn show_more_is_reachable_with_the_keyboard() {
+    let e = env(true);
+    let st = run(&e, &format!("settle\n{}\nsettle\ncmd notifications.focusToasts\nassert-state /toasts/0/focused true\nkey enter\nsettle", notify("error", LONG, &[], true)));
+    assert_eq!(st["toasts"][0]["expanded"], true, "{}", st["toasts"][0]);
+    let st = run(&e, &format!("settle\n{}\nsettle\ncmd notifications.focusToasts\nkey escape\nkey enter\nsettle", notify("error", LONG, &[], true)));
+    assert_eq!(st["toasts"][0]["expanded"], false);
+    assert_eq!(st["toasts"][0]["focused"], false);
 }
 
 #[test]

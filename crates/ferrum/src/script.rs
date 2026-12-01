@@ -1339,17 +1339,7 @@ impl Workbench {
                     .unwrap_or(Value::Null)
             })
             .collect();
-        let toasts: Vec<Value> = self
-            .toasts
-            .list
-            .iter()
-            .map(|t| {
-                json!({
-                    "key": t.key, "level": format!("{:?}", t.level), "message": t.message, "sticky": t.sticky,
-                    "buttons": t.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
+        let toasts: Vec<Value> = self.toasts.dump(self.toast_area(), &self.m);
         let status_rects: serde_json::Map<String, Value> = self
             .status
             .items()

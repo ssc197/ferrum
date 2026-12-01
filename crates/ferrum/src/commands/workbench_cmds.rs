@@ -426,6 +426,10 @@ pub fn register(r: &mut CommandRegistry) {
     }));
     r.register(c("notifications.clearAll", "Clear All Notifications", "Notifications", |wb, _, _| wb.toasts.clear()));
     r.register(c("notifications.hideToasts", "Hide Notification Toasts", "Notifications", |wb, _, _| wb.toasts.clear()));
+    r.register(c("notifications.focusToasts", "Focus Notification Toast", "Notifications", |wb, cx, _| {
+        wb.toasts.focused = wb.toasts.focusable().first().copied();
+        cx.request_redraw();
+    }));
     // Explorer / lists.
     r.register(Command::new("list.focusUp", "List Focus Up", |wb, _, _| with_explorer(wb, |e, wb| e.move_focus(wb, -1))).hidden());
     r.register(Command::new("list.focusDown", "List Focus Down", |wb, _, _| with_explorer(wb, |e, wb| e.move_focus(wb, 1))).hidden());
