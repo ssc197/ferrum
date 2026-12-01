@@ -606,7 +606,7 @@ impl SidebarView for CustomView {
             }
         }
         // ---- Restricted Mode
-        let restricted = wb.workspace.is_some() && !wb.is_trusted();
+        let restricted = wb.workspace.is_some() && !wb.agents_trusted();
         if restricted {
             let text = "Restricted Mode: this folder's customizations are shown read-only. Nothing runs and nothing changes here.";
             let lines = wrap(cx, text, m.ui_small, rect.w - pad * 3.0);

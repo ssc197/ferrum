@@ -66,7 +66,27 @@ pub struct TrustState {
     pub trusted: bool,
     /// A decision is recorded for `root` (no prompt needed).
     pub decided: bool,
+    /// `root` is a scratch folder of Agent Mode (`agent_mode::scratch::is_scratch`, computed
+    /// from the path when the folder opens, never recorded): `trusted` is false, `decided`
+    /// true, and agents may run ([`Workbench::agents_trusted`]).
+    pub scratch: bool,
 }
+
+impl TrustState {
+    /// The trust state of a local folder just opened: a scratch folder is never trusted and
+    /// never prompts; any other folder by its recorded decision ([`decide_open_folder`]).
+    pub fn of_local_folder(root: &Path) -> TrustState {
+        let host = Some(crate::host::HostPath::Local(root.to_path_buf()));
+        if crate::agent_mode::scratch::is_scratch(root) {
+            return TrustState { root: host, trusted: false, decided: true, scratch: true };
+        }
+        let d = decide_open_folder(root);
+        TrustState { root: host, trusted: d == Decision::Trusted, decided: d != Decision::Undecided, scratch: false }
+    }
+}
+
+/// What trust and Manage Workspace Trust answer in a scratch folder.
+pub const SCRATCH_REFUSAL: &str = "A scratch folder cannot be trusted. Move the files to a project folder to use workspace features.";
 
 /// Outcome of [`decide`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,6 +713,9 @@ pub fn recorded(root: &Path) -> Option<bool> {
 
 /// Persist the decision for folder `root` (the error says why it was not recorded).
 pub fn record(root: &Path, trusted: bool) -> Result<(), String> {
+    if trusted && crate::agent_mode::scratch::is_scratch(root) {
+        return Err(SCRATCH_REFUSAL.to_string());
+    }
     record_to(&file(), root, trusted).map_err(|e| {
         log::warn!("cannot save workspace trust: {e}");
         e.to_string()
@@ -810,9 +833,25 @@ impl Workbench {
         self.workspace.is_none() || self.trust.trusted
     }
 
+    /// May agents run in the open folder? [`Workbench::is_trusted`], or the folder is a
+    /// scratch folder of Agent Mode. Used ONLY by the agent
+    /// layer's own gates (availability, the runtime's trust flag, detection, the history
+    /// requests, Customize operations on the user's own items); every other feature keeps
+    /// [`Workbench::is_trusted`], which is false in a scratch folder.
+    pub fn agents_trusted(&self) -> bool {
+        self.is_trusted() || (self.workspace.is_some() && self.trust.scratch)
+    }
+
     /// Decide trust for the open folder (`persist`: remember the decision).
     pub fn set_workspace_trust(&mut self, cx: &mut Cx, trusted: bool, persist: bool) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        if self.trust.scratch {
+            // never trusted, never recorded: the state stays what the path says
+            if trusted {
+                self.notify(Level::Warning, SCRATCH_REFUSAL);
+            }
+            return;
+        }
         let now = match &root {
             crate::host::HostPath::Local(local) => {
                 if persist && let Err(why) = record(local, trusted) {
@@ -832,7 +871,7 @@ impl Workbench {
             }
         };
         let was = self.trust.trusted;
-        self.trust = TrustState { root: Some(root), trusted: now, decided: self.trust.decided || persist };
+        self.trust = TrustState { root: Some(root), trusted: now, decided: self.trust.decided || persist, scratch: false };
         self.trust_changed(cx, was);
     }
 
@@ -893,6 +932,10 @@ impl Workbench {
             }
             return;
         };
+        if self.trust.scratch {
+            self.notify(Level::Info, SCRATCH_REFUSAL);
+            return;
+        }
         let root = match host_root {
             crate::host::HostPath::Local(p) => p,
             crate::host::HostPath::Remote(_) => {
@@ -1078,11 +1121,13 @@ impl Workbench {
     pub fn refresh_trust(&mut self, cx: &mut Cx) {
         let was = self.trust.trusted;
         if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
-            let d = match &root {
-                crate::host::HostPath::Local(p) => decide_open_folder(p),
-                crate::host::HostPath::Remote(_) => decide_remote_folder(self),
+            self.trust = match &root {
+                crate::host::HostPath::Local(p) => TrustState::of_local_folder(p),
+                crate::host::HostPath::Remote(_) => {
+                    let d = decide_remote_folder(self);
+                    TrustState { root: Some(root.clone()), trusted: d == Decision::Trusted, decided: d != Decision::Undecided, scratch: false }
+                }
             };
-            self.trust = TrustState { root: Some(root), trusted: d == Decision::Trusted, decided: d != Decision::Undecided };
         }
         // Loose-file servers may have lost their folder's trust: restart from scratch.
         crate::lsp::stop_all(self, "trust decisions changed");
@@ -1214,8 +1259,13 @@ pub fn decorate_status(wb: &mut Workbench) {
         wb.status.remove("status.workspace.trust");
         return;
     }
-    let mut it = StatusItem::new("status.workspace.trust", "Restricted Mode").left(1000).command("workbench.trust.manage");
-    it.tooltip = "Restricted Mode: language servers and Git hooks are disabled and security-relevant workspace settings are ignored. Click to manage workspace trust.".into();
+    let scratch = wb.trust.scratch;
+    let mut it = StatusItem::new("status.workspace.trust", if scratch { "Scratch folder" } else { "Restricted Mode" }).left(1000).command("workbench.trust.manage");
+    it.tooltip = if scratch {
+        "Workspace features are off in a scratch folder".into()
+    } else {
+        "Restricted Mode: language servers and Git hooks are disabled and security-relevant workspace settings are ignored. Click to manage workspace trust.".into()
+    };
     it.background = Some(wb.theme.status_warning_bg);
     it.color = Some(wb.theme.status_warning_fg);
     wb.status.set(it);

@@ -1527,6 +1527,9 @@ impl Workbench {
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        let (project, scratch) = crate::agent_mode::scratch::dump(self);
+        out["agentMode"]["project"] = project;
+        out["agentMode"]["scratch"] = scratch;
         out["chat"] = crate::agent::chat::dump_chat(self);
         out["titleBar"] = json!({
             "commandCenter": {
