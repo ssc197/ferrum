@@ -1116,9 +1116,10 @@ fn flooding_guest() {
         &e,
         &format!(
             "wait-for 30000 /collab/pending/0/name == \"Flood\"\ncmd ferrum.collab.accept\nwait-for 30000 /collab/participants >= 2\n\
-             cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n\
+             cmd workbench.test.open {{\"path\": \"{notes}\"}}\nwait-for 10000 /active/text contains \"a needle\"\nwait-for 30000 /collab/docs/0/guests >= 1\n{}\
              wait-for 60000 /collab/marks/flooding == true\nkey ctrl+home\nbench-type-busy 300 5\ndump-state {}\n{}\
              wait-for 120000 /collab/marks/floodDone == true\nwait 1000\ndump-state {}\n{}wait-for 60000 /collab/participants <= 1\n",
+            mark("hostOpened"),
             e.root.join("host-bench.json").display(),
             mark("hostBenchDone"),
             e.root.join("host-flood.json").display(),
@@ -1128,6 +1129,15 @@ fn flooding_guest() {
     let l = link(&e, &mut h);
     let raw = raw_join(&l, "Flood");
     let mut gd = raw.open("/proj/notes.txt");
+    // The flood starts once the host shows the file: 16 MiB arriving before the host's
+    // script has seen "a needle" in its tab would leave `/active/text` null (over 64 KiB)
+    // and that wait would never end.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !e.root.join("marks/hostOpened").exists() {
+        assert!(Instant::now() < deadline && h.running(), "the host never opened notes.txt:\n{}", tail(&std::fs::read_to_string(&h.err).unwrap_or_default()));
+        raw.pump(&mut gd);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     std::fs::create_dir_all(e.root.join("marks")).unwrap();
     std::fs::write(e.root.join("marks/flooding"), "true").unwrap();
     let chunk = "flood ".repeat(1365) + "\n"; // 8 KiB per op
