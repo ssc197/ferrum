@@ -23,6 +23,9 @@ pub const LOADING: &str = "The host's text is loading.";
 /// Documents smaller than this load without a progress notification.
 const PROGRESS_MIN: u64 = 1 << 20;
 
+/// A document's text before a resync: its length in bytes, its end point and LSP end.
+type OldText = (usize, ferrum_text::Point, (u32, u32));
+
 pub struct CollabBackend {
     chan: CollabChannel,
     docs: HashMap<DocId, GuestDoc>,
@@ -35,7 +38,7 @@ pub struct CollabBackend {
     saves: HashMap<u64, DocId>,
     /// Documents being resynchronised: the text they had (bytes, end point, LSP end), the
     /// local changes lost, whether they had undo history.
-    reloading: HashMap<DocId, ((usize, ferrum_text::Point, (u32, u32)), usize, bool)>,
+    reloading: HashMap<DocId, (OldText, usize, bool)>,
     /// The last progress percentage shown per loading document, and how many progress
     /// updates were shown (dump-state `progressShown`).
     progress: HashMap<DocId, u8>,

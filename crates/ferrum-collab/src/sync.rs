@@ -1157,7 +1157,7 @@ impl GuestDoc {
 
     /// While a snapshot streams in: (bytes received, bytes announced).
     pub fn load_progress(&self) -> Option<(u64, u64)> {
-        (self.phase == GuestPhase::Loading).then(|| (self.text.len() as u64, self.size))
+        (self.phase == GuestPhase::Loading).then_some((self.text.len() as u64, self.size))
     }
 
     fn request_resync(&mut self) {

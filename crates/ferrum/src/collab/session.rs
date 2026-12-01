@@ -706,7 +706,7 @@ pub fn save_failure_text(title: &str, e: &crate::docs::SaveFailure) -> String {
         Other(s) => s.clone(),
         NotConnected(l) => format!("{l} is not connected"),
         RemoteIncomplete { why, .. } => why.clone(),
-        Changed { .. } => return format!("The host needs to resolve a save conflict for '{title}'."),
+        Changed { .. } => format!("The host needs to resolve a save conflict for '{title}'."),
         Cancelled => "the save was cancelled".into(),
         #[allow(unreachable_patterns)]
         _ => "the save failed".into(),
