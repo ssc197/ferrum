@@ -551,6 +551,9 @@ pub struct StartOptions {
     pub remote: Option<crate::host::launch::RemoteArg>,
     /// `--join <link>`: join a collaboration session.
     pub join: Option<String>,
+    /// `--open-url <ferrum://...>`: the join prompt prefilled
+    /// with the link, or the reason it was refused. Never joins by itself.
+    pub open_url: Option<crate::collab::url::UrlArg>,
     /// Not an interactive window: `--script`, `--no-render`, `--screenshot`, a windowed
     /// script, `FERRUM_EXIT_AFTER` (crash recovery: see `journal::Journal::for_run`).
     pub unattended: bool,

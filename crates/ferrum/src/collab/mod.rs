@@ -23,6 +23,7 @@ pub mod guest;
 pub mod presence;
 pub mod session;
 pub mod ui;
+pub mod url;
 
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;

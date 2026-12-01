@@ -16,7 +16,7 @@ use workbench::StartOptions;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --remote wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]\n       ferrum --folder-uri vscode-remote://<authority>/linux/path"
+        "usage: ferrum [--screenshot OUT.png] [--size WxH] [--scale S] [--script FILE] [--no-render] [--new-window] [PATH[:LINE[:COL]]...]\n       ferrum --join <link> | --open-url <ferrum://collab/join?...>\n       ferrum --remote wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]\n       ferrum --folder-uri vscode-remote://<authority>/linux/path"
     );
     std::process::exit(2);
 }
@@ -58,7 +58,10 @@ fn main() {
     let mut join: Option<String> = None;
     // `--remote wsl+<distro> <linux path>` (the `ferrum .` launcher inside WSL) and
     // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
-    let (remote, rest) = match ferrum::host::launch::take_remote_args(std::env::args().skip(1).collect()) {
+    // `--open-url <ferrum://...>`:
+    // validated strictly; a command line that carries a URL anywhere else is ignored whole.
+    let (open_url, raw) = ferrum::collab::url::take_url_arg(std::env::args().skip(1).collect());
+    let (remote, rest) = match ferrum::host::launch::take_remote_args(raw) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ferrum: {e}");
@@ -88,7 +91,7 @@ fn main() {
             "--no-render" => no_render = true,
             "--windowed" => windowed = true,
             "-n" | "--new-window" => new_window = true,
-            "--join" => join = Some(args.next().unwrap_or_else(|| usage())),
+            "--join" => join = ferrum::collab::url::join_value(args.next().unwrap_or_else(|| usage()), std::io::stdin()),
             "-h" | "--help" => usage(),
             "--" => paths.extend(args.by_ref()),
             _ => paths.push(a),
@@ -121,6 +124,7 @@ fn main() {
             test_mode: opts.script.is_some(),
             remote: remote.clone(),
             join: join.clone(),
+            open_url: open_url.clone(),
             unattended: true,
             model: None,
         };
@@ -153,11 +157,12 @@ fn main() {
         paths,
         headless: false,
         size: None,
-        restore_last: !windowed_script && !new_window && join.is_none(),
+        restore_last: !windowed_script && !new_window && join.is_none() && open_url.is_none(),
         // Test-only commands exist only in scripted test mode.
         test_mode: windowed_script,
         remote,
         join,
+        open_url,
         // A windowed script or a timed exit is not a user at a window (crash recovery).
         unattended: windowed_script || std::env::var_os("FERRUM_EXIT_AFTER").is_some(),
         model: None,

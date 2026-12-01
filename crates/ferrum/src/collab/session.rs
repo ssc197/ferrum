@@ -52,6 +52,8 @@ const MAX_DOCS_PER_GUEST: usize = 64;
 const MAX_OUTBOX: u64 = 32 << 20;
 /// Integration of guests' messages per UI turn.
 const TURN_BUDGET: Duration = Duration::from_millis(4);
+/// A guest's Focus Participants requests acted on at most this often.
+const FOCUS_EVERY: Duration = Duration::from_secs(5);
 pub const TOAST_JOIN: &str = "collab.join";
 pub const TOAST_STARTED: &str = "collab.started";
 
@@ -109,6 +111,8 @@ pub struct Guest {
     final_end: bool,
     /// The last "tried to open an excluded file" notice (at most one a minute).
     excluded_notice: Option<Instant>,
+    /// Its last Focus Participants request that was acted on.
+    focus_at: Option<Instant>,
 }
 
 /// About what a message costs in the outbox (exact for ops and snapshot data).
@@ -816,12 +820,26 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
     h.pending.retain(|p| Some(p.ticket) != a.ticket);
     let cfg = GatewayConfig { jail: h.jail.clone(), resolve: Arc::new(PlatformResolve), version: env!("CARGO_PKG_VERSION").into(), max_channels: MAX_CHANNELS, relay: h.relay.clone() };
     let name = ferrum_collab::presence::sanitize_name(&a.name, 64);
+    // A resume admits only a participant the host keeps as departed (its name, colour and
+    // role come from there); anything else would take the session's default role and the
+    // request's name without an approval. Its token is revoked.
+    if a.resumed && !h.departed.contains_key(&a.participant) {
+        log::warn!("collab: participant {} presented a token it may not resume with", a.participant);
+        if let Some(l) = &h.listener {
+            l.participant_left(a.participant, false);
+            l.revoke_resume(a.participant);
+        }
+        return;
+    }
     let gw = match Gateway::start(a.reader, a.writer, cfg, waker) {
         Ok(g) => Arc::new(g),
         Err(e) => {
             log::error!("collab: cannot serve participant {}: {e}", a.participant);
             if let Some(l) = &h.listener {
                 l.participant_left(a.participant, false);
+                if !a.resumed {
+                    l.revoke_resume(a.participant);
+                }
             }
             return;
         }
@@ -866,6 +884,7 @@ fn admitted(wb: &mut Workbench, a: ferrum_collab::net::listener::Admitted) {
             left: false,
             final_end: false,
             excluded_notice: None,
+            focus_at: None,
         },
     );
     for sd in &mut h.docs {
@@ -893,7 +912,16 @@ fn session_message(wb: &mut Workbench, cx: &mut Cx, id: u8, m: Msg) {
             }
         }
         // Focus Participants of a guest.
-        Msg::FocusRequest(_) => super::follow::focus_requested_by_guest(wb, cx, id),
+        // At most one every FOCUS_EVERY per guest (a guest repeating it took
+        // the host's view over Stop and fanned out to every other guest).
+        Msg::FocusRequest(_) => {
+            let Some(g) = wb.collab.host.as_mut().and_then(|h| h.guests.get_mut(&id)) else { return };
+            if g.focus_at.is_some_and(|t| t.elapsed() < FOCUS_EVERY) {
+                return;
+            }
+            g.focus_at = Some(Instant::now());
+            super::follow::focus_requested_by_guest(wb, cx, id)
+        }
         other => strike(wb, id, other.name()),
     }
 }
@@ -1288,12 +1316,16 @@ fn guest_gone(wb: &mut Workbench, id: u8, why: &str) {
     let Some(g) = h.guests.remove(&id) else { return };
     h.saves.retain(|s| s.1 != id);
     let _ = g.out.send(Out::Close);
+    // A broken connection may come back with its resume token: its subscriptions
+    // stay, detached; a leave, a removal or a protocol error ends them. A guest that left
+    // comes back only with a new approval (its token is revoked).
+    let may_rejoin = !g.left && !g.final_end;
     if let Some(l) = &h.listener {
         l.participant_left(id, g.final_end);
+        if g.left && !g.final_end {
+            l.revoke_resume(id);
+        }
     }
-    // A broken connection may come back with its resume token: its subscriptions
-    // stay, detached; a leave, a removal or a protocol error ends them.
-    let may_rejoin = !g.left && !g.final_end;
     if may_rejoin {
         h.departed.insert(id, Departed { id, name: g.name.clone(), color: g.color, read_only: g.read_only, at: Instant::now() });
     }

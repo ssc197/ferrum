@@ -42,8 +42,10 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category(CAT),
     );
+    // The button of "ssh needs you to sign in" for a destination a link named.
+    r.register(Command::new("ferrum.collab.sshSignIn", "Sign In through SSH", |wb, cx, _| guest::confirm_sign_in(wb, cx)).category(CAT).hidden());
     r.register(
-        Command::new("ferrum.collab.copyLink", "Invite Others (Copy Link)", |wb, cx, _| {
+        Command::new("ferrum.collab.copyLink","Invite Others (Copy Link)", |wb, cx, _| {
             let Some(h) = wb.collab.host.as_ref() else {
                 return wb.notify(Level::Info, "Start a collaboration session first.");
             };
@@ -243,7 +245,13 @@ pub fn read_marks() -> Value {
 
 /// then, the first time, the name.
 fn prompt_join(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx) {
-    let clip = cx.clipboard_get().filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
+    prompt_join_with(wb, cx, None)
+}
+
+/// The join prompt prefilled with `link`, else
+/// with the clipboard's link. Nothing connects before the user presses Enter.
+pub fn prompt_join_with(wb: &mut Workbench, cx: &mut ferrum_gfx::Cx, link: Option<String>) {
+    let clip = link.or_else(|| cx.clipboard_get()).filter(|c| ferrum_collab::invite::Invite::parse(c).is_ok()).unwrap_or_default();
     quick_input::open_prompt(wb, "Enter the collaboration session link", &clip, None, |wb, cx, link| {
         if ferrum_collab::invite::Invite::parse(&link).is_err() {
             wb.notify(Level::Error, "This is not a collaboration session link.");

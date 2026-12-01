@@ -1343,7 +1343,8 @@ impl Workbench {
         let quick = self.quick.as_ref().map(|q| {
             json!({
                 "mode": q.mode.name(),
-                "text": q.text(),
+                // An invite link in the box (the join prompt) is a secret.
+                "text": if q.text().contains("ferrum://") && q.text().contains("k=") { "<redacted>".to_string() } else { q.text().to_string() },
                 "message": q.message,
                 "items": q.items.iter().take(30).map(|i| i.label.clone()).collect::<Vec<_>>(),
                 "ids": q.items.iter().take(30).map(|i| i.id.clone()).collect::<Vec<_>>(),
