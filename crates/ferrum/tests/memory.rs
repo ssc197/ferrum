@@ -44,6 +44,11 @@ fn measure(name: &str, folder: &Path, turns: Value, script: &str) -> Value {
         pr["threads"],
         st["agent"]["snapshots"]
     );
+    let mut names = std::collections::BTreeMap::<String, usize>::new();
+    for n in pr["threadNames"].as_array().into_iter().flatten() {
+        *names.entry(n.as_str().unwrap_or("").to_string()).or_default() += 1;
+    }
+    eprintln!("MEM   threads {names:?}");
     pr
 }
 
