@@ -525,7 +525,8 @@ workbench.test.journalFlush core
 workbench.test.leftover core
 workbench.test.minimapBudget core
 workbench.test.notify core
-workbench.test.open remote
+workbench.test.open core
+workbench.test.openRecent core
 workbench.test.remote.cont remote
 workbench.test.remote.kill remote
 workbench.test.remote.stop remote

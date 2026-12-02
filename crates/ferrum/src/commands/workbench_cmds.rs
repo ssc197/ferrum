@@ -463,7 +463,8 @@ pub fn register(r: &mut CommandRegistry) {
     // The secondary side bar's layout commands: core (Agents only adds the chat view).
     r.register(
         Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
-            if wb.mode == crate::agent_mode::WindowMode::Agent {
+            // (Nothing to show while the bar has no view: Agents off.)
+            if wb.mode == crate::agent_mode::WindowMode::Agent || wb.aux.views.is_empty() {
                 return;
             }
             wb.aux.visible = !wb.aux.visible;
@@ -478,7 +479,11 @@ pub fn register(r: &mut CommandRegistry) {
         })
         .category("View"),
     );
-    r.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
+    r.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| {
+        if !wb.aux.views.is_empty() {
+            wb.focus_aux(cx);
+        }
+    }).category("View"));
     // The Problems panel is the language servers' (it is registered by `lsp::install`): the
     // command goes with it, so with Language servers off it is not offered.
     r.begin_feature(crate::features::Feature::LanguageServers);

@@ -304,8 +304,6 @@ impl Workbench {
         cx.set_title(&t);
     }
 
-    /// Switch the window to another host (through the unsaved-changes prompt): connect to a
-    /// WSL distribution, reopen a folder there, or go back to the local host.
     /// Remote development is off and `target` is a remote host: nothing may start (no thread, no
     /// socket, no child). A collaboration guest window is a Collaboration matter and not refused.
     fn remote_refused(&self, target: &crate::host::ui::HostTarget) -> bool {
@@ -318,6 +316,8 @@ impl Workbench {
         refused
     }
 
+    /// Switch the window to another host (through the unsaved-changes prompt): connect to a
+    /// WSL distribution, reopen a folder there, or go back to the local host.
     pub fn switch_host(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
         if self.remote_refused(&target) {
             return;

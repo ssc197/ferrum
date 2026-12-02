@@ -1059,6 +1059,27 @@ impl Workbench {
             })
             .test_only(),
         );
+        // Scripted tests only: open a host path (`{"path": "/linux/path", "line": n}`). Core: it
+        // works whatever feature is off.
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.open", "Open Host File (test)", |wb, cx, a| {
+                if let Some(p) = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p)) {
+                    let goto = a.get("line").and_then(Value::as_u64).map(|l| (l as u32, 1));
+                    wb.open_host_file(cx, &p, crate::workbench::OpenOptions { goto, ..Default::default() });
+                }
+            })
+            .test_only(),
+        );
+        // Scripted tests only: Open Recent's handler given an id directly (`{"id": "<recent id>"}`),
+        // to reach `switch_host` with a target that got past every filter.
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.openRecent", "Open Recent by Id (test)", |wb, cx, a| {
+                if let Some(id) = a.get("id").and_then(Value::as_str) {
+                    crate::commands::workbench_cmds::open_recent(wb, cx, id);
+                }
+            })
+            .test_only(),
+        );
         // Scripted tests only: `{"id", "text", "command"}` puts an item in the status bar.
         self.commands.register(
             crate::commands::Command::new("workbench.test.statusItem", "Status Item (test)", |wb, _, a| {

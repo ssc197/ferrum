@@ -580,3 +580,19 @@ fn day_groups_at_midnight_and_the_seven_day_edge_with_a_fixed_clock() {
     // seen the evening before, the 6-day chat is 5 days back and the 7-day one 6: both in the week
     assert_eq!(before[1], ("Last 7 days".to_string(), vec!["Six days back".to_string(), "Seven days back".to_string()]), "{before:?}");
 }
+
+#[test]
+fn chats_of_remote_projects_are_not_listed_with_remote_off() {
+    let run = |settings: Value| {
+        let e = env_with(true, "generic", json!([]), settings);
+        claude_on_path(&e, json!({"turns": [[{"pwd": true}, {"text": "Resumed reply"}]]}));
+        fixture(&e);
+        let s = format!("wait-for 15000 /agent/history/restored/id == \"{A}\"\n{SETTLE}{}", dump(&e, "day.json"));
+        ok(&e, &s, &[&p(&e.ws)]);
+        state(&e, "day.json")
+    };
+    let on = run(json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    assert_eq!(titles(section(&on, "Last 7 days")), ["Remote work", "Rename the module"], "control");
+    let off = run(json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.remote": false}));
+    assert_eq!(titles(section(&off, "Last 7 days")), ["Rename the module"], "{}", nav(&off));
+}

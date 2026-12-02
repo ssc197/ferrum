@@ -251,8 +251,15 @@ fn secondary_side_bar_is_core_layout_with_agents_off() {
     let st = run_ok(&off("agents"), &[("ui-state.json", ui)], "settle\ntry-cmd workbench.action.toggleAuxiliaryBar\ntry-cmd workbench.action.focusAuxiliaryBar\nsettle");
     assert!(!ids(&st["titleBar"]["controls"]).contains(&"auxiliaryBar".to_string()), "{}", st["titleBar"]["controls"]);
     assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "the commands exist: {}", st["toasts"]);
+    assert_eq!(st["auxVisible"], false, "the commands do nothing while the bar has no view");
     let st = run_ok(&off("agents"), &[("ui-state.json", ui)], "settle");
     assert_eq!(st["auxVisible"], false, "a saved visible state does not show an empty bar");
+    // the default key does not open an empty bar or move the focus into it
+    let st = run_ok(&off("agents"), &[], "settle\nadvance 500\nkey ctrl+alt+b\nsettle");
+    assert_eq!(st["auxVisible"], false);
+    assert_ne!(st["focus"], "aux");
+    let st = run_ok("{}", &[], "settle\nadvance 500\nkey ctrl+alt+b\nsettle");
+    assert_eq!(st["auxVisible"], true, "control: with Agents on the key opens the bar");
 }
 
 fn remote_run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> Value {
@@ -295,10 +302,6 @@ fn remote_off_refuses_every_caller_of_switch_host() {
     // the Open Recent picker
     let st = remote_run(&off("remote"), &[("state.json", state)], "settle\ncmd workbench.action.openRecent\nsettle", &[]);
     assert!(st["quickInput"]["items"].as_array().unwrap().is_empty(), "{}", st["quickInput"]);
-    // a collab guest link and open-url are dropped with Collaboration off
-    let st = remote_run(&off("collaboration"), &[], "settle", &["--join", "ferrum://join?x=1"]);
-    assert_eq!(st["remote"]["host"], "local");
-    assert_no_remote(&st);
 }
 
 #[test]
@@ -310,19 +313,43 @@ fn welcome_page_has_no_agent_card_with_agents_off() {
     assert!(st["welcome"]["agents"].as_array().unwrap().is_empty());
 }
 
+const KB: &str = r#"[{"key": "ctrl+alt+k", "command": "ferrum.collab.copyLink"},
+                        {"key": "ctrl+alt+u ctrl+alt+i", "command": "ferrum.collab.copyLink"}]"#;
+const HINT: &str = "Start a collaboration session first.";
+
+fn has_hint(st: &Value) -> bool {
+    st["toasts"].to_string().contains(HINT)
+}
+
 #[test]
-fn keys_of_a_disabled_command_do_nothing_in_the_terminal_quick_input_and_as_chord_prefix() {
-    let kb = r#"[{"key": "ctrl+alt+k", "command": "ferrum.collab.start"},
-                 {"key": "ctrl+alt+u ctrl+alt+i", "command": "ferrum.collab.start"}]"#;
-    let s = off("collaboration");
-    // a chord whose command is off is not a pending prefix
-    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\nkey ctrl+alt+u\nsettle\nassert-state /chord \"\"");
+fn a_chord_whose_command_is_off_is_not_a_pending_prefix() {
+    let body = "settle\nadvance 500\nkey ctrl+alt+u\nsettle";
+    let on = run_ok("{}", &[("keybindings.json", KB)], &format!("{body}\nassert-state /chord \"Ctrl+Alt+U\"\nkey ctrl+alt+i\nsettle"));
+    assert!(has_hint(&on), "control: the chord runs the command: {}", on["toasts"]);
+    let st = run_ok(&off("collaboration"), &[("keybindings.json", KB)], &format!("{body}\nassert-state /chord \"\""));
     assert_eq!(st["toasts"].as_array().unwrap().len(), 0);
-    // while the quick input is open
-    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\ncmd workbench.action.showCommands\nkey ctrl+alt+k\nsettle");
+}
+
+#[test]
+fn a_key_of_a_disabled_command_does_nothing_while_the_quick_input_is_open() {
+    let body = "settle\nadvance 500\ncmd workbench.action.showCommands\nadvance 500\nkey ctrl+alt+k\nsettle";
+    let on = run_ok("{}", &[("keybindings.json", KB)], body);
+    assert!(has_hint(&on), "control: {}", on["toasts"]);
+    let st = run_ok(&off("collaboration"), &[("keybindings.json", KB)], body);
     assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "{}", st["toasts"]);
-    // with the terminal focused
-    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\ncmd workbench.action.terminal.toggleTerminal\nkey ctrl+alt+k\nsettle");
+}
+
+/// With the terminal focused the shell owns every chord but the skip-shell commands, and
+/// Problems (ctrl+shift+m) is one of them: it is the Language servers' command.
+#[cfg(unix)]
+#[test]
+fn a_key_of_a_disabled_command_does_nothing_in_the_terminal() {
+    let bash = r#""terminal.integrated.shell.linux": "/bin/bash", "terminal.integrated.shellArgs.linux": ["--norc", "--noprofile"]"#;
+    let body = "settle\nadvance 500\nkey ctrl+`\nwait-term 20000 $\nadvance 500\nkey ctrl+shift+m\nsettle";
+    let on = run_ok(&format!("{{{bash}}}"), &[], body);
+    assert_eq!(on["panelActive"], "workbench.panel.markers", "control: the chord reaches the workbench");
+    let st = run_ok(&format!("{{{bash}, \"ferrum.features.languageServers\": false}}"), &[], body);
+    assert_eq!(st["panelActive"], "terminal", "{}", st["panelActive"]);
     assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "{}", st["toasts"]);
 }
 
@@ -427,6 +454,56 @@ fn everything_off_keeps_every_core_command() {
     let core: Vec<&str> = pinned.lines().filter(|l| l.ends_with(" core")).collect();
     let missing: Vec<&&str> = core.iter().filter(|l| !got.contains(**l)).collect();
     assert!(missing.is_empty(), "core commands missing with every feature off: {missing:#?}");
-    let leaked: Vec<&String> = got.iter().filter(|l| !l.ends_with(" core") && !l.ends_with(" collaboration")).collect();
+    let leaked: Vec<&String> = got.iter().filter(|l| !l.ends_with(" core")).collect();
     assert!(leaked.is_empty(), "feature commands installed while off: {leaked:#?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_join_link_is_dropped_with_collaboration_off() {
+    let bad = "ferrum://join?x=1";
+    let on = remote_run("{}", &[], "settle", &["--join", bad]);
+    let shown = on["toasts"].to_string() + &on["notifications"].to_string();
+    assert!(shown.to_lowercase().contains("link"), "control: the link is looked at and refused: {shown}");
+    let st = remote_run(&off("collaboration"), &[], "settle", &["--join", bad]);
+    let shown = st["toasts"].to_string() + &st["notifications"].to_string();
+    assert!(!shown.to_lowercase().contains("link"), "no notification: {shown}");
+    let names = st["process"]["threadNames"].to_string().to_lowercase();
+    assert!(!names.contains("collab"), "{names}");
+    assert_no_remote(&st);
+}
+
+/// The guard in `switch_host` itself: a remote target that got past every filter (Open Recent's
+/// handler given a remote id directly) starts nothing with Remote off.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_switch_host_guard_stops_a_remote_target_that_got_past_the_filters() {
+    let (_d, ws, _a, _b) = two_files();
+    let id = format!("\\u0000test+Ubuntu:{}", ws.display());
+    let body = format!("settle\ncmd workbench.test.openRecent {{\"id\": \"{id}\"}}\nsettle\nwait 500");
+    let st = remote_run(&off("remote"), &[], &body, &[]);
+    assert_no_remote(&st);
+    let on = remote_run("{}", &[], &format!("settle\ncmd workbench.test.openRecent {{\"id\": \"{id}\"}}\nwait-state /remote/state \"connected\""), &[]);
+    assert_eq!(on["remote"]["host"], "remote", "control: with Remote on the same call connects");
+}
+
+#[test]
+fn a_server_download_is_refused_with_remote_off() {
+    let st = run_ok(&off("remote"), &[], r#"settle
+try-cmd ferrum.components.install {"id": "server-x86_64"}
+settle"#);
+    let shown = st["toasts"].to_string();
+    assert!(shown.contains("Remote development is turned off"), "{shown}");
+    assert!(st["components"].to_string().find("\"downloading\":true").is_none(), "{}", st["components"]);
+    let on = run_ok("{}", &[], "settle\ntry-cmd ferrum.components.install {\"id\": \"server-x86_64\"}\nsettle");
+    assert!(!on["toasts"].to_string().contains("Remote development is turned off"), "control: {}", on["toasts"]);
+}
+
+#[test]
+fn workbench_test_open_is_a_core_test_command() {
+    let (_d, ws, a, _b) = two_files();
+    let body = format!("settle\ncmd workbench.test.open {{\"path\": \"{a}\"}}\nsettle");
+    let st = run_ok(&off("remote"), &[], &body);
+    let _ = ws;
+    assert_eq!(st["active"]["title"], "a.txt");
 }

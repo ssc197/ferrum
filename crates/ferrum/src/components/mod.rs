@@ -247,6 +247,10 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
 }
 
 fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String> {
+    // The remote server is Remote development's: nothing of it is downloaded while it is off.
+    if id.starts_with("server-") && !wb.features.on(crate::features::Feature::Remote) {
+        return Err("Remote development is turned off. Nothing was downloaded.".to_string());
+    }
     let Some(e) = entry(id) else {
         return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };

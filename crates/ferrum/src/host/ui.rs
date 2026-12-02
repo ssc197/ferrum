@@ -455,15 +455,6 @@ pub fn register(wb: &mut Workbench) {
             }
         })
         .test_only(),
-    );    // Scripted tests: open a host path (`{"path": "/linux/path", "line": n}`).
-    r.register(
-        Command::new("workbench.test.open", "Open Host File (test)", |wb, cx, a| {
-            if let Some(p) = a.get("path").and_then(Value::as_str).and_then(|p| wb.host_path_arg(p)) {
-                let goto = a.get("line").and_then(Value::as_u64).map(|l| (l as u32, 1));
-                wb.open_host_file(cx, &p, crate::workbench::OpenOptions { goto, ..Default::default() });
-            }
-        })
-        .test_only(),
     );
     // Scripted tests: stall / resume the server (SIGSTOP / SIGCONT of the direct child) and
     // shorten the request deadline (`{"ms": n}`), to test that typing never waits for it.

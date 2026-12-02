@@ -281,6 +281,10 @@ pub(crate) fn is_scratch_key(key: &str, root: Option<&Path>) -> bool {
 /// container's user, a resolved distribution), else the authority the label names.
 pub(crate) fn remote_target(wb: &Workbench, key: &str) -> Option<(crate::host::Authority, ferrum_remote::RemotePath)> {
     use crate::host::Authority;
+    // Remote development off: a remote project cannot be opened from here.
+    if !wb.features.on(crate::features::Feature::Remote) {
+        return None;
+    }
     let (Some(label), path) = split_key(key) else { return None };
     let rp = ferrum_remote::RemotePath::parse(path).ok().filter(ferrum_remote::RemotePath::is_absolute)?;
     for k in &wb.store.state.recent_remote_folders {
@@ -324,12 +328,15 @@ fn rebuild(wb: &mut Workbench) {
         return;
     }
     let scratch_root = super::scratch::root().ok();
+    let remote_on = wb.features.on(crate::features::Feature::Remote);
     let ix = crate::agent::history::index(wb);
     let hidden_projects = ix.hidden_projects.clone();
     let mut rows: Vec<Row> = ix
         .entries
         .iter()
         .filter(|e| (e.created_ms > 0 || e.updated_ms > 0) && !hidden_projects.contains(&e.folder))
+        // Remote development off: chats of remote projects are not listed (as the project rows).
+        .filter(|e| remote_on || local_path(&e.folder).is_some())
         .map(|e| Row {
             folder: e.folder.clone(),
             agent: e.agent.clone(),
@@ -1371,6 +1378,10 @@ fn switch_now(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
                     crate::agent::new_chat(wb, cx);
                 }
             }
+        }
+        Target::Remote(..) if !wb.features.on(crate::features::Feature::Remote) => {
+            // (Nothing is left pending for a switch that cannot happen.)
+            wb.notify(crate::notify::Level::Info, "Remote development is turned off.");
         }
         Target::Remote(a, rp, key) => {
             // the connection opens the folder later: the chat follows in `opened`
