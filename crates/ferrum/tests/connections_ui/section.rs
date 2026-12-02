@@ -248,3 +248,16 @@ fn a_long_description_is_cut_not_overlapping() {
     let clip_right = d["clip"][0].as_f64().unwrap() + d["clip"][2].as_f64().unwrap();
     assert!(clip_right <= badge, "the text ends at {clip_right}, before the badge at {badge}");
 }
+
+#[test]
+fn the_shown_section_costs_zero_wakes_while_idle() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!("{SHOWN}{PAINTED}settle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["wakes"], b["wakes"], "the shown section woke the UI");
+    assert_eq!(a["redraws"], b["redraws"]);
+    assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
+}
