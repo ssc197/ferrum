@@ -484,7 +484,7 @@ fn claude_refused_mode_switch_changes_nothing() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     let bin = e.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(sibling_bin("fake_claude"), bin.join("claude")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-claude"), bin.join("claude")).unwrap();
     let script = e.root.join("claude.json");
     std::fs::write(&script, json!({"set_mode": "error", "turns": [[{"text": "one"}], [{"text": "two"}]]}).to_string()).unwrap();
     let log = e.root.join("claude.log");
