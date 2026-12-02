@@ -132,7 +132,7 @@ fn the_150_row_file_previews_with_counts_and_masked_cells() {
     assert_eq!(d[0]["text"], "catalog00 / stage", "{}", d[0]);
     assert_eq!(d[0]["tag"], "New");
     assert_eq!(d[1]["text"], format!("public_key \u{2022}\u{2022}\u{2022} ({}) \u{b7} secret_key \u{2022}\u{2022}\u{2022} ({})", "pk-zq7canary-00-stage-0001".len(), "sk-zq7canary-00-stage-secret-0001".len()));
-    assert_eq!(a["connections"]["import"], json!({"stage": "preview", "template": "catalogs", "format": "csv", "summary": {"total": 150, "new": 150, "replace": 0, "unchanged": 0, "errors": 0}, "rows": 150, "last": null}));
+    assert_eq!(a["connections"]["import"], json!({"stage": "preview", "template": "catalogs", "format": "csv", "summary": {"total": 150, "new": 150, "replace": 0, "unchanged": 0, "errors": 0}, "rows": 150, "discarded": 0, "last": null}));
 }
 
 #[test]
@@ -744,7 +744,9 @@ fn forget_all_keys_asks_and_then_every_row_has_no_keys() {
 }
 
 /// A vault locked under the preview: Import asks for the passphrase; Escape there ends the
-/// import (nothing stays applying, nothing is written).
+/// import (nothing stays applying, nothing is written). Not on Windows: its key-store vault
+/// asks nothing.
+#[cfg(not(windows))]
 #[test]
 fn a_cancelled_unlock_on_import_ends_the_import() {
     let e = setup();
@@ -760,9 +762,61 @@ fn a_cancelled_unlock_on_import_ends_the_import() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
+    assert_eq!(a["connections"]["import"]["discarded"], 1, "ImportDiscard once");
     assert_eq!(a["connections"]["import"]["last"], Value::Null);
     assert_eq!(a["connections"]["counts"]["instances"], 0);
     assert_eq!(a["quickInput"], Value::Null);
+}
+
+/// The same after a wrong passphrase: the retry's prompt ends the import on Escape too.
+#[cfg(not(windows))]
+#[test]
+fn a_wrong_passphrase_then_escape_ends_the_import() {
+    let e = setup();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!(
+        "{}{}{}wait-for 15000 /connections/vault/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\ntext not the passphrase at all\nkey enter\n\
+         wait-for 15000 /quickInput/message == \"That passphrase does not open the vault. Try again.\"\n{}key escape\nwait 500\n{}",
+        from_file(&p),
+        continue_to_preview(),
+        cmd("connections.lockVault", json!({})),
+        dump(&e, "retry.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "retry.json")["connections"]["import"]["stage"], "applying", "waiting for the vault");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
+    assert_eq!(a["connections"]["import"]["discarded"], 1, "ImportDiscard once");
+    assert_eq!(a["connections"]["import"]["last"], Value::Null);
+    assert_eq!(a["connections"]["counts"]["instances"], 0);
+    assert_eq!(a["notifications"], json!(["The vault is locked."]));
+}
+
+/// No vault and no keyring: Import Keys asks to set a passphrase first; once set, the import
+/// goes on and applies.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_keyring_the_passphrase_is_set_and_the_import_applies() {
+    let e = setup();
+    std::fs::remove_file(conn_dir(&e).join("vault.bin")).unwrap();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!(
+        "{SHOWN}{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n\
+         wait-for 5000 /connections/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /connections/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\n\
+         {}{IMPORT}{IMPORTED}{}",
+        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": p.display().to_string()})),
+        continue_to_preview(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["vault"]["state"], "open");
+    assert_eq!(a["connections"]["counts"]["instances"], 150);
+    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(a["connections"]["import"]["discarded"], 0);
 }
 
 /// Test first while another test run goes: the import is not applied, and says so.

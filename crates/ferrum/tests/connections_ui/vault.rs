@@ -405,7 +405,7 @@ fn no_dump_of_these_flows_holds_the_passphrase() {
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             let u = &v["connections"]["unlock"];
             let keys: Vec<&String> = u.as_object().expect("/connections/unlock").keys().collect();
-            assert_eq!(keys, ["asking", "banner", "testOk"], "{}: only these keys", p.display());
+            assert_eq!(keys, ["asking", "banner", "testAborted", "testOk"], "{}: only these keys", p.display());
             seen += 1;
         }
     }
@@ -442,6 +442,7 @@ fn an_action_without_a_vault_sets_the_passphrase_then_runs() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["connections"]["unlock"]["testOk"], 1, "the action ran once");
+    assert_eq!(a["connections"]["unlock"]["testAborted"], 0);
     assert_eq!(a["connections"]["vault"]["state"], "open");
     assert_eq!(a["notifications"], serde_json::json!([]));
     assert_eq!(Vault::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
@@ -543,4 +544,54 @@ fn start_new_vault_is_refused_on_an_open_vault_and_without_one() {
     assert!(o["modal"].is_null());
     assert_eq!(o["connections"]["vault"]["state"], "open");
     assert!(conn_dir(&e).join("vault.bin").exists());
+}
+
+/// `with_vault_or`: every way the action never runs aborts it exactly once.
+#[cfg(not(windows))]
+#[test]
+fn a_wrong_passphrase_then_escape_aborts_once() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    let s = format!(
+        "{REFRESH}cmd connections.test.needVault\n{}text not the passphrase at all\nkey enter\nwait-for 15000 /quickInput/message == \"That passphrase does not open the vault. Try again.\"\nkey escape\nwait 500\n{}",
+        asking("unlock"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let u = unlock_of(&e, "a.json");
+    assert_eq!((u["testOk"].as_u64(), u["testAborted"].as_u64()), (Some(0), Some(1)), "{u}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_on_the_set_passphrase_dialog_aborts_once() {
+    let e = env();
+    let s = format!("{REFRESH}cmd connections.test.needVault\nwait-for 5000 /modal != null\nadvance 500\nkey escape\nwait 300\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let u = unlock_of(&e, "a.json");
+    assert_eq!((u["testOk"].as_u64(), u["testAborted"].as_u64()), (Some(0), Some(1)), "{u}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn escape_on_a_new_passphrase_prompt_aborts_once() {
+    let e = env();
+    // the first prompt, then (a second action) the repeat prompt
+    let s = format!(
+        "{REFRESH}cmd connections.test.needVault\n{SET_DIALOG_OK}{}key escape\nwait 300\n{}\
+         cmd connections.test.needVault\n{SET_DIALOG_OK}{}text {PASS}\nkey enter\n{}key escape\nwait 300\n{}",
+        asking("set"),
+        dump(&e, "a.json"),
+        asking("set"),
+        asking("repeat"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = unlock_of(&e, "a.json");
+    assert_eq!((a["testOk"].as_u64(), a["testAborted"].as_u64()), (Some(0), Some(1)), "{a}");
+    let b = unlock_of(&e, "b.json");
+    assert_eq!((b["testOk"].as_u64(), b["testAborted"].as_u64()), (Some(0), Some(2)), "{b}");
 }

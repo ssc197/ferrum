@@ -18,7 +18,7 @@
 //! * Also here: Export Templates (No Keys)... and Forget All Keys....
 
 use super::testing::{self, Origin, Scope};
-use super::unlock::with_vault;
+use super::unlock::{with_vault, with_vault_or};
 use super::{fail, send, st};
 use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::{Level, ToastAction};
@@ -71,6 +71,8 @@ pub struct ImportUi {
     pub last: Option<LastImport>,
     /// Counts the flows and parses started: an answer to an older one is discarded.
     generation: u64,
+    /// `ImportDiscard`s sent (`/connections/import/discarded`: each import's is sent once).
+    pub discarded: u64,
     /// A Move File to Trash in progress: its thread's answer (the notification's text).
     trash: Option<Receiver<(Level, String)>>,
 }
@@ -155,6 +157,7 @@ pub fn discard(wb: &mut Workbench) {
     let u = ui(wb);
     u.stage = Stage::Source;
     let Some(p) = u.preview.take() else { return };
+    u.discarded += 1;
     send(wb, Command::ImportDiscard { import: p.import }, |wb, _cx, r| {
         if let Err(f) = r {
             fail(wb, &f);
@@ -569,15 +572,15 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     let u = ui(wb);
     let Some(p) = u.preview.take() else { return };
     let import = p.import;
-    let ran = Rc::new(Cell::new(false));
-    let mark = ran.clone();
+    // every way the vault does not become usable (a prompt cancelled, also after a wrong
+    // passphrase; Set Passphrase cancelled; a failed vault): the import ends
+    let abort = move |wb: &mut Workbench| discard_import(wb, import);
     if !(u.test_first.get() && p.can_test) {
         u.stage = Stage::Applying;
-        with_vault(wb, cx, move |wb, _cx| {
-            mark.set(true);
+        let then = move |wb: &mut Workbench, _cx: &mut Cx| {
             send(wb, Command::ImportApply { import, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
-        });
-        return unless_unlocked(wb, import, &ran);
+        };
+        return with_vault_or(wb, cx, then, abort);
     }
     // no prompt for the vault when the tests cannot run anyway
     if testing::running(wb) {
@@ -586,33 +589,11 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     ui(wb).stage = Stage::Testing;
     let refs: Vec<Reference> = p.rows.iter().filter(|r| matches!(r.status, Status::New | Status::Replaces)).filter_map(|r| r.reference.clone()).collect();
     let scope = Scope { refs, what: p.template.clone() };
-    with_vault(wb, cx, move |wb, cx| {
-        mark.set(true);
+    let then = move |wb: &mut Workbench, cx: &mut Cx| {
         // `then` gets every way it does not start: a run in progress, the service stopped
         testing::start_run(wb, cx, scope, Origin::Import { import, then: Box::new(move |wb, cx, r| applied(wb, cx, import, r)) });
-    });
-    unless_unlocked(wb, import, &ran);
-}
-
-/// After `with_vault` in [`apply`]: when it did not run its step (the vault prompt is up, or
-/// the vault cannot be opened), the import must not stay applying. A prompt cancelled (or
-/// replaced) ends the import; no prompt means it never will run: it ends now.
-fn unless_unlocked(wb: &mut Workbench, import: u64, ran: &Rc<Cell<bool>>) {
-    if ran.get() || st(wb).snap.is_none() {
-        return;
-    }
-    if st(wb).unlock.asking.is_none() {
-        return discard_import(wb, import);
-    }
-    if let Some(q) = wb.quick.as_mut() {
-        let before = q.hooks.on_cancel.take();
-        q.hooks.on_cancel = Some(Rc::new(move |wb: &mut Workbench| {
-            if let Some(h) = &before {
-                h(wb);
-            }
-            discard_import(wb, import);
-        }));
-    }
+    };
+    with_vault_or(wb, cx, then, abort);
 }
 
 /// A test-first Import while another test run goes: not applied, and said so.
@@ -623,7 +604,9 @@ fn busy(wb: &mut Workbench, import: u64) {
 
 /// Drop an import that was handed to `ImportApply` (its preview is gone already).
 fn discard_import(wb: &mut Workbench, import: u64) {
-    ui(wb).stage = Stage::Source;
+    let u = ui(wb);
+    u.stage = Stage::Source;
+    u.discarded += 1;
     send(wb, Command::ImportDiscard { import }, |wb, _cx, r| {
         if let Err(f) = r {
             fail(wb, &f);
@@ -844,6 +827,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "format": p.map(|p| format_name(p.format)),
         "summary": p.map(|p| json!({"total": p.summary.total, "new": p.summary.new, "replace": p.summary.replace, "unchanged": p.summary.unchanged, "errors": p.summary.errors})),
         "rows": p.map_or(0, |p| p.rows.len()),
+        "discarded": u.discarded,
         "last": u.last.as_ref().map(|l| json!({"imported": l.imported, "failedTests": l.failed_tests, "vaultWrites": l.vault_writes, "path": l.path.as_ref().map(|p| p.display().to_string())})),
     })
 }
