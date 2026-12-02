@@ -91,3 +91,13 @@ fn cache_names() {
     assert!(!is_cache_name("src") && !is_cache_name("Target"));
     assert_eq!(CACHE_DIR_NAMES.len(), 23);
 }
+
+#[cfg(unix)]
+#[test]
+fn worktree_paths_are_lossless() {
+    use std::os::unix::ffi::OsStrExt;
+    let nul = b"worktree /r/caf\xe9\0HEAD aaa1\0branch refs/heads/main\0\0";
+    assert_eq!(parse_list(nul, true)[0].path.as_os_str().as_bytes(), b"/r/caf\xe9");
+    let quoted = b"worktree \"/r/caf\\351\"\nHEAD aaa1\nbranch refs/heads/main\n\n";
+    assert_eq!(parse_list(quoted, false)[0].path.as_os_str().as_bytes(), b"/r/caf\xe9");
+}
