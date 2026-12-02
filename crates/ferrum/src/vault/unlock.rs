@@ -1,4 +1,4 @@
-//! The vault prompts (set, unlock, change the passphrase, start a new vault) and their
+//! The vault prompts (set, unlock, change the passphrase, start over) and their
 //! state; dumped as `/vault/unlock`.
 //!
 //! * [`with_vault`] is the one way an action that needs an open vault waits for it: at once

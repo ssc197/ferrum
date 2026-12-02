@@ -351,7 +351,7 @@ fn no_dump_of_these_flows_holds_the_passphrase() {
         d(&mut s);
     } else {
         // set (the first value held while the second is typed), lock, unlock (wrong, then
-        // right), change (old, new, again), needVault
+        // right), change (old, new, again), needOpen
         s.push_str(REFRESH);
         s.push_str("cmd vault.setPassphrase\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n");
         s.push_str(&asking("set"));
