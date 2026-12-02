@@ -31,8 +31,10 @@ use crate::engine::{
     AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, RateSpec, ReadPolicy, Response,
     SharedSecrets, Target,
 };
+use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
 use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
-use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest};
+use crate::log::{CallLog, format_line};
+use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, ConnectionsDir, FOLDERS_FILE, StoreError};
 use crate::vault::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, Vault, VaultError};
@@ -127,7 +129,71 @@ pub enum Command {
     /// After a failed Save and Test: write the kept values (Save Anyway, one vault write,
     /// with the failing `last_test`), or wipe them.
     ResolvePending { pending: u64, save: bool },
+    /// Read a key file (or take its bytes) and preview it against `template`. The bytes
+    /// and the values stay inside the service under the import's id (this command's id)
+    /// until `ImportApply` or `ImportDiscard`; a new parse discards the one before.
+    /// `format`, `mapping` and `env_pattern` default to the detected and proposed ones.
+    ImportParse { template: String, source: ImportSource, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String> },
+    /// Preview the kept import again with another format, mapping or `.env` pattern.
+    ImportRemap { import: u64, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String> },
+    /// Write the import's New and Replaces rows in ONE vault write. The rows are checked
+    /// again against the model as it is now (a row whose template or environment went is
+    /// an error row). With `test_first` each of them is tested first with its new values
+    /// (`TestProgress` with `run` = this command's id; `CancelTests` stops it and nothing
+    /// is written: `Outcome::Tests { cancelled: true, .. }`) and only the passing ones
+    /// are written.
+    ImportApply { import: u64, test_first: bool },
+    /// Drop the import and wipe its values.
+    ImportDiscard { import: u64 },
+    /// Swap back the previous keys of a template, one project of it, or one environment.
+    RestorePrevious { template: String, project: Option<String>, environment: Option<String> },
+    /// Drop the previous keys (same scope as `RestorePrevious`).
+    ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
+    /// Turn a template on or off for a folder (`folders.json`).
+    SetFolder { folder: String, template: String, on: bool },
+    /// The last `last` entries of a template's call log (filtered by project and
+    /// environment), oldest first.
+    ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
+    ClearLog { template: String },
+    /// Write every template and the instances' names (never a key) to `path`.
+    ExportTemplates { path: PathBuf },
+    /// Rename a template: its instances and their keys move with it (one vault write).
+    RenameTemplate { from: String, to: String },
+    /// Copy a template (not its instances) under a new name.
+    DuplicateTemplate { from: String, to: String },
+    /// Rename a project of a template: its instances and their keys move (one vault write).
+    RenameProject { template: String, from: String, to: String },
+    /// Remove every connection key from the vault (one write); every field becomes not set.
+    ForgetAllKeys,
     Shutdown,
+}
+
+/// Where `ImportParse` reads from.
+#[derive(Debug)]
+pub enum ImportSource {
+    /// Read once on the service thread (at most 8 MiB) and closed; never copied to disk.
+    File(PathBuf),
+    Bytes(Source),
+}
+
+/// An import's preview as the app shows it: names and lengths, never a value.
+#[derive(Clone, Debug)]
+pub struct ImportPreview {
+    /// The id for `ImportRemap`, `ImportApply` and `ImportDiscard`.
+    pub import: u64,
+    pub template: String,
+    pub format: Format,
+    /// The header row (CSV / TSV); empty otherwise.
+    pub headers: Vec<String>,
+    /// The column mapping (CSV / TSV).
+    pub mapping: Option<Mapping>,
+    /// The `.env` name pattern; None when none was given and none could be guessed.
+    pub env_pattern: Option<String>,
+    pub rows: Vec<PreviewRow>,
+    pub summary: Summary,
+    /// The template has a test request ("Test new keys first" is offered).
+    pub can_test: bool,
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +264,15 @@ pub enum Outcome {
     /// `SaveInstance` with `test_first`: the test failed and nothing was saved. The service
     /// keeps the instance and its values under `pending` until `ResolvePending`.
     TestFailed { pending: u64, test: LastTest },
+    Preview(Box<ImportPreview>),
+    /// `ImportApply` wrote its rows: `failed_tests` rows were left out because their test
+    /// failed; `vault_writes` is the number of vault writes it took (1, or 0).
+    Imported { report: ApplyReport, failed_tests: usize, vault_writes: u64, path: Option<PathBuf> },
+    /// `RestorePrevious`: the number of fields restored.
+    Restored(usize),
+    /// `ReadLog`: `log::format_line` of each entry, oldest first.
+    Log(Vec<String>),
+    Exported(PathBuf),
 }
 
 #[derive(Debug)]
@@ -472,6 +547,8 @@ struct State {
     /// Per reference: the sequence number of its last change through this service.
     edits: BTreeMap<String, u64>,
     edit_seq: u64,
+    /// The open import (at most one).
+    import: Option<Import>,
 }
 
 impl State {
@@ -501,6 +578,7 @@ impl State {
             out: Vec::new(),
             edits: BTreeMap::new(),
             edit_seq: 0,
+            import: None,
         }
     }
 
@@ -553,6 +631,7 @@ impl State {
                 // Tests would read an empty vault; pending values go with the key.
                 self.cancel_runs();
                 self.wipe_pending();
+                self.drop_import();
                 self.close_vault();
                 done(Ok(()))
             }
@@ -571,9 +650,33 @@ impl State {
                 if let Some(r) = self.runs.get(&run) {
                     r.cancel.store(true, Ordering::SeqCst);
                 }
+                if let Some(t) = self.import.as_ref().and_then(|i| i.test.as_ref()).filter(|t| t.id == run) {
+                    t.cancel.store(true, Ordering::SeqCst);
+                }
                 done(Ok(()))
             }
             Command::ResolvePending { pending, save } => done(self.resolve_pending(pending, save)),
+            Command::ImportParse { template, source, format, mapping, env_pattern } => Some(self.import_parse(id, template, source, format, mapping, env_pattern)),
+            Command::ImportRemap { import, format, mapping, env_pattern } => Some(self.import_remap(import, format, mapping, env_pattern)),
+            Command::ImportApply { import, test_first } => self.import_apply(id, import, test_first).transpose(),
+            Command::ImportDiscard { import } => {
+                if self.import.as_ref().is_some_and(|i| i.id == import) {
+                    self.drop_import();
+                }
+                done(Ok(()))
+            }
+            Command::RestorePrevious { template, project, environment } => {
+                Some(self.restore_previous(&template, project.as_deref(), environment.as_deref()).map(Outcome::Restored))
+            }
+            Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
+            Command::SetFolder { folder, template, on } => done(self.set_folder(&folder, &template, on)),
+            Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
+            Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
+            Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
+            Command::RenameTemplate { from, to } => done(self.rename_template(&from, &to)),
+            Command::DuplicateTemplate { from, to } => done(self.duplicate_template(&from, &to)),
+            Command::RenameProject { template, from, to } => done(self.rename_project(&template, &from, &to)),
+            Command::ForgetAllKeys => done(self.forget_all_keys()),
             Command::Shutdown => done(Ok(())),
         }
     }
@@ -582,6 +685,7 @@ impl State {
     fn shutdown(&mut self) {
         self.cancel_runs();
         self.wipe_pending();
+        self.drop_import();
         self.close_vault();
     }
 
@@ -620,6 +724,9 @@ impl State {
     fn cancel_runs(&mut self) {
         for r in self.runs.values() {
             r.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(t) = self.import.as_ref().and_then(|i| i.test.as_ref()) {
+            t.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -686,6 +793,8 @@ impl State {
             self.pending_tested(result);
         } else if self.runs.contains_key(&run) {
             self.run_tested(run, reference, result);
+        } else if self.import.as_ref().and_then(|i| i.test.as_ref()).is_some_and(|t| t.id == run) {
+            self.import_tested(reference, result);
         }
         if self.emit(before) {
             (self.waker)();
@@ -1297,6 +1406,712 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Import, previous keys, folders, the log, export, rename
+
+const NO_ROWS: &str = "The file has no rows.";
+const TOO_LARGE: &str = "The file is larger than 8 MiB.";
+
+/// An `ImportError` as a sentence. It names lines and fields, never a value.
+fn import_failure(e: ImportError) -> Failure {
+    match e {
+        ImportError::TooLarge => invalid(TOO_LARGE),
+        ImportError::NoHeader => invalid(NO_ROWS),
+        ImportError::UnknownTemplate(t) => fail(FailureCode::Gone, format!("the template '{t}' no longer exists")),
+        ImportError::Vault(e) => fail(FailureCode::Io, e.to_string()),
+        e => invalid(sentence(&e.to_string())),
+    }
+}
+
+/// `the file is not UTF-8 text` → `The file is not UTF-8 text.`
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+fn log_failure(e: std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::InvalidInput => invalid(format!("the log: {e}")),
+        _ => fail(FailureCode::Io, format!("the log: {e}")),
+    }
+}
+
+/// The rows of a source under a format and a mapping (or pattern), and what was used.
+struct Parsed {
+    format: Format,
+    headers: Vec<String>,
+    mapping: Option<Mapping>,
+    env_pattern: Option<String>,
+    rows: Vec<import::Row>,
+}
+
+fn parse_source(t: &Template, src: &Source, name: Option<&str>, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Parsed, Failure> {
+    if src.len() as u64 > MAX_IMPORT {
+        return Err(invalid(TOO_LARGE));
+    }
+    if src.is_empty() {
+        return Err(invalid(NO_ROWS));
+    }
+    let format = format.unwrap_or_else(|| import::detect(name, src));
+    let mut p = Parsed { format, headers: Vec::new(), mapping: None, env_pattern: None, rows: Vec::new() };
+    match format {
+        Format::Csv | Format::Tsv => {
+            let table = import::parse_delimited(src, if format == Format::Tsv { b'\t' } else { b',' }).map_err(import_failure)?;
+            if table.is_empty() {
+                return Err(invalid(NO_ROWS));
+            }
+            let m = mapping.unwrap_or_else(|| import::propose_mapping(t, &table.headers));
+            p.rows = import::rows_from_table(t, &table, &m);
+            p.headers = table.headers.clone();
+            p.mapping = Some(m);
+        }
+        Format::Json => p.rows = import::rows_from_json(t, src).map_err(import_failure)?,
+        Format::Env => {
+            let entries = import::env_entries(src).map_err(import_failure)?;
+            if entries.is_empty() {
+                return Err(invalid(NO_ROWS));
+            }
+            p.env_pattern = env_pattern.or_else(|| {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                import::propose_env_pattern(t, &names)
+            });
+            if let Some(pat) = &p.env_pattern {
+                p.rows = import::rows_from_env(t, &entries, pat).map_err(import_failure)?;
+            }
+        }
+    }
+    if p.rows.is_empty() && format != Format::Env {
+        return Err(invalid(NO_ROWS));
+    }
+    Ok(p)
+}
+
+/// The open import. No `Debug`: it holds the file's bytes and values.
+struct Import {
+    /// The id of its `ImportParse`.
+    id: u64,
+    template: String,
+    source: Source,
+    path: Option<PathBuf>,
+    format: Format,
+    headers: Vec<String>,
+    mapping: Option<Mapping>,
+    env_pattern: Option<String>,
+    preview: import::Preview,
+    /// "Test new keys first" in progress.
+    test: Option<ImportTest>,
+}
+
+/// The tests of an `ImportApply { test_first: true }`, under that command's id.
+struct ImportTest {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    left: usize,
+    done: usize,
+    failed: usize,
+    /// The references (as text) whose test passed, with the result.
+    passed: BTreeMap<String, LastTest>,
+    last_progress: Option<Instant>,
+}
+
+/// Move `from/...` (or `template/from/...`) in a folder grant pattern.
+fn renamed_pattern(pat: &str, template: &str, project: Option<(&str, &str)>, to_template: &str) -> Option<String> {
+    let mut segs: Vec<&str> = pat.split('/').collect();
+    if segs.first() != Some(&template) {
+        return None;
+    }
+    match project {
+        None => segs[0] = to_template,
+        Some((from, to)) => {
+            if segs.get(1) != Some(&from) {
+                return None;
+            }
+            segs[1] = to;
+        }
+    }
+    Some(segs.join("/"))
+}
+
+impl State {
+    /// A vault that exists must be open (a locked one refuses with `VaultLocked` before
+    /// anything is written); without a vault there are no keys to read or move.
+    fn need_existing_vault(&mut self) -> Result<(), Failure> {
+        if self.kind.is_some() || self.failed.is_some() { self.need_vault(false) } else { Ok(()) }
+    }
+
+    fn vault_writes(&self) -> u64 {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map_or(0, Vault::writes)
+    }
+
+    // --- import ------------------------------------------------------------------------
+
+    /// Drop the open import (its bytes and values are wiped). An `ImportApply` still
+    /// testing finishes now as `Gone`.
+    fn drop_import(&mut self) {
+        if let Some(i) = self.import.take()
+            && let Some(t) = i.test
+        {
+            t.cancel.store(true, Ordering::SeqCst);
+            let why = fail(FailureCode::Gone, "the import was discarded, or the vault locked, before its tests ended");
+            self.out.push(Event::Finished { id: t.id, result: Err(why) });
+        }
+    }
+
+    /// Parse the import's source again (with its options) and preview it against the
+    /// model and the vault as they are now.
+    fn preview_of(&self, t: &Template, src: &Source, name: Option<&str>, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<(Parsed, import::Preview), Failure> {
+        let mut parsed = parse_source(t, src, name, format, mapping, env_pattern)?;
+        let rows = std::mem::take(&mut parsed.rows);
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        let preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        Ok((parsed, preview))
+    }
+
+    fn template_or_gone(&self, name: &str) -> Result<Template, Failure> {
+        self.conns.template(name).cloned().ok_or_else(|| fail(FailureCode::Gone, format!("the template '{name}' no longer exists")))
+    }
+
+    fn import_parse(&mut self, id: u64, template: String, source: ImportSource, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Outcome, Failure> {
+        self.drop_import();
+        let t = self.template_or_gone(&template)?;
+        // Replaces and Unchanged are told apart by the current values.
+        self.need_existing_vault()?;
+        let (source, path) = match source {
+            ImportSource::File(p) => {
+                let src = Source::read_file(&p).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::InvalidData { invalid(TOO_LARGE) } else { fail(FailureCode::Io, format!("{}: {e}", p.display())) }
+                })?;
+                (src, Some(p))
+            }
+            ImportSource::Bytes(s) => (s, None),
+        };
+        let name = path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+        let (parsed, preview) = self.preview_of(&t, &source, name.as_deref(), format, mapping, env_pattern)?;
+        let import = Import {
+            id,
+            template,
+            source,
+            path,
+            format: parsed.format,
+            headers: parsed.headers,
+            mapping: parsed.mapping,
+            env_pattern: parsed.env_pattern,
+            preview,
+            test: None,
+        };
+        let out = Outcome::Preview(Box::new(self.shown(&import, &t)));
+        self.import = Some(import);
+        Ok(out)
+    }
+
+    fn shown(&self, i: &Import, t: &Template) -> ImportPreview {
+        ImportPreview {
+            import: i.id,
+            template: i.template.clone(),
+            format: i.format,
+            headers: i.headers.clone(),
+            mapping: i.mapping.clone(),
+            env_pattern: i.env_pattern.clone(),
+            rows: i.preview.rows().to_vec(),
+            summary: i.preview.summary(),
+            can_test: t.test.is_some(),
+            path: i.path.clone(),
+        }
+    }
+
+    /// The open import with this id, not being tested.
+    fn import_ready(&self, id: u64) -> Result<(), Failure> {
+        match &self.import {
+            Some(i) if i.id == id && i.test.is_some() => Err(invalid("these keys are being tested")),
+            Some(i) if i.id == id => Ok(()),
+            _ => Err(fail(FailureCode::Gone, "that import is no longer open")),
+        }
+    }
+
+    fn import_remap(&mut self, id: u64, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Outcome, Failure> {
+        self.import_ready(id)?;
+        let mut i = self.import.take().expect("checked above");
+        let r = (|| {
+            let t = self.template_or_gone(&i.template)?;
+            self.need_existing_vault()?;
+            let name = i.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+            let (parsed, preview) = self.preview_of(&t, &i.source, name.as_deref(), Some(format.unwrap_or(i.format)), mapping, env_pattern)?;
+            i.format = parsed.format;
+            i.headers = parsed.headers;
+            i.mapping = parsed.mapping;
+            i.env_pattern = parsed.env_pattern;
+            i.preview = preview;
+            Ok(Outcome::Preview(Box::new(self.shown(&i, &t))))
+        })();
+        // A failed remap keeps the import as it was (another mapping may work).
+        self.import = Some(i);
+        r
+    }
+
+    /// Re-check the open import against the model as it is now.
+    fn recheck_import(&mut self) -> Result<Template, Failure> {
+        let i = self.import.as_ref().expect("an open import");
+        let t = match self.conns.template(&i.template) {
+            Some(t) => t.clone(),
+            None => {
+                let why = fail(FailureCode::Gone, format!("the template '{}' no longer exists", i.template));
+                self.import = None;
+                return Err(why);
+            }
+        };
+        self.need_existing_vault()?;
+        let i = self.import.as_ref().expect("an open import");
+        let name = i.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+        let (_, preview) = self.preview_of(&t, &i.source, name.as_deref(), Some(i.format), i.mapping.clone(), i.env_pattern.clone())?;
+        self.import.as_mut().expect("an open import").preview = preview;
+        Ok(t)
+    }
+
+    /// `ImportApply`: Ok(None) when its tests started (it finishes later).
+    fn import_apply(&mut self, id: u64, import: u64, test_first: bool) -> Result<Option<Outcome>, Failure> {
+        self.import_ready(import)?;
+        let t = self.recheck_import()?;
+        let i = self.import.as_ref().expect("an open import");
+        let refs = i.preview.importable();
+        if refs.is_empty() {
+            return Err(invalid("Nothing in this file can be imported."));
+        }
+        if !test_first {
+            return self.finish_import(None).map(Some);
+        }
+        let Some(test) = t.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        self.writable()?;
+        let mut values = Vec::new();
+        let mut jobs = Vec::with_capacity(refs.len());
+        for r in &refs {
+            for f in t.secret_fields() {
+                if let Some(v) = i.preview.secret(r, f) {
+                    values.push((SecretId::conn(r, f), v.clone()));
+                }
+            }
+            let inst = i.preview.planned(r, self.conns.instance(r)).unwrap_or_else(|| Instance::new(r));
+            jobs.push((r.clone(), target_of(&t, &inst)));
+        }
+        let engine = self.new_engine(Arc::new(Overlay { values, base: self.slot.clone() }))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (r, target) in jobs {
+            match target {
+                Ok(target) => submit_test(&engine, &self.me, id, target, &test, &cancel),
+                Err(why) => {
+                    let lt = LastTest { at: crate::log::now_utc(), status: None, ms: None, ok: false, error: Some(why) };
+                    let _ = self.me.send(Msg::Tested { run: id, reference: r, result: Some(lt) });
+                }
+            }
+        }
+        let n = refs.len();
+        let it = ImportTest { id, cancel, total: n, left: n, done: 0, failed: 0, passed: BTreeMap::new(), last_progress: None };
+        self.import.as_mut().expect("an open import").test = Some(it);
+        Ok(None)
+    }
+
+    fn import_tested(&mut self, reference: Reference, result: Option<LastTest>) {
+        let now = Instant::now();
+        let Some(t) = self.import.as_mut().and_then(|i| i.test.as_mut()) else { return };
+        t.left -= 1;
+        if let Some(lt) = result {
+            t.done += 1;
+            if lt.ok {
+                t.passed.insert(reference.to_string(), lt);
+            } else {
+                t.failed += 1;
+            }
+        }
+        let end = t.left == 0;
+        if end || t.last_progress.is_none_or(|p| now.duration_since(p) >= PROGRESS_EVERY) {
+            t.last_progress = Some(now);
+            self.out.push(Event::TestProgress { run: t.id, done: t.done, total: t.total, failed: t.failed });
+        }
+        if !end {
+            return;
+        }
+        let t = self.import.as_mut().and_then(|i| i.test.take()).expect("checked above");
+        let result = if t.cancel.load(Ordering::SeqCst) {
+            // Cancelled: nothing is written; the import stays open.
+            Ok(Outcome::Tests { done: t.done, failed: t.failed, cancelled: true })
+        } else {
+            self.refresh();
+            match self.recheck_import() {
+                Ok(_) => self.finish_import(Some((t.passed, t.failed))),
+                Err(e) => Err(e),
+            }
+        };
+        self.out.push(Event::Finished { id: t.id, result });
+    }
+
+    /// Write the open import's importable rows (only the ones that passed, after a test):
+    /// ONE vault write, then `connections.json`. The import is closed after.
+    fn finish_import(&mut self, tested: Option<(BTreeMap<String, LastTest>, usize)>) -> Result<Outcome, Failure> {
+        let failed_tests = tested.as_ref().map_or(0, |t| t.1);
+        let i = self.import.as_mut().expect("an open import");
+        if let Some((passed, _)) = &tested {
+            i.preview.retain(|r| passed.contains_key(&r.to_string()));
+        }
+        let refs = i.preview.importable();
+        let path = i.path.clone();
+        if refs.is_empty() {
+            let s = i.preview.summary();
+            self.import = None;
+            let report = ApplyReport { new: 0, replaced: 0, unchanged: s.unchanged, errors: s.errors };
+            return Ok(Outcome::Imported { report, failed_tests, vault_writes: 0, path });
+        }
+        self.writable()?;
+        for r in &refs {
+            self.touch(r);
+        }
+        self.need_vault(true)?;
+        let preview = self.import.take().expect("an open import").preview;
+        let before = self.vault_writes();
+        let mut next = self.conns.clone();
+        let today = crate::today_utc();
+        let (mut report, mut other) = (None, None);
+        self.with_vault(|v| match import::apply(preview, &mut next, v, &today) {
+            Ok(r) => {
+                report = Some(r);
+                Ok(())
+            }
+            Err(ImportError::Vault(e)) => Err(e),
+            Err(e) => {
+                other = Some(e);
+                Ok(())
+            }
+        })?;
+        let vault_writes = self.vault_writes() - before;
+        if let Some(e) = other {
+            return Err(import_failure(e));
+        }
+        if let Some((passed, _)) = tested {
+            for (r, lt) in passed {
+                if let Some(inst) = Reference::parse(&r).ok().and_then(|r| next.instance_mut(&r)) {
+                    inst.last_test = Some(lt);
+                }
+            }
+        }
+        self.save_connections(next)?;
+        Ok(Outcome::Imported { report: report.expect("set by apply"), failed_tests, vault_writes, path })
+    }
+
+    // --- previous keys -----------------------------------------------------------------
+
+    /// The instances of a template, of one project, or of one environment.
+    fn scope(&self, template: &str, project: Option<&str>, environment: Option<&str>) -> Vec<Reference> {
+        self.conns
+            .instances_of(template)
+            .filter(|i| project.is_none_or(|p| i.project.as_deref() == Some(p)) && environment.is_none_or(|e| i.environment == e))
+            .map(Instance::reference)
+            .collect()
+    }
+
+    fn restore_previous(&mut self, template: &str, project: Option<&str>, environment: Option<&str>) -> Result<usize, Failure> {
+        self.template_or_gone(template)?;
+        self.writable()?;
+        self.need_vault(false)?;
+        for r in self.scope(template, project, environment) {
+            self.touch(&r);
+        }
+        let mut next = self.conns.clone();
+        let today = crate::today_utc();
+        let (mut n, mut other) = (0, None);
+        self.with_vault(|v| match import::restore_previous(&mut next, v, template, project, environment, &today) {
+            Ok(k) => {
+                n = k;
+                Ok(())
+            }
+            Err(ImportError::Vault(e)) => Err(e),
+            Err(e) => {
+                other = Some(e);
+                Ok(())
+            }
+        })?;
+        if let Some(e) = other {
+            return Err(import_failure(e));
+        }
+        if n > 0 {
+            self.save_connections(next)?;
+        }
+        Ok(n)
+    }
+
+    fn forget_previous(&mut self, template: &str, project: Option<&str>, environment: Option<&str>) -> Result<(), Failure> {
+        let t = self.template_or_gone(template)?;
+        self.need_vault(false)?;
+        let refs = self.scope(template, project, environment);
+        let changes: Vec<Change> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("opened above");
+            refs.iter()
+                .flat_map(|r| t.secret_fields().into_iter().map(move |f| SecretId::conn(r, f)))
+                .filter(|id| v.previous(id).is_some())
+                .map(Change::ForgetPrevious)
+                .collect()
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(changes))
+    }
+
+    // --- folders and the log -----------------------------------------------------------
+
+    fn save_folders(&mut self, next: Folders) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        dir.save_folders(&next).map_err(|e| fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}")))?;
+        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+        self.folders = next;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn set_folder(&mut self, folder: &str, template: &str, on: bool) -> Result<(), Failure> {
+        if folder.is_empty() {
+            return Err(invalid("no folder"));
+        }
+        if on {
+            self.template_or_gone(template)?;
+        }
+        if self.folders.is_on(folder, template) == on {
+            return Ok(());
+        }
+        let mut next = self.folders.clone();
+        next.set_on(folder, template, on);
+        self.save_folders(next)
+    }
+
+    fn call_log(&mut self) -> Result<CallLog, Failure> {
+        Ok(CallLog::new(self.dir()?.root().join("log")))
+    }
+
+    fn read_log(&mut self, template: &str, project: Option<&str>, environment: Option<&str>, last: usize) -> Result<Vec<String>, Failure> {
+        let entries = self.call_log()?.read(template).map_err(log_failure)?;
+        let lines: Vec<String> = entries
+            .iter()
+            .filter(|e| match Reference::parse(&e.connection) {
+                Ok(r) => r.template == template && project.is_none_or(|p| r.project.as_deref() == Some(p)) && environment.is_none_or(|x| r.environment == x),
+                Err(_) => project.is_none() && environment.is_none(),
+            })
+            .map(format_line)
+            .collect();
+        let skip = lines.len().saturating_sub(last);
+        Ok(lines.into_iter().skip(skip).collect())
+    }
+
+    // --- export ------------------------------------------------------------------------
+
+    fn export_templates(&mut self, path: PathBuf) -> Result<PathBuf, Failure> {
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| invalid("not a file name"))?.to_string();
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let root = self.dir()?.root().to_path_buf();
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&parent), std::fs::canonicalize(&root))
+            && a == b
+        {
+            return Err(invalid("choose a folder outside the connections directory"));
+        }
+        let instances: Vec<String> = self.conns.instances.iter().map(|i| i.reference().to_string()).collect();
+        let v = serde_json::json!({
+            "ferrum_connections_export": 1,
+            "contains_no_keys": true,
+            "templates": self.conns.templates,
+            "instances": instances,
+        });
+        let mut b = serde_json::to_vec_pretty(&v).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        b.push(b'\n');
+        crate::vault::write_atomic(&parent, &name, &b).map_err(|e| fail(FailureCode::Io, format!("{}: {e}", path.display())))?;
+        Ok(path)
+    }
+
+    // --- rename ------------------------------------------------------------------------
+
+    /// Move the keys of each `(old, new)` instance to the new name in ONE vault write,
+    /// with their previous values and dates. Nothing to do without an open vault.
+    fn move_secrets(&mut self, moves: &[(Reference, Reference)]) -> Result<(), Failure> {
+        if !self.is_open() {
+            return Ok(());
+        }
+        let map: BTreeMap<String, &Reference> = moves.iter().map(|(a, b)| (a.to_string(), b)).collect();
+        let today = crate::today_utc();
+        let changes: Vec<Change> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("checked above");
+            let mut changes = Vec::new();
+            for id in v.ids() {
+                let Some((r, f)) = id.conn_parts() else { continue };
+                let Some(to) = map.get(r) else { continue };
+                let new = SecretId::conn(to, f);
+                let changed = v.changed(&id).unwrap_or(&today).to_string();
+                let value = v.get(&id).expect("listed by ids").clone();
+                if let Some(prev) = v.previous(&id) {
+                    changes.push(Change::Set { id: new.clone(), value: prev.clone(), keep_previous: false, changed: changed.clone() });
+                    changes.push(Change::Set { id: new, value, keep_previous: true, changed });
+                } else {
+                    changes.push(Change::Set { id: new, value, keep_previous: false, changed });
+                }
+                changes.push(Change::Remove(id));
+            }
+            changes
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(changes))
+    }
+
+    /// Rename instances (`next` holds them renamed): their keys move first, then
+    /// `connections.json` is saved; when that fails the keys move back, so a field shown
+    /// as set always has its value.
+    fn rename_instances(&mut self, next: Connections, moves: Vec<(Reference, Reference)>) -> Result<(), Failure> {
+        next.validate().map_err(invalid)?;
+        // Results of tests begun before the rename are stale under both names.
+        for (a, b) in &moves {
+            self.touch(a);
+            self.touch(b);
+        }
+        self.move_secrets(&moves)?;
+        if let Err(e) = self.save_connections(next) {
+            let back: Vec<(Reference, Reference)> = moves.into_iter().map(|(a, b)| (b, a)).collect();
+            if let Err(e2) = self.move_secrets(&back) {
+                log::warn!("connections: the keys of a failed rename could not be moved back: {e2}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn rename_folders(&mut self, template: &str, project: Option<(&str, &str)>, to_template: &str) {
+        let mut next = self.folders.clone();
+        for f in next.0.values_mut() {
+            if project.is_none() {
+                for t in f.on.iter_mut().filter(|t| *t == template) {
+                    *t = to_template.to_string();
+                }
+            }
+            f.reads = std::mem::take(&mut f.reads)
+                .into_iter()
+                .map(|(pat, r)| (renamed_pattern(&pat, template, project, to_template).unwrap_or(pat), r))
+                .collect();
+        }
+        if next != self.folders
+            && let Err(e) = self.save_folders(next)
+        {
+            log::warn!("connections: {FOLDERS_FILE} could not follow a rename: {e}");
+        }
+    }
+
+    fn rename_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+        self.template_or_gone(from)?;
+        if from == to {
+            return Ok(());
+        }
+        check_template_name(to).map_err(invalid)?;
+        if self.conns.template(to).is_some() {
+            return Err(invalid(format!("a template named '{to}' exists")));
+        }
+        self.writable()?;
+        self.need_existing_vault()?;
+        let mut next = self.conns.clone();
+        next.template_mut(from).expect("checked above").name = to.to_string();
+        let mut moves = Vec::new();
+        for i in next.instances.iter_mut().filter(|i| i.template == from) {
+            let old = i.reference();
+            i.template = to.to_string();
+            moves.push((old, i.reference()));
+        }
+        self.rename_instances(next, moves)?;
+        self.rename_folders(from, None, to);
+        // The call log follows (best effort: it is a record, not a setting).
+        if let Ok(log) = self.call_log() {
+            for (a, b) in [(format!("{from}.jsonl"), format!("{to}.jsonl")), (format!("{from}.old.jsonl"), format!("{to}.old.jsonl"))] {
+                let (a, b) = (log.dir().join(a), log.dir().join(b));
+                if a.exists() && !b.exists() {
+                    let _ = std::fs::rename(a, b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+        let mut t = self.template_or_gone(from)?;
+        t.name = to.to_string();
+        let mut next = self.conns.clone();
+        next.add_template(t).map_err(invalid)?;
+        self.save_connections(next)
+    }
+
+    fn rename_project(&mut self, template: &str, from: &str, to: &str) -> Result<(), Failure> {
+        let t = self.template_or_gone(template)?;
+        if !t.has_projects {
+            return Err(invalid(format!("the template {template} has no projects")));
+        }
+        if !self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(from)) {
+            return Err(fail(FailureCode::Gone, format!("{template} has no project '{from}'")));
+        }
+        if from == to {
+            return Ok(());
+        }
+        check_project_name(to).map_err(invalid)?;
+        if self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(to)) {
+            return Err(invalid(format!("{template} has a project '{to}' already")));
+        }
+        self.writable()?;
+        self.need_existing_vault()?;
+        let mut next = self.conns.clone();
+        let mut moves = Vec::new();
+        for i in next.instances.iter_mut().filter(|i| i.template == template && i.project.as_deref() == Some(from)) {
+            let old = i.reference();
+            i.project = Some(to.to_string());
+            moves.push((old, i.reference()));
+        }
+        self.rename_instances(next, moves)?;
+        self.rename_folders(template, Some((from, to)), template);
+        Ok(())
+    }
+
+    // --- Forget All Keys ---------------------------------------------------------------
+
+    /// Every field becomes not set (`connections.json` first, as every removal), then
+    /// every connection key leaves the vault in one write.
+    fn forget_all_keys(&mut self) -> Result<(), Failure> {
+        self.writable()?;
+        self.need_existing_vault()?;
+        let refs: Vec<Reference> = self.conns.instances.iter().map(Instance::reference).collect();
+        for r in &refs {
+            self.touch(r);
+        }
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+            let mut next = self.conns.clone();
+            for i in &mut next.instances {
+                i.fields_set.clear();
+            }
+            self.save_connections(next)?;
+        }
+        if !self.is_open() {
+            return Ok(());
+        }
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault.as_ref().map(|v| v.ids().filter(|id| id.conn_parts().is_some()).collect()).unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,5 +2186,34 @@ mod tests {
         consistent(&st);
         run(&mut st, &rx, Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
         assert!(st.slot.read().unwrap().vault.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_json_save_moves_renamed_keys_back() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        save(&mut st, &rx, "catalogs/a/stage");
+        save(&mut st, &rx, "catalogs/b/stage");
+        st.fail_json = true;
+        let renames = [
+            Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() },
+            Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() },
+        ];
+        for c in renames {
+            assert_eq!(run(&mut st, &rx, c).unwrap_err().code, FailureCode::Io);
+            assert!(st.conns.template("catalogs").is_some());
+            assert!(st.conns.instance(&Reference::parse("catalogs/a/stage").unwrap()).is_some());
+            consistent(&st);
+            assert_eq!(st.slot.read().unwrap().vault.as_ref().unwrap().len(), 4);
+        }
+        st.fail_json = false;
+        run(&mut st, &rx, Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() }).unwrap();
+        run(&mut st, &rx, Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+        consistent(&st);
+        let g = st.slot.read().unwrap();
+        let ids: Vec<String> = g.vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.iter().all(|i| i.starts_with("conn:towns/c/") || i.starts_with("conn:towns/b/")), "{ids:?}");
     }
 }

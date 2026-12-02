@@ -963,6 +963,23 @@ impl Preview {
         self.pending.iter().flatten().find(|p| &p.reference == r)?.secrets.get(field)
     }
 
+    /// The instance [`apply`] would write for `r` over `current` (its plain fields, label,
+    /// base URL and variables; not its `fields_set`): what "Test new keys first" tests.
+    /// None when `r` is not importable.
+    pub fn planned(&self, r: &Reference, current: Option<&Instance>) -> Option<Instance> {
+        let p = self.pending.iter().flatten().find(|p| &p.reference == r)?;
+        let mut inst = current.cloned().unwrap_or_else(|| Instance::new(r));
+        inst.plain.extend(p.plain.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if p.label.is_some() {
+            inst.label = p.label.clone();
+        }
+        if p.base_url.is_some() {
+            inst.base_url = p.base_url.clone();
+        }
+        inst.vars.extend(p.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Some(inst)
+    }
+
     /// Keep only the importable rows `keep` accepts (the ones whose test passed); the others
     /// become error rows and their values are dropped.
     pub fn retain(&mut self, mut keep: impl FnMut(&Reference) -> bool) {
