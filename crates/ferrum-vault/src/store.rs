@@ -389,8 +389,9 @@ impl VaultDir {
     }
 
     /// This run uses the legacy directory and `<config>/vault` is a directory now: another
-    /// process moved it. The caller opens the directory again. (Anything else at that name,
-    /// or an error checking it, is not taken for a move.)
+    /// process moved it. The caller opens the directory again. (Anything else at that name
+    /// is not taken for a move: a link, a file, a name that is not there. A name that cannot
+    /// be checked is not a directory here either, so it is not taken for a move.)
     pub fn moved_away(&self) -> bool {
         // A `vault` that was there at the choice (a refused key step beside leftovers) is a
         // move once the legacy folder is gone, or once it holds more than those leftovers

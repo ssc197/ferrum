@@ -1487,6 +1487,42 @@ mod through_the_service {
         assert!(p.cur.raw().is_none());
     }
 
+    /// `may_create`, `vault` is a link: a run on `connections/` later finds `vault` as a
+    /// link to a folder holding a vault file. A key save is refused (no new vault is made
+    /// here), and the message does not tell the user to restart: Ferrum refuses a linked
+    /// folder, so a restart would not use it. Without the guard the save would make a
+    /// vault in `connections/`.
+    #[cfg(unix)]
+    #[test]
+    fn no_new_vault_beside_a_linked_vault_folder_holding_a_vault_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let legacy = cfg.join(LEGACY_DIR_NAME);
+        std::fs::create_dir_all(&cfg).unwrap();
+        private_dir(&legacy);
+        let p = pair();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), replaces: None }).unwrap();
+        let target = t.path().join("elsewhere");
+        private_dir(&target);
+        VaultFile::create(&target, NewKey::KeyStore(&MemoryKeyStore::new())).unwrap();
+        std::os::unix::fs::symlink(&target, cfg.join(DIR_NAME)).unwrap();
+        let e = r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).expect_err("refused");
+        assert!(e.message.contains("does not make a new vault here"), "{}", e.message);
+        assert!(e.message.contains("link") && !e.message.contains("Restart Ferrum to use"), "{}", e.message);
+        assert!(!legacy.join(VAULT_FILE).exists(), "no vault made in the legacy folder");
+        assert!(p.cur.raw().is_none() && p.old.raw().is_none(), "no key written");
+    }
+
     /// A key-store vault made while the folder in use is `connections/` (its rename
     /// failed) gets its key under both names, so an old build opens it; a later start whose
     /// rename works ends with `vault/` and the new item only.

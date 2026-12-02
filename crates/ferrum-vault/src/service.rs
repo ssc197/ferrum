@@ -577,6 +577,9 @@ struct State {
     settle_failed: bool,
     /// A move by another Ferrum was followed in this run (its warning is logged once).
     followed: bool,
+    /// A followed move ended in a folder with no vault file: say so once the folder is
+    /// open again ([`Service::dir`]).
+    tell_folder: bool,
 }
 
 impl State {
@@ -612,6 +615,7 @@ impl State {
             notices: Vec::new(),
             settle_failed: false,
             followed: false,
+            tell_folder: false,
         }
     }
 
@@ -1012,7 +1016,8 @@ impl State {
         if self.runs.is_empty() && self.dir.as_ref().is_some_and(VaultDir::moved_away) {
             let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
             if std::fs::symlink_metadata(new.join(VAULT_FILE)).is_err() {
-                self.notice(format!("The vault folder in use is now {}, which holds no vault file.", new.display()));
+                // Told after the reload, from the folder that run ends up in (`dir`).
+                self.tell_folder = true;
             } else if !self.followed {
                 self.followed = true;
                 log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
@@ -1039,6 +1044,9 @@ impl State {
             };
             if let Some(n) = d.notice() {
                 self.notice(n.to_string());
+            }
+            if std::mem::take(&mut self.tell_folder) && std::fs::symlink_metadata(d.root().join(VAULT_FILE)).is_err() {
+                self.notice(format!("The vault folder in use is now {}, which holds no vault file.", d.root().display()));
             }
             self.dir = Some(d);
         }
@@ -1116,14 +1124,20 @@ impl State {
         let Some(d) = &self.dir else { return Ok(()) };
         if d.moved_away() {
             let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
-            return Err(fail(FailureCode::Io, format!("another Ferrum moved the vault folder to {}; nothing was saved. Try again", new.display())));
+            return Err(fail(FailureCode::Io, format!("Another Ferrum moved the vault folder to {}; nothing was saved. Try again", new.display())));
         }
         if let Some(beside) = d.new_vault_beside() {
+            let folder = beside.parent().unwrap_or(&beside);
+            let linked = std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink());
+            let way = if linked {
+                format!("{} is a link, and Ferrum does not use a linked vault folder: replace the link with the folder itself, then restart Ferrum", folder.display())
+            } else {
+                format!("Restart Ferrum to use the vault in {}", folder.display())
+            };
             return Err(invalid(format!(
-                "A vault file is in {} while this window uses {}: Ferrum does not make a new vault here. Restart Ferrum to use the vault in {}",
-                beside.parent().unwrap_or(&beside).display(),
-                d.root().display(),
-                beside.parent().unwrap_or(&beside).display()
+                "A vault file is in {} while this window uses {}: Ferrum does not make a new vault here. {way}",
+                folder.display(),
+                d.root().display()
             )));
         }
         if let Some(beside) = d.legacy_vault_beside() {

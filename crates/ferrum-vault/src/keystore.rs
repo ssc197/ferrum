@@ -108,8 +108,9 @@ impl KeyStore for MigratingKeyStore {
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
         self.current.store(value)
     }
-    /// The current item only. The legacy item is deleted by one path alone: the open of a
-    /// vault in `vault/`, after a key opened it there.
+    /// The current item only. The legacy item is deleted on two paths: the open of a vault
+    /// in `vault/` after a key opened it there, and a put-back that restores a legacy item
+    /// which was empty before a creation ([`BothItems::abandon`]).
     fn delete(&self) -> Result<bool, KeyStoreError> {
         self.current.delete()
     }
@@ -253,6 +254,7 @@ impl KeyStore for BothItems<'_> {
         let Some((cur, old, wrote)) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let undo = |item: &dyn KeyStore, before: Option<&[u8]>| match item.load() {
             Ok(Some(now)) if now[..] == wrote[..] => put_back(item, before),
+            Err(e) => log::warn!("vault: the keyring item {} could not be read to put the new vault's key back ({e}); it is left as it is", item.name()),
             _ => log::warn!("vault: the keyring item {} changed since the new vault's key was written; it is left as it is", item.name()),
         };
         undo(self.ks, cur.as_deref().map(|v| &v[..]));
