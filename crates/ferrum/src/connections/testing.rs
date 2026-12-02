@@ -18,3 +18,8 @@ pub fn register(_wb: &mut Workbench) {}
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
 }
+
+/// The progress row of a running test: none yet.
+pub fn progress_row(_wb: &Workbench) -> Option<super::tree::CRow> {
+    None
+}

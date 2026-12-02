@@ -15,3 +15,8 @@ pub fn register(_wb: &mut Workbench) {}
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
 }
+
+/// The vault banner rows: none yet.
+pub fn banner(_wb: &Workbench) -> Vec<super::tree::CRow> {
+    Vec::new()
+}
