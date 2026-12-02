@@ -1,5 +1,7 @@
 //! The one item Ferrum keeps in the OS credential store: the key
-//! of the vault file. Feature `keystore`.
+//! of the vault file, service `Ferrum Vault`. Feature `keystore`. (A development build of
+//! before the rename to Vault kept it under the service `Ferrum Connections`; the vault
+//! moves it. This module only reads, writes and deletes by name.)
 //!
 //! * Windows: Credential Manager, `CredReadW` / `CredWriteW` / `CredDeleteW`, type
 //!   `CRED_TYPE_GENERIC`, persist `CRED_PERSIST_LOCAL_MACHINE`, target name

@@ -43,7 +43,7 @@ use crate::vault_file::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ServiceConfig {
-    /// The config directory; the files live in `<config_dir>/connections/`.
+    /// The config directory; the files live in `<config_dir>/vault/`.
     pub config_dir: PathBuf,
     /// The store of the vault key (account [`key_account`]).
     pub keystore: Arc<dyn KeyStore>,
@@ -94,6 +94,9 @@ pub struct Snapshot {
     pub kind: Option<KeyKind>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
+    /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
+    /// move failed). None until it was opened.
+    pub dir: Option<PathBuf>,
 }
 
 // A command is sent once and moved: the size of `SaveTemplate` does not matter.
@@ -601,6 +604,7 @@ impl State {
 
     fn handle(&mut self, id: u64, c: Command) {
         let before = (self.vault_state(), self.kind);
+        self.follow_a_move();
         if !matches!(c, Command::Load) {
             if self.loaded {
                 self.refresh();
@@ -976,6 +980,7 @@ impl State {
             vault: self.vault_state(),
             kind: self.kind,
             previous,
+            dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
         }
     }
 
@@ -983,6 +988,23 @@ impl State {
         let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
         if g.vault.is_some() {
             g.set(None);
+        }
+    }
+
+    /// This run uses the legacy directory (its move failed) and another Ferrum moved it
+    /// since: drop everything read from the old path and load from the
+    /// new one. Waits while tests run (their log is in the directory).
+    fn follow_a_move(&mut self) {
+        if self.runs.is_empty() && self.dir.as_ref().is_some_and(VaultDir::moved_away) {
+            log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
+            self.close_vault();
+            self.dir = None;
+            self.engine = None;
+            self.loaded = false;
+            self.kind = None;
+            self.failed = None;
+            self.setup = None;
+            self.dirty = true;
         }
     }
 

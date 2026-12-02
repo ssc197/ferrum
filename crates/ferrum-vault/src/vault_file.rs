@@ -32,6 +32,9 @@
 //!   vault. A crash between the last two steps is finished by the next [`VaultFile::open`]: the
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
+//! * The key's item of before the rename to Vault ([`crate::keystore::MigratingKeyStore`]):
+//!   [`VaultFile::open`] tries it when the current item is missing or does not open the
+//!   vault, and moves it to the current item once it opened the vault.
 //!
 //! All of it blocks (file IO, Argon2 with 64 MiB, a key-store call): the vault service
 //! thread only, never the UI thread.
@@ -445,6 +448,14 @@ impl Drop for WriteLock {
 // ---------------------------------------------------------------------------------------
 // The vault
 
+/// A vault file as read by [`VaultFile::open`]: its bytes, parsed header and stamp.
+struct Loaded<'a> {
+    bytes: &'a [u8],
+    header: Header,
+    hlen: usize,
+    stamp: Stamp,
+}
+
 /// An unlocked vault file: its key and its secrets in wiped-on-drop memory. Dropping it
 /// locks the vault.
 pub struct VaultFile {
@@ -477,10 +488,15 @@ impl VaultFile {
         Header::parse(&b).map(|(h, _)| Some(h.kind))
     }
 
-    /// Create a new, empty vault in `dir` (which [`crate::store`] made private). Refused when
-    /// one exists. With the OS store the key goes into the store first; if that fails
-    /// nothing is written.
+    /// Create a new, empty vault in `dir` (which [`crate::store`] made private; it must
+    /// exist). Refused when one exists. With the OS store the key goes into the store
+    /// first; if that fails nothing is written.
     pub fn create(dir: &Path, key: NewKey) -> Result<VaultFile, VaultFileError> {
+        // Never made here: a directory that is gone was moved by another process
+        // and a vault made in its place would take the key's item.
+        if let Err(e) = std::fs::symlink_metadata(dir) {
+            return Err(VaultFileError::Io(io::Error::new(e.kind(), format!("the vault directory {} is gone: {e}", dir.display()))));
+        }
         ferrum_platform::private::ensure_private_dir(dir)?;
         let _lock = WriteLock::take(dir)?;
         if dir.join(VAULT_FILE).exists() {
@@ -504,7 +520,10 @@ impl VaultFile {
         Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1 })
     }
 
-    /// Open the vault in `dir`.
+    /// Open the vault in `dir`. With the key store: the current item's key, then (when it
+    /// is missing or does not open the vault) the legacy item's, which is then moved to the
+    /// current item if there is none. Nothing is written unless a key
+    /// opened the vault or its pending rotation.
     pub fn open(dir: &Path, unlock: Unlock) -> Result<VaultFile, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let (bytes, stamp) = match read_file(&path) {
@@ -512,16 +531,60 @@ impl VaultFile {
             r => r?,
         };
         let (header, hlen) = Header::parse(&bytes)?;
-        let key = match (&unlock, header.kdf) {
-            (Unlock::KeyStore(ks), None) => match ks.load().map_err(VaultFileError::KeyStore)? {
-                Some(item) => key_from_item(&item)?,
-                None => return Err(VaultFileError::NoKey),
-            },
-            (Unlock::Passphrase(pass), Some((salt, p))) => derive(pass, &salt, p)?,
-            _ => return Err(VaultFileError::WrongKind),
+        let file = Loaded { bytes: &bytes, header, hlen, stamp };
+        match (&unlock, header.kdf) {
+            (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file),
+            (Unlock::Passphrase(pass), Some((salt, p))) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
+            _ => Err(VaultFileError::WrongKind),
+        }
+    }
+
+    /// [`VaultFile::open`] of a key-store vault (see there).
+    fn open_keystore(dir: &Path, ks: &dyn KeyStore, file: &Loaded) -> Result<VaultFile, VaultFileError> {
+        let current = ks.load().map_err(VaultFileError::KeyStore)?;
+        let mut first = None;
+        if let Some(item) = &current {
+            match key_from_item(item).and_then(|key| Self::open_with(dir, key, file)) {
+                Ok(v) => {
+                    if let Some(legacy) = ks.legacy() {
+                        crate::keystore::drop_legacy_copy(legacy, item);
+                    }
+                    return Ok(v);
+                }
+                Err(e @ VaultFileError::Io(_)) => return Err(e),
+                Err(e) => first = Some(e),
+            }
+        }
+        let Some(legacy) = ks.legacy() else { return Err(first.unwrap_or(VaultFileError::NoKey)) };
+        let old = match legacy.load() {
+            Ok(Some(old)) if current.as_ref().is_none_or(|c| c[..] != old[..]) => old,
+            Ok(_) => return Err(first.unwrap_or(VaultFileError::NoKey)),
+            Err(e) => return Err(first.unwrap_or(VaultFileError::KeyStore(e))),
         };
+        match key_from_item(&old).and_then(|key| Self::open_with(dir, key, file)) {
+            Ok(v) => {
+                if current.is_none() {
+                    crate::keystore::move_legacy(ks, legacy, &old);
+                } else {
+                    log::warn!(
+                        "vault: the keyring item \"{}\" does not open the vault and \"{}\" does: it is used, and both are kept",
+                        crate::keystore::SERVICE,
+                        crate::keystore::LEGACY_SERVICE
+                    );
+                }
+                Ok(v)
+            }
+            Err(e) => Err(first.unwrap_or(e)),
+        }
+    }
+
+    /// Open `file` (read from `dir`) with `key`; a key-store vault whose rotation stopped
+    /// after the store got the new key is finished here (the module docs).
+    fn open_with(dir: &Path, key: Key, file: &Loaded) -> Result<VaultFile, VaultFileError> {
+        let (header, stamp) = (file.header, file.stamp);
+        let path = dir.join(VAULT_FILE);
         let pending = dir.join(PENDING_REKEY_FILE);
-        match unseal(&key, &bytes, hlen) {
+        match unseal(&key, file.bytes, file.hlen) {
             Ok(plain) => {
                 if pending.exists() {
                     // A rotation that stopped before its key reached the store.

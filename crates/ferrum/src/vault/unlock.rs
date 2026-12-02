@@ -429,7 +429,9 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
 }
 
 fn open_folder(wb: &mut Workbench) {
-    let dir = ferrum_workspace::settings::config_dir().join(ferrum_vault::store::DIR_NAME);
+    // The directory the service uses (the legacy one while its move fails);
+    // before its first snapshot, where it will be.
+    let dir = st(wb).snap.as_ref().and_then(|s| s.dir.clone()).unwrap_or_else(|| ferrum_workspace::settings::config_dir().join(ferrum_vault::store::DIR_NAME));
     if let Err(e) = ferrum_platform::open::open_folder(&dir) {
         wb.notify(Level::Error, &format!("Could not open file manager: {e}"));
     }

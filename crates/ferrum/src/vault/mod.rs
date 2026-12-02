@@ -32,7 +32,7 @@ pub mod view;
 use crate::notify::Level;
 use crate::workbench::Workbench;
 use ferrum_vault::engine::SystemClock;
-use ferrum_vault::keystore::{OsKeyStore, SERVICE, Setup};
+use ferrum_vault::keystore::{MigratingKeyStore, Setup};
 use ferrum_vault::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
 use ferrum_vault::vault_file::{KdfParams, KeyKind};
 use ferrum_gfx::Cx;
@@ -83,14 +83,15 @@ fn ui(wb: &Workbench) -> &VaultUi {
 }
 
 /// The service's configuration for this window: the config directory, and its OS key item
-/// (`vault-key-v1`, or a per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed
-/// from the variable's bytes as given so tests and development builds never touch the real
-/// vault's key).
+/// (service `Ferrum Vault`, account `vault-key-v1`, or a per-directory account when
+/// `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's bytes as given so tests and
+/// development builds never touch the real vault's key). The item the builds before the
+/// rename kept under `Ferrum Connections` is moved to it when it opens the vault
 fn config() -> ServiceConfig {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
     ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
-        keystore: Arc::new(OsKeyStore { service: SERVICE.into(), account: key_account(overridden.as_deref()) }),
+        keystore: Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
         clock: Arc::new(SystemClock::new()),
         kdf: KdfParams::DEFAULT,
         os_roots: true,

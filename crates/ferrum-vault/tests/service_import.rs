@@ -131,7 +131,7 @@ impl Fixture {
     }
 
     fn root(&self) -> PathBuf {
-        self.cfg.join("connections")
+        self.cfg.join(ferrum_vault::store::DIR_NAME)
     }
 
     /// Write `text` to a file outside the config directory.
@@ -515,7 +515,7 @@ fn export_has_templates_and_names_and_no_key() {
 #[test]
 fn export_never_writes_into_the_connections_directory() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
-    let root = f.cfg.join("connections");
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
     let log = root.join("log");
     std::fs::create_dir_all(&log).unwrap();
     let call_log = log.join("catalogs.log");

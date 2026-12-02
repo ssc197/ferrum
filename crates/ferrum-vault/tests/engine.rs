@@ -54,7 +54,7 @@ fn secrets() -> Arc<Mutex<MemorySecrets>> {
 fn rig_with(script: Script, auth: Auth, clock: Arc<dyn ferrum_vault::engine::Clock>) -> Rig {
     let server = FakeServer::start(script).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let log_dir = dir.path().join("connections").join("log");
+    let log_dir = dir.path().join(ferrum_vault::store::DIR_NAME).join("log");
     let secrets = secrets();
     let engine = Engine::new(
         secrets.clone(),

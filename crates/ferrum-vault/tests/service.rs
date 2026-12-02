@@ -125,7 +125,7 @@ impl Fixture {
     }
 
     fn root(&self) -> PathBuf {
-        self.cfg.join("connections")
+        self.cfg.join(ferrum_vault::store::DIR_NAME)
     }
 
     fn code(&mut self, c: Command) -> FailureCode {

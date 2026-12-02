@@ -14,6 +14,8 @@ mod instances;
 mod keyboard;
 #[path = "vault_ui/log.rs"]
 mod log;
+#[path = "vault_ui/migration.rs"]
+mod migration;
 #[path = "vault_ui/section.rs"]
 mod section;
 #[path = "vault_ui/testing.rs"]

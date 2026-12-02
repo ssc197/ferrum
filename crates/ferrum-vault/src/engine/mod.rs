@@ -322,7 +322,7 @@ pub struct EngineConfig {
     /// Trust the OS store's certificates (always in Ferrum; tests may turn it off to be
     /// independent of the machine).
     pub os_roots: bool,
-    /// Where the call log goes (`<config>/connections/log`); None: no log.
+    /// Where the call log goes (`<config>/vault/log`); None: no log.
     pub log_dir: Option<PathBuf>,
     /// For `User-Agent: Ferrum/<version>`.
     pub version: String,

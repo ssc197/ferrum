@@ -4,7 +4,7 @@
 //! folder switches), [`secret`] (secret values and [`secret::SecretSource`], the interface
 //! the request engine reads secrets through), [`vault_file`] (the encrypted file, its key in the
 //! OS store or from a passphrase), [`keystore`] (the OS store behind a trait), [`store`]
-//! (the JSON files under `<config>/connections/`), [`import`] (CSV / TSV, JSON and `.env`
+//! (the JSON files under `<config>/vault/`), [`import`] (CSV / TSV, JSON and `.env`
 //! parsers with a preview that never shows a value).
 //!
 //! The request engine: [`engine`] (the URL rule, the request, HTTP, masking, limits; it reads

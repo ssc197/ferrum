@@ -535,7 +535,7 @@ mod tests {
             folders.set_on("/w", t, true);
         }
         let c = ferrum_vault::model::Connections { templates, instances, ..Default::default() };
-        Snapshot { rev, connections: c, folders, vault: VaultState::Locked, kind: None, previous: Default::default() }
+        Snapshot { rev, connections: c, folders, vault: VaultState::Locked, kind: None, previous: Default::default(), dir: None }
     }
 
     fn input<'a>(s: &'a Snapshot, f: &'a Filter, folder: Option<&'a str>, now: u64, x: &'a Extra) -> TreeInput<'a> {

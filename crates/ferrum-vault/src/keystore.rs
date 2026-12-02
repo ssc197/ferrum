@@ -4,15 +4,17 @@
 //! builds have no Secret Service client, see that module); [`MemoryKeyStore`] is the fake
 //! the tests use.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zeroize::{Zeroize, Zeroizing};
 
 pub use ferrum_platform::keystore::Error as KeyStoreError;
 
-/// The OS item: service `Ferrum Connections`, account `vault-key-v1`. The service name
-/// predates the rename to Vault and is kept: changing it would orphan the key
-pub const SERVICE: &str = "Ferrum Connections";
+/// The OS item: service `Ferrum Vault`, account `vault-key-v1`.
+pub const SERVICE: &str = "Ferrum Vault";
+/// The service of the builds before the rename to Vault, same account. Its item is only
+/// read, and deleted once a verified copy is under [`SERVICE`]
+pub const LEGACY_SERVICE: &str = "Ferrum Connections";
 pub const ACCOUNT: &str = "vault-key-v1";
 
 /// One item in a credential store. Every call may block (a D-Bus call, a Keychain prompt):
@@ -21,6 +23,13 @@ pub trait KeyStore: Send + Sync {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError>;
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError>;
     fn delete(&self) -> Result<bool, KeyStoreError>;
+
+    /// The item of before the rename, which [`crate::vault_file::VaultFile::open`] tries
+    /// when this one is missing or does not open the vault ([`MigratingKeyStore`]). None:
+    /// there is no such item.
+    fn legacy(&self) -> Option<&dyn KeyStore> {
+        None
+    }
 }
 
 /// The system's store (see the module docs).
@@ -45,6 +54,98 @@ impl KeyStore for OsKeyStore {
     }
     fn delete(&self) -> Result<bool, KeyStoreError> {
         ferrum_platform::keystore::delete(&self.service, &self.account)
+    }
+}
+
+/// The vault key's item with the item of before the rename behind it.
+/// `load`, `store` and `delete` are the current item's: a new vault and a key rotation
+/// write only [`SERVICE`]. The legacy item is read by [`crate::vault_file::VaultFile::open`]
+/// alone, and moved by it only after its key opened the vault: see [`move_legacy`] and
+/// [`drop_legacy_copy`]. A probe ([`setup`]) reads the current item only and moves nothing.
+pub struct MigratingKeyStore {
+    current: Arc<dyn KeyStore>,
+    legacy: Arc<dyn KeyStore>,
+}
+
+impl MigratingKeyStore {
+    pub fn new(current: Arc<dyn KeyStore>, legacy: Arc<dyn KeyStore>) -> Self {
+        MigratingKeyStore { current, legacy }
+    }
+
+    /// The OS items of `account`: [`SERVICE`], with [`LEGACY_SERVICE`] behind it.
+    pub fn os(account: &str) -> Self {
+        MigratingKeyStore::new(
+            Arc::new(OsKeyStore { service: SERVICE.into(), account: account.into() }),
+            Arc::new(OsKeyStore { service: LEGACY_SERVICE.into(), account: account.into() }),
+        )
+    }
+}
+
+impl std::fmt::Debug for MigratingKeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MigratingKeyStore")
+    }
+}
+
+impl KeyStore for MigratingKeyStore {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.current.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.current.store(value)
+    }
+    /// The current item, and the legacy one when it holds the same key (the copy of an
+    /// unfinished move); a legacy item with another value is not this key and is left.
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        let value = self.current.load()?;
+        let had = self.current.delete()?;
+        if let Some(v) = value {
+            drop_legacy_copy(&*self.legacy, &v);
+        }
+        Ok(had)
+    }
+    fn legacy(&self) -> Option<&dyn KeyStore> {
+        Some(&*self.legacy)
+    }
+}
+
+/// The legacy item's `value` opened the vault and `current` has no item: copy it, read
+/// it back, compare, and only then delete the legacy item. A failure at any step leaves
+/// the legacy item as it is (the vault is open with its key for this run either way) and
+/// the next open tries again. Logs name the items, never a value.
+pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: &[u8]) {
+    if let Err(e) = current.store(value) {
+        log::warn!("vault: the key could not be copied to the keyring item \"{SERVICE}\" ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
+        return;
+    }
+    match current.load() {
+        Ok(Some(back)) if back[..] == value[..] => {}
+        Ok(_) => {
+            log::warn!("vault: the key copied to the keyring item \"{SERVICE}\" did not read back the same; the item \"{LEGACY_SERVICE}\" is kept and used");
+            return;
+        }
+        Err(e) => {
+            log::warn!("vault: the key copied to the keyring item \"{SERVICE}\" could not be read back ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
+            return;
+        }
+    }
+    match legacy.delete() {
+        Ok(_) => log::info!("vault: the key moved from the keyring item \"{LEGACY_SERVICE}\" to \"{SERVICE}\""),
+        Err(e) => log::warn!("vault: the keyring item \"{LEGACY_SERVICE}\" could not be deleted ({e}); the next start deletes it"),
+    }
+}
+
+/// The current item's `value` opened the vault: a legacy item with the same value is the
+/// copy an interrupted [`move_legacy`] left, and is deleted. One with another value (an
+/// old build's own vault, a failed move followed by a rotation) is left as it is.
+pub(crate) fn drop_legacy_copy(legacy: &dyn KeyStore, value: &[u8]) {
+    match legacy.load() {
+        Ok(Some(old)) if old[..] == value[..] => match legacy.delete() {
+            Ok(_) => log::info!("vault: deleted the keyring item \"{LEGACY_SERVICE}\", a copy of \"{SERVICE}\""),
+            Err(e) => log::warn!("vault: the keyring item \"{LEGACY_SERVICE}\" could not be deleted ({e}); the next start deletes it"),
+        },
+        Ok(Some(_)) => log::info!("vault: the keyring item \"{LEGACY_SERVICE}\" holds another key and is left as it is"),
+        Ok(None) | Err(_) => {}
     }
 }
 

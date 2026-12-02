@@ -41,7 +41,9 @@ impl Drop for Env {
     fn drop(&mut self) {
         // the key-store vault of this config directory has its own OS item: remove it
         #[cfg(windows)]
-        let _ = ferrum_platform::keystore::delete(ferrum_vault::keystore::SERVICE, &key_account(Some(&self.cfg)));
+        for service in [ferrum_vault::keystore::SERVICE, ferrum_vault::keystore::LEGACY_SERVICE] {
+            let _ = ferrum_platform::keystore::delete(service, &key_account(Some(&self.cfg)));
+        }
     }
 }
 
@@ -144,9 +146,9 @@ pub fn cmd(id: &str, args: Value) -> String {
     format!("cmd {id} {args}\n")
 }
 
-/// The user-scope vault directory (`<config>/connections/`).
+/// The user-scope vault directory (`<config>/vault/`).
 pub fn vault_dir(e: &Env) -> PathBuf {
-    e.cfg.join("connections")
+    e.cfg.join(ferrum_vault::store::DIR_NAME)
 }
 
 /// The `catalogs` template: Basic `public_key` / `secret_key`, projects, `stage`, `tst`,
@@ -170,7 +172,7 @@ pub fn catalogs_template(origin: &str) -> Template {
 /// (the entries' values) with the library, as the app would have. Windows: a key-store
 /// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
 pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
-    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
     let mut conns = Connections::default();
     for t in templates {
         conns.add_template(t.clone()).expect("a valid template");
@@ -213,7 +215,7 @@ fn open_or_create_vault(_e: &Env, dir: &VaultDir) -> VaultFile {
 /// `stage`, `tst`, `prod`), each with `projects` projects `p<n>-abcdefghijklmnopqrstuvwxyz`
 /// in the three environments, every `fields_set` filled. Returns the instance count.
 pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
-    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
     let mut conns = Connections::default();
     let today = ferrum_vault::today_utc();
     for t in 0..templates {
@@ -296,7 +298,7 @@ pub fn unlock() -> String {
 
 /// The ids of the secrets in the vault [`seed`] wrote (opened with the library).
 pub fn vault_ids(e: &Env) -> Vec<String> {
-    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
     let vault = open_or_create_vault(e, &dir);
     vault.ids().map(|i| i.as_str().to_string()).collect()
 }
