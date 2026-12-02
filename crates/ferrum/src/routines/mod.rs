@@ -223,7 +223,7 @@ pub fn remove(wb: &mut Workbench, id: &str) {
 // ------------------------------------------------------------------ the scheduler
 
 fn ensure_timer(wb: &mut Workbench) -> Option<Arc<ferrum_platform::walltimer::WallTimer>> {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "ensure_timer") {
         return None;
     }
     if let Some(t) = &st(wb).timer {
@@ -325,7 +325,7 @@ pub fn replan(wb: &mut Workbench) {
 
 /// Start a run of `id` now (Run Now, the scheduler).
 pub fn start_run(wb: &mut Workbench, id: &str, trigger: Trigger, due: Option<i64>) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "start_run") {
         return;
     }
     let Some(r) = get(wb, id) else { return };
@@ -443,7 +443,9 @@ fn unit_dir() -> PathBuf {
 }
 
 fn os_job(wb: &mut Workbench, id: String, routine: Option<Routine>) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    // Registering with the OS scheduler is refused with Agents off; removing a registration never
+    // is (a switch that turns Agents off must be able to take its routines out of the scheduler).
+    if routine.is_some() && crate::features::refused(wb, crate::features::Feature::Agents, "os_job") {
         return;
     }
     let (tx, waker, zone) = (st(wb).tx.clone(), wb.waker.clone(), st(wb).zone.clone());
@@ -740,4 +742,25 @@ pub fn shutdown(wb: &mut Workbench) {
 
 pub fn local_routine_folder_matches(wb: &Workbench, r: &Routine) -> bool {
     matches!(r.place, Where::Local | Where::CodexCloud { .. }) && crate::agent::hostfs::root(wb).is_some_and(|p| ferrum_platform::paths::eq(&p, std::path::Path::new(&r.folder)))
+}
+/// Test entry (`workbench.test.featureEntry`): the guarded starters, called directly.
+pub(crate) fn entry_probe(wb: &mut Workbench, what: &str, a: &Value) {
+    let id = a.get("id").and_then(Value::as_str).unwrap_or("none").to_string();
+    match what {
+        "register" => {
+            if let Ok(r) = Routine::from_json(&a["routine"]) {
+                register(wb, &r);
+            }
+        }
+        "unregister" => unregister(wb, &id),
+        "run" => start_run(wb, &id, Trigger::Manual, None),
+        "timer" => {
+            let _ = ensure_timer(wb);
+        }
+        _ => {
+            if let Ok(r) = Routine::from_json(&a["routine"]) {
+                cloud_ui::entry_probe(wb, &r);
+            }
+        }
+    }
 }

@@ -189,7 +189,9 @@ pub fn agents_used(wb: &mut Workbench) -> Vec<String> {
 
 /// Write the index on the writer thread (blocked on its queue when idle).
 pub(crate) fn save(wb: &mut Workbench) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    // NOTE for the live switch: with Agents off this returns before it bumps the history
+    // version, so a pending history write is not flushed. Flush the history BEFORE Agents is stopped.
+    if crate::features::refused(wb, crate::features::Feature::Agents, "save") {
         return;
     }
     let Some(ix) = wb.agent.history.index.as_ref() else { return };
@@ -244,7 +246,7 @@ fn trash_local(p: &Path) -> Result<(), String> {
 /// machine, or on the remote host through its Ferrum server. `done` turns the answer into
 /// a message for the UI.
 fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Msg + Send + 'static) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "claude_request") {
         return;
     }
     let tx = wb.agent.history.tx.clone();
@@ -1028,6 +1030,12 @@ pub fn dump(wb: &Workbench) -> Value {
         "open": hs.index.as_ref().and_then(|ix| folder(wb).and_then(|(k, _)| ix.open.get(&k).cloned())).map(|(a, i)| json!([a, i])),
         "indexEntries": hs.index.as_ref().map(|ix| ix.entries.len()),
     })
+}
+
+/// Test entry (`workbench.test.featureEntry`): the guarded starters, called directly.
+pub(crate) fn entry_probe(wb: &mut Workbench) {
+    save(wb);
+    claude_request(wb, json!({"op": "list"}), |_| Msg::ClaudeList { generation: 0, result: Err("test".into()) });
 }
 
 #[cfg(test)]

@@ -37,7 +37,8 @@ fn main() {
             applog::init(true);
             // user settings only; no window and no feature object exists here
             if !ferrum::features::Features::from_user(&ferrum_workspace::Settings::load_default(None)).on(ferrum::features::Feature::Agents) {
-                // (a run with no console, from the OS scheduler, leaves this line and nothing else)
+                // (On Windows, with no console, this warning goes nowhere: Ferrum keeps no log file;
+                // the exit code is the only trace. Under systemd it reaches the user journal.)
                 log::warn!("--run-routine was refused: {}", ferrum::features::Feature::Agents.off_text());
                 eprintln!("ferrum: {}", ferrum::features::Feature::Agents.off_text());
                 std::process::exit(2);

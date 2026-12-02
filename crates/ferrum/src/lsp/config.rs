@@ -10,10 +10,10 @@ use serde_json::{Map, Value};
 use crate::host::HostPath;
 use std::collections::HashMap;
 
-/// `ferrum.lsp.enabled` (default true) and the Language servers switch. The switch is read from
-/// the USER layer only (`Features::from_user`): a workspace value can never turn it on.
+/// `ferrum.lsp.enabled` (default true). The Language servers switch is `wb.features`, asked by
+/// [`crate::lsp`] where this is read.
 pub fn enabled(settings: &Settings) -> bool {
-    crate::features::Features::from_user(settings).on(crate::features::Feature::LanguageServers) && settings.value("ferrum.lsp.enabled").as_bool().unwrap_or(true)
+    settings.value("ferrum.lsp.enabled").as_bool().unwrap_or(true)
 }
 
 #[derive(Clone, Debug, PartialEq)]

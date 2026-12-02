@@ -222,7 +222,11 @@ fn added_programs(wb: &Workbench) -> Vec<ferrum_remote::msg_types::AgentProgramW
 /// The WSL distributions to try (on a thread: `wsl.exe -l -v` can take a second), the
 /// default one first. Scripted tests on Linux: `FERRUM_TEST_WSL_DISTROS` (comma separated),
 /// each the direct test server (`test+<name>`). Elsewhere: none.
-fn list_distros(wb: &Workbench) -> Option<crossbeam_channel::Receiver<Vec<String>>> {
+pub(crate) fn list_distros(wb: &Workbench) -> Option<crossbeam_channel::Receiver<Vec<String>>> {
+    // The later step of the scratch flow (after a wake) comes here too: wsl.exe is Remote's.
+    if crate::features::refused(wb, crate::features::Feature::Remote, "list_distros") {
+        return None;
+    }
     let test = wb.start.test_mode && cfg!(not(windows));
     if !test && !cfg!(windows) {
         return None;

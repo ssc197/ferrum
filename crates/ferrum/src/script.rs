@@ -1583,6 +1583,7 @@ impl Workbench {
         out["remote"] = crate::host::ui::dump(self);
         out["components"] = crate::components::dump(self);
         out["features"] = crate::features::dump(self);
+        out["featuresRefused"] = json!(crate::features::refused_sites());
         out["firstStart"] = Value::Bool(crate::features::first_start());
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());

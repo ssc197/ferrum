@@ -820,3 +820,130 @@ fn workspace_cannot_reenable_language_servers() {
     assert_eq!(children(&st), 0, "{}", st["process"]["children"]);
     assert!(!started, "a workspace value started the server");
 }
+
+
+fn refused_list(st: &Value) -> Vec<String> {
+    st["featuresRefused"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+fn routine_json(host: Option<&str>) -> Value {
+    use ferrum_agent::routines::{AgentKind, Routine, Schedule, Where};
+    Routine {
+        id: "r0000000000f3".into(),
+        name: "Tidy".into(),
+        folder: "/tmp".into(),
+        host: host.map(str::to_string),
+        agent: AgentKind::Claude,
+        prompt: "x".into(),
+        mode: "acceptEdits".into(),
+        schedule: Schedule::Weekdays { hh: 9, mm: 0 },
+        enabled: true,
+        run_if_missed: false,
+        notify_success: false,
+        when_closed: true,
+        place: Where::Local,
+        since: 0,
+        created: 0,
+    }
+    .to_json()
+}
+
+fn entries(feature: &str, names: &[&str], extra: &str) -> String {
+    names.iter().map(|n| entry(feature, &format!(r#", "entry": "{n}"{extra}"#))).collect()
+}
+
+/// Agents: the guarded starters of the agent service, history, the `@` search, the customize
+/// requests, Agent Mode's new window and the routines (`guard::project_gate`, `new_session`, `warm`,
+/// `spawn_snapshot`, `prompt_check`; `history::save`, `claude_request`; `at_files::search`;
+/// `customize::submit`; `spawn_window`; `routines::start_run`, `ensure_timer`, `os_job`, the cloud
+/// `job` and `start_remote_run`). `attach::query` has no entry here: it needs a remote agent host
+/// (an `Arc<RemoteAgents>`), which `ensure_remote` never opens with Agents off.
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_off_refuses_every_starter_by_name() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rj = routine_json(Some("wsl+Ubuntu")).to_string();
+    let extra = format!(r#", "id": "r0000000000f3", "routine": {rj}"#);
+    let local_extra = format!(r#", "id": "r0000000000f3", "routine": {}"#, routine_json(None));
+    let script = format!(
+        "settle\n{}{}{}{}wait 500",
+        entries("agents", &["probe", "spawnWindow"], ""),
+        entries("agents", &["routine:run", "routine:timer", "routine:cloud"], &extra),
+        entries("agents", &["routine:register"], &local_extra),
+        ""
+    );
+    let sites = ["save", "claude_request", "search", "submit", "project_gate", "new_session", "warm", "spawn_snapshot", "prompt_check", "spawn_window", "start_run", "ensure_timer", "os_job", "job", "start_remote_run"];
+    let settings = agent_settings(scratch.path(), r#""ferrum.features.agents": false,"#);
+    let ((code, err), st) = run_x(&settings, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let got = refused_list(&st);
+    for s in sites {
+        assert!(got.iter().any(|g| g == s), "no refusal at {s}: {got:?}");
+    }
+    assert_eq!(children(&st), 0, "{}", st["process"]["children"]);
+    let n = names(&st);
+    assert!(!n.contains("ferrum-agent") && !n.contains("ferrum-routine") && !n.contains("ferrum-customize"), "{n}");
+    // control: with Agents on none of them is refused
+    let settings = agent_settings(scratch.path(), "");
+    let ((code, err), on) = run_x(&settings, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "control: {err}");
+    assert_eq!(refused_list(&on), Vec::<String>::new(), "control");
+}
+
+/// Collaboration: `copy_link_ssh`, `begin`, `retry`, `start_join_via` and `start` each refuse by name.
+#[cfg(target_os = "linux")]
+#[test]
+fn collaboration_off_refuses_every_starter_by_name() {
+    let script = format!("settle\n{}wait 300", entries("collaboration", &["copyLinkSsh", "begin", "retry", "start"], "") + &entry("collaboration", &format!(r#", "entry": "join", "link": "{LINK}""#)));
+    let st = run_ok(&off("collaboration"), &[], &script);
+    let got = refused_list(&st);
+    for s in ["copy_link_ssh", "begin", "retry", "start", "start_join_via"] {
+        assert!(got.iter().any(|g| g == s), "no refusal at {s}: {got:?}");
+    }
+    assert_eq!(st["collab"]["role"], "none");
+    // control: with it on none is refused
+    let on = run_ok("{}", &[], &script);
+    assert_eq!(refused_list(&on), Vec::<String>::new(), "control");
+}
+
+/// Remote: the two listing threads and the scratch flow's WSL listing refuse by name (the sign-in,
+/// reconnect and resume refusals are in `remote_launchers.rs`, which has a remote window).
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_off_refuses_the_listing_threads_by_name() {
+    let script = format!("settle\n{}wait 300", entries("remote", &["listing", "distroList", "listDistros"], ""));
+    let st = run_ok(&off("remote"), &[], &script);
+    let got = refused_list(&st);
+    for s in ["spawn_listing", "start_distro_list", "list_distros"] {
+        assert!(got.iter().any(|g| g == s), "no refusal at {s}: {got:?}");
+    }
+    assert!(!names(&st).contains("ferrum-wsl-list") && !names(&st).contains("ferrum-test-listing"), "{}", names(&st));
+    let on = run_ok("{}", &[], &script);
+    assert_eq!(refused_list(&on), Vec::<String>::new(), "control");
+}
+
+/// Language servers: no manager on any path. The two guards are tested alone: `new_manager`'s
+/// (the dumped `manager`) and the `enabled` conjunct of `install` (the dumped `enabled`); a folder
+/// switch's `stop_all` and a remote window's connect are the paths that used to make one.
+#[cfg(target_os = "linux")]
+#[test]
+fn language_servers_off_makes_no_manager_on_any_path() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let script = format!("settle\n{}{}wait 300", entry("languageServers", r#", "entry": "install""#), entry("languageServers", r#", "entry": "stopAll""#));
+    let st = run_ok_args(&off("languageServers"), &script, &[w]);
+    assert_eq!(st["lsp"]["manager"], false, "{}", st["lsp"]);
+    assert_eq!(st["lsp"]["enabled"], false, "{}", st["lsp"]);
+    assert!(refused_list(&st).iter().any(|s| s == "new_manager"));
+    assert_eq!(children(&st), 0);
+    // a remote window: the connect and the stop make no hosted manager either
+    let remote = format!("wait-state /remote/state \"connected\"\n{script}");
+    let st = remote_run(&off("languageServers"), &[], &remote, &["--remote", "test+direct:Ubuntu", w]);
+    assert_eq!(st["lsp"]["manager"], false, "{}", st["lsp"]);
+    // control: with the feature on the same path has a manager
+    let on = run_ok_args("{}", &script, &[w]);
+    assert_eq!(on["lsp"]["manager"], true, "control: {}", on["lsp"]);
+    assert_eq!(on["lsp"]["enabled"], true);
+}

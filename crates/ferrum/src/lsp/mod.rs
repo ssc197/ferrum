@@ -86,13 +86,11 @@ pub fn install(wb: &mut Workbench) {
         if wb.commands.test_mode && std::env::var_os("FERRUM_LSP_SIM_CLOCK").is_some() {
             SIM_CLOCK.get_or_init(ferrum_lsp::supervisor::ManualClock::new);
         }
-        s.enabled = config::enabled(&wb.settings);
+        s.enabled = config::enabled(&wb.settings) && wb.features.on(crate::features::Feature::LanguageServers);
         s.settings_json = config::configuration_for(wb);
         log_workspace_keys(&mut s, None);
         let tables = config::server_tables(wb);
-        // Language servers switched off (user layer): no manager at all, so nothing can be spawned.
-        let feature_on = crate::features::Features::from_user(&wb.settings).on(crate::features::Feature::LanguageServers);
-        s.manager = if feature_on { new_manager(wb, &tables, &s.settings_json) } else { None };
+        s.manager = new_manager(wb, &tables, &s.settings_json);
         s.limits = Some(compute_limits(wb, &tables));
         s.colors = diagnostics::Colors::from_theme(&wb.theme);
         // One watcher for the whole app: the LSP only adds directories to the workbench's.
@@ -113,6 +111,11 @@ pub(crate) static SIM_CLOCK: std::sync::OnceLock<std::sync::Arc<ferrum_lsp::supe
 /// [`check_command`], or — in a remote window — the server-side manager of the connected
 /// host (`None` while it is not connected). Configs, settings, limits and trust go to it.
 fn new_manager(wb: &Workbench, tables: &config::ServerTables, settings: &config::ConfigTable) -> Option<Mgr> {
+    // Language servers switched off: no manager on any path (install, stop_all, settings_changed),
+    // so nothing can be spawned and no hosted manager is opened on a remote server.
+    if crate::features::refused(wb, crate::features::Feature::LanguageServers, "new_manager") {
+        return None;
+    }
     if wb.host.is_remote() {
         let conn = wb.host.conn()?;
         let mut m = Mgr::remote(ferrum_remote::RemoteLsp::new(conn, wb.waker.clone()), wb.host.generation());
@@ -240,7 +243,7 @@ pub fn settings_changed(wb: &mut Workbench) {
     if !s.installed {
         return;
     }
-    let enabled = config::enabled(&wb.settings);
+    let enabled = config::enabled(&wb.settings) && wb.features.on(crate::features::Feature::LanguageServers);
     let tables = config::server_tables(wb);
     let settings = config::configuration_for(wb);
     s.colors = diagnostics::Colors::from_theme(&wb.theme);
@@ -1147,6 +1150,7 @@ pub fn dump_state(wb: &Workbench) -> Value {
     let q = |f: f64| if perf.is_empty() { 0.0 } else { perf[((perf.len() - 1) as f64 * f).round() as usize] };
     json!({
         "enabled": s.enabled,
+        "manager": s.manager.is_some(),
         "docs": docs,
         "servers": servers,
         "diagnostics": { "errors": e, "warnings": w, "infos": i, "files": s.files.len() },

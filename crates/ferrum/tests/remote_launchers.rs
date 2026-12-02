@@ -1005,16 +1005,64 @@ fn remote_entry(entry: &str, off: bool) -> (Run, usize) {
     (r, n)
 }
 
+fn entry_site(entry: &str) -> &'static str {
+    match entry {
+        "reconnect" => "reconnect",
+        "taskExited" => "task_exited",
+        "startSignIn" => "start_sign_in",
+        _ => "resume",
+    }
+}
+
 fn remote_off_refuses(entry: &str) {
     let (r, n) = remote_entry(entry, true);
     assert_eq!(n, 1, "{entry}: a second connection was started ({n})");
     let names = r.state["process"]["threadNames"].to_string();
     assert!(!names.contains("ferrum-remote-boot"), "{entry}: {names}");
     assert!(notified(&r, ferrum::features::Feature::Remote.off_text()), "{entry}: {}", r.state["notifications"]);
+    // the window does not wait for a connection that will never start: it is failed, with the reason
+    assert_eq!(r.state["remote"]["state"], "failed", "{entry}: {}", r.state["remote"]);
+    assert!(r.state["remote"].to_string().contains("turned off"), "{entry}: {}", r.state["remote"]);
+    assert!(r.state["featuresRefused"].to_string().contains(entry_site(entry)), "{entry}: {}", r.state["featuresRefused"]);
     // control: with Remote on the same entry connects again
     let (r, n) = remote_entry(entry, false);
     assert!(n >= 2, "control {entry}: {n}");
     assert_eq!(r.state["remote"]["state"], "connected");
+    assert_eq!(r.state["featuresRefused"], serde_json::json!([]), "control {entry}");
+}
+
+/// The sign-in's own start (the terminal task that runs ssh) refuses too; the control starts it.
+#[test]
+fn remote_off_starts_no_sign_in_terminal() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let run_it = |off: bool| {
+        let sw = if off { ", \"switchOff\": true" } else { "" };
+        let script = format!("cmd workbench.test.featureEntry {{\"feature\": \"remote\", \"entry\": \"startSignIn\"{sw}}}\nwait 800\nsettle");
+        let r = run(&e, Launcher::Ssh, &script);
+        assert_eq!(r.code, 0, "{}", tail(&r.err));
+        r
+    };
+    let r = run_it(true);
+    assert_eq!(r.state["remote"]["state"], "failed", "{}", r.state["remote"]);
+    assert!(r.state["featuresRefused"].to_string().contains("start_sign_in"));
+    assert!(!notified(&r, "ssh needs you"), "{}", r.state["notifications"]);
+    let r = run_it(false);
+    assert!(notified(&r, "ssh needs you"), "control: {}", r.state["notifications"]);
+}
+
+/// A task exit that is not an ssh sign-in's end (the window is not signing in) raises no notice and
+/// changes nothing, with Remote off or on.
+#[test]
+fn an_unrelated_task_exit_is_not_a_refusal() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let script = "cmd workbench.test.featureEntry {\"feature\": \"remote\", \"entry\": \"taskExitedOther\", \"switchOff\": true}\nwait 500\nsettle";
+    let r = run(&e, Launcher::Ssh, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected", "{}", r.state["remote"]);
+    assert!(!notified(&r, ferrum::features::Feature::Remote.off_text()), "{}", r.state["notifications"]);
+    assert_eq!(r.state["featuresRefused"], serde_json::json!([]));
 }
 
 #[test]

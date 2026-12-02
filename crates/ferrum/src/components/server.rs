@@ -89,15 +89,16 @@ pub fn download_for_window(wb: &mut Workbench) {
 /// waiting for exactly that server. Anything else (the window moved on, another host) is left
 /// alone.
 pub fn resume(wb: &mut Workbench, id: &str) {
-    if crate::host::refused_off(wb) {
-        return;
-    }
     let waker = wb.waker.clone();
     let test_mode = wb.start.test_mode;
     let Some(r) = wb.host.remote_mut() else { return };
     if !matches!(&r.phase, Phase::NeedsServer(n) if n == id) {
         return;
     }
+    if crate::host::refused_off(wb, "resume") {
+        return;
+    }
+    let Some(r) = wb.host.remote_mut() else { return };
     log::info!("remote: the server {id} is here; connecting to {} again", r.label());
     crate::host::start(r, &waker, test_mode);
     wb.toasts.dismiss_key(TOAST);

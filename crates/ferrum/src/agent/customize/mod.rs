@@ -726,7 +726,7 @@ fn timeout_of(req: &Request) -> Duration {
 
 /// Run `req` on the agent host on a background thread; the answer comes back on a wake.
 fn submit(wb: &mut Workbench, req: Request, tag: Tag) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "submit") {
         return;
     }
     let tx = wb.agent.custom.tx.clone();
@@ -1958,6 +1958,11 @@ pub fn dump(wb: &Workbench) -> Value {
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
         "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb),
     })
+}
+
+/// Test entry (`workbench.test.featureEntry`): the request thread's starter, called directly.
+pub(crate) fn entry_probe(wb: &mut Workbench) {
+    submit(wb, Request::Scan, Tag::Scan);
 }
 
 #[cfg(test)]

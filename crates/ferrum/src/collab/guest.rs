@@ -116,7 +116,7 @@ pub fn start_join(wb: &mut Workbench, cx: &mut Cx, link: &str) {
 /// own `ssh` field does the same without asking.
 pub fn start_join_via(wb: &mut Workbench, cx: &mut Cx, link: &str, ssh: Option<&str>) {
     // Before the link is looked at: nothing of it is parsed or kept.
-    if super::refused_off(wb) {
+    if super::refused_off(wb, "start_join_via") {
         return;
     }
     let mut invite = match Invite::parse(link) {
@@ -223,8 +223,8 @@ fn join_here(wb: &mut Workbench, cx: &mut Cx, invite: Invite) {
 }
 
 /// Resolve the link's addresses off the UI thread, then dial.
-fn begin(wb: &mut Workbench) {
-    if super::refused_off(wb) {
+pub(crate) fn begin(wb: &mut Workbench) {
+    if super::refused_off(wb, "begin") {
         return;
     }
     let waker = wb.waker.clone();
@@ -434,7 +434,7 @@ fn failed(wb: &mut Workbench, text: String) {
 
 /// `ferrum.collab.retryJoin` (the failure's Retry; `rejoin` after a disconnect).
 pub fn retry(wb: &mut Workbench, cx: &mut Cx) {
-    if super::refused_off(wb) {
+    if super::refused_off(wb, "retry") {
         return;
     }
     let Some(g) = wb.collab.guest.as_ref() else { return };

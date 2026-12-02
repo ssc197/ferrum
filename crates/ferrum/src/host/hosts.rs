@@ -24,8 +24,8 @@ pub enum Listing {
     Added(Result<String, String>),
 }
 
-fn spawn_listing(wb: &mut Workbench, name: &str, f: impl FnOnce() -> Listing + Send + 'static) {
-    if !wb.features.on(crate::features::Feature::Remote) {
+pub(crate) fn spawn_listing(wb: &mut Workbench, name: &str, f: impl FnOnce() -> Listing + Send + 'static) {
+    if crate::features::refused(wb, crate::features::Feature::Remote, "spawn_listing") {
         wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
         return;
     }

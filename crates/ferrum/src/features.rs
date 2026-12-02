@@ -196,6 +196,29 @@ fn warn_invalid(user: &Map<String, Value>) {
     }
 }
 
+/// Entry points that refused a switched-off feature (site names, in order), for tests: the dump
+/// shows them as `/featuresRefused`. Only the guards call this, so a test that expects a site in it
+/// fails when the guard is removed.
+static REFUSED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Is `f` off? Records `site` when it is. The one check every entry point makes before it starts
+/// anything (in-memory only).
+pub fn refused(wb: &Workbench, f: Feature, site: &'static str) -> bool {
+    if wb.features.on(f) {
+        return false;
+    }
+    if let Ok(mut v) = REFUSED.lock()
+        && v.len() < 256
+    {
+        v.push(site);
+    }
+    true
+}
+
+pub fn refused_sites() -> Vec<&'static str> {
+    REFUSED.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
 /// Install a feature: run its install function inside the feature's command scope, record the
 /// views it registers in `wb.feature_views`, once per process. A feature that is off is not
 /// installed at all: no view, extension, decoration, subscription or command. The switches
@@ -223,12 +246,15 @@ pub fn install(wb: &mut Workbench, f: Feature) {
 
 /// Scripted tests only: `workbench.test.featureEntry {"feature": "<id>", "entry": "<name>"}` calls
 /// a feature's entry point directly, bypassing the command table (which hides a switched-off
-/// feature's commands), to prove that the entry point itself refuses. Entries, per feature:
-/// collaboration `start` (default), `join` (`"link"`), `copyLinkSsh`; agents `detect`, `start`
-/// (the selected agent); remote `reconnect`, `taskExited` (a finished ssh sign-in), `resume`
-/// (a finished server download); languageServers `install`. `"switchOff": true` first turns the
-/// feature off in this window (what a live switch does; the switches are read once at
-/// start-up until then).
+/// feature's commands), to prove that the entry point itself refuses. `"switchOff": true` first
+/// turns the feature off in this window, in `wb.features` and in the command table's copy (what a
+/// live switch will do to both; it installs or removes nothing). Entries, per feature:
+/// collaboration `start` (default), `join` (`"link"`), `copyLinkSsh`, `begin`, `retry`;
+/// agents `detect`, `start`, `probe` (the guard's starters, history, `@` search, customize),
+/// `spawnWindow`, `routine:<register|unregister|run|timer|cloud>` (`"id"`, `"routine"`);
+/// remote `reconnect`, `taskExited` (a finished ssh sign-in), `taskExitedOther` (an unrelated
+/// task), `resume`, `startSignIn`, `listing`, `distroList`, `listDistros`; languageServers
+/// `install`, `stopAll`. The refusals are listed in `/featuresRefused` of the dump.
 pub fn register_test_entry(wb: &mut Workbench) {
     use crate::commands::Command;
     wb.commands.register(
@@ -236,30 +262,45 @@ pub fn register_test_entry(wb: &mut Workbench) {
             let Some(f) = a.get("feature").and_then(Value::as_str).and_then(Feature::from_id) else { return };
             if a.get("switchOff").and_then(Value::as_bool).unwrap_or(false) {
                 wb.features = wb.features.with(f, false);
+                wb.commands.set_features(wb.features);
             }
             let entry = a.get("entry").and_then(Value::as_str).unwrap_or("");
             let link = a.get("link").and_then(Value::as_str).unwrap_or("");
             match (f, entry) {
                 (Feature::Collaboration, "join") => crate::collab::guest::start_join_via(wb, cx, link, None),
                 (Feature::Collaboration, "copyLinkSsh") => crate::collab::session::copy_link_ssh(wb, cx, a),
+                (Feature::Collaboration, "begin") => crate::collab::guest::begin(wb),
+                (Feature::Collaboration, "retry") => crate::collab::guest::retry(wb, cx),
                 (Feature::Collaboration, _) => crate::collab::session::start(wb, cx, false, None),
                 (Feature::Agents, e) => {
                     if !wb.agent.installed {
                         crate::agent::reload_settings(wb);
                     }
-                    if e == "start" {
-                        let id = wb.agent.selected.clone();
-                        if let Err(why) = crate::agent::start(wb, &id) {
-                            wb.notify(crate::notify::Level::Info, &why);
+                    match e {
+                        "start" => {
+                            let id = wb.agent.selected.clone();
+                            if let Err(why) = crate::agent::start(wb, &id) {
+                                wb.notify(crate::notify::Level::Info, &why);
+                            }
                         }
-                    } else {
-                        crate::agent::ensure_detect(wb, true);
+                        "probe" => {
+                            crate::agent::guard::entry_probe(wb);
+                            crate::agent::history::entry_probe(wb);
+                            crate::agent::chat::at_files::entry_probe(wb);
+                            crate::agent::customize::entry_probe(wb);
+                        }
+                        "spawnWindow" => crate::agent_mode::nav::spawn_window(wb, vec!["--ide".into()]),
+                        r if r.starts_with("routine:") => crate::routines::entry_probe(wb, &r["routine:".len()..], a),
+                        _ => crate::agent::ensure_detect(wb, true),
                     }
                 }
                 (Feature::Remote, "taskExited") => {
                     if let Some(r) = wb.host.remote_mut() {
                         r.phase = crate::host::Phase::SigningIn(String::new());
                     }
+                    crate::host::connect::task_exited(wb, crate::host::connect::SIGNIN_TAG, Some(0));
+                }
+                (Feature::Remote, "taskExitedOther") => {
                     crate::host::connect::task_exited(wb, crate::host::connect::SIGNIN_TAG, Some(0));
                 }
                 (Feature::Remote, "resume") => {
@@ -269,7 +310,14 @@ pub fn register_test_entry(wb: &mut Workbench) {
                     }
                     crate::components::server::resume(wb, id);
                 }
+                (Feature::Remote, "startSignIn") => crate::host::connect::start_sign_in(wb, cx, "test", "true".into(), Vec::new(), "test"),
+                (Feature::Remote, "listing") => crate::host::hosts::spawn_listing(wb, "ferrum-test-listing", || crate::host::hosts::Listing::Hosts(Vec::new())),
+                (Feature::Remote, "distroList") => crate::host::ui::start_distro_list(wb),
+                (Feature::Remote, "listDistros") => {
+                    let _ = crate::agent_mode::scratch::list_distros(wb);
+                }
                 (Feature::Remote, _) => crate::host::reconnect(wb, cx),
+                (Feature::LanguageServers, "stopAll") => crate::lsp::stop_all(wb, "test"),
                 (Feature::LanguageServers, _) => crate::lsp::install(wb),
                 (Feature::Vault, _) => {}
             }

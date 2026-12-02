@@ -202,8 +202,8 @@ pub fn update_status(wb: &mut Workbench) {
 
 /// Collaboration is switched off: say so and tell the caller to stop. Every entry point that
 /// would open a listener, dial, resolve an address or start a child asks this first.
-pub(crate) fn refused_off(wb: &mut Workbench) -> bool {
-    if wb.features.on(crate::features::Feature::Collaboration) {
+pub(crate) fn refused_off(wb: &mut Workbench, site: &'static str) -> bool {
+    if !crate::features::refused(wb, crate::features::Feature::Collaboration, site) {
         return false;
     }
     log::info!("Collaboration is turned off: nothing was started");

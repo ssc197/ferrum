@@ -274,8 +274,8 @@ pub fn show_menu(wb: &mut Workbench) {
 }
 
 /// Distros for the picker, read on a thread (`wsl.exe -l -v` can take a second).
-fn start_distro_list(wb: &mut Workbench) {
-    if !wb.features.on(crate::features::Feature::Remote) {
+pub(crate) fn start_distro_list(wb: &mut Workbench) {
+    if crate::features::refused(wb, crate::features::Feature::Remote, "start_distro_list") {
         wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
         return;
     }

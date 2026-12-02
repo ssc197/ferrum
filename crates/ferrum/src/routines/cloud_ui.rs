@@ -234,7 +234,7 @@ fn program(agent: AgentKind) -> Result<ferrum_platform::cli::Program, String> {
 
 
 fn job(wb: &mut Workbench, what: &str, f: impl FnOnce() -> CloudMsg + Send + 'static) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "job") {
         return;
     }
     let (tx, waker) = (st(wb).tx.clone(), wb.waker.clone());
@@ -574,7 +574,7 @@ pub fn on_msg(wb: &mut Workbench, cx: &mut Cx, m: CloudMsg) {
 /// A run of a routine whose folder is in a WSL distribution: through the Ferrum server
 /// there (the window's agent host channel of that folder).
 pub fn start_remote_run(wb: &mut Workbench, r: &Routine, trigger: Trigger, due: Option<i64>) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "start_remote_run") {
         return;
     }
     let fail = |wb: &mut Workbench, why: &str| {
@@ -693,4 +693,9 @@ pub fn dump(wb: &Workbench) -> Value {
         }).collect::<Vec<_>>(),
         "commands": c.commands, "applied": c.applied,
     })
+}
+/// Test entry (`workbench.test.featureEntry`): the cloud job and the remote run, called directly.
+pub(crate) fn entry_probe(wb: &mut Workbench, r: &Routine) {
+    job(wb, "probe", || CloudMsg::Exec(Err("test".into())));
+    start_remote_run(wb, r, Trigger::Manual, None);
 }

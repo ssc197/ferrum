@@ -805,28 +805,37 @@ fn watcher_events(wb: &mut Workbench, _cx: &mut Cx) -> bool {
 }
 
 /// Remote development is off and this window is a remote window that is not a collaboration
-/// guest's: say so and tell the caller to stop. Every caller of [`start`] that has a `Workbench`
-/// asks this first (a guest uses the remote machinery and is never refused by this switch).
-pub(crate) fn refused_off(wb: &mut Workbench) -> bool {
-    if wb.features.on(crate::features::Feature::Remote) || !wb.host.is_remote() || wb.host.is_collab() {
+/// guest's: say so, fail the window's connection with the reason and tell the caller to stop.
+/// Every caller of [`start`] that has a `Workbench` asks this after its own phase checks (a guest
+/// uses the remote machinery and is never refused by this switch).
+pub(crate) fn refused_off(wb: &mut Workbench, site: &'static str) -> bool {
+    if !wb.host.is_remote() || wb.host.is_collab() || !crate::features::refused(wb, crate::features::Feature::Remote, site) {
         return false;
     }
     log::info!("Remote development is turned off: the connection was not started");
-    wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
+    let why = crate::features::Feature::Remote.off_text();
+    // The window must not wait for a connection that will never start: it is failed, with the
+    // reason, and the remote menu offers its way out.
+    if let Some(r) = wb.host.remote_mut() {
+        r.phase = Phase::Failed(why.to_string());
+    }
+    wb.notify(Level::Info, why);
+    wb.update_builtin_status();
     true
 }
 
 /// Explicit reconnect ("Reconnect" on the banner, or the command).
 pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
-    if refused_off(wb) {
+    let Some(r) = wb.host.remote_mut() else { return };
+    if matches!(r.phase, Phase::Connected | Phase::Opening | Phase::Installing | Phase::Connecting | Phase::SigningIn(_)) {
+        return;
+    }
+    if refused_off(wb, "reconnect") {
         return;
     }
     let waker = wb.waker.clone();
     let test_mode = wb.start.test_mode;
     let Some(r) = wb.host.remote_mut() else { return };
-    if matches!(r.phase, Phase::Connected | Phase::Opening | Phase::Installing | Phase::Connecting | Phase::SigningIn(_)) {
-        return;
-    }
     // A new attempt: ssh is tried non-interactively first again.
     r.signed_in = false;
     wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);

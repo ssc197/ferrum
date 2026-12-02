@@ -683,3 +683,29 @@ fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
     assert_eq!(cloud(&state(&e, "f.json"))["claudeVisibility"], "compact");
     assert_eq!(log_lines(&plog), 2);
 }
+
+/// With Agents off the OS scheduler can still be emptied (a switch that turns Agents off must take
+/// its routines out of it, or every scheduled run would exit with code 2 for ever), but nothing is
+/// registered.
+#[test]
+fn with_agents_off_unregistering_works_and_registering_is_refused() {
+    let e = setup(json!([]));
+    set_user(&e, "ferrum.features.agents", json!(false));
+    let mut r = routine(&e, "r0000000000f2", Schedule::Weekdays { hh: 9, mm: 0 }, now());
+    r.when_closed = true;
+    let entry = |what: &str| cmd("workbench.test.featureEntry", json!({"feature": "agents", "entry": format!("routine:{what}"), "id": r.id, "routine": r.to_json()}));
+    let s = format!("settle\n{}wait 1500\n{}wait 1500\n{}", entry("unregister"), entry("register"), dump(&e, "a.json"));
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let log = std::fs::read_to_string(e.root.join("os.log")).unwrap_or_default();
+    assert!(log.contains(r#""disable","--now","ferrum-routine-r0000000000f2.timer""#), "the removal did not reach the scheduler: {log}");
+    assert!(!log.contains(r#""enable""#), "a registration was made with Agents off: {log}");
+    let refused = state(&e, "a.json")["featuresRefused"].to_string();
+    assert!(refused.contains("os_job") && !refused.contains("unregister"), "{refused}");
+    // control: with Agents on the same register reaches the scheduler
+    let e = setup(json!([]));
+    let (code, out) = window(&e, &format!("settle\n{}wait 1500\n", entry("register")), Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let log = std::fs::read_to_string(e.root.join("os.log")).unwrap_or_default();
+    assert!(log.contains(r#""enable","--now","ferrum-routine-r0000000000f2.timer""#), "control: {log}");
+}

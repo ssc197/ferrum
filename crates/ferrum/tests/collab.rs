@@ -2339,7 +2339,23 @@ fn focus_requests_are_rate_limited() {
 /// this host"), and the sign-in forwards nothing (no agent, no X11, no forwardings).
 #[test]
 fn a_links_ssh_destination_asks_before_signing_in() {
+    ssh_guest_signs_in(false);
+}
+
+/// The same guest with Remote development switched off (Collaboration on): the sign-in
+/// (`host::connect::start_sign_in`) and its end (`task_exited`) are the guest's, and the
+/// Remote switch must not refuse them. Deleting the guest clause of `host::refused_off`
+/// makes this fail.
+#[test]
+fn a_guest_signs_in_through_ssh_with_remote_off() {
+    ssh_guest_signs_in(true);
+}
+
+fn ssh_guest_signs_in(remote_off: bool) {
     let e = env();
+    if remote_off {
+        std::fs::write(e.guest_cfg.join("settings.json"), json!({"ferrum.collab.userName": "Guest", "ferrum.features.remote": false}).to_string()).unwrap();
+    }
     host_settings(&e, json!({"ferrum.collab.listen": "loopback"}));
     let f = fakes(&e);
     let mut h = host(&e, &format!("{ACCEPT}{GUEST_GONE}"));
@@ -2372,6 +2388,9 @@ fn a_links_ssh_destination_asks_before_signing_in() {
         assert!(interactive[0].contains(o), "{o}: {}", interactive[0]);
     }
     assert!(lines.iter().filter(|x| x.contains("[-W]")).all(|x| x.contains("[ForwardAgent=no]") && x.contains("[ForwardX11=no]")), "{lines:#?}");
+    if remote_off {
+        assert_eq!(gr.state["features"]["remote"]["on"], false, "the guest ran with Remote off");
+    }
 }
 
 /// left the counting to the app): a raw guest that sends host-to-guest messages on its

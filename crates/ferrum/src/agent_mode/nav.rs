@@ -1336,6 +1336,10 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
 
 /// Start `ferrum <args>` as a window of its own (headless runs only record it).
 pub(crate) fn spawn_window(wb: &mut Workbench, args: Vec<String>) {
+    // Every caller is Agent Mode's navigation; reached some other way with Agents off it starts nothing.
+    if crate::features::refused(wb, crate::features::Feature::Agents, "spawn_window") {
+        return;
+    }
     if wb.headless {
         wb.am.nav.new_windows.push(args);
         return;

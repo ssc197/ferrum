@@ -63,7 +63,7 @@ pub fn open(wb: &mut Workbench) -> bool {
 
 /// A query: a thread matches the snapshot's files (a newer query supersedes it).
 fn search(wb: &mut Workbench, text: &str) {
-    if !wb.features.on(crate::features::Feature::Agents) {
+    if crate::features::refused(wb, crate::features::Feature::Agents, "search") {
         return;
     }
     let q = text.trim().to_string();
@@ -150,4 +150,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "searches": a.searches,
         "results": a.results,
     })
+}
+/// Test entry (`workbench.test.featureEntry`): the `@` file search, called directly.
+pub(crate) fn entry_probe(wb: &mut Workbench) {
+    search(wb, "x");
 }
