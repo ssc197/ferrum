@@ -159,7 +159,7 @@ fn idle_agent_mode_is_smaller_than_the_ide_with_fewer_threads_and_no_wakes() {
     assert!(agent_rss < ide_rss, "idle RSS: Agent Mode {agent_rss} kB, IDE {ide_rss} kB");
     // absolute: the release target is 21.5 MB headless; a debug test binary maps more of
     // itself, so the bound has room for that
-    let bound_mb = if cfg!(debug_assertions) { 40 } else { 26 };
+    let bound_mb = if cfg!(debug_assertions) { 32 } else { 25 };
     assert!(agent_rss <= bound_mb * 1024, "idle Agent Mode RSS {agent_rss} kB over {bound_mb} MB");
 }
 
@@ -307,4 +307,6 @@ fn the_reference_turn_costs_less_cpu_and_starts_no_ide_process_in_agent_mode() {
     assert!(agent_cpu * 100 <= ide_cpu * 85, "turn CPU: Agent Mode {agent_cpu} ms, IDE {ide_cpu} ms (target 0.80, asserted 0.85)");
     assert!(agent_children <= 100, "reaped children during the turn in Agent Mode: {agent_children} ms (target 100 ms)");
     assert!(agent_rss < ide_rss, "RSS after the turn: Agent Mode {agent_rss} kB, IDE {ide_rss} kB");
+    // 8.2: at most 60 MB after the reference turn (measured 45 MB in a test build)
+    assert!(agent_rss <= 60 * 1024, "RSS after the turn in Agent Mode: {agent_rss} kB (target 60 MB)");
 }
