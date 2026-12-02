@@ -157,8 +157,7 @@ impl CommandRegistry {
         if c.test_only && !self.test_mode {
             return;
         }
-        let same_feature = self.by_id.get(&c.id).is_some_and(|&i| self.cmds[i].feature.is_some() && self.cmds[i].feature == self.scope);
-        if self.by_id.contains_key(&c.id) && !same_feature {
+        if self.by_id.contains_key(&c.id) {
             log::error!("command {} registered twice (use override_command to replace one on purpose)", c.id);
             debug_assert!(false, "command {} registered twice", c.id);
         }
@@ -216,6 +215,11 @@ impl CommandRegistry {
     pub fn counts(&self, f: Feature) -> (usize, usize) {
         let n = self.tagged[f as usize];
         (n, if self.features.on(f) { n } else { 0 })
+    }
+
+    /// Is there a command with this id that is found now (its feature, if any, is on)?
+    pub fn exists(&self, id: &str) -> bool {
+        self.get(id).is_some()
     }
 
     fn visible(&self, c: &Command) -> bool {
@@ -277,15 +281,27 @@ mod tests {
     }
 
     #[test]
-    fn re_registering_in_the_same_feature_replaces_without_the_assertion() {
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "registered twice")]
+    fn a_duplicate_inside_one_feature_trips_the_assertion_too() {
         use crate::features::Feature;
         let mut r = CommandRegistry::default();
         r.begin_feature(Feature::Remote);
         r.register(cmd("a.b", "First"));
         r.register(cmd("a.b", "Second"));
+    }
+
+    #[test]
+    fn an_override_inside_a_feature_keeps_the_counts_right() {
+        use crate::features::Feature;
+        let mut r = CommandRegistry::default();
+        r.begin_feature(Feature::Remote);
+        r.register(cmd("a.b", "First"));
+        r.override_command(cmd("a.b", "Second"));
         r.end_feature();
         assert_eq!(r.get("a.b").map(|c| c.title.as_str()), Some("Second"));
         assert_eq!(r.counts(Feature::Remote), (1, 1));
+        assert!(r.exists("a.b") && !r.exists("nope"));
     }
 
     #[test]

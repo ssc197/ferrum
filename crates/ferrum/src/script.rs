@@ -691,6 +691,14 @@ impl Runner {
                 self.wb.in_user_input = false;
                 self.layout_pass();
             }
+            "dump-commands" => {
+                // dump-commands <path>: every command id with its feature ("core" or the
+                // feature id), sorted, one per line (the pinned list of tests/commands.txt).
+                let mut lines: Vec<String> = self.wb.commands.iter().map(|c| format!("{} {}", c.id, c.feature.map_or("core", |f| f.id()))).collect();
+                lines.sort();
+                lines.dedup();
+                std::fs::write(rest.trim(), lines.join("\n") + "\n").with_context(|| format!("write {}", rest.trim()))?;
+            }
             "clipboard-image" => {
                 // clipboard-image <path> | none: the image on the (in-process) clipboard
                 let img = if rest.trim() == "none" {

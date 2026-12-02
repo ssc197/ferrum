@@ -963,6 +963,16 @@ impl Workbench {
             am: Default::default(),
             components: Default::default(),
         };
+        // Start arguments of a feature that is off are dropped here, before any mode's start
+        // reads them
+        if !features.on(crate::features::Feature::Collaboration) && (wb.start.join.is_some() || wb.start.open_url.is_some()) {
+            log::info!("Collaboration is turned off: a link given at start-up is ignored");
+            wb.start.join = None;
+            wb.start.open_url = None;
+        }
+        if !features.on(crate::features::Feature::Remote) && wb.start.remote.take().is_some() {
+            log::info!("Remote development is turned off: a remote folder given at start-up is ignored");
+        }
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
         crate::journal::ui::register(&mut wb.commands);
@@ -1028,13 +1038,16 @@ impl Workbench {
                     _ => crate::notify::Level::Info,
                 };
                 let msg = args.get("message").and_then(Value::as_str).unwrap_or("");
+                // A button is a label (runs nothing) or `{"label", "command"}`.
                 let actions: Vec<crate::notify::ToastAction> = args
                     .get("actions")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|l| crate::notify::ToastAction::new(l, "noop", Value::Null))
+                    .filter_map(|a| match a.as_str() {
+                        Some(l) => Some(crate::notify::ToastAction::new(l, "noop", Value::Null)),
+                        None => Some(crate::notify::ToastAction::new(a.get("label")?.as_str()?, a.get("command")?.as_str()?, Value::Null)),
+                    })
                     .collect();
                 let sticky = args.get("sticky").and_then(Value::as_bool).unwrap_or(false);
                 if actions.is_empty() && !sticky {
@@ -1043,6 +1056,18 @@ impl Workbench {
                     let key = format!("test.notify.{}", wb.toasts.list.len() + wb.toasts.hidden_count());
                     wb.toasts.push_keyed(&key, level, msg, actions, sticky);
                 }
+            })
+            .test_only(),
+        );
+        // Scripted tests only: `{"id", "text", "command"}` puts an item in the status bar.
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.statusItem", "Status Item (test)", |wb, _, a| {
+                let g = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+                let mut it = crate::statusbar::StatusItem::new(g("id"), g("text")).left(5);
+                if !g("command").is_empty() {
+                    it = it.command(g("command"));
+                }
+                wb.status.set(it);
             })
             .test_only(),
         );
@@ -1362,7 +1387,7 @@ impl Workbench {
         k.set("isLinux", true);
         for f in crate::features::Feature::ALL {
             if self.features.on(f) {
-                k.set(&f.context_key(), true);
+                k.set_static_true(f.context_key());
             }
         }
         k.set(crate::agent_mode::CONTEXT_KEY, self.mode == crate::agent_mode::WindowMode::Agent);

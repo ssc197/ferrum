@@ -167,6 +167,10 @@ pub fn maybe_warn_mnt(wb: &mut Workbench) {
 /// it in WSL, or reopens it without asking when the user chose "Always". Returns true when
 /// the folder is reopened in WSL instead.
 pub fn check_unc_open(wb: &mut Workbench, cx: &mut Cx, path: &std::path::Path) -> bool {
+    // Remote development is off: a WSL folder opens as the local folder it is, no question.
+    if !wb.features.on(crate::features::Feature::Remote) {
+        return false;
+    }
     let pref = UncPref::from_state(wb.store.state.wsl_unc_choice.as_deref());
     match super::launch::unc_action(&path.to_string_lossy(), pref) {
         UncAction::OpenLocal => false,

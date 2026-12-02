@@ -83,7 +83,8 @@ pub fn build(wb: &mut Workbench) -> Vec<Project> {
     let mut keys: Vec<String> = by_key.keys().cloned().collect();
     // recent folders without chats keep their recent order after the others
     let mut recent: Vec<String> = wb.store.state.recent_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    recent.extend(wb.store.state.recent_remote_folders.iter().filter_map(|k| index_key_of_recent(k)));
+    let remote = wb.features.on(crate::features::Feature::Remote);
+    recent.extend(wb.store.state.recent_remote_folders.iter().filter(|_| remote).filter_map(|k| index_key_of_recent(k)));
     for k in &recent {
         if !keys.contains(k) {
             keys.push(k.clone());
@@ -92,6 +93,8 @@ pub fn build(wb: &mut Workbench) -> Vec<Project> {
     let mut rows: Vec<Project> = keys
         .into_iter()
         .filter(|k| !hidden.contains(k) && !super::nav::is_scratch_key(k, scratch_root.as_deref()))
+        // Remote development off: remote projects are not offered.
+        .filter(|k| remote || super::nav::split_key(k).0.is_none())
         .map(|k| {
             let (tag, path) = super::nav::split_key(&k);
             let trimmed = path.trim_end_matches(['/', '\\']);

@@ -275,7 +275,14 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, 
     if wb.agent.scratch.remote.is_some() {
         return Err("The scratch folder of this chat is still being made.".into());
     }
-    match host_setting(wb)? {
+    // Remote development off: the scratch folder is always made here.
+    let remote_ok = wb.features.on(crate::features::Feature::Remote);
+    let setting = host_setting(wb)?.filter(|h| remote_ok || matches!(h, ScratchHost::Local));
+    match setting {
+        None if !remote_ok => {
+            wb.agent.scratch.why = "remote development is off".into();
+            create_and_open_local(wb, cx).map(|_| true)
+        }
         Some(ScratchHost::Local) => {
             wb.agent.scratch.why = "setting".into();
             create_and_open_local(wb, cx).map(|_| true)

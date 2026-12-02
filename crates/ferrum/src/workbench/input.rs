@@ -418,7 +418,7 @@ impl Workbench {
                 let ks = ferrum_gfx::Keystroke::new(*key, *mods);
                 // A binding of a command that does not exist (its feature is off) takes no part,
                 // as if its `when` were false: no toast, nothing runs.
-                let exists = |c: &str| self.commands.get(c).is_some();
+                let exists = |c: &str| self.commands.exists(c);
                 let resolution = if ctx.get("terminalFocus") {
                     // The shell owns every chord except the skip-shell commands.
                     let allow = crate::terminal::skip_shell_filter(self);
@@ -609,7 +609,7 @@ impl Workbench {
     // ------------------------------------------------------------------ menus
 
     pub fn open_context_menu(&mut self, pos: Point, entries: Vec<MenuEntry>) {
-        let entries = crate::menu::available_entries(entries, &|c| self.commands.get(c).is_some());
+        let entries = crate::menu::available_entries(entries, &|c| self.commands.exists(c));
         if entries.is_empty() {
             return;
         }
@@ -629,7 +629,7 @@ impl Workbench {
     pub fn open_menu(&mut self, i: usize) {
         let menus = crate::menu::menubar();
         let Some(mut def) = menus.into_iter().nth(i) else { return };
-        def.entries = crate::menu::available_entries(def.entries, &|c| self.commands.get(c).is_some());
+        def.entries = crate::menu::available_entries(def.entries, &|c| self.commands.exists(c));
         let origin = match self.hits_rect_of(Hit::MenuTitle(i)) {
             Some(r) => Point::new(r.x, r.bottom() + 2.0),
             None => Point::new(0.0, self.layout.titlebar.bottom()),
@@ -764,7 +764,7 @@ impl Workbench {
         {
             let ctx = self.context();
             let ks = ferrum_gfx::Keystroke::new(*key, *mods);
-            let r = if self.mode == crate::agent_mode::WindowMode::Agent { crate::agent_mode::commands::resolve(self, &[], ks, &ctx) } else { self.keymap.resolve_filtered(&[], ks, &ctx, &|c| self.commands.get(c).is_some()) };
+            let r = if self.mode == crate::agent_mode::WindowMode::Agent { crate::agent_mode::commands::resolve(self, &[], ks, &ctx) } else { self.keymap.resolve_filtered(&[], ks, &ctx, &|c| self.commands.exists(c)) };
             if let Resolution::Command(c, args) = r {
                 self.run_command(cx, &c, &args);
                 return true;

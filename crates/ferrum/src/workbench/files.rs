@@ -155,16 +155,6 @@ impl Workbench {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
         // `--join <link>`: an empty window joins the session in place.
         // `--open-url <ferrum://...>`: the join prompt with the link (never a join by itself).
-        // A feature that is off has no flag handling here: the argument is dropped quietly
-        if !self.features.on(crate::features::Feature::Collaboration) {
-            let (url, join) = (self.start.open_url.take(), self.start.join.take());
-            if url.is_some() || join.is_some() {
-                log::info!("Collaboration is turned off: a link given at start-up is ignored");
-            }
-        }
-        if !self.features.on(crate::features::Feature::Remote) && self.start.remote.take().is_some() {
-            log::info!("Remote development is turned off: a remote folder given at start-up is ignored");
-        }
         if let Some(u) = self.start.open_url.take() {
             match u {
                 crate::collab::url::UrlArg::Join(link) => crate::collab::commands::prompt_join_with(self, cx, Some(link)),
@@ -316,13 +306,31 @@ impl Workbench {
 
     /// Switch the window to another host (through the unsaved-changes prompt): connect to a
     /// WSL distribution, reopen a folder there, or go back to the local host.
+    /// Remote development is off and `target` is a remote host: nothing may start (no thread, no
+    /// socket, no child). A collaboration guest window is a Collaboration matter and not refused.
+    fn remote_refused(&self, target: &crate::host::ui::HostTarget) -> bool {
+        use crate::host::{Authority, ui::HostTarget};
+        let remote = matches!(target, HostTarget::Remote(a, _) if !matches!(a, Authority::Collab(_)));
+        let refused = remote && !self.features.on(crate::features::Feature::Remote);
+        if refused {
+            log::info!("Remote development is turned off: the connection was not started");
+        }
+        refused
+    }
+
     pub fn switch_host(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
+        if self.remote_refused(&target) {
+            return;
+        }
         self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
     }
 
     /// [`Workbench::switch_host`] once nothing unsaved would be lost.
     pub(crate) fn switch_host_now(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
         use crate::host::ui::HostTarget;
+        if self.remote_refused(&target) {
+            return;
+        }
         if self.docs.iter().any(|d| d.is_dirty()) {
             self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
             return;
@@ -3137,7 +3145,8 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         // VS Code's per-workspace layout: a folder without a saved layout starts with the
         // Secondary Side Bar (chat) hidden, whatever the previous folder / empty window had.
         let saved_aux = v.get("workspaces").and_then(|w| w.get(&root)).and_then(|w| w.get("layout")).and_then(|l| l.get("auxiliaryBarVisible")).and_then(Value::as_bool);
-        self.aux.visible = saved_aux.unwrap_or(false);
+        // (A bar with no view is never restored as visible.)
+        self.aux.visible = saved_aux.unwrap_or(false) && !self.aux.views.is_empty();
         let Some(w) = v.get("workspaces").and_then(|w| w.get(&root)).cloned() else { return };
         if let Some(l) = w.get("layout") {
             self.apply_layout_state(l);
@@ -3168,7 +3177,7 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
             self.aux.size = (w as f32).clamp(220.0, 1600.0);
         }
         if let Some(b) = l.get("auxiliaryBarVisible").and_then(Value::as_bool) {
-            self.aux.visible = b;
+            self.aux.visible = b && !self.aux.views.is_empty();
         }
         if let Some(id) = l.get("activePanel").and_then(Value::as_str)
             && let Some(i) = self.panel.index_of(id)

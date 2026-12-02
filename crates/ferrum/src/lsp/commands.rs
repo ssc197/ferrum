@@ -38,8 +38,6 @@ pub fn register(wb: &mut Workbench) {
     r.register(c("editor.action.goToReferences", "Go to References", |wb, _, _| super::nav::references(wb)));
     r.register(c("workbench.action.gotoSymbol", "Go to Symbol in Editor...", |wb, _, _| super::nav::document_symbols(wb)));
     r.register(c("workbench.action.showAllSymbols", "Go to Symbol in Workspace...", |wb, _, _| super::nav::workspace_symbols(wb)));
-    r.register(c("workbench.action.navigateBack", "Go Back", |wb, cx, _| super::nav::navigate(wb, cx, true)).category("Go"));
-    r.register(c("workbench.action.navigateForward", "Go Forward", |wb, cx, _| super::nav::navigate(wb, cx, false)).category("Go"));
     // Problems.
     r.register(c("editor.action.marker.nextInFiles", "Go to Next Problem in Files (Error, Warning, Info)", |wb, cx, _| {
         super::diagnostics::goto_next(wb, cx, true)

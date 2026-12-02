@@ -65,8 +65,14 @@ impl Feature {
     }
 
     /// The context key that is true while the feature is on.
-    pub fn context_key(self) -> String {
-        format!("ferrum.feature.{}", self.id())
+    pub fn context_key(self) -> &'static str {
+        match self {
+            Feature::Agents => "ferrum.feature.agents",
+            Feature::Collaboration => "ferrum.feature.collaboration",
+            Feature::Vault => "ferrum.feature.vault",
+            Feature::Remote => "ferrum.feature.remote",
+            Feature::LanguageServers => "ferrum.feature.languageServers",
+        }
     }
 
     /// What is shown where a turned-off feature was asked for. The Extensions view arrives

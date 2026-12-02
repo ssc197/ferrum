@@ -2363,22 +2363,6 @@ pub fn reload_context(wb: &mut Workbench, doc: crate::docs::DocId, new: &ferrum_
 
 fn register_commands(wb: &mut Workbench) {
     let c = &mut wb.commands;
-    c.register(
-        Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
-            if wb.mode == crate::agent_mode::WindowMode::Agent {
-                return;
-            }
-            wb.aux.visible = !wb.aux.visible;
-            if wb.aux.visible {
-                wb.focus_aux(cx);
-                ensure_detect(wb, false);
-            } else if wb.focus == crate::workbench::Focus::Aux {
-                wb.focus_editor(cx);
-            }
-        })
-        .category("View"),
-    );
-    c.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
     c.register(Command::new("workbench.action.chat.open", "Open Chat", |wb, cx, _| open_chat(wb, cx)).category("Chat"));
     // The title bar's Chat button: shows the chat (focused), or hides the Secondary Side Bar
     // when the chat is what it shows.

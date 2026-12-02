@@ -384,7 +384,7 @@ impl Workbench {
         let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
         if !agent {
             let cmds = &self.commands;
-            self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT, &|c| cmds.get(c).is_some());
+            self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT, &|c| cmds.exists(c));
         }
         super::chrome_focus::paint_ring(self, scene);
 
@@ -507,6 +507,10 @@ impl Workbench {
         let layout = self.settings.value("workbench.layoutControl.enabled").as_bool().unwrap_or(true);
         if layout {
             for i in (0..3u8).rev() {
+                // No secondary side bar toggle while the bar has no view at all.
+                if i == 2 && self.aux.views.is_empty() {
+                    continue;
+                }
                 out.push((Rect::new((right - b).round(), y, b, b), Hit::TitleLayout(i)));
                 right -= b + m.px(10.0);
             }
@@ -521,6 +525,9 @@ impl Workbench {
             _ if agents => ch,
             _ => 0.0,
         };
+        // Without the Chat button the Share button keeps the 12 px gap to the layout buttons
+        // that the Chat button has, not that gap plus the 8 px between the two.
+        let share_gap = if agents { m.px(8.0) } else { 0.0 };
         if agents {
             out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
         }
@@ -528,7 +535,7 @@ impl Workbench {
         let mut left = (right - cw).round();
         if self.features.on(crate::features::Feature::Collaboration) && crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
-            let x = left - m.px(8.0) - sw;
+            let x = left - share_gap - sw;
             out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
             left = x.round();
         }

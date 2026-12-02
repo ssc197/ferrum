@@ -12,7 +12,7 @@ fn dump(settings: &str) -> Value {
 
 /// Run `body` (a script) on the real binary with the user settings `settings` and extra
 /// files (relative to the config directory); returns (exit code and stderr, the final state).
-fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&std::path::Path]) -> ((Option<i32>, String), Value) {
+fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> ((Option<i32>, String), Value) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, install) = (root.join("cfg"), root.join("install"));
@@ -24,7 +24,7 @@ fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&std::path::P
         std::fs::write(cfg.join(name), text).unwrap();
     }
     // Restricted Mode for a folder argument (a folder with no decision gets the trust prompt).
-    for a in args.iter().filter(|a| a.is_dir()) {
+    for a in args.iter().map(std::path::Path::new).filter(|a| a.is_dir()) {
         ferrum::trust::record_to(&cfg.join("workspace-trust.json"), a, false).unwrap();
     }
     let state = root.join("state-dump.json");
@@ -86,7 +86,15 @@ fn process_dump_counts_sockets() {
 
 #[test]
 fn collaboration_off_has_no_commands() {
-    let st = run_ok(&off("collaboration"), &[], "settle\ntry-cmd ferrum.collab.start\nsettle");
+    let dir = tempfile::tempdir().unwrap();
+    let ws = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let w = ws.to_str().unwrap();
+    // control: with a folder open and Collaboration on, the Share button is there
+    let ((code, err), on) = run("{}", &[], "settle", &[w]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(ids(&on["titleBar"]["controls"]).contains(&"share".to_string()), "{}", on["titleBar"]["controls"]);
+    let ((code, err), st) = run(&off("collaboration"), &[], "settle\ntry-cmd ferrum.collab.start\nsettle", &[w]);
+    assert_eq!(code, Some(0), "{err}");
     assert_eq!(st["features"]["collaboration"]["commands"], 0);
     assert!(st["features"]["collaboration"]["registered"].as_u64().unwrap() > 0, "registered but filtered");
     let toasts = st["toasts"].to_string();
@@ -187,9 +195,9 @@ fn everything_off_the_core_editor_still_works() {
     // is the default for an unknown folder, so the script answers nothing and runs on)
     let body = "settle\nadvance 500\ntype typed-\nadvance 500\nkey ctrl+s\nsettle\n\
         advance 500\nkey ctrl+shift+f\ntype needle\nwait-state /sidebarViews/1/state/results 1\n\
-        cmd workbench.view.scm\nsettle\n\
+        cmd workbench.view.scm\nwait-state /sidebarViews/2/state/repo true\n\
         advance 500\nkey ctrl+`\nwait-term 20000 $\ntype echo core-works\\n\nwait-term 10000 \\ncore-works";
-    let ((code, err), st) = run(settings, &[], body, &[&ws, &ws.join("a.txt")]);
+    let ((code, err), st) = run(settings, &[], body, &[ws.to_str().unwrap(), ws.join("a.txt").to_str().unwrap()]);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "typed-needle one\n");
     for id in ["agents", "collaboration", "remote", "languageServers"] {
@@ -197,4 +205,228 @@ fn everything_off_the_core_editor_still_works() {
         assert_eq!(st["features"][id]["commands"], 0, "{id}");
     }
     assert_eq!(st["panelActive"], "terminal");
+    // source control really works: the repository is found and the changed file is listed
+    assert_eq!(st["sidebarViews"][2]["state"]["repo"], true);
+    let changes = st["sidebarViews"][2]["state"]["changes"].to_string();
+    assert!(changes.contains("a.txt"), "{changes}");
+}
+
+fn two_files() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(ws.join("a.txt"), "first\n").unwrap();
+    std::fs::write(ws.join("b.txt"), "second\n").unwrap();
+    let (a, b) = (ws.join("a.txt").display().to_string(), ws.join("b.txt").display().to_string());
+    (dir, ws, a, b)
+}
+
+#[test]
+fn go_back_and_forward_are_core_with_language_servers_off() {
+    let (_d, ws, a, b) = two_files();
+    let w = ws.to_str().unwrap();
+    let open = format!("settle\ndrop {a}\nsettle\ndrop {b}\nsettle\nassert-state /active/title \"b.txt\"\n");
+    let st = run_ok_args(&off("languageServers"), &format!("{open}cmd workbench.action.navigateBack\nsettle"), &[w]);
+    assert_eq!(st["active"]["title"], "a.txt", "{}", st["active"]["title"]);
+    // the title-bar Back button does the same
+    let st = run_ok_args(&off("languageServers"), &format!("{open}click-at /titleBar/back/rect\nsettle"), &[w]);
+    assert_eq!(st["active"]["title"], "a.txt");
+    assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "{}", st["toasts"]);
+    // forward goes on
+    let st = run_ok_args(&off("languageServers"), &format!("{open}cmd workbench.action.navigateBack\ncmd workbench.action.navigateForward\nsettle"), &[w]);
+    assert_eq!(st["active"]["title"], "b.txt");
+}
+
+fn run_ok_args(settings: &str, body: &str, args: &[&str]) -> Value {
+    let ((code, err), st) = run(settings, &[], body, args);
+    assert_eq!(code, Some(0), "ferrum failed: {err}");
+    st
+}
+
+#[test]
+fn secondary_side_bar_is_core_layout_with_agents_off() {
+    let ui = r#"{"layout": {"auxiliaryBarVisible": true}}"#;
+    let on = run_ok("{}", &[("ui-state.json", ui)], "settle");
+    assert_eq!(on["auxVisible"], true, "control: a saved visible state is restored when there are views");
+    assert!(ids(&on["titleBar"]["controls"]).contains(&"auxiliaryBar".to_string()));
+    let st = run_ok(&off("agents"), &[("ui-state.json", ui)], "settle\ntry-cmd workbench.action.toggleAuxiliaryBar\ntry-cmd workbench.action.focusAuxiliaryBar\nsettle");
+    assert!(!ids(&st["titleBar"]["controls"]).contains(&"auxiliaryBar".to_string()), "{}", st["titleBar"]["controls"]);
+    assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "the commands exist: {}", st["toasts"]);
+    let st = run_ok(&off("agents"), &[("ui-state.json", ui)], "settle");
+    assert_eq!(st["auxVisible"], false, "a saved visible state does not show an empty bar");
+}
+
+fn remote_run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> Value {
+    let ((code, err), st) = run(settings, files, body, args);
+    assert_eq!(code, Some(0), "ferrum failed: {err}");
+    st
+}
+
+fn assert_no_remote(st: &Value) {
+    assert_eq!(st["remote"]["host"], "local", "{}", st["remote"]);
+    let names = st["process"]["threadNames"].to_string();
+    assert!(!names.contains("remote-boot") && !names.contains("ferrum-remote"), "a remote thread: {names}");
+    assert_eq!(st["process"]["children"].as_array().map_or(0, Vec::len), 0, "{}", st["process"]["children"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_off_starts_no_connection_from_any_start_argument() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    for args in [vec!["--remote", "test+direct:Ubuntu", w], vec!["--agent", "--remote", "test+direct:Ubuntu", w]] {
+        let st = remote_run(&off("remote"), &[], "settle", &args);
+        assert_no_remote(&st);
+    }
+    // control: with Remote on the same start connects
+    let st = remote_run("{}", &[], "wait-state /remote/state \"connected\"", &["--remote", "test+direct:Ubuntu", w]);
+    assert_eq!(st["remote"]["host"], "remote");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_off_refuses_every_caller_of_switch_host() {
+    // Open Recent / the welcome list hold a remote entry; a direct host switch is refused
+    let state = r#"{"recent_remote_folders": ["wsl+Ubuntu:/home/u/gamma"], "recent_folders": []}"#;
+    let st = remote_run(&off("remote"), &[("state.json", state)], "settle\ntry-cmd workbench.action.remote.showMenu\ntry-cmd remote-wsl.connect\nsettle", &[]);
+    assert_no_remote(&st);
+    assert!(st["welcome"]["recent"].as_array().unwrap().is_empty(), "no remote entry in the welcome list: {}", st["welcome"]["recent"]);
+    let on = remote_run("{}", &[("state.json", state)], "settle", &[]);
+    assert_eq!(on["welcome"]["recent"].as_array().unwrap().len(), 1, "control: {}", on["welcome"]["recent"]);
+    // the Open Recent picker
+    let st = remote_run(&off("remote"), &[("state.json", state)], "settle\ncmd workbench.action.openRecent\nsettle", &[]);
+    assert!(st["quickInput"]["items"].as_array().unwrap().is_empty(), "{}", st["quickInput"]);
+    // a collab guest link and open-url are dropped with Collaboration off
+    let st = remote_run(&off("collaboration"), &[], "settle", &["--join", "ferrum://join?x=1"]);
+    assert_eq!(st["remote"]["host"], "local");
+    assert_no_remote(&st);
+}
+
+#[test]
+fn welcome_page_has_no_agent_card_with_agents_off() {
+    let on = run_ok("{}", &[], "settle");
+    assert!(on["welcome"]["agentCard"].is_object() || on["welcome"]["agentCard"].is_array(), "control: {}", on["welcome"]);
+    let st = run_ok(&off("agents"), &[], "settle");
+    assert!(st["welcome"]["agentCard"].is_null(), "{}", st["welcome"]["agentCard"]);
+    assert!(st["welcome"]["agents"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn keys_of_a_disabled_command_do_nothing_in_the_terminal_quick_input_and_as_chord_prefix() {
+    let kb = r#"[{"key": "ctrl+alt+k", "command": "ferrum.collab.start"},
+                 {"key": "ctrl+alt+u ctrl+alt+i", "command": "ferrum.collab.start"}]"#;
+    let s = off("collaboration");
+    // a chord whose command is off is not a pending prefix
+    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\nkey ctrl+alt+u\nsettle\nassert-state /chord \"\"");
+    assert_eq!(st["toasts"].as_array().unwrap().len(), 0);
+    // while the quick input is open
+    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\ncmd workbench.action.showCommands\nkey ctrl+alt+k\nsettle");
+    assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "{}", st["toasts"]);
+    // with the terminal focused
+    let st = run_ok(&s, &[("keybindings.json", kb)], "settle\ncmd workbench.action.terminal.toggleTerminal\nkey ctrl+alt+k\nsettle");
+    assert_eq!(st["toasts"].as_array().unwrap().len(), 0, "{}", st["toasts"]);
+}
+
+#[test]
+fn a_toast_action_and_a_status_item_of_a_disabled_feature() {
+    let body = r#"settle
+cmd workbench.test.statusItem {"id": "t.off", "text": "OffItem", "command": "ferrum.collab.copyLink"}
+cmd workbench.test.statusItem {"id": "t.core", "text": "CoreItem", "command": "workbench.action.quickOpen"}
+cmd workbench.test.notify {"message": "hello", "actions": [{"label": "Go", "command": "ferrum.collab.start"}]}
+settle
+click-toast Go
+settle"#;
+    let st = run_ok(&off("collaboration"), &[], body);
+    assert!(st["statusRects"].get("t.core").is_some(), "control: {}", st["statusRects"]);
+    assert!(st["statusRects"].get("t.off").is_none(), "{}", st["statusRects"]);
+    assert!(st["statusById"].get("t.off").is_some(), "the item is only not painted");
+    assert!(st["collab"].to_string().find("\"host\":true").is_none(), "{}", st["collab"]);
+    let on = run_ok("{}", &[], body.replace("click-toast Go\nsettle", "settle").as_str());
+    assert!(on["statusRects"].get("t.off").is_some(), "control: shown with the feature on: {}", on["statusRects"]);
+}
+
+#[test]
+fn the_default_command_set_is_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("commands.txt");
+    run_ok("{}", &[], &format!("settle\ndump-commands {}", out.display()));
+    let got = std::fs::read_to_string(&out).unwrap();
+    let want = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap_or_default();
+    if got != want {
+        let (g, w): (std::collections::BTreeSet<&str>, std::collections::BTreeSet<&str>) = (got.lines().collect(), want.lines().collect());
+        let added: Vec<_> = g.difference(&w).collect();
+        let removed: Vec<_> = w.difference(&g).collect();
+        panic!("the command set changed (id feature-or-core).\nadded: {added:#?}\nremoved: {removed:#?}\nIf intended, replace tests/commands.txt with:\n{got}");
+    }
+}
+
+/// Every core menu entry (menu bar and the literal entries of context menus) names a command
+/// that exists with all features on, so the filtering cannot silently drop one.
+#[test]
+fn every_core_menu_entry_has_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("commands.txt");
+    run_ok("{}", &[], &format!("settle\ndump-commands {}", out.display()));
+    let ids: std::collections::HashSet<String> = std::fs::read_to_string(&out).unwrap().lines().filter_map(|l| l.split(' ').next()).map(str::to_string).collect();
+    let mut missing = Vec::new();
+    for m in ferrum::menu::menubar() {
+        for e in m.entries {
+            if let ferrum::menu::MenuEntry::Item { command, .. } = e
+                && !ids.contains(&command)
+            {
+                missing.push(format!("menu bar {}: {command}", m.title));
+            }
+        }
+    }
+    fn walk(d: &std::path::Path, ids: &std::collections::HashSet<String>, missing: &mut Vec<String>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, ids, missing);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for pat in ["MenuEntry::item(", "MenuEntry::with_args("] {
+                    for (i, _) in text.match_indices(pat) {
+                        // MenuEntry::item("label", "command"...
+                        let rest = &text[i + pat.len()..];
+                        let mut lits = Vec::new();
+                        let mut it = rest.split('"');
+                        it.next();
+                        while let Some(l) = it.next() {
+                            lits.push(l);
+                            it.next();
+                            if lits.len() == 2 {
+                                break;
+                            }
+                        }
+                        // only a plain `"label", "command"` pair
+                        let head: String = rest.chars().take(200).collect();
+                        let plain = head.trim_start().starts_with('"') && head.split('"').nth(2).is_some_and(|g| g.trim() == ",");
+                        if plain && lits.len() == 2 && !ids.contains(lits[1]) {
+                            missing.push(format!("{}: {}", p.display(), lits[1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &ids, &mut missing);
+    assert!(missing.is_empty(), "menu entries without a command: {missing:#?}");
+}
+
+/// With every switch off, every core command of the pinned list is still there, and nothing
+/// of a feature is.
+#[test]
+fn everything_off_keeps_every_core_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("commands.txt");
+    let all_off = r#"{"ferrum.features.agents": false, "ferrum.features.collaboration": false, "ferrum.features.vault": false,
+        "ferrum.features.remote": false, "ferrum.features.languageServers": false}"#;
+    run_ok(all_off, &[], &format!("settle\ndump-commands {}", out.display()));
+    let got: std::collections::BTreeSet<String> = std::fs::read_to_string(&out).unwrap().lines().map(str::to_string).collect();
+    let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
+    let core: Vec<&str> = pinned.lines().filter(|l| l.ends_with(" core")).collect();
+    let missing: Vec<&&str> = core.iter().filter(|l| !got.contains(**l)).collect();
+    assert!(missing.is_empty(), "core commands missing with every feature off: {missing:#?}");
+    let leaked: Vec<&String> = got.iter().filter(|l| !l.ends_with(" core") && !l.ends_with(" collaboration")).collect();
+    assert!(leaked.is_empty(), "feature commands installed while off: {leaked:#?}");
 }

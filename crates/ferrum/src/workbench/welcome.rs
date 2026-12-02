@@ -394,44 +394,48 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
 
     // 3. The agent card: one click target, opens the chat. The pills sit at the right, or
     // under the text when that would leave the line less than 260 px.
-    let pad_v = m.px(22.0);
-    let pills = agent_pills(wb, &th);
-    let pill_ws: Vec<f32> = pills.iter().map(|(_, l, _, _)| cx.text().shape(l, FontId::UI, m.px(12.0), th.desc_fg).width().ceil() + m.px(20.0)).collect();
-    let pills_w: f32 = pill_ws.iter().map(|w| w + m.px(8.0)).sum();
-    let ic = m.px(28.0);
-    let tx = left + m.px(24.0) + ic + m.px(20.0);
-    let pills_below = !pills.is_empty() && left + col_w - m.px(24.0) - pills_w - m.px(16.0) - tx < m.px(260.0);
-    let extra = if pills_below { m.px(36.0) } else { 0.0 };
-    let card = Rect::new(left, y, col_w, pad_v * 2.0 + m.px(44.0) + extra);
-    let n_agent = items.len();
-    let card_bg = if is_hover(n_agent) { th.tab_active_bg } else { th.surface_raised };
-    scene.rect(card, ferrum_gfx::RectStyle { fill: card_bg, border_color: th.input_border, border_width: 1.0, radius: m.px(14.0) });
-    let text_cy = card.y + pad_v + m.px(22.0);
-    icons::draw(scene, Icon::Chat, Rect::new(card.x + m.px(24.0), (text_cy - ic * 0.5).round(), ic, ic), th.link_fg);
-    let mut right = card.right() - m.px(24.0);
-    if pills_below {
-        let mut x = tx;
-        let cy = card.bottom() - pad_v - m.px(12.0);
-        for ((_, label, fg, bg), w) in pills.iter().zip(&pill_ws) {
-            pill(scene, cx, &m, x + w, cy, label, *fg, *bg);
-            x += w + m.px(8.0);
+    // (With Agents off there is no card: its click would run a command that does not exist.)
+    if wb.features.on(crate::features::Feature::Agents) {
+        let pad_v = m.px(22.0);
+        let pills = agent_pills(wb, &th);
+        let pill_ws: Vec<f32> = pills.iter().map(|(_, l, _, _)| cx.text().shape(l, FontId::UI, m.px(12.0), th.desc_fg).width().ceil() + m.px(20.0)).collect();
+        let pills_w: f32 = pill_ws.iter().map(|w| w + m.px(8.0)).sum();
+        let ic = m.px(28.0);
+        let tx = left + m.px(24.0) + ic + m.px(20.0);
+        let pills_below = !pills.is_empty() && left + col_w - m.px(24.0) - pills_w - m.px(16.0) - tx < m.px(260.0);
+        let extra = if pills_below { m.px(36.0) } else { 0.0 };
+        let card = Rect::new(left, y, col_w, pad_v * 2.0 + m.px(44.0) + extra);
+        let n_agent = items.len();
+        let card_bg = if is_hover(n_agent) { th.tab_active_bg } else { th.surface_raised };
+        scene.rect(card, ferrum_gfx::RectStyle { fill: card_bg, border_color: th.input_border, border_width: 1.0, radius: m.px(14.0) });
+        let text_cy = card.y + pad_v + m.px(22.0);
+        icons::draw(scene, Icon::Chat, Rect::new(card.x + m.px(24.0), (text_cy - ic * 0.5).round(), ic, ic), th.link_fg);
+        let mut right = card.right() - m.px(24.0);
+        if pills_below {
+            let mut x = tx;
+            let cy = card.bottom() - pad_v - m.px(12.0);
+            for ((_, label, fg, bg), w) in pills.iter().zip(&pill_ws) {
+                pill(scene, cx, &m, x + w, cy, label, *fg, *bg);
+                x += w + m.px(8.0);
+            }
+        } else {
+            for (_, label, fg, bg) in pills.iter().rev() {
+                let w = pill(scene, cx, &m, right, text_cy, label, *fg, *bg);
+                right -= w + m.px(8.0);
+            }
         }
-    } else {
-        for (_, label, fg, bg) in pills.iter().rev() {
-            let w = pill(scene, cx, &m, right, text_cy, label, *fg, *bg);
-            right -= w + m.px(8.0);
+        let text_w = (right - m.px(16.0) - tx).max(0.0);
+        let title = crate::view_kit::ellipsize(cx, "Work with an agent", UI_SEMIBOLD, m.px(15.0), text_w, th.text_strong);
+        let line = crate::view_kit::ellipsize(cx, &agent_line(wb), FontId::UI, m.ui, text_w, th.desc_fg);
+        scene.draw_text_line(&title, Point::new(tx, card.y + pad_v), m.px(22.0));
+        scene.draw_text_line(&line, Point::new(tx, card.y + pad_v + m.px(22.0)), m.px(22.0));
+        if is_focus(n_agent) {
+            ring(scene, card, m.px(14.0));
         }
+        items.push((Item::Agent, card));
+        y = card.bottom() + m.px(24.0);
+
     }
-    let text_w = (right - m.px(16.0) - tx).max(0.0);
-    let title = crate::view_kit::ellipsize(cx, "Work with an agent", UI_SEMIBOLD, m.px(15.0), text_w, th.text_strong);
-    let line = crate::view_kit::ellipsize(cx, &agent_line(wb), FontId::UI, m.ui, text_w, th.desc_fg);
-    scene.draw_text_line(&title, Point::new(tx, card.y + pad_v), m.px(22.0));
-    scene.draw_text_line(&line, Point::new(tx, card.y + pad_v + m.px(22.0)), m.px(22.0));
-    if is_focus(n_agent) {
-        ring(scene, card, m.px(14.0));
-    }
-    items.push((Item::Agent, card));
-    y = card.bottom() + m.px(24.0);
 
     // 4. "Show this page on startup".
     let checked = wb.settings.value("workbench.startupEditor").as_str() != Some("none");
@@ -599,7 +603,7 @@ pub fn dump(wb: &Workbench) -> Value {
                     _ => None,
                 })
                 .collect();
-            let agents: Vec<Value> = agent_pills(wb, &wb.theme).into_iter().map(|(name, label, _, _)| json!({ "name": name, "pill": label })).collect();
+            let agents: Vec<Value> = agent_pills(wb, &wb.theme).into_iter().filter(|_| wb.features.on(crate::features::Feature::Agents)).map(|(name, label, _, _)| json!({ "name": name, "pill": label })).collect();
             json!({
                 "mode": "full",
                 "group": w.group,
@@ -608,7 +612,7 @@ pub fn dump(wb: &Workbench) -> Value {
                 "recent": recent,
                 "more": find(Item::More),
                 "agentCard": find(Item::Agent),
-                "agentLine": agent_line(wb),
+                "agentLine": if wb.features.on(crate::features::Feature::Agents) { Value::from(agent_line(wb)) } else { Value::Null },
                 "agents": agents,
                 "checkbox": find(Item::Checkbox),
                 "showOnStartup": wb.settings.value("workbench.startupEditor").as_str() != Some("none"),

@@ -8,6 +8,10 @@ use std::collections::HashMap;
 pub struct ContextKeys {
     bools: HashMap<String, bool>,
     strings: HashMap<String, String>,
+    /// Keys that are true and come from a table of static strings (the feature switches): no
+    /// allocation per key event.
+    statics: [&'static str; 8],
+    n_statics: usize,
 }
 
 impl ContextKeys {
@@ -17,6 +21,16 @@ impl ContextKeys {
     pub fn set(&mut self, key: &str, v: bool) {
         self.bools.insert(key.to_string(), v);
     }
+    /// A key that is true, named by a static string (room for 8; more are ignored).
+    pub fn set_static_true(&mut self, key: &'static str) {
+        if let Some(slot) = self.statics.get_mut(self.n_statics) {
+            *slot = key;
+            self.n_statics += 1;
+        }
+    }
+    fn is_static(&self, key: &str) -> bool {
+        self.statics[..self.n_statics].contains(&key)
+    }
     pub fn set_str(&mut self, key: &str, v: &str) {
         self.strings.insert(key.to_string(), v.to_string());
     }
@@ -24,11 +38,17 @@ impl ContextKeys {
         if let Some(b) = self.bools.get(key) {
             return *b;
         }
+        if self.is_static(key) {
+            return true;
+        }
         self.strings.get(key).is_some_and(|s| !s.is_empty())
     }
     pub fn get_str(&self, key: &str) -> String {
         if let Some(s) = self.strings.get(key) {
             return s.clone();
+        }
+        if self.is_static(key) {
+            return "true".into();
         }
         match self.bools.get(key) {
             Some(true) => "true".into(),
@@ -44,6 +64,7 @@ impl ContextKeys {
             .filter(|(_, b)| **b)
             .map(|(k, _)| k.clone())
             .collect();
+        v.extend(self.statics[..self.n_statics].iter().map(|k| k.to_string()));
         v.sort();
         v
     }

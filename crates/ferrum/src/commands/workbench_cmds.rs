@@ -163,7 +163,9 @@ pub fn recent_entries(wb: &Workbench) -> Vec<RecentEntry> {
         })
         .collect();
     // Remote folders: "proj  ~/proj [WSL: Ubuntu]" (VS Code's recent list).
-    for k in &wb.store.state.recent_remote_folders {
+    // (Remote development off: no remote entry in Open Recent or on the welcome page.)
+    let remote = wb.features.on(crate::features::Feature::Remote);
+    for k in wb.store.state.recent_remote_folders.iter().filter(|_| remote) {
         let Some((auth, path)) = crate::trust::split_remote_key(k) else { continue };
         let label = crate::host::Authority::label_of_prefix(auth);
         let trimmed = path.trim_end_matches('/');
@@ -454,7 +456,34 @@ pub fn register(r: &mut CommandRegistry) {
         wb.panel.visible = true;
     }));
     r.register(c("workbench.action.output.toggleOutput", "Toggle Output", "View", |wb, cx, _| toggle_panel_view(wb, cx, crate::output::ID)));
+    // Go Back and Go Forward: core. The history is recorded for every window (`lsp::nav::observe`
+    // runs after each event); only the language-server jumps add to it.
+    r.register(c("workbench.action.navigateBack", "Go Back", "Go", |wb, cx, _| crate::lsp::nav::navigate(wb, cx, true)));
+    r.register(c("workbench.action.navigateForward", "Go Forward", "Go", |wb, cx, _| crate::lsp::nav::navigate(wb, cx, false)));
+    // The secondary side bar's layout commands: core (Agents only adds the chat view).
+    r.register(
+        Command::new("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", |wb, cx, _| {
+            if wb.mode == crate::agent_mode::WindowMode::Agent {
+                return;
+            }
+            wb.aux.visible = !wb.aux.visible;
+            if wb.aux.visible {
+                wb.focus_aux(cx);
+                if wb.features.on(crate::features::Feature::Agents) {
+                    crate::agent::ensure_detect(wb, false);
+                }
+            } else if wb.focus == Focus::Aux {
+                wb.focus_editor(cx);
+            }
+        })
+        .category("View"),
+    );
+    r.register(Command::new("workbench.action.focusAuxiliaryBar", "Focus into Secondary Side Bar", |wb, cx, _| wb.focus_aux(cx)).category("View"));
+    // The Problems panel is the language servers' (it is registered by `lsp::install`): the
+    // command goes with it, so with Language servers off it is not offered.
+    r.begin_feature(crate::features::Feature::LanguageServers);
     r.register(c("workbench.actions.view.problems", "Focus on Problems View", "View", |wb, cx, _| toggle_panel_view(wb, cx, "workbench.panel.markers")));
+    r.end_feature();
     r.register(c("workbench.view.explorer", "Show Explorer", "View", |wb, cx, _| show_sidebar_view(wb, cx, explorer::ID)));
     r.register(c("workbench.action.zoomIn", "Zoom In", "View", |wb, cx, _| zoom(wb, cx, 1.0)));
     r.register(c("workbench.action.zoomOut", "Zoom Out", "View", |wb, cx, _| zoom(wb, cx, -1.0)));
