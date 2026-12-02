@@ -290,9 +290,9 @@ fn hovering_the_header_shows_its_actions_and_refresh_reloads() {
     assert_eq!(b["connections"]["loaded"], true);
 }
 
-/// A real Enter on a selected row. Today the keymap's `list.select` (listFocus) takes Enter
-/// before the view's key handler, so this pins only "no warning, nothing changes"; the
-/// routes the keys of the view.
+/// A real Enter on a selected row reaches the view (the keymap's `list.select` does not
+/// take it): on an environment it tests it, on a template it collapses it; never
+/// `agentCustomizations.open` (which warns about an unknown item).
 #[test]
 fn enter_on_a_connection_row_warns_nothing() {
     let e = env();
@@ -303,6 +303,8 @@ fn enter_on_a_connection_row_warns_nothing() {
         "{SHOWN}{unlocked}{PAINTED}cmd notifications.clearAll
 {}click-at /connections/tree/list/3/rect
 key enter
+wait-for 60000 /connections/tests/running == false
+settle
 wait 100
 {}{}wait-for 5000 /connections/tree/selected == \"t:catalogs\"
 key enter
@@ -319,7 +321,10 @@ wait 100
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     assert_eq!(a["focus"], "sidebar");
     assert_eq!(a["connections"]["tree"]["selected"], "i:catalogs/catalog/stage");
+    assert_eq!(a["connections"]["tests"]["total"], 1, "enter tested the environment: {}", a["connections"]["tests"]);
     assert_eq!(b["connections"]["tree"]["selected"], "t:catalogs");
+    let t = b["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().expect("the template row");
+    assert_eq!(t["expanded"], false, "enter collapsed the template: {t}");
     for st in [&a, &b] {
         assert_eq!(st["notifications"], serde_json::json!([]), "no warning: {}", st["notifications"]);
     }
@@ -499,7 +504,21 @@ fn the_context_menu_of_each_kind() {
     assert_eq!(tree(&e, "t.json")["selected"], "t:catalogs");
     assert_eq!(
         menu("t.json"),
-        serde_json::json!(["Edit...", "Rename...", "Duplicate Template...", "Replace Keys...", "Remove Keys", "Delete", "Show Log", "Clear Log", "Open API Notes", "Test"])
+        serde_json::json!([
+            "Add Instance...",
+            "Import Keys...",
+            "Edit...",
+            "Rename...",
+            "Duplicate Template...",
+            "Turn On for This Folder...",
+            "Replace Keys...",
+            "Remove Keys",
+            "Delete",
+            "Show Log",
+            "Clear Log",
+            "Open API Notes",
+            "Test"
+        ])
     );
 }
 

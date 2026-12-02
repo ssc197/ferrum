@@ -55,6 +55,11 @@ pub fn env() -> Env {
     Env { _dir: dir, root, ws, cfg }
 }
 
+/// Replace the user `settings.json` [`env`] wrote with `json`.
+pub fn settings(e: &Env, json: Value) {
+    std::fs::write(e.cfg.join("settings.json"), serde_json::to_vec_pretty(&json).unwrap()).expect("settings.json");
+}
+
 /// [`env`] with the workspace recorded as not trusted (Restricted Mode).
 pub fn env_untrusted() -> Env {
     let e = env();

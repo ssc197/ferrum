@@ -128,6 +128,8 @@ pub struct CustomView {
     fhits: Vec<FHit>,
     form_rect: Rect,
     form_keys: bool,
+    /// A key moved the selection: the next paint scrolls the selected row into view.
+    reveal: bool,
 }
 
 impl CustomView {
@@ -158,6 +160,7 @@ impl CustomView {
             fhits: Vec::new(),
             form_rect: Rect::ZERO,
             form_keys: false,
+            reveal: false,
         }
     }
 
@@ -559,10 +562,10 @@ impl SidebarView for CustomView {
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
         if focused {
             keys.set("agentCustomizationsFocus", true);
+            // The list takes its own keys (Up, Down, Enter, Space, Delete...): not `listFocus`,
+            // whose `list.*` bindings drive the Explorer (as the SCM view does).
             if self.focus.is_some() || self.form_keys {
                 keys.set("inputFocus", true);
-            } else {
-                keys.set("listFocus", true);
             }
         }
     }
@@ -576,7 +579,8 @@ impl SidebarView for CustomView {
             Hit::R(i) => self.rhits.get(*i as usize).map(|x| json!({"hit": format!("{x:?}"), "rect": [r.x, r.y, r.w, r.h]})),
             _ => None,
         }).collect();
-        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len, "routineHits": rhits })
+        let lr = self.list_rect;
+        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len, "routineHits": rhits, "listRect": [lr.x, lr.y, lr.w, lr.h] })
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
@@ -751,6 +755,18 @@ impl SidebarView for CustomView {
         let n = rows.len();
         let content_h = n as f32 * row_h;
         self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
+        // a key moved the selection: scroll its row into view
+        if std::mem::take(&mut self.reveal)
+            && let Some(k) = self.selected.clone()
+            && let Some(i) = (0..n).find(|i| Self::key_of(wb, &rows, *i).as_deref() == Some(k.as_str()))
+        {
+            let top = i as f32 * row_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + row_h > self.scroll + body.h {
+                self.scroll = (top + row_h - body.h).max(0.0);
+            }
+        }
         let range = visible_range(self.scroll, body.h, row_h, n, 1);
         scene.push_clip(body);
         if wb.agent.custom.inv.is_none() {
@@ -819,8 +835,8 @@ impl SidebarView for CustomView {
                     let hover = chover.clone();
                     let c = *c as usize;
                     let sel = crate::connections::view::key_of(wb, c).is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
-                    let hits = crate::connections::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none());
-                    cpainted.push(crate::connections::view::painted(c, rr, &hits));
+                    let hits = crate::connections::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none() && !self.form_keys);
+                    cpainted.push(crate::connections::view::painted(wb, c, rr, &hits));
                     for (r, h) in hits {
                         self.hits.push((r, Hit::C(self.chits.len() as u16)));
                         self.chits.push(h);
@@ -1034,11 +1050,24 @@ impl SidebarView for CustomView {
                 cx.request_redraw();
                 true
             }
-            Event::KeyDown { key, .. } => {
+            Event::KeyDown { key, mods, .. } => {
+                // a selected connections row: its own keys first
+                if self.selected.as_deref().is_some_and(crate::connections::view::is_row_key) && crate::connections::view::key(wb, cx, *key, *mods, &mut self.selected) {
+                    self.reveal = true;
+                    cx.request_redraw();
+                    return true;
+                }
+                if mods.has_command_mods() {
+                    return false;
+                }
+                // the rows once per key
+                let rows = self.build_rows(wb);
+                let key_at = |r: usize| Self::key_of(wb, &rows, r);
                 let cur = self.order.iter().position(|h| match (h, &self.selected) {
-                    (Hit::Row(i), Some(_)) => self.row_key(wb, *i) == self.selected,
+                    (Hit::Row(i), Some(_)) => key_at(*i) == self.selected,
                     _ => false,
                 });
+                let selectable = || self.order.iter().filter_map(|h| if let Hit::Row(r) = h { Some(*r) } else { None });
                 match key {
                     Key::Down | Key::Up => {
                         let n = self.order.len() as i64;
@@ -1048,15 +1077,22 @@ impl SidebarView for CustomView {
                         let d = if *key == Key::Down { 1 } else { -1 };
                         let i = cur.map(|c| (c as i64 + d).clamp(0, n - 1)).unwrap_or(0) as usize;
                         if let Some(Hit::Row(r)) = self.order.get(i).copied() {
-                            self.selected = self.row_key(wb, r);
+                            self.selected = key_at(r);
+                        }
+                    }
+                    Key::Home | Key::End => {
+                        let r = if *key == Key::Home { selectable().next() } else { selectable().next_back() };
+                        let Some(r) = r else { return false };
+                        self.selected = key_at(r);
+                        if *key == Key::Home {
+                            // the headers above the first row too
+                            self.scroll = 0.0;
                         }
                     }
                     Key::Enter => {
                         if let Some(k) = self.selected.clone() {
                             if let Some(id) = k.strip_prefix("routine:") {
                                 wb.run_command(cx, "routines.edit", &json!({"id": id}));
-                            } else if crate::connections::view::is_row_key(&k) {
-                                crate::connections::view::toggle(wb, &k);
                             } else if !k.starts_with("cloud:") && !k.starts_with("claudeai:") {
                                 wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
                             }
@@ -1064,6 +1100,7 @@ impl SidebarView for CustomView {
                     }
                     _ => return false,
                 }
+                self.reveal = true;
                 cx.request_redraw();
                 true
             }
@@ -1197,11 +1234,12 @@ impl CustomView {
         }
     }
 
-    fn row_key(&self, wb: &Workbench, r: usize) -> Option<String> {
-        match self.build_rows(wb).into_iter().nth(r)? {
+    /// The selection key of `rows[r]`.
+    fn key_of(wb: &Workbench, rows: &[Row], r: usize) -> Option<String> {
+        match rows.get(r)? {
             Row::Item(i, _) => Some(i.key()),
             Row::R(x) => x.key(),
-            Row::C(c) => crate::connections::view::key_of(wb, c as usize),
+            Row::C(c) => crate::connections::view::key_of(wb, *c as usize),
             _ => None,
         }
     }

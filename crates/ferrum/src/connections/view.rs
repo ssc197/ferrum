@@ -16,7 +16,7 @@ use crate::workbench::Workbench;
 use ferrum_connections::filter::Filter;
 use ferrum_connections::model::{Auth, Instance, Reads, Reference, Template};
 use ferrum_connections::service::Snapshot;
-use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
+use ferrum_gfx::{Color, Cx, FontId, Key, Modifiers, Point, Rect, Scene};
 use serde_json::{Value, json};
 
 /// What a click on the section hits.
@@ -265,12 +265,25 @@ pub fn row_actions(kind: CKind) -> &'static [(CAct, &'static str, &'static str)]
     }
 }
 
+/// The label of an inline action or a header action on a row of `kind`.
+fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
+    match h {
+        CHit::Act(_, a) => row_actions(kind?).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| *t),
+        CHit::HeaderAct(cmd) => Some(match *cmd {
+            "connections.addTemplate" => "Add Connection Template...",
+            "connections.refresh" => "Refresh",
+            _ => "More Actions...",
+        }),
+        _ => None,
+    }
+}
+
 /// The tooltip of a hit of the section (inline actions, the switch).
 pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
     match h {
-        CHit::Act(k, a) => {
+        CHit::Act(k, _) => {
             let kind = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.kind;
-            row_actions(kind).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| t.to_string())
+            tooltip_of(Some(kind), h).map(str::to_string)
         }
         CHit::Switch(k) => {
             let on = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.on?;
@@ -280,31 +293,34 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
             }
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
-        CHit::HeaderAct(cmd) => Some(
-            match *cmd {
-                "connections.addTemplate" => "Add Connection Template...",
-                "connections.refresh" => "Refresh",
-                _ => "More Actions...",
-            }
-            .into(),
-        ),
+        CHit::HeaderAct(_) => tooltip_of(None, h).map(str::to_string),
         _ => None,
     }
 }
 
 /// The context menu's entries of a row kind: (label, command). `previous`: the row has
-/// previous keys to restore or forget.
-pub fn menu_items(kind: CKind, previous: bool) -> Vec<(&'static str, &'static str)> {
+/// previous keys to restore or forget; `on`: the template is on for this folder. Every
+/// inline action of the row (and the template's switch) is here too: nothing needs the
+/// mouse.
+pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &'static str)> {
     let (template, project, env) = (kind == CKind::Template, kind == CKind::Project, kind == CKind::Environment);
     if !(template || project || env) {
         return Vec::new();
     }
-    let mut v = vec![("Edit...", "connections.edit")];
+    let mut v = Vec::new();
+    if template {
+        v.push(("Add Instance...", "connections.addInstance"));
+        v.push(("Import Keys...", "connections.importKeys"));
+        v.push(("", ""));
+    }
+    v.push(("Edit...", "connections.edit"));
     if template || project {
         v.push(("Rename...", "connections.rename"));
     }
     if template {
         v.push(("Duplicate Template...", "connections.duplicateTemplate"));
+        v.push(("", ""));
+        v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "connections.turnOnForFolder"));
     }
     v.push(("", ""));
     v.push(("Replace Keys...", "connections.replaceKeys"));
@@ -332,9 +348,9 @@ pub fn menu_items(kind: CKind, previous: bool) -> Vec<(&'static str, &'static st
 /// The context menu of a row (empty for a row without one); every entry runs its command
 /// with `{"key": <row key>}`.
 pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
-    let Some(kind) = wb.agent.custom.connections.tree.cached().iter().find(|r| r.key == key).map(|r| r.kind) else { return Vec::new() };
+    let Some((kind, on)) = wb.agent.custom.connections.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
     let previous = wb.agent.custom.connections.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
-    menu_items(kind, previous)
+    menu_items(kind, previous, on)
         .into_iter()
         .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
         .collect()
@@ -350,21 +366,38 @@ pub fn key_of(wb: &Workbench, i: usize) -> Option<String> {
     row(wb, i).filter(|r| matches!(r.kind, CKind::Template | CKind::Project | CKind::Environment)).map(|r| r.key.clone())
 }
 
-/// What the dump keeps of a painted row: its rect, its twistie's and its actions'.
-pub fn painted(i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
+/// What the dump keeps of a painted row: its rect, its twistie's, its actions' (with their
+/// labels) and its switch's.
+pub fn painted(wb: &Workbench, i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
+    let kind = row(wb, i).map(|r| r.kind);
+    let label = |h: &CHit| tooltip_of(kind, h).unwrap_or("");
     // left to right
-    let mut actions: Vec<(&'static str, Rect)> = hits
+    let mut actions: Vec<(&'static str, &'static str, Rect)> = hits
         .iter()
         .filter_map(|(r, h)| match h {
-            CHit::HeaderAct(cmd) => Some((*cmd, *r)),
-            CHit::Act(_, CAct::More) => Some(("more", *r)),
-            CHit::Act(_, a) => Some((a.command(), *r)),
-            CHit::Switch(_) => Some(("switch", *r)),
+            CHit::HeaderAct(cmd) => Some((*cmd, label(h), *r)),
+            CHit::Act(_, CAct::More) => Some(("more", label(h), *r)),
+            CHit::Act(_, a) => Some((a.command(), label(h), *r)),
             _ => None,
         })
         .collect();
-    actions.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
-    PaintedRow { i, rect: rr, twistie: hits.iter().find(|(_, h)| matches!(h, CHit::Twistie(_))).map(|(r, _)| *r), actions }
+    actions.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
+    let find = |f: fn(&CHit) -> bool| hits.iter().find(|(_, h)| f(h)).map(|(r, _)| *r);
+    PaintedRow { i, rect: rr, twistie: find(|h| matches!(h, CHit::Twistie(_))), actions, switch: find(|h| matches!(h, CHit::Switch(_))) }
+}
+
+/// A row's accessible name: its label and what its text and count say, e.g.
+/// `"catalogs, Catalog services, 50 projects, off for this folder"`.
+pub fn accessible_name(r: &CRow, filtered: bool) -> String {
+    let mut parts = vec![r.label.clone()];
+    if let Some((n, of)) = r.count {
+        parts.push(match (r.kind, filtered) {
+            (CKind::Project, false) => format!("{n} of {of} environments with keys"),
+            _ => format!("{n} of {of} shown"),
+        });
+    }
+    parts.extend(r.text.split(" \u{b7} ").map(|p| p.trim_start_matches("! ").to_string()).filter(|p| !p.is_empty()));
+    parts.join(", ")
 }
 
 /// The rows the frame painted (for the dump).
@@ -491,13 +524,15 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                 right -= count(scene, cx, wb, c, right, yy, row_h, !wb.agent.custom.filter.trim().is_empty());
             }
             if matches!(hover, Some(CHit::Header | CHit::HeaderAct(_))) {
-                let btn = m.px(20.0);
+                // a 20 px button in a 22 px target
+                let (hit_w, btn) = (m.px(22.0), m.px(20.0));
                 right -= m.px(4.0);
                 for (icon, cmd) in HEADER_ACTS.iter().rev() {
-                    let b = Rect::new(right - btn, yy + (row_h - btn) * 0.5, btn, btn);
+                    let hb = Rect::new(right - hit_w, yy + (row_h - hit_w) * 0.5, hit_w, hit_w);
+                    let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
                     view_kit::icon_button(scene, th, b, hover == Some(&CHit::HeaderAct(cmd)), |sc, r, c| icons::draw(sc, *icon, r, c));
-                    hits.push((b, CHit::HeaderAct(cmd)));
-                    right -= btn + m.px(2.0);
+                    hits.push((hb, CHit::HeaderAct(cmd)));
+                    right -= hit_w;
                 }
             }
         }
@@ -526,8 +561,9 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             let hovered = matches!(hover, Some(CHit::Row(k) | CHit::Twistie(k) | CHit::Act(k, _) | CHit::Switch(k)) if k == key);
             if selected {
                 scene.fill_rect(rr, if focused { th.list_active_bg } else { th.list_inactive_bg });
+                // the list's focus ring, inside the row, while the view has the keyboard
                 if focused {
-                    scene.stroke_rect(rr, 1.0, th.list_focus_outline);
+                    scene.stroke_rect(rr, m.px(1.0).max(1.0), th.focus_border);
                 }
             } else if hovered {
                 scene.fill_rect(rr, th.list_hover_bg);
@@ -618,6 +654,77 @@ pub fn toggle(wb: &mut Workbench, key: &str) {
     }
 }
 
+/// A key on a selected connections row (Up and Down are the view's: they walk every row of
+/// the view, as Home and End do). Returns true when handled; the view then scrolls the
+/// selected row into view.
+pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected: &mut Option<String>) -> bool {
+    let Some(k) = selected.clone().filter(|k| is_row_key(k)) else { return false };
+    let rows = wb.agent.custom.connections.tree.cached();
+    let Some(i) = rows.iter().position(|r| r.key == k) else { return false };
+    let (kind, indent, has_children) = (rows[i].kind, rows[i].indent, rows[i].expanded.is_some());
+    // a filtered tree shows every row open (toggling changes nothing there)
+    let filtered = !Filter::parse(&wb.agent.custom.filter).is_empty();
+    let open = has_children && (filtered || wb.agent.custom.connections.tree.is_expanded(&k));
+    let plain = mods == Modifiers::NONE;
+    let args = json!({"key": k});
+    match key {
+        Key::Right if plain => {
+            if has_children && !open {
+                super::st(wb).tree.toggle(&k);
+            } else if open {
+                // the first child (the rows below it, past its detail lines)
+                let child = rows[i + 1..].iter().find(|r| r.kind != CKind::Detail).filter(|r| r.indent > indent && key_kind(r.kind)).map(|r| r.key.clone());
+                if let Some(c) = child {
+                    *selected = Some(c);
+                }
+            }
+        }
+        Key::Left if plain => {
+            if open && !filtered {
+                super::st(wb).tree.toggle(&k);
+            } else if let Some(p) = wb.agent.custom.connections.tree.parent(&k).filter(|p| rows.iter().any(|r| &r.key == p)) {
+                *selected = Some(p);
+            }
+        }
+        Key::Enter if plain => {
+            if kind == CKind::Environment {
+                wb.run_command(cx, "connections.test", &args);
+            } else {
+                toggle(wb, &k);
+            }
+        }
+        // the template's folder switch (a disabled one: the command gives the reason)
+        Key::Space if plain && kind == CKind::Template => {
+            wb.run_command(cx, "connections.turnOnForFolder", &args);
+        }
+        Key::F(2) if plain && kind != CKind::Environment => {
+            wb.run_command(cx, "connections.rename", &args);
+        }
+        Key::Delete if plain => {
+            wb.run_command(cx, "connections.delete", &args);
+        }
+        Key::F(10) if mods == Modifiers::SHIFT => open_menu_at_row(wb, i, &k),
+        Key::ContextMenu if plain => open_menu_at_row(wb, i, &k),
+        Key::Char('c') if kind == CKind::Environment && mods.ctrl && !mods.alt && !mods.shift && !mods.meta => {
+            wb.run_command(cx, "connections.copyReference", &args);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn key_kind(k: CKind) -> bool {
+    matches!(k, CKind::Template | CKind::Project | CKind::Environment)
+}
+
+/// The context menu of row `i` under its label (Shift+F10, the Menu key).
+fn open_menu_at_row(wb: &mut Workbench, i: usize, key: &str) {
+    let m = wb.m;
+    let at = wb.agent.custom.connections.tree.painted.iter().find(|p| p.i == i).map(|p| p.rect);
+    let Some(r) = at else { return };
+    open_menu(wb, Point::new(r.x + m.px(24.0), r.bottom()), key);
+}
+
 /// A right click on a hit of the section: the row's context menu (it selects the row), or
 /// the header's menu.
 pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Option<String>) {
@@ -670,7 +777,7 @@ mod tests {
     use super::*;
 
     fn labels(kind: CKind, previous: bool) -> Vec<&'static str> {
-        menu_items(kind, previous).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()
+        menu_items(kind, previous, false).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()
     }
 
     #[test]
@@ -685,12 +792,26 @@ mod tests {
     }
 
     #[test]
+    fn the_accessible_name_reads_the_row() {
+        let row = |kind, label: &str, text: &str, count| CRow { kind, key: String::new(), indent: 0, label: label.into(), text: text.into(), state: CState::None, count, expanded: None, on: None, command: None };
+        assert_eq!(accessible_name(&row(CKind::Template, "catalogs", "Catalog services \u{b7} 50 projects \u{b7} off for this folder", None), false), "catalogs, Catalog services, 50 projects, off for this folder");
+        assert_eq!(accessible_name(&row(CKind::Project, "catalog", "! 1 without keys", Some((2, 3))), false), "catalog, 2 of 3 environments with keys, 1 without keys");
+        assert_eq!(accessible_name(&row(CKind::Project, "catalog", "", Some((3, 3))), true), "catalog, 3 of 3 shown");
+        assert_eq!(accessible_name(&row(CKind::Environment, "prod", "protected \u{b7} not tested", None), false), "prod, protected, not tested");
+    }
+
+    #[test]
     fn every_menu_entry_and_action_names_a_connections_command() {
         for kind in [CKind::Template, CKind::Project, CKind::Environment] {
-            for (_, c) in menu_items(kind, true).into_iter().filter(|(l, _)| !l.is_empty()) {
+            let menu = menu_items(kind, true, false);
+            for (_, c) in menu.iter().filter(|(l, _)| !l.is_empty()) {
                 assert!(c.starts_with("connections."), "{c}");
             }
             let acts = row_actions(kind);
+            // nothing needs the mouse: every inline action is in the menu too
+            for (_, c, _) in acts.iter().filter(|(a, _, _)| *a != CAct::More) {
+                assert!(menu.iter().any(|(_, m)| m == c), "{kind:?}: {c} is in the menu");
+            }
             assert_eq!(acts.last().map(|a| a.0), Some(CAct::More), "More is last");
             for (a, c, tip) in acts {
                 assert_eq!(a.command(), *c);

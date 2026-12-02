@@ -99,14 +99,16 @@ struct BuildKey {
 /// Templates with more projects than this start collapsed.
 const LAZY_PROJECTS: usize = 30;
 
-/// A row the last frame painted: its index, its rect, its twistie's and its actions'
-/// (`(command, rect)`, left to right; "more" for a row's More).
+/// A row the last frame painted: its index, its rect, its twistie's, its actions'
+/// (`(command, label, rect)`, left to right; "more" for a row's More) and its folder
+/// switch's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintedRow {
     pub i: usize,
     pub rect: Rect,
     pub twistie: Option<Rect>,
-    pub actions: Vec<(&'static str, Rect)>,
+    pub actions: Vec<(&'static str, &'static str, Rect)>,
+    pub switch: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -422,15 +424,21 @@ pub fn dump(wb: &Workbench) -> Value {
     let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
     let painted: BTreeMap<usize, &PaintedRow> = t.painted.iter().map(|p| (p.i, p)).collect();
     let listed: BTreeSet<usize> = (0..rows.len().min(LISTED)).chain(painted.keys().copied().filter(|i| *i < rows.len())).collect();
+    let filtered = !wb.agent.custom.filter.trim().is_empty();
+    let switch = super::actions::switch_state(wb);
     let list: Vec<Value> = listed
         .into_iter()
         .map(|i| {
             let r = &rows[i];
             let p = painted.get(&i);
+            let selectable = matches!(r.kind, CKind::Template | CKind::Project | CKind::Environment);
             json!({"i": i, "key": r.key, "kind": format!("{:?}", r.kind), "indent": r.indent, "label": r.label, "text": r.text,
                    "state": format!("{:?}", r.state).to_lowercase(), "count": r.count.map(|(a, b)| json!([a, b])),
                    "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj),
-                   "actions": p.map(|p| p.actions.iter().map(|(id, r)| json!({"id": id, "rect": rj(*r)})).collect::<Vec<_>>())})
+                   "name": p.filter(|_| selectable).map(|_| super::view::accessible_name(r, filtered)),
+                   "actions": p.map(|p| p.actions.iter().map(|(id, label, r)| json!({"id": id, "label": label, "rect": rj(*r)})).collect::<Vec<_>>()),
+                   "switch": p.and_then(|p| p.switch).map(|sw| json!({"rect": rj(sw), "on": r.on == Some(true),
+                       "enabled": switch == super::actions::SwitchState::Enabled, "reason": switch.reason()}))})
         })
         .collect();
     json!({"rows": rows.len(), "painted": t.painted.len(), "builds": t.builds, "selected": t.selected,
