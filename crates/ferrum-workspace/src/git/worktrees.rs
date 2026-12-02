@@ -347,6 +347,9 @@ pub const NOTE_FOLDER_MISSING: &str = "folder missing";
 pub const NOTE_CANCELLED: &str = "cancelled";
 pub const NOTE_NOT_A_WORKTREE: &str = "not a worktree any more (.git file missing)";
 pub const NOTE_SUBMODULES: &str = "submodules not checked in Restricted Mode";
+/// A trusted worktree with submodules: `git worktree remove --force` deletes the submodules'
+/// repositories (`<git_dir>/modules`) with commits that may exist nowhere else.
+pub const NOTE_SUBMODULES_UNCHECKED: &str = "submodules not checked";
 pub const NOTE_PARTIAL_CLONE: &str = "partial clone not checked";
 pub const NOTE_NO_HEAD: &str = "no HEAD commit to compare";
 
@@ -1023,6 +1026,16 @@ fn has_submodules(dir: &Path) -> Result<bool, String> {
     Ok(out.split(|&b| b == 0).any(|e| e.starts_with(b"160000 ")))
 }
 
+/// `<git_dir>/modules` exists and is not empty: submodule repositories that removing the
+/// worktree would delete. A missing directory is none; any other read error is an error.
+fn modules_in_use(git_dir: &Path) -> Result<bool, String> {
+    match std::fs::read_dir(git_dir.join("modules")) {
+        Ok(mut it) => Ok(it.next().is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot read the worktree's submodules: {e}")),
+    }
+}
+
 /// Classify one listed worktree (`all` = the whole listing, for `contains_worktree`): identity,
 /// protection, creator, lock, holders, bases, stamps, lost commits, changes, ignored files and
 /// the badge. Blocking: runs git.
@@ -1129,16 +1142,18 @@ fn classify_with(
         (Badge::NotChecked, Some(NOTE_NOT_A_WORKTREE.to_string()))
     } else if !work.lost.is_empty() || !work.changes.is_empty() || work.changes_more > 0 {
         (Badge::HasWork, None)
-    } else if !cx.trusted {
-        // Restricted Mode runs status with `--ignore-submodules=dirty`: edits inside a
-        // submodule are not seen, so such a worktree is never judged Safe there.
-        match has_submodules(&path) {
+    } else {
+        // Never Safe with submodules. Restricted Mode runs status with
+        // `--ignore-submodules=dirty`: edits inside a submodule are not seen. Trusted or not,
+        // `git worktree remove --force` deletes the submodules' repositories
+        // (`<git_dir>/modules`) and the commits that exist only there.
+        let modules = git_dir.as_deref().map(modules_in_use).unwrap_or(Ok(false));
+        match modules.and_then(|m| if m { Ok(true) } else { has_submodules(&path) }) {
             Ok(false) => (Badge::Safe, None),
+            Ok(true) if cx.trusted => (Badge::NotChecked, Some(NOTE_SUBMODULES_UNCHECKED.to_string())),
             Ok(true) => (Badge::NotChecked, Some(NOTE_SUBMODULES.to_string())),
             Err(e) => (Badge::NotChecked, Some(e)),
         }
-    } else {
-        (Badge::Safe, None)
     };
 
     Row {

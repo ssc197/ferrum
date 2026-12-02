@@ -231,7 +231,9 @@ fn trusted_scans_see_submodule_work_the_repository_hides() {
     let wt = fx.merged("s");
     fx.git(&wt, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
     let trusted = Context { trusted: true, ..cx() };
-    assert_eq!(row(&scan_with(&fx, &trusted), &wt).badge, Badge::Safe);
+    // Never Safe with submodules, also when trusted.
+    let r = row(&scan_with(&fx, &trusted), &wt).clone();
+    assert_eq!((r.badge, r.note.as_deref()), (Badge::NotChecked, Some(NOTE_SUBMODULES_UNCHECKED)));
     write(&wt.join("lib/lib.txt"), "edited inside the submodule\n");
     let rows = scan_with(&fx, &trusted);
     let r = row(&rows, &wt);
@@ -333,9 +335,10 @@ fn submodules_are_not_checked_in_restricted_mode() {
     assert!(r.lost.is_empty() && r.changes.is_empty(), "{r:?}");
     assert_eq!(r.badge, Badge::NotChecked, "{r:?}");
     assert_eq!(r.note.as_deref(), Some(NOTE_SUBMODULES));
-    // Trusted: status sees submodule edits, so the row is judged.
+    // Trusted: status sees submodule edits, but removing the worktree would delete its
+    // submodules' repositories: still never Safe.
     let rows = scan_with(&fx, &Context { trusted: true, ..cx() });
-    assert_eq!(row(&rows, &wt).badge, Badge::Safe);
+    assert_eq!((row(&rows, &wt).badge, row(&rows, &wt).note.as_deref()), (Badge::NotChecked, Some(NOTE_SUBMODULES_UNCHECKED)));
     // Work still wins over the submodule note.
     write(&wt.join("notes.txt"), "work\n");
     assert_eq!(scan_row(&fx, &wt).badge, Badge::HasWork);
@@ -450,4 +453,60 @@ fn an_unreadable_reflog_is_not_checked() {
     let r = scan_row(&fx, &wt);
     assert_eq!(r.badge, Badge::NotChecked, "{r:?}");
     assert!(r.note.as_deref().is_some_and(|n| n.starts_with(NOTE_REFLOG_UNREADABLE)), "{r:?}");
+}
+
+/// A trusted worktree whose initialized submodule holds a
+/// commit that exists nowhere else. `git worktree remove --force` would delete
+/// `<git_dir>/modules/s` with that commit, so the row is never Safe, and Clean Up removes
+/// nothing even on a confirmation that says Safe.
+#[test]
+fn a_trusted_worktree_with_an_initialized_submodule_is_not_checked_and_clean_up_keeps_it() {
+    use ferrum_workspace::disk_usage::{Budget, Limits};
+    use ferrum_workspace::git::worktrees::actions::{Expect, clean_safe};
+    let fx = repo();
+    let sub = fx.root().join("sub");
+    fx.git(&fx.root(), &["init", "-q", "-b", "main", "sub"]);
+    fx.commit(&sub, "a", "a\n", "a");
+    let url = format!("file://{}", sub.display());
+    fx.git(&fx.main, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "s"]);
+    fx.git(&fx.main, &["commit", "-q", "-m", "sm"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.add("feat", "claude/feat");
+    fx.git(&wt, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+    let only_here = fx.commit(&wt.join("s"), "b", "b\n", "submodule-only work");
+    fx.git(&wt, &["add", "--", "s"]);
+    fx.git(&wt, &["commit", "-q", "-m", "bump s"]);
+    fx.git(&wt, &["push", "-q", "-u", "origin", "claude/feat"]);
+    assert!(fx.git(&wt, &["status", "--porcelain=v2", "--ignore-submodules=none"]).trim().is_empty(), "the fixture is clean");
+
+    let trusted = Context { trusted: true, ..cx() };
+    let rows = scan_with(&fx, &trusted);
+    let r = row(&rows, &wt).clone();
+    assert!(r.lost.is_empty() && r.changes.is_empty(), "{r:?}");
+    assert_eq!((r.badge, r.note.as_deref()), (Badge::NotChecked, Some(NOTE_SUBMODULES_UNCHECKED)), "{r:?}");
+
+    // A confirmation that claims Safe (as a row of the old classification did) removes nothing.
+    let want = Expect { badge: Badge::Safe, note: None, ..Expect::from_row(&r, None) };
+    let out = isolated(&fx, || clean_safe(&fx.main, &trusted, &[want], &mut Budget::new(Limits::default()), &AtomicBool::new(false)));
+    assert_eq!(out.len(), 1);
+    assert!(out[0].1.is_err(), "{out:?}");
+    assert!(wt.join("s").join("b").exists(), "the worktree is kept");
+    let gd = r.git_dir.clone().expect("git dir");
+    assert!(gd.join("modules").join("s").is_dir(), "the submodule's repository is kept");
+    assert_eq!(fx.git(&wt.join("s"), &["cat-file", "-t", &only_here]).trim(), "commit");
+}
+
+#[test]
+fn a_non_empty_modules_directory_alone_is_not_checked_when_trusted() {
+    let fx = repo();
+    let wt = fx.merged("m");
+    let trusted = Context { trusted: true, ..cx() };
+    assert_eq!(row(&scan_with(&fx, &trusted), &wt).badge, Badge::Safe);
+    let gd = row(&scan_with(&fx, &trusted), &wt).git_dir.clone().unwrap();
+    std::fs::create_dir_all(gd.join("modules").join("old")).unwrap();
+    let r = row(&scan_with(&fx, &trusted), &wt).clone();
+    assert_eq!((r.badge, r.note.as_deref()), (Badge::NotChecked, Some(NOTE_SUBMODULES_UNCHECKED)), "{r:?}");
+    // An empty `modules` directory holds no commits.
+    std::fs::remove_dir_all(gd.join("modules").join("old")).unwrap();
+    assert_eq!(row(&scan_with(&fx, &trusted), &wt).badge, Badge::Safe);
 }
