@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Tests for components-manifest.sh, check-built-manifest.sh, release-components.sh and the
-# --components part of package-linux.sh. Everything happens in a temporary directory (never the
-# real dist/); small stand-in files and a stand-in ferrum stub are used where a real build is not
-# needed. The real x86_64 build runs once at the end (several minutes the first time).
+# component options of package-linux.sh. Everything happens in a temporary directory (never the
+# real dist/); small stand-in files and stand-in ferrum stubs are used where a real build is not
+# needed. The real x86_64 build runs once at the end (several minutes the first time), with its
+# own cargo target directory under the temporary directory, so target/ of the checkout is left
+# as it was (the server build uses the usual target directory: it is a reproducible build of the
+# same sources). Set FERRUM_TEST_TARGET_DIR to keep that directory between runs.
 #
 # Usage: scripts/test-release-components.sh [--quick]
 #   --quick   skip the real build (and so the zip, cargo and binary checks)
@@ -16,6 +19,15 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/test-release-components.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
+# expect_fail <message fragment> <command...>: the command must fail AND say why.
+expect_fail() {
+  local why="$1"; shift
+  if "$@" > "$T/xout" 2>&1; then fail "succeeded, should have failed with '$why': $*"; fi
+  grep -qF -- "$why" "$T/xout" || { cat "$T/xout" >&2; fail "failed, but not with '$why': $*"; }
+}
+CHECK=(bash "$REPO/scripts/check-built-manifest.sh")
+PACK=(bash "$REPO/scripts/package-linux.sh")
+REL=(bash "$REPO/scripts/release-components.sh")
 
 # 1. the manifest writer's own test
 bash "$REPO/scripts/components-manifest.sh" --self-test | grep -qx ok || fail "components-manifest.sh --self-test"
@@ -32,54 +44,97 @@ bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/files" > "$T/files.tsv"
 [ "$(cut -f3 "$T/files.tsv" | tail -1)" = 700 ] || fail "font size"
 pass "manifest lines for stand-in files"
 mkdir "$T/empty"
-bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/empty" >/dev/null 2>&1 && fail "a directory with no component was accepted"
-pass "a directory without component files fails"
+expect_fail "no component file" bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/empty"
+pass "a directory without component files fails, and says why"
 
-# 3. check-built-manifest.sh against a stub binary that writes the dump the real one writes
-cat > "$T/stub" <<'STUB'
+# 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
+#    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
+make_stub() { # <path> <tsv the stub was "built" from>
+  {
+    cat <<'STUB'
 #!/usr/bin/env bash
 # stand-in for ferrum: --no-render --script FILE; the script holds "dump-state PATH"
 [ "$1 $2" = "--no-render --script" ] || exit 2
 [ -z "${FERRUM_TEST_COMPONENTS_MANIFEST:-}" ] || exit 3
 [ -z "${XDG_CONFIG_HOME:-}${XDG_STATE_HOME:-}${XDG_DATA_HOME:-}" ] || exit 4
 for v in FERRUM_CONFIG_DIR FERRUM_STATE_DIR FERRUM_COMPONENTS_DIR; do [ -d "${!v}" ] || exit 5; done
+[ "${STUB_MODE:-ok}" != crash ] || { echo "stub crashed" >&2; exit 7; }
+[ "${STUB_MODE:-ok}" != nodump ] || exit 0
 out="$(awk '{print $2}' "$3")"
 printf '{"components":{"manifest":%s}}\n' "$STUB_IDS" > "$out"
+exit 0
+# the manifest text embedded in this "binary":
 STUB
-chmod +x "$T/stub"
+    sed 's/^/# /' "$2"
+  } > "$1"
+  chmod +x "$1"
+}
+make_stub "$T/stub" "$T/files.tsv"
 export FERRUM_TEST_COMPONENTS_MANIFEST=leak XDG_CONFIG_HOME=/nonexistent XDG_STATE_HOME=/nonexistent XDG_DATA_HOME=/nonexistent
-STUB_IDS='["symbols-font","server-x86_64"]' bash "$REPO/scripts/check-built-manifest.sh" "$T/stub" "$T/files.tsv" >/dev/null || fail "matching list rejected (or the environment was not cleaned)"
+IDS='["symbols-font","server-x86_64"]'
+STUB_IDS="$IDS" "${CHECK[@]}" "$T/stub" "$T/files.tsv" >/dev/null || fail "matching list rejected (or the environment was not cleaned)"
 pass "check-built-manifest.sh accepts a matching list, with the environment cleaned"
-if STUB_IDS='["server-x86_64"]' bash "$REPO/scripts/check-built-manifest.sh" "$T/stub" "$T/files.tsv" > "$T/out" 2>&1; then fail "a differing list was accepted"; fi
-grep -q 'ids in the binary' "$T/out" && grep -q 'symbols-font' "$T/out" || fail "both lists are not printed"
-pass "check-built-manifest.sh exits 1 and prints both lists on a mismatch"
-if STUB_IDS='[]' bash "$REPO/scripts/check-built-manifest.sh" "$T/stub" "$T/files.tsv" >/dev/null 2>&1; then fail "an empty list was accepted"; fi
-if STUB_IDS='[]' bash "$REPO/scripts/check-built-manifest.sh" "$T/stub" "$T/none.tsv" >/dev/null 2>&1; then fail "a missing TSV was accepted"; fi
+STUB_IDS='["server-x86_64"]' expect_fail "ids in the binary" "${CHECK[@]}" "$T/stub" "$T/files.tsv"
+grep -q 'symbols-font' "$T/xout" || fail "the TSV's ids are not printed"
+pass "an id mismatch exits 1 and prints both lists"
+STUB_IDS='[]' expect_fail "differs from" "${CHECK[@]}" "$T/stub" "$T/files.tsv"
+STUB_IDS="$IDS" expect_fail "no component list" "${CHECK[@]}" "$T/stub" "$T/none.tsv"
 pass "an empty binary list and a missing TSV fail"
+STUB_MODE=crash STUB_IDS="$IDS" expect_fail "did not run cleanly" "${CHECK[@]}" "$T/stub" "$T/files.tsv"
+STUB_MODE=nodump STUB_IDS="$IDS" expect_fail "wrote no state dump" "${CHECK[@]}" "$T/stub" "$T/files.tsv"
+pass "a binary that exits non-zero, and one that writes no dump, fail closed"
+# same ids, one changed hash: a binary built from an older manifest
+sed '1s/[0-9a-f]\{64\}$/0000000000000000000000000000000000000000000000000000000000000000/' "$T/files.tsv" > "$T/changed.tsv"
+cmp -s "$T/files.tsv" "$T/changed.tsv" && fail "test setup: the TSV did not change"
+STUB_IDS="$IDS" expect_fail "different manifest" "${CHECK[@]}" "$T/stub" "$T/changed.tsv"
+grep -q '0000000000000000' "$T/xout" || fail "the first missing line is not printed"
+pass "same ids with a changed hash: the check fails and prints the line"
+# whitespace-only and comment lines are skipped, as the build does
+{ cat "$T/files.tsv"; printf '   \n# a comment\n\n'; } > "$T/spaced.tsv"
+STUB_IDS="$IDS" "${CHECK[@]}" "$T/stub" "$T/spaced.tsv" >/dev/null || fail "blank/comment lines were not skipped"
+pass "whitespace-only and comment lines are skipped"
 unset FERRUM_TEST_COMPONENTS_MANIFEST XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME
 
-# 4. package-linux.sh without the manifest file stops before building anything
+# 4. package-linux.sh: a package never gets built without a list by accident
+expect_fail "no component list" "${PACK[@]}" --out "$T/pkg" --no-build
+pass "package-linux.sh with no --components and no --dev-no-components fails"
+expect_fail "non-empty directory" "${PACK[@]}" --components "" --out "$T/pkg" --no-build
+expect_fail "non-empty directory" "${PACK[@]}" --out "$T/pkg" --no-build --components
+pass "package-linux.sh --components with an empty or missing value fails"
 mkdir "$T/nocomp"
-if bash "$REPO/scripts/package-linux.sh" --components "$T/nocomp" --out "$T/pkg" --no-build > "$T/out" 2>&1; then fail "package-linux.sh ran without components.tsv"; fi
-grep -q 'no component list' "$T/out" || fail "the message does not say 'no component list'"
+expect_fail "no component list" "${PACK[@]}" --components "$T/nocomp" --out "$T/pkg" --no-build
 pass "package-linux.sh --components without components.tsv fails with 'no component list'"
+expect_fail "exclude each other" "${PACK[@]}" --components "$T/nocomp" --dev-no-components --out "$T/pkg" --no-build
+mkdir "$T/comp"; cp "$T/files.tsv" "$T/comp/components.tsv"
+printf '#!/bin/sh\nexit 1\n' > "$T/failing"; chmod +x "$T/failing"
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp" --bin "$T/failing" --out "$T/pkg"
+[ ! -e "$T/pkg" ] || fail "a package directory was written although the check failed"
+pass "package-linux.sh with a good TSV and a failing check stops before packaging"
+mkdir "$T/comp_inc"; cp "$T/files.tsv" "$T/comp_inc/components.tsv"; echo "server-aarch64: not built" > "$T/comp_inc/.incomplete"
+expect_fail ".incomplete" "${PACK[@]}" --components "$T/comp_inc" --bin "$T/failing" --out "$T/pkg"
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp_inc" --allow-incomplete --bin "$T/failing" --out "$T/pkg"
+pass "package-linux.sh refuses an .incomplete directory unless --allow-incomplete"
 
-# 5. release-components.sh refuses an output directory that is not its own (needs zip, so it
-#    checks the tools first and says so)
-if command -v zip >/dev/null 2>&1; then
-  mkdir "$T/foreign"; echo keep > "$T/foreign/precious"
-  if bash "$REPO/scripts/release-components.sh" --out "$T/foreign" > "$T/out" 2>&1; then fail "a foreign non-empty --out was accepted"; fi
-  [ "$(cat "$T/foreign/precious")" = keep ] || fail "a foreign directory was touched"
-  pass "release-components.sh refuses a non-empty directory it did not write"
-fi
+# 5. release-components.sh refuses output directories that are not its own (before any build)
+mkdir "$T/foreign"; echo keep > "$T/foreign/precious"
+expect_fail "was not written by this script" "${REL[@]}" --out "$T/foreign"
+[ "$(cat "$T/foreign/precious")" = keep ] || fail "a foreign directory was touched"
+pass "release-components.sh refuses a non-empty directory it did not write"
+mkdir "$T/h"
+HOME="$T/h" expect_fail "refusing to use" "${REL[@]}" --out "$T/h"
+expect_fail "refusing to use" "${REL[@]}" --out "$REPO"
+expect_fail "refusing to use" "${REL[@]}" --out "$REPO/dist"
+expect_fail "refusing to use" "${REL[@]}" --out /
+pass "release-components.sh refuses the home directory, the repository root, dist and /"
 
 [ "$QUICK" = 0 ] || { echo "all quick checks passed (the real build was skipped)"; exit 0; }
 
-# 6. the real x86_64 build, once
+# 6. the real x86_64 build, once. It is a one-architecture run, so it must be marked as such.
 command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || fail "the real part needs zip and unzip"
 R="$T/real"
 bash "$REPO/scripts/release-components.sh" --no-aarch64 --out "$R" > "$T/release.log" 2>&1 || { tail -30 "$T/release.log" >&2; fail "release-components.sh --no-aarch64"; }
 V="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
+ZIPN="ferrum-components-$V-linux-x86_64-incomplete.zip"
 [ "$(wc -l < "$R/components.tsv")" = 2 ] || fail "components.tsv should have 2 lines"
 for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf; do
   line="$(awk -F'\t' -v f="$f" '$2 == f' "$R/components.tsv")"
@@ -87,20 +142,28 @@ for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf; do
   [ "$(printf '%s' "$line" | cut -f3)" = "$(wc -c < "$R/$f" | tr -d ' ')" ] || fail "size of $f"
 done
 grep -q '^server lines:' "$T/release.log" && grep -q "^server-x86_64	" "$T/release.log" || fail "the server lines are not printed"
-unzip -Z1 "$R/ferrum-components-$V-linux-x86_64.zip" | sort | tr '\n' ' ' | grep -qx "SymbolsNerdFontMono-Regular.ttf ferrum-server-$V-x86_64 " || fail "the zip does not hold exactly the two files at its root"
+unzip -Z1 "$R/$ZIPN" | sort | tr '\n' ' ' | grep -qx "SymbolsNerdFontMono-Regular.ttf ferrum-server-$V-x86_64 " || fail "the zip does not hold exactly the two files at its root"
 pass "real build: files, manifest hashes and sizes, server lines, zip"
+[ -s "$R/.incomplete" ] && grep -q 'server-aarch64' "$R/.incomplete" || fail "no .incomplete marker naming server-aarch64"
+grep -q 'WARNING: --no-aarch64' "$T/release.log" || fail "no warning for --no-aarch64"
+grep -q 'upload exactly' "$T/release.log" && fail "a one-architecture run printed an upload list"
+expect_fail ".incomplete" "${PACK[@]}" --components "$R" --no-build --out "$T/pkg2"
+pass "a one-architecture run is marked .incomplete, warns, prints no upload list, and package-linux.sh refuses it"
 # a second run into the same directory replaces it and gives the same zip and manifest
-cp "$R/components.tsv" "$T/first.tsv"; Z1="$(sha256sum "$R/ferrum-components-$V-linux-x86_64.zip" | cut -d' ' -f1)"
+cp "$R/components.tsv" "$T/first.tsv"; Z1="$(sha256sum "$R/$ZIPN" | cut -d' ' -f1)"
 bash "$REPO/scripts/release-components.sh" --no-aarch64 --out "$R" > "$T/release2.log" 2>&1 || fail "second run"
 cmp -s "$T/first.tsv" "$R/components.tsv" || fail "the manifest changed between two runs"
-[ "$Z1" = "$(sha256sum "$R/ferrum-components-$V-linux-x86_64.zip" | cut -d' ' -f1)" ] || fail "the zip is not reproducible"
+[ "$Z1" = "$(sha256sum "$R/$ZIPN" | cut -d' ' -f1)" ] || fail "the zip is not reproducible"
 pass "a second run reproduces the manifest and the zip"
 
-BIN="${CARGO_TARGET_DIR:-$REPO/target}/debug/ferrum"
-( cd "$REPO" && FERRUM_COMPONENTS_MANIFEST="$R/components.tsv" cargo build -p ferrum ) > "$T/cargo.log" 2>&1 || { tail -20 "$T/cargo.log" >&2; fail "cargo build -p ferrum with the manifest"; }
+TD="${FERRUM_TEST_TARGET_DIR:-$T/target}"
+BIN="$TD/debug/ferrum"
+( cd "$REPO" && CARGO_TARGET_DIR="$TD" FERRUM_COMPONENTS_MANIFEST="$R/components.tsv" cargo build -p ferrum ) > "$T/cargo.log" 2>&1 || { tail -20 "$T/cargo.log" >&2; fail "cargo build -p ferrum with the manifest"; }
 [ "$(strings "$BIN" | grep -c "$(awk -F'\t' '$1 == "server-x86_64" {print $4}' "$R/components.tsv")")" -ge 1 ] || fail "the server hash is not in the binary"
-bash "$REPO/scripts/check-built-manifest.sh" "$BIN" "$R/components.tsv" >/dev/null || fail "check-built-manifest.sh on the real binary"
+"${CHECK[@]}" "$BIN" "$R/components.tsv" >/dev/null || fail "check-built-manifest.sh on the real binary"
 grep -v '^server-x86_64' "$R/components.tsv" > "$T/one.tsv"
-if bash "$REPO/scripts/check-built-manifest.sh" "$BIN" "$T/one.tsv" >/dev/null 2>&1; then fail "a TSV with a line removed was accepted"; fi
-pass "real binary: carries the server hash; the check passes, and fails with a line removed"
+expect_fail "differs from" "${CHECK[@]}" "$BIN" "$T/one.tsv"
+sed '1s/[0-9a-f]\{64\}$/0000000000000000000000000000000000000000000000000000000000000000/' "$R/components.tsv" > "$T/changed2.tsv"
+expect_fail "different manifest" "${CHECK[@]}" "$BIN" "$T/changed2.tsv"
+pass "real binary: carries the server hash; the check passes, and fails with a line removed or a hash changed"
 echo "all checks passed"

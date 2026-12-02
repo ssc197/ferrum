@@ -96,6 +96,7 @@ fn package_linux_installs_every_icon() {
     let out_dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new("bash");
     cmd.arg(repo().join("scripts/package-linux.sh"))
+        .arg("--dev-no-components")
         .arg("--bin")
         .arg(env!("CARGO_BIN_EXE_ferrum"))
         .arg("--out")

@@ -110,18 +110,26 @@ if ($Package) {
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
         throw "-Package needs WSL: the components (the Linux server) are built there with scripts/release-components.sh. Install WSL, or build without -Package."
     }
-    $componentsDir = Join-Path $PSScriptRoot "dist\components"
-    $manifest = Join-Path $componentsDir "components.tsv"
+    $manifest = Join-Path $PSScriptRoot "dist\components\components.tsv"
     Step "building the components and their manifest in WSL (scripts/release-components.sh)"
-    $linuxRoot = (wsl.exe -e wslpath -a "$PSScriptRoot").Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $linuxRoot) { throw "wslpath could not translate $PSScriptRoot" }
-    wsl.exe -e bash -c 'cd "$1" && bash scripts/release-components.sh --out "$1/dist/components" --target windows-x86_64' bash "$linuxRoot"
+    # No `bash -c '...'` string and no embedded quotes: --cd takes the Windows checkout path as one
+    # argument (spaces are fine on Windows PowerShell 5.1), and `bash -l` is a login shell, so
+    # cargo and rustup are on PATH as in the user's terminal.
+    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/release-components.sh --out dist/components --target windows-x86_64
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
-    $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
-    Step "cargo build --release -p ferrum (components: $env:FERRUM_COMPONENTS_MANIFEST)"
-    cargo build --release -p ferrum
+    if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
+    try {
+        $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
+        Step "cargo build --release -p ferrum (components: $env:FERRUM_COMPONENTS_MANIFEST)"
+        cargo build --release -p ferrum
+        if ($LASTEXITCODE -ne 0) { throw "release build failed" }
+    } finally {
+        Remove-Item Env:FERRUM_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue
+    }
 } else {
+    # A value inherited from the caller's environment must not reach a build that is not a package.
+    Remove-Item Env:FERRUM_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue
     Step "cargo build --release -p ferrum"
     cargo build --release -p ferrum
 }
@@ -131,39 +139,62 @@ Write-Host ("ferrum.exe: {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
 
 if ($Package) {
     # Prove the list the exe carries: run it once in script mode (the same run as
-    # scripts/check-built-manifest.sh) and require /components/manifest to hold exactly the ids of
-    # components.tsv. build.rs rejects a malformed list, but not a list that is wrong for this
-    # platform; an exe with an empty list has no font, no grammars and no server download.
+    # scripts/check-built-manifest.sh). /components/manifest must hold exactly the ids of
+    # components.tsv, and every line of it (size and hash included) must be inside the exe, which
+    # embeds the manifest text: an exe built from an older list with the same ids fails. build.rs
+    # rejects a malformed list, but not a list that is wrong for this platform or out of date.
     Step "checking the component list the exe carries"
-    $tmp = Join-Path $env:TEMP ("ferrum-manifest-check-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path (Join-Path $tmp "config"), (Join-Path $tmp "state"), (Join-Path $tmp "components") | Out-Null
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ferrum-manifest-check-" + [guid]::NewGuid().ToString("N"))
+    foreach ($d in "config", "state", "components", "profile", "appdata", "localappdata") {
+        New-Item -ItemType Directory -Force -Path (Join-Path $tmp $d) | Out-Null
+    }
     $dump = Join-Path $tmp "state.json"
-    Set-Content -Path (Join-Path $tmp "script.txt") -Value "dump-state $dump" -Encoding ascii
-    $names = "FERRUM_CONFIG_DIR", "FERRUM_STATE_DIR", "FERRUM_COMPONENTS_DIR", "FERRUM_TEST_COMPONENTS_MANIFEST", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"
+    $scriptFile = Join-Path $tmp "script.txt"
+    # UTF-8 without a byte-order mark, so a temp path with non-ASCII characters survives.
+    [System.IO.File]::WriteAllText($scriptFile, "dump-state $dump`n", (New-Object System.Text.UTF8Encoding($false)))
+    $set = @{
+        FERRUM_CONFIG_DIR = (Join-Path $tmp "config")
+        FERRUM_STATE_DIR = (Join-Path $tmp "state")
+        FERRUM_COMPONENTS_DIR = (Join-Path $tmp "components")
+        USERPROFILE = (Join-Path $tmp "profile")
+        APPDATA = (Join-Path $tmp "appdata")
+        LOCALAPPDATA = (Join-Path $tmp "localappdata")
+    }
+    $clear = "FERRUM_TEST_COMPONENTS_MANIFEST", "FERRUM_INSTALL_DIR", "FERRUM_SERVER_BIN", "FERRUM_SERVER_BIN_AARCH64", "FERRUM_WSL_SERVER"
     $saved = @{}
-    foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
+    foreach ($n in (@($set.Keys) + $clear)) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
     try {
-        $env:FERRUM_CONFIG_DIR = Join-Path $tmp "config"
-        $env:FERRUM_STATE_DIR = Join-Path $tmp "state"
-        $env:FERRUM_COMPONENTS_DIR = Join-Path $tmp "components"
-        foreach ($n in "FERRUM_TEST_COMPONENTS_MANIFEST", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME") {
-            [Environment]::SetEnvironmentVariable($n, $null, "Process")
+        foreach ($n in $set.Keys) { [Environment]::SetEnvironmentVariable($n, $set[$n], "Process") }
+        foreach ($n in $clear) { [Environment]::SetEnvironmentVariable($n, $null, "Process") }
+        # ferrum.exe is a GUI program: start it, wait at most 120 s, kill it on timeout.
+        $p = Start-Process -FilePath $exe -ArgumentList "--no-render", "--script", ('"{0}"' -f $scriptFile) `
+            -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp "out.log") -RedirectStandardError (Join-Path $tmp "err.log")
+        $null = $p.Handle   # keeps the exit code readable on Windows PowerShell 5.1
+        if (-not $p.WaitForExit(120000)) {
+            try { $p.Kill() } catch { }
+            throw "ferrum.exe did not finish the manifest check within 120 s and was killed"
         }
-        # ferrum.exe is a GUI program: Start-Process -Wait is what waits for it.
-        $p = Start-Process -FilePath $exe -ArgumentList "--no-render", "--script", ('"{0}"' -f (Join-Path $tmp "script.txt")) `
-            -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp "out.log") -RedirectStandardError (Join-Path $tmp "err.log")
+        $p.WaitForExit()
         if ($p.ExitCode -ne 0) { throw "ferrum.exe exited with $($p.ExitCode) in the manifest check: $(Get-Content -Raw (Join-Path $tmp 'err.log'))" }
         if (-not (Test-Path $dump)) { throw "the manifest check run wrote no state dump" }
-        $expected = @(Get-Content $manifest | Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { ($_ -split "`t")[0].Trim() } | Sort-Object -CaseSensitive)
+        $lines = @(Get-Content $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } | Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") })
+        $expected = @($lines | ForEach-Object { ($_ -split "`t")[0].Trim() } | Sort-Object -CaseSensitive)
         $actual = @((Get-Content -Raw $dump | ConvertFrom-Json).components.manifest | Sort-Object -CaseSensitive)
         if ($expected.Count -eq 0 -or (($expected -join ",") -cne ($actual -join ","))) {
             Write-Host "ids in ${manifest}:" ; $expected | ForEach-Object { Write-Host "  $_" }
             Write-Host "ids in ferrum.exe (/components/manifest):" ; $actual | ForEach-Object { Write-Host "  $_" }
             throw "the component list in ferrum.exe differs from $manifest"
         }
-        Write-Host ("ok: ferrum.exe carries exactly the {0} ids of components.tsv" -f $expected.Count)
+        # Every line must be in the exe as one contiguous string (read as Latin-1: one char per byte).
+        $exeText = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($exe))
+        foreach ($line in $lines) {
+            if (-not $exeText.Contains($line)) {
+                throw "ferrum.exe was built from a different manifest than ${manifest}; this line is not in it: $line"
+            }
+        }
+        Write-Host ("ok: ferrum.exe carries exactly the {0} ids and lines of components.tsv" -f $expected.Count)
     } finally {
-        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], "Process") }
+        foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], "Process") }
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 }

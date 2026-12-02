@@ -9,12 +9,11 @@
 #   server-x86_64        ferrum-server-<version>-x86_64
 #   server-aarch64       ferrum-server-<version>-aarch64
 #   symbols-font         SymbolsNerdFontMono-Regular.ttf
-#   grammars-<group>     ferrum-grammars-<group>-<version>-<target>.so or .dll
-#                        (group: web, systems, scripting, data)
 # The size and the hash are those of the file as it is now, so run this after the last write to
-# every file. The lines come out in the order above. Fails (exit 1, reason on stderr) when no
-# known file is found, when a file is empty, when an id would appear twice (a .so and a .dll of
-# one group) or when a line would break the rules the build applies. Reads only <dir>; the network
+# every file. The lines come out in the order above. A known file that is absent is skipped here:
+# the caller (release-components.sh) asserts the id set it expects. Fails (exit 1, reason on
+# stderr) when no known file is found, when a file is empty, when an id would appear twice or
+# when a line would break the rules the build applies. Reads only <dir>; the network
 # is never used.
 set -euo pipefail
 
@@ -38,7 +37,7 @@ manifest() {
   local version="$1" dir="$2"
   [[ "$version" =~ ^[A-Za-z0-9.+_-]+$ ]] || die "bad version '$version'"
   [ -d "$dir" ] || die "no such directory: $dir"
-  local ids=() files=() id f g
+  local ids=() files=() id f
   add() {
     local i
     for i in "${ids[@]+"${ids[@]}"}"; do
@@ -52,11 +51,6 @@ manifest() {
   done
   f="SymbolsNerdFontMono-Regular.ttf"
   [ -f "$dir/$f" ] && add symbols-font "$f"
-  for g in web systems scripting data; do
-    for f in "$dir"/ferrum-grammars-"$g"-"$version"-*.so "$dir"/ferrum-grammars-"$g"-"$version"-*.dll; do
-      [ -f "$f" ] && add "grammars-$g" "$(basename "$f")"
-    done
-  done
   [ "${#ids[@]}" -gt 0 ] || die "no component file for version $version in $dir"
   local n size sha
   for n in "${!ids[@]}"; do
@@ -71,9 +65,10 @@ manifest() {
 }
 
 self_test() {
-  local d out lines
-  d="$(mktemp -d "${TMPDIR:-/tmp}/components-manifest.XXXXXX")"
-  trap 'rm -rf "$d"' RETURN
+  local out lines d
+  SELF_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/components-manifest.XXXXXX")"
+  d="$SELF_TEST_DIR"
+  trap 'rm -rf "$SELF_TEST_DIR"' EXIT
   printf 'server bytes' > "$d/ferrum-server-9.9.9-x86_64"
   printf 'font bytes' > "$d/SymbolsNerdFontMono-Regular.ttf"
   printf 'not a component' > "$d/other.txt"
@@ -90,13 +85,11 @@ self_test() {
   : > "$d/ferrum-server-9.9.9-aarch64"
   (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: an empty file was accepted"
   rm "$d/ferrum-server-9.9.9-aarch64"
-  printf 'a' > "$d/ferrum-grammars-web-9.9.9-linux.so"; printf 'b' > "$d/ferrum-grammars-web-9.9.9-windows.dll"
-  (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: a duplicate id was accepted"
   echo ok
 }
 
 case "${1:-}" in
   --self-test) [ $# -eq 1 ] || die "usage: components-manifest.sh --self-test"; self_test;;
-  -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
+  -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
   *) [ $# -eq 2 ] || die "usage: components-manifest.sh <version> <dir> | --self-test"; manifest "$1" "$2";;
 esac

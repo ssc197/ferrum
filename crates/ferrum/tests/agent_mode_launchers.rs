@@ -187,7 +187,7 @@ fn package_linux_installs_the_agent_launcher() {
     }
     let out_dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new("bash");
-    cmd.arg(repo().join("scripts/package-linux.sh")).arg("--bin").arg(env!("CARGO_BIN_EXE_ferrum")).arg("--out").arg(out_dir.path());
+    cmd.arg(repo().join("scripts/package-linux.sh")).arg("--dev-no-components").arg("--bin").arg(env!("CARGO_BIN_EXE_ferrum")).arg("--out").arg(out_dir.path());
     let o = common::output(&mut cmd);
     assert!(o.status.success(), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let find = |suffix: &str| {

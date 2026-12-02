@@ -5,17 +5,22 @@
 #   .rpm                             only when `rpmbuild` exists (it is skipped with a note otherwise)
 #   AppImage                         never built here: needs `appimagetool`
 #
-# Usage: scripts/package-linux.sh [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR] [--components DIR]
-#   --bin PATH        use this ferrum binary instead of building target/release/ferrum
-#   --no-build        do not run cargo (the binary must already exist)
-#   --components DIR  DIR holds components.tsv, written by scripts/release-components.sh. It is the
-#                     component list compiled into the binary (FERRUM_COMPONENTS_MANIFEST) and the
-#                     package fails without it; after the build, scripts/check-built-manifest.sh
-#                     runs the binary once and fails unless it carries exactly that list. Without
-#                     --components the binary has no list: it builds as before and the packages
-#                     cannot download components (a development package).
-#   --out DIR         output directory (default <repo>/dist)
-#   --target-dir DIR  cargo target directory (default <repo>/target)
+# Usage: scripts/package-linux.sh (--components DIR | --dev-no-components) [--allow-incomplete]
+#                                 [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+#   --components DIR      DIR holds components.tsv, written by scripts/release-components.sh. It is
+#                         the component list compiled into the binary (FERRUM_COMPONENTS_MANIFEST).
+#                         The package fails without that file; after the build,
+#                         scripts/check-built-manifest.sh runs the binary once and fails unless it
+#                         carries exactly that list (every line, hashes included).
+#   --dev-no-components   build a DEVELOPMENT package with no component list; prints a warning that
+#                         the package has no downloads. One of the two flags is required: a package
+#                         without a list is never produced by accident.
+#   --allow-incomplete    accept a --components directory marked .incomplete (made with
+#                         release-components.sh --no-aarch64): development packages only
+#   --bin PATH            use this ferrum binary instead of building target/release/ferrum
+#   --no-build            do not run cargo (the binary must already exist)
+#   --out DIR             output directory (default <repo>/dist)
+#   --target-dir DIR      cargo target directory (default <repo>/target)
 # The server is never embedded in the editor: it is a component (see release-components.sh).
 # The version comes from crates/ferrum/Cargo.toml. Nothing is installed and no root is needed
 # (the .deb is built with fakeroot when available so the files are owned by root:root inside).
@@ -27,14 +32,21 @@ TARGET_DIR="$REPO/target"
 BIN=""
 BUILD=1
 COMPONENTS=""
+HAVE_COMPONENTS=0
+DEV_NO_COMPONENTS=0
+ALLOW_INCOMPLETE=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --bin) BIN="$2"; BUILD=0; shift 2;;
+    --bin) [ $# -ge 2 ] || { echo "--bin needs a path" >&2; exit 2; }; BIN="$2"; BUILD=0; shift 2;;
     --no-build) BUILD=0; shift;;
-    --out) OUT="$2"; shift 2;;
-    --target-dir) TARGET_DIR="$2"; shift 2;;
-    --components) [ $# -ge 2 ] || { echo "--components needs a directory" >&2; exit 2; }; COMPONENTS="$2"; shift 2;;
-    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    --out) [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }; OUT="$2"; shift 2;;
+    --target-dir) [ $# -ge 2 ] || { echo "--target-dir needs a directory" >&2; exit 2; }; TARGET_DIR="$2"; shift 2;;
+    --components)
+      { [ $# -ge 2 ] && [ -n "$2" ]; } || { echo "--components needs a non-empty directory" >&2; exit 2; }
+      COMPONENTS="$2"; HAVE_COMPONENTS=1; shift 2;;
+    --dev-no-components) DEV_NO_COMPONENTS=1; shift;;
+    --allow-incomplete) ALLOW_INCOMPLETE=1; shift;;
+    -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -45,7 +57,18 @@ ARCH="$(uname -m)"
 [ "$ARCH" = x86_64 ] || { echo "package-linux.sh only packages x86_64 (this machine is $ARCH)" >&2; exit 1; }
 
 MANIFEST=""
-if [ -n "$COMPONENTS" ]; then
+if [ "$HAVE_COMPONENTS" = 1 ] && [ "$DEV_NO_COMPONENTS" = 1 ]; then
+  echo "--components and --dev-no-components exclude each other" >&2; exit 2
+fi
+if [ "$HAVE_COMPONENTS" = 0 ] && [ "$DEV_NO_COMPONENTS" = 0 ]; then
+  echo "no component list: pass --components DIR (from scripts/release-components.sh), or --dev-no-components for a development package that cannot download components" >&2
+  exit 2
+fi
+if [ "$HAVE_COMPONENTS" = 1 ]; then
+  if [ -f "$COMPONENTS/.incomplete" ] && [ "$ALLOW_INCOMPLETE" = 0 ]; then
+    echo "$COMPONENTS is marked .incomplete ($(tr '\n' ' ' < "$COMPONENTS/.incomplete")): it is a development output, not a release. Rebuild it without --no-aarch64, or pass --allow-incomplete for a development package" >&2
+    exit 1
+  fi
   MANIFEST="$COMPONENTS/components.tsv"
   [ -s "$MANIFEST" ] || { echo "no component list: $MANIFEST is missing or empty (run scripts/release-components.sh --out $COMPONENTS)" >&2; exit 1; }
   MANIFEST="$(cd "$COMPONENTS" && pwd -P)/components.tsv"
@@ -63,7 +86,10 @@ if [ -n "$MANIFEST" ]; then
   echo "==> checking the component list the binary carries"
   bash "$REPO/scripts/check-built-manifest.sh" "$BIN" "$MANIFEST"
 else
-  echo "note: no --components: this binary has no component list, so these packages cannot download components" >&2
+  echo "WARNING: --dev-no-components: this binary has no component list, so these packages have no downloads (no symbols font, no server download). Development only; do not release them." >&2
+fi
+if [ "$HAVE_COMPONENTS" = 1 ] && [ -f "$COMPONENTS/.incomplete" ]; then
+  echo "WARNING: --allow-incomplete: the component list is incomplete; do not release these packages." >&2
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-pkg.XXXXXX")"

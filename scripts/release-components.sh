@@ -6,11 +6,15 @@
 #                     built beside DIR and moved into place only when everything succeeded. An
 #                     existing DIR is removed first only if it is empty or was written by this
 #                     script (it holds the marker file .ferrum-components); anything else is refused.
-#   --no-aarch64      build the x86_64 server only (for a machine without the aarch64 Rust target;
-#                     the manifest then has no server-aarch64 line, so do not release that output)
+#   --no-aarch64      DEVELOPMENT ONLY: build the x86_64 server only (for a machine without the
+#                     aarch64 Rust target). The output is marked: a warning, a file .incomplete
+#                     naming what is missing, a zip named ...-incomplete.zip, no upload list, and
+#                     package-linux.sh refuses it unless given --allow-incomplete.
 #   --target NAME     the name in the zip: ferrum-components-<version>-NAME.zip (default linux-x86_64)
 #   --target-dir DIR  cargo target directory, passed to scripts/build-server.sh
 #
+# The script asserts that the manifest holds exactly the ids it set out to build (EXPECTED_IDS
+# below): a release can not silently omit a component.
 # Writes into DIR:
 #   ferrum-server-<version>-x86_64, ferrum-server-<version>-aarch64   scripts/build-server.sh builds
 #   SymbolsNerdFontMono-Regular.ttf                                   the symbols font
@@ -42,7 +46,7 @@ while [ $# -gt 0 ]; do
     --target=*) ZIP_TARGET="${1#--target=}"; shift;;
     --target-dir) need_arg $# --target-dir; TARGET_DIR="$2"; shift 2;;
     --target-dir=*) TARGET_DIR="${1#--target-dir=}"; shift;;
-    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
   esac
 done
@@ -54,18 +58,8 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml
 FONT="$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFontMono-Regular.ttf"
 [ -s "$FONT" ] || die "no symbols font at $FONT"
 
-# ---- preflight: everything that can be missing, before a long build -----------------------------
-for tool in cargo sha256sum zip rustc; do
-  command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not installed (needed to build and zip the components)"
-done
-SYSROOT="$(rustc --print sysroot)"
-TARGETS=(x86_64-unknown-linux-musl)
-[ "$AARCH64" = 1 ] && TARGETS+=(aarch64-unknown-linux-musl)
-for t in "${TARGETS[@]}"; do
-  [ -d "$SYSROOT/lib/rustlib/$t" ] || die "the Rust target $t is not installed: run 'rustup target add $t' (user level; the aarch64 build links with the toolchain's rust-lld and needs no cross C compiler), or pass --no-aarch64 for an x86_64-only test build"
-done
-
 # ---- the output directory: a fresh one, moved into place at the end -------------------------------
+[ -n "${OUT%%/}" ] || die "refusing to use / as the output directory"
 OUT_PARENT="$(dirname "$OUT")"
 mkdir -p "$OUT_PARENT"
 OUT="$(cd "$OUT_PARENT" && pwd -P)/$(basename "$OUT")"
@@ -76,6 +70,26 @@ if [ -e "$OUT" ]; then
     die "$OUT is not empty and was not written by this script (no .ferrum-components marker); choose another --out"
   fi
 fi
+# ---- preflight: everything that can be missing, before a long build -----------------------------
+# A non-login shell (wsl.exe -e bash script) may not have rustup's directory on PATH.
+if ! command -v cargo >/dev/null 2>&1 && [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+  PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"; export PATH
+fi
+for tool in cargo sha256sum zip rustc; do
+  command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not installed (needed to build and zip the components)"
+done
+SYSROOT="$(cd "$REPO" && rustc --print sysroot)"
+# The ids this release consists of: the one place to extend (the grammar task adds its ids here).
+EXPECTED_IDS=(server-x86_64 symbols-font)
+TARGETS=(x86_64-unknown-linux-musl)
+if [ "$AARCH64" = 1 ]; then
+  TARGETS+=(aarch64-unknown-linux-musl)
+  EXPECTED_IDS+=(server-aarch64)
+fi
+for t in "${TARGETS[@]}"; do
+  [ -d "$SYSROOT/lib/rustlib/$t" ] || die "the Rust target $t is not installed: run 'rustup target add $t' (user level; the aarch64 build links with the toolchain's rust-lld and needs no cross C compiler), or pass --no-aarch64 for an x86_64-only test build"
+done
+
 NEW="$(mktemp -d "$OUT.new.XXXXXX")"
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-components-build.XXXXXX")"
 trap 'rm -rf "$NEW" "$BUILD"' EXIT
@@ -103,14 +117,23 @@ FILES=()
 for f in "$NEW/ferrum-server-$VERSION-x86_64" "$NEW/ferrum-server-$VERSION-aarch64" "$NEW/SymbolsNerdFontMono-Regular.ttf"; do
   [ -f "$f" ] && FILES+=("$f")
 done
-ZIP="$NEW/ferrum-components-$VERSION-$ZIP_TARGET.zip"
+ZIP_SUFFIX=""
+[ "$AARCH64" = 1 ] || ZIP_SUFFIX="-incomplete"
+ZIP="$NEW/ferrum-components-$VERSION-$ZIP_TARGET$ZIP_SUFFIX.zip"
 for f in "${FILES[@]}"; do touch -d "@$EPOCH" "$f"; done
 ( TZ=UTC zip -X -9 -j -q "$ZIP" "${FILES[@]}" ) || die "zip failed"
 
 bash "$REPO/scripts/components-manifest.sh" "$VERSION" "$NEW" > "$NEW/components.tsv.tmp" || die "could not write the manifest"
 mv -f "$NEW/components.tsv.tmp" "$NEW/components.tsv"
 [ -s "$NEW/components.tsv" ] || die "the manifest is empty"
+# The manifest must hold exactly the ids this release is made of.
+GOT_IDS="$(grep -v '^#' "$NEW/components.tsv" | cut -f1 | LC_ALL=C sort | tr '\n' ' ')"
+WANT_IDS="$(printf '%s\n' "${EXPECTED_IDS[@]}" | LC_ALL=C sort | tr '\n' ' ')"
+[ "$GOT_IDS" = "$WANT_IDS" ] || die "the manifest holds the ids [${GOT_IDS% }] but this release must hold exactly [${WANT_IDS% }]"
 : > "$NEW/.ferrum-components"
+if [ "$AARCH64" = 0 ]; then
+  echo "server-aarch64: not built (--no-aarch64); this directory is a development output, not a release" > "$NEW/.incomplete"
+fi
 chmod 755 "$NEW"
 
 # ---- into place ----------------------------------------------------------------------------------------
@@ -122,8 +145,12 @@ echo
 echo "components written to $OUT:"
 ls -l "$OUT"
 echo
-echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-components-*.zip | tr '\n' ' ')"
-echo "build the editor with: FERRUM_COMPONENTS_MANIFEST=$OUT/components.tsv"
+if [ "$AARCH64" = 1 ]; then
+  echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-components-*.zip | tr '\n' ' ')"
+  echo "build the editor with: FERRUM_COMPONENTS_MANIFEST=$OUT/components.tsv"
+else
+  echo "WARNING: --no-aarch64: this is a DEVELOPMENT output (server-aarch64 is missing). Do not upload or release it; see $OUT/.incomplete" >&2
+fi
 echo
 echo "server lines:"
 grep -E '^server-' "$OUT/components.tsv" || die "no server line in the manifest"
