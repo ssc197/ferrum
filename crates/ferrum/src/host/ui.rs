@@ -65,13 +65,14 @@ pub fn decorate_status(wb: &mut Workbench) {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
             Phase::Opening | Phase::Connecting => ("Opening Remote…".into(), format!("Connecting to {}", r.label())),
             Phase::Installing => (format!("Installing Ferrum server in {}…", r.distro_or_default()), format!("Copying the Ferrum server to {} (once per Ferrum version)", r.label())),
+            Phase::NeedsServer(_) => ("Needs the Ferrum server".into(), format!("{} has no Ferrum server: download it to connect.", r.label())),
             Phase::SigningIn(why) => (format!("{}: sign in in the terminal…", r.label()), format!("ssh needs you: {why}. Answer its prompts in the terminal.")),
             Phase::Disconnected(why) => (format!("Disconnected from {}", r.label()), format!("The connection was lost: {why}. Click for options.")),
             Phase::Failed(why) => (format!("{}: not connected", r.label()), format!("Could not connect: {why}. Click for options.")),
         },
     };
     // Lost / failed: the warning colors (nothing on this host works until reconnected).
-    let lost = wb.host.remote().is_some_and(|r| matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)));
+    let lost = wb.host.remote().is_some_and(|r| matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)));
     let (bg, fg) = if lost {
         (wb.theme.status_warning_bg, wb.theme.status_warning_fg)
     } else {
@@ -544,11 +545,12 @@ fn dump_host(wb: &Workbench) -> Value {
                 Phase::Installing => "installing",
                 Phase::Connecting => "connecting",
                 Phase::SigningIn(_) => "signingIn",
+                Phase::NeedsServer(_) => "needsServer",
                 Phase::Connected => "connected",
                 Phase::Disconnected(_) => "disconnected",
                 Phase::Failed(_) => "failed",
             },
-            "reason": match &r.phase { Phase::Disconnected(w) | Phase::Failed(w) | Phase::SigningIn(w) => Value::from(w.clone()), _ => Value::Null },
+            "reason": match &r.phase { Phase::Disconnected(w) | Phase::Failed(w) | Phase::SigningIn(w) | Phase::NeedsServer(w) => Value::from(w.clone()), _ => Value::Null },
             "generation": r.generation,
             "folder": r.folder.as_ref().map(|f| f.display().into_owned()),
             "home": r.env.as_ref().map(|e| e.home.display().into_owned()),

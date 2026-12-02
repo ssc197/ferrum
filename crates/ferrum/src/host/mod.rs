@@ -138,6 +138,9 @@ pub enum Phase {
     Disconnected(String),
     /// Never got connected (no such distro, install failed, incompatible server...).
     Failed(String),
+    /// Neither this computer nor the host has the server: waiting for the user to download it
+    /// (or to cancel). Holds the component id; the bootstrap starts again when its download ends.
+    NeedsServer(String),
 }
 
 /// Messages of the bootstrap thread.
@@ -148,6 +151,9 @@ enum Boot {
     Launcher(String),
     Spawned(Connection),
     Failed(String),
+    /// The server is on neither side: ask the user to download it (`components::server`).
+    /// `refused`: a copy on this computer was found and did not match this build's checksum.
+    NeedsServer { id: &'static str, size: u64, refused: bool },
     /// Run this command in the integrated terminal (the user answers ssh there), then
     /// bootstrap again.
     NeedsSignIn { program: String, args: Vec<String>, why: String },
@@ -256,6 +262,7 @@ impl Host {
                 Phase::Disconnected(_) => Some(format!("Disconnected from {}", r.label())),
                 Phase::Failed(why) => Some(format!("Could not connect to {}: {why}", r.label())),
                 Phase::Installing => Some(format!("Installing Ferrum server in {}…", r.distro_or_default())),
+                Phase::NeedsServer(_) => Some("Needs the Ferrum server".into()),
                 Phase::SigningIn(_) => Some(format!("Sign in to {} in the terminal…", r.label())),
                 Phase::Opening | Phase::Connecting => Some("Opening Remote…".into()),
             },
@@ -437,7 +444,7 @@ pub fn start(host: &mut RemoteHost, waker: &Waker, test_mode: bool) {
 
 /// Find the distribution, make sure our server is installed in it, start it.
 fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker) {
-    use ferrum_remote::bootstrap::{Installer, WslExe, build_id};
+    use ferrum_remote::bootstrap::{Installer, WslExe};
     let runner = WslExe;
     let t0 = Instant::now();
     let distro = match distro {
@@ -457,25 +464,23 @@ fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker)
     };
     send(Boot::Distro(distro.clone()));
     let installer = Installer::new(&runner, &distro);
-    // Development builds can point at a server that is already in the distro.
-    let path = if let Some(p) = std::env::var("FERRUM_WSL_SERVER").ok().filter(|p| p.starts_with('/')) {
+    // Development builds can point at a server that is already in the distro. A build that
+    // verifies its server ignores the variable: that file is on the WSL side and cannot be
+    // checked here.
+    let verifies = ["server-x86_64", "server-aarch64"].iter().any(|id| crate::components::entry(id).is_some());
+    let from_env = std::env::var("FERRUM_WSL_SERVER").ok();
+    if from_env.as_deref().is_some_and(|p| !p.is_empty()) && verifies {
+        log::warn!("remote: FERRUM_WSL_SERVER is ignored: this build verifies its server");
+    }
+    let path = if let Some(p) = wsl_server_override(from_env, verifies) {
         log::info!("remote: using FERRUM_WSL_SERVER={p}");
         p
     } else {
-        let bin = match bundle::server_binary() {
-            Ok(b) => b,
+        match connect::install_server(&installer, &format!("WSL: {distro}"), &send) {
+            Ok(Some(p)) => p,
+            // The user is asked to download the server; the bootstrap starts again after.
+            Ok(None) => return,
             Err(e) => return send(Boot::Failed(e)),
-        };
-        let version = env!("CARGO_PKG_VERSION");
-        let id = build_id(version, &bin);
-        match installer.probe(&id) {
-            Ok(p) if p.installed.as_ref().is_some_and(|(size, _)| *size == bin.len() as u64) => {}
-            Ok(_) => send(Boot::Installing),
-            Err(e) => return send(Boot::Failed(e.to_string())),
-        }
-        match installer.ensure(version, &bin) {
-            Ok(p) => p,
-            Err(e) => return send(Boot::Failed(e.to_string())),
         }
     };
     // `ferrum .` from a WSL shell: `~/.ferrum-server/bin/ferrum` runs this executable through
@@ -492,6 +497,13 @@ fn bootstrap_wsl(distro: Option<String>, send: impl Fn(Boot), conn_waker: Waker)
         Ok(c) => send(Boot::Spawned(c)),
         Err(e) => send(Boot::Failed(format!("{e:#}"))),
     }
+}
+
+/// The server path `FERRUM_WSL_SERVER` names, if it is to be used: an absolute Linux path, and
+/// only in a build with no component entry for its server (`has_entry`). With an entry the
+/// build verifies its server, and a file inside the distro cannot be verified from here.
+fn wsl_server_override(env: Option<String>, has_entry: bool) -> Option<String> {
+    env.filter(|p| p.starts_with('/') && !has_entry)
 }
 
 /// Drain the connection manager (called from `Workbench::on_wake`). Returns true when
@@ -536,6 +548,12 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 ui::show_failed(wb, &label, &why);
             }
             Boot::Ssh(l) => r.ssh = Some(l),
+            Boot::NeedsServer { id, size, refused } => {
+                r.boot = None;
+                r.phase = Phase::NeedsServer(id.to_string());
+                let label = r.label();
+                crate::components::server::prompt(wb, &label, id, size, refused);
+            }
             Boot::NeedsSignIn { program, args, why } => {
                 r.boot = None;
                 r.phase = Phase::SigningIn(why.clone());
@@ -818,5 +836,27 @@ pub fn shutdown(host: &mut Host) {
         if let Some(l) = r.ssh.take() {
             let _ = std::thread::Builder::new().name("ferrum-ssh-exit".into()).spawn(move || l.exit_master());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_override_is_ignored_with_a_manifest_entry() {
+        assert_eq!(wsl_server_override(Some("/x/ferrum-server".into()), true), None);
+    }
+
+    #[test]
+    fn wsl_override_works_without_an_entry() {
+        assert_eq!(wsl_server_override(Some("/x/ferrum-server".into()), false), Some("/x/ferrum-server".into()));
+        assert_eq!(wsl_server_override(None, false), None);
+    }
+
+    #[test]
+    fn wsl_override_must_be_absolute() {
+        assert_eq!(wsl_server_override(Some("relative".into()), false), None);
+        assert_eq!(wsl_server_override(Some(String::new()), false), None);
     }
 }

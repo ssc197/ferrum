@@ -15,9 +15,10 @@ use super::{Boot, Phase, bundle};
 use crate::notify::Level;
 use crate::workbench::{Waker, Workbench};
 use ferrum_gfx::Cx;
-use ferrum_remote::bootstrap::{Installer, build_id};
+use ferrum_remote::bootstrap::{Installer, WslRunner, build_id, build_id_from_hash};
 use ferrum_remote::launcher::{self, ContainerLauncher, Launcher, SshFailure, SshLauncher, SshMode, Via};
 use ferrum_remote::Connection;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 /// Tag of the sign-in terminal task (`Workbench::agent.task_exits`).
@@ -71,7 +72,9 @@ pub(super) fn bootstrap_ssh(dest: &str, signed_in: bool, send: impl Fn(Boot), co
     send(Boot::Ssh(l.clone()));
     log::info!("remote: ssh {dest} ready ({} ms)", t0.elapsed().as_millis());
     let path = match install_via(&l, &send) {
-        Ok(p) => p,
+        Ok(Some(p)) => p,
+        // The window asks the user to download the server; the bootstrap starts again after.
+        Ok(None) => return,
         Err(e) => return send(Boot::Failed(e)),
     };
     log::info!("remote: server for {dest} at {path} ({} ms)", t0.elapsed().as_millis());
@@ -92,7 +95,8 @@ pub(super) fn bootstrap_container(name: &str, user: Option<&str>, send: impl Fn(
         return send(Boot::Failed(format!("'{name}' is not a container name Ferrum passes to docker")));
     };
     let path = match install_via(&l, &send) {
-        Ok(p) => p,
+        Ok(Some(p)) => p,
+        Ok(None) => return,
         Err(e) => return send(Boot::Failed(e)),
     };
     log::info!("remote: server in container {name} at {path} ({} ms)", t0.elapsed().as_millis());
@@ -121,14 +125,55 @@ fn remote_error(o: &std::process::Output, label: &str) -> String {
     if last.is_empty() { format!("{label}: the command failed ({})", o.status) } else { last.to_string() }
 }
 
-/// Probe the host, check it is a Linux host of an architecture we have a server for,
-/// install that server (streamed over the launcher's stdin, size + SHA-256 checked on the
-/// remote side) and return its path there.
-fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<String, String> {
-    let label = l.label();
-    let via = Via(l);
+/// What the server step of a bootstrap decided.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ServerStep {
+    /// The verified server bytes: install them (streamed, size + SHA-256 checked on the host).
+    Upload(Cow<'static, [u8]>),
+    /// The host already holds this build's server (by the manifest hash): its path there.
+    AlreadyInstalled(String),
+    /// Neither this computer nor the host has it: it has to be downloaded here first.
+    /// `refused`: a copy on this computer was found and did not match what this build expects.
+    NeedsServer { id: &'static str, size: u64, refused: bool },
+}
+
+/// The server for a host whose `uname -m` is `arch`: the verified bytes, a copy the host already
+/// has, or the need to download. The one function both `install_via` and `bootstrap_wsl` use.
+pub(super) fn server_or_needs<R: WslRunner>(installer: &Installer<'_, R>, version: &str, arch: &str) -> Result<ServerStep, String> {
+    step_for(installer, version, bundle::server_for(arch)?)
+}
+
+/// [`server_or_needs`] over what the search found. With no verified bytes here, the host is
+/// asked for the build under the manifest's hash.
+///
+/// Trust: the host's answer (a size, and a SHA-256 where it has `sha256sum`) comes from commands
+/// run on the host, so a host can claim anything about its own copy. That decides only whether
+/// the host runs the file it holds (it can run anything anyway) and whether an upload is
+/// skipped; it never touches what this computer verifies, uploads or runs. A host with no
+/// `sha256sum` is taken on its size alone, as `ensure_probed` already does for an upload.
+pub(super) fn step_for<R: WslRunner>(installer: &Installer<'_, R>, version: &str, found: bundle::ServerBin) -> Result<ServerStep, String> {
+    match found {
+        bundle::ServerBin::Bytes(bin) => Ok(ServerStep::Upload(bin)),
+        bundle::ServerBin::Missing { id, size, sha256, refused } => {
+            let hex = ferrum_components::hash::to_hex(&sha256);
+            let build = build_id_from_hash(version, &hex);
+            let probe = installer.probe(&build).map_err(|e| e.to_string())?;
+            match &probe.installed {
+                Some((have, sum)) if *have == size && sum.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&hex)) => {
+                    Ok(ServerStep::AlreadyInstalled(format!("{}/{build}/ferrum-server", probe.root.trim_end_matches('/'))))
+                }
+                _ => Ok(ServerStep::NeedsServer { id, size, refused }),
+            }
+        }
+    }
+}
+
+/// Probe the host, check it is a Linux host of an architecture we have a server for, make sure
+/// its server is there (streamed over the runner's stdin, size + SHA-256 checked on the host)
+/// and return its path. `None`: the server has to be downloaded first; `Boot::NeedsServer` was
+/// sent and the bootstrap ends here.
+pub(super) fn install_server<R: WslRunner>(installer: &Installer<'_, R>, label: &str, send: &impl Fn(Boot)) -> Result<Option<String>, String> {
     let version = env!("CARGO_PKG_VERSION");
-    let installer = Installer::new(&via, &label);
     // A first probe for the facts (any build id; re-probed below for the real one).
     let probe = installer.probe(&format!("{version}-0000000000000000")).map_err(|e| {
         let s = e.to_string();
@@ -142,7 +187,18 @@ fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<String, String>
         };
         return Err(format!("{label} runs {what}: the Ferrum server supports Linux hosts only ({what} hosts are not supported yet)"));
     }
-    let bin = bundle::server_for(&probe.arch)?.into_bytes()?;
+    let bin = match server_or_needs(installer, version, &probe.arch)? {
+        ServerStep::AlreadyInstalled(path) => {
+            log::info!("remote: server on {label} already installed (matches the built-in checksum)");
+            return Ok(Some(path));
+        }
+        ServerStep::NeedsServer { id, size, refused } => {
+            log::info!("remote: {label} has no {id} and this computer has none: asking to download it");
+            send(Boot::NeedsServer { id, size, refused });
+            return Ok(None);
+        }
+        ServerStep::Upload(bin) => bin,
+    };
     let id = build_id(version, &bin);
     let probe = installer.probe(&id).map_err(|e| e.to_string())?;
     if probe.installed.as_ref().is_none_or(|(size, _)| *size != bin.len() as u64) {
@@ -153,7 +209,14 @@ fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<String, String>
         Some("sha256") => log::info!("remote: server on {label} {} (sha256 verified on the host)", if done.uploaded { "uploaded" } else { "already installed" }),
         v => log::warn!("remote: server on {label} {}; the host has no SHA-256 tool, verified: {}", if done.uploaded { "uploaded" } else { "present" }, v.unwrap_or("size only")),
     }
-    Ok(done.path)
+    Ok(Some(done.path))
+}
+
+/// [`install_server`] for an SSH host or a container.
+fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<Option<String>, String> {
+    let label = l.label();
+    let via = Via(l);
+    install_server(&Installer::new(&via, &label), &label, send)
 }
 
 /// `ssh` needs the user: run the first connection in the integrated terminal (on this
@@ -209,4 +272,87 @@ pub fn task_exited(wb: &mut Workbench, tag: &str, code: Option<i32>) -> bool {
     }
     wb.update_builtin_status();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_components::hash::Sha256;
+    use ferrum_remote::bootstrap::{LocalRunner, build_id_from_hash};
+    use std::borrow::Cow;
+    use std::os::unix::fs::PermissionsExt;
+
+    const BIN: &[u8] = b"the verified server bytes";
+
+    fn digest(b: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b);
+        h.finish()
+    }
+
+    fn missing(b: &[u8]) -> bundle::ServerBin {
+        bundle::ServerBin::Missing { id: "server-x86_64", size: b.len() as u64, sha256: digest(b), refused: false }
+    }
+
+    /// The remote side run on this machine, with its install root in a temporary directory.
+    struct Fx {
+        dir: tempfile::TempDir,
+        runner: LocalRunner,
+    }
+
+    fn fx() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalRunner { env: vec![("HOME".into(), dir.path().display().to_string())] };
+        Fx { dir, runner }
+    }
+
+    impl Fx {
+        fn root(&self) -> String {
+            self.dir.path().join("root").display().to_string()
+        }
+        fn step(&self, found: bundle::ServerBin) -> Result<ServerStep, String> {
+            let installer = Installer::new(&self.runner, "Local").with_root(&self.root());
+            step_for(&installer, "0.1.0", found)
+        }
+        /// A copy of the server on the "host" under the build id of `BIN`.
+        fn put(&self, content: &[u8]) -> String {
+            let d = format!("{}/{}", self.root(), build_id_from_hash("0.1.0", &ferrum_components::hash::to_hex(&digest(BIN))));
+            std::fs::create_dir_all(&d).unwrap();
+            let f = format!("{d}/ferrum-server");
+            std::fs::write(&f, content).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        }
+    }
+
+    #[test]
+    fn needs_server_when_neither_side_has_it() {
+        let f = fx();
+        assert_eq!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { id: "server-x86_64", size: BIN.len() as u64, refused: false }));
+    }
+
+    #[test]
+    fn already_installed_by_manifest_hash() {
+        let f = fx();
+        let path = f.put(BIN);
+        assert_eq!(f.step(missing(BIN)), Ok(ServerStep::AlreadyInstalled(path)));
+    }
+
+    #[test]
+    fn a_copy_on_the_host_that_differs_is_not_used() {
+        let f = fx();
+        // Same size, other bytes: the host's own sha256sum says so.
+        f.put(b"the verified server bytez");
+        assert!(matches!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { .. })));
+        // Other size.
+        f.put(b"short");
+        assert!(matches!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { .. })));
+    }
+
+    #[test]
+    fn upload_when_the_store_has_it() {
+        let f = fx();
+        let got = f.step(bundle::ServerBin::Bytes(Cow::Owned(BIN.to_vec())));
+        assert_eq!(got, Ok(ServerStep::Upload(Cow::Owned(BIN.to_vec()))));
+    }
 }

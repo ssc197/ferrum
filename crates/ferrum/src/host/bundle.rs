@@ -31,17 +31,9 @@ pub enum ServerBin {
     /// The server, verified when the build has an entry for it.
     Bytes(Cow<'static, [u8]>),
     /// The build has an entry but no source holds a matching copy: it can be downloaded.
-    Missing { id: &'static str, size: u64, sha256: [u8; 32] },
-}
-
-impl ServerBin {
-    /// The bytes, or a message for a caller that cannot offer the download yet.
-    pub fn into_bytes(self) -> Result<Cow<'static, [u8]>, String> {
-        match self {
-            ServerBin::Bytes(b) => Ok(b),
-            ServerBin::Missing { .. } => Err("the Ferrum server for this host is not installed: download it from Extensions, Built-in".into()),
-        }
-    }
+    /// `refused`: a copy was found and did not match (it was logged and never used), so the
+    /// message says that and not "not installed".
+    Missing { id: &'static str, size: u64, sha256: [u8; 32], refused: bool },
 }
 
 /// The component id of the server for `uname -m` output `arch`.
@@ -99,16 +91,22 @@ fn choose_logged(
         };
     };
     let named = env.map(|p| (ENV_PLACE, p));
+    let mut refused = false;
     for (place, path) in named.iter().chain(candidates.iter()) {
         match read_verified(path, e) {
             Ok(bytes) => return Ok(ServerBin::Bytes(Cow::Owned(bytes))),
             // A file that is not there is the normal case for the store and the install
             // directory; an environment variable naming nothing is worth a line.
             Err(VerifyError::Missing) if *place != ENV_PLACE => {}
-            Err(err) => log(format!("{}: the copy in the {place} ({}) was not used: {}", e.id, path.display(), err.message())),
+            Err(err) => {
+                // Only a copy that was there and did not match is "refused"; an environment
+                // variable naming nothing is logged but nothing was found.
+                refused |= err != VerifyError::Missing;
+                log(format!("{}: the copy in the {place} ({}) was not used: {}", e.id, path.display(), err.message()));
+            }
         }
     }
-    Ok(ServerBin::Missing { id: static_id(&e.id), size: e.size, sha256: e.sha256 })
+    Ok(ServerBin::Missing { id: static_id(&e.id), size: e.size, sha256: e.sha256, refused })
 }
 
 fn choose(env: Option<PathBuf>, candidates: &[(&'static str, PathBuf)], entry: Option<&Entry>, embedded: Option<&'static [u8]>) -> Result<ServerBin, Fail> {
@@ -139,11 +137,6 @@ fn search_paths(has_entry: bool, install: Option<&Path>, located: Vec<(&'static 
         v.push((BESIDE_PLACE, dir.join(file)));
     }
     v
-}
-
-/// The server for the x86_64 host of a WSL distribution (the Windows bootstrap).
-pub fn server_binary() -> Result<Cow<'static, [u8]>, String> {
-    server_for("x86_64")?.into_bytes()
 }
 
 /// The server for a remote host whose `uname -m` is `arch`. aarch64 comes from
@@ -239,7 +232,7 @@ mod tests {
         let e = entry_of(b"the server");
         assert_eq!(run(Some(good), &[], Some(&e), None).0, bytes(b"the server"));
         let (r, logs) = run(Some(bad), &[], Some(&e), None);
-        assert!(matches!(r, Ok(ServerBin::Missing { .. })), "{r:?}");
+        assert!(matches!(r, Ok(ServerBin::Missing { refused: true, .. })), "a refused copy is said to be refused: {r:?}");
         assert_eq!(logs.len(), 1);
         assert!(logs[0].contains("environment variable"), "{logs:?}");
     }
@@ -277,6 +270,16 @@ mod tests {
     }
 
     #[test]
+    fn refused_is_only_for_a_copy_that_was_there() {
+        let d = tempfile::tempdir().unwrap();
+        let e = entry_of(b"the server");
+        // An environment variable naming nothing: logged, but nothing was found and refused.
+        let (r, logs) = run(Some(d.path().join("none")), &[], Some(&e), None);
+        assert!(matches!(r, Ok(ServerBin::Missing { refused: false, .. })), "{r:?}");
+        assert_eq!(logs.len(), 1);
+    }
+
+    #[test]
     fn good_copy_first_logs_nothing_even_with_a_bad_one_after_it() {
         let d = tempfile::tempdir().unwrap();
         let good = file(&d, "good", b"the server");
@@ -292,7 +295,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = entry_of(b"the server");
         let (r, logs) = run(None, &[("store", d.path().join("none"))], Some(&e), Some(b"emb"));
-        assert_eq!(r, Ok(ServerBin::Missing { id: "server-x86_64", size: e.size, sha256: e.sha256 }));
+        assert_eq!(r, Ok(ServerBin::Missing { id: "server-x86_64", size: e.size, sha256: e.sha256, refused: false }));
         assert!(logs.is_empty());
     }
 

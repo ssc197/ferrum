@@ -142,7 +142,11 @@ fn run_full(e: &Env, l: Option<Launcher>, script: &str, env: &[(&str, &str)], co
         .env("PATH", format!("{}:/usr/bin:/bin", e.fakes.display()))
         .env("FERRUM_LOG", std::env::var("FERRUM_TEST_LOG").unwrap_or_else(|_| "info".into()));
     for (k, v) in env {
-        cmd.env(k, v);
+        // A name with a leading "-" removes the variable.
+        match k.strip_prefix('-') {
+            Some(name) => cmd.env_remove(name),
+            None => cmd.env(k, v),
+        };
     }
     let out = common::output(&mut cmd);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -553,6 +557,168 @@ fn real_sshd_loopback() {
     let st: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     assert_eq!(st["remote"]["label"], "SSH: loopback");
     eprintln!("real sshd loopback: connected, edited, saved, terminal in {:?}", t0.elapsed());
+}
+
+// ------------------------------------------------------------------- the server as a component
+
+/// The ssh window with no `FERRUM_SERVER_BIN`: the build's component list names the real test
+/// server (its size and hash), a `FakeRelease` on loopback serves it, the install directory and
+/// the store are empty temporary directories (`target/debug` holds a real `ferrum-server` that
+/// would match the list).
+struct Comp {
+    release: ferrum_components::fake_release::FakeRelease,
+    path: String,
+    env: Vec<(String, String)>,
+    bytes: Vec<u8>,
+}
+
+fn comp(e: &Env) -> Comp {
+    use ferrum_components::hash::{Sha256, to_hex};
+    let bytes = std::fs::read(server_bin()).unwrap();
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let version = env!("CARGO_PKG_VERSION");
+    let file = format!("ferrum-server-{version}-x86_64");
+    let manifest = e.root.join("components.tsv");
+    std::fs::write(&manifest, format!("server-x86_64\t{file}\t{}\t{}\n", bytes.len(), to_hex(&h.finish()))).unwrap();
+    let path = format!("/v{version}/{file}");
+    let release = ferrum_components::fake_release::FakeRelease::start(vec![(path.clone(), bytes.clone())]).unwrap();
+    std::fs::write(e.cfg.join("settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", release.origin())).unwrap();
+    let (install, store) = (e.root.join("install"), e.root.join("components"));
+    std::fs::create_dir_all(&install).unwrap();
+    let env = vec![
+        ("-FERRUM_SERVER_BIN".to_string(), String::new()),
+        ("FERRUM_TEST_COMPONENTS_MANIFEST".to_string(), manifest.display().to_string()),
+        ("FERRUM_INSTALL_DIR".to_string(), install.display().to_string()),
+        ("FERRUM_COMPONENTS_DIR".to_string(), store.display().to_string()),
+    ];
+    Comp { release, path, env, bytes }
+}
+
+fn run_comp(e: &Env, c: &Comp, script: &str) -> Run {
+    let env: Vec<(&str, &str)> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    run_full(e, Some(Launcher::Ssh), script, &env, false)
+}
+
+fn needs_text(c: &Comp) -> String {
+    format!("Ferrum needs its server for SSH: devbox ({:.1} MB download).", c.bytes.len() as f64 / 1_000_000.0)
+}
+
+/// The server's exec line on the fake ssh: the channel that runs it.
+fn executed_server(e: &Env) -> bool {
+    remote_fakes::log_lines(&e.log).iter().any(|l| l.ends_with("--stdio']"))
+}
+
+#[test]
+fn server_is_downloaded_on_first_connect() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         wait-for 5000 /remote/state == \"needsServer\"\n\
+         assert-state /statusById/status.remote \"Needs the Ferrum server\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}}\n\
+         wait-for 60000 /remote/state == \"connected\"\nsettle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected");
+    assert_eq!(uploads(&e), 1, "one upload");
+    assert_eq!(c.release.hits(&c.path), 1, "one request to the release");
+    let inst = installed(&e);
+    assert_eq!(inst.len(), 1, "{inst:?}");
+    assert_eq!(std::fs::read(&inst[0]).unwrap(), c.bytes);
+    assert!(r.err.contains("sha256 verified on the host"), "{}", tail(&r.err));
+}
+
+#[test]
+fn server_already_on_the_host_needs_no_download() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    // Another client installed this build's server in the host's install root.
+    let dir = e.home.join(".ferrum-server").join(ferrum_remote::bootstrap::build_id(env!("CARGO_PKG_VERSION"), &c.bytes));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ferrum-server"), &c.bytes).unwrap();
+    std::fs::set_permissions(dir.join("ferrum-server"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = run_comp(&e, &c, "wait-for 60000 /remote/state == \"connected\"\nsettle");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected");
+    let toasts = r.state["notifications"].as_array().unwrap();
+    assert!(toasts.iter().all(|t| !t.as_str().unwrap_or("").contains("needs its server")), "{toasts:?}");
+    assert_eq!(c.release.hits(&c.path), 0, "no request to the release");
+    assert_eq!(uploads(&e), 0, "no upload");
+}
+
+#[test]
+fn tampered_server_download_is_refused() {
+    use ferrum_components::fake_release::Fault;
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    c.release.set_fault(&c.path, Some(Fault::Tamper));
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}}\n\
+         wait-for 60000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\n\
+         settle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "needsServer", "{}", r.state["remote"]);
+    assert_eq!(uploads(&e), 0, "nothing uploaded");
+    assert!(!executed_server(&e), "nothing executed: {:#?}", remote_fakes::log_lines(&e.log));
+    assert!(installed(&e).is_empty());
+    // The prompt says the download did not happen and stays for another try.
+    let toasts = r.state["notifications"].as_array().unwrap();
+    assert!(toasts.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("The download failed."))), "{toasts:?}");
+}
+
+#[test]
+fn a_refused_copy_is_said_to_be_refused() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    // A copy of the right size in the install directory with one bit changed.
+    let mut bad = c.bytes.clone();
+    bad[0] ^= 1;
+    let dir = e.root.join("install/components/server-x86_64");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("ferrum-server-{}-x86_64", env!("CARGO_PKG_VERSION"))), bad).unwrap();
+    let r = run_comp(&e, &c, "wait-for 60000 /remote/state == \"needsServer\"\nsettle");
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let want = format!("The Ferrum server found on this computer did not match what this build expects, so it was not used. {}", needs_text(&c));
+    assert!(r.state["notifications"].as_array().unwrap().iter().any(|t| t == want.as_str()), "{}", r.state["notifications"]);
+    assert_eq!(uploads(&e), 0);
+    assert!(!executed_server(&e));
+}
+
+#[test]
+fn a_cancelled_download_leaves_the_connection_asking() {
+    use ferrum_components::fake_release::Fault;
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    c.release.set_fault(&c.path, Some(Fault::Stall));
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         cmd ferrum.components.cancel {{\"id\": \"server-x86_64\"}}\n\
+         wait-for 20000 /notifications contains \"The download was cancelled. Ferrum still needs its server for SSH: devbox ({:.1} MB download).\"\n\
+         settle",
+        needs_text(&c),
+        c.bytes.len() as f64 / 1_000_000.0
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "needsServer");
+    assert_eq!(uploads(&e), 0);
+    assert!(!executed_server(&e));
 }
 
 // ------------------------------------------------------------------------ containers only

@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub mod font;
+pub mod server;
 
 // `MANIFEST_TSV` and `BUILD_IDS`, written by `build.rs` (`embed_manifest`).
 include!(concat!(env!("OUT_DIR"), "/components_manifest.rs"));
@@ -234,8 +235,9 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
         let text = if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) };
         return fail(wb, id, Level::Error, &text);
     };
-    // Already running: nothing starts and the new `then` is dropped. The task that wires the remote
-    if wb.components.jobs.iter().any(|j| j.id == id) {
+    // Already running: nothing starts, but a follow-up asked for now is not lost.
+    if let Some(a) = wb.components.jobs.iter_mut().find(|j| j.id == id) {
+        a.after = merged_after(a.after, then);
         return;
     }
     let Some(store) = store() else { return fail(wb, id, Level::Error, NO_STORE) };
@@ -256,6 +258,25 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
             refresh_status(wb);
         }
         Err(err) => fail(wb, id, Level::Error, &format!("Ferrum could not start the download: {err}.")),
+    }
+}
+
+/// The follow-up of a running download once `new` is asked of it too: the connection that waits
+/// for it must resume when it ends, so a real follow-up replaces `Nothing` and is never replaced
+/// by it. (One id has one kind of follow-up: the server resumes a connection, the font is added.)
+fn merged_after(running: After, new: After) -> After {
+    if new == After::Nothing { running } else { new }
+}
+
+/// A connection waits for `id`: if its download is running, make its follow-up resume the
+/// connection and return true. False: no such download is running (the user is asked).
+pub(crate) fn attach_resume(wb: &mut Workbench, id: &str) -> bool {
+    match wb.components.jobs.iter_mut().find(|j| j.id == id) {
+        Some(a) => {
+            a.after = merged_after(a.after, After::ResumeRemote);
+            true
+        }
+        None => false,
     }
 }
 
@@ -353,7 +374,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
                 Event::Failed { error, .. } => {
                     let a = wb.components.jobs.remove(i);
-                    failed(wb, &a.id, &error);
+                    failed(wb, &a.id, &error, a.after);
                     break;
                 }
             }
@@ -366,21 +387,28 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     changed
 }
 
-fn failed(wb: &mut Workbench, id: &str, error: &FetchError) {
-    let level = if *error == FetchError::Cancelled { Level::Info } else { Level::Error };
-    fail(wb, id, level, &error.message());
+fn failed(wb: &mut Workbench, id: &str, error: &FetchError, after: After) {
+    let cancelled = *error == FetchError::Cancelled;
+    fail(wb, id, if cancelled { Level::Info } else { Level::Error }, &error.message());
+    // A connection that waited for this file says so: it is still waiting, and asks again.
+    if after == After::ResumeRemote {
+        server::download_ended(wb, id, cancelled);
+    }
 }
 
 /// What the finished download was for. The tasks that need it replace these arms.
 fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
     match after {
-        After::Nothing => {}
+        // A download started from Extensions, or by the connection that has since asked for the
+        // same file, may end with a connection waiting for it: `resume` does nothing otherwise.
+        After::Nothing => server::resume(wb, id),
+        After::ResumeRemote => server::resume(wb, id),
         After::AddSymbolsFont => {
             if wb.components.font.is_none() && cx.text().symbols_source() == "none" {
                 wb.components.font = font::spawn_live_read(wb.waker.clone());
             }
         }
-        After::ResumeRemote | After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
+        After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
     }
 }
 
@@ -541,6 +569,13 @@ mod tests {
     #[test]
     fn build_ids_match_the_crate() {
         assert_eq!(BUILD_IDS, manifest::IDS);
+    }
+
+    #[test]
+    fn a_connection_that_arrives_while_the_download_runs_keeps_its_follow_up() {
+        assert_eq!(merged_after(After::Nothing, After::ResumeRemote), After::ResumeRemote);
+        assert_eq!(merged_after(After::ResumeRemote, After::Nothing), After::ResumeRemote, "a later plain request does not drop it");
+        assert_eq!(merged_after(After::Nothing, After::Nothing), After::Nothing);
     }
 
     #[test]

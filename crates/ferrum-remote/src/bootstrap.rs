@@ -264,6 +264,12 @@ pub fn build_id(version: &str, bin: &[u8]) -> String {
     format!("{version}-{}", &sha256_hex(bin)[..16])
 }
 
+/// The same build id from a SHA-256 the caller already knows (64 hex digits, any case): the
+/// directory name a host holds the server under, without the server's bytes at hand.
+pub fn build_id_from_hash(version: &str, sha256_hex: &str) -> String {
+    format!("{version}-{}", sha256_hex.chars().take(16).collect::<String>().to_ascii_lowercase())
+}
+
 const PROBE_SCRIPT: &str = r#"set -u
 root="${1:-}"; build="$2"
 [ -n "$root" ] || root="$HOME/.ferrum-server"
@@ -683,6 +689,15 @@ mod tests {
         }
         assert_eq!(elf_info(b"MZ not elf"), None);
         assert!(build_id("0.1.0", b"x").starts_with("0.1.0-"));
+    }
+
+    #[test]
+    fn build_id_from_hash_matches_build_id() {
+        let bin = b"some server bytes";
+        let hex = sha256_hex(bin);
+        assert_eq!(build_id_from_hash("0.1.0", &hex), build_id("0.1.0", bin));
+        assert_eq!(build_id_from_hash("0.1.0", &hex.to_ascii_uppercase()), build_id("0.1.0", bin), "case does not matter");
+        assert_eq!(build_id_from_hash("0.1.0", &"ab".repeat(32)), format!("0.1.0-{}", "ab".repeat(8)));
     }
 
     #[test]
