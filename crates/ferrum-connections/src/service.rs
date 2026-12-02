@@ -13,18 +13,26 @@
 //!   [`VaultState::Failed`] until [`Command::StartNewVault`] moves it aside.
 //! * No secret value reaches a snapshot, an event, an error message or a `Debug` output:
 //!   values travel as [`SecretValue`] only, inbound.
+//! * Tests run on the engine's workers (`Engine::submit`); each result comes back
+//!   to this thread through its own channel, so the thread still only blocks in `recv`.
+//!   A run sends `TestProgress` at most every 100 ms and saves `connections.json` (with a
+//!   snapshot) at most once a second, both again at its end; then its `Finished`. The
+//!   workers end with the queue: no thread is left after a run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::engine::Clock;
+use crate::engine::{
+    AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, RateSpec, ReadPolicy, Response,
+    SharedSecrets, Target,
+};
 use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
-use crate::model::{Connections, FieldInfo, Folders, Instance, Reference, Template};
+use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, ConnectionsDir, FOLDERS_FILE, StoreError};
 use crate::vault::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, Vault, VaultError};
@@ -103,9 +111,22 @@ pub enum Command {
     DeleteTemplate { name: String },
     /// Add or replace an instance and set the given secret fields in one vault write.
     /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
-    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool },
+    /// With `test_first` (Save and Test), the template's test runs with the new values
+    /// before anything is written: when it passes the instance is saved with its
+    /// `last_test`; when it fails the result is `Outcome::TestFailed` and the values wait
+    /// inside the service for [`Command::ResolvePending`].
+    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, test_first: bool },
     RemoveKeys { reference: Reference },
     DeleteInstance { reference: Reference },
+    /// Test these instances. `Finished` comes when the run ends, with `Outcome::Tests`;
+    /// `TestProgress` events (with `run` = this command's id) come before it.
+    Test { refs: Vec<Reference> },
+    /// Stop a run (`run` is the id `send(Command::Test)` returned): its queued tests end as
+    /// cancelled and change nothing.
+    CancelTests { run: u64 },
+    /// After a failed Save and Test: write the kept values (Save Anyway, one vault write,
+    /// with the failing `last_test`), or wipe them.
+    ResolvePending { pending: u64, save: bool },
     Shutdown,
 }
 
@@ -145,41 +166,142 @@ fn invalid(e: impl std::fmt::Display) -> Failure {
     fail(FailureCode::Invalid, e.to_string())
 }
 
+fn no_keyring(why: &str) -> Failure {
+    fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))
+}
+
+/// The secrets of a save: fields of the template, each once, each a value that can be kept.
+fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)]) -> Result<(), Failure> {
+    let fields = t.secret_fields();
+    let mut seen = BTreeSet::new();
+    for (f, v) in secrets {
+        if !fields.contains(&f.as_str()) {
+            return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
+        }
+        if !seen.insert(f.as_str()) {
+            return Err(invalid(format!("{r}: the field {f} is given twice")));
+        }
+        check_secret_value(v.expose()).map_err(|e| invalid(format!("{r}: {f} is {e}")))?;
+    }
+    Ok(())
+}
+
 const LOCKED: &str = "the vault is locked";
+const NO_TEST: &str = "This template has no test request.";
 
 #[derive(Debug)]
 pub enum Outcome {
     Done,
+    /// A test run ended: `done` tests finished (`failed` of them failing); a cancelled run
+    /// has `cancelled` and fewer.
+    Tests { done: usize, failed: usize, cancelled: bool },
+    /// `SaveInstance` with `test_first`: the test failed and nothing was saved. The service
+    /// keeps the instance and its values under `pending` until `ResolvePending`.
+    TestFailed { pending: u64, test: LastTest },
 }
 
 #[derive(Debug)]
 pub enum Event {
     Snapshot(Arc<Snapshot>),
     Finished { id: u64, result: Result<Outcome, Failure> },
+    /// A test run's progress: at most every 100 ms, and once at its end.
+    TestProgress { run: u64, done: usize, total: usize, failed: usize },
+}
+
+/// The engine's view of an instance (the effective base URL, the auth scheme, limits, the
+/// CA file).
+pub fn target_of(t: &Template, i: &Instance) -> Result<Target, String> {
+    let r = i.reference();
+    let base_url = t.effective_base_url(i).map_err(|e| format!("{r}: {e}"))?;
+    let auth = match &t.auth {
+        model::Auth::None => Auth::None,
+        model::Auth::Bearer { token } => Auth::Bearer { field: token.clone() },
+        model::Auth::Basic { username, password, username_is_secret } => {
+            let user = if *username_is_secret {
+                BasicUser::Secret(username.clone())
+            } else {
+                BasicUser::Plain(i.plain.get(username).cloned().ok_or_else(|| format!("{r} has no value for {username}"))?)
+            };
+            Auth::Basic { user, password_field: password.clone() }
+        }
+        model::Auth::Header { header, prefix, value } => {
+            Auth::Header { header: header.clone(), prefix: prefix.clone().unwrap_or_default(), field: value.clone() }
+        }
+        model::Auth::Query { param, value } => Auth::Query { param: param.clone(), field: value.clone() },
+    };
+    let env = t.environment(&i.environment);
+    let mut target = Target::new(&r.to_string(), &base_url, auth);
+    target.template = t.name.clone();
+    target.extra_secret_headers = t.extra_secret_headers.iter().map(|h| (h.header.clone(), h.field.clone())).collect();
+    target.methods = t.methods.clone();
+    target.read_posts = t.read_posts.clone();
+    target.fixed_headers = t.fixed_headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    target.agent_headers = t.agent_headers.clone();
+    target.allow_http = t.allow_http;
+    target.allow_encoded_slash = t.allow_encoded_slash;
+    target.ca_file = t.ca_file.as_ref().map(PathBuf::from);
+    target.limits = RateSpec { per_second: t.limits.per_second, concurrent: t.limits.concurrent };
+    target.timeout_secs = u64::from(t.limits.timeout_secs);
+    target.reads = match env.map(|e| e.reads) {
+        Some(Reads::Allow) => ReadPolicy::Allow,
+        _ => ReadPolicy::Ask,
+    };
+    target.protected = env.is_some_and(|e| e.protected);
+    target.log_query_values = t.log_query_values;
+    Ok(target)
+}
+
+/// A test's result as the instance keeps it; None when it was cancelled.
+fn last_test(test: &TestRequest, r: Result<Response, CallError>) -> Option<LastTest> {
+    let at = crate::log::now_utc();
+    match r {
+        Ok(resp) => Some(LastTest { at, status: Some(resp.status), ms: Some(resp.elapsed_ms), ok: test.expects(resp.status), error: None }),
+        Err(e) if e.code == Code::Cancelled => None,
+        Err(e) => {
+            let error = match e.code {
+                Code::ConnectFailed => "could not connect".to_string(),
+                Code::TlsFailed => "certificate not trusted".to_string(),
+                Code::Timeout => "timed out".to_string(),
+                _ => e.message,
+            };
+            Some(LastTest { at, status: e.status, ms: None, ok: false, error: Some(error) })
+        }
+    }
+}
+
+/// What the thread receives: the app's commands, and the workers' test results. Moved
+/// once: the size of `Command` does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Msg {
+    Command(u64, Command),
+    /// One test of run (or pending save) `run` ended; None: cancelled.
+    Tested { run: u64, reference: Reference, result: Option<LastTest> },
 }
 
 /// The handle the app keeps. Dropping it stops the thread (and wipes the open vault).
 pub struct Service {
-    tx: Sender<(u64, Command)>,
+    tx: Sender<Msg>,
     thread: Option<JoinHandle<()>>,
     next: AtomicU64,
 }
 
 impl Service {
     pub fn start(cfg: ServiceConfig, waker: Waker) -> (Service, Receiver<Event>) {
-        let (tx, rx) = mpsc::channel::<(u64, Command)>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         let (etx, erx) = mpsc::channel();
+        let me = tx.clone();
         let thread = std::thread::Builder::new()
             .name("connections-service".into())
             .spawn(move || {
-                let mut st = State::new(cfg, etx, waker);
-                while let Ok((id, c)) = rx.recv() {
-                    if matches!(c, Command::Shutdown) {
-                        break;
+                let mut st = State::new(cfg, etx, waker, me);
+                while let Ok(m) = rx.recv() {
+                    match m {
+                        Msg::Command(_, Command::Shutdown) => break,
+                        Msg::Command(id, c) => st.handle(id, c),
+                        Msg::Tested { run, reference, result } => st.tested(run, reference, result),
                     }
-                    st.handle(id, c);
                 }
-                st.close_vault();
+                st.shutdown();
             })
             .expect("spawn the connections service thread");
         (Service { tx, thread: Some(thread), next: AtomicU64::new(1) }, erx)
@@ -188,14 +310,14 @@ impl Service {
     /// Queue a command; the id comes back in `Event::Finished`.
     pub fn send(&self, c: Command) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send((id, c));
+        let _ = self.tx.send(Msg::Command(id, c));
         id
     }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        let _ = self.tx.send((0, Command::Shutdown));
+        let _ = self.tx.send(Msg::Command(0, Command::Shutdown));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -234,6 +356,71 @@ impl SecretSource for Slot {
     }
 }
 
+/// Save and Test's secrets: the new values first, then the vault.
+struct Overlay {
+    values: Vec<(SecretId, SecretValue)>,
+    base: Arc<RwLock<Slot>>,
+}
+
+impl SecretSource for Overlay {
+    fn generation(&self) -> u64 {
+        // The values never change: the vault's generation is the overlay's.
+        self.base.generation()
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.values.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).or_else(|| self.base.secret(id))
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        for (i, v) in &self.values {
+            f(i, v);
+        }
+        self.base.for_each_secret(f);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+
+/// A bulk test in progress, under the id of its `Test` command.
+struct Run {
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    /// Tests not back yet.
+    left: usize,
+    done: usize,
+    failed: usize,
+    /// Results not yet saved.
+    results: Vec<(Reference, LastTest)>,
+    last_progress: Option<Instant>,
+    last_save: Instant,
+}
+
+/// A Save and Test under the id of its `SaveInstance`: the test runs (`failed: None`) or
+/// failed and the values wait for `ResolvePending`. No `Debug`: it holds values.
+struct Pending {
+    id: u64,
+    instance: Instance,
+    secrets: Vec<(String, SecretValue)>,
+    keep_previous: bool,
+    cancel: Arc<AtomicBool>,
+    failed: Option<LastTest>,
+}
+
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// Queue the template's test of `target` on `engine`; the result comes back as `Msg::Tested`.
+fn submit_test(engine: &Arc<Engine>, me: &Sender<Msg>, run: u64, target: Target, test: &TestRequest, cancel: &Arc<AtomicBool>) {
+    let reference = Reference::parse(&target.reference).expect("a target's reference is an instance's");
+    let req = AgentRequest::new(&test.method, &test.path);
+    let ctx = CallContext { who: "test".into(), why: "test".into(), retry_rate_limited: true, cancel: Some(cancel.clone()), ..CallContext::default() };
+    let test = test.clone();
+    let me = me.clone();
+    engine.submit(target, req, ctx, Arc::new(AllowAll), move |r| {
+        let _ = me.send(Msg::Tested { run, reference, result: last_test(&test, r) });
+    });
+}
+
 // ---------------------------------------------------------------------------------------
 // The thread
 
@@ -269,10 +456,18 @@ struct State {
     /// Tests: make the next writes of `connections.json` fail.
     #[cfg(test)]
     fail_json: bool,
+    /// This thread's own channel, for the workers' results.
+    me: Sender<Msg>,
+    /// The engine over the vault slot, made on the first test.
+    engine: Option<Arc<Engine>>,
+    runs: BTreeMap<u64, Run>,
+    pending: Option<Pending>,
+    /// Events to send after this step's snapshot (progress, other ids' `Finished`).
+    out: Vec<Event>,
 }
 
 impl State {
-    fn new(cfg: ServiceConfig, events: Sender<Event>, waker: Waker) -> State {
+    fn new(cfg: ServiceConfig, events: Sender<Event>, waker: Waker, me: Sender<Msg>) -> State {
         State {
             cfg,
             events,
@@ -291,6 +486,11 @@ impl State {
             loaded: false,
             #[cfg(test)]
             fail_json: false,
+            me,
+            engine: None,
+            runs: BTreeMap::new(),
+            pending: None,
+            out: Vec::new(),
         }
     }
 
@@ -304,38 +504,280 @@ impl State {
                 let _ = self.load();
             }
         }
-        let result = self.run(c);
+        // None: the command finishes later (a test run, a Save and Test).
+        let result = self.run(id, c);
         if self.kind.is_none() && self.setup.is_none() {
             self.setup = Some(setup(&*self.cfg.keystore));
         }
+        if let Some(result) = result {
+            self.out.push(Event::Finished { id, result });
+        }
+        self.emit(before);
+        (self.waker)();
+    }
+
+    /// Send a snapshot when something it shows changed, then the queued events. True when
+    /// anything was sent.
+    fn emit(&mut self, before: (VaultState, Option<KeyKind>)) -> bool {
+        let mut sent = false;
         if self.dirty || before != (self.vault_state(), self.kind) {
             self.dirty = false;
             self.rev += 1;
             let _ = self.events.send(Event::Snapshot(Arc::new(self.snapshot())));
+            sent = true;
         }
-        let _ = self.events.send(Event::Finished { id, result });
-        (self.waker)();
+        for e in std::mem::take(&mut self.out) {
+            let _ = self.events.send(e);
+            sent = true;
+        }
+        sent
     }
 
-    fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+    fn run(&mut self, id: u64, c: Command) -> Option<Result<Outcome, Failure>> {
+        let done = |r: Result<(), Failure>| Some(r.map(|()| Outcome::Done));
         match c {
-            Command::Load => self.load(),
-            Command::SetPassphrase { new } => self.set_passphrase(&new),
-            Command::Unlock { passphrase } => self.unlock(&passphrase),
+            Command::Load => done(self.load()),
+            Command::SetPassphrase { new } => done(self.set_passphrase(&new)),
+            Command::Unlock { passphrase } => done(self.unlock(&passphrase)),
             Command::Lock => {
+                // Tests would read an empty vault; pending values go with the key.
+                self.cancel_runs();
+                self.wipe_pending();
                 self.close_vault();
-                Ok(())
+                done(Ok(()))
             }
-            Command::ChangePassphrase { old, new } => self.change_passphrase(&old, &new),
-            Command::StartNewVault => self.start_new_vault(),
-            Command::SaveTemplate { template, replaces } => self.save_template(template, replaces),
-            Command::DeleteTemplate { name } => self.delete_template(&name),
-            Command::SaveInstance { instance, secrets, keep_previous } => self.save_instance(instance, secrets, keep_previous),
-            Command::RemoveKeys { reference } => self.remove_keys(&reference),
-            Command::DeleteInstance { reference } => self.delete_instance(&reference),
-            Command::Shutdown => Ok(()),
+            Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
+            Command::StartNewVault => done(self.start_new_vault()),
+            Command::SaveTemplate { template, replaces } => done(self.save_template(template, replaces)),
+            Command::DeleteTemplate { name } => done(self.delete_template(&name)),
+            Command::SaveInstance { instance, secrets, keep_previous, test_first: false } => done(self.save_instance(instance, secrets, keep_previous)),
+            Command::SaveInstance { instance, secrets, keep_previous, test_first: true } => {
+                self.save_and_test(id, instance, secrets, keep_previous).err().map(Err)
+            }
+            Command::RemoveKeys { reference } => done(self.remove_keys(&reference)),
+            Command::DeleteInstance { reference } => done(self.delete_instance(&reference)),
+            Command::Test { refs } => self.start_tests(id, refs).transpose(),
+            Command::CancelTests { run } => {
+                if let Some(r) = self.runs.get(&run) {
+                    r.cancel.store(true, Ordering::SeqCst);
+                }
+                done(Ok(()))
+            }
+            Command::ResolvePending { pending, save } => done(self.resolve_pending(pending, save)),
+            Command::Shutdown => done(Ok(())),
         }
-        .map(|()| Outcome::Done)
+    }
+
+    /// The thread ends: stop the tests, wipe pending values and the open vault.
+    fn shutdown(&mut self) {
+        self.cancel_runs();
+        self.wipe_pending();
+        self.close_vault();
+    }
+
+    // --- tests -------------------------------------------------------------------------
+
+    fn engine(&mut self) -> Result<Arc<Engine>, Failure> {
+        if let Some(e) = &self.engine {
+            return Ok(e.clone());
+        }
+        let secrets: SharedSecrets = self.slot.clone();
+        let e = self.new_engine(secrets)?;
+        self.engine = Some(e.clone());
+        Ok(e)
+    }
+
+    fn new_engine(&mut self, secrets: SharedSecrets) -> Result<Arc<Engine>, Failure> {
+        let log_dir = self.dir()?.root().join("log");
+        let config = EngineConfig { os_roots: self.cfg.os_roots, log_dir: Some(log_dir), version: self.cfg.version.clone(), workers: 8 };
+        Ok(Engine::new(secrets, self.cfg.clock.clone(), config))
+    }
+
+    fn cancel_runs(&mut self) {
+        for r in self.runs.values() {
+            r.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Drop a pending Save and Test (its values are wiped with it). One still testing
+    /// finishes now as `Gone`; its result is ignored when it comes.
+    fn wipe_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            p.cancel.store(true, Ordering::SeqCst);
+            if p.failed.is_none() {
+                let why = fail(FailureCode::Gone, "the save was replaced, or the vault locked, before its test ended");
+                self.out.push(Event::Finished { id: p.id, result: Err(why) });
+            }
+        }
+    }
+
+    /// `Test`: Ok(None) when the run started (it finishes later), Ok(Some) when there is
+    /// nothing to test. Every reference is checked before any request is sent; a locked
+    /// vault fails the whole run once.
+    fn start_tests(&mut self, id: u64, refs: Vec<Reference>) -> Result<Option<Outcome>, Failure> {
+        let mut jobs = Vec::with_capacity(refs.len());
+        for r in &refs {
+            let Some(i) = self.conns.instance(r) else {
+                return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+            };
+            let Some(t) = self.conns.template(&r.template) else {
+                return Err(fail(FailureCode::Gone, format!("the template '{}' no longer exists", r.template)));
+            };
+            let Some(test) = t.test.clone() else {
+                return Err(invalid(NO_TEST));
+            };
+            jobs.push((r.clone(), target_of(t, i), test, !i.fields_set.is_empty()));
+        }
+        if jobs.is_empty() {
+            return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
+        }
+        if jobs.iter().any(|j| j.3) {
+            self.need_vault(false)?;
+        }
+        let engine = self.engine()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (r, target, test, _) in jobs.iter() {
+            match target {
+                Ok(target) => submit_test(&engine, &self.me, id, target.clone(), test, &cancel),
+                // Not a request at all (a missing variable): a failing result, through the
+                // same channel as the others.
+                Err(why) => {
+                    let lt = LastTest { at: crate::log::now_utc(), status: None, ms: None, ok: false, error: Some(why.clone()) };
+                    let _ = self.me.send(Msg::Tested { run: id, reference: r.clone(), result: Some(lt) });
+                }
+            }
+        }
+        let n = jobs.len();
+        let run = Run { cancel, total: n, left: n, done: 0, failed: 0, results: Vec::new(), last_progress: None, last_save: Instant::now() };
+        self.runs.insert(id, run);
+        Ok(None)
+    }
+
+    /// A worker's result (or a cancelled test's).
+    fn tested(&mut self, run: u64, reference: Reference, result: Option<LastTest>) {
+        let before = (self.vault_state(), self.kind);
+        if self.pending.as_ref().is_some_and(|p| p.id == run) {
+            self.pending_tested(result);
+        } else if self.runs.contains_key(&run) {
+            self.run_tested(run, reference, result);
+        }
+        if self.emit(before) {
+            (self.waker)();
+        }
+    }
+
+    fn run_tested(&mut self, id: u64, reference: Reference, result: Option<LastTest>) {
+        let now = Instant::now();
+        let Some(run) = self.runs.get_mut(&id) else { return };
+        run.left -= 1;
+        if let Some(lt) = result {
+            run.done += 1;
+            run.failed += usize::from(!lt.ok);
+            run.results.push((reference, lt));
+        }
+        let end = run.left == 0;
+        let results = if end || now.duration_since(run.last_save) >= SAVE_EVERY {
+            run.last_save = now;
+            std::mem::take(&mut run.results)
+        } else {
+            Vec::new()
+        };
+        if end || run.last_progress.is_none_or(|t| now.duration_since(t) >= PROGRESS_EVERY) {
+            run.last_progress = Some(now);
+            self.out.push(Event::TestProgress { run: id, done: run.done, total: run.total, failed: run.failed });
+        }
+        let finished = end.then(|| Outcome::Tests { done: run.done, failed: run.failed, cancelled: run.cancel.load(Ordering::SeqCst) });
+        // `emit` sends the snapshot `apply_results` causes first, then the progress, then Finished.
+        self.apply_results(results);
+        if let Some(o) = finished {
+            self.runs.remove(&id);
+            self.out.push(Event::Finished { id, result: Ok(o) });
+        }
+    }
+
+    /// Record test results on the instances that still exist and save `connections.json`.
+    /// A result for an instance that was deleted (or whose template was) is dropped.
+    fn apply_results(&mut self, results: Vec<(Reference, LastTest)>) {
+        if results.is_empty() {
+            return;
+        }
+        self.refresh();
+        let mut next = self.conns.clone();
+        let mut any = false;
+        for (r, lt) in results {
+            if let Some(i) = next.instance_mut(&r) {
+                i.last_test = Some(lt);
+                any = true;
+            }
+        }
+        if any && let Err(e) = self.save_connections(next) {
+            log::warn!("connections: the test results could not be saved: {e}");
+        }
+    }
+
+    /// `SaveInstance { test_first: true }`: check everything a save checks, then test with
+    /// the new values over the vault (an engine of its own) before anything is written.
+    fn save_and_test(&mut self, id: u64, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+        let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
+        let t = self.conns.check_reference(&r).map_err(invalid)?.clone();
+        check_secrets(&t, &r, &secrets)?;
+        let Some(test) = t.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        self.writable()?;
+        let mut probe = inst.clone();
+        probe.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        let mut next = self.conns.clone();
+        next.upsert_instance(probe.clone()).map_err(invalid)?;
+        next.validate().map_err(invalid)?;
+        // An existing vault must open (the save writes it; fields not given come from it).
+        // Without one, a key-store vault is created only by the save itself.
+        if self.kind.is_some() || self.failed.is_some() {
+            self.need_vault(false)?;
+        } else if !secrets.is_empty()
+            && let Setup::Passphrase { why } = self.setup.get_or_insert_with(|| setup(&*self.cfg.keystore))
+        {
+            return Err(no_keyring(why));
+        }
+        let target = target_of(&t, &probe).map_err(invalid)?;
+        self.wipe_pending();
+        let overlay = Overlay { values: secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect(), base: self.slot.clone() };
+        let engine = self.new_engine(Arc::new(overlay))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        submit_test(&engine, &self.me, id, target, &test, &cancel);
+        self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, cancel, failed: None });
+        Ok(())
+    }
+
+    fn pending_tested(&mut self, result: Option<LastTest>) {
+        // A cancelled pending test was wiped (and finished) already.
+        let Some(lt) = result else { return };
+        let Some(p) = self.pending.as_mut() else { return };
+        let id = p.id;
+        if lt.ok {
+            let p = self.pending.take().expect("checked above");
+            let mut inst = p.instance;
+            inst.last_test = Some(lt);
+            self.refresh();
+            let r = self.save_instance(inst, p.secrets, p.keep_previous);
+            self.out.push(Event::Finished { id, result: r.map(|()| Outcome::Done) });
+        } else {
+            p.failed = Some(lt.clone());
+            self.out.push(Event::Finished { id, result: Ok(Outcome::TestFailed { pending: id, test: lt }) });
+        }
+    }
+
+    fn resolve_pending(&mut self, id: u64, save: bool) -> Result<(), Failure> {
+        if !self.pending.as_ref().is_some_and(|p| p.id == id && p.failed.is_some()) {
+            return Err(fail(FailureCode::Gone, "those values are no longer kept"));
+        }
+        let p = self.pending.take().expect("checked above");
+        if !save {
+            return Ok(());
+        }
+        let mut inst = p.instance;
+        inst.last_test = p.failed;
+        self.save_instance(inst, p.secrets, p.keep_previous)
     }
 
     // --- state -------------------------------------------------------------------------
@@ -502,7 +944,7 @@ impl State {
         match self.kind {
             None if !create => Err(fail(FailureCode::NoVault, "there is no vault")),
             None => match self.setup.get_or_insert_with(|| setup(&*ks)) {
-                Setup::Passphrase { why } => Err(fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))),
+                Setup::Passphrase { why } => Err(no_keyring(why)),
                 Setup::KeyStore => match Vault::create(&root, NewKey::KeyStore(&*ks)) {
                     Ok(v) => {
                         self.put_vault(v);
@@ -767,17 +1209,7 @@ impl State {
     fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         let t = self.conns.check_reference(&r).map_err(invalid)?;
-        let fields = t.secret_fields();
-        let mut seen = BTreeSet::new();
-        for (f, v) in &secrets {
-            if !fields.contains(&f.as_str()) {
-                return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
-            }
-            if !seen.insert(f.as_str()) {
-                return Err(invalid(format!("{r}: the field {f} is given twice")));
-            }
-            check_secret_value(v.expose()).map_err(|e| invalid(format!("{r}: {f} is {e}")))?;
-        }
+        check_secrets(t, &r, &secrets)?;
         self.writable()?;
         let today = crate::today_utc();
         inst.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
@@ -843,14 +1275,15 @@ mod tests {
             version: "test".into(),
         };
         let (tx, rx) = mpsc::channel();
-        (d, State::new(cfg, tx, Arc::new(|| {})), rx)
+        let (me, _) = mpsc::channel();
+        (d, State::new(cfg, tx, Arc::new(|| {}), me), rx)
     }
 
     fn run(st: &mut State, rx: &Receiver<Event>, c: Command) -> Result<Outcome, Failure> {
         st.handle(7, c);
         rx.try_iter().find_map(|e| match e {
             Event::Finished { result, .. } => Some(result),
-            Event::Snapshot(_) => None,
+            _ => None,
         })
         .expect("Finished")
     }
@@ -866,7 +1299,7 @@ mod tests {
     fn save(st: &mut State, rx: &Receiver<Event>, r: &str) {
         let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy("pk-public-0001")), ("secret_key".to_string(), SecretValue::from_str_copy("sk-canary-0001"))];
         let instance = Instance::new(&Reference::parse(r).unwrap());
-        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false }).unwrap();
+        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false, test_first: false }).unwrap();
     }
 
     /// Every field shown as set has its value in the vault.

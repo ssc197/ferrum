@@ -53,7 +53,7 @@ fn wait(rx: &Receiver<Event>, id: u64, last: &mut Option<Arc<Snapshot>>) -> Resu
                 *last = Some(s);
             }
             Event::Finished { id: got, result } if got == id => return result,
-            Event::Finished { .. } => {}
+            Event::Finished { .. } | Event::TestProgress { .. } => {}
         }
     }
 }
@@ -85,6 +85,7 @@ fn save(r: &str, secrets: &[(&str, &str)]) -> Command {
         instance: Instance::new(&reference(r)),
         secrets: secrets.iter().map(|(f, v)| (f.to_string(), sv(v))).collect(),
         keep_previous: false,
+        test_first: false,
     }
 }
 
