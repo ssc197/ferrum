@@ -752,3 +752,87 @@ fn a_turn_end_resizes_only_changed_worktrees() {
     assert_eq!(sized.len(), 1, "only the worktree that changed is measured: {sized:?}");
     assert!(ferrum_platform::paths::eq(Path::new(sized[0]), &ferrum_platform::paths::canonicalize(&one).unwrap()), "{sized:?}");
 }
+
+// ------------------------------------------------------------------------------ measurement
+
+/// Measurement for (run by hand):
+/// `cargo test -p ferrum --test scm_worktrees measure_twenty_worktrees -- --ignored --nocapture`.
+/// 20 agent worktrees, each with a 50 MiB `target/`, in a temporary fixture with an isolated
+/// configuration; prints the wall time of a whole scripted window (start, Show, scan with
+/// sizes, dump) next to the wall time of a window that does nothing, and the rows and total.
+#[test]
+#[ignore]
+fn measure_twenty_worktrees() {
+    let fx = worktrees_fixture::repo();
+    let chunk = vec![b't'; 1 << 20];
+    for i in 0..20 {
+        let w = if i % 2 == 0 { fx.merged(&format!("m{i}")) } else { fx.unmerged(&format!("u{i}")) };
+        let t = w.join("target");
+        std::fs::create_dir_all(&t).unwrap();
+        for n in 0..50 {
+            std::fs::write(t.join(format!("f{n}")), &chunk).unwrap();
+        }
+    }
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let t0 = std::time::Instant::now();
+    let (code, err, _) = run(&e, &e.fx.main, "settle\n");
+    let idle = t0.elapsed();
+    assert_eq!(code, 0, "{err}");
+    let t1 = std::time::Instant::now();
+    let (code, err, st) = run(&e, &e.fx.main, &format!("cmd git.worktrees.show\n{WAIT_DONE}settle\n"));
+    let shown = t1.elapsed();
+    assert_eq!(code, 0, "{err}");
+    let rows = wt(&st)["rows"].as_array().unwrap().len();
+    println!("MEASURE rows={rows} agentTotal={} empty_window={idle:?} show_window={shown:?} show_minus_empty={:?}", wt(&st)["agentTotal"], shown.saturating_sub(idle));
+}
+
+/// Screenshots for the review (run by hand; inspect the PNGs):
+/// `FERRUM_SHOTS=/some/dir cargo test -p ferrum --test scm_worktrees worktrees_screenshots -- --ignored`.
+/// A software-rendered window on a fixture with an isolated configuration.
+#[test]
+#[ignore]
+fn worktrees_screenshots() {
+    let dir = PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-worktrees-shots".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut fx = worktrees_fixture::repo();
+    let m = fx.merged("tidy-parser");
+    fx.with_target(&m);
+    let u = fx.unmerged("lexer-rewrite");
+    std::fs::write(u.join("README.md"), "# fixture\nedited\n").unwrap();
+    std::fs::write(u.join(".env"), "SECRET=1\n").unwrap();
+    let exclude = fx.main.join(".git").join("info").join("exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, ".env\n").unwrap();
+    fx.squashed("squashed-one");
+    fx.dirty("dirty-one");
+    let (locked, _pid) = fx.live_locked("busy-one");
+    let _ = locked;
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    settings(&e, json!({ "git.agentWorktrees.sizeReminder": 0.000001, "workbench.colorTheme": "Default Dark Modern" }));
+    let script_path = e.root.join("shots.txt");
+    let s = format!(
+        "wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}cmd git.worktrees.show\n{WAIT_DONE}settle\nshot {a}\nadvance 600\ncmd git.worktrees.delete {p}\nsettle\nshot {b}\n",
+        a = dir.join("section.png").display(),
+        b = dir.join("delete-dialog.png").display(),
+        p = path_arg(&u)
+    );
+    std::fs::write(&script_path, s).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .arg("--size")
+        .arg("1400x860")
+        .arg("--script")
+        .arg(&script_path)
+        .arg(&e.fx.main)
+        .envs(e.fx.git_env())
+        .env("FERRUM_RENDERER", "software")
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("XDG_DATA_HOME", &e.xdg)
+        .env("FERRUM_LOG", "warn")
+        .output()
+        .unwrap();
+    println!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}

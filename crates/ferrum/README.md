@@ -897,6 +897,27 @@ the branch item and the git commands; the repository state comes from the host's
 (`host::services::HostGit`: `ferrum_workspace::git::GitService` locally, the server's inside
 WSL). User operations (stage / commit / checkout / ...) go through `scm::run_op`.
 
+**Worktrees section** (`scm/worktrees.rs` state, queue and dump; `scm/worktrees_view.rs` rows and
+changes lists `git worktree list` with size, creator, safety badge and last activity. All git,
+directory walks and `/proc` reads run on a worker (`ferrum_workspace::git::worktrees::ops::handle`
+locally, `GitWorktrees` / `GitWorktreesDone` to `ferrum-server` in remote windows); the UI thread
+only drains results. At most one request runs per window: scans coalesce, actions queue FIFO and
+are never dropped (they are discarded with a warning only when the window goes to Agent Mode).
+Commands (category "Git"): `git.worktrees.show` (Show Worktrees, expands and scans),
+`git.worktrees.refresh`, `git.worktrees.cleanSafe` (Clean Up Safe Worktrees),
+`git.worktrees.deleteCache` (Delete Build Cache), `git.worktrees.delete` (Delete Worktree…),
+`git.worktrees.prune` (Prune Stale Entries), `git.worktrees.unlock` (Unlock Stale Lock); the row
+commands take a path argument. Every action re-classifies the row on the worker and refuses a
+row that changed since the user saw it. The section paints with the usual primitives (no GPU,
+no Ember / Rust fill in the side bar; `the_section_paints_rows_and_marks` checks the dump-painted fills).
+Status bar: `scm.worktrees.reminder` (`Agent worktrees 34 GB`) when the agent worktrees pass
+`git.agentWorktrees.sizeReminder` (GB, default 20, 0 = off); click runs `git.worktrees.show`.
+Tests: `tests/scm_worktrees.rs`; the ignored `measure_twenty_worktrees` and
+`worktrees_screenshots` are run by hand.
+`dump-state` `/scm/worktrees`: `rows` (path, badge, creator, sizes, caches, note), `busy`,
+`queuedActions`, `queuedScan`, `scans`, `lastRequest`, `agentTotal`, `error`, `unsupported`,
+`expanded`, `message`, `textsBuilt`, `reminder` (`total`, `turnEndPending`), `lastSized`.
+
 **Git sync** (`scm/sync.rs`, VS Code's `extensions/git` `SyncStatusBar`, `commands.ts`,
 `actionButton.ts`, `autofetch.ts`):
 
