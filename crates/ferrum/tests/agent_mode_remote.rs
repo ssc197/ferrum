@@ -1,0 +1,455 @@
+//! Agent Mode: remote projects,
+//! the Projects page, the remote `@`, and where chats without a project run.
+//!
+//! Remote hosts are the direct test host (`test+Ubuntu`: `ferrum-server` started as a child
+//! process, every remote code path but `wsl.exe`), labelled "WSL: Ubuntu". The server
+//! inherits the client's environment: its "distribution user" has the home `home` (its login
+//! shell reads `home/.profile`, so its `PATH` can differ from the editor's), and both sides
+//! see the same disk. The scratch-host cases tell "installed on this machine" from
+//! "installed in WSL" by the two `PATH`s: the editor's `bin` and the distribution's `wslbin`.
+#![cfg(target_os = "linux")]
+
+#[path = "agent_env/mod.rs"]
+mod agent_env;
+
+use agent_env::*;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
+
+const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_ferrum-fake-claude");
+const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"go\"}\n";
+const OPEN_CLAUDE: &str = "cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code == \"ready\"\n";
+const SESSION: &str = "77777777-7777-4777-8777-777777777777";
+const NEW_NO_PROJECT: &str = "cmd ferrum.agentMode.newChatNoProject\n";
+
+fn transcript(st: &Value) -> String {
+    st["agent"]["conns"][0]["transcript"].to_string()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// The fake `claude` in `dir` (a private bin directory) playing `script`.
+fn claude_in(dir: &Path, script: &Value) {
+    std::fs::create_dir_all(dir).unwrap();
+    let _ = std::os::unix::fs::symlink(FAKE_CLAUDE, dir.join("claude"));
+    std::fs::write(dir.join("claude.json"), script.to_string()).unwrap();
+}
+
+fn env_claude(trusted: bool, script: Value) -> Env {
+    let e = env_with(trusted, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    claude_in(&e.root.join("bin"), &script);
+    // the remote host's trust record (`test+Ubuntu:<path>`)
+    let key = format!("test+Ubuntu:{}", e.ws.display());
+    ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), trusted, None).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    e
+}
+
+/// Threads of the server process (`/proc/<pid>/task/*/comm`).
+fn server_threads(pid: u64) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.flatten().filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok()).map(|s| s.trim().to_string()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// `--agent --remote test+direct:Ubuntu <ws>`: the chat works and the agent runs on the
+/// host; neither the window nor the server starts a tree, finder or git service; a turn's
+/// Review lists its files; a dropped link shows the unavailable state with the host's name.
+#[test]
+fn a_remote_project_in_agent_mode_runs_the_agent_there_with_dormant_services_on_both_sides() {
+    let e = env_claude(true, json!({"turns": [[{"parent": true}, {"pwd": true}, {"write": {"path": "notes.md", "content": "remote notes\n"}}, {"text": "done remotely"}]]}));
+    std::fs::write(e.ws.join("main.rs"), "fn main() {}\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\ncmd agent.reviewLastTurn\nwait 300\nsettle\n{}cmd workbench.test.remote.kill\nwait-for 15000 /remote/state == \"disconnected\"\nwait 300\n{}",
+        turn_done(0),
+        dump(&e, "a.json"),
+        dump(&e, "gone.json")
+    );
+    let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["mode"], "agent");
+    let svc = &a["agentMode"]["services"];
+    for k in ["tree", "finder", "git"] {
+        assert_eq!(svc[k], "dormant", "{k}: {svc}");
+    }
+    assert_eq!(a["agentMode"]["project"]["host"], "WSL: Ubuntu", "{}", a["agentMode"]["project"]);
+    let tr = transcript(&a);
+    assert!(tr.contains("parent:ferrum-server") && tr.contains(&format!("cwd:{}", e.ws.display())) && tr.contains("done remotely"), "{tr}");
+    let files = a["agent"]["review"].to_string();
+    assert!(files.contains("notes.md"), "Review lists the turn's file: {}", a["agent"]["review"]);
+    // the server started no service of the folder (its threads by name)
+    let pid = a["remote"]["serverPid"].as_u64().expect("server pid");
+    let threads = server_threads(pid);
+    assert!(!threads.is_empty(), "the server runs");
+    for bad in ["ferrum-finder", "ferrum-git", "ferrum-tree-loa", "ferrum-search"] {
+        assert!(!threads.iter().any(|t| t.starts_with(bad)), "no {bad}* thread on the server: {threads:?}");
+    }
+    let g = state(&e, "gone.json");
+    assert_eq!(g["agent"]["remote"]["unavailableKind"], "remoteOffline", "{}", g["agent"]["remote"]);
+    assert_eq!(g["agentMode"]["project"]["host"], "WSL: Ubuntu", "the host tag stays");
+    assert_eq!(g["mode"], "agent");
+}
+
+/// The fixture index: a chat of the remote project (its Claude Code session in the
+/// distribution user's store) and one of a local project.
+fn remote_fixture(e: &Env, local: &Path) {
+    let day = 86_400_000;
+    let entry = |folder: &str, id: &str, title: &str, age: i64| json!({"folder": folder, "agent": "claude-code", "id": id, "title": title, "created": now_ms() - age, "updated": now_ms() - age, "messages": 2});
+    let rkey = format!("WSL: Ubuntu:{}", e.ws.display());
+    let ix = json!({"version": 1, "entries": [
+        entry(&p(local), "11111111-1111-4111-8111-111111111111", "Local work", 60_000),
+        entry(&rkey, SESSION, "Remote work", day),
+    ], "hidden": [], "cleared": {}, "open": {}});
+    std::fs::create_dir_all(e.root.join("state")).unwrap();
+    std::fs::write(e.root.join("state/chat-history.json"), ix.to_string()).unwrap();
+    let enc: String = e.ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let dir = e.root.join("home/.claude/projects").join(enc);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = e.ws.to_string_lossy();
+    let mut s = json!({"type": "user", "cwd": f, "sessionId": SESSION, "timestamp": "2026-11-01T10:00:00.000Z", "message": {"role": "user", "content": "work on the remote"}}).to_string() + "\n";
+    s += &(json!({"type": "assistant", "cwd": f, "sessionId": SESSION, "message": {"role": "assistant", "content": [{"type": "text", "text": "Answer from the remote"}]}}).to_string() + "\n");
+    std::fs::write(dir.join(format!("{SESSION}.jsonl")), s).unwrap();
+}
+
+/// An Agent Mode window started on this machine (no `--remote`), able to reach the direct
+/// test host (`FERRUM_TEST_SERVER`), with the temporary HOME of both sides.
+fn run_local_agent(e: &Env, script: &str, args: &[&str], extra: &[(&str, &str)]) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render")
+        .arg("--script")
+        .arg(&script_path)
+        .arg("--agent")
+        .args(args)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
+        .env("FERRUM_TEST_SERVER", server_bin())
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", e.root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// A remote chat picked in the nav while a local project is open: the host switch (the
+/// folder opens light on the remote host), the chat's transcript from the store THERE,
+/// nothing started; the next message resumes it on the host with `--resume <id>`.
+#[test]
+fn a_remote_chat_picked_in_the_nav_switches_host_and_resumes_there() {
+    let e = env_claude(true, json!({"turns": [[{"parent": true}, {"pwd": true}, {"text": "Resumed remotely"}]]}));
+    let local = e.root.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &local, true).unwrap();
+    remote_fixture(&e, &local);
+    let rkey = format!("WSL: Ubuntu:{}", e.ws.display());
+    let open = json!({"do": "open", "folder": rkey, "agent": "claude-code", "id": SESSION});
+    let s = format!(
+        "settle\n{}cmd ferrum.agentMode.chatAction {open}\nwait-for 30000 /remote/state == \"connected\"\nwait-for 30000 /agent/history/restored/id == \"{SESSION}\"\nsettle\n{}\
+         wait-for 30000 /agent/availKind/claude-code == \"ready\"\ncmd workbench.action.chat.submit {{\"text\": \"go on\"}}\n{}{}",
+        dump(&e, "local.json"),
+        dump(&e, "switched.json"),
+        turn_done(0),
+        dump(&e, "resumed.json")
+    );
+    let (code, out) = run_local_agent(&e, &s, &[&p(&local)], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "local.json")["agentMode"]["project"]["root"], p(&local));
+    let sw = state(&e, "switched.json");
+    assert_eq!(sw["mode"], "agent");
+    assert_eq!(sw["agentMode"]["project"]["root"], p(&e.ws), "{}", sw["agentMode"]["project"]);
+    assert_eq!(sw["agentMode"]["project"]["host"], "WSL: Ubuntu");
+    for k in ["tree", "finder", "git"] {
+        assert_eq!(sw["agentMode"]["services"][k], "dormant", "{k}");
+    }
+    assert!(sw["agent"]["history"]["restored"]["transcript"].to_string().contains("work on the remote"), "{}", sw["agent"]["history"]["restored"]);
+    assert_eq!(sw["agent"]["conns"].as_array().map(Vec::len), Some(0), "nothing started");
+    let log = std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default();
+    let spawn = log.lines().find(|l| l.contains("stream-json")).unwrap_or_default();
+    assert!(spawn.contains(&format!("\"--resume\",\"{SESSION}\"")), "{log}");
+    let tr = transcript(&state(&e, "resumed.json"));
+    assert!(tr.contains("parent:ferrum-server") && tr.contains(&format!("cwd:{}", e.ws.display())), "resumed on the host, in the folder: {tr}");
+}
+
+/// `@` in a remote project: the server lists the folder (`AgentPaths`) with the fuzzy
+/// matcher; the window's finder stays dormant. An older server (without `agent-paths`):
+/// the files the chat named, and the reconnect line.
+#[test]
+fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect() {
+    for old in [false, true] {
+        let e = env_claude(true, json!({"turns": []}));
+        std::fs::create_dir_all(e.ws.join("src/deep")).unwrap();
+        for f in ["src/main.rs", "src/deep/maintain.rs", "README.md"] {
+            std::fs::write(e.ws.join(f), "x\n").unwrap();
+        }
+        let wait = if old { "wait 800\n".to_string() } else { "wait-for 15000 /agentMode/attach/answered == \"\"\n".to_string() };
+        let typed = if old { String::new() } else { "type mainrs\nwait-for 15000 /agentMode/attach/answered == \"mainrs\"\nsettle\n".to_string() };
+        let s = format!("{OPEN_CLAUDE}cmd workbench.action.chat.attachFile\n{wait}{typed}{}key enter\nsettle\n{}", dump(&e, "pick.json"), dump(&e, "after.json"));
+        let env: &[(&str, &str)] = if old { &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-paths")] } else { &[] };
+        let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], env);
+        assert_eq!(code, 0, "{out}");
+        let pick = state(&e, "pick.json");
+        let q = &pick["quickInput"];
+        assert_eq!(pick["agentMode"]["services"]["finder"], "dormant");
+        if old {
+            assert_eq!(q["message"], "Reconnect to update the Ferrum server to search all files", "{q}");
+            assert_eq!(pick["agentMode"]["attach"]["queries"], 0);
+            assert_eq!(pick["agentMode"]["attach"]["fallback"], true);
+        } else {
+            assert_eq!(q["items"][0], "main.rs", "{q}");
+            assert_eq!(q["ids"][0], p(&e.ws.join("src/main.rs")), "{q}");
+            assert!(q["items"].to_string().contains("maintain.rs"), "{q}");
+            assert!(pick["agentMode"]["attach"]["queries"].as_u64().unwrap() >= 2, "{}", pick["agentMode"]["attach"]);
+            let after = state(&e, "after.json");
+            assert!(after["chat"]["attachments"].to_string().contains("main.rs") || after["agent"].to_string().contains("main.rs"), "attached: {}", after["chat"]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the Projects page
+
+fn projects_fixture(e: &Env) -> (PathBuf, PathBuf) {
+    let other = e.root.join("other");
+    let scratch = e.root.join("scratch").join("20261130-a1b2c3");
+    std::fs::create_dir_all(&other).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &other, true).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::set_permissions(e.root.join("scratch"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let day = 86_400_000;
+    let entry = |folder: &str, id: &str, title: &str, age: i64| json!({"folder": folder, "agent": "claude-code", "id": id, "title": title, "created": now_ms() - age, "updated": now_ms() - age, "messages": 2});
+    let ix = json!({"version": 1, "entries": [
+        entry(&p(&e.ws), "11111111-1111-4111-8111-111111111111", "One", 60_000),
+        entry(&p(&e.ws), "22222222-2222-4222-8222-222222222222", "Two", day),
+        entry(&p(&other), "33333333-3333-4333-8333-333333333333", "Three", 3 * day),
+        entry(&p(&scratch), "44444444-4444-4444-8444-444444444444", "Scratch", 120_000),
+        entry("WSL: Ubuntu:/home/u/proj", "55555555-5555-4555-8555-555555555555", "Remote", 2 * day),
+    ], "hidden": [], "cleared": {}, "open": {}});
+    std::fs::create_dir_all(e.root.join("state")).unwrap();
+    std::fs::write(e.root.join("state/chat-history.json"), ix.to_string()).unwrap();
+    (other, scratch)
+}
+
+fn names(st: &Value) -> Vec<String> {
+    st["agentMode"]["projects"]["rows"].as_array().unwrap_or_else(|| panic!("no rows: {}", st["agentMode"]["projects"])).iter().map(|r| r["name"].as_str().unwrap_or("").to_string()).collect()
+}
+
+/// The Projects page: its sources (the index's folders and the recent lists, no scratch
+/// folder), order (pinned first, then last activity), the host tag, "N chats"; Pin, Remove
+/// from list (gone from the page and from the nav's by-project sections, back when used
+/// again), New chat here (the project opens light, the chat page shows an empty chat), and
+/// Add project (Open folder... shows the folder dialog).
+#[test]
+fn the_projects_page_lists_orders_pins_removes_and_starts_chats() {
+    let e = env_claude(true, json!({"turns": []}));
+    let (other, _scratch) = projects_fixture(&e);
+    let ws_name = e.ws.file_name().unwrap().to_string_lossy().into_owned();
+    let pin = json!({"do": "pin", "key": p(&other)});
+    let remove = json!({"do": "remove", "key": "WSL: Ubuntu:/home/u/proj"});
+    let s = format!(
+        "settle\ncmd ferrum.agentMode.showProjects\nsettle\n{}cmd ferrum.agentMode.projectAction {pin}\nsettle\n{}cmd ferrum.agentMode.projectAction {remove}\ncmd ferrum.agentMode.groupBy {{\"by\": \"project\"}}\nsettle\n{}\
+         key down\nkey enter\nsettle\n{}cmd ferrum.agentMode.showProjects\ncmd ferrum.agentMode.projectAction {{\"do\": \"openFolder\"}}\nsettle\n{}",
+        dump(&e, "page.json"),
+        dump(&e, "pinned.json"),
+        dump(&e, "removed.json"),
+        dump(&e, "newchat.json"),
+        dump(&e, "add.json")
+    );
+    let (code, out) = run_local_agent(&e, &s, &[&p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    let page = state(&e, "page.json");
+    assert_eq!(page["agentMode"]["page"], "projects");
+    assert_eq!(names(&page), vec![ws_name.clone(), "proj".to_string(), "other".to_string()], "by last activity, no scratch folder: {}", page["agentMode"]["projects"]);
+    let rows = page["agentMode"]["projects"]["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["chats"], 2);
+    assert_eq!(rows[1]["tag"], "WSL: Ubuntu");
+    assert_eq!(rows[1]["parent"], "/home/u");
+    assert!(rows[0]["rect"].is_array(), "painted: {}", rows[0]);
+    assert_eq!(rows[0]["focused"], true, "the first row has the keyboard");
+    assert!(page["agentMode"]["projects"]["add"].is_array());
+    let pinned = state(&e, "pinned.json");
+    assert_eq!(names(&pinned)[0], "other", "pinned first: {:?}", names(&pinned));
+    assert_eq!(pinned["agentMode"]["projects"]["rows"][0]["pinned"], true);
+    let removed = state(&e, "removed.json");
+    assert_eq!(names(&removed), vec!["other".to_string(), ws_name.clone()], "removed from the list");
+    let sections: Vec<String> = removed["agentMode"]["nav"]["sections"].as_array().unwrap().iter().map(|s| s["title"].as_str().unwrap_or("").to_string()).collect();
+    assert!(!sections.iter().any(|t| t == "proj"), "the nav's section is gone too: {sections:?}");
+    // the chats stay in the index
+    let ix = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap();
+    assert!(ix.contains("55555555-5555-4555-8555-555555555555") && ix.contains("hiddenProjects"), "{ix}");
+    // Down + Enter: a new chat in the second row's project ({ws}), back on the chat page
+    let nc = state(&e, "newchat.json");
+    assert_eq!(nc["agentMode"]["page"], "chat");
+    assert_eq!(nc["agentMode"]["project"]["root"], p(&e.ws), "{}", nc["agentMode"]["project"]);
+    assert_eq!(nc["agent"]["history"]["restored"], Value::Null, "an empty chat");
+    let add = state(&e, "add.json");
+    assert_eq!(add["quickInput"]["mode"], "path", "Add project > Open folder... shows the folder dialog: {}", add["quickInput"]);
+}
+
+/// "New chat here" on a remote project row: the host switch, the folder light there, an
+/// empty chat.
+#[test]
+fn new_chat_here_on_a_remote_project_opens_it_on_its_host() {
+    let e = env_claude(true, json!({"turns": []}));
+    let local = e.root.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    remote_fixture(&e, &local);
+    let rkey = format!("WSL: Ubuntu:{}", e.ws.display());
+    let s = format!(
+        "settle\ncmd ferrum.agentMode.showProjects\nsettle\n{}cmd ferrum.agentMode.projectAction {}\nwait-for 30000 /remote/state == \"connected\"\nwait-for 30000 /agentMode/project/root == \"{}\"\nsettle\n{}",
+        dump(&e, "page.json"),
+        json!({"do": "newChat", "key": rkey}),
+        p(&e.ws),
+        dump(&e, "remote.json")
+    );
+    let (code, out) = run_local_agent(&e, &s, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    let page = state(&e, "page.json");
+    assert!(names(&page).contains(&"ws".to_string()), "{:?}", names(&page));
+    let r = state(&e, "remote.json");
+    assert_eq!(r["agentMode"]["page"], "chat");
+    assert_eq!(r["agentMode"]["project"]["host"], "WSL: Ubuntu");
+    assert_eq!(r["agentMode"]["services"]["finder"], "dormant");
+    assert_eq!(r["agent"]["history"]["restored"], Value::Null, "an empty chat");
+}
+
+// ---------------------------------------------------------------- the scratch host
+
+/// Where the agents are: `local` puts `claude` on the editor's PATH (`bin`), `wsl` on the
+/// distribution user's login PATH (`wslbin`, set by `home/.profile`).
+fn scratch_host_env(local: bool, wsl: bool, extra: Value) -> Env {
+    let mut settings = json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.agent.addedAgents": ["claude-code"]});
+    if let (Some(s), Some(x)) = (settings.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            s.insert(k.clone(), v.clone());
+        }
+    }
+    let e = env_with(false, "generic", json!([]), settings);
+    let script = json!({"turns": [[{"parent": true}, {"pwd": true}, {"text": "scratch reply"}]]});
+    std::fs::create_dir_all(e.root.join("bin")).unwrap();
+    if local {
+        claude_in(&e.root.join("bin"), &script);
+    }
+    let wslbin = e.root.join("wslbin");
+    std::fs::create_dir_all(&wslbin).unwrap();
+    if wsl {
+        claude_in(&wslbin, &script);
+    }
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    std::fs::write(e.root.join("home/.profile"), format!("PATH={}:/usr/bin:/bin\nexport PATH\n", wslbin.display())).unwrap();
+    e
+}
+
+fn scratch_case(e: &Env, name: &str) -> Value {
+    let s = format!(
+        "{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\n{}{SUBMIT}{}{}",
+        dump(e, &format!("{name}-before.json")),
+        turn_done(0),
+        dump(e, &format!("{name}.json"))
+    );
+    let (code, out) = run_local_agent(e, &s, &[], &[("FERRUM_TEST_WSL_DISTROS", "Ubuntu")]);
+    assert_eq!(code, 0, "{name}: {out}");
+    state(e, &format!("{name}.json"))
+}
+
+/// Agents only on this machine, only in WSL,
+/// in both. The default ("auto") picks this machine when an added agent is installed here,
+/// otherwise the WSL distribution where one is; the server makes the scratch folder there
+/// with the scratch-folder rules and the window recognises it from the server's answer.
+#[test]
+fn the_scratch_host_is_this_machine_when_an_agent_is_here_otherwise_wsl() {
+    let root_of = |e: &Env| e.root.join("scratch");
+    // 1. only on this machine
+    let e = scratch_host_env(true, false, json!({}));
+    let a = scratch_case(&e, "local");
+    assert_eq!(a["agentMode"]["scratch"]["host"], "local", "{}", a["agentMode"]["scratch"]);
+    assert_eq!(a["agentMode"]["scratch"]["why"], "local agents");
+    assert_eq!(a["remote"]["host"], "local", "no connection: {}", a["remote"]);
+    let tr = transcript(&a);
+    assert!(tr.contains("scratch reply") && tr.contains(&format!("cwd:{}", root_of(&e).display())), "{tr}");
+    assert!(!tr.contains("parent:ferrum-server"), "{tr}");
+    eprintln!("only local: host {} ({})", a["agentMode"]["scratch"]["host"], a["agentMode"]["scratch"]["why"]);
+    // 2. only in WSL
+    let e = scratch_host_env(false, true, json!({}));
+    let b = scratch_case(&e, "wsl");
+    let before = state(&e, "wsl-before.json");
+    assert_eq!(before["agent"]["availKind"]["claude-code"], "notInstalled", "not on this machine: {}", before["agent"]["availKind"]);
+    assert_eq!(b["agentMode"]["scratch"]["host"], "test+Ubuntu", "{}", b["agentMode"]["scratch"]);
+    assert_eq!(b["agentMode"]["scratch"]["why"], "agents in WSL: Ubuntu");
+    assert_eq!(b["remote"]["state"], "connected");
+    let pr = &b["agentMode"]["project"];
+    assert_eq!(pr["host"], "WSL: Ubuntu", "{pr}");
+    assert_eq!(pr["scratch"], true, "the server says it is a scratch folder: {pr}");
+    assert_eq!(pr["trusted"], false, "{pr}");
+    assert_eq!(pr["agentsTrusted"], true, "{pr}");
+    let folder = pr["root"].as_str().unwrap().to_string();
+    assert!(folder.starts_with(&p(&root_of(&e))), "{folder}");
+    let tr = transcript(&b);
+    assert!(tr.contains("parent:ferrum-server") && tr.contains(&format!("cwd:{folder}")) && tr.contains("scratch reply"), "the agent runs in WSL, in the scratch folder: {tr}");
+    assert_eq!(b["modal"], Value::Null, "no trust prompt: {}", b["modal"]);
+    for k in ["tree", "finder", "git"] {
+        assert_eq!(b["agentMode"]["services"][k], "dormant", "{k}");
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    eprintln!("only WSL: host {} ({})", b["agentMode"]["scratch"]["host"], b["agentMode"]["scratch"]["why"]);
+    // 3. in both: this machine
+    let e = scratch_host_env(true, true, json!({}));
+    let c = scratch_case(&e, "both");
+    assert_eq!(c["agentMode"]["scratch"]["host"], "local", "{}", c["agentMode"]["scratch"]);
+    assert_eq!(c["remote"]["host"], "local");
+    assert!(!transcript(&c).contains("parent:ferrum-server"));
+    eprintln!("both: host {} ({})", c["agentMode"]["scratch"]["host"], c["agentMode"]["scratch"]["why"]);
+}
+
+/// The setting names the host: `ferrum.agentMode.scratchHost: "test+Ubuntu"` sends a chat
+/// without a project to WSL although the agent is also here; `"local"` keeps it here
+/// although only WSL has one (the chat then shows "Not installed" and makes no folder).
+#[test]
+fn the_scratch_host_setting_wins_over_the_automatic_choice() {
+    let e = scratch_host_env(true, true, json!({"ferrum.agentMode.scratchHost": "test+Ubuntu"}));
+    let a = scratch_case(&e, "set-wsl");
+    assert_eq!(a["agentMode"]["scratch"]["host"], "test+Ubuntu", "{}", a["agentMode"]["scratch"]);
+    assert_eq!(a["agentMode"]["scratch"]["why"], "setting");
+    assert!(transcript(&a).contains("parent:ferrum-server"));
+    let e = scratch_host_env(false, true, json!({"ferrum.agentMode.scratchHost": "local"}));
+    let s = format!("{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\n{SUBMIT}wait 1500\nsettle\n{}", dump(&e, "set-local.json"));
+    let (code, out) = run_local_agent(&e, &s, &[], &[("FERRUM_TEST_WSL_DISTROS", "Ubuntu")]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "set-local.json");
+    assert_eq!(b["agentMode"]["scratch"]["host"], "local", "{}", b["agentMode"]["scratch"]);
+    assert_eq!(b["remote"]["host"], "local");
+}
+
+/// A server without `agent-scratch` (an older build) with the setting naming its host: the
+/// message comes back into the input box with the reconnect sentence; nothing is made.
+#[test]
+fn an_old_server_makes_no_scratch_folder_and_says_to_reconnect() {
+    let e = scratch_host_env(false, true, json!({"ferrum.agentMode.scratchHost": "test+Ubuntu"}));
+    let s = format!("{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait 500\n{SUBMIT}wait-for 30000 /remote/state == \"connected\"\nwait 1500\nsettle\n{}", dump(&e, "old.json"));
+    let (code, out) = run_local_agent(&e, &s, &[], &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-scratch")]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "old.json");
+    assert_eq!(a["agentMode"]["scratch"]["held"], Value::Null);
+    assert_eq!(a["workspace"], Value::Null, "no folder: {}", a["agentMode"]["project"]);
+    assert!(a["agent"].to_string().contains("Reconnect to update it"), "{}", a["agent"]["extras"]);
+    assert!(std::fs::read_dir(e.root.join("scratch")).map(|d| d.count() == 0).unwrap_or(true), "nothing made");
+}
