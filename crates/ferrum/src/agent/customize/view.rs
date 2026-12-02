@@ -522,6 +522,15 @@ impl SidebarView for CustomView {
     fn actions(&self) -> Vec<(Icon, &'static str, &'static str)> {
         vec![(Icon::Add, "workbench.mcp.addConfiguration", "Add MCP Server..."), (Icon::Refresh, "agentCustomizations.refresh", "Refresh"), (Icon::Collapse, "agentCustomizations.show", "Show...")]
     }
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // the Connections section's inline actions and switch
+        let (r, i) = self.hits.iter().rev().find_map(|(r, h)| match h {
+            Hit::C(i) if r.contains(pos) => Some((*r, *i)),
+            _ => None,
+        })?;
+        let text = crate::connections::view::tooltip(wb, self.chits.get(i as usize)?)?;
+        Some(crate::tooltip::Target::new(r, text, crate::tooltip::Place::Below))
+    }
     fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
         self.focused = focused;
         if !focused {

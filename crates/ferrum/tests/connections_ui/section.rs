@@ -304,12 +304,14 @@ fn enter_on_a_connection_row_warns_nothing() {
 {}click-at /connections/tree/list/3/rect
 key enter
 wait 100
-{}click-at /connections/tree/list/1/rect
+{}{}wait-for 5000 /connections/tree/selected == \"t:catalogs\"
 key enter
 wait 100
 {}",
         cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json"),
+        // the template row's middle holds its inline actions in this narrow side bar
+        cmd("connections.test.select", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -321,4 +323,181 @@ wait 100
     for st in [&a, &b] {
         assert_eq!(st["notifications"], serde_json::json!([]), "no warning: {}", st["notifications"]);
     }
+}
+
+/// The `list` rows of kind Detail (their texts) of the dump file `name`.
+fn details(e: &Env, name: &str) -> Vec<String> {
+    tree(e, name)["list"].as_array().unwrap().iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn the_selected_environment_shows_what_is_set_and_never_a_value() {
+    let e = env();
+    let unlocked = unlock();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-canary-0123456789")])]);
+    // a key the model does not know: it lands in `Instance.extra` and is never shown
+    let mut j = connections_json(&e);
+    j["instances"][0]["x_note"] = serde_json::json!("sk-canary-extra");
+    write_connections_json(&e, &j);
+    let s = format!(
+        "{SHOWN}{unlocked}{PAINTED}{}{}wait-for 5000 /connections/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
+        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("connections.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        e.root.join("p.json").display(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let today = ferrum_connections::today_utc();
+    let d = details(&e, "a.json");
+    assert_eq!(
+        d,
+        vec![
+            "Base URL: http://127.0.0.1:9/p/catalog/stage".to_string(),
+            "Auth: Basic (public_key, secret_key)".into(),
+            format!("public_key: set \u{b7} 13 characters \u{b7} changed {today}"),
+            format!("secret_key: set \u{b7} 20 characters \u{b7} changed {today}"),
+            "Reads: ask".into(),
+            "Methods: GET, HEAD, POST, PUT, PATCH".into(),
+            "Not tested".into(),
+        ]
+    );
+    // the selected row shows its inline actions
+    let list = tree(&e, "a.json")["list"].as_array().unwrap().clone();
+    let row = list.iter().find(|r| r["key"] == "i:catalogs/catalog/stage").unwrap();
+    let ids: Vec<&str> = row["actions"].as_array().expect("painted").iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["connections.test", "connections.replaceKeys", "connections.showLog", "more"]);
+    for f in ["a.json", "p.json"] {
+        let text = std::fs::read_to_string(e.root.join(f)).unwrap();
+        // "sk-canary": the agent inventory may hold the word "canary" on its own
+        assert!(!text.contains("sk-canary"), "{f} holds a value");
+    }
+    let painted = std::fs::read_to_string(e.root.join("p.json")).unwrap();
+    assert!(painted.contains("public_key: set"), "the details were painted");
+}
+
+#[test]
+fn delete_asks_and_names_what_is_deleted() {
+    let e = env();
+    seed_catalogs(&e, "http://127.0.0.1:9");
+    let s = format!("{REFRESH}{}{}", cmd("connections.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    let m = &st["modal"];
+    assert_eq!(m["message"], "Delete catalogs?");
+    assert_eq!(m["detail"], "The template, its 150 instances and their keys are deleted. This cannot be undone.");
+    assert_eq!(m["buttons"], serde_json::json!(["Delete", "Cancel"]));
+    assert_eq!(m["default"], "Cancel");
+    assert_eq!(m["irreversible"], serde_json::json!(["Delete"]));
+    assert_eq!(st["connections"]["counts"]["templates"], 1, "nothing is deleted before the answer");
+}
+
+#[test]
+fn a_confirmed_delete_removes_the_template_and_its_keys() {
+    let e = env();
+    let unlocked = unlock();
+    seed_one_project(&e);
+    let s = format!(
+        "{REFRESH}{unlocked}{}wait-for 15000 /connections/counts/templates == 0\n{}",
+        cmd("connections.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let c = &state(&e, "a.json")["connections"];
+    assert_eq!(c["counts"]["instances"], 0);
+    let j = connections_json(&e);
+    assert!(j["instances"].as_array().is_none_or(|a| a.is_empty()), "{j}");
+    assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
+}
+
+#[test]
+fn remove_keys_keeps_the_instance_and_shows_no_keys() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    // asked first
+    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("connections.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage"})), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    // confirmed, on a locked vault: the vault prompt comes, then the keys go
+    let s = format!(
+        "{SHOWN}{}{}wait-for 15000 /connections/counts/noKeys == 1\n{}{}",
+        cmd("connections.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage", "confirmed": true})),
+        answer_unlock(),
+        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["message"], "Remove the keys of catalogs/catalog/stage?");
+    assert_eq!(a["modal"]["default"], "Cancel");
+    let b = state(&e, "b.json");
+    assert_eq!(b["connections"]["counts"]["instances"], 1, "the instance stays");
+    let list = b["connections"]["tree"]["list"].as_array().unwrap();
+    let row = list.iter().find(|r| r["key"] == "i:catalogs/catalog/stage").expect("the environment row");
+    assert_eq!((row["text"].as_str(), row["state"].as_str()), (Some("no keys"), Some("nokeys")));
+    let j = connections_json(&e);
+    assert_eq!(j["instances"].as_array().unwrap().len(), 1);
+    assert!(j["instances"][0]["fields_set"].as_object().is_none_or(|m| m.is_empty()), "{j}");
+    assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
+}
+
+#[test]
+fn copy_reference_copies_the_name() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{REFRESH}{}cmd workbench.action.files.newUntitledFile\ncmd editor.action.clipboardPasteAction\nsettle\n{}",
+        cmd("connections.copyReference", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    let texts: Vec<&str> = st["docs"].as_array().unwrap().iter().filter(|d| d["path"].is_null()).filter_map(|d| d["text"].as_str()).collect();
+    assert_eq!(texts, ["catalogs/catalog/stage"], "{}", st["docs"]);
+}
+
+#[test]
+fn rename_refuses_a_reserved_name() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{REFRESH}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext ferrum\nkey enter\nwait 300\n{}",
+        cmd("connections.rename", serde_json::json!({"key": "t:catalogs"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    assert_eq!(st["notifications"], serde_json::json!(["the name 'ferrum' is reserved"]));
+    assert_eq!(connections_json(&e)["templates"][0]["name"], "catalogs", "the template keeps its name");
+}
+
+#[test]
+fn the_context_menu_of_each_kind() {
+    let e = env();
+    let unlocked = unlock();
+    seed_one_project(&e);
+    // bottom up: a right click selects its row, and the details shift the rows below it
+    let s = format!(
+        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /connections/tree/list/3/rect\n{}key escape\nsettle\nrclick-at /connections/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /connections/tree/list/1/rect\n{}",
+        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        dump(&e, "e.json"),
+        dump(&e, "p.json"),
+        dump(&e, "t.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let menu = |n: &str| state(&e, n)["contextMenu"].clone();
+    assert_eq!(tree(&e, "e.json")["selected"], "i:catalogs/catalog/stage");
+    assert_eq!(menu("e.json"), serde_json::json!(["Edit...", "Replace Keys...", "Remove Keys", "Delete", "Copy Reference", "Show Log", "Clear Log", "Test"]));
+    assert_eq!(tree(&e, "p.json")["selected"], "p:catalogs/catalog");
+    assert_eq!(menu("p.json"), serde_json::json!(["Edit...", "Rename...", "Replace Keys...", "Remove Keys", "Delete", "Test"]));
+    assert_eq!(tree(&e, "t.json")["selected"], "t:catalogs");
+    assert_eq!(
+        menu("t.json"),
+        serde_json::json!(["Edit...", "Rename...", "Duplicate Template...", "Replace Keys...", "Remove Keys", "Delete", "Show Log", "Clear Log", "Open API Notes", "Test"])
+    );
 }

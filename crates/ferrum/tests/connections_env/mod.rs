@@ -185,3 +185,32 @@ pub fn unlock() -> String {
         format!("cmd connections.unlock\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\nwait-for 15000 /connections/vault/state == \"open\"\n")
     }
 }
+
+/// The ids of the secrets in the vault [`seed`] wrote (opened with the library).
+pub fn vault_ids(e: &Env) -> Vec<String> {
+    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let vault = open_or_create_vault(e, &dir);
+    vault.ids().map(|i| i.as_str().to_string()).collect()
+}
+
+/// `connections.json` as JSON.
+pub fn connections_json(e: &Env) -> Value {
+    let t = std::fs::read_to_string(conn_dir(e).join("connections.json")).expect("connections.json");
+    serde_json::from_str(&t).expect("connections.json is JSON")
+}
+
+/// Rewrite `connections.json` (after [`seed`]: keys the model does not know land in the
+/// `extra` maps).
+pub fn write_connections_json(e: &Env, v: &Value) {
+    std::fs::write(conn_dir(e).join("connections.json"), serde_json::to_vec_pretty(v).unwrap()).expect("connections.json");
+}
+
+/// The script lines that answer the vault prompt an action opened (nothing on Windows:
+/// the key store opens the vault).
+pub fn answer_unlock() -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        format!("wait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\n")
+    }
+}

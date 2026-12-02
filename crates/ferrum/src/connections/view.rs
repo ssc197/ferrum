@@ -14,6 +14,8 @@ use crate::menu::MenuEntry;
 use crate::view_kit;
 use crate::workbench::Workbench;
 use ferrum_connections::filter::Filter;
+use ferrum_connections::model::{Auth, Instance, Reads, Reference, Template};
+use ferrum_connections::service::Snapshot;
 use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene};
 use serde_json::{Value, json};
 
@@ -97,14 +99,230 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// The lines under the selected row.
-pub fn details(_wb: &Workbench, _key: &str) -> Vec<String> {
-    Vec::new()
+/// The lines under the selected row: names, lengths, dates and rules; never a value (nor
+/// anything of `Instance.extra`, which is not the model's to show).
+pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
+    let Some(snap) = wb.agent.custom.connections.snap.as_deref() else { return Vec::new() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut out = if let Some(name) = key.strip_prefix("t:") {
+        template_details(snap, name)
+    } else if let Some(rest) = key.strip_prefix("p:") {
+        project_details(snap, rest)
+    } else if let Some(r) = key.strip_prefix("i:").and_then(|r| Reference::parse(r).ok()) {
+        environment_details(snap, &r, now)
+    } else {
+        return Vec::new();
+    };
+    out.extend(super::log::tail(wb, key));
+    out
 }
 
-/// The context menu of a row; empty: no menu.
-pub fn context_menu(_wb: &Workbench, _key: &str) -> Vec<MenuEntry> {
-    Vec::new()
+/// `Basic (public_key, secret_key)`.
+fn auth_line(t: &Template) -> String {
+    let scheme = match &t.auth {
+        Auth::Bearer { .. } => "Bearer",
+        Auth::Basic { .. } => "Basic",
+        Auth::Header { .. } => "Header",
+        Auth::Query { .. } => "Query parameter",
+        Auth::None => return "Auth: None".into(),
+    };
+    format!("Auth: {scheme} ({})", t.auth_fields().join(", "))
+}
+
+fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
+    let Some(t) = snap.connections.template(name) else { return Vec::new() };
+    let envs: Vec<String> = t.environments.iter().map(|e| if e.protected { format!("{} (protected)", e.name) } else { e.name.clone() }).collect();
+    let l = &t.limits;
+    let mut out = vec![
+        format!("Base URL: {}", t.base_url),
+        auth_line(t),
+        format!("Environments: {}", envs.join(", ")),
+        format!("Limits: {} per second \u{b7} {} at a time \u{b7} {} s timeout", l.per_second, l.concurrent, l.timeout_secs),
+        match &t.test {
+            Some(r) => format!("Test request: {} {} (expects {})", r.method, r.path, r.expect),
+            None => "No test request".into(),
+        },
+    ];
+    if let Some(first) = t.notes.lines().map(str::trim).find(|l| !l.is_empty()) {
+        out.push(format!("Notes: {first}"));
+    }
+    out
+}
+
+/// `<template>/<project>`: each environment and which of its keys are set.
+fn project_details(snap: &Snapshot, key: &str) -> Vec<String> {
+    let Some((name, project)) = key.split_once('/') else { return Vec::new() };
+    let Some(t) = snap.connections.template(name) else { return Vec::new() };
+    let secrets = t.secret_fields();
+    t.environments
+        .iter()
+        .map(|e| {
+            let inst = snap.connections.instances_of(name).find(|i| i.project.as_deref() == Some(project) && i.environment == e.name);
+            let Some(i) = inst else { return format!("{}: no keys", e.name) };
+            let fields: Vec<String> = secrets.iter().map(|f| format!("{f} {}", if i.fields_set.contains_key(*f) { "set" } else { "not set" })).collect();
+            if fields.is_empty() { format!("{}: no keys needed", e.name) } else { format!("{}: {}", e.name, fields.join(" \u{b7} ")) }
+        })
+        .collect()
+}
+
+fn environment_details(snap: &Snapshot, r: &Reference, now: u64) -> Vec<String> {
+    let Some(t) = snap.connections.template(&r.template) else { return Vec::new() };
+    let Some(env) = t.environment(&r.environment) else { return Vec::new() };
+    let fresh;
+    let inst = match snap.connections.instance(r) {
+        Some(i) => i,
+        None => {
+            fresh = Instance::new(r);
+            &fresh
+        }
+    };
+    let mut out = vec![
+        match t.effective_base_url(inst) {
+            Ok(u) => format!("Base URL: {u}"),
+            Err(e) => format!("Base URL: not valid ({e})"),
+        },
+        auth_line(t),
+    ];
+    let plain = t.plain_fields();
+    for f in t.auth_fields() {
+        out.push(if plain.contains(&f) {
+            match inst.plain.get(f) {
+                Some(v) => format!("{f}: {v}"),
+                None => format!("{f}: not set"),
+            }
+        } else {
+            match inst.fields_set.get(f) {
+                Some(i) => format!("{f}: set \u{b7} {} characters \u{b7} changed {}", i.len, i.changed),
+                None => format!("{f}: not set"),
+            }
+        });
+    }
+    for v in &t.vars {
+        out.push(match inst.vars.get(v) {
+            Some(x) => format!("{v}: {x} (not secret)"),
+            None => format!("{v}: not set"),
+        });
+    }
+    out.push(format!("Reads: {}", if env.reads == Reads::Allow { "allow" } else { "ask" }));
+    if env.protected {
+        out.push("Protected environment".into());
+    }
+    out.push(format!("Methods: {}", t.methods.join(", ")));
+    out.push(match &inst.last_test {
+        Some(l) => {
+            let mut parts: Vec<String> = Vec::new();
+            match (l.status, &l.error) {
+                (Some(s), _) => parts.push(s.to_string()),
+                (None, Some(e)) => parts.push(e.clone()),
+                (None, None) => parts.push(if l.ok { "passed" } else { "failed" }.into()),
+            }
+            if let Some(ms) = l.ms.filter(|_| l.status.is_some()) {
+                parts.push(format!("{ms} ms"));
+            }
+            let ago = super::tree::ago(now, &l.at);
+            if !ago.is_empty() {
+                parts.push(ago);
+            }
+            format!("Last test: {}", parts.join(" \u{b7} "))
+        }
+        None => "Not tested".into(),
+    });
+    if snap.previous.contains(&r.to_string()) {
+        out.push("Previous keys are kept".into());
+    }
+    out
+}
+
+/// A row's inline actions, left to right: (action, command, tooltip). The template's ON /
+/// OFF switch sits before its More (it is not an action of this list).
+pub fn row_actions(kind: CKind) -> &'static [(CAct, &'static str, &'static str)] {
+    match kind {
+        CKind::Template => &[
+            (CAct::AddInstance, "connections.addInstance", "Add Instance..."),
+            (CAct::ImportKeys, "connections.importKeys", "Import Keys..."),
+            (CAct::Test, "connections.test", "Test All"),
+            (CAct::More, "", "More Actions..."),
+        ],
+        CKind::Project => &[(CAct::Test, "connections.test", "Test"), (CAct::ReplaceKeys, "connections.replaceKeys", "Replace Keys..."), (CAct::More, "", "More Actions...")],
+        CKind::Environment => &[
+            (CAct::Test, "connections.test", "Test"),
+            (CAct::ReplaceKeys, "connections.replaceKeys", "Replace Keys..."),
+            (CAct::ShowLog, "connections.showLog", "Show Log"),
+            (CAct::More, "", "More Actions..."),
+        ],
+        _ => &[],
+    }
+}
+
+/// The tooltip of a hit of the section (inline actions, the switch).
+pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
+    match h {
+        CHit::Act(k, a) => {
+            let kind = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.kind;
+            row_actions(kind).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| t.to_string())
+        }
+        CHit::Switch(k) => {
+            let on = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.on?;
+            Some(if on { "On for this folder" } else { "Off for this folder" }.into())
+        }
+        CHit::HeaderAct(cmd) => Some(
+            match *cmd {
+                "connections.addTemplate" => "Add Connection Template...",
+                "connections.refresh" => "Refresh",
+                _ => "More Actions...",
+            }
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
+/// The context menu's entries of a row kind: (label, command). `previous`: the row has
+/// previous keys to restore or forget.
+pub fn menu_items(kind: CKind, previous: bool) -> Vec<(&'static str, &'static str)> {
+    let (template, project, env) = (kind == CKind::Template, kind == CKind::Project, kind == CKind::Environment);
+    if !(template || project || env) {
+        return Vec::new();
+    }
+    let mut v = vec![("Edit...", "connections.edit")];
+    if template || project {
+        v.push(("Rename...", "connections.rename"));
+    }
+    if template {
+        v.push(("Duplicate Template...", "connections.duplicateTemplate"));
+    }
+    v.push(("", ""));
+    v.push(("Replace Keys...", "connections.replaceKeys"));
+    if previous {
+        v.push(("Restore Previous Keys", "connections.restorePrevious"));
+        v.push(("Forget Previous Keys", "connections.forgetPrevious"));
+    }
+    v.push(("Remove Keys", "connections.removeKeys"));
+    v.push(("Delete", "connections.delete"));
+    v.push(("", ""));
+    if env {
+        v.push(("Copy Reference", "connections.copyReference"));
+    }
+    if template || env {
+        v.push(("Show Log", "connections.showLog"));
+        v.push(("Clear Log", "connections.clearLog"));
+    }
+    if template {
+        v.push(("Open API Notes", "connections.openNotes"));
+    }
+    v.push(("Test", "connections.test"));
+    v
+}
+
+/// The context menu of a row (empty for a row without one); every entry runs its command
+/// with `{"key": <row key>}`.
+pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
+    let Some(kind) = wb.agent.custom.connections.tree.cached().iter().find(|r| r.key == key).map(|r| r.kind) else { return Vec::new() };
+    let previous = wb.agent.custom.connections.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
+    menu_items(kind, previous)
+        .into_iter()
+        .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
+        .collect()
 }
 
 /// The cached row `i` (of the last [`prepare`]).
@@ -126,6 +344,7 @@ pub fn painted(i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
             CHit::HeaderAct(cmd) => Some((*cmd, *r)),
             CHit::Act(_, CAct::More) => Some(("more", *r)),
             CHit::Act(_, a) => Some((a.command(), *r)),
+            CHit::Switch(_) => Some(("switch", *r)),
             _ => None,
         })
         .collect();
@@ -136,6 +355,48 @@ pub fn painted(i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
 /// The rows the frame painted (for the dump).
 pub fn set_painted(wb: &mut Workbench, rows: Vec<PaintedRow>) {
     super::st(wb).tree.painted = rows;
+}
+
+/// An inline action's glyph in `r`.
+fn act_glyph(sc: &mut Scene, act: CAct, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let p = |x: f32, y: f32| Point::new(cx + x * s, cy + y * s);
+    let lw = (s / 14.0).clamp(1.0, 2.0);
+    match act {
+        CAct::AddInstance => icons::draw(sc, Icon::Add, r, c),
+        CAct::ImportKeys => {
+            // an arrow down into a tray
+            sc.line(p(0.0, -0.4), p(0.0, 0.12), lw, c);
+            sc.line(p(-0.18, -0.06), p(0.0, 0.12), lw, c);
+            sc.line(p(0.18, -0.06), p(0.0, 0.12), lw, c);
+            sc.line(p(-0.36, 0.1), p(-0.36, 0.36), lw, c);
+            sc.line(p(-0.36, 0.36), p(0.36, 0.36), lw, c);
+            sc.line(p(0.36, 0.36), p(0.36, 0.1), lw, c);
+        }
+        CAct::Test => {
+            // play
+            sc.line(p(-0.2, -0.3), p(-0.2, 0.3), lw, c);
+            sc.line(p(-0.2, -0.3), p(0.3, 0.0), lw, c);
+            sc.line(p(-0.2, 0.3), p(0.3, 0.0), lw, c);
+        }
+        CAct::ReplaceKeys => {
+            // a key: a ring and a bit
+            let d = s * 0.32;
+            let o = p(-0.2, 0.0);
+            sc.border(Rect::new(o.x - d * 0.5, o.y - d * 0.5, d, d), lw, d * 0.5, c);
+            sc.line(p(-0.04, 0.0), p(0.38, 0.0), lw, c);
+            sc.line(p(0.24, 0.0), p(0.24, 0.16), lw, c);
+            sc.line(p(0.36, 0.0), p(0.36, 0.14), lw, c);
+        }
+        CAct::ShowLog => {
+            // lines of text
+            for y in [-0.26, -0.08, 0.1, 0.28] {
+                sc.line(p(-0.32, y), p(if y > 0.2 { 0.1 } else { 0.32 }, y), lw, c);
+            }
+        }
+        CAct::More => icons::draw(sc, Icon::Ellipsis, r, c),
+    }
 }
 
 /// Ellipsized text drawn inside `max_w` (clipped there too); returns its width.
@@ -264,6 +525,27 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             }
             mark(scene, cx, wb, Rect::new(x0 + isz, yy + (row_h - isz) * 0.5, isz, isz), r.state);
             let mut right = rr.right() - m.px(8.0);
+            if hovered || selected {
+                // right to left: More, the template's switch, then the others
+                let (hit_w, icon_w) = (m.px(22.0), m.px(20.0));
+                for (act, _, _) in row_actions(r.kind).iter().rev() {
+                    let hb = Rect::new(right - hit_w, yy + (row_h - hit_w) * 0.5, hit_w, hit_w);
+                    let b = Rect::new(hb.x + (hit_w - icon_w) * 0.5, hb.y + (hit_w - icon_w) * 0.5, icon_w, icon_w);
+                    let hit = CHit::Act(key.clone(), *act);
+                    view_kit::icon_button(scene, th, b, hover == Some(&hit), |sc, rc, c| act_glyph(sc, *act, rc, c));
+                    hits.push((hb, hit));
+                    right -= hit_w + m.px(2.0);
+                    if *act == CAct::More
+                        && let Some(on) = r.on
+                    {
+                        let sw = Rect::new(right - m.px(32.0), yy + (row_h - m.px(18.0)) * 0.5, m.px(32.0), m.px(18.0));
+                        view_kit::paint_switch(scene, th, &m, sw, on);
+                        hits.push((sw.inset(-m.px(2.0)), CHit::Switch(key.clone())));
+                        right = sw.x - m.px(4.0);
+                    }
+                }
+                right -= m.px(4.0);
+            }
             if let Some(c) = r.count {
                 right -= count(scene, cx, wb, c, right, yy, row_h, false) + m.px(8.0);
             }
