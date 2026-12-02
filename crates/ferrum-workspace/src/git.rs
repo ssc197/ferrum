@@ -640,11 +640,16 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process:
 
 /// The one place git is spawned. See the module docs for the security model.
 fn exec(cwd: &Path, args: &[OsString], mode: Mode) -> Result<Vec<u8>, String> {
+    exec_output(cwd, args, mode).map(|o| o.stdout)
+}
+
+/// [`exec`], returning stdout and stderr of a successful run.
+fn exec_output(cwd: &Path, args: &[OsString], mode: Mode) -> Result<std::process::Output, String> {
     let sub = args.first().and_then(|a| a.to_str()).unwrap_or("");
     let extra = if !mode.trusted && FILTERING.contains(&sub) { neutralizers(cwd) } else { Vec::new() };
     let out = run_with_timeout(base_command(cwd, &extra, mode, args)?, mode.timeout())?;
     if out.status.success() {
-        Ok(out.stdout)
+        Ok(out)
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() { format!("git exited with {}", out.status) } else { err })
@@ -657,6 +662,11 @@ fn exec(cwd: &Path, args: &[OsString], mode: Mode) -> Result<Vec<u8>, String> {
 /// lazily. `OsString` arguments: a worktree path need not be UTF-8.
 pub(crate) fn exec_no_hooks(cwd: &Path, args: &[OsString]) -> Result<Vec<u8>, String> {
     exec(cwd, args, Mode { trusted: false, user_op: true, net: false })
+}
+
+/// [`exec_no_hooks`], returning stderr too (`git worktree prune --verbose` reports there).
+pub(crate) fn exec_no_hooks_output(cwd: &Path, args: &[OsString]) -> Result<std::process::Output, String> {
+    exec_output(cwd, args, Mode { trusted: false, user_op: true, net: false })
 }
 
 /// `-c` overrides that stop repository-local (hostile) config from running

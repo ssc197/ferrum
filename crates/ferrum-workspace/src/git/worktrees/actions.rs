@@ -1,5 +1,5 @@
-//! The destructive worktree actions: remove one worktree, and clean up the
-//! Safe ones. Each re-lists and re-classifies the row first and refuses it unless it is still
+//! The destructive worktree actions: remove one worktree, clean up the Safe
+//! ones, delete a worktree's build caches, prune stale records and unlock stale locks. Each re-lists and re-classifies the row first and refuses it unless it is still
 //! what the user saw; a check that cannot be completed refuses. Git runs with hooks off, also
 //! in a trusted workspace ([`crate::git::exec_no_hooks`]). Blocking: run on a worker.
 
@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::disk_usage::{self, Budget};
+use crate::disk_usage::{self, Budget, Limits};
 
 use super::{Badge, Context, ListEntry, Row};
 
@@ -193,9 +193,9 @@ thread_local! {
     static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Test seam: run `f` with `hook` called by [`remove`] (on this thread) after its re-check and
-/// before it lists the worktrees again and removes the folder, to simulate a change made in
-/// that window. Not for production use.
+/// Test seam: run `f` with `hook` called by [`remove`] and [`delete_caches`] (on this thread)
+/// after their re-check and before they list the worktrees again and delete anything, to
+/// simulate a change made in that window. Not for production use.
 #[doc(hidden)]
 pub fn with_before_remove<R>(hook: impl FnMut() + 'static, f: impl FnOnce() -> R) -> R {
     let prev = BEFORE_REMOVE.with(|h| h.replace(Some(Box::new(hook))));
@@ -239,4 +239,94 @@ pub fn clean_safe(
             (w.path.clone(), r)
         })
         .collect()
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+/// Delete Build Cache. [`recheck`] (so a protected row, one containing another worktree, a
+/// Missing and an In use row are refused, F5 / F7), then [`disk_usage::delete_dir_inside`] for
+/// each of [`super::cache_dirs`] listed now, at action time (stricter than "the caches the user
+/// decision B). Right before each deletion the worktrees are listed again; a cache that holds
+/// another listed worktree, or lies inside one, is skipped. A failed listing skips the cache.
+///
+/// Budget: the caller's request budget is used; one already exhausted (spent on sizing) is
+/// replaced by a fresh `Budget::new(Limits::default())` for these deletions, else every cache
+/// would be refused as "could not be checked completely".
+///
+/// Returns the bytes freed (a lower bound, see `delete_dir_inside`) and the skipped caches
+/// with their reasons (full path, reason). Blocking: runs git and walks the caches.
+pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budget) -> Result<(u64, Vec<(PathBuf, String)>), String> {
+    let row = recheck(repo, cx, want)?;
+    let rels = super::cache_dirs(&row.path, cx.trusted)?;
+    run_before_remove();
+    let mut fresh;
+    let budget = if budget.exhausted() {
+        fresh = Budget::new(Limits::default());
+        &mut fresh
+    } else {
+        budget
+    };
+    let mut freed = 0u64;
+    let mut skipped = Vec::new();
+    for rel in rels {
+        let abs = rel.split('/').fold(row.path.clone(), |p, c| p.join(c));
+        let nested = match super::list(repo) {
+            Ok(now) => now.iter().any(|e| {
+                !same_path(&e.path, &row.path) && (within(&e.path, &abs) || (within(&abs, &e.path) && within(&e.path, &row.path)))
+            }),
+            Err(e) => {
+                skipped.push((abs, format!("'{rel}' could not be checked: {e}")));
+                continue;
+            }
+        };
+        if nested {
+            skipped.push((abs, format!("'{rel}' holds another worktree, left alone")));
+            continue;
+        }
+        match disk_usage::delete_dir_inside(&row.path, &rel, budget) {
+            Ok(n) => freed += n,
+            Err(e) => skipped.push((abs, e)),
+        }
+    }
+    Ok((freed, skipped))
+}
+
+/// Prune Stale Entries: `git worktree prune --verbose` (hooks off). git keeps locked records.
+/// Returns the names git reports (the admin directory names, `worktrees/<name>`). Blocking.
+pub fn prune(repo: &Path) -> Result<Vec<String>, String> {
+    let out = crate::git::exec_no_hooks_output(repo, &[os("worktree"), os("prune"), os("--verbose")])?;
+    // `LC_ALL=C`: "Removing worktrees/<name>: <reason>", on stderr (stdout read too).
+    let text = [String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)].concat();
+    Ok(text
+        .lines()
+        .filter_map(|l| l.strip_prefix("Removing worktrees/"))
+        .filter_map(|l| l.split_once(": ").map(|(n, _)| n.to_string()))
+        .collect())
+}
+
+/// Unlock: the lock is read again from a fresh listing. A pid named in the reason that is
+/// alive refuses; no pid, or a pid whose liveness is unknown, refuses unless `allow_unknown`
+/// (the user confirmed that Ferrum cannot tell); then `git worktree unlock -- <path>` (hooks
+/// off). A path that is not listed or not locked is refused. Unlocking deletes nothing, so the
+/// protection rule (`cx`) does not apply. Blocking: runs git.
+pub fn unlock(repo: &Path, _cx: &Context, path: &Path, allow_unknown: bool) -> Result<(), String> {
+    let all = super::list(repo)?;
+    let Some(e) = all.iter().find(|e| same_path(&e.path, path)) else {
+        return Err(format!("'{}' is not a worktree of this repository.", path.display()));
+    };
+    let name = folder_name(&e.path);
+    let Some(reason) = e.locked.as_deref() else {
+        return Err(format!("'{name}' is not locked."));
+    };
+    let pid = super::lock_pid(reason);
+    match (pid, pid.and_then(ferrum_platform::process::pid_alive)) {
+        (Some(p), Some(true)) => return Err(format!("The lock on '{name}' is held by a running process (pid {p}).")),
+        (Some(_), Some(false)) => {}
+        _ if allow_unknown => {}
+        _ => return Err(format!("Ferrum cannot tell whether a program still uses '{name}'.")),
+    }
+    crate::git::exec_no_hooks(repo, &[os("worktree"), os("unlock"), os("--"), e.path.clone().into_os_string()])?;
+    Ok(())
 }
