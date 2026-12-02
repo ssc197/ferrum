@@ -122,6 +122,8 @@ fn main() {
     }
     // Fixes whether the test-only component list override is honoured (scripted test mode only).
     ferrum::components::init(script.is_some());
+    // Before `ferrum_gfx::run` and `script::run`: a loader set after the first font load has no effect.
+    ferrum::components::font::install_loader();
     applog::init(true);
     log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
     if headless {

@@ -20,4 +20,6 @@ done
 echo "== ferrum-gfx without the bundled symbols font =="
 run cargo clippy -p ferrum-gfx --no-default-features --features gpu --all-targets -- -D warnings
 run cargo test -p ferrum-gfx --no-default-features --features gpu --lib
+echo "== the symbols font as a component =="
+run cargo test -p ferrum --no-default-features --features gpu --test components_font
 echo "all feature builds OK"

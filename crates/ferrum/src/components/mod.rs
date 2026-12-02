@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod font;
+
 // `MANIFEST_TSV` and `BUILD_IDS`, written by `build.rs` (`embed_manifest`).
 include!(concat!(env!("OUT_DIR"), "/components_manifest.rs"));
 
@@ -210,6 +212,8 @@ struct Removals {
 pub struct State {
     jobs: Vec<Active>,
     removals: Option<Removals>,
+    /// The font bytes being read for the live add (a short-lived thread answers once).
+    font: Option<Receiver<Option<Vec<u8>>>>,
     pub last_error: Option<(String, String)>,
 }
 
@@ -324,10 +328,10 @@ fn refresh_status(wb: &mut Workbench) {
 
 /// Drain the download and removal channels. Returns whether something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    if wb.components.jobs.is_empty() && wb.components.removals.is_none() {
+    if wb.components.jobs.is_empty() && wb.components.removals.is_none() && wb.components.font.is_none() {
         return false;
     }
-    let mut changed = false;
+    let mut changed = drain_font(wb, cx);
     let ids: Vec<String> = wb.components.jobs.iter().map(|j| j.id.clone()).collect();
     for id in ids {
         let Some(i) = wb.components.jobs.iter().position(|j| j.id == id) else { continue };
@@ -364,11 +368,40 @@ fn failed(wb: &mut Workbench, id: &str, error: &FetchError) {
 }
 
 /// What the finished download was for. The tasks that need it replace these arms.
-fn then(_wb: &mut Workbench, _cx: &mut Cx, after: After, id: &str) {
+fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
     match after {
         After::Nothing => {}
-        After::ResumeRemote | After::AddSymbolsFont | After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
+        After::AddSymbolsFont => {
+            if wb.components.font.is_none() && cx.text().symbols_source() == "none" {
+                wb.components.font = font::spawn_live_read(wb.waker.clone());
+            }
+        }
+        After::ResumeRemote | After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
     }
+}
+
+/// The font bytes of the live add, read and verified off the UI thread. Only the text system is
+/// touched here.
+fn drain_font(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let Some(rx) = wb.components.font.as_ref() else { return false };
+    let answer = match rx.try_recv() {
+        Ok(a) => a,
+        Err(crossbeam_channel::TryRecvError::Empty) => return false,
+        Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+    };
+    wb.components.font = None;
+    match answer {
+        Some(bytes) => {
+            if cx.text().add_symbols_font(bytes) {
+                log::info!("component symbols-font added");
+            } else {
+                log::warn!("symbols-font: the text system did not accept the font");
+            }
+        }
+        None => log::warn!("symbols-font: no verified copy to add"),
+    }
+    cx.request_redraw();
+    true
 }
 
 fn drain_removals(wb: &mut Workbench) -> bool {
