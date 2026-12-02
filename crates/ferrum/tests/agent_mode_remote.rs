@@ -49,13 +49,6 @@ fn env_claude(trusted: bool, script: Value) -> Env {
     e
 }
 
-/// Threads of the server process (`/proc/<pid>/task/*/comm`).
-fn server_threads(pid: u64) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.flatten().filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok()).map(|s| s.trim().to_string()).collect()).unwrap_or_default();
-    v.sort();
-    v
-}
-
 /// `--agent --remote test+direct:Ubuntu <ws>`: the chat works and the agent runs on the
 /// host; neither the window nor the server starts a tree, finder or git service; a turn's
 /// Review lists its files; a dropped link shows the unavailable state with the host's name.
@@ -83,9 +76,8 @@ fn a_remote_project_in_agent_mode_runs_the_agent_there_with_dormant_services_on_
     let files = a["agent"]["review"].to_string();
     assert!(files.contains("notes.md"), "Review lists the turn's file: {}", a["agent"]["review"]);
     // the server started no service of the folder (its threads by name)
-    let pid = a["remote"]["serverPid"].as_u64().expect("server pid");
-    let threads = server_threads(pid);
-    assert!(!threads.is_empty(), "the server runs");
+    let threads: Vec<String> = a["remote"]["serverThreads"].as_array().unwrap_or_else(|| panic!("{}", a["remote"])).iter().filter_map(|t| t.as_str().map(String::from)).collect();
+    assert!(threads.iter().any(|t| t.starts_with("ferrum-agent")) || threads.len() > 2, "the server runs: {threads:?}");
     for bad in ["ferrum-finder", "ferrum-git", "ferrum-tree-loa", "ferrum-search"] {
         assert!(!threads.iter().any(|t| t.starts_with(bad)), "no {bad}* thread on the server: {threads:?}");
     }
@@ -259,17 +251,24 @@ fn names(st: &Value) -> Vec<String> {
 fn the_projects_page_lists_orders_pins_removes_and_starts_chats() {
     let e = env_claude(true, json!({"turns": []}));
     let (other, _scratch) = projects_fixture(&e);
+    let added = e.root.join("added");
+    std::fs::create_dir_all(&added).unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &added, true).unwrap();
     let ws_name = e.ws.file_name().unwrap().to_string_lossy().into_owned();
     let pin = json!({"do": "pin", "key": p(&other)});
     let remove = json!({"do": "remove", "key": "WSL: Ubuntu:/home/u/proj"});
     let s = format!(
         "settle\ncmd ferrum.agentMode.showProjects\nsettle\n{}cmd ferrum.agentMode.projectAction {pin}\nsettle\n{}cmd ferrum.agentMode.projectAction {remove}\ncmd ferrum.agentMode.groupBy {{\"by\": \"project\"}}\nsettle\n{}\
-         key down\nkey enter\nsettle\n{}cmd ferrum.agentMode.showProjects\ncmd ferrum.agentMode.projectAction {{\"do\": \"openFolder\"}}\nsettle\n{}",
+         key down\nkey enter\nsettle\n{}cmd ferrum.agentMode.showProjects\ncmd ferrum.agentMode.projectAction {{\"do\": \"openFolder\"}}\nsettle\n{}\
+         dialog pick {}\nwait-for 15000 /agentMode/project/root == \"{}\"\ncmd ferrum.agentMode.showProjects\nsettle\n{}",
         dump(&e, "page.json"),
         dump(&e, "pinned.json"),
         dump(&e, "removed.json"),
         dump(&e, "newchat.json"),
-        dump(&e, "add.json")
+        dump(&e, "add.json"),
+        p(&added),
+        p(&added),
+        dump(&e, "added.json")
     );
     let (code, out) = run_local_agent(&e, &s, &[&p(&e.ws)], &[]);
     assert_eq!(code, 0, "{out}");
@@ -299,7 +298,13 @@ fn the_projects_page_lists_orders_pins_removes_and_starts_chats() {
     assert_eq!(nc["agentMode"]["project"]["root"], p(&e.ws), "{}", nc["agentMode"]["project"]);
     assert_eq!(nc["agent"]["history"]["restored"], Value::Null, "an empty chat");
     let add = state(&e, "add.json");
-    assert_eq!(add["quickInput"]["mode"], "path", "Add project > Open folder... shows the folder dialog: {}", add["quickInput"]);
+    assert_eq!(add["dialog"]["open"], true, "Add project > Open folder... shows the folder dialog: {}", add["dialog"]);
+    assert_eq!(add["dialog"]["purpose"], "openFolder");
+    // the folder picked becomes the chat's project, and a row of the page (a recent folder
+    // without chats yet)
+    let added_st = state(&e, "added.json");
+    assert_eq!(added_st["agentMode"]["page"], "projects");
+    assert!(names(&added_st).contains(&"added".to_string()), "{:?}", names(&added_st));
 }
 
 /// "New chat here" on a remote project row: the host switch, the folder light there, an
@@ -340,7 +345,9 @@ fn scratch_host_env(local: bool, wsl: bool, extra: Value) -> Env {
             s.insert(k.clone(), v.clone());
         }
     }
-    let e = env_with(false, "generic", json!([]), settings);
+    let e = env_with(false, "generic", json!([]), json!({}));
+    // only Claude Code is added (not the custom fake agent of `env`, which is on this machine)
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
     let script = json!({"turns": [[{"parent": true}, {"pwd": true}, {"text": "scratch reply"}]]});
     std::fs::create_dir_all(e.root.join("bin")).unwrap();
     if local {
@@ -358,12 +365,18 @@ fn scratch_host_env(local: bool, wsl: bool, extra: Value) -> Env {
 
 fn scratch_case(e: &Env, name: &str) -> Value {
     let s = format!(
-        "{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\n{}{SUBMIT}{}{}",
+        "{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\n{}{SUBMIT}wait 6000\n{}{}{}",
         dump(e, &format!("{name}-before.json")),
+        dump(e, &format!("{name}-mid.json")),
         turn_done(0),
         dump(e, &format!("{name}.json"))
     );
     let (code, out) = run_local_agent(e, &s, &[], &[("FERRUM_TEST_WSL_DISTROS", "Ubuntu")]);
+    if code != 0 {
+        let m = state(e, &format!("{name}-mid.json"));
+        eprintln!("MID scratch {} remote {} avail {} unavailable {} project {} conns {}", m["agentMode"]["scratch"], m["remote"], m["agent"]["availKind"], m["agent"]["unavailable"], m["agentMode"]["project"], m["agent"]["conns"]);
+        eprintln!("MID agent {}", m["agent"].to_string().chars().take(3000).collect::<String>());
+    }
     assert_eq!(code, 0, "{name}: {out}");
     state(e, &format!("{name}.json"))
 }

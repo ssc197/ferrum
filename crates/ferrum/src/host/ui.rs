@@ -493,6 +493,8 @@ pub fn dump(wb: &Workbench) -> Value {
         && let Some(pid) = r.info.as_ref().map(|i| i.pid)
     {
         v["serverCtxt"] = json!(ctxt_switches(pid));
+        // which services the server runs (in Agent Mode none of the folder's)
+        v["serverThreads"] = json!(thread_names(pid));
     }
     // Bytes on the link (sent, received): an idle window moves none.
     if let Some(c) = wb.host.conn() {
@@ -504,6 +506,13 @@ pub fn dump(wb: &Workbench) -> Value {
         "shell": wb.settings.terminal_shell(),
         "workspaceLayer": wb.settings.workspace_layer_external().is_some(),
     });
+    v
+}
+
+/// The names of the threads of `pid`, sorted (Linux; else empty).
+fn thread_names(pid: u32) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.flatten().filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok()).map(|s| s.trim().to_string()).collect()).unwrap_or_default();
+    v.sort();
     v
 }
 

@@ -87,6 +87,9 @@ struct RemoteScratch {
 }
 
 enum Step {
+    /// The setting names the host: the switch happens on the next wake (never inside the
+    /// chat's own submit).
+    Start,
     /// Auto: local detection still runs.
     LocalDetection,
     /// Auto: the WSL distributions are listed (`wsl.exe -l -v` on a thread).
@@ -106,6 +109,7 @@ enum Step {
 impl Step {
     fn name(&self) -> &'static str {
         match self {
+            Step::Start => "start",
             Step::LocalDetection => "localDetection",
             Step::Listing(_) => "listing",
             Step::Connecting => "connecting",
@@ -288,7 +292,8 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, 
         }
         Some(ScratchHost::Remote(a)) => {
             wb.agent.scratch.why = "setting".into();
-            start_remote(wb, cx, text, a, Vec::new(), false);
+            wb.agent.scratch.remote = Some(RemoteScratch { text: text.to_string(), step: Step::Start, candidates: Vec::new(), authority: a, auto: false });
+            (wb.waker)();
             Ok(false)
         }
         None => match local_installed(wb) {
@@ -408,6 +413,11 @@ fn held_step(wb: &Workbench) -> Option<&'static str> {
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let Some(step) = held_step(wb) else { return false };
     match step {
+        "start" => {
+            let Some(r) = wb.agent.scratch.remote.take() else { return false };
+            start_remote(wb, cx, &r.text, r.authority, r.candidates, r.auto);
+            true
+        }
         "localDetection" => match local_installed(wb) {
             None => false,
             Some(true) => {
