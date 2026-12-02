@@ -717,3 +717,193 @@ fn restricted_mode_disables_only_the_switch() {
     assert!(details(&e, "c.json").iter().any(|d| d == "This folder is in Restricted Mode."), "{:?}", details(&e, "c.json"));
     assert_eq!(state(&e, "b.json")["connections"]["counts"]["templates"], 0, "delete still works");
 }
+
+// ---- the Forge audit: the rules for the accent colour and the sizes, the state colours ----
+
+/// A colour of the Ferrum Forge theme file, as `#RRGGBBFF` (what `dump-painted` writes).
+fn forge(key: &str) -> String {
+    let t: serde_json::Value = serde_json::from_str(include_str!("../../../ferrum-syntax/src/themes/ferrum-forge.json")).expect("the theme file");
+    format!("{}FF", t["colors"][key].as_str().unwrap_or_else(|| panic!("{key} in the theme")).to_uppercase())
+}
+
+fn rect_of(v: &serde_json::Value) -> [f64; 4] {
+    let a = v.as_array().unwrap_or_else(|| panic!("not a rect: {v}"));
+    [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()]
+}
+
+fn inside(r: &[f64; 4], x: f64, y: f64) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+/// A word of 4 letters or more written in capitals only. The HTTP methods and the
+/// protocol's name are tokens, not a heading's case: "Methods: GET, HEAD, ..." and "Allow plain HTTP".
+fn shouts(text: &str) -> Option<&str> {
+    const METHODS: [&str; 5] = ["HEAD", "POST", "PATCH", "HTTP", "HTTPS"];
+    text.split(|c: char| !c.is_alphabetic()).find(|w| w.chars().count() >= 4 && w.chars().all(|c| c.is_uppercase()) && !METHODS.contains(w) && *w != "DELETE")
+}
+
+/// What a run painted inside the side bar: the items of `dump-painted` whose box starts there
+/// (a line by its first point), and the run's dump.
+fn painted_in_sidebar(e: &Env, name: &str) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let st = state(e, name);
+    let side = rect_of(&st["rects"]["sidebar"]);
+    let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(format!("p-{name}"))).unwrap()).unwrap();
+    // the Connections part: from the section header's row (or the form's first row) down
+    let rects: Vec<[f64; 4]> = st["connections"]["tree"]["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(st["connections"]["form"]["rows"].as_array().into_iter().flatten())
+        .filter(|r| r["rect"].is_array())
+        .map(|r| rect_of(&r["rect"]))
+        .chain(["save", "cancel"].iter().filter(|k| st["connections"]["form"][**k].is_array()).map(|k| rect_of(&st["connections"]["form"][*k])))
+        .collect();
+    assert!(!rects.is_empty(), "a painted row in {name}");
+    let top = rects.iter().map(|r| r[1]).fold(f64::MAX, f64::min);
+    // the form ends at its Save and Cancel buttons (its last rows scroll under them)
+    let bottom = match st["connections"]["form"]["save"].as_array() {
+        Some(_) => rect_of(&st["connections"]["form"]["save"])[1] + rect_of(&st["connections"]["form"]["save"])[3],
+        None => rects.iter().map(|r| r[1] + r[3]).fold(0.0, f64::max),
+    };
+    let mine: Vec<serde_json::Value> = all
+        .into_iter()
+        .filter(|i| match i["kind"].as_str().unwrap() {
+            "text" => inside(&side, i["x"].as_f64().unwrap(), i["y"].as_f64().unwrap()),
+            "line" => inside(&side, i["from"][0].as_f64().unwrap(), i["from"][1].as_f64().unwrap()),
+            _ => {
+                let r = rect_of(&i["rect"]);
+                inside(&side, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+            }
+        })
+        .collect();
+    let mine = mine.into_iter().filter(|i| {
+        let y = i["y"].as_f64().or_else(|| i["from"][1].as_f64()).or_else(|| i["rect"][1].as_f64()).unwrap();
+        (top..bottom).contains(&y)
+    }).collect();
+    (st, mine)
+}
+
+fn paint_line(e: &Env, name: &str) -> String {
+    format!("settle\ndump-painted {}\n{}", e.root.join(format!("p-{name}")).display(), dump(e, name))
+}
+
+#[test]
+fn the_section_follows_forge() {
+    use ferrum_connections::fake_http::{FakeServer, Script};
+    use serde_json::json;
+    let (script, keys) = Script::catalogs(include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv"));
+    let server = FakeServer::start(script).expect("the fake server");
+    let e = env();
+    settings(&e, json!({"workbench.colorTheme": "Ferrum Forge"}));
+    let other = seed_states(&e, &keys, &server.origin());
+    let stage = keys.iter().find(|k| k.project == "catalog" && k.env == "stage").unwrap().clone();
+    let (code, out) = run_isolated(&e, &format!("{}{}", show_states(&other), paint_line(&e, "tree.json")));
+    assert_eq!(code, 0, "{out}");
+    // the form, in a second run
+    let e2 = env();
+    settings(&e2, json!({"workbench.colorTheme": "Ferrum Forge"}));
+    let s2 = format!(
+        "{REFRESH}{SHOWN}{}{}{}{}{}wait 300\n{}",
+        cmd("connections.addTemplate", serde_json::Value::Null),
+        cmd("connections.form.set", json!({"field": "name", "value": "orders"})),
+        cmd("connections.form.set", json!({"field": "base_url", "value": "http://example.com"})),
+        cmd("connections.form.set", json!({"field": "env.add", "value": "stage"})),
+        cmd("connections.form.save", serde_json::Value::Null),
+        paint_line(&e2, "form.json"),
+    );
+    let (code, out) = run_isolated(&e2, &s2);
+    assert_eq!(code, 0, "{out}");
+
+    let accents = ["#C8551FFF", "#B7410EFF", "#A3380BFF"];
+    let (success, danger, warning) = (forge("ferrum.state.success"), forge("errorForeground"), forge("ferrum.state.warning"));
+    for (env_, name) in [(&e, "tree.json"), (&e2, "form.json")] {
+        let (st, items) = painted_in_sidebar(env_, name);
+        assert_eq!(st["theme"], "Ferrum Forge");
+        assert!(items.iter().any(|i| i["kind"] == "text"), "{name}: the side bar painted text");
+        // the host view (agent/customize/view.rs:602) sets every row to m.px(22.0) whatever the
+        // density; the audit pins that (the density's own rowH, 26 in comfortable, is not used there)
+        let row_h = 22.0;
+        let zoom_one = (13.0, 11.0);
+        for i in &items {
+            match i["kind"].as_str().unwrap() {
+                "rect" => assert!(!accents.contains(&i["fill"].as_str().unwrap()), "{name}: R1, an Ember or Rust fill in the side bar: {i}"),
+                "text" => {
+                    let size = i["size"].as_f64().unwrap();
+                    assert!(size == zoom_one.0 || size == zoom_one.1, "{name}: a text size other than m.ui and m.ui_small: {i}");
+                    let text = i["text"].as_str().unwrap();
+                    assert!(shouts(text).is_none(), "{name}: R3, sentence case: {text:?} {i}");
+                }
+                _ => {}
+            }
+        }
+        if name == "tree.json" {
+            // the state marks, in the theme's colours
+            let lines: Vec<&serde_json::Value> = items.iter().filter(|i| i["kind"] == "line").collect();
+            let colours: std::collections::BTreeSet<&str> = lines.iter().map(|l| l["color"].as_str().unwrap()).collect();
+            assert!(lines.iter().any(|l| l["color"] == success.as_str()), "a ✓ stroke in state_success {success}: {colours:?}");
+            assert!(lines.iter().any(|l| l["color"] == danger.as_str()), "a ✕ stroke in error_fg {danger}: {colours:?}");
+            // the ! is text: the painted dump reports every text as white (the colour is a span
+            // style it does not read), so its colour is checked by the mark's own code path only
+            assert!(items.iter().any(|i| i["kind"] == "text" && i["text"] == "!"), "the ! of a row without keys");
+            assert!(items.iter().any(|i| i["kind"] == "rect" && i["fill"] == warning.as_str() && i["radius"].as_f64().unwrap() > 0.0), "the ● in state_warning");
+            // the rows: the density's height; the indents are 16 px steps
+            let list = st["connections"]["tree"]["list"].as_array().unwrap();
+            let mut label_x = std::collections::BTreeMap::new();
+            for r in list.iter().filter(|r| r["rect"].is_array()) {
+                let rr = rect_of(&r["rect"]);
+                assert_eq!(rr[3], row_h, "a row of the view's row height: {r}");
+                let label = r["label"].as_str().unwrap();
+                if let Some(t) = items.iter().find(|i| i["kind"] == "text" && i["text"] == label && (i["y"].as_f64().unwrap() - rr[1]).abs() < row_h) {
+                    label_x.entry(r["kind"].as_str().unwrap().to_string()).or_insert(t["x"].as_f64().unwrap() - rr[0]);
+                }
+            }
+            let at = |k: &str| *label_x.get(k).unwrap_or_else(|| panic!("a painted {k} row: {label_x:?}"));
+            assert_eq!(at("Project") - at("Template"), 16.0, "{label_x:?}");
+            assert_eq!(at("Environment") - at("Project"), 16.0, "{label_x:?}");
+            for r in list.iter().filter(|r| r["rect"].is_array()) {
+                assert_eq!(r["indent"].as_u64().unwrap() as f64 * 16.0 % 16.0, 0.0);
+            }
+        }
+    }
+    let text = std::fs::read_to_string(e.root.join("p-tree.json")).unwrap();
+    assert!(!text.contains(&stage.secret_key) && !text.contains(&stage.public_key), "no value painted");
+}
+
+#[test]
+fn the_palette_has_exactly_the_connections_commands() {
+    let e = env();
+    let s = format!("{REFRESH}key ctrl+shift+p\ntype Connections: \nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    let items = st["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("palette items: {}", st["quickInput"]));
+    let mut got: Vec<String> = items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).filter(|t| t.starts_with("Connections: ")).map(str::to_string).collect();
+    got.sort();
+    // Refresh, Cancel Connection Tests and Clear Log,
+    // and titled two in full ("Add Connection Instance...", "Import Connection Keys..."). Replace
+    // Keys has no palette title: it needs a row to say whose keys (a row menu entry).
+    let mut want: Vec<String> = [
+        "Add Connection Template...",
+        "Add Connection Instance...",
+        "Import Connection Keys...",
+        "Test Connections",
+        "Cancel Connection Tests",
+        "Refresh Connections",
+        "Show Log",
+        "Clear Log",
+        "Turn On for This Folder...",
+        "Unlock Vault...",
+        "Lock Vault",
+        "Set Vault Passphrase...",
+        "Change Vault Passphrase...",
+        "Start a New Vault...",
+        "Open Vault Folder",
+        "Export Templates (No Keys)...",
+        "Forget All Keys...",
+    ]
+    .iter()
+    .map(|t| format!("Connections: {t}"))
+    .collect();
+    want.sort();
+    assert_eq!(got, want, "{items:?}");
+}

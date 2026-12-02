@@ -69,6 +69,7 @@ pub enum Painted {
     Text { layer: usize, text: String, origin: Point, size: f32, color: Option<Color>, clip: Rect },
     Rect { layer: usize, rect: Rect, style: RectStyle, clip: Rect },
     Shadow { layer: usize, rect: Rect, blur: f32, clip: Rect },
+    Line { layer: usize, p0: Point, p1: Point, width: f32, color: Color, clip: Rect },
 }
 
 /// Full rect styling for [`Scene::rect`].
@@ -210,8 +211,10 @@ impl Scene {
                     }),
                     Prim::Quad(q) if q.kind == QuadKind::Rect => out.push(Painted::Rect { layer: li, rect: q.rect, style: q.style, clip: q.clip }),
                     Prim::Quad(q) => {
-                        if let QuadKind::Shadow { blur } = q.kind {
-                            out.push(Painted::Shadow { layer: li, rect: q.rect, blur, clip: q.clip });
+                        match q.kind {
+                            QuadKind::Shadow { blur } => out.push(Painted::Shadow { layer: li, rect: q.rect, blur, clip: q.clip }),
+                            QuadKind::Line { p0, p1, width } => out.push(Painted::Line { layer: li, p0, p1, width, color: q.style.fill, clip: q.clip }),
+                            _ => {}
                         }
                     }
                     Prim::Image(_) => {}

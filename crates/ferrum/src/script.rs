@@ -764,6 +764,9 @@ impl Runner {
                             "borderWidth": style.border_width, "radius": style.radius, "clip": rj(clip),
                         }),
                         ferrum_gfx::Painted::Shadow { layer, rect, blur, clip } => json!({"kind": "shadow", "layer": layer, "rect": rj(rect), "blur": blur, "clip": rj(clip)}),
+                        ferrum_gfx::Painted::Line { layer, p0, p1, width, color, clip } => {
+                            json!({"kind": "line", "layer": layer, "from": [p0.x, p0.y], "to": [p1.x, p1.y], "width": width, "color": hex(color), "clip": rj(clip)})
+                        }
                     })
                     .collect();
                 std::fs::write(rest.trim(), serde_json::to_string(&items)?).with_context(|| format!("write {rest}"))?;

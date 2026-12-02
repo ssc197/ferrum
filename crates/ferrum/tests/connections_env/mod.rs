@@ -106,6 +106,16 @@ fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &s
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
+/// [`run`] with `HOME` and `USERPROFILE` in an empty directory under the test's root: the
+/// Agent Customizations view lists the user's own MCP servers and skills from there, and a
+/// painted dump or a screenshot must not hold the real one's.
+pub fn run_isolated(e: &Env, script: &str) -> (i32, String) {
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let h = home.to_string_lossy().to_string();
+    run_in(e, script, false, true, &[("HOME", &h), ("USERPROFILE", &h)])
+}
+
 /// `ferrum --no-render --script` on the workspace.
 pub fn run(e: &Env, script: &str) -> (i32, String) {
     run_with(e, script, false)
@@ -234,6 +244,42 @@ pub fn seed_catalogs(e: &Env, origin: &str) -> Vec<CatalogKey> {
     let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
     seed(e, &[catalogs_template(origin)], &entries);
     keys
+}
+
+/// The state-showing fixture: `catalog` stage (tested ok, once run), tst (tested, 401: it
+/// holds stage's pair), prod (no secret key: "no keys") and another project's protected prod
+/// (both keys, not tested: the ●). `keys` are the catalogs fixture's pairs, `origin` the fake
+/// server's. Returns the other project's name.
+pub fn seed_states(e: &Env, keys: &[CatalogKey], origin: &str) -> String {
+    let key = |p: &str, env: &str| keys.iter().find(|k| k.project == p && k.env == env).unwrap_or_else(|| panic!("{p}/{env}")).clone();
+    let (stage, prod) = (key("catalog", "stage"), key("catalog", "prod"));
+    let other = keys.iter().find(|k| k.project != "catalog" && k.env == "prod").expect("another project").clone();
+    seed(
+        e,
+        &[catalogs_template(origin)],
+        &[
+            ("catalogs/catalog/stage", &[("public_key", &stage.public_key), ("secret_key", &stage.secret_key)]),
+            ("catalogs/catalog/tst", &[("public_key", &stage.public_key), ("secret_key", &stage.secret_key)]),
+            ("catalogs/catalog/prod", &[("public_key", &prod.public_key)]),
+            (&format!("catalogs/{}/prod", other.project), &[("public_key", &other.public_key), ("secret_key", &other.secret_key)]),
+        ],
+    );
+    other.project
+}
+
+/// The script lines that show [`seed_states`]'s tree: the vault open, both projects
+/// expanded, stage and tst tested (✓, ✕), stage selected with its details. Ends painted.
+pub fn show_states(other: &str) -> String {
+    let ended = "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n";
+    format!(
+        "{SHOWN}{}wait-for 15000 /connections/tree/painted > 0\n{}{}{}{ended}{}{ended}{}wait 200\nsettle\n",
+        unlock(),
+        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("connections.test.toggle", json!({"key": format!("p:catalogs/{other}")})),
+        cmd("connections.test", json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("connections.test", json!({"key": "i:catalogs/catalog/tst"})),
+        cmd("connections.test.select", json!({"key": "i:catalogs/catalog/stage"})),
+    )
 }
 
 /// The script lines that open the vault [`seed`] wrote: nothing on Windows (the key store
