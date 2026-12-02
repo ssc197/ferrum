@@ -1,0 +1,233 @@
+//! The five built-in features that can be switched off
+//! Agents, Collaboration, Vault, Remote development and Language servers.
+//!
+//! The switches are user settings (`ferrum.features.<id>`), read from the user layer only: a
+//! workspace or folder setting can never turn a feature on or off. [`Features::from_user`]
+//! reads the settings already in memory; it never touches the disk. This module only holds the
+//! switches and reads them: the places that obey them come in later tasks.
+
+use crate::workbench::Workbench;
+use ferrum_workspace::Settings;
+use ferrum_workspace::settings::lookup;
+use serde_json::{Map, Value, json};
+use std::sync::Once;
+
+/// Whether the Vault switch exists in the app yet. The Vault feature lives on the
+/// connections-c3 branch, which is not merged here. While this is `false`, the Extensions view
+/// shows no Vault row, the first-run step no Vault checkbox, and no `ferrum.features.vault`
+pub const VAULT_SWITCH_BUILT: bool = false;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    Agents,
+    Collaboration,
+    Vault,
+    Remote,
+    LanguageServers,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 5] = [Feature::Agents, Feature::Collaboration, Feature::Vault, Feature::Remote, Feature::LanguageServers];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Feature::Agents => "agents",
+            Feature::Collaboration => "collaboration",
+            Feature::Vault => "vault",
+            Feature::Remote => "remote",
+            Feature::LanguageServers => "languageServers",
+        }
+    }
+
+    /// The user setting that switches the feature.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Feature::Agents => "ferrum.features.agents",
+            Feature::Collaboration => "ferrum.features.collaboration",
+            Feature::Vault => "ferrum.features.vault",
+            Feature::Remote => "ferrum.features.remote",
+            Feature::LanguageServers => "ferrum.features.languageServers",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Feature::Agents => "Agents",
+            Feature::Collaboration => "Collaboration",
+            Feature::Vault => "Vault",
+            Feature::Remote => "Remote development",
+            Feature::LanguageServers => "Language servers",
+        }
+    }
+
+    /// The context key that is true while the feature is on.
+    pub fn context_key(self) -> String {
+        format!("ferrum.feature.{}", self.id())
+    }
+
+    /// What is shown where a turned-off feature was asked for. The Extensions view arrives
+    /// Until then the sentence names a view that does not exist yet (an accepted
+    /// interim).
+    pub fn off_text(self) -> &'static str {
+        match self {
+            Feature::Agents => "Agents is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::Collaboration => "Collaboration is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::Vault => "Vault is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::Remote => "Remote development is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::LanguageServers => "Language servers is turned off. Turn it on in the Extensions view, Built-in section.",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Feature> {
+        Feature::ALL.into_iter().find(|f| f.id() == id)
+    }
+}
+
+/// Which features are on: one bit each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features(u8);
+
+impl Features {
+    pub fn all() -> Features {
+        Features((1u8 << Feature::ALL.len()) - 1)
+    }
+
+    pub fn on(self, f: Feature) -> bool {
+        self.0 & (1 << f.index()) != 0
+    }
+
+    pub fn with(self, f: Feature, on: bool) -> Features {
+        let bit = 1u8 << f.index();
+        Features(if on { self.0 | bit } else { self.0 & !bit })
+    }
+
+    /// Read the switches from the user layer of `s` (never the workspace layer; nothing is read
+    /// from disk). A value that is not a boolean is invalid: the feature keeps its default
+    /// state (on) and one warning per key per process is logged. Agents is also off while
+    /// `ferrum.agent.enabled` is `false`.
+    pub fn from_user(s: &Settings) -> Features {
+        let user = s.user_layer();
+        let mut out = Features::all();
+        for f in Feature::ALL {
+            if let Some(Value::Bool(b)) = lookup(user, f.setting()) {
+                out = out.with(f, b);
+            }
+        }
+        if lookup(user, "ferrum.agent.enabled") == Some(Value::Bool(false)) {
+            out = out.with(Feature::Agents, false);
+        }
+        warn_invalid(user);
+        out
+    }
+}
+
+/// The switch keys of `user` whose value is not a boolean, in [`Feature::ALL`] order.
+fn invalid_keys(user: &Map<String, Value>) -> Vec<&'static str> {
+    Feature::ALL.into_iter().filter(|f| matches!(lookup(user, f.setting()), Some(v) if !v.is_boolean())).map(Feature::setting).collect()
+}
+
+/// Log each invalid key once per process, however often the settings are read.
+fn warn_invalid(user: &Map<String, Value>) {
+    static WARNED: [Once; 5] = [Once::new(), Once::new(), Once::new(), Once::new(), Once::new()];
+    for key in invalid_keys(user) {
+        if let Some(f) = Feature::ALL.into_iter().find(|f| f.setting() == key) {
+            WARNED[f.index()].call_once(|| log::warn!("{key} must be true or false; using the default"));
+        }
+    }
+}
+
+/// `/features` of the state dump: `{"<id>": {"on", "commands", "registered"}}`. The counts
+pub fn dump(wb: &Workbench) -> Value {
+    let mut m = Map::new();
+    for f in Feature::ALL {
+        m.insert(f.id().to_string(), json!({"on": wb.features.on(f), "commands": 0, "registered": 0}));
+    }
+    Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn settings_with(user: &str) -> (tempfile::TempDir, Settings) {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "user/settings.json", user);
+        let s = Settings::load(d.path().join("user/settings.json"), None);
+        (d, s)
+    }
+
+    fn settings_with_ws(user: &str, ws: &str) -> (tempfile::TempDir, Settings) {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "user/settings.json", user);
+        write(d.path(), "ws/.vscode/settings.json", ws);
+        let s = Settings::load(d.path().join("user/settings.json"), Some(&d.path().join("ws")));
+        (d, s)
+    }
+
+    #[test]
+    fn defaults_are_all_on() {
+        let (_d, s) = settings_with("{}");
+        assert_eq!(Features::from_user(&s), Features::all());
+    }
+
+    #[test]
+    fn user_layer_switches_and_the_workspace_cannot() {
+        let (_d, s) = settings_with_ws(r#"{"ferrum.features.collaboration": false}"#, r#"{"ferrum.features.collaboration": true, "ferrum.features.remote": false}"#);
+        let f = Features::from_user(&s);
+        assert!(!f.on(Feature::Collaboration));
+        assert!(f.on(Feature::Remote));
+    }
+
+    #[test]
+    fn a_workspace_value_alone_changes_nothing() {
+        let (_d, s) = settings_with_ws("{}", r#"{"ferrum.features.languageServers": false, "ferrum.features.vault": false, "ferrum.agent.enabled": false}"#);
+        assert_eq!(Features::from_user(&s), Features::all());
+    }
+
+    #[test]
+    fn non_boolean_switch_uses_the_default() {
+        let (_d, s) = settings_with(r#"{"ferrum.features.collaboration": "no"}"#);
+        assert!(Features::from_user(&s).on(Feature::Collaboration));
+    }
+
+    #[test]
+    fn non_boolean_switch_warns_once_per_key() {
+        let (_d, s) = settings_with(r#"{"ferrum.features.collaboration": "false", "ferrum.features.remote": 0, "ferrum.features.vault": null}"#);
+        assert_eq!(invalid_keys(s.user_layer()), vec!["ferrum.features.collaboration", "ferrum.features.vault", "ferrum.features.remote"]);
+        assert_eq!(Features::from_user(&s), Features::all());
+        // reading again is allowed to find the same keys invalid; only the log call is guarded
+        assert_eq!(Features::from_user(&s), Features::all());
+    }
+
+    #[test]
+    fn agent_enabled_false_turns_agents_off() {
+        let (_d, s) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
+        assert!(!Features::from_user(&s).on(Feature::Agents));
+    }
+
+    #[test]
+    fn ids_settings_and_titles_agree() {
+        for f in Feature::ALL {
+            assert_eq!(Feature::from_id(f.id()), Some(f));
+            assert_eq!(f.setting(), format!("ferrum.features.{}", f.id()));
+            assert!(f.off_text().starts_with(f.title()));
+        }
+        assert_eq!(Feature::Vault.id(), "vault");
+        assert_eq!(Feature::Vault.title(), "Vault");
+        assert_eq!(Feature::Vault.context_key(), "ferrum.feature.vault");
+        assert!(Feature::from_id("connections").is_none());
+        let f = Features::all().with(Feature::Remote, false);
+        assert!(!f.on(Feature::Remote) && f.on(Feature::Vault));
+    }
+}

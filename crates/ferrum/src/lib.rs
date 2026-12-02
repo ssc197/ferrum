@@ -9,6 +9,7 @@ pub mod agent_mode;
 pub mod app;
 pub mod brand;
 pub mod clock;
+pub mod features;
 pub mod collab;
 pub mod components;
 pub mod applog;

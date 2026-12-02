@@ -663,6 +663,8 @@ pub struct Workbench {
     pub workspace: Option<Workspace>,
     pub watcher: Option<Watcher>,
     pub settings: Settings,
+    /// Which built-in features are on (read from the user settings at startup).
+    pub features: crate::features::Features,
     pub store: StateStore,
     pub extensions: Vec<Box<dyn EditorExtension>>,
     pub overlays: Vec<Box<dyn EditorOverlay>>,
@@ -829,6 +831,7 @@ impl Workbench {
             None => crate::journal::Journal::for_run(crate::journal::Config::from_settings(&settings), start.unattended || start.headless),
         };
         let effects = start.model.as_ref().map_or_else(crate::docs::effects::os, |m| m.effects.clone());
+        let features = crate::features::Features::from_user(&settings);
         let mut wb = Workbench {
             size,
             theme,
@@ -861,6 +864,7 @@ impl Workbench {
             workspace: None,
             watcher: None,
             settings,
+            features,
             store,
             extensions: Vec::new(),
             overlays: Vec::new(),

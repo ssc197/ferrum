@@ -98,7 +98,7 @@ pub fn parse_jsonc(src: &str) -> Result<Value> {
 
 /// Built-in defaults (VS Code names and values).
 pub fn default_settings() -> Value {
-    json!({
+    let mut defaults = json!({
         // Forge: the bundled JetBrains Mono at 13.5 px on 22 px lines.
         "editor.fontSize": 13.5,
         // Git sync (VS Code's `extensions/git/package.json` defaults).
@@ -199,7 +199,15 @@ pub fn default_settings() -> Value {
         "ferrum.collab.userName": "",
         // Where components are downloaded from (user layer only): "" is the official release.
         "ferrum.components.source": ""
-    })
+    });
+    // The built-in feature switches (user layer only; `ferrum::features` reads them). Added
+    // here because the `json!` above is at the macro recursion limit.
+    if let Value::Object(m) = &mut defaults {
+        for key in ["agents", "collaboration", "vault", "remote", "languageServers"] {
+            m.insert(format!("ferrum.features.{key}"), Value::Bool(true));
+        }
+    }
+    defaults
 }
 
 // ---- key paths: nested objects and dotted keys are the same thing -----------------

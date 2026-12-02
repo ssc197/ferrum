@@ -775,7 +775,7 @@ pub fn forget_to(store: &Path, path: &str) -> std::io::Result<()> {
 /// Settings read from the user layer only, in every folder, trusted or not:
 /// 3.9: a workspace must not change who can reach the host or what is excluded).
 /// `crate::collab::setting` is how they are read.
-pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components."];
+pub const USER_ONLY_KEYS: &[&str] = &["ferrum.collab.", "ferrum.startupMode", "ferrum.agentMode.", "ferrum.components.", "ferrum.features."];
 
 /// Settings whose workspace (`.vscode/settings.json`) value is ignored while the folder is
 /// untrusted: anything that selects a program, its arguments / environment, a resource

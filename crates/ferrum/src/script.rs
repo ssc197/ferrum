@@ -1563,6 +1563,7 @@ impl Workbench {
         out["statusRects"] = Value::Object(status_rects);
         out["remote"] = crate::host::ui::dump(self);
         out["components"] = crate::components::dump(self);
+        out["features"] = crate::features::dump(self);
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);

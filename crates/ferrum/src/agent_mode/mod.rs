@@ -388,6 +388,10 @@ pub fn dump_process(wb: &Workbench) -> Value {
         let inotify = std::fs::read_dir("/proc/self/fd")
             .map(|d| d.flatten().filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().contains("inotify"))).count())
             .unwrap_or(0);
+        // open sockets: descriptors whose link reads "socket:[inode]"
+        let sockets = std::fs::read_dir("/proc/self/fd")
+            .map(|d| d.flatten().filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().starts_with("socket:"))).count())
+            .unwrap_or(0);
         json!({
             "rssKb": field("VmRSS:"),
             // memory breakdown (the memory investigation): peak, heap/stack vs mapped files
@@ -404,6 +408,7 @@ pub fn dump_process(wb: &Workbench) -> Value {
             "childrenCpuMs": child_ticks * 10,
             "threadCpuMs": thread_cpu,
             "inotify": inotify,
+            "sockets": sockets,
             "watches": wb.watcher.as_ref().map(|w| w.watch_count()),
             "uiPhasesUs": phases(),
             "harnessCpuMs": HARNESS_CPU_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
