@@ -452,6 +452,26 @@ fn row(kind: CKind, key: String, label: String, command: Option<(&'static str, V
 /// The rows above the tree for the vault's state: no keyring and no vault, a locked
 /// passphrase vault, a vault that does not open. None otherwise (and none in a guest window).
 pub fn banner(wb: &Workbench) -> Vec<CRow> {
+    let mut out = Vec::new();
+    for r in banner_whole(wb) {
+        if r.kind != CKind::Banner {
+            out.push(r);
+            continue;
+        }
+        // a banner is one sentence; rows are one line each, so it takes as many rows as its
+        // words need at the side bar's default width (a narrower side bar still cuts a line)
+        for (i, l) in super::form_view::wrap(&r.label, BANNER_CHARS).into_iter().enumerate() {
+            out.push(CRow { key: if i == 0 { r.key.clone() } else { format!("{}:{i}", r.key) }, label: l, ..r.clone() });
+        }
+    }
+    out
+}
+
+/// Characters of a banner line: the default side bar's text width at the small size.
+const BANNER_CHARS: usize = 32;
+
+/// The banners as sentences, one row each, and the links under them.
+fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     if guest(wb) {
         return Vec::new();
     }
@@ -476,7 +496,7 @@ pub fn dump(wb: &Workbench) -> Value {
     let asking = wb.agent.custom.connections.unlock.asking.filter(|_| secret_open);
     json!({
         "asking": asking.map(Asking::name),
-        "banner": banner(wb).iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
+        "banner": banner_whole(wb).iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
         "testOk": wb.agent.custom.connections.unlock.test_ok,
         "testAborted": wb.agent.custom.connections.unlock.test_aborted,
     })

@@ -2,6 +2,8 @@
 //! and the scripted-mode runners. Portable: no symlinks, no `/bin/sh`.
 #![allow(dead_code)]
 
+// agent_shots loads this file and agent_env too: the one file is compiled in both places
+#[allow(clippy::duplicate_mod)]
 #[path = "../common/mod.rs"]
 pub mod common;
 

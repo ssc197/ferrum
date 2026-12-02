@@ -126,7 +126,7 @@ impl Lay<'_> {
 }
 
 /// Word-wrap `text` at `n` characters a line (a longer word is cut).
-fn wrap(text: &str, n: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, n: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {

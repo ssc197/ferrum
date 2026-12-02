@@ -837,32 +837,44 @@ fn the_section_follows_forge() {
             }
         }
         if name == "tree.json" {
-            // the state marks, in the theme's colours
-            let lines: Vec<&serde_json::Value> = items.iter().filter(|i| i["kind"] == "line").collect();
-            let colours: std::collections::BTreeSet<&str> = lines.iter().map(|l| l["color"].as_str().unwrap()).collect();
-            assert!(lines.iter().any(|l| l["color"] == success.as_str()), "a ✓ stroke in state_success {success}: {colours:?}");
-            assert!(lines.iter().any(|l| l["color"] == danger.as_str()), "a ✕ stroke in error_fg {danger}: {colours:?}");
-            // the ! is text: the painted dump reports every text as white (the colour is a span
-            // style it does not read), so its colour is checked by the mark's own code path only
-            assert!(items.iter().any(|i| i["kind"] == "text" && i["text"] == "!"), "the ! of a row without keys");
-            assert!(items.iter().any(|i| i["kind"] == "rect" && i["fill"] == warning.as_str() && i["radius"].as_f64().unwrap() > 0.0), "the ● in state_warning");
-            // the rows: the density's height; the indents are 16 px steps
+            // the state marks, each on its own row and in the theme's colour. The ! is text: the
+            // painted dump reports every text as white (the colour is a span style it does not
+            // read), so only its row is checked.
             let list = st["connections"]["tree"]["list"].as_array().unwrap();
-            let mut label_x = std::collections::BTreeMap::new();
-            for r in list.iter().filter(|r| r["rect"].is_array()) {
+            let in_row = |rr: &[f64; 4], y: f64| y >= rr[1] && y < rr[1] + rr[3];
+            let (mut marked, mut label_x) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+            let painted: Vec<&serde_json::Value> = list.iter().filter(|r| r["rect"].is_array()).collect();
+            for r in &painted {
                 let rr = rect_of(&r["rect"]);
                 assert_eq!(rr[3], row_h, "a row of the view's row height: {r}");
+                let strokes = |colour: &str| items.iter().filter(|i| i["kind"] == "line" && i["color"] == colour && in_row(&rr, i["from"][1].as_f64().unwrap())).count();
+                let dots = items.iter().filter(|i| i["kind"] == "rect" && i["fill"] == warning.as_str() && i["radius"].as_f64().unwrap() > 0.0 && in_row(&rr, i["rect"][1].as_f64().unwrap() + 1.0)).count();
+                let bangs = items.iter().filter(|i| i["kind"] == "text" && i["text"] == "!" && in_row(&rr, i["y"].as_f64().unwrap())).count();
+                let want = match r["state"].as_str().unwrap() {
+                    "ok" => (2, 0, 0, 0),
+                    "failed" => (0, 2, 0, 0),
+                    "protected" => (0, 0, 1, 0),
+                    "nokeys" => (0, 0, 0, 1),
+                    _ => (0, 0, 0, 0),
+                };
+                assert_eq!((strokes(&success), strokes(&danger), dots, bangs), want, "the mark of {r} in its own row, in the theme's colour ({success} ✓, {danger} ✕, {warning} ●)");
+                marked.insert(r["state"].as_str().unwrap().to_string(), r["key"].clone());
+                // the label's painted x: the base plus 16 px for each level of indent
                 let label = r["label"].as_str().unwrap();
-                if let Some(t) = items.iter().find(|i| i["kind"] == "text" && i["text"] == label && (i["y"].as_f64().unwrap() - rr[1]).abs() < row_h) {
-                    label_x.entry(r["kind"].as_str().unwrap().to_string()).or_insert(t["x"].as_f64().unwrap() - rr[0]);
+                if matches!(r["kind"].as_str().unwrap(), "Template" | "Project" | "Environment")
+                    && let Some(t) = items.iter().find(|i| i["kind"] == "text" && i["text"] == label && in_row(&rr, i["y"].as_f64().unwrap()))
+                {
+                    label_x.insert(r["key"].as_str().unwrap().to_string(), (r["indent"].as_u64().unwrap() as f64, t["x"].as_f64().unwrap() - rr[0]));
                 }
             }
-            let at = |k: &str| *label_x.get(k).unwrap_or_else(|| panic!("a painted {k} row: {label_x:?}"));
-            assert_eq!(at("Project") - at("Template"), 16.0, "{label_x:?}");
-            assert_eq!(at("Environment") - at("Project"), 16.0, "{label_x:?}");
-            for r in list.iter().filter(|r| r["rect"].is_array()) {
-                assert_eq!(r["indent"].as_u64().unwrap() as f64 * 16.0 % 16.0, 0.0);
+            for state in ["ok", "failed", "protected", "nokeys"] {
+                assert!(marked.contains_key(state), "a painted {state} row: {marked:?}");
             }
+            let base = label_x.values().find(|(i, _)| *i == 0.0).expect("a painted template row").1;
+            for (key, (indent, x)) in &label_x {
+                assert_eq!(*x, base + indent * 16.0, "{key}: the label sits {indent} levels of 16 px in: {label_x:?}");
+            }
+            assert!(label_x.values().any(|(i, _)| *i == 1.0) && label_x.values().any(|(i, _)| *i == 2.0), "{label_x:?}");
         }
     }
     let text = std::fs::read_to_string(e.root.join("p-tree.json")).unwrap();
@@ -906,4 +918,58 @@ fn the_palette_has_exactly_the_connections_commands() {
     .collect();
     want.sort();
     assert_eq!(got, want, "{items:?}");
+}
+
+/// The painted text items whose origin lies in the row `key` of the dump `st`.
+fn row_texts(st: &serde_json::Value, items: &[serde_json::Value], key: &str) -> Vec<String> {
+    let r = st["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == key).unwrap_or_else(|| panic!("row {key}"));
+    let rr = rect_of(&r["rect"]);
+    items.iter().filter(|i| i["kind"] == "text" && i["x"].as_f64().unwrap() < rr[0] + rr[2] && i["y"].as_f64().unwrap() >= rr[1] && i["y"].as_f64().unwrap() < rr[1] + rr[3]).map(|i| i["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_hint_that_does_not_fit_beside_the_action_buttons_is_not_drawn_cut() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /connections/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
+        unlock(),
+        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("connections.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        e.root.join("p.json").display(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_isolated(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    let items: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    let selected = row_texts(&st, &items, "i:catalogs/catalog/stage");
+    assert_eq!(selected, ["stage"], "the selected row: its label, and no hint cut to a stub");
+    let other = row_texts(&st, &items, "i:catalogs/catalog/tst");
+    assert_eq!(other, ["tst", "not tested"], "an unselected row keeps its hint");
+}
+
+#[test]
+fn the_no_keyring_banner_wraps_instead_of_being_cut() {
+    let e = env();
+    seed_many(&e, 1, 2);
+    let s = format!("{SHOWN}{PAINTED}settle\ndump-painted {}\n{}", e.root.join("p.json").display(), dump(&e, "a.json"));
+    let (code, out) = run_isolated(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    if cfg!(windows) {
+        return; // the OS key store: no banner
+    }
+    let banner = st["connections"]["unlock"]["banner"].as_array().unwrap();
+    assert_eq!(banner[0], "No system keyring was found. Protect the vault with a passphrase", "the dump keeps the sentence whole");
+    let items: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    let list = st["connections"]["tree"]["list"].as_array().unwrap();
+    let rows: Vec<&serde_json::Value> = list.iter().filter(|r| r["kind"] == "Banner").collect();
+    assert!(rows.len() >= 2, "the sentence takes more than one row: {rows:?}");
+    let joined: Vec<String> = rows.iter().map(|r| r["label"].as_str().unwrap().to_string()).collect();
+    assert_eq!(joined.join(" "), banner[0].as_str().unwrap());
+    for r in &rows {
+        let t = row_texts(&st, &items, r["key"].as_str().unwrap());
+        assert_eq!(t, [r["label"].as_str().unwrap()], "each line is painted whole: {r}");
+    }
 }

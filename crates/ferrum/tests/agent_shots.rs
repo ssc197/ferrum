@@ -265,7 +265,7 @@ fn connections_painted_clean(e: &connections_env::Env, secrets: &[&str]) {
 }
 
 /// Shots of the Connections UI at 1400 x 860. Nine PNGs in `FERRUM_SHOTS`: the tree in Ferrum
-/// Forge, Ferrum Light and Default Dark Modern, then the template form, the secret prompt (the
+/// Forge, Ferrum Light and Ferrum Dark, then the template form, the secret prompt (the
 /// typed value as bullets), the import preview, a bulk test (the progress row), the call log
 /// tab and the no-keyring banner, in Ferrum Forge.
 #[test]
@@ -279,14 +279,16 @@ fn connections_screenshots() {
     let forge = json!({"workbench.colorTheme": "Ferrum Forge"});
 
     // 1: the tree with its states (✓ ✕ ● !), a selected row with its details, the switch
-    for (theme, slug) in [("Ferrum Forge", "forge"), ("Ferrum Light", "light"), ("Default Dark Modern", "dark-modern")] {
+    for (theme, slug) in [("Ferrum Forge", "forge"), ("Ferrum Light", "light"), ("Ferrum Dark", "dark")] {
         let (script, keys) = Script::catalogs(csv_keys);
         let server = FakeServer::start(script).expect("the fake server");
         let e = ce::env();
         ce::settings(&e, json!({"workbench.colorTheme": theme}));
         let other = ce::seed_states(&e, &keys, &server.origin());
         let stage = keys.iter().find(|k| k.project == "catalog" && k.env == "stage").unwrap().clone();
-        connections_run(&e, &format!("{}{}", ce::show_states(&other), connections_shot(&e, &dir, &format!("1-tree-{slug}"))));
+        connections_run(&e, &format!("{}{}{}", ce::show_states(&other), connections_shot(&e, &dir, &format!("1-tree-{slug}")), ce::dump(&e, "theme.json")));
+        // an alias of another theme ("Default Dark Modern" loads Ferrum Forge) must not pass
+        assert_eq!(ce::state(&e, "theme.json")["theme"], theme, "the theme the run used");
         connections_painted_clean(&e, &[&stage.secret_key, &stage.public_key]);
     }
 

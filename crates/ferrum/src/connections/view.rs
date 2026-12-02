@@ -613,7 +613,13 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             let fg = if selected && focused { th.list_active_fg } else { th.sidebar_fg };
             let lw = fit(scene, cx, &r.label, FontId::UI, m.ui, fg, Point::new(lx, yy), right - lx, row_h);
             let tx = lx + lw + m.px(8.0);
-            fit(scene, cx, &r.text, FontId::UI, m.ui_small, th.desc_fg, Point::new(tx, yy), right - tx, row_h);
+            // with the action buttons shown the hint gets what is left: whole or not at all
+            // (a "t..." says nothing)
+            let room = right - tx;
+            let whole = !r.text.is_empty() && cx.text().shape(&r.text, FontId::UI, m.ui_small, th.desc_fg).width() <= room;
+            if whole || !(hovered || selected) {
+                fit(scene, cx, &r.text, FontId::UI, m.ui_small, th.desc_fg, Point::new(tx, yy), room, row_h);
+            }
         }
     }
     hits
