@@ -522,3 +522,84 @@ fn delete_of_main_is_not_offered() {
     assert!(st["notifications"].to_string().contains("'main' is the main worktree or this window's folder and is never deleted."), "{}", st["notifications"]);
     assert_eq!(wt(&st)["scans"], 1);
 }
+
+/// The JSON pointer of the Source Control view's state.
+fn scm_ptr(st: &Value) -> String {
+    let i = st["sidebarViews"].as_array().unwrap().iter().position(|v| v["state"]["listRows"].is_array()).expect("the Source Control view");
+    format!("/sidebarViews/{i}/state")
+}
+
+/// The list row (its index in `listRows`) that shows the worktree at `path`.
+fn list_row_of(st: &Value, path: &Path) -> usize {
+    let want = ferrum_platform::paths::canonicalize(path).unwrap();
+    let rows = wt(st)["rows"].as_array().unwrap();
+    let wi = rows.iter().position(|r| ferrum_platform::paths::canonicalize(Path::new(r["path"].as_str().unwrap())).is_ok_and(|p| ferrum_platform::paths::eq(&p, &want))).unwrap();
+    list_rows(st).iter().position(|(k, _)| *k == format!("Wt({wi})")).unwrap()
+}
+
+fn wt_hits(st: &Value) -> Vec<String> {
+    let mut v: Vec<String> = st.pointer(&format!("{}/wtHits", scm_ptr(st))).and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn rows_offer_their_actions_inline_and_in_the_context_menu() {
+    let e = shown();
+    let merged = e.fx.main.join(".claude/worktrees/m");
+    let unmerged = e.fx.main.join(".claude/worktrees/u");
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let v = scm_ptr(&st);
+    let (lm, lu, l0) = (list_row_of(&st, &merged), list_row_of(&st, &unmerged), list_row_of(&st, &e.fx.main));
+    let wi = |l: usize| list_rows(&st)[l].0.trim_start_matches("Wt(").trim_end_matches(')').to_string();
+    let hover = |l: usize| format!("{SHOW}move-to {v}/listRows/{l}/rect\nsettle\n");
+    // Hover: the merged row offers Delete Build Cache, the unmerged one Delete…, main nothing.
+    let (_, _, st) = painted(&e, &e.fx.main, &hover(lm));
+    assert_eq!(wt_hits(&st), vec![format!("deleteCache:{}", wi(lm))], "{}", st.pointer(&v).unwrap());
+    let (_, _, st) = painted(&e, &e.fx.main, &hover(lu));
+    assert_eq!(wt_hits(&st), vec![format!("delete:{}", wi(lu))]);
+    let (_, _, st) = painted(&e, &e.fx.main, &hover(l0));
+    assert!(wt_hits(&st).is_empty(), "{:?}", wt_hits(&st));
+    // A click on Delete… asks.
+    let script = format!("{}click-at {v}/wtHits/delete:{}\n", hover(lu), wi(lu));
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["modal"]["message"], "Delete 'u' and its work?");
+    // The context menus.
+    for (l, want) in [
+        (lm, vec!["Delete Build Cache", "Copy Path", "Reveal in File Manager"]),
+        (lu, vec!["Delete Worktree…", "Copy Path", "Reveal in File Manager"]),
+        (l0, vec!["Copy Path", "Reveal in File Manager"]),
+    ] {
+        let (code, err, st) = run(&e, &e.fx.main, &format!("{SHOW}rclick-at {v}/listRows/{l}/rect\n"));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(st["contextMenu"], serde_json::json!(want));
+    }
+}
+
+#[test]
+fn the_header_offers_clean_up_and_prune() {
+    let e = shown();
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let v = scm_ptr(&st);
+    let h = list_rows(&st).iter().position(|(k, _)| k == "WtHeader").unwrap();
+    let hover = format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n");
+    let (_, _, st) = painted(&e, &e.fx.main, &hover);
+    assert_eq!(wt_hits(&st), vec!["cleanUp", "more", "refresh"]);
+    let (code, err, st) = run(&e, &e.fx.main, &format!("{hover}click-at {v}/wtHits/cleanUp\n"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["modal"]["message"], "Clean up 1 worktree?");
+    assert_eq!(st["modal"]["default"], "Cancel");
+    let (code, err, st) = run(&e, &e.fx.main, &format!("{hover}click-at {v}/wtHits/more\n"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["contextMenu"], serde_json::json!(["Prune Stale Entries"]));
+    // Nothing safe: Clean Up is shown disabled (no button to click).
+    let fx = worktrees_fixture::repo();
+    fx.unmerged("u");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let h = list_rows(&st).iter().position(|(k, _)| k == "WtHeader").unwrap();
+    let (_, _, st) = painted(&e, &e.fx.main, &format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n"));
+    assert_eq!(wt_hits(&st), vec!["more", "refresh"]);
+}

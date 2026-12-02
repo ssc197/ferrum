@@ -74,6 +74,68 @@ enum RowKind {
     WtNote,
 }
 
+/// A worktree row's actions (inline and in its context menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WtAct {
+    DeleteCache,
+    Delete,
+    Unlock,
+}
+
+impl WtAct {
+    fn command(self) -> &'static str {
+        match self {
+            WtAct::DeleteCache => "git.worktrees.deleteCache",
+            WtAct::Delete => "git.worktrees.delete",
+            WtAct::Unlock => "git.worktrees.unlock",
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            WtAct::DeleteCache => "Delete Build Cache",
+            WtAct::Delete => "Delete Worktree…",
+            WtAct::Unlock => "Unlock Stale Lock",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            WtAct::DeleteCache => "deleteCache",
+            WtAct::Delete => "delete",
+            WtAct::Unlock => "unlock",
+        }
+    }
+    /// The actions `a` allows, in their order on the row.
+    fn of(a: worktrees_view::RowActions) -> Vec<WtAct> {
+        [(a.delete_cache, WtAct::DeleteCache), (a.delete, WtAct::Delete), (a.unlock, WtAct::Unlock)].into_iter().filter(|(on, _)| *on).map(|(_, x)| x).collect()
+    }
+}
+
+/// The worktree row `i` (an index into `WtState.rows`): its path and the actions it offers.
+fn wt_row_actions(s: &Shared, i: usize) -> Option<(String, Vec<WtAct>)> {
+    let sh = s.borrow();
+    let row = sh.wt.rows.get(i)?;
+    let a = worktrees_view::row_actions(row, sh.wt.sizes.get(&row.path).map(|(_, z)| z));
+    Some((row.path.display().to_string(), WtAct::of(a)))
+}
+
+/// A worktree row's context menu: its actions, then Copy Path and Reveal in File Manager.
+fn wt_menu(path: &str, acts: &[WtAct]) -> Vec<crate::menu::MenuEntry> {
+    use crate::menu::MenuEntry;
+    let arg = json!({ "path": path });
+    let mut v: Vec<MenuEntry> = acts.iter().map(|a| MenuEntry::with_args(a.title(), a.command(), arg.clone())).collect();
+    if !v.is_empty() {
+        v.push(MenuEntry::Separator);
+    }
+    v.push(MenuEntry::with_args("Copy Path", "copyFilePath", arg.clone()));
+    v.push(MenuEntry::with_args("Reveal in File Manager", "revealFileInOS", arg));
+    v
+}
+
+/// A hit inside the list: counts only where the list is.
+fn in_list(h: &Hit) -> bool {
+    matches!(h, Hit::Row(_) | Hit::RowAction(..) | Hit::WtRefresh | Hit::WtClean | Hit::WtMore | Hit::WtRowAction(..))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Refresh,
@@ -81,6 +143,12 @@ enum Hit {
     More,
     /// The Worktrees header's Refresh button.
     WtRefresh,
+    /// The Worktrees header's Clean Up Safe Worktrees button (only while a row is Safe).
+    WtClean,
+    /// The Worktrees header's "···" button (Prune Stale Entries).
+    WtMore,
+    /// A worktree row's inline action (the list row's index).
+    WtRowAction(usize, WtAct),
     /// The Sync Changes / Publish Branch action button (in place of Commit).
     Action,
     Input,
@@ -599,7 +667,24 @@ impl SidebarView for ScmView {
                 json!({ "kind": format!("{k:?}"), "rect": r })
             })
             .collect();
+        // The Worktrees section's buttons as last painted ("cleanUp", "more", "refresh",
+        // "delete:<row>" … with the index into `/scm/worktrees/rows`).
+        let mut wt_hits = serde_json::Map::new();
+        for (r, h) in &self.hits {
+            let key = match *h {
+                Hit::WtClean => "cleanUp".to_string(),
+                Hit::WtMore => "more".to_string(),
+                Hit::WtRefresh => "refresh".to_string(),
+                Hit::WtRowAction(vi, a) => match self.rows.get(vi) {
+                    Some(RowKind::Wt(i)) => format!("{}:{i}", a.key()),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            wt_hits.insert(key, json!([r.x, r.y, r.w, r.h]));
+        }
         json!({
+            "wtHits": wt_hits,
             "listRows": rows,
             "selected": self.selected,
             "repo": sh.is_repo,
@@ -769,7 +854,7 @@ impl SidebarView for ScmView {
             let this_h = self.ys[vi + 1] - self.ys[vi];
             let rr = Rect::new(body.x, y, body.w - m.px(10.0), this_h);
             let hl = Rect::new(body.x + m.px(8.0), y, (body.w - m.px(16.0)).max(0.0), this_h);
-            let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) if i == vi);
+            let hovered = matches!(self.hover, Some(Hit::Row(i)) | Some(Hit::RowAction(i, _)) | Some(Hit::WtRowAction(i, _)) if i == vi);
             let selected = self.selected == Some(vi);
             if selected {
                 scene.fill_rounded(hl, m.px(6.0), sel_bg);
@@ -796,11 +881,29 @@ impl SidebarView for ScmView {
                     icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), y + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
                     worktrees_view::paint_header_text(scene, cx, &th, &m, &text, Point::new(rr.x + m.px(20.0), y), row_h);
                     let key_focus = selected && focused && !self.msg.is_focused();
-                    if hovered || key_focus || self.hover == Some(Hit::WtRefresh) {
-                        let b = Rect::new(rr.right() - m.px(8.0) - btn, by, btn, btn);
+                    if hovered || key_focus || matches!(self.hover, Some(Hit::WtRefresh | Hit::WtMore | Hit::WtClean)) {
+                        // Right to left: Refresh, "···" (Prune Stale Entries), Clean Up Safe
+                        // Worktrees (faded and inert while no row is Safe).
+                        let mut x = rr.right() - m.px(8.0) - btn;
+                        let b = Rect::new(x, by, btn, btn);
                         let hv = self.hover == Some(Hit::WtRefresh);
                         view_kit::icon_button(scene, &th, b, hv, |sc, r, _| icons::draw(sc, Icon::Refresh, r, th.icon_subtle));
                         self.hits.push((b, Hit::WtRefresh));
+                        x -= btn + m.px(2.0);
+                        let b = Rect::new(x, by, btn, btn);
+                        let hv = self.hover == Some(Hit::WtMore);
+                        view_kit::icon_button(scene, &th, b, hv, |sc, r, _| icons::draw(sc, Icon::Ellipsis, r, th.icon_subtle));
+                        self.hits.push((b, Hit::WtMore));
+                        x -= btn + m.px(2.0);
+                        let b = Rect::new(x, by, btn, btn);
+                        let can_clean = self.s.borrow().wt.rows.iter().any(worktrees_view::is_clean_candidate);
+                        if can_clean {
+                            let hv = self.hover == Some(Hit::WtClean);
+                            view_kit::icon_button(scene, &th, b, hv, |sc, r, _| view_kit::draw_glyph(sc, Glyph::ClearAll, r, th.icon_subtle));
+                            self.hits.push((b, Hit::WtClean));
+                        } else {
+                            view_kit::icon_button(scene, &th, b, false, |sc, r, _| view_kit::draw_glyph(sc, Glyph::ClearAll, r, th.icon_subtle.fade(0.4)));
+                        }
                     }
                 }
                 RowKind::WtNote => {
@@ -809,6 +912,18 @@ impl SidebarView for ScmView {
                     texts.push((rr, l, Point::new(rr.x + m.px(30.0), y)));
                 }
                 RowKind::Wt(i) => {
+                    // Inline actions on the second line, at the right, while hovered or selected.
+                    let acts = if hovered || selected { wt_row_actions(&self.s, i).map(|(_, a)| a).unwrap_or_default() } else { Vec::new() };
+                    let mut right = rr.right() - m.px(8.0);
+                    let by2 = y + row_h + (row_h - btn) * 0.5;
+                    for act in acts.iter().rev() {
+                        let b = Rect::new(right - btn, by2, btn, btn);
+                        let hv = self.hover == Some(Hit::WtRowAction(vi, *act));
+                        view_kit::icon_button(scene, &th, b, hv, |sc, r, c| wt_act_glyph(sc, *act, r, c));
+                        self.hits.push((b, Hit::WtRowAction(vi, *act)));
+                        right -= btn + m.px(2.0);
+                    }
+                    let reserve = rr.right() - m.px(8.0) - right;
                     let (row, t) = {
                         let mut sh = self.s.borrow_mut();
                         let Some(row) = sh.wt.rows.get(i).cloned() else { continue };
@@ -818,7 +933,7 @@ impl SidebarView for ScmView {
                         (row, t)
                     };
                     let fg = if selected && focused && !self.msg.is_focused() { th.list_active_fg } else { th.fg };
-                    worktrees_view::paint_row(scene, cx, &th, &m, &row, &t, rr, fg);
+                    worktrees_view::paint_row(scene, cx, &th, &m, &row, &t, rr, fg, reserve);
                 }
                 RowKind::Header(sec) => {
                     if th.section_header_bg.a > 0.0 {
@@ -978,7 +1093,7 @@ impl SidebarView for ScmView {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
                 // Inside the list rect only list hits count.
                 let h = match h {
-                    Some(Hit::Row(_) | Hit::RowAction(..)) if !self.list_rect.contains(*pos) => None,
+                    Some(h) if in_list(&h) && !self.list_rect.contains(*pos) => None,
                     other => other,
                 };
                 if h != self.hover {
@@ -1019,10 +1134,21 @@ impl SidebarView for ScmView {
                     .hits
                     .iter()
                     .rev()
-                    .find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAction(..)) || self.list_rect.contains(*pos)))
+                    .find(|(r, h)| r.contains(*pos) && (!in_list(h) || self.list_rect.contains(*pos)))
                     .map(|(_, h)| *h);
                 if !matches!(hit, Some(Hit::Input)) {
                     self.msg.set_focused(false);
+                }
+                if *button == MouseButton::Right
+                    && let Some(Hit::Row(vi) | Hit::WtRowAction(vi, _)) = hit
+                    && let Some(RowKind::Wt(i)) = self.rows.get(vi).copied()
+                    && let Some((path, acts)) = wt_row_actions(&self.s, i)
+                {
+                    self.list_focus = true;
+                    self.selected = Some(vi);
+                    wb.open_context_menu(*pos, wt_menu(&path, &acts));
+                    cx.request_redraw();
+                    return true;
                 }
                 if *button != MouseButton::Left {
                     return hit.is_some();
@@ -1038,6 +1164,21 @@ impl SidebarView for ScmView {
                         }
                     }
                     Some(Hit::WtRefresh) => worktrees::scan_now(wb, &self.s),
+                    Some(Hit::WtClean) => {
+                        wb.run_command(cx, "git.worktrees.cleanSafe", &Value::Null);
+                    }
+                    Some(Hit::WtMore) => {
+                        let r = self.hits.iter().find(|(_, h)| *h == Hit::WtMore).map(|(r, _)| *r).unwrap_or(Rect::ZERO);
+                        wb.open_context_menu(Point::new(r.x, r.bottom()), vec![crate::menu::MenuEntry::item("Prune Stale Entries", "git.worktrees.prune")]);
+                    }
+                    Some(Hit::WtRowAction(vi, act)) => {
+                        self.list_focus = true;
+                        if let Some(RowKind::Wt(i)) = self.rows.get(vi).copied()
+                            && let Some((path, _)) = wt_row_actions(&self.s, i)
+                        {
+                            wb.run_command(cx, act.command(), &json!({ "path": path }));
+                        }
+                    }
                     Some(Hit::Commit) => self.try_commit(wb, cx),
                     Some(Hit::More) => {
                         let r = self.hits.iter().find(|(_, h)| *h == Hit::More).map(|(r, _)| *r).unwrap_or(Rect::ZERO);
@@ -1094,6 +1235,14 @@ impl ScmView {
         let sm = ScrollMetrics { viewport: self.list_rect.h, content: self.content_h(), offset: self.scroll };
         let style = crate::editor::paint_style(&wb.theme);
         self.scrollbar.mouse_move(pos, track, sm, &style)
+    }
+}
+
+fn wt_act_glyph(sc: &mut Scene, act: WtAct, r: Rect, c: ferrum_gfx::Color) {
+    match act {
+        WtAct::DeleteCache => view_kit::draw_glyph(sc, Glyph::ClearAll, r, c),
+        WtAct::Delete => icons::draw(sc, Icon::Close, r, c),
+        WtAct::Unlock => icons::draw(sc, Icon::Lock, r, c),
     }
 }
 

@@ -347,6 +347,7 @@ fn paint_mark(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, row: &R
 }
 
 /// One two-line row inside `rr` (height `2 * m.row_h`); the size is right-aligned 8 px inside it.
+/// `reserve` is the width kept free at the right of the second line (the inline actions).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_row(
     scene: &mut Scene,
@@ -357,6 +358,7 @@ pub fn paint_row(
     t: &RowTexts,
     rr: Rect,
     name_fg: Color,
+    reserve: f32,
 ) {
     let lh = m.row_h;
     let x = rr.x + m.px(8.0);
@@ -387,7 +389,7 @@ pub fn paint_row(
     }
     let line2 = parts.join(" · ");
     let l = cx.text().shape(&line2, FontId::UI, m.ui_small, th.text_subtle);
-    scene.push_clip(Rect::new(text_x, rr.y + lh, (right - text_x).max(0.0), lh));
+    scene.push_clip(Rect::new(text_x, rr.y + lh, (right - reserve - text_x).max(0.0), lh));
     scene.draw_text_line(&l, Point::new(text_x, rr.y + lh), lh);
     scene.pop_clip();
 }
@@ -536,6 +538,112 @@ mod tests {
         assert_eq!(row_texts(&r, None, false, 0).detail.as_deref(), Some("folder missing"));
         r.note = None;
         assert_eq!(row_texts(&r, None, false, 0).detail.as_deref(), Some("folder missing"));
+    }
+
+    fn texts(m: &Modal) -> Vec<String> {
+        m.summary.as_ref().unwrap().details.iter().map(|d| d.text.clone()).collect()
+    }
+
+    #[test]
+    fn the_clean_dialog_lists_rows_and_ignored_files() {
+        let (mut a, mut b) = (row(), row());
+        b.name = "b".into();
+        b.branch = Some("claude/b".into());
+        b.ignored_other = vec![".env".into()];
+        b.ignored_other_count = 3;
+        a.ignored_other = Vec::new();
+        let m = clean_dialog(&[&a, &b], 48_200_000_000);
+        assert_eq!(m.message, "Clean up 2 worktrees?");
+        let sum = m.summary.as_ref().unwrap();
+        assert_eq!(sum.footer, "Frees about 48.2 GB. Their commits are all in the upstream or main.");
+        assert_eq!(texts(&m), vec!["a  claude/fix", "b  claude/b", "Ignored files that will be deleted", "b/.env", "and 2 more"]);
+        assert_eq!(m.buttons, vec!["Clean Up", "Cancel"]);
+        assert_eq!((m.default, m.selected, m.cancel), (1, 1, 1));
+        assert!(!m.is_irreversible(0));
+        let m = clean_dialog(&[&a], 0);
+        assert_eq!(m.message, "Clean up 1 worktree?");
+        assert_eq!(m.summary.as_ref().unwrap().footer, "Their commits are all in the upstream or main.");
+        assert!(!texts(&m).iter().any(|t| t.starts_with("Ignored")));
+    }
+
+    #[test]
+    fn the_delete_dialog_lists_what_is_lost() {
+        use ferrum_workspace::git::worktrees::{Change, LostCommit};
+        let mut r = row();
+        r.name = "x".into();
+        r.branch = Some("claude/x".into());
+        r.badge = Badge::HasWork;
+        r.lost = vec![LostCommit { oid: "1a2b3c4d5e".into(), subject: "add parser".into(), merge: false }];
+        r.changes = vec![Change { code: "M".into(), path: "README.md".into(), len: None, mtime_ms: None }, Change { code: "??".into(), path: "notes.txt".into(), len: None, mtime_ms: None }];
+        r.changes_more = 4;
+        r.ignored_other = vec![".env".into()];
+        r.ignored_other_count = 1;
+        let m = delete_dialog(&r, Some(&sizes(1_000, 2_000, false)));
+        assert_eq!(m.message, "Delete 'x' and its work?");
+        assert_eq!(
+            texts(&m),
+            vec![
+                "Commits not in the upstream or main",
+                "1a2b3c4  add parser",
+                "Uncommitted changes",
+                "M  README.md",
+                "?? notes.txt",
+                "and 4 more",
+                "Ignored files",
+                ".env",
+                "Branch",
+                "claude/x (deleted)",
+            ]
+        );
+        assert_eq!(m.summary.as_ref().unwrap().footer, "This cannot be undone.");
+        assert_eq!(m.buttons, vec!["Delete Worktree and Branch", "Cancel"]);
+        assert!(m.is_irreversible(0));
+        assert_eq!((m.default, m.selected), (1, 1));
+        assert_eq!(m.level, Some(Level::Warning));
+        assert!(m.detail.contains("This cannot be undone."));
+    }
+
+    #[test]
+    fn unlock_asks_only_when_ferrum_cannot_tell() {
+        let mut r = row();
+        assert!(unlock_dialog(&r).is_none(), "not locked");
+        r.lock = Some(Lock { reason: "pid 7".into(), pid: Some(7), alive: Some(false) });
+        assert!(unlock_dialog(&r).is_none(), "a stale lock: no dialog");
+        r.lock = Some(Lock { reason: "keep".into(), pid: None, alive: None });
+        let m = unlock_dialog(&r).unwrap();
+        assert_eq!(m.message, "Unlock 'a'?");
+        assert_eq!(m.detail, "Ferrum cannot tell whether a program still uses it. Unlock only if no agent works there.");
+        assert_eq!(m.default, 1);
+        r.lock = Some(Lock { reason: "pid 7".into(), pid: Some(7), alive: None });
+        assert!(unlock_dialog(&r).is_some(), "an unknown pid");
+    }
+
+    #[test]
+    fn row_actions_follow_the_badge() {
+        let mut r = row();
+        let with = sizes(10, 20, false);
+        let none = sizes(10, 0, false);
+        let a = |r: &Row, s: Option<&Sizes>| row_actions(r, s);
+        assert_eq!(a(&r, Some(&with)), RowActions { delete_cache: true, delete: false, unlock: false });
+        assert_eq!(a(&r, Some(&none)), RowActions::default());
+        r.badge = Badge::HasWork;
+        assert_eq!(a(&r, None), RowActions { delete_cache: false, delete: true, unlock: false });
+        r.badge = Badge::NotChecked;
+        assert!(a(&r, None).delete);
+        for (main, protected, contains) in [(true, true, false), (false, true, false), (false, false, true)] {
+            let mut p = r.clone();
+            (p.main, p.protected, p.contains_worktree) = (main, protected, contains);
+            assert_eq!(a(&p, Some(&with)), RowActions::default());
+        }
+        r.badge = Badge::InUse;
+        r.lock = Some(Lock { reason: "pid 7".into(), pid: Some(7), alive: Some(true) });
+        assert_eq!(a(&r, Some(&with)), RowActions::default(), "held by a running process");
+        r.lock = Some(Lock { reason: "pid 7".into(), pid: Some(7), alive: Some(false) });
+        assert_eq!(a(&r, Some(&with)), RowActions { delete_cache: false, delete: false, unlock: true });
+        r.badge = Badge::Missing;
+        r.lock = None;
+        assert_eq!(a(&r, Some(&with)), RowActions::default());
+        assert_eq!(protected_text(&r), "'a' is the main worktree or this window's folder and is never deleted.");
     }
 
     #[test]

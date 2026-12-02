@@ -103,8 +103,7 @@ fn full_scan(wb: &Workbench, shared: &Shared) -> ops::Request {
 pub fn request(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
     if !req.is_scan() && route(wb) == Route::Offline {
         // It waits in the queue; the reconnect runs it (`on_generation`).
-        let host = Some(wb.host.label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "the remote host".into());
-        let msg = format!("Waiting for the connection; the action will run when {host} reconnects.");
+        let msg = waiting_text(&wb.host.label());
         shared.borrow_mut().wt.message = Some(msg.clone());
         wb.notify(Level::Info, &msg);
     }
@@ -121,6 +120,12 @@ fn enqueue(st: &mut WtState, req: ops::Request) {
     } else {
         st.queued_actions.push_back(req);
     }
+}
+
+/// The message of an action queued while the remote host is offline.
+fn waiting_text(host_label: &str) -> String {
+    let host = if host_label.is_empty() { "the remote host" } else { host_label };
+    format!("Waiting for the connection; the action will run when {host} reconnects.")
 }
 
 /// Where a request can go now.
@@ -230,32 +235,37 @@ fn pump(wb: &mut Workbench, shared: &Shared) {
 /// the service (a local one still answers, and its follow-up scan is discarded), and nothing
 /// queued runs (see [`take_next`]).
 pub fn on_dormant(wb: &mut Workbench, shared: &Shared) {
-    let mut note = None;
-    {
-        let mut sh = shared.borrow_mut();
-        let st = &mut sh.wt;
-        // A local request in flight is told to stop: no git process goes on in an Agent Mode
-        // window. A scan stops early; Clean Up leaves the rows it has not reached.
-        if st.busy.is_some()
-            && let Some(c) = st.cancel.as_ref()
-        {
-            c.store(true, Ordering::Relaxed);
-        }
-        let remote = st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some());
-        if st.queued_actions.is_empty() && st.queued_scan.is_none() && !(st.busy.is_some() && remote) {
-            return;
-        }
-        if remote && let Some(id) = st.busy.take() {
-            log::warn!("worktrees: request {id} lost when the window went dormant");
-            if !st.running_scan {
-                note = Some(DORMANT_IN_FLIGHT.to_string());
-            }
-        }
-    }
+    let step = go_dormant(&mut shared.borrow_mut().wt);
+    let Some(note) = step else { return };
     if let Some(n) = note {
         wb.notify(Level::Warning, &n);
     }
     pump(wb, shared);
+}
+
+/// The state side of [`on_dormant`]: a local request in flight is told to stop (no git
+/// process goes on in an Agent Mode window, F16: a scan stops early, Clean Up leaves the rows
+/// it has not reached); a remote one is lost with the service, and an action among them may
+/// not have run (the note). `None` when there is nothing to do; else `Some(note)` and the
+/// queue is to be pumped (which discards it).
+fn go_dormant(st: &mut WtState) -> Option<Option<String>> {
+    if st.busy.is_some()
+        && let Some(c) = st.cancel.as_ref()
+    {
+        c.store(true, Ordering::Relaxed);
+    }
+    let remote = st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some());
+    if st.queued_actions.is_empty() && st.queued_scan.is_none() && !(st.busy.is_some() && remote) {
+        return None;
+    }
+    let mut note = None;
+    if remote && let Some(id) = st.busy.take() {
+        log::warn!("worktrees: request {id} lost when the window went dormant");
+        if !st.running_scan {
+            note = Some(DORMANT_IN_FLIGHT.to_string());
+        }
+    }
+    Some(note)
 }
 
 const DORMANT_IN_FLIGHT: &str = "This window switched to Agent Mode while a worktree action was sent; it may not have run. Refresh Worktrees to see.";
@@ -833,6 +843,31 @@ mod tests {
             enqueue(&mut st, unlock());
             assert_eq!(take_next(&mut st, route), Err(Some(text.to_string())));
         }
+    }
+
+    #[test]
+    fn going_dormant_stops_a_local_request_and_says_a_remote_action_may_not_have_run() {
+        // Local, in flight: its cancel flag is set; nothing else to do.
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut st = WtState { busy: Some(1), cancel: Some(flag.clone()), sent_for: Some((HostPath::Local(PathBuf::from("/w")), None)), ..Default::default() };
+        assert_eq!(go_dormant(&mut st), None);
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(st.busy, Some(1), "a local request still answers");
+        // Remote action in flight: lost, and the user is told.
+        let remote = HostPath::Remote(ferrum_remote::RemotePath::parse("/w").unwrap());
+        let mut st = WtState { busy: Some(2), sent_for: Some((remote.clone(), Some(1))), ..Default::default() };
+        assert_eq!(go_dormant(&mut st), Some(Some(DORMANT_IN_FLIGHT.to_string())));
+        assert_eq!(st.busy, None);
+        assert_eq!(go_dormant(&mut st), None, "said once");
+        // Remote scan in flight: lost silently.
+        let mut st = WtState { busy: Some(3), running_scan: true, sent_for: Some((remote, Some(1))), ..Default::default() };
+        assert_eq!(go_dormant(&mut st), Some(None));
+    }
+
+    #[test]
+    fn an_action_queued_offline_names_the_host() {
+        assert_eq!(waiting_text("SSH: box"), "Waiting for the connection; the action will run when SSH: box reconnects.");
+        assert_eq!(waiting_text(""), "Waiting for the connection; the action will run when the remote host reconnects.");
     }
 
     #[test]
