@@ -198,6 +198,89 @@ fn digest_changes_with_a_new_commit_or_more_edits() {
 }
 
 #[test]
+fn digest_changes_when_an_ignored_file_appears() {
+    let fx = repo();
+    let wt = fx.merged("a");
+    let d1 = scan_row(&fx, &wt).digest();
+    // `target/` is ignored by the fixture's .gitignore but is a cache: no change.
+    write(&wt.join("target/x"), "bin\n");
+    assert_eq!(scan_row(&fx, &wt).digest(), d1);
+    fx.git(&wt, &["config", "core.excludesFile", ".git-local-ignore"]);
+    write(&wt.join(".git-local-ignore"), ".env\n.git-local-ignore\n");
+    let d2 = scan_row(&fx, &wt).digest();
+    write(&wt.join(".env"), "SECRET=1\n");
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.ignored_other, vec![".env".to_string(), ".git-local-ignore".to_string()]);
+    assert_ne!(r.digest(), d2);
+}
+
+#[test]
+fn trusted_scans_see_submodule_work_the_repository_hides() {
+    // `.gitmodules` says `ignore = all`: plain `git status` in a trusted folder would not show
+    // the edit inside the submodule.
+    let fx = repo();
+    let lib = fx.root().join("lib");
+    fx.git(&fx.root(), &["init", "-q", "-b", "main", "lib"]);
+    fx.commit(&lib, "lib.txt", "lib\n", "lib");
+    let url = format!("file://{}", lib.display());
+    fx.git(&fx.main, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "lib"]);
+    fx.git(&fx.main, &["config", "-f", ".gitmodules", "submodule.lib.ignore", "all"]);
+    fx.git(&fx.main, &["add", "--", ".gitmodules"]);
+    fx.git(&fx.main, &["commit", "-q", "-m", "add lib"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.merged("s");
+    fx.git(&wt, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+    let trusted = Context { trusted: true, ..cx() };
+    assert_eq!(row(&scan_with(&fx, &trusted), &wt).badge, Badge::Safe);
+    write(&wt.join("lib/lib.txt"), "edited inside the submodule\n");
+    let rows = scan_with(&fx, &trusted);
+    let r = row(&rows, &wt);
+    assert_eq!(r.badge, Badge::HasWork, "{r:?}");
+    assert!(r.changes.iter().any(|c| c.path == "lib"), "{:?}", r.changes);
+}
+
+#[test]
+fn a_gitlink_without_gitmodules_is_not_checked_in_restricted_mode() {
+    let fx = repo();
+    let oid = fx.git(&fx.main, &["rev-parse", "HEAD"]).trim().to_string();
+    fx.git(&fx.main, &["update-index", "--add", "--cacheinfo", &format!("160000,{oid},vendored")]);
+    fx.git(&fx.main, &["commit", "-q", "-m", "gitlink"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.merged("g");
+    assert!(!wt.join(".gitmodules").exists());
+    let r = scan_row(&fx, &wt);
+    assert!(r.lost.is_empty() && r.changes.is_empty(), "{r:?}");
+    assert_eq!((r.badge, r.note.as_deref()), (Badge::NotChecked, Some(NOTE_SUBMODULES)));
+}
+
+/// A blob:none partial clone whose commit and origin/main both add `src/parser.rs`
+/// (header-only patch ids collide, so `git cherry` must read origin's blob, which is
+/// missing). A lazy fetch would run the clone's `core.sshCommand` / `remote.origin.uploadpack`.
+#[cfg(unix)]
+#[test]
+fn a_partial_clone_never_fetches_during_a_scan() {
+    let fx = repo();
+    fx.git(&fx.origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", fx.origin.display());
+    fx.git(&fx.root(), &["clone", "-q", "--filter=blob:none", &url, "partial"]);
+    let partial = fx.root().join("partial");
+    fx.commit(&partial, "src/parser.rs", "pub fn mine() {}\n", "add parser");
+    fx.commit(&fx.main, "src/parser.rs", "pub fn theirs() {}\n", "add parser too");
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    fx.git(&partial, &["fetch", "-q", "origin"]);
+    let missing = fx.git(&partial, &["rev-list", "--objects", "--missing=print", "origin/main"]);
+    assert!(missing.lines().any(|l| l.starts_with('?')), "the fixture must leave a blob missing");
+    let marker = fx.root().join("marker");
+    let touch = format!("touch {}", marker.display());
+    fx.git(&partial, &["config", "core.sshCommand", &format!("{touch}; false")]);
+    fx.git(&partial, &["config", "remote.origin.uploadpack", &format!("{touch}; git-upload-pack")]);
+    let cancel = AtomicBool::new(false);
+    let rows = isolated(&fx, || scan(&partial, &cx(), &cancel)).expect("scan");
+    assert!(!marker.exists(), "a lazy fetch ran a repository program: {:?}", rows[0]);
+    assert_ne!(rows[0].badge, Badge::Safe, "{:?}", rows[0]);
+}
+
+#[test]
 fn a_cancelled_scan_still_lists_rows() {
     let fx = repo();
     let a = fx.merged("a");
@@ -263,8 +346,10 @@ fn submodules_are_not_checked_in_restricted_mode() {
 fn no_repository_program_runs_during_a_scan() {
     let fx = repo();
     let wt = fx.unmerged("u");
-    // Main gets a commit of its own, so `git cherry` computes patch ids on both sides.
-    fx.merged("other");
+    // Main adds the same file with other content: the header-only patch ids of the two
+    // commits collide, so `git cherry` computes full patch ids (reads and diffs the blobs).
+    fx.commit(&fx.main, "src/parser.rs", "pub fn other() {}\n", "add parser differently");
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
     let marker = fx.root().join("marker");
     let touch = format!("touch {}", marker.display());
     write(&wt.join(".gitattributes"), "* diff=evil filter=evil\n");

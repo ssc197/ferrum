@@ -576,6 +576,14 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
     }
     if !mode.net {
         c.env_remove("GIT_SSH_COMMAND").env_remove("GIT_SSH");
+    }
+    // A partial clone fetches missing objects on demand ("lazy fetch") from any command that
+    // reads them (`git cherry`, `git log -p`, ...), through the repository's own
+    // `core.sshCommand`, `remote.<name>.uploadpack`, proxies. Only a network operation or a
+    // user operation of a trusted workspace may do that (git >= 2.44; older git ignores the
+    // variable, see `worktrees`).
+    if !mode.net && !(mode.trusted && mode.user_op) {
+        c.env("GIT_NO_LAZY_FETCH", "1");
     } else if let Some(ssh) = net::ssh_command_for(cwd) {
         // The user set no SSH command of their own: ssh never asks on a terminal.
         c.env("GIT_SSH_COMMAND", ssh);
@@ -740,10 +748,21 @@ pub fn read_state(root: &Path, include_ignored: bool) -> Result<RepoState, Strin
 /// Like [`read_state`]; `trusted` allows the repository's own filter drivers
 /// to run (and includes submodule dirtiness).
 pub fn read_state_with(root: &Path, include_ignored: bool, trusted: bool) -> Result<RepoState, String> {
+    read_state_submodules(root, include_ignored, trusted, if trusted { None } else { Some("dirty") })
+}
+
+/// [`read_state_with`] with an explicit `--ignore-submodules=<when>` (None: the repository's
+/// own `submodule.<name>.ignore` / `diff.ignoreSubmodules` settings apply).
+fn read_state_submodules(
+    root: &Path,
+    include_ignored: bool,
+    trusted: bool,
+    ignore_submodules: Option<&str>,
+) -> Result<RepoState, String> {
     let mut args: Vec<OsString> =
         ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=normal"].iter().map(|s| os(s)).collect();
-    if !trusted {
-        args.push(os("--ignore-submodules=dirty"));
+    if let Some(when) = ignore_submodules {
+        args.push(os(&format!("--ignore-submodules={when}")));
     }
     if include_ignored {
         args.push(os("--ignored=traditional"));

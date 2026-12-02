@@ -335,6 +335,8 @@ pub const NOTE_FOLDER_MISSING: &str = "folder missing";
 pub const NOTE_CANCELLED: &str = "cancelled";
 pub const NOTE_NOT_A_WORKTREE: &str = "not a worktree any more (.git file missing)";
 pub const NOTE_SUBMODULES: &str = "submodules not checked in Restricted Mode";
+pub const NOTE_PARTIAL_CLONE: &str = "partial clone not checked";
+pub const NOTE_NO_HEAD: &str = "no HEAD commit to compare";
 
 /// Bound on the `/proc` entries examined per worktree for holders.
 const HOLDER_PID_LIMIT: usize = 4096;
@@ -488,7 +490,8 @@ const LOG_CHUNK: usize = 200;
 
 impl Row {
     /// FNV-1a 64 over head, each lost oid, each change's code, path, len and mtime_ms,
-    /// changes_more. Actions compare it with the digest of the row the user saw.
+    /// changes_more, each ignored non-cache path and their count (a `.env` that appears after
+    /// the check changes it). Actions compare it with the digest of the row the user saw.
     pub fn digest(&self) -> u64 {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         h.opt_str(self.head.as_deref());
@@ -504,6 +507,11 @@ impl Row {
             h.opt_u64(c.mtime_ms);
         }
         h.u64(self.changes_more as u64);
+        h.u64(self.ignored_other.len() as u64);
+        for p in &self.ignored_other {
+            h.str(p);
+        }
+        h.u64(self.ignored_other_count as u64);
         h.0
     }
 }
@@ -636,7 +644,10 @@ fn last_is_cache(path: &Path) -> bool {
 /// Uncommitted changes and ignored files from one `git status --porcelain=v2 -z
 /// --untracked-files=normal --ignored=traditional` in the worktree.
 fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), String> {
-    let st = super::read_state_with(dir, true, trusted)?;
+    // Trusted: `none`, so that a repository's `submodule.<name>.ignore=all` or
+    // `diff.ignoreSubmodules` cannot hide submodule work. Restricted Mode keeps `dirty` (no
+    // submodule program runs) and such worktrees are never Safe ([`has_submodules`]).
+    let st = super::read_state_submodules(dir, true, trusted, Some(if trusted { "none" } else { "dirty" }))?;
     let mut changes = Vec::new();
     let mut ignored = Vec::new();
     for (abs, s) in &st.statuses {
@@ -683,8 +694,18 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
 
 /// Lost commits (when there is a head and a base), changes and ignored files of a present
 /// worktree whose `.git` resolves to its own git directory.
-fn judge(dir: &Path, head: Option<&str>, bases: &[&str], trusted: bool, cancel: &AtomicBool) -> Result<Work, Stop> {
+fn judge(
+    dir: &Path,
+    head: Option<&str>,
+    bases: &[&str],
+    trusted: bool,
+    lazy_fetch_off: bool,
+    cancel: &AtomicBool,
+) -> Result<Work, Stop> {
     check(cancel)?;
+    if !lazy_fetch_off && is_promisor(dir).map_err(Stop::Failed)? {
+        return Err(Stop::Failed(NOTE_PARTIAL_CLONE.to_string()));
+    }
     let lost = match head {
         Some(h) if !bases.is_empty() => {
             if !is_oid(h) {
@@ -692,6 +713,9 @@ fn judge(dir: &Path, head: Option<&str>, bases: &[&str], trusted: bool, cancel: 
             }
             lost_commits(dir, h, bases, cancel)?
         }
+        // Without a base the row is Not checked anyway; with one, no head means the commits
+        // were not compared.
+        None if !bases.is_empty() => return Err(Stop::Failed(NOTE_NO_HEAD.to_string())),
         _ => Vec::new(),
     };
     check(cancel)?;
@@ -703,16 +727,65 @@ fn judge(dir: &Path, head: Option<&str>, bases: &[&str], trusted: bool, cancel: 
     Ok(Work { lost, changes, changes_more, ignored_other: ignored, ignored_other_count })
 }
 
+/// `git version` output → (major, minor).
+fn parse_git_version(out: &str) -> Option<(u32, u32)> {
+    let v = out.trim().strip_prefix("git version ")?;
+    let mut it = v.split(|c: char| !c.is_ascii_digit());
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+/// The installed git honours `GIT_NO_LAZY_FETCH` (2.44 and later), which `super::base_command`
+/// sets: a partial clone then never fetches (and never runs the repository's
+/// `core.sshCommand` / `remote.<name>.uploadpack`) during a scan. Unknown = no.
+fn lazy_fetch_off(cwd: &Path) -> bool {
+    git_read(cwd, &["version"])
+        .ok()
+        .and_then(|o| parse_git_version(&String::from_utf8_lossy(&o)))
+        .is_some_and(|v| v >= (2, 44))
+}
+
+/// `git config --list -z` names a partial clone or a promisor remote (any value: unsure is yes).
+fn promisor_in_listing(listing: &[u8]) -> bool {
+    listing.split(|&b| b == 0).any(|kv| {
+        let kv = String::from_utf8_lossy(kv);
+        let key = kv.split('\n').next().unwrap_or("").to_ascii_lowercase();
+        key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor"))
+    })
+}
+
+/// Old git: the repository can lazily fetch. `git config` runs no program.
+fn is_promisor(dir: &Path) -> Result<bool, String> {
+    git_read(dir, &["config", "--list", "-z"]).map(|o| promisor_in_listing(&o))
+}
+
+/// A `.gitmodules` file, or a gitlink (mode 160000) in the index, which needs no
+/// `.gitmodules`.
+fn has_submodules(dir: &Path) -> Result<bool, String> {
+    if std::fs::symlink_metadata(dir.join(".gitmodules")).is_ok() {
+        return Ok(true);
+    }
+    let out = git_read(dir, &["ls-files", "--stage", "-z"])?;
+    Ok(out.split(|&b| b == 0).any(|e| e.starts_with(b"160000 ")))
+}
+
 /// Classify one listed worktree (`all` = the whole listing, for `contains_worktree`): identity,
 /// protection, creator, lock, holders, bases, stamps, lost commits, changes, ignored files and
 /// the badge. Blocking: runs git.
 pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Context) -> Row {
-    classify_with(entry, is_main, all, cx, &AtomicBool::new(false))
+    let lazy_off = lazy_fetch_off(&entry.path);
+    classify_with(entry, is_main, all, cx, lazy_off, &AtomicBool::new(false))
 }
 
 /// [`classify`]; once `cancel` is set, commits and changes are no longer looked at and the
 /// row is Not checked ("cancelled") unless Missing or In use. Never Safe without a judgement.
-fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Context, cancel: &AtomicBool) -> Row {
+fn classify_with(
+    entry: &ListEntry,
+    is_main: bool,
+    all: &[ListEntry],
+    cx: &Context,
+    lazy_fetch_off: bool,
+    cancel: &AtomicBool,
+) -> Row {
     let path = entry.path.clone();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
     let lock = entry.locked.as_ref().map(|reason| {
@@ -765,16 +838,12 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
     let mut work = Work::default();
     if usable && git_error.is_none() && !cancelled {
         let full: Vec<&str> = bases.iter().map(|b| b.full.as_str()).collect();
-        match judge(&path, entry.head.as_deref(), &full, cx.trusted, cancel) {
+        match judge(&path, entry.head.as_deref(), &full, cx.trusted, lazy_fetch_off, cancel) {
             Ok(w) => work = w,
             Err(Stop::Cancelled) => cancelled = true,
             Err(Stop::Failed(e)) => git_error = Some(e),
         }
     }
-
-    // Restricted Mode runs status with `--ignore-submodules=dirty`: edits inside a
-    // submodule are not seen, so such a worktree is never judged Safe there.
-    let unseen_submodules = !cx.trusted && usable && std::fs::symlink_metadata(path.join(".gitmodules")).is_ok();
 
     let (badge, note) = if (missing || not_a_worktree) && lock.is_none() {
         (Badge::Missing, not_a_worktree.then(|| NOTE_NOT_A_WORKTREE.to_string()))
@@ -805,8 +874,14 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
         (Badge::NotChecked, Some(NOTE_NOT_A_WORKTREE.to_string()))
     } else if !work.lost.is_empty() || !work.changes.is_empty() || work.changes_more > 0 {
         (Badge::HasWork, None)
-    } else if unseen_submodules {
-        (Badge::NotChecked, Some(NOTE_SUBMODULES.to_string()))
+    } else if !cx.trusted {
+        // Restricted Mode runs status with `--ignore-submodules=dirty`: edits inside a
+        // submodule are not seen, so such a worktree is never judged Safe there.
+        match has_submodules(&path) {
+            Ok(false) => (Badge::Safe, None),
+            Ok(true) => (Badge::NotChecked, Some(NOTE_SUBMODULES.to_string())),
+            Err(e) => (Badge::NotChecked, Some(e)),
+        }
     } else {
         (Badge::Safe, None)
     };
@@ -842,5 +917,36 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
 /// failed listing is an error.
 pub fn scan(repo: &Path, cx: &Context, cancel: &AtomicBool) -> Result<Vec<Row>, String> {
     let all = list(repo)?;
-    Ok(all.iter().enumerate().map(|(i, e)| classify_with(e, i == 0, &all, cx, cancel)).collect())
+    let lazy_off = lazy_fetch_off(repo);
+    Ok(all.iter().enumerate().map(|(i, e)| classify_with(e, i == 0, &all, cx, lazy_off, cancel)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_versions_parse() {
+        assert_eq!(parse_git_version("git version 2.52.0\n"), Some((2, 52)));
+        assert_eq!(parse_git_version("git version 2.43.0.windows.1"), Some((2, 43)));
+        assert_eq!(parse_git_version("git version 2.44.0-rc1"), Some((2, 44)));
+        assert_eq!(parse_git_version("hub version 2.14"), None);
+        assert_eq!(parse_git_version(""), None);
+    }
+
+    #[test]
+    fn no_head_with_a_base_is_not_judged() {
+        // Returns before any git runs (the folder is never used).
+        let cancel = AtomicBool::new(false);
+        let r = judge(Path::new("/nonexistent"), None, &["refs/heads/main"], false, true, &cancel);
+        assert!(matches!(r, Err(Stop::Failed(ref e)) if e == NOTE_NO_HEAD));
+    }
+
+    #[test]
+    fn a_promisor_listing_is_seen() {
+        assert!(promisor_in_listing(b"core.bare\nfalse\0extensions.partialclone\norigin\0"));
+        assert!(promisor_in_listing(b"remote.origin.url\nx\0remote.Origin.Promisor\ntrue\0"));
+        assert!(!promisor_in_listing(b"remote.origin.url\nx\0core.bare\nfalse\0"));
+        assert!(!promisor_in_listing(b""));
+    }
 }
