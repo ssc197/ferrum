@@ -35,6 +35,11 @@ fn main() {
             #[cfg(windows)]
             ferrum_platform::console::attach_parent_console();
             applog::init(true);
+            // user settings only; no window and no feature object exists here
+            if !ferrum::features::Features::from_user(&ferrum_workspace::Settings::load_default(None)).on(ferrum::features::Feature::Agents) {
+                eprintln!("ferrum: {}", ferrum::features::Feature::Agents.off_text());
+                std::process::exit(2);
+            }
             let args: Vec<String> = argv[2..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             std::process::exit(ferrum::routines::headless::main(&args));
         }
@@ -69,7 +74,7 @@ fn main() {
     // `--folder-uri vscode-remote://wsl+<distro>/<path>`.
     // `--open-url <ferrum://...>`:
     // validated strictly; a command line that carries a URL anywhere else is ignored whole.
-    let (open_url, raw) = ferrum::collab::url::take_url_arg(std::env::args().skip(1).collect());
+    let (open_url_raw, raw) = ferrum::collab::url::split_url_arg(std::env::args().skip(1).collect());
     let (remote, rest) = match ferrum::host::launch::take_remote_args(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -126,6 +131,17 @@ fn main() {
     ferrum::components::font::install_loader();
     applog::init(true);
     log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
+    let feats = ferrum::features::at_process_start();
+    // A flag that names a switched-off feature: a terminal or the OS scheduler sees the code.
+    if let Some(why) = ferrum::features::refuse_cli(feats, &ferrum::features::CliFlags { join: join.is_some(), remote: remote.is_some() }) {
+        eprintln!("ferrum: {why}");
+        std::process::exit(2);
+    }
+    // `--agent` with Agents off is not an exit (a shortcut that does nothing looks broken): the
+    // window opens as the IDE and says so.
+    let agents_off_notice = ferrum::features::agent_flag_notice(feats, mode == Some(ferrum::agent_mode::WindowMode::Agent));
+    // With Collaboration off the link is not parsed and not kept: only "which feature" is known.
+    let open_url = open_url_raw.map(|u| u.examine(feats.on(ferrum::features::Feature::Collaboration)));
     if headless {
         let opts = script::ScriptOptions {
             screenshot,
@@ -147,6 +163,7 @@ fn main() {
             unattended: true,
             model: None,
             mode,
+            agents_off_notice,
         };
         let code = match script::run(opts, start) {
             Ok(c) => c,
@@ -187,6 +204,7 @@ fn main() {
         unattended: windowed_script || std::env::var_os("FERRUM_EXIT_AFTER").is_some(),
         model: None,
         mode,
+        agents_off_notice,
     };
     log::info!("pre-window setup {:?}", started.elapsed());
     let mut app = app::FerrumApp::new(start);

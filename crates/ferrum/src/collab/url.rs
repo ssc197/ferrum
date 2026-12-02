@@ -21,6 +21,42 @@ pub enum UrlArg {
     Join(String),
     /// Something else: the window says so (the text never contains the URL).
     Refused(&'static str),
+    /// Collaboration is switched off: the link was not looked at (not even parsed) and is not
+    /// kept. The window says which feature the link needs and nothing else.
+    Off,
+}
+
+/// The command line's `--open-url` before anything is known about the link: its shape was
+/// checked (see [`take_url_arg`]), its contents were not. [`RawUrl::examine`] decides.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RawUrl {
+    Url(String),
+    Refused(&'static str),
+}
+
+impl std::fmt::Debug for RawUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawUrl::Url(_) => f.write_str("Url(<redacted>)"),
+            RawUrl::Refused(why) => write!(f, "Refused({why:?})"),
+        }
+    }
+}
+
+impl RawUrl {
+    /// With Collaboration off the link is dropped unread ([`UrlArg::Off`]); with it on, the
+    /// link is validated as an invite.
+    pub fn examine(self, collaboration_on: bool) -> UrlArg {
+        match self {
+            RawUrl::Refused(_) if !collaboration_on => UrlArg::Off,
+            RawUrl::Refused(why) => UrlArg::Refused(why),
+            RawUrl::Url(_) if !collaboration_on => UrlArg::Off,
+            RawUrl::Url(url) => {
+                let ok = url.starts_with("ferrum://collab/join?") && ferrum_collab::invite::Invite::parse(&url).is_ok();
+                if ok { UrlArg::Join(url) } else { UrlArg::Refused(NOT_A_LINK) }
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for UrlArg {
@@ -28,6 +64,7 @@ impl std::fmt::Debug for UrlArg {
         match self {
             UrlArg::Join(_) => f.write_str("Join(<redacted>)"),
             UrlArg::Refused(why) => write!(f, "Refused({why:?})"),
+            UrlArg::Off => f.write_str("Off"),
         }
     }
 }
@@ -56,6 +93,14 @@ fn is_url(a: &str) -> bool {
 /// Takes `--open-url <url>` (and any stray `ferrum://` argument) out of `args`. When the
 /// command line is not well formed, nothing of it is kept.
 pub fn take_url_arg(args: Vec<String>) -> (Option<UrlArg>, Vec<String>) {
+    let (raw, rest) = split_url_arg(args);
+    (raw.map(|r| r.examine(true)), rest)
+}
+
+/// [`take_url_arg`] up to the point where the link's contents would be read: only the shape of
+/// the command line is checked here, so that the caller can learn whether Collaboration is on
+/// before the link is parsed.
+pub fn split_url_arg(args: Vec<String>) -> (Option<RawUrl>, Vec<String>) {
     let flags = args.iter().filter(|a| a.as_str() == "--open-url").count();
     // (`--join <link>` is the command line's own way to join and takes a link as its value.)
     let stray = args.iter().enumerate().any(|(i, a)| is_url(a) && !(i > 0 && (args[i - 1] == "--open-url" || args[i - 1] == "--join")));
@@ -65,14 +110,12 @@ pub fn take_url_arg(args: Vec<String>) -> (Option<UrlArg>, Vec<String>) {
     let n = args.len();
     let well_formed = flags == 1 && n >= 2 && args[n - 2] == "--open-url" && !stray && !args.iter().any(|a| a == "--join");
     if !well_formed {
-        return (Some(UrlArg::Refused(BAD_ARGS)), Vec::new());
+        return (Some(RawUrl::Refused(BAD_ARGS)), Vec::new());
     }
     let mut rest = args;
     let url = rest.pop().unwrap_or_default();
     rest.pop();
-    let trimmed = url.trim();
-    let ok = trimmed.starts_with("ferrum://collab/join?") && ferrum_collab::invite::Invite::parse(trimmed).is_ok();
-    (Some(if ok { UrlArg::Join(trimmed.to_string()) } else { UrlArg::Refused(NOT_A_LINK) }), rest)
+    (Some(RawUrl::Url(url.trim().to_string())), rest)
 }
 
 #[cfg(test)]
@@ -94,6 +137,17 @@ mod tests {
     fn no_url_leaves_the_arguments_alone() {
         assert_eq!(take_url_arg(v(&["--new-window", "a.rs"])), (None, v(&["--new-window", "a.rs"])));
         assert_eq!(take_url_arg(v(&["--join", LINK])), (None, v(&["--join", LINK])), "the command line's own --join");
+    }
+
+    #[test]
+    fn with_collaboration_off_the_link_is_never_read() {
+        for a in [v(&["--open-url", LINK]), v(&["--open-url", "ferrum://collab/join?<b>"]), v(&["--open-url", LINK, "--script", "x"])] {
+            let (raw, _) = split_url_arg(a);
+            assert_eq!(raw.unwrap().examine(false), UrlArg::Off);
+        }
+        // control: with it on the same link is a join prompt
+        let (raw, _) = split_url_arg(v(&["--open-url", LINK]));
+        assert_eq!(raw.unwrap().examine(true), UrlArg::Join(LINK.into()));
     }
 
     #[test]

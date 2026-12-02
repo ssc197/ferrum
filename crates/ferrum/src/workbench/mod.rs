@@ -602,6 +602,9 @@ pub struct StartOptions {
     pub model: Option<ModelMode>,
     /// `--agent` / `--ide`: this window's mode; `None`: the IDE.
     pub mode: Option<crate::agent_mode::WindowMode>,
+    /// `--agent` was given with Agents off (`features::agent_flag_notice`): the window is the IDE
+    /// and says so. The request for Agent Mode is not kept.
+    pub agents_off_notice: bool,
 }
 
 /// The workbench of the model test (`tests/lane_model.rs`): the REAL workbench, document
@@ -810,11 +813,8 @@ impl Workbench {
         // The window's mode: the flags, then the kind of start, then
         // the user's `ferrum.startupMode`; "ask" paints the first-run page first.
         let features = crate::features::Features::from_user(&settings);
-        let mut startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref());
-        if !features.on(crate::features::Feature::Agents) {
-            // No Agent Mode and no question about it.
-            startup = crate::agent_mode::firstrun::Startup::Mode(crate::agent_mode::WindowMode::Ide);
-        }
+        // (With Agents off it is always the IDE and never asks.)
+        let startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref(), features);
         let theme_name = settings.color_theme();
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
         let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
@@ -964,14 +964,21 @@ impl Workbench {
             components: Default::default(),
         };
         // Start arguments of a feature that is off are dropped here, before any mode's start
-        // reads them
+        // reads them. `main` already refused `--join` and `--remote` with exit code 2 and passes
+        // a `--open-url` link unread (`UrlArg::Off`); a caller that gets here anyway (the
+        // workbench built directly) is told in the window, never silently.
         if !features.on(crate::features::Feature::Collaboration) && (wb.start.join.is_some() || wb.start.open_url.is_some()) {
             log::info!("Collaboration is turned off: a link given at start-up is ignored");
             wb.start.join = None;
             wb.start.open_url = None;
+            wb.notify_feature_off(crate::features::Feature::Collaboration);
         }
         if !features.on(crate::features::Feature::Remote) && wb.start.remote.take().is_some() {
             log::info!("Remote development is turned off: a remote folder given at start-up is ignored");
+            wb.notify_feature_off(crate::features::Feature::Remote);
+        }
+        if wb.start.agents_off_notice && !features.on(crate::features::Feature::Agents) {
+            wb.notify_feature_off(crate::features::Feature::Agents);
         }
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -1357,6 +1364,14 @@ impl Workbench {
             Level::Info => log::info!("{message}"),
         }
         self.toasts.push(level, message);
+    }
+
+    /// "<Feature> is turned off." for a start argument that named it: sticky, with [Cancel]
+    /// Writes nothing; keeps nothing of the argument.
+    pub fn notify_feature_off(&mut self, f: crate::features::Feature) {
+        let message = format!("{} is turned off.", f.title());
+        log::info!("{message}");
+        self.toasts.push_keyed("ferrum.feature.off", Level::Info, &message, vec![crate::notify::ToastAction::new("Cancel", "", Value::Null)], true);
     }
 
     // ------------------------------------------------------------------ commands

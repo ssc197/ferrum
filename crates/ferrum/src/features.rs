@@ -136,6 +136,48 @@ impl Features {
     }
 }
 
+/// Whether this process started with neither a user `settings.json` nor a state store file
+static FIRST_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn first_start() -> bool {
+    FIRST_START.get().copied().unwrap_or(false)
+}
+
+/// The switches as the user's settings file says them, read once at the start of the process
+/// (`main`, right after the log is up so that a warning reaches it). Also records whether this
+/// is a genuine first start.
+pub fn at_process_start() -> Features {
+    let dir = ferrum_workspace::settings::config_dir();
+    let first = !dir.join("settings.json").exists() && !dir.join("state.json").exists();
+    let _ = FIRST_START.set(first);
+    Features::from_user(&Settings::load_default(None))
+}
+
+/// The start flags that name a feature (`--agent` is not one: see [`agent_flag_notice`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CliFlags {
+    /// `--join`
+    pub join: bool,
+    /// `--remote` or `--folder-uri`
+    pub remote: bool,
+}
+
+/// The text to print (and exit with code 2) when a flag names a feature that is off.
+pub fn refuse_cli(feats: Features, flags: &CliFlags) -> Option<String> {
+    if flags.join && !feats.on(Feature::Collaboration) {
+        return Some(Feature::Collaboration.off_text().to_string());
+    }
+    if flags.remote && !feats.on(Feature::Remote) {
+        return Some(Feature::Remote.off_text().to_string());
+    }
+    None
+}
+
+/// `--agent` was given and Agents is off: the window is the IDE and says so.
+pub fn agent_flag_notice(feats: Features, agent_flag: bool) -> bool {
+    agent_flag && !feats.on(Feature::Agents)
+}
+
 /// The switch keys of `user` whose value is not a boolean, in [`Feature::ALL`] order.
 fn invalid_keys(user: &Map<String, Value>) -> Vec<&'static str> {
     Feature::ALL.into_iter().filter(|f| matches!(lookup(user, f.setting()), Some(v) if !v.is_boolean())).map(Feature::setting).collect()
@@ -252,6 +294,22 @@ mod tests {
     fn agent_enabled_false_turns_agents_off() {
         let (_d, s) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
         assert!(!Features::from_user(&s).on(Feature::Agents));
+    }
+
+    #[test]
+    fn agent_flag_notice_only_when_agents_are_off() {
+        assert!(agent_flag_notice(Features::all().with(Feature::Agents, false), true));
+        assert!(!agent_flag_notice(Features::all().with(Feature::Agents, false), false));
+        assert!(!agent_flag_notice(Features::all(), true));
+    }
+
+    #[test]
+    fn refuse_cli_names_the_feature() {
+        let f = Features::all().with(Feature::Collaboration, false).with(Feature::Remote, false);
+        assert_eq!(refuse_cli(f, &CliFlags { join: true, remote: false }).as_deref(), Some(Feature::Collaboration.off_text()));
+        assert_eq!(refuse_cli(f, &CliFlags { join: false, remote: true }).as_deref(), Some(Feature::Remote.off_text()));
+        assert_eq!(refuse_cli(f, &CliFlags::default()), None);
+        assert_eq!(refuse_cli(Features::all(), &CliFlags { join: true, remote: true }), None);
     }
 
     #[test]

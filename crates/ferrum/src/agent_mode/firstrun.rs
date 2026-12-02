@@ -45,7 +45,11 @@ pub fn user_setting(settings: &Settings) -> Option<String> {
 }
 
 /// The startup resolution of 4.2 (pure: the table-driven tests call it).
-pub fn resolve(start: &StartOptions, setting: Option<&str>) -> Startup {
+pub fn resolve(start: &StartOptions, setting: Option<&str>, feats: crate::features::Features) -> Startup {
+    // No Agent Mode and no question about it with Agents off.
+    if !feats.on(crate::features::Feature::Agents) {
+        return Startup::Mode(WindowMode::Ide);
+    }
     if let Some(m) = start.mode {
         return Startup::Mode(m);
     }
@@ -300,11 +304,28 @@ mod tests {
             unattended: false,
             model: None,
             mode: None,
+            agents_off_notice: false,
         }
     }
 
     /// 2.1: the page appears only for a plain interactive launch whose setting is unset or
     /// "ask"; every other combination starts in a mode without asking.
+    #[test]
+    fn resolve_ignores_agent_startup_when_agents_are_off() {
+        use WindowMode::*;
+        let off = crate::features::Features::all().with(crate::features::Feature::Agents, false);
+        let mut o = opts();
+        assert_eq!(resolve(&o, Some("agent"), off), Startup::Mode(Ide));
+        assert_eq!(resolve(&o, None, off), Startup::Mode(Ide), "no question");
+        o.mode = Some(Agent);
+        assert_eq!(resolve(&o, Some("agent"), off), Startup::Mode(Ide), "--agent");
+        // control
+        let on = crate::features::Features::all();
+        assert_eq!(resolve(&o, None, on), Startup::Mode(Agent));
+        o.mode = None;
+        assert_eq!(resolve(&o, Some("agent"), on), Startup::Mode(Agent));
+    }
+
     #[test]
     fn the_page_appears_only_under_the_conditions_of_2_1() {
         use WindowMode::*;
@@ -336,7 +357,7 @@ mod tests {
         for (name, edit, setting, want) in cases {
             let mut o = opts();
             edit(&mut o);
-            assert_eq!(resolve(&o, *setting), *want, "{name}");
+            assert_eq!(resolve(&o, *setting, crate::features::Features::all()), *want, "{name}");
         }
     }
 

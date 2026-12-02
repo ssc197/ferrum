@@ -159,6 +159,7 @@ impl Workbench {
             match u {
                 crate::collab::url::UrlArg::Join(link) => crate::collab::commands::prompt_join_with(self, cx, Some(link)),
                 crate::collab::url::UrlArg::Refused(why) => self.notify(crate::notify::Level::Error, why),
+                crate::collab::url::UrlArg::Off => self.notify_feature_off(crate::features::Feature::Collaboration),
             }
             return;
         }

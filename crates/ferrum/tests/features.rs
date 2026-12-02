@@ -281,8 +281,11 @@ fn remote_off_starts_no_connection_from_any_start_argument() {
     let (_d, ws, _a, _b) = two_files();
     let w = ws.to_str().unwrap();
     for args in [vec!["--remote", "test+direct:Ubuntu", w], vec!["--agent", "--remote", "test+direct:Ubuntu", w]] {
-        let st = remote_run(&off("remote"), &[], "settle", &args);
-        assert_no_remote(&st);
+        // The flag is refused, no window starts
+        let ((code, err), st) = run(&off("remote"), &[], "settle", &args);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains(ferrum::features::Feature::Remote.off_text()), "{err}");
+        assert!(st.is_null(), "no window ran");
     }
     // control: with Remote on the same start connects
     let st = remote_run("{}", &[], "wait-state /remote/state \"connected\"", &["--remote", "test+direct:Ubuntu", w]);
@@ -465,12 +468,12 @@ fn a_join_link_is_dropped_with_collaboration_off() {
     let on = remote_run("{}", &[], "settle", &["--join", bad]);
     let shown = on["toasts"].to_string() + &on["notifications"].to_string();
     assert!(shown.to_lowercase().contains("link"), "control: the link is looked at and refused: {shown}");
-    let st = remote_run(&off("collaboration"), &[], "settle", &["--join", bad]);
-    let shown = st["toasts"].to_string() + &st["notifications"].to_string();
-    assert!(!shown.to_lowercase().contains("link"), "no notification: {shown}");
-    let names = st["process"]["threadNames"].to_string().to_lowercase();
-    assert!(!names.contains("collab"), "{names}");
-    assert_no_remote(&st);
+    // With Collaboration off the flag is refused with exit code 2 (the window never starts)
+    let ((code, err), st) = run(&off("collaboration"), &[], "settle", &["--join", bad]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains(ferrum::features::Feature::Collaboration.off_text()), "{err}");
+    assert!(!err.contains(bad), "the link is not echoed: {err}");
+    assert!(st.is_null());
 }
 
 /// The guard in `switch_host` itself: a remote target that got past every filter (Open Recent's
@@ -506,4 +509,99 @@ fn workbench_test_open_is_a_core_test_command() {
     let st = run_ok(&off("remote"), &[], &body);
     let _ = ws;
     assert_eq!(st["active"]["title"], "a.txt");
+}
+
+const LINK: &str = "ferrum://collab/join?v=1&s=aaaaaaaaaaaaaaaaaaaaaaaaaa&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&p=4000&a=192.168.1.20&n=proj";
+
+/// The real binary with exactly `args` (no script) and temporary directories only.
+fn raw(settings: &str, args: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let cfg = root.join("cfg");
+    for d in [&cfg, &root.join("install"), &root.join("home")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(cfg.join("settings.json"), settings).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.args(args)
+        .env("FERRUM_CONFIG_DIR", &cfg)
+        .env("FERRUM_STATE_DIR", cfg.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", root.join("components"))
+        .env("FERRUM_INSTALL_DIR", root.join("install"))
+        .env("HOME", root.join("home"))
+        .env("FERRUM_LOG", "warn")
+        .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    let out = common::output(&mut cmd);
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn join_flag_is_refused_when_collaboration_is_off() {
+    let (code, err) = raw(&off("collaboration"), &["--join", LINK]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains(ferrum::features::Feature::Collaboration.off_text()), "{err}");
+    assert!(!err.contains("192.168.1.20"), "the link is not echoed: {err}");
+    // control: with Collaboration on the same flag is accepted and the window runs
+    let ((code, err), st) = run("{}", &[], "settle", &["--join", LINK]);
+    assert_eq!(code, Some(0), "control: {err}");
+    assert!(!st.is_null());
+}
+
+#[test]
+fn remote_flag_is_refused_when_remote_is_off() {
+    for args in [vec!["--remote", "wsl+Ubuntu", "/home/u"], vec!["--folder-uri", "vscode-remote://wsl+Ubuntu/home/u"]] {
+        let (code, err) = raw(&off("remote"), &args);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains(ferrum::features::Feature::Remote.off_text()), "{err}");
+    }
+    // control: with Remote on `--remote` is accepted and the window runs
+    let ((code, err), st) = run("{}", &[], "wait-state /remote/state \"connected\"", &["--remote", "test+direct:Ubuntu", "/tmp"]);
+    assert_eq!(code, Some(0), "control: {err}");
+    assert_eq!(st["remote"]["host"], "remote");
+}
+
+#[test]
+fn run_routine_is_refused_when_agents_are_off() {
+    for settings in [off("agents"), r#"{"ferrum.agent.enabled": false}"#.to_string()] {
+        let (code, err) = raw(&settings, &["--run-routine", "nope"]);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains(ferrum::features::Feature::Agents.off_text()), "{err}");
+    }
+    // control: with Agents on the routine runner itself answers (an unknown routine), not the refusal
+    let (_code, err) = raw("{}", &["--run-routine", "nope"]);
+    assert!(!err.contains("turned off"), "control: {err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_flag_with_agents_off_opens_the_ide_with_a_notice() {
+    let st = remote_run(&off("agents"), &[], "settle", &["--agent"]);
+    assert_eq!(st.pointer("/toasts/0/message").and_then(Value::as_str), Some("Agents is turned off."), "{}", st["toasts"]);
+    // interim rule
+    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Cancel"]), "{}", st["toasts"]);
+    assert_eq!(st["mode"], "ide");
+    assert!(st["auxViews"].as_array().is_none_or(Vec::is_empty), "{}", st["auxViews"]);
+    assert_eq!(st["firstRun"], Value::Null);
+    // control: with Agents on the same flag is Agent Mode and says nothing
+    let on = remote_run("{}", &[], "settle", &["--agent"]);
+    assert_eq!(on["mode"], "agent");
+    assert!(!on["toasts"].to_string().contains("turned off"), "control: {}", on["toasts"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_url_with_collaboration_off_offers_turn_on() {
+    let st = remote_run(&off("collaboration"), &[], "settle", &["--open-url", LINK]);
+    assert_eq!(st.pointer("/toasts/0/message").and_then(Value::as_str), Some("Collaboration is turned off."), "{}", st["toasts"]);
+    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Cancel"]), "{}", st["toasts"]);
+    assert_eq!(st["quickInput"], Value::Null);
+    let names = st["process"]["threadNames"].to_string().to_lowercase();
+    assert!(!names.contains("collab"), "{names}");
+    assert!(!st.to_string().contains("192.168.1.20"), "the link is not kept");
+    // a hostile or malformed link says nothing of itself
+    let st = remote_run(&off("collaboration"), &[], "settle", &["--open-url", "ferrum://collab/join?<b>evil</b>"]);
+    assert_eq!(st.pointer("/toasts/0/message").and_then(Value::as_str), Some("Collaboration is turned off."), "{}", st["toasts"]);
+    // control: with Collaboration on the same link opens the join prompt
+    let on = remote_run("{}", &[], "settle", &["--open-url", LINK]);
+    assert!(!on["quickInput"].is_null(), "control: {}", on["toasts"]);
 }
