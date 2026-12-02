@@ -6,7 +6,7 @@ mod providers;
 
 pub use providers::{
     accept, cancel, open_commands, open_files, open_goto_line, open_languages, open_pick, open_prompt,
-    open_secret_prompt, open_themes, refresh, selection_moved, split_line_suffix,
+    open_secret_prompt, open_themes, refresh, selection_moved, show, split_line_suffix,
 };
 
 use crate::icons::{self, Icon};

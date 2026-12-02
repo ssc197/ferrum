@@ -194,7 +194,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
     if let Purpose::SaveAs(doc) = purpose {
         q.hooks.on_cancel = Some(std::rc::Rc::new(move |wb: &mut Workbench| wb.save_cancelled(doc)));
     }
-    wb.quick = Some(q);
+    crate::quick_input::show(wb, q);
     crate::quick_input::refresh(wb);
     cx.request_redraw();
 }
@@ -238,7 +238,7 @@ fn open_remote(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
     if let Purpose::SaveAs(doc) = purpose {
         q.hooks.on_cancel = Some(std::rc::Rc::new(move |wb: &mut Workbench| wb.save_cancelled(doc)));
     }
-    wb.quick = Some(q);
+    crate::quick_input::show(wb, q);
     crate::quick_input::refresh(wb);
     cx.request_redraw();
 }

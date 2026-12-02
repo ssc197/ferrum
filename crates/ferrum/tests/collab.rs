@@ -638,6 +638,7 @@ fn guest_window_is_restricted() {
         &l,
         &format!(
             "{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"{marker}\"\nwait 1500\n\
+             cmd notifications.clearAll\ncmd connections.refresh\ncmd connections.unlock\ncmd connections.test.needVault\nwait 200\n\
              dump-state {}\ncmd ferrum.collab.leave\nwait-for 20000 /collab/role == \"none\"\nwait 500",
             e.root.join("guest-restricted.json").display()
         ),
@@ -651,6 +652,12 @@ fn guest_window_is_restricted() {
     assert_eq!(s["remote"]["settings"]["tabSize"], 4, "the folder's workspace settings are not applied");
     assert_eq!(s["remote"]["settings"]["workspaceLayer"], false);
     assert!(s["modal"].is_null(), "no trust prompt");
+    // anything starts)
+    // (identical toasts coalesce: one refusal shown for the three commands)
+    assert_eq!(s["notifications"], serde_json::json!(["Connections are only available to the host."]), "{}", s["notifications"]);
+    assert_eq!(s["connections"]["started"], false, "Refresh did not start the service");
+    assert!(s["quickInput"].is_null(), "Unlock asked nothing");
+    assert_eq!(s["connections"]["unlock"]["testOk"], 0, "the action did not run");
     assert!(!e.ws.join("PWNED").exists() && !e.root.join("guest-home/PWNED").exists());
     // Nothing of the session text below the guest's state or config directory.
     let mut hits = Vec::new();

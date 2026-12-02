@@ -8,6 +8,10 @@
 //! * Passphrases go from the secret prompt straight into a [`Command`] (as `SecretValue`,
 //!   wiped on drop); Argon2 runs on the service thread. Nothing here keeps one: only the
 //!   prompt that is open (`asking`) is remembered, never a value or its length.
+//! * A vault prompt waiting for an action is never dropped unseen: Escape, or another quick
+//!   input taking its place (another action's prompt, the command palette, ...; see
+//!   `quick_input::show`), runs its cancel hook, which says "The vault is locked." once
+//!   for that action. A second action does not join the first one's prompt: it gets its own.
 //! * A guest (collaboration) window has no Connections actions: the commands refuse, the
 //!   banner is empty.
 
@@ -80,7 +84,9 @@ const KEYRING_VAULT: &str = "The vault's key is in the system keyring; it has no
 /// A cancelled Set Passphrase inside [`with_vault`].
 const NOT_SET: &str = "The vault has no passphrase yet.";
 const SET_ALREADY: &str = "The vault is set up already.";
-const GUEST: &str = "Connections are only available to the host.";
+pub const GUEST: &str = "Connections are only available to the host.";
+const START_NEW_OPEN: &str = "The vault is open; lock it first or change its passphrase.";
+const START_NEW_NONE: &str = "There is no vault to replace.";
 /// Characters a new passphrase needs at least.
 const MIN_CHARS: usize = 12;
 
@@ -115,7 +121,7 @@ pub fn register(wb: &mut Workbench) {
         ("connections.unlock", "Unlock Vault...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
         ("connections.lockVault", "Lock Vault", |wb, _| lock(wb)),
         ("connections.changePassphrase", "Change Vault Passphrase...", |wb, cx| after_load(wb, cx, change_passphrase)),
-        ("connections.startNewVault", "Start a New Vault...", |wb, _| start_new_vault(wb)),
+        ("connections.startNewVault", "Start a New Vault...", |wb, cx| after_load(wb, cx, start_new_vault)),
         ("connections.openVaultFolder", "Open Vault Folder", |wb, _| open_vault_folder(wb)),
     ];
     for (id, title, f) in cmds {
@@ -317,9 +323,19 @@ fn ask_change(wb: &mut Workbench, message: &str) {
 
 // --- a damaged vault ------------------------------------------------------------------
 
-fn start_new_vault(wb: &mut Workbench) {
+/// Start a New Vault...: for a vault that does not open, or a locked one whose passphrase
+/// is lost. An open vault is refused (lock it, or change its passphrase); with no vault
+/// there is nothing to replace.
+fn start_new_vault(wb: &mut Workbench, _cx: &mut Cx) {
+    match vault(wb) {
+        Some((VaultState::Open, _)) => return wb.notify(Level::Info, START_NEW_OPEN),
+        Some((VaultState::None { .. }, _)) => return wb.notify(Level::Info, START_NEW_NONE),
+        Some(_) => {}
+        None => return,
+    }
+    // (`Vault::start_new` adds "-2", "-3", ... when that name is taken)
     let detail = format!(
-        "The current vault file is kept as vault.bin.damaged-{}. Every stored key must be entered again.",
+        "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
         ferrum_connections::today_utc()
     );
     let m = Modal::new("Start a new vault?", &detail, &["Start a New Vault", "Cancel"], 1, |wb, _, i| {

@@ -297,7 +297,10 @@ fn a_damaged_vault_shows_the_reason_and_start_new_keeps_the_old_file() {
     assert_eq!(m["message"], "Start a new vault?");
     assert_eq!(
         m["detail"],
-        format!("The current vault file is kept as vault.bin.damaged-{}. Every stored key must be entered again.", ferrum_connections::today_utc())
+        format!(
+            "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
+            ferrum_connections::today_utc()
+        )
     );
     assert_eq!(m["buttons"], serde_json::json!(["Start a New Vault", "Cancel"]));
     assert_eq!(m["irreversible"], serde_json::json!(["Start a New Vault"]));
@@ -386,14 +389,20 @@ fn no_dump_of_these_flows_holds_the_passphrase() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let mut seen = 0;
-    for entry in std::fs::read_dir(&e.root).unwrap() {
-        let p = entry.unwrap().path();
-        if p.extension().is_some_and(|x| x == "json") {
-            let text = std::fs::read_to_string(&p).unwrap();
-            for secret in [PASS, NEW, "horse battery", "passphrase 2026"] {
-                assert!(!text.contains(secret), "{} holds a passphrase", p.display());
-            }
-            let v: Value = serde_json::from_str(&text).unwrap();
+    // every file the run left under the root (dumps, config, state, logs, session,
+    // journal), except the script itself
+    let mut files = 0;
+    for p in walk(&e.root) {
+        if p == e.root.join("script.txt") {
+            continue;
+        }
+        files += 1;
+        let bytes = std::fs::read(&p).unwrap();
+        for secret in [PASS, NEW, "horse battery", "passphrase 2026"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{} holds a passphrase", p.display());
+        }
+        if p.parent() == Some(e.root.as_path()) && p.extension().is_some_and(|x| x == "json") {
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
             let u = &v["connections"]["unlock"];
             let keys: Vec<&String> = u.as_object().expect("/connections/unlock").keys().collect();
             assert_eq!(keys, ["asking", "banner", "testOk"], "{}: only these keys", p.display());
@@ -401,5 +410,137 @@ fn no_dump_of_these_flows_holds_the_passphrase() {
         }
     }
     assert_eq!(seen, n, "every dump was read");
+    assert!(files > n + 2, "the config and state files were read too: {files}");
     assert!(out.find(PASS).is_none() && out.find(NEW).is_none(), "nor the app's output");
+}
+
+/// Every file below `d`.
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_action_without_a_vault_sets_the_passphrase_then_runs() {
+    let e = env();
+    let s = format!(
+        "{REFRESH}cmd connections.test.needVault\n{SET_DIALOG_OK}{}text {PASS}\nkey enter\n{}text {PASS}\nkey enter\nwait-for 15000 /connections/unlock/testOk == 1\nwait 200\n{}",
+        asking("set"),
+        asking("repeat"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["unlock"]["testOk"], 1, "the action ran once");
+    assert_eq!(a["connections"]["vault"]["state"], "open");
+    assert_eq!(a["notifications"], serde_json::json!([]));
+    assert_eq!(Vault::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_cancelled_set_passphrase_says_so_once_and_runs_nothing() {
+    let e = env();
+    // the dialog's Cancel (Escape), then Escape in the new-passphrase prompt
+    let s = format!(
+        "{REFRESH}cmd connections.test.needVault\nwait-for 5000 /modal != null\nadvance 500\nkey escape\nwait 200\n{}cmd notifications.clearAll\n\
+         cmd connections.test.needVault\n{SET_DIALOG_OK}{}key escape\nwait 200\n{}",
+        dump(&e, "a.json"),
+        asking("set"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["notifications"], serde_json::json!(["The vault has no passphrase yet."]));
+    assert_eq!(a["connections"]["unlock"]["testOk"], 0);
+    assert!(a["modal"].is_null() && a["quickInput"].is_null());
+    let b = state(&e, "b.json");
+    assert_eq!(b["notifications"], serde_json::json!(["The vault has no passphrase yet."]), "said again for the second action (identical toasts coalesce, hence the clear)");
+    assert_eq!(b["connections"]["unlock"]["testOk"], 0);
+    assert!(b["quickInput"].is_null());
+    assert!(!conn_dir(&e).join("vault.bin").exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_action_on_a_failed_vault_says_why_once_and_runs_nothing() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    flip(&e, 0);
+    let s = format!("{REFRESH}cmd connections.test.needVault\nwait 300\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let why = a["connections"]["vault"]["reason"].as_str().unwrap();
+    assert_eq!(a["notifications"], serde_json::json!([format!("The vault could not be opened: {why}")]));
+    assert_eq!(a["connections"]["unlock"]["testOk"], 0);
+    assert!(a["quickInput"].is_null() && a["modal"].is_null());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_replaced_vault_prompt_says_so_and_runs_nothing() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    // the palette takes the prompt's place; then a second action's prompt takes the first's
+    let s = format!(
+        "{REFRESH}cmd connections.test.needVault\n{}cmd workbench.action.showCommands\nwait 200\n{}key escape\ncmd notifications.clearAll\n\
+         cmd connections.test.needVault\n{}cmd connections.test.needVault\nwait 200\n{}text {PASS}\nkey enter\nwait-for 15000 /connections/unlock/testOk == 1\nwait 300\n{}",
+        asking("unlock"),
+        dump(&e, "a.json"),
+        asking("unlock"),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["notifications"], serde_json::json!(["The vault is locked."]), "the replaced prompt's action says it did not run");
+    assert_eq!(a["quickInput"]["mode"], "commands");
+    assert_eq!(a["connections"]["unlock"]["asking"], Value::Null);
+    assert_eq!(a["connections"]["unlock"]["testOk"], 0);
+    let b = state(&e, "b.json");
+    assert_eq!(b["notifications"], serde_json::json!(["The vault is locked."]), "the first action, replaced by the second's prompt");
+    assert_eq!(b["connections"]["unlock"]["asking"], "unlock", "the second action's prompt");
+    let c = state(&e, "c.json");
+    assert_eq!(c["connections"]["unlock"]["testOk"], 1, "only the second action ran");
+    assert_eq!(c["notifications"], serde_json::json!(["The vault is locked."]));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn start_new_vault_is_refused_on_an_open_vault_and_without_one() {
+    let e = env();
+    let (code, out) = run(&e, &format!("{REFRESH}cmd connections.startNewVault\nwait 200\n{}", dump(&e, "n.json")));
+    assert_eq!(code, 0, "{out}");
+    let n = state(&e, "n.json");
+    assert_eq!(n["notifications"], serde_json::json!(["There is no vault to replace."]));
+    assert!(n["modal"].is_null());
+
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    let s = format!(
+        "{REFRESH}cmd connections.startNewVault\nwait-for 5000 /modal != null\n{}advance 500\nkey escape\nwait 100\n{}cmd connections.startNewVault\nwait 200\n{}",
+        dump(&e, "l.json"),
+        unlock(),
+        dump(&e, "o.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "l.json")["modal"]["message"], "Start a new vault?", "a locked vault (a lost passphrase) may start again");
+    let o = state(&e, "o.json");
+    assert_eq!(o["notifications"], serde_json::json!(["The vault is open; lock it first or change its passphrase."]));
+    assert!(o["modal"].is_null());
+    assert_eq!(o["connections"]["vault"]["state"], "open");
+    assert!(conn_dir(&e).join("vault.bin").exists());
 }
